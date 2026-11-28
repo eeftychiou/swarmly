@@ -88,6 +88,15 @@ class TestAliasAddressAt(unittest.TestCase):
         self.assertIsNotNone(alias_address_at("Ελένη: one\nCodex: two", "Codex", peers))
         self.assertIsNone(alias_address_at("γεια\nΕλένη: ready", "Ελένη", peers))
 
+    def test_a_long_line_of_handles_is_read_in_linear_time(self):
+        # The first _HANDLES_ONLY backtracked 2^n ways on "@a @b … prose" (CI hung on it).
+        import time
+        line = "@a " * 40 + "then some prose"
+        started = time.monotonic()
+        self.assertNotAddressed(line + "\nCodex: go")
+        self.assertAddressed("@a, @b : @c\nCodex: go")
+        self.assertLess(time.monotonic() - started, 1.0)
+
     def test_a_passing_mention_is_not_an_address(self):
         self.assertNotAddressed("I spoke with Codex")
         self.assertNotAddressed("")

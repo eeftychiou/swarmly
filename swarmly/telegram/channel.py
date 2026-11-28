@@ -175,7 +175,9 @@ _CODE_MASK = "\ue000"
 #: A line of handles and nothing else (``@CodexBot @ReasonixBot:``): framing, not prose. A
 #: handle followed by a question (``@HermesBot what does this mean?``) is prose, so a paste
 #: below it addresses nobody else (#479).
-_HANDLES_ONLY = re.compile(r"(?:@\w+\s*[:,]?\s*)+")
+#: Each piece has one way to match (the colon group needs its colon), so a long line of
+#: handles followed by prose fails in linear time instead of backtracking 2^n ways.
+_HANDLES_ONLY = re.compile(r"(?:@\w+(?:\s*[:,])?\s*)+")
 
 
 def alias_address_at(text: str, alias: str, addressees: Iterable[str] = ()) -> Optional[int]:
