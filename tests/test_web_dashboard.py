@@ -40,7 +40,7 @@ NOW = 1_700_000_000.0
 CHAT = -1001234567890123
 THREAD = 19286
 OTHER = 4242
-SECRET_PATH = r"C:\Users\eftyc\swarm\notes.md"
+SECRET_PATH = r"C:\Users\exampleuser\swarm\notes.md"
 TASK_REF = "T-19286-7"
 
 
@@ -256,7 +256,7 @@ class TestNoLeaks(unittest.TestCase):
             snapshots=[snap("DeepSeek")],
             usage={"DeepSeek": usage(chat_id=-1001234567890, thread_id=1336,
                                      token="123456:AAH-secret",
-                                     path=r"C:\Users\eftyc\secret")},
+                                     path=r"C:\Users\exampleuser\secret")},
             roles={"DeepSeek": "developer"},
             coordinator="DeepSeek",
             round_state=state(**{"241": {"state": "open", "owner": "DeepSeek",
@@ -268,12 +268,12 @@ class TestNoLeaks(unittest.TestCase):
     def test_the_json_carries_no_identifier_beyond_aliases(self):
         payload = self.payload()
         for secret in ("1001234567890123", "1001234567890", "1336", "123456:AAH",
-                       "C:\\\\Users", "eftyc"):
+                       "C:\\\\Users", "exampleuser"):
             self.assertNotIn(secret, payload)
 
     def test_the_page_carries_no_identifier_either(self):
         page = webui.page_html(title="Swarm")
-        for secret in ("1001234567890", "123456:AAH", "eftyc"):
+        for secret in ("1001234567890", "123456:AAH", "exampleuser"):
             self.assertNotIn(secret, page)
 
     def test_a_record_cannot_carry_a_chat_id_in_the_first_place(self):
@@ -1402,7 +1402,7 @@ class TestTheWritePath(unittest.TestCase):
         def handler(payload: Any) -> Any:
             return {"ok": True, "verdict": "run", "text": "Pause done.",
                     "chat_id": -1001234567890123, "thread_id": 19286,
-                    "token": TOKEN, "path": r"C:\Users\eftyc\secret", "extra": "dropped"}
+                    "token": TOKEN, "path": r"C:\Users\exampleuser\secret", "extra": "dropped"}
 
         server = self.server(action=handler)
         try:
@@ -1411,7 +1411,7 @@ class TestTheWritePath(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertEqual(sorted(answer), ["ok", "text", "verdict"])
             payload = json.dumps(answer)
-            for secret in ("1001234567890123", "19286", TOKEN, "Users", "eftyc", "dropped"):
+            for secret in ("1001234567890123", "19286", TOKEN, "Users", "exampleuser", "dropped"):
                 self.assertNotIn(secret, payload)
         finally:
             server.stop()
@@ -1503,7 +1503,7 @@ class TestTheReadCommandViews(unittest.TestCase):
             roles={"Claudebot": "coordinator", "DeepSeek": "developer"},
             coordinator="Claudebot",
             peers=[{"alias": "Reasonix", "role": "reviewer", "term": 7, "rev": "6f9c90b",
-                    "frozen": False, "path": r"C:\Users\eftyc\secret",
+                    "frozen": False, "path": r"C:\Users\exampleuser\secret",
                     "chat_id": -1001234567890123}],
             drift={"ready": True, "alias": "DeepSeek", "score": 3, "hard": 1, "remind": True,
                    "reset": False, "resets_today": 0, "sessions": {}, "recent": []},
@@ -1533,7 +1533,7 @@ class TestTheReadCommandViews(unittest.TestCase):
             pass
         row = Row()
         row.kind, row.severity, row.at = kind, severity, at
-        row.evidence = r"C:\Users\eftyc\swarm notes, chat -1001234567890123"
+        row.evidence = r"C:\Users\exampleuser\swarm notes, chat -1001234567890123"
         return row
 
     def test_drift_publishes_kinds_and_weights_never_evidence_or_session_keys(self):
@@ -1662,7 +1662,7 @@ class TestTheReadCommandViews(unittest.TestCase):
 
     def test_only_named_fields_of_every_view_reach_the_wire(self):
         payload = json.dumps(self.state(), sort_keys=True)
-        for secret in ("1001234567890123", "C:\\\\Users", "eftyc"):
+        for secret in ("1001234567890123", "C:\\\\Users", "exampleuser"):
             self.assertNotIn(secret, payload)
 
     def test_memory_is_words_and_a_size_never_a_path(self):

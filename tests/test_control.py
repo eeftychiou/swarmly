@@ -168,14 +168,14 @@ class TestNoLeaks(unittest.TestCase):
             "129": {"issue": 129, "pr": 129, "owner": "DeepSeek", "head": "7c8ae60",
                     "ci": "7/7",
                     "chat_id": -1001234567890123, "thread_id": 1336,
-                    "token": "123456:AAH-secret", "path": r"C:\Users\eftyc\secret",
+                    "token": "123456:AAH-secret", "path": r"C:\Users\exampleuser\secret",
                     "note": "chat 1001234567890 said so"},
         })
         rows = [snap("DeepSeek")]
         text = ct.dashboard(now=NOW, snapshots=rows, round_state=state,
                             usage={"DeepSeek": usage(chat_id=-1001234567890)}, coordinator="DeepSeek")
         for secret in ("1001234567890123", "1001234567890", "1336", "123456:AAH",
-                       "C:\\Users", "eftyc"):
+                       "C:\\Users", "exampleuser"):
             self.assertNotIn(secret, text)
 
     def test_a_snapshot_cannot_carry_an_identifier_in_the_first_place(self):

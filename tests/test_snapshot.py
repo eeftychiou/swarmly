@@ -194,7 +194,7 @@ class TestOnTheChannel(unittest.TestCase):
         """#452: status_snapshot reports drift score, standing, and kind without evidence/keys."""
         channel = live_channel()
         channel.record_violation("merge_gate_refused",
-                                 r"secret path C:\Users\eftyc\secret\notes and chat -100123456789",
+                                 r"secret path C:\Users\exampleuser\secret\notes and chat -100123456789",
                                  chat_id=-100123456789, thread_id=19286)
         snap = channel.status_snapshot(NOW)
         self.assertEqual(snap.drift_score, 3)
@@ -318,7 +318,7 @@ class TestNoTurnAndNoIdentifiers(unittest.TestCase):
     def test_the_redactor_has_nothing_to_remove(self):
         """The record is already public-shaped: what the redactor would hide, it does not hold."""
         channel = live_channel()
-        channel.config.adapter.cwd = "C:/Users/eftyc/swarm/pr3-deepseek"
+        channel.config.adapter.cwd = "C:/Users/exampleuser/swarm/pr3-deepseek"
         blob = json.dumps(channel.status_snapshot(NOW).to_dict(), sort_keys=True)
         self.assertEqual(Redactor.from_config(channel.config).text(blob), blob)
 
