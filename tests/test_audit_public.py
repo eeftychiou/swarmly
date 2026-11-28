@@ -350,6 +350,18 @@ class CommandTests(SecretSandbox):
                          no_fetch=True, keep=False, json=False)
         self.assertEqual(_audit_public(cfg(), args), 2)
 
+    def test_a_legacy_console_still_gets_the_whole_report(self):
+        """On a cp1252 console a "→" in an excerpt crashed the report with exit 2 (28 Nov)."""
+        import contextlib
+        import io
+        self.repo.commit("first", {"notes.md": f"before → {HANDLE_TEXT} → after\n"})
+        raw = io.BytesIO()
+        console = io.TextIOWrapper(raw, encoding="cp1252")
+        with contextlib.redirect_stdout(console):
+            self.assertEqual(self.run_command(), 1)
+        console.flush()
+        self.assertIn(b"hit(s)", raw.getvalue())
+
     def test_the_json_report_carries_no_raw_value(self):
         import contextlib
         import io
