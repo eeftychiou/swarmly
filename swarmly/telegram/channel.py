@@ -182,9 +182,9 @@ def alias_address_at(text: str, alias: str, addressees: Iterable[str] = ()) -> O
     """Where *text* addresses *alias* by name alone (``Codex, …`` / ``Codex: …``), else None.
 
     The alias gate (PROTOCOL Rule 4) reads only the **opening** of a message (#479): the
-    alias must start a line with nothing but framing above it -- blank lines, a ``[Alias]``
-    banner or ``[A2A …]`` envelope header, a ``>`` quote, a line of ``@handles`` and nothing
-    else, or another addressee line (an alias in *addressees* opening its line, so
+    alias must start a line with nothing but framing above it -- blank lines, a swarm bot's
+    ``[Alias]`` banner or an ``[A2A …]`` envelope header, a ``>`` quote, a line of
+    ``@handles`` and nothing else, or another addressee line (an alias in *addressees* opening its line, so
     ``Codex: one`` then ``Antigravity: two`` still names both). The first line of prose or
     quoted code ends the opening, so a pasted transcript or command output whose lines start
     with a bot's name (``here is the output`` then ``Reasonix: …``, 29 Oct) addresses nobody,
@@ -196,18 +196,25 @@ def alias_address_at(text: str, alias: str, addressees: Iterable[str] = ()) -> O
         return None
     masked = _CODE_SPAN.sub(lambda m: re.sub(r"[^\n]", _CODE_MASK, m.group(0)), text)
     target = re.compile(rf"(?i)\s*{re.escape(alias)}\s*[:,]")
-    others = [re.compile(rf"(?i)\s*{re.escape(name.strip())}\s*[:,]")
-              for name in addressees if name and name.strip()]
+    names = [name.strip() for name in addressees if name and name.strip()]
+    others = [re.compile(rf"(?i)\s*{re.escape(name)}\s*[:,]") for name in names]
+    # A sender banner names a bot of the swarm (``[Codex]``); an envelope header opens with
+    # ``[A2A``. Any other bracketed line -- a log timestamp, a checklist box -- is content.
+    banner = re.compile(r"(?i)\[(?:A2A\b|(?:%s)\])" % "|".join(
+        re.escape(name) for name in [alias, *names]))
     pos = 0
     for line in masked.splitlines(keepends=True):
         stripped = line.strip()
         if stripped:
             if target.match(line):
                 return pos + len(line) - len(line.lstrip())
-            framing = (stripped.startswith(("[", ">"))
+            # A line of quoted code starts with the mask and is never framing; code quoted
+            # inside a framing line (``Antigravity: fix `foo` ``) leaves it framing.
+            framing = (stripped.startswith(">")
+                       or banner.match(stripped) is not None
                        or _HANDLES_ONLY.fullmatch(stripped) is not None
                        or any(other.match(line) for other in others))
-            if not framing or _CODE_MASK in stripped:
+            if not framing:
                 return None
         pos += len(line)
     return None

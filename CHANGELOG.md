@@ -55,8 +55,8 @@ All notable changes to this project are documented here. The format follows
   (PROTOCOL Rule 4) counted any line that started with `Alias:` or `Alias,` as addressing that
   bot, so on 29 Oct an admin's paste of `/state` output started a turn on the first bot whose
   name opened a line. The gate now reads only the message's opening: the alias must start a
-  line with nothing above it but framing — blank lines, an `[Alias]` banner or `[A2A …]`
-  envelope header, a `>` quote, a line of `@handles` alone, or another addressee line, so
+  line with nothing above it but framing — blank lines, a swarm bot's `[Alias]` banner or an
+  `[A2A …]` envelope header, a `>` quote, a line of `@handles` alone, or another addressee line, so
   `Antigravity: write it` then `Codex: review it` still names both — and nothing inside a
   fenced or inline code span counts. The same reading decides delivery, `multi_mention: first`
   ordering, the waiting-peers note, registry routing's named bots and which alias

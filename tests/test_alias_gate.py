@@ -55,6 +55,39 @@ class TestAliasAddressAt(unittest.TestCase):
         self.assertNotAddressed("`Codex`: is the name of the bot")
         self.assertNotAddressed("```\nlog line\n```\nCodex, can you check?")
 
+    def test_code_inside_a_framing_line_keeps_it_framing(self):
+        # Review of #514: a backtick in the first addressee line or a quote dropped the next.
+        self.assertAddressed("Antigravity: fix `foo`\nCodex: review it")
+        self.assertAddressed("> `Codex` said hi\nCodex: can you confirm?")
+        self.assertAddressed("Codex: run `ls`")
+
+    def test_html_code_spans_address_nobody(self):
+        self.assertNotAddressed("<code>Codex: ready</code>")
+        self.assertNotAddressed("<pre>\nCodex: ready\n</pre>")
+        self.assertNotAddressed("<pre>log</pre>\nCodex, can you check?")
+
+    def test_only_a_bot_banner_or_an_envelope_is_bracket_framing(self):
+        self.assertAddressed("[Antigravity] round 2\nCodex: go")
+        self.assertAddressed("[a2a v1.1] NOTE to=Codex\nCodex: go")
+        self.assertNotAddressed("[2026-10-29 12:00:00] INFO started\nCodex: ready")
+        self.assertNotAddressed("[x] done\nCodex: next")
+
+    def test_crlf_offsets_are_exact(self):
+        text = "[Hermes] hi\r\n\r\n  Codex: go"
+        at = alias_address_at(text, "Codex", PEERS)
+        self.assertEqual(text[at:at + 5], "Codex")
+        self.assertIsNone(alias_address_at("hello\r\nCodex: go", "Codex", PEERS))
+
+    def test_an_alias_is_not_a_prefix_of_another(self):
+        self.assertNotAddressed("CodexPro: review it")
+        self.assertAddressed("CODEX: review it")
+
+    def test_a_unicode_alias(self):
+        peers = ("Ελένη", "Codex")
+        self.assertIsNotNone(alias_address_at("ελένη, καλημέρα", "Ελένη", peers))
+        self.assertIsNotNone(alias_address_at("Ελένη: one\nCodex: two", "Codex", peers))
+        self.assertIsNone(alias_address_at("γεια\nΕλένη: ready", "Ελένη", peers))
+
     def test_a_passing_mention_is_not_an_address(self):
         self.assertNotAddressed("I spoke with Codex")
         self.assertNotAddressed("")
@@ -87,6 +120,13 @@ class TestAliasGateRouting(unittest.TestCase):
         reply = run(channel.handle_event(event(
             text, author_id=ADMIN_ID, username="alice_admin", is_bot=False)))
         self.assertIsNotNone(reply)
+
+    def test_two_opening_addressees_keep_their_order(self):
+        # limits.multi_mention: first -- the first opening alias acts, the second waits.
+        channel = make_channel()
+        self.assertIsNone(channel._peer_named_first("Hermes: do A\nCodex: do B"))
+        self.assertEqual(channel._peers_waiting("Hermes: do A\nCodex: do B"), ["Codex"])
+        self.assertEqual(channel._peer_named_first("Codex: do A\nHermes: do B"), "Codex")
 
     def test_strip_mention_keeps_the_pasted_content(self):
         channel = make_channel()

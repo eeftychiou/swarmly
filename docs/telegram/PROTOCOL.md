@@ -95,8 +95,9 @@ machinery needs usernames. Send both: `Codex, …` in the body (so the transport
 fires) *and* the mention entity (so Telegram delivers).
 
 The alias gate reads only the message's **opening** (`#479`): `Codex, …` or `Codex: …` must
-start a line with nothing above it but framing — blank lines, an `[Alias]` banner or
-`[A2A …]` envelope header, a `>` quote, a line of `@handles` alone, or another addressee line
+start a line with nothing above it but framing — blank lines, a swarm bot's `[Alias]`
+banner or an `[A2A …]` envelope header (any other bracketed line, such as a log timestamp,
+is content), a `>` quote, a line of `@handles` alone, or another addressee line
 (so `Antigravity: write it` then `Codex: review it` names both). The first line of prose, or
 of quoted code, ends the opening: a paste whose lines start with a bot's name
 (`here is the output` then `Reasonix: …`) addresses nobody, and nothing inside a fenced or
