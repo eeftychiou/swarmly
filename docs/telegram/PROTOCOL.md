@@ -94,6 +94,15 @@ routes to the author of the message being replied to, regardless of body text.
 machinery needs usernames. Send both: `Codex, …` in the body (so the transport's alias gate
 fires) *and* the mention entity (so Telegram delivers).
 
+The alias gate reads only the message's **opening** (`#479`): `Codex, …` or `Codex: …` must
+start a line with nothing above it but framing — blank lines, a swarm bot's `[Alias]`
+banner or an `[A2A …]` envelope header (any other bracketed line, such as a log timestamp,
+is content), a `>` quote, a line of `@handles` alone, or another addressee line
+(so `Antigravity: write it` then `Codex: review it` names both). The first line of prose, or
+of quoted code, ends the opening: a paste whose lines start with a bot's name
+(`here is the output` then `Reasonix: …`) addresses nobody, and nothing inside a fenced or
+inline code span ever counts. `@Codex` and `@<username>` count anywhere in the message.
+
 **Rule 4a (a private chat is nobody else's).** The admin's private chat with a bot is not a
 discussion: no peer sees a reply there, so a hand-off written there used to be lost (27 Oct:
 `@DeepSeek_dd_bot please take #424`, answered in the private chat, never reached DeepSeek).

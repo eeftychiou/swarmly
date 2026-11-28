@@ -51,6 +51,19 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **Pasted output no longer starts a turn on the bot its lines name** (`#479`). The alias gate
+  (PROTOCOL Rule 4) counted any line that started with `Alias:` or `Alias,` as addressing that
+  bot, so on 29 Oct an admin's paste of `/state` output started a turn on the first bot whose
+  name opened a line. The gate now reads only the message's opening: the alias must start a
+  line with nothing above it but framing — blank lines, a swarm bot's `[Alias]` banner or an
+  `[A2A …]` envelope header, a `>` quote, a line of `@handles` alone, or another addressee line, so
+  `Antigravity: write it` then `Codex: review it` still names both — and nothing inside a
+  fenced or inline code span counts. The same reading decides delivery, `multi_mention: first`
+  ordering, the waiting-peers note, registry routing's named bots and which alias
+  `strip_mention` removes, so a paste's labels stay in the prompt. `@alias` and `@username`
+  still count anywhere. What still routes: a paste whose *first* line is a bare `Codex:`.
+  `docs/telegram/PROTOCOL.md` Rule 4 and `docs/telegram-channel.md` describe it.
+
 - **The dashboard's first view is the open topics, and says so** (`#512`). The default view hid
   closed records and topics whose every item was at phase `done`, but it read the phase only: a
   topic whose issue and PR were both closed or merged on GitHub, with the phase never moved past
