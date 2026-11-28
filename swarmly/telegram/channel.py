@@ -169,6 +169,50 @@ def _ref_state(state: Optional[str]) -> Optional[str]:
 #: addresses nobody.
 _CODE_SPAN = re.compile(r"(?is)<pre\b.*?</pre>|<code\b.*?</code>|```.*?```|`[^`\n]*`")
 
+#: Stands in for each character of quoted code while the alias gate reads a message (#479).
+_CODE_MASK = "\ue000"
+
+#: A line of handles and nothing else (``@CodexBot @ReasonixBot:``): framing, not prose. A
+#: handle followed by a question (``@HermesBot what does this mean?``) is prose, so a paste
+#: below it addresses nobody else (#479).
+_HANDLES_ONLY = re.compile(r"(?:@\w+\s*[:,]?\s*)+")
+
+
+def alias_address_at(text: str, alias: str, addressees: Iterable[str] = ()) -> Optional[int]:
+    """Where *text* addresses *alias* by name alone (``Codex, …`` / ``Codex: …``), else None.
+
+    The alias gate (PROTOCOL Rule 4) reads only the **opening** of a message (#479): the
+    alias must start a line with nothing but framing above it -- blank lines, a ``[Alias]``
+    banner or ``[A2A …]`` envelope header, a ``>`` quote, a line of ``@handles`` and nothing
+    else, or another addressee line (an alias in *addressees* opening its line, so
+    ``Codex: one`` then ``Antigravity: two`` still names both). The first line of prose or
+    quoted code ends the opening, so a pasted transcript or command output whose lines start
+    with a bot's name (``here is the output`` then ``Reasonix: …``, 29 Oct) addresses nobody,
+    and nothing inside a fenced or inline code span ever counts. ``@alias`` and ``@username``
+    are read elsewhere and still count anywhere in the message.
+    """
+    alias = (alias or "").strip()
+    if not text or not alias:
+        return None
+    masked = _CODE_SPAN.sub(lambda m: re.sub(r"[^\n]", _CODE_MASK, m.group(0)), text)
+    target = re.compile(rf"(?i)\s*{re.escape(alias)}\s*[:,]")
+    others = [re.compile(rf"(?i)\s*{re.escape(name.strip())}\s*[:,]")
+              for name in addressees if name and name.strip()]
+    pos = 0
+    for line in masked.splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped:
+            if target.match(line):
+                return pos + len(line) - len(line.lstrip())
+            framing = (stripped.startswith(("[", ">"))
+                       or _HANDLES_ONLY.fullmatch(stripped) is not None
+                       or any(other.match(line) for other in others))
+            if not framing or _CODE_MASK in stripped:
+                return None
+        pos += len(line)
+    return None
+
+
 #: The handle in ``/owed close @Name`` is the command's *argument* -- it names the debtor the
 #: close is scoped to -- so writing it addresses nobody, quoted in code or not (#391).
 _OWED_DEBTOR = re.compile(r"(?i)(?<![\w/])/owed(?:@\w+)?\s+close\s+(@\w+)")
@@ -1075,9 +1119,9 @@ class AgentChannel:
         if alias and re.search(rf"(?i)@{re.escape(alias)}\b", text):
             return True
 
-        # 3. Direct addressing at start of line or message: 'Antigravity, ...' or 'Hermes: ...'
-        # Must not be preceded by '[' (e.g. sender banner like [Codex])
-        if alias and re.search(rf"(?i)(?:^|[\r\n]+)\s*{re.escape(alias)}\s*[:,]", text):
+        # 3. Direct addressing in the message's opening: 'Antigravity, ...' or 'Hermes: ...'
+        # -- never after a line of prose or inside quoted code (#479, alias_address_at).
+        if alias and self._alias_address_at(text, alias) is not None:
             return True
 
         # 4. Swarm broadcast mentions (@all, @everyone, @agents, @swarm)
@@ -1231,19 +1275,28 @@ class AgentChannel:
                 return True
             if peer_alias and re.search(rf"(?i)@{re.escape(peer_alias)}\b", text):
                 return True
-            if peer_alias and re.search(rf"(?i)(?:^|[\r\n]+)\s*{re.escape(peer_alias)}\s*[:,]", text):
+            if peer_alias and self._alias_address_at(text, peer_alias) is not None:
                 return True
         return False
 
+    def _alias_address_at(self, text: str, alias: str) -> Optional[int]:
+        """Where *text* addresses *alias* by name in its opening (#479); every bot of the
+        swarm, this one and its peers, counts as an addressee line above it."""
+        addressees = [self.config.identity.alias, *(self.config.peers or {}).keys()]
+        return alias_address_at(text, alias, addressees)
+
     def _first_mention_at(self, text: str, username: str, alias: str) -> Optional[int]:
-        """Where *text* first names a bot, by @username, @alias or a leading "Alias:"."""
+        """Where *text* first names a bot, by @username, @alias or an opening "Alias:" (#479)."""
         patterns = []
         if username:
             patterns.append(rf"(?i)@{re.escape(username)}\b")
         if alias:
             patterns.append(rf"(?i)@{re.escape(alias)}\b")
-            patterns.append(rf"(?i)(?:^|[\r\n]+)\s*{re.escape(alias)}\s*[:,]")
         found = [m.start() for pat in patterns for m in [re.search(pat, text)] if m]
+        if alias:
+            at = self._alias_address_at(text, alias)
+            if at is not None:
+                found.append(at)
         return min(found) if found else None
 
     def _named_bots(self, text: str) -> Tuple[Optional[int], List[Tuple[int, str]]]:
@@ -1330,10 +1383,14 @@ class AgentChannel:
         out = text or ""
         username = self.config.identity.name.lstrip("@")
         alias = self.config.identity.alias.strip()
+        # Only the alias that addresses this bot is the address; the same name further down,
+        # in a paste or a code block, is the message's content (#479).
+        at = self._alias_address_at(out, alias) if alias else None
+        if at is not None:
+            out = out[:at] + re.sub(rf"(?i)^{re.escape(alias)}\s*[:,]", " ", out[at:], count=1)
         patterns = [
             rf"(?i)@{re.escape(username)}\b",
             rf"(?i)@{re.escape(alias)}\b",
-            rf"(?i)(?:^|[\r\n]+)\s*{re.escape(alias)}\s*[:,]?",
         ]
         for pat in patterns:
             out = re.sub(pat, " ", out)

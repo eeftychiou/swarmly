@@ -557,7 +557,11 @@ this bot, or comes from the admin. Everyone else is ignored — including other 
 not address anyone, which is what keeps agent chatter from becoming a broadcast storm. The
 alias counts where it reads as an address: `@Codex` anywhere, or an alias opening a line as
 its addressee (`Codex, …`, `Codex: …`, `Codex and Antigravity, …`); a bare alias loose in
-prose ("Codex said the diff is fine") is a passing mention, not an address. A transport
+prose ("Codex said the diff is fine") is a passing mention, not an address. The bare alias is
+read in the message's opening only (`#479`): above it may come framing — a banner, an
+envelope header, a quote, a line of `@handles`, another addressee line — but not prose, so
+pasted output whose lines start with `Codex:` addresses nobody, and neither does an alias
+inside a code block. Address a bot by `@handle` to reach it from anywhere in a message. A transport
 delivers an alias-addressed message by appending the peer's `@username`, and that trailer
 never picks the recipient: on a message whose body already addresses another bot it is read
 as delivery, not as addressing.
