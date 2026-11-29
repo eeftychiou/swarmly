@@ -53,6 +53,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **The release build runs the suite across workers** (28 Nov). `publish.yml` ran the suite
+  one process at a time under a 10-minute limit, which a slow runner now overruns, so the
+  v0.13.0 build was cancelled before it uploaded anything. It runs `pytest -n auto` under a
+  30-minute limit, and the `unittest` CI job's limit is 30 minutes too: that job runs the suite
+  twice, and slow runners had cut its second pass off at 98% with every test passing.
+
 - **`audit-public` prints its whole report on a Windows console** (28 Nov). A legacy console
   (cp1252) cannot encode the `→` in an excerpt, so the report stopped halfway with a
   `UnicodeEncodeError` and exit 2. The command now replaces what the console cannot show, as
