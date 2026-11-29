@@ -44,6 +44,7 @@ import dataclasses
 import json
 import logging
 import os
+import re
 import shlex
 import shutil
 import tempfile
@@ -97,6 +98,18 @@ def rules_file(alias: str, rules: str) -> Path:
     if not path.is_file():
         path.write_text(rules, encoding="utf-8")
     return path
+
+
+#: A failure that only a new sign-in fixes: retrying the turn cannot help.
+_LOGIN_GONE = re.compile(r"(?i)failed to authenticate|oauth (?:session|token) (?:expired|"
+                         r"revoked)|not logged in|invalid api key|please run /login")
+
+
+def _with_login_hint(reason: str) -> str:
+    """``reason``, plus what fixes it when only a new sign-in can."""
+    if _LOGIN_GONE.search(reason):
+        return reason + " (sign Claude Code in again on this machine: `claude auth login`)"
+    return reason
 
 
 def parse_claude_json(out: str) -> Optional[dict]:
@@ -214,6 +227,17 @@ class ClaudeAdapter(SubprocessAdapter):
         env.setdefault("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1")
         return env
 
+    def failure_summary(self, out: str, err: str, returncode: int) -> str:
+        """Why a run that exited non-zero failed: the result object's own ``result`` text, not
+        the whole object. An expired login printed the full JSON (usage, subagent stats) into
+        the topic as the failure line; the one sentence that matters was inside it."""
+        line = super().failure_summary(out, err, returncode)
+        if not line.lstrip().startswith("{"):
+            return _with_login_hint(line)               # stderr's own line, as before
+        data = parse_claude_json(out if out.strip() else err)
+        reason = str((data or {}).get("result") or "").strip()
+        return _with_login_hint(reason.splitlines()[0]) if reason else line
+
     def parse_output(self, out: str, duration: float) -> AdapterReply:
         data = parse_claude_json(out)
         if data is None:
@@ -234,7 +258,7 @@ class ClaudeAdapter(SubprocessAdapter):
             meta["model"] = model                         # the online notice names it
         result = str(data.get("result") or "").strip()
         if data.get("is_error") or data.get("subtype") not in (None, "success"):
-            reason = result or str(data.get("subtype") or "error")
+            reason = _with_login_hint(result or str(data.get("subtype") or "error"))
             return AdapterReply(ok=False, error=f"{self.alias} failed: {reason}",
                                 duration_seconds=duration, meta=meta)
         if not result:

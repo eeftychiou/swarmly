@@ -96,6 +96,26 @@ class TestClaudeAdapter(unittest.TestCase):
         self.assertFalse(reply.ok)
         self.assertIn("Credit balance is too low", reply.error)
 
+    def test_an_expired_login_says_why_not_the_whole_json(self):
+        """Live, 29 Nov: a run that exited 1 with an expired login posted its full result
+        object (usage, subagent stats) as the failure line."""
+        out = result_json("Failed to authenticate: OAuth session expired and could not be "
+                          "refreshed", is_error=True)
+        runner = ScriptedRunner(FakeProcess(out, returncode=1))
+        adapter = ClaudeAdapter("Claude", ClaudeAdapter.default_settings(), runner=runner)
+        reply = asyncio.run(adapter.respond(message()))
+        self.assertFalse(reply.ok)
+        self.assertEqual(reply.error, "Claude failed: Failed to authenticate: OAuth session "
+                                      "expired and could not be refreshed (sign Claude Code "
+                                      "in again on this machine: `claude auth login`)")
+        self.assertNotIn("{", reply.error)
+
+    def test_a_non_zero_exit_without_json_keeps_the_last_line(self):
+        runner = ScriptedRunner(FakeProcess(b"", b"boom\nsegfault", returncode=2))
+        adapter = ClaudeAdapter("Claude", ClaudeAdapter.default_settings(), runner=runner)
+        reply = asyncio.run(adapter.respond(message()))
+        self.assertEqual(reply.error, "Claude failed: segfault")
+
     def test_max_turns_subtype_is_a_failure(self):
         runner = ScriptedRunner(FakeProcess(result_json("", subtype="error_max_turns")))
         adapter = ClaudeAdapter("Claude", ClaudeAdapter.default_settings(), runner=runner)

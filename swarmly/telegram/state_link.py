@@ -340,11 +340,11 @@ class StateLink:
         return said
 
     # -- links and work items (phase 5) -------------------------------------------------------
-    def _ops(self) -> Any:
+    def _ops(self, thread_id: Optional[int] = None) -> Any:
         from swarmly.telegram.registry_ops import RegistryOps
         return RegistryOps(self.store, home=int(self.channel.config.identity.home_channel_id
                                                 or 0),
-                           repo=self.registry._repo(), clock=self.clock)
+                           repo=self.registry._repo(thread_id), clock=self.clock)
 
     def note_reply(self, chat_id: int, thread_id: Optional[int], text: str,
                    named: Optional[list] = None) -> None:
@@ -426,7 +426,7 @@ class StateLink:
         async def record() -> None:
             try:
                 async with self.topic_lock:
-                    ops = self._ops()
+                    ops = self._ops(thread_id)
                     await store.refresh()
                     topic = ops.topic(thread_id, name)
                     done = ops.apply(topic, lines, by)
@@ -503,8 +503,10 @@ class StateLink:
 
     def topic_for_refs(self, refs: list, repo: Optional[str] = None) -> Optional[tuple]:
         """The open topic whose explicit links name one of ``refs`` (``#12``) in ``repo``
-        (default: this swarm's project repo); legacy guesses do not count. A work item first,
-        then a tracking link, then a reference; within each, the link added most recently
+        (default: the one repo this swarm's projects share; with several, a number is matched
+        in any of them, and one that two repos' links both name routes nothing, #518); legacy
+        guesses do not count. A work item first, then a tracking link, then a reference;
+        within each, the link added most recently
         (the admin's ``/topic #N`` re-adds it), then the newer topic. Matched on the link's URL,
         not its title (a titled link keeps routing, and #40 in another repo is not this repo's
         #40). A topic deleted here, or found closed, is never the answer."""
@@ -516,6 +518,7 @@ class StateLink:
         gone = self._gone | self._closed
         rank = {"work": 0, "tracking": 1, "reference": 2}
         best = None
+        matched: Set[str] = set()
         for topic_id, data in self._topic_records():
             if data.get("status") == "closed" or int(topic_id) in gone:
                 continue
@@ -524,16 +527,17 @@ class StateLink:
                     continue
                 found = re.match(r"https://github\.com/([^/]+/[^/]+)/(?:issues|pull)/(\d+)",
                                  str(link.get("ref") or ""))
-                if not found or found.group(1).lower() != repo:
+                if not found or (repo and found.group(1).lower() != repo):
                     continue
                 if found.group(2) in wanted and link.get("status") != "closed":
+                    matched.add(found.group(1).lower())
                     score = rank.get(link.get("role"), 3)
                     recent = (str(link.get("added_at") or ""), int(topic_id))
                     if best is None or score < best[0] or \
                             (score == best[0] and recent > best[1]):
                         best = (score, recent, topic_id)
-        if best is None:
-            return None
+        if best is None or len(matched) > 1:
+            return None                                # none, or two repos' #N: no guess
         return int(self.channel.config.identity.home_channel_id or 0), int(best[2])
 
     def topic_gone(self, thread_id: int, *, deleted: bool) -> None:
@@ -567,7 +571,7 @@ class StateLink:
                     topic.history.append(Change(at=stamp, field="status", old="open",
                                                 to="closed", by="transport"))
                     topic.status, topic.closed_at = "closed", stamp
-                    if await self._ops().save(thread_id, topic):
+                    if await self._ops(thread_id).save(thread_id, topic):
                         logger.info("registry: topic %s is gone; its record is closed",
                                     thread_id)
             except Exception:                          # noqa: BLE001 - shadow: never fatal
@@ -598,7 +602,7 @@ class StateLink:
             from swarmly.state.records import now_iso
             try:
                 async with self.topic_lock:
-                    ops = self._ops()
+                    ops = self._ops(thread_id)
                     await store.refresh()
                     topic = ops.topic(thread_id, name)
                     done = ops.apply(topic, lines, by)
@@ -793,7 +797,7 @@ class StateLink:
 
     async def _registry_change(self, event: Any, command: str, args: list, store: Any) -> str:
         await store.refresh()
-        ops = self._ops()
+        ops = self._ops(event.thread_id)
         topic = ops.topic(event.thread_id,
                           self.channel.topics.name(event.chat_id, event.thread_id) or "")
         by = f"admin:{event.author_id}" if event.author_id is not None else "admin"
@@ -837,7 +841,7 @@ class StateLink:
         if not store.holds_lease():
             return "only the coordinator (the lease holder) writes topic records"
         async with self.topic_lock:
-            ops = self._ops()
+            ops = self._ops(thread_id)
             await store.refresh()
             topic = ops.topic(thread_id, self.channel.topics.name(chat_id, thread_id) or "")
             if bool(topic.keep) == bool(keep):

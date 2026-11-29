@@ -9,6 +9,7 @@ links yet: phase 5 records them, a later flag lets GitHub notices follow them.
 from __future__ import annotations
 
 import logging
+import re
 from typing import TYPE_CHECKING, Any, List, Optional
 
 from swarmly.state import keys as K
@@ -20,6 +21,8 @@ if TYPE_CHECKING:  # pragma: no cover
     from swarmly.state.store import StateStore
 
 logger = logging.getLogger("swarmly.telegram.registry")
+
+_GH_REPO = re.compile(r"^https://github\.com/([^/\s]+/[^/\s]+)/(?:issues|pull)/\d+")
 
 #: A new work item starts here unless a PHASE line says otherwise.
 DEFAULT_PHASE = "development"
@@ -51,7 +54,7 @@ class RegistryOps:
         token = str(ref or "").strip()
         if token.upper().startswith("L") and token[1:].isdigit():
             return topic.link(token.upper())
-        parsed = parse_ref(token, repo=self.repo)
+        parsed = parse_ref(token, repo=self.repo_for(topic))
         for link in topic.links:
             if parsed is not None and (link.ref == parsed.ref or
                                        (parsed.title and link.title == parsed.title
@@ -60,6 +63,19 @@ class RegistryOps:
             if parsed is None and link.title and link.title == token:
                 return link                             # a title only when it is no ref
         return None
+
+    def repo_for(self, topic: Topic) -> Optional[str]:
+        """The repo a bare ``#N`` means in ``topic``: the one this swarm resolved for it (its
+        project, or the only repo configured), else the one repo the topic's own GitHub links
+        are all in, else None -- a bare number is then not guessed into some repo (#518)."""
+        if self.repo:
+            return self.repo
+        repos = {}
+        for link in topic.links:
+            found = _GH_REPO.match(str(link.ref or "")) if link.provider == "github" else None
+            if found:
+                repos.setdefault(found.group(1).lower(), found.group(1))
+        return next(iter(repos.values())) if len(repos) == 1 else None
 
     # -- changes ---------------------------------------------------------------------------
     def apply(self, topic: Topic, lines: List[object], by: str) -> List[str]:
@@ -81,8 +97,11 @@ class RegistryOps:
         return now_iso(self.clock)
 
     def _link(self, topic: Topic, line: LinkLine, by: str) -> str:
-        parsed = parse_ref(line.ref, repo=self.repo)
+        parsed = parse_ref(line.ref, repo=self.repo_for(topic))
         if parsed is None:
+            if line.ref.lstrip().startswith("#"):
+                raise ValueError(f"{line.ref} names no repository here: write "
+                                 f"owner/name{line.ref.strip()} or the full URL")
             raise ValueError(f"{line.ref} is not a reference this swarm knows")
         existing = self.find(topic, line.ref)
         stamp = self._stamp()

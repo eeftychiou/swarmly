@@ -6,6 +6,23 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-11-29
+
+### Fixed
+
+- **A bare `#N` is no longer guessed into the first project's repo** (`#518`). A swarm with two
+  projects resolved every bare `#10` in a topic's `LINK:` lines and `/link` to whichever project
+  was listed first. In the 29 Nov showcase run the dashboard linked the showcase repo's PR #10,
+  issue #3 and PR #11 to unrelated October issues in this repo. A bare number now resolves to the
+  project the topic is bound to, else to the one repo the topic's own GitHub links are all in,
+  else to the only repo configured. With none of those it is refused, saying to write
+  `owner/name#N` or the full URL. Routing a bare `#N` to its topic follows the same rule: with
+  several repos a number is matched in any of them, and one that two repos' links both name
+  routes nothing.
+- **An expired Claude Code login says so in one line** instead of posting the whole result object
+  (usage, subagent stats) as the failure. A run that exits non-zero now reports the result's own
+  text, and a sign-in failure adds `claude auth login` as the fix.
+
 ## [0.13.0] - 2026-11-28
 
 ### Added
@@ -1033,7 +1050,8 @@ First public release.
   GitHub as the durable plane.
 - Roles: coordinator, developer, reviewer, QA tester, researcher, or your own.
 
-[Unreleased]: https://github.com/eeftychiou/swarmly/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/eeftychiou/swarmly/compare/v0.13.1...HEAD
+[0.13.1]: https://github.com/eeftychiou/swarmly/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/eeftychiou/swarmly/compare/v0.12.1...v0.13.0
 [0.12.1]: https://github.com/eeftychiou/swarmly/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/eeftychiou/swarmly/compare/v0.11.0...v0.12.0

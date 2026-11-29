@@ -104,12 +104,24 @@ class RegistryShadow:
     def _home(self) -> int:
         return int(self.channel.config.identity.home_channel_id or 0)
 
-    def _repo(self) -> Optional[str]:
-        for project in (getattr(self.channel.config, "projects", None) or {}).values():
+    def _repo(self, thread_id: Optional[int] = None) -> Optional[str]:
+        """The repo a bare ``#N`` means: the project the topic is bound to, else the one repo
+        every configured project shares, else None (#518). With two projects and an unbound
+        topic, the first project's repo was a guess, and the dashboard linked another repo's
+        PR #10 to this repo's unrelated issue #10."""
+        if thread_id is not None:
+            router = getattr(self.channel, "router", None)
+            project = router.project_for(self._home(), thread_id) if router is not None \
+                else None
             repo = getattr(project, "repo", None)
             if repo:
                 return str(repo)
-        return None
+        repos: Dict[str, str] = {}
+        for project in (getattr(self.channel.config, "projects", None) or {}).values():
+            repo = getattr(project, "repo", None)
+            if repo:
+                repos.setdefault(str(repo).lower(), str(repo))
+        return next(iter(repos.values())) if len(repos) == 1 else None
 
     def _topics(self) -> List[tuple]:
         """(thread id, name, context id, last seen) of the forum topics this bot knows."""
