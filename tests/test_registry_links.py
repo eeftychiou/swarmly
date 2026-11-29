@@ -240,6 +240,49 @@ class RoutingAndGitHubTests(unittest.TestCase):
         self.assertEqual(link.topic_for_refs(["#13"]), (-100, 88), "a titled link routes")
         self.assertIsNone(link.topic_for_refs(["#41"]), "another repo's #41 is not ours")
 
+    def test_two_repos_never_guess_a_bare_number_518(self):
+        """#518: with two projects, a bare #N in an unbound topic went to the first project's
+        repo, and the dashboard linked showcase PR #10 to swarmly's unrelated #10."""
+        from swarmly.telegram.config import ProjectSettings
+        from swarmly.telegram.projects import ProjectRouter
+        link = LinkFlowTests().link()
+        projects = {"swarmly": ProjectSettings("swarmly", "o/r", ".", []),
+                    "show": ProjectSettings("show", "x/show", ".", [(None, 77)])}
+        link.channel.config.projects = projects
+        link.channel.router = ProjectRouter(list(projects.values()), -100)
+
+        def command(text, thread):
+            return asyncio.run(link.registry_command(SimpleNamespace(
+                text=text, author_id=1, author_is_bot=False, chat_id=-100, thread_id=thread)))
+
+        def refs(thread):
+            data = link.store.read(f"topic/{thread}") or {}
+            return [item["ref"] for item in data.get("links") or []]
+
+        reply = command("/link #10 as work", 55)
+        self.assertIn("names no repository", reply)
+        self.assertEqual(refs(55), [], "an unbound topic does not guess the first repo")
+        command("/link https://github.com/x/show/pull/10 as work", 55)
+        command("/link #11 as work", 55)
+        self.assertEqual(refs(55), ["https://github.com/x/show/pull/10",
+                                    "https://github.com/x/show/issues/11"],
+                         "the topic's own links name its repo")
+        command("/link #3 as work", 77)
+        self.assertEqual(refs(77), ["https://github.com/x/show/issues/3"],
+                         "a bound topic uses its project's repo")
+        self.assertEqual(link.topic_for_refs(["#11"]), (-100, 55))
+        command("/link o/r#11 as work", 66)
+        self.assertIsNone(link.topic_for_refs(["#11"]), "two repos' #11: no guess")
+        self.assertEqual(link.topic_for_refs(["#11"], repo="x/show"), (-100, 55))
+
+    def test_one_repo_still_resolves_a_bare_number(self):
+        link = LinkFlowTests().link()
+        asyncio.run(link.registry_command(SimpleNamespace(
+            text="/link #12 as work", author_id=1, author_is_bot=False, chat_id=-100,
+            thread_id=55)))
+        data = link.store.read("topic/55")
+        self.assertEqual(data["links"][0]["ref"], "https://github.com/o/r/issues/12")
+
     def test_the_coordinator_gets_the_registry_note_and_no_one_else(self):
         link = self.link_with_topics()
         note = link.registry_note(-100, 66)
