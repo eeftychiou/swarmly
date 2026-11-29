@@ -942,6 +942,13 @@ def _audit_public(config: AgentConfig, args) -> int:
     """
     from swarmly.telegram import audit as audit_mod
     from swarmly.telegram.redact import Redactor
+    # A legacy console (Windows cp1252) cannot encode an excerpt's "→" or a non-Latin name:
+    # the report must still print in full, never stop at exit 2 halfway through.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):  # pragma: no cover - non-reconfigurable stream
+            pass
     redactor = Redactor.from_config(config)
     needles = audit_mod.needles_from(config)
     report = audit_mod.audit(args.repo, needles, clone=args.clone, github=not args.no_github,

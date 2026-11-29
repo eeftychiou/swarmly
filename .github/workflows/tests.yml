@@ -17,7 +17,10 @@ jobs:
   unittest:
     name: unittest (${{ matrix.os }}, py${{ matrix.python }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    # The ubuntu py3.11 job runs the suite twice (coverage, then the env-scrub guard). On a
+    # slow runner each pass takes over 6 minutes (28 Nov: 6.4 + 6.3, against 2.7 + 2.3 on
+    # 3 Nov), so 15 minutes cut the guard pass off at 98% while every test was passing.
+    timeout-minutes: 30
     # The identifier list (tests/hygiene_digests.txt) never ships: the hygiene scan runs where
     # a maintainer keeps it, and skips in CI.
     defaults:

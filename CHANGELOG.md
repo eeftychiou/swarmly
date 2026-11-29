@@ -53,6 +53,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **`audit-public` prints its whole report on a Windows console** (28 Nov). A legacy console
+  (cp1252) cannot encode the `→` in an excerpt, so the report stopped halfway with a
+  `UnicodeEncodeError` and exit 2. The command now replaces what the console cannot show, as
+  `check` already did.
+
 - **Pasted output no longer starts a turn on the bot its lines name** (`#479`). The alias gate
   (PROTOCOL Rule 4) counted any line that started with `Alias:` or `Alias,` as addressing that
   bot, so on 29 Oct an admin's paste of `/state` output started a turn on the first bot whose
