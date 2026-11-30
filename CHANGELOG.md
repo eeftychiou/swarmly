@@ -6,6 +6,27 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.13.2] - 2026-11-30
+
+### Fixed
+
+- **The swarm stops talking once the work is merged** (`#520`). In the 29 Nov showcase run the
+  game was merged at 20:26Z, and every one of the 50 turns after that was the bots reminding
+  each other about merged work, until the admin stopped them. Four fixes:
+  - **A `WAIT` row records its repo.** With two projects a bare `#15` named no repo, so the
+    check that closes rows for merged PRs skipped all 86 of them. The item may now be written
+    `owner/name#15`; a bare `#15` is read in the topic's project, then the topic's registry
+    links, then the only repo configured, and refused with a hint when none of those applies.
+    The owed check also falls back to the topic's registry links for older rows.
+  - **A newer head supersedes an older one.** A `WAIT` on a new head for the same kind, item
+    and topic closes the rows on older heads. PR #15 had six merge rows, one per push, each
+    with its own reminder timer.
+  - **The "finished the turn without a reply" fallback is a notice.** It starts with `⚠️`, and a
+    peer also recognises the old wording, so it no longer starts a "reply to this bot" turn.
+  - **Reminders count toward the loop brake.** A turn an owed-row reminder or wake starts adds
+    to `limits.max_peer_turns_per_topic`, and a reply that says there is nothing to do ("not
+    acting — #5 is merged, this row is stale") no longer resets the count.
+
 ## [0.13.1] - 2026-11-29
 
 ### Fixed
@@ -1050,7 +1071,8 @@ First public release.
   GitHub as the durable plane.
 - Roles: coordinator, developer, reviewer, QA tester, researcher, or your own.
 
-[Unreleased]: https://github.com/eeftychiou/swarmly/compare/v0.13.1...HEAD
+[Unreleased]: https://github.com/eeftychiou/swarmly/compare/v0.13.2...HEAD
+[0.13.2]: https://github.com/eeftychiou/swarmly/compare/v0.13.1...v0.13.2
 [0.13.1]: https://github.com/eeftychiou/swarmly/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/eeftychiou/swarmly/compare/v0.12.1...v0.13.0
 [0.12.1]: https://github.com/eeftychiou/swarmly/compare/v0.12.0...v0.12.1

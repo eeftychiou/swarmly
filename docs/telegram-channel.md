@@ -1744,6 +1744,21 @@ the transport reads. Arming a `WAKE` still works on this release; retiring it, t
 watchdog and the separate hand-off reminders is the rest of #165, once the rows are what the
 swarm actually relies on.
 
+**A row knows its repo (#520).** A bot whose projects name more than one repo cannot read a
+bare `#15`: the row is only closed when GitHub shows the PR merged, and that needs the repo.
+The item may be written `owner/name#15` (`WAIT merge eeftychiou/swarmly-showcase#15 head
+4c3df7e from Reasonix`); a bare `#15` is read in the topic's project, else in the one repo the
+topic's registry links put it in, else in the only repo configured. With none of those it is
+refused ("names no repository here … write it as owner/name#15"), because a row nothing can
+place is a row nothing can close: in the 29 Nov showcase run 86 such rows kept reminding
+after the work was merged. The repo is recorded on the row (`opened_by … repo=owner/name`).
+**A newer head supersedes an older one:** a `WAIT` on head B for the same kind, item and topic
+closes the rows on head A ("superseded by head B"), since nobody merges or reviews a head that
+was pushed over. And **reminders count toward the loop brake**: a turn an owed-row reminder or
+wake starts adds to `limits.max_peer_turns_per_topic` like a peer's message, and a reply that
+says there is nothing to do ("not acting — #5 is merged, this row is stale") is not progress,
+so it does not reset the count.
+
 **Self-wake timers (issue #81) — retired (#165, finished in #215).** A `WAKE` line no longer
 arms anything, and nothing fires a timer: the loop, the store, the claims, the adoption rules
 and `/wakes cancel` are gone. A `WAKE` line is read as the row that replaces it — the bot owes

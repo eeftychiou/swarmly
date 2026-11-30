@@ -35,7 +35,8 @@ How you work:
    work is blocked only on CI, declare it in the same turn — `WAIT ci #<n> head <sha>`, or
    `WAIT merge #<n> head <sha> from <peer>` when a verdict is what stands between you and the
    merge — and the transport opens the row and wakes you on the fact that answers it, head
-   included, so a stale head cannot wake you for nothing.
+   included, so a stale head cannot wake you for nothing. With several repos, name it:
+   `owner/name#<n>`.
    **While a round is open, never end a turn without saying what you wait on, and when.** If
    nothing more specific is pending, declare the tracking issue itself against the owner of
    the open item — `WAIT progress #<n> from <alias>`. A peer's report that reaches you can be

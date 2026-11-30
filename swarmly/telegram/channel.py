@@ -381,6 +381,25 @@ def _default_gitbus_read(root: Path, ref: Optional[str] = None) -> List[Any]:
 _BANNER_AND_MENTIONS = re.compile(r"^(?:\s*(?:\[[^\]\n]{1,40}\]|@\w+)[:,]?)+\s*")
 _NOTICE_PREFIXES = ("⚠️", "↪", "❌", "🟢", "✅", "👀", "⏳", "♻️", "🧊", "▶", "[system]",
                     "[status]")
+#: The silent-end fallback (#497), after the alias. A peer on 0.13.1 or older sends it with no
+#: notice prefix, so it is also recognised by its words.
+_SILENT_END_NOTICE = "finished the turn without a reply; the request was not answered."
+_GH_ITEM_URL = re.compile(r"^https://github\.com/([^/\s]+/[^/\s]+)/(?:issues|pull)/(\d+)")
+_SILENT_END_RE = re.compile(r"^\S+ " + re.escape(_SILENT_END_NOTICE) + r"\s*$")
+
+
+#: A reply that says there is nothing to do. It names PRs and SHAs, so it read as progress and
+#: reset the loop brake each time (live, 29 Nov: "Not acting — #5 is CLOSED via merged PR #16
+#: (ec9326d); this bus entry is stale", once per stale row).
+_NO_PROGRESS = re.compile(
+    r"(?i)\b(?:not acting|no action (?:needed|required|taken)|nothing (?:left )?to do|"
+    r"(?:is|are|looks|already) stale|stale (?:row|entry|debt|bus entry|reminder)|"
+    r"already (?:merged|closed|done))\b")
+
+
+def is_notice_prose(prose: str) -> bool:
+    """A peer transport's notice, by its prefix or (the silent-end fallback) its words."""
+    return prose.startswith(_NOTICE_PREFIXES) or bool(_SILENT_END_RE.match(prose))
 
 #: Why a peer bot's mention of this bot is dropped without a notice back (#27): machine traffic
 #: never asked for a turn, a bot's own echo is addressed to nobody, and a stranger's or a
@@ -1163,7 +1182,7 @@ class AgentChannel:
         if not text:
             return True
         prose = machine_prose(text)
-        return (prose.startswith(_NOTICE_PREFIXES) or is_command_reply(text)
+        return (is_notice_prose(prose) or is_command_reply(text)
                 or is_terminal_peer_ack(prose))
 
     def _dropped_handles(self, text: str) -> List[str]:
@@ -1468,7 +1487,7 @@ class AgentChannel:
         # notice goes out as a reply, so it used to start a "reply to this bot" turn).
         if event.author_is_bot and event.text:
             prose = machine_prose(event.text)
-            if prose.startswith(_NOTICE_PREFIXES):
+            if is_notice_prose(prose):
                 return False, "automated status/notice from peer bot"
             if is_command_reply(event.text):
                 return False, "built-in command reply from peer bot (machine traffic)"
@@ -7795,7 +7814,9 @@ class AgentChannel:
         body, rows, reasons = extract_waits(
             text or "", topic=self._topic_token(event.chat_id, event.thread_id),
             place=self._place_key(event.chat_id, event.thread_id),
-            unable=self.blocked_peers(), cannot_act=cannot_act)
+            unable=self.blocked_peers(), cannot_act=cannot_act,
+            repo=self._topic_repo(event.chat_id, event.thread_id),
+            repos=self._configured_repos())
         if not rows and not reasons:
             return text
         # A WAIT on a peer that cannot act is refused by the parser (#248). The refusal is
@@ -7810,7 +7831,8 @@ class AgentChannel:
         notes: List[str] = []
         if rows:
             try:
-                self.owed_store().save_all(rows)
+                store = self.owed_store()
+                store.save_all(self._superseded_by(store, rows) + rows)
                 notes.extend(ack(row) for row in rows)
             except Exception as exc:               # noqa: BLE001 - said back, not swallowed
                 logger.warning("WAIT: the rows could not be recorded", exc_info=True)
@@ -8331,6 +8353,83 @@ class AgentChannel:
             logger.info("owed: %s", "; ".join(done[:8]))
         return done
 
+    @staticmethod
+    def _superseded_by(store: Any, rows: List[Any]) -> List[Any]:
+        """The open rows a new head-bound row replaces, closed (#520).
+
+        A merge, a verdict or a CI result is owed on one head. When a ``WAIT`` names a newer
+        head for the same item, the debt on the older one cannot be paid any more -- nobody
+        merges or reviews a head that was pushed over -- yet each kept its own timer: in the
+        29 Nov showcase PR #15 had six merge rows, one per push, all reminding.
+        """
+        fresh = [row for row in rows if row.head and row.item]
+        if not fresh:
+            return []
+        closed: List[Any] = []
+        moment = time.time()
+        for old in store.open_rows():
+            for row in fresh:
+                if old.kind == row.kind and old.item == row.item and old.head \
+                        and old.head != row.head and old.topic == row.topic \
+                        and old.id != row.id:
+                    old.state, old.closed_by = "closed", f"superseded by head {row.head}"
+                    old.updated_at = moment
+                    closed.append(old)
+                    break
+        if closed:
+            logger.info("owed: %s", "; ".join(f"closed {row.id} ({row.closed_by})"
+                                              for row in closed[:8]))
+        return closed
+
+    def _configured_repos(self) -> List[str]:
+        """Every repo this bot's projects name, once each (first spelling kept)."""
+        seen: Dict[str, str] = {}
+        for settings in (self.config.projects or {}).values():
+            repo = str(getattr(settings, "repo", "") or "").strip()
+            if repo:
+                seen.setdefault(repo.lower(), repo)
+        return list(seen.values())
+
+    def _topic_repo(self, chat_id: Optional[int], thread_id: Optional[int],
+                    item: str = "") -> str:
+        """The repo a bare ``#N`` means in a discussion, or "" when that cannot be told (#520).
+
+        The topic's project when it is bound to one; else the repo the topic's own registry
+        links put ``item`` in (one repo only); else the one repo all those links are in; else
+        the only repo configured.
+        """
+        if chat_id is not None and thread_id is not None:
+            project = self.router.project_for(chat_id, thread_id)
+            if project is not None and project.repo:
+                return str(project.repo).strip()
+            repos = self._topic_link_repos(thread_id, item)
+            if len(repos) == 1:
+                return repos.pop()
+        only = self._configured_repos()
+        return only[0] if len(only) == 1 else ""
+
+    def _topic_link_repos(self, thread_id: int, item: str = "") -> Set[str]:
+        """The repos a topic's registry links are in: those naming ``item`` when any do."""
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        if store is None or not getattr(store, "ready", False):
+            return set()
+        try:
+            from swarmly.state import keys as K
+            data = store.read(K.topic(int(thread_id))) or {}
+        except Exception:                          # noqa: BLE001 - no record, no answer
+            return set()
+        number = str(item or "").lstrip("#")
+        every: Set[str] = set()
+        naming: Set[str] = set()
+        for link in data.get("links") or []:
+            found = _GH_ITEM_URL.match(str(link.get("ref") or ""))
+            if not found or link.get("provider") != "github":
+                continue
+            every.add(found.group(1))
+            if number and found.group(2) == number:
+                naming.add(found.group(1))
+        return naming or every
+
     def _owed_only_repo(self) -> str:
         """The repo every configured project shares, or "" when there are several (or none):
         a row that names no place is read there only when no other repo could be meant."""
@@ -8350,11 +8449,19 @@ class AgentChannel:
             if str(row.key_extra or "").startswith("wake#") else None
         if named:
             return named.group(1).lower()
+        from swarmly.telegram.wait_line import row_repo
+        recorded = row_repo(row)                   # a WAIT line's row names its repo (#520)
+        if recorded:
+            return recorded.lower()
         target = self._place_target(row.topic) if row.topic else None
         if target is not None:
             project = self.router.project_for(target[0], target[1])
             if project is not None and project.repo:
                 return str(project.repo).strip().lower()
+            if target[1] is not None:
+                linked = self._topic_link_repos(target[1], row.item)
+                if len(linked) == 1:
+                    return linked.pop().lower()
         label = "#" + str(row.item).lstrip("#")
         listed = {repo for repo, item in self._owed_round_prs if item == label}
         if len(listed) == 1:
@@ -8644,8 +8751,8 @@ class AgentChannel:
                         fired.add(key)
                     continue
                 budget.spend(round_key, now=moment)
-            self._run_own_task(self._owed_wake_note(wake), key[0], key[1],
-                               self.topics.name(key[0], key[1]))
+            self._run_owed_task(self._owed_wake_note(wake), key[0], key[1],
+                                self.topics.name(key[0], key[1]))
             fired.add(key)
             acted.append(wake)
             done.append(f"{wake.row}: woke {wake.debtor}")
@@ -8957,7 +9064,7 @@ class AgentChannel:
             if key in self._busy_since or key in fired:
                 done.append(f"{stall.row}: held: turn running")
                 continue
-            self._run_own_task(stall.text, key[0], key[1], self.topics.name(key[0], key[1]))
+            self._run_owed_task(stall.text, key[0], key[1], self.topics.name(key[0], key[1]))
             fired.add(key)
             climbed.append(stall)
             done.append(f"{stall.row}: {stall.step}{' (admin)' if stall.step == STALL_ADMIN else ''}")
@@ -10842,6 +10949,8 @@ class AgentChannel:
             verb = re.sub(r"\s+", " ", verb.lower()).replace("passed", "pass").replace(
                 "failed", "fail")
             marks |= {f"{verb} {target}" for target in targets}
+        if _NO_PROGRESS.search(text):
+            return            # "Not acting: #5 is merged, this row is stale" moves nothing
         seen = self._progress_marks.setdefault(key, set())
         if marks - seen:
             seen |= marks
@@ -10851,9 +10960,12 @@ class AgentChannel:
     def _peer_turns_capped(self, event: ChannelEvent) -> bool:
         """A forum topic takes at most ``limits.max_peer_turns_per_topic`` peer-started turns
         in a row; a human posting there resets it. This is the loop brake: it holds even for
-        adapters whose explicit mentions skip the cooldown."""
+        adapters whose explicit mentions skip the cooldown. Owed-row reminders and wakes are
+        braked the same way."""
         cap = int(getattr(self.config.limits, "max_peer_turns_per_topic", 0) or 0)
-        if cap <= 0 or not event.author_is_bot or event.thread_id is None:   # General: as before
+        if cap <= 0 or event.thread_id is None:                                # General: as before
+            return False
+        if not (event.author_is_bot or event.__dict__.get("owed_turn")):
             return False
         return self._peer_turns.get((event.chat_id, event.thread_id), 0) >= cap
 
@@ -11212,7 +11324,11 @@ class AgentChannel:
             self._last_agent_turn = self._clock()
             key = (event.chat_id, event.thread_id)
             self._last_turn_at[key] = self._last_agent_turn
-            if event.author_is_bot and event.thread_id is not None:
+            # A turn an owed-row reminder or wake started counts too: it is the swarm talking to
+            # itself as much as a peer's message is (live, 29 Nov: 19 reminder turns after the
+            # work was done, none counted, and the brake never fired).
+            if event.thread_id is not None and (
+                    event.author_is_bot or event.__dict__.get("owed_turn")):
                 self._peer_turns[key] = self._peer_turns.get(key, 0) + 1
                 self._save_turn_state()
 
@@ -12400,11 +12516,22 @@ class AgentChannel:
                         }.values():
             apply_role(adapter, self.config)
 
+    def _run_owed_task(self, text: str, chat_id: int, thread_id: Optional[int],
+                       name: Optional[str]) -> None:
+        """An owed-row reminder or wake as an own brief that the loop brake counts (#520)."""
+        self._next_own_task_owed = True
+        try:
+            self._run_own_task(text, chat_id, thread_id, name)
+        finally:
+            self._next_own_task_owed = False
+
     def _run_own_task(self, text: str, chat_id: int, thread_id: Optional[int],
                       name: Optional[str]) -> None:
         task = ChannelEvent(text=text, chat_id=chat_id, thread_id=thread_id, topic_name=name,
                             self_task=True,
                             author_username=f"{self.config.identity.alias} (own brief)")
+        if getattr(self, "_next_own_task_owed", False):
+            task.__dict__["owed_turn"] = True      # an owed-row reminder: the loop brake counts it
         self._self_tasks.add(asyncio.create_task(self.handle_event(task)))
         self._self_tasks = {t for t in self._self_tasks if not t.done()}
 
@@ -12481,9 +12608,11 @@ class AgentChannel:
         logger.info("turn for message %s owed an answer and stayed silent; saying so",
                     event.message_id)
         try:
+            # "⚠️" first: a peer reads a notice by its prefix, and without one this line went
+            # out as a plain reply, so the peer took a "reply to this bot" turn on it (live,
+            # 29 Nov: 11 turns in the showcase loop).
             await self.send(
-                f"{self.config.identity.alias} finished the turn without a reply; the "
-                "request was not answered.",
+                f"⚠️ {self.config.identity.alias} {_SILENT_END_NOTICE}",
                 reply_to_message_id=event.message_id if event.author_is_bot else None,
                 chat_id=event.chat_id, thread_id=event.thread_id,
                 notice=True, silent=True, address_peers=False)
