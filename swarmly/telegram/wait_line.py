@@ -21,6 +21,7 @@ the line is refused.
 from __future__ import annotations
 
 import hashlib
+import re
 import time
 from typing import Any, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -81,19 +82,48 @@ def _from(words: Sequence[str]) -> str:
     return ""
 
 
+#: ``owner/name#N`` (or ``#owner/name#N``): an item that names its own repo (#520).
+_REPO_ITEM = re.compile(r"^#?([\w.-]+/[\w.-]+)#(\d+)[.,;:]?$")
+
+
 def _item(words: Sequence[str]) -> str:
-    """The first ``#N``/``#owner/repo#N`` token, as rows write it (``#173``)."""
+    """The first ``#N``/``owner/repo#N`` token, as rows write it (``#173``)."""
     for word in words:
+        found = _REPO_ITEM.match(word)
+        if found:
+            return "#" + found.group(2)
         if word.startswith("#"):
             return "#" + word.lstrip("#").split("#")[-1]
     return ""
+
+
+def _item_repo(words: Sequence[str]) -> str:
+    """The repo an ``owner/name#N`` item names, or "" for a bare ``#N``."""
+    for word in words:
+        found = _REPO_ITEM.match(word)
+        if found:
+            return found.group(1)
+        if word.startswith("#"):
+            return ""
+    return ""
+
+
+#: Where a row's repo is written: ``opened_by`` ends with it, and the owed check reads it back.
+REPO_TAG = " repo="
+
+
+def row_repo(row: Any) -> str:
+    """The repo a row's ``opened_by`` records (``… repo=owner/name``), or ""."""
+    said = str(getattr(row, "opened_by", "") or "")
+    at = said.rfind(REPO_TAG)
+    return said[at + len(REPO_TAG):].split()[0].strip() if at >= 0 else ""
 
 
 def _owes(kind: str, words: Sequence[str], head: str, item: str) -> str:
     """What the row says is owed, in the bot's own words when it gave any."""
     said = " ".join(word for word in words[2:]
                     if word.lower() not in ("head", "from") and word not in (head, _from(words))
-                    and not word.startswith("#"))
+                    and not word.startswith("#") and not _REPO_ITEM.match(word))
     said = said.strip(" ,.;:")
     if said and said.lower() not in ("on", "at"):
         return said if said.lower().startswith(("on ", "at ")) else f"on {said}"
@@ -117,7 +147,8 @@ def _question_key(owes: str) -> str:
 
 def parse_line(line: str, *, topic: str = "", place: str = "",
                at: Optional[float] = None,
-               unable: Optional[Mapping[str, str]] = None) -> Row:
+               unable: Optional[Mapping[str, str]] = None,
+               repo: str = "", repos: Sequence[str] = ()) -> Row:
     """One ``WAIT`` line as a row. Raises :class:`WaitError` with the reason it cannot be one.
 
     *unable* maps a bot's alias (lower case) to why it cannot act -- paused, frozen, out of
@@ -125,6 +156,12 @@ def parse_line(line: str, *, topic: str = "", place: str = "",
     with one line and the peer is named as the reason (#246): the transport accepted
     ``WAIT … from Antigravity`` while Antigravity's own pulse said ``paused``, and the round
     then waited on a bot that was never going to answer.
+
+    *repo* is the repo a bare ``#N`` means where the line was written ("" when that cannot be
+    told), and *repos* every repo this bot's projects name. The row records its repo, so the
+    check that closes rows for merged PRs knows where to look. With several repos and none
+    told, a bare ``#N`` is refused: a row nothing can place is a row nothing can close, and
+    its reminders went on for good (#520).
     """
     moment = time.time() if at is None else float(at)
     words = _words(line)
@@ -151,6 +188,15 @@ def parse_line(line: str, *, topic: str = "", place: str = "",
     cannot = str((unable or {}).get(str(debtor or "").strip().lower(), "") or "").strip()
     if debtor and cannot:
         raise DebtorCannotAct(debtor.lstrip("@"), cannot)
+    named = _item_repo(words)
+    if named and repos and named.lower() not in {str(r).lower() for r in repos}:
+        raise WaitError(f"{named} is not a repo this swarm works in: "
+                        f"use one of {', '.join(sorted(repos))}")
+    where = named or repo or (repos[0] if len(repos) == 1 else "")
+    if item and not where and len(repos) > 1:
+        raise WaitError(f"{item} names no repository here, and this swarm works in "
+                        f"{len(repos)}: write it as owner/name{item}, e.g. "
+                        f"WAIT {kind} {sorted(repos)[0]}{item} …")
     owes = _owes(kind, words, head, item)
     row_kind = KINDS[kind]
     if row_kind == "handoff":
@@ -166,7 +212,8 @@ def parse_line(line: str, *, topic: str = "", place: str = "",
                    owes=f"a {kind} {owes}" if kind in ("review", "qa")
                    and owes.lower().startswith(("on ", "at ")) else owes,
                    head=head, topic=topic, key_extra=extra,
-                   opened_by=f"WAIT line in {topic or 'a discussion'}",
+                   opened_by=f"WAIT line in {topic or 'a discussion'}"
+                   + (f"{REPO_TAG}{where}" if item and where else ""),
                    created_at=moment, updated_at=moment)
     except OwedError as exc:
         raise WaitError(str(exc)) from exc
@@ -213,6 +260,7 @@ def extract_waits(text: str, *, topic: str = "", place: str = "",
                   at: Optional[float] = None,
                   unable: Optional[Mapping[str, str]] = None,
                   cannot_act: Optional[List[Tuple[str, str]]] = None,
+                  repo: str = "", repos: Sequence[str] = (),
                   ) -> Tuple[str, List[Row], List[str]]:
     """``(text, rows, reasons)``: every ``WAIT`` line turned into a row and removed.
 
@@ -233,7 +281,8 @@ def extract_waits(text: str, *, topic: str = "", place: str = "",
             kept.append(line)           # "WAITING for the bus" is prose, not a line
             continue
         try:
-            rows.append(parse_line(line, topic=topic, place=place, at=at, unable=unable))
+            rows.append(parse_line(line, topic=topic, place=place, at=at, unable=unable,
+                                   repo=repo, repos=repos))
         except WaitError as exc:
             reasons.append(str(exc))
             if isinstance(exc, DebtorCannotAct) and cannot_act is not None:
