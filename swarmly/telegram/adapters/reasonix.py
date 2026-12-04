@@ -93,6 +93,19 @@ class ReasonixAdapter(SubprocessAdapter):
     WANTS_TOPIC_RECAP = True                  # until a topic has a session of its own
     SESSIONS_STATE = "reasonix-sessions"
 
+    def transcript_roots(self) -> List[Path]:
+        """Reasonix appends every message, tool results included, to
+        ``<state home>/projects/<cwd>/sessions/*.jsonl``. The state home is
+        ``REASONIX_STATE_HOME``, else ``REASONIX_HOME``, else ``%APPDATA%\\reasonix`` on
+        Windows and ``~/.reasonix`` elsewhere."""
+        env = {**os.environ, **self.settings.extra_env}
+        home = env.get("REASONIX_STATE_HOME") or env.get("REASONIX_HOME")
+        if not home:
+            home = (str(Path(env["APPDATA"]) / "reasonix") if os.name == "nt" and env.get("APPDATA")
+                    else "~/.reasonix")
+        root = Path(home).expanduser()
+        return [root / "projects", root / "sessions"]
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._sessions: Dict[str, str] = {}              # context_id -> Reasonix session id

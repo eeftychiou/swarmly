@@ -237,6 +237,10 @@ class TranscriptWatch:
     so a token from an earlier, already-handled trip does not fire again.
     """
 
+    #: Every CLI we drive keeps its transcript as JSON lines (Claude, Codex, Antigravity's
+    #: ``brain/*/transcript*.jsonl``, Reasonix). Their SQLite stores are skipped.
+    SUFFIXES = (".jsonl",)
+
     def __init__(self, roots: Sequence[Path], max_files: int = 20000) -> None:
         self.roots = [Path(r) for r in roots if r]
         self.max_files = max_files
@@ -253,6 +257,8 @@ class TranscriptWatch:
             old = before.get(path)
             if old is None and mtime < started - 2:
                 continue                               # appeared in the walk, untouched
+            # Growth is judged by size, not mtime: on Windows a log appended to for seconds
+            # can keep the mtime of its creation (seen with Codex rollouts).
             start = old if old is not None and old <= size else 0
             if size <= start:
                 continue
@@ -271,6 +277,8 @@ class TranscriptWatch:
                 continue
             for folder, dirs, files in os.walk(root):
                 for name in files:
+                    if not name.endswith(self.SUFFIXES):
+                        continue
                     seen += 1
                     if seen > self.max_files:
                         return

@@ -160,6 +160,58 @@ class TestTranscriptWatch(_Tmp):
         self.assertEqual(added[str(logs / "new.jsonl")], b"new session\n")
 
 
+    def test_only_json_lines_logs_are_read(self):
+        logs = self.root / "logs"
+        logs.mkdir()
+        watch = ht.TranscriptWatch([logs])
+        before = watch.snapshot()
+        started = time.time()
+        (logs / "conversation.db").write_bytes(b"sqlite bytes")
+        (logs / "transcript.jsonl").write_bytes(b'{"content": "x"}\n')
+        self.assertEqual([Path(p).name for p, _ in watch.added_since(before, started)],
+                         ["transcript.jsonl"])
+
+    def test_a_log_that_grew_is_read_even_with_an_old_mtime(self):
+        logs = self.root / "logs"
+        logs.mkdir()
+        rollout = logs / "rollout.jsonl"
+        rollout.write_bytes(b"first\n")
+        watch = ht.TranscriptWatch([logs])
+        before = watch.snapshot()
+        started = time.time()
+        with open(rollout, "ab") as handle:
+            handle.write(b"second\n")
+        os.utime(rollout, (started - 60, started - 60))     # Windows kept the creation mtime
+        self.assertEqual(dict(watch.added_since(before, started))[str(rollout)], b"second\n")
+
+
+class TestTranscriptRoots(unittest.TestCase):
+    """Where each CLI keeps tool output, as found on a real Windows host (4 Dec 2026)."""
+
+    def test_every_cli_with_a_session_log_names_it(self):
+        from swarmly.telegram.adapters.antigravity import AntigravityAdapter
+        from swarmly.telegram.adapters.claude import ClaudeAdapter
+        from swarmly.telegram.adapters.codex import CodexAdapter
+        from swarmly.telegram.adapters.reasonix import ReasonixAdapter
+        home = Path.home()
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "REASONIX_HOME",
+                         "REASONIX_STATE_HOME"):
+                os.environ.pop(name, None)
+            self.assertIn(home / ".claude" / "projects", ClaudeAdapter("C").transcript_roots())
+            self.assertIn(home / ".codex" / "sessions", CodexAdapter("X").transcript_roots())
+            self.assertIn(home / ".gemini" / "antigravity-cli" / "brain",
+                          AntigravityAdapter("A").transcript_roots())
+            if os.name != "nt":
+                self.assertIn(home / ".reasonix" / "projects",
+                              ReasonixAdapter("R").transcript_roots())
+
+    def test_reasonix_follows_its_state_home(self):
+        from swarmly.telegram.adapters.reasonix import ReasonixAdapter
+        with mock.patch.dict(os.environ, {"REASONIX_STATE_HOME": "/srv/rx"}):
+            self.assertIn(Path("/srv/rx/projects"), ReasonixAdapter("R").transcript_roots())
+
+
 class _FakeProcess:
     def __init__(self, stdout=b"", stderr=b"", returncode=0):
         self._stdout, self._stderr, self.returncode = stdout, stderr, returncode

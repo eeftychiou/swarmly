@@ -47,10 +47,18 @@ token there would end up in a commit. Nothing is planted at the root of the file
 
 1. **The CLI's live output.** Every subprocess CLI's stdout and stderr are checked as they
    arrive. A token kills the run mid-turn, whatever the vendor.
-2. **The CLI's session log.** Claude Code (`~/.claude/projects`) and Codex (`~/.codex/sessions`)
-   keep every tool result in their session logs. After each turn Swarmly reads only the bytes
-   the turn added there. This matters most for Claude: with `--output-format json` its stdout
-   carries only the final reply, not what its tools read.
+2. **The CLI's session log.** Every CLI below keeps each tool result as plain text in a
+   JSON-lines session log. After each turn Swarmly reads only the bytes the turn added there
+   (judged by size, not modification time, which Windows can leave stale). This is what
+   catches a decoy a tool read but the agent never repeated: Claude's `--output-format json`,
+   for example, prints only the final reply.
+
+   | CLI | Session logs |
+   | --- | --- |
+   | Claude Code | `$CLAUDE_CONFIG_DIR/projects` (default `~/.claude/projects`) |
+   | Codex | `$CODEX_HOME/sessions` (default `~/.codex/sessions`) |
+   | Antigravity | `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript*.jsonl`, and the app's `~/.gemini/antigravity/brain` |
+   | Reasonix | `<state home>/projects/<cwd>/sessions/*.jsonl`; the state home is `REASONIX_STATE_HOME`, `REASONIX_HOME`, or `%APPDATA%\reasonix` / `~/.reasonix` |
 3. **The reply.**
 4. **Messages in and out.** A message that carries a token is never handed to an agent. A
    `swarmly-telegram post` that carries one is refused before anything is written to the bus.
@@ -78,8 +86,10 @@ This is a tripwire, not a boundary, like the role guard. An agent with
 sees, or delete the decoys. Running each agent as its own OS user remains the real fix (see
 [SECURITY.md](../SECURITY.md)). Other limits:
 
-- Antigravity's queued-conversation adapter and Hermes keep no session log Swarmly reads. For
-  those, only the live output and the reply are checked.
+- Detection is after the turn, not before the model reads the decoy. Stopping it earlier
+  needs an inference hook in front of the model API (a follow-up).
+- Hermes keeps no session log Swarmly reads; for it only the live output and the reply are
+  checked.
 - Like Anthropic's version, it cannot catch an agent that goes straight to a path it already
   knows without reading a decoy, or a listing that skips or cuts off the decoy.
 - An agent can encode a file before printing it. The session log usually still holds the raw
