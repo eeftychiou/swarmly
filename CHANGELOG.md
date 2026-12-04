@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-04
+
 ### Added
 
 - **Honeytokens** (`security.honeytokens`, off by default; [docs/HONEYTOKENS.md](docs/HONEYTOKENS.md)).
@@ -1081,7 +1083,8 @@ First public release.
   GitHub as the durable plane.
 - Roles: coordinator, developer, reviewer, QA tester, researcher, or your own.
 
-[Unreleased]: https://github.com/eeftychiou/swarmly/compare/v0.13.2...HEAD
+[Unreleased]: https://github.com/eeftychiou/swarmly/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/eeftychiou/swarmly/compare/v0.13.2...v0.14.0
 [0.13.2]: https://github.com/eeftychiou/swarmly/compare/v0.13.1...v0.13.2
 [0.13.1]: https://github.com/eeftychiou/swarmly/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/eeftychiou/swarmly/compare/v0.12.1...v0.13.0
