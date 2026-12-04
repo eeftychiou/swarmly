@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import subprocess
+import json
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -80,6 +81,9 @@ async def post_and_notify(channel: Any, *, to: str, text: str, intent: str = "ST
                             SenderInfo)
 
     cfg = channel.config
+    # security.honeytokens: an agent that read a decoy cannot hand it on through the bus.
+    from swarmly.honeytokens import check_outbound
+    check_outbound(cfg, f"{text}\n{json.dumps(extra or {}, default=str)}", "bus message")
     if not (root or cfg.bus.repo):
         raise NoBusError("no bus.repo configured: there is no durable bus to write to")
     root = Path(root or cfg.bus.repo).expanduser()

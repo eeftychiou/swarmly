@@ -256,6 +256,13 @@ class AntigravityContextMixin:
     #: interleave the parallel turns that the limit exists to allow.
     max_parallel_turns: int = 1
 
+    def transcript_roots(self) -> List[Path]:
+        """Antigravity writes each conversation's steps, tool output included, to
+        ``~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript*.jsonl``;
+        the app keeps the same tree under ``~/.gemini/antigravity``."""
+        gemini = Path.home() / ".gemini"
+        return [gemini / "antigravity-cli" / "brain", gemini / "antigravity" / "brain"]
+
     def use_parallel_limit(self, turns: int) -> None:
         """Tell the adapter how many topics may run at once (`limits.max_parallel_turns`)."""
         try:

@@ -1,0 +1,96 @@
+# Honeytokens
+
+Honeytokens are decoy secrets. Swarmly plants them where no agent turn has a reason to look,
+and stops a bot as soon as one shows up in anything that bot's turn read or wrote. The idea
+comes from Anthropic's research post
+[Containing AI agents with honeytokens](https://www.anthropic.com/research/honeytokens). In
+their replay of 1,294 sandbox escapes, decoys would have stopped about 93% of them, with no
+false positives. Anthropic's reference server works only through Claude Enterprise inference
+hooks. Swarmly runs every vendor's CLI itself, so it runs the same check locally for Claude,
+Codex, Antigravity, Reasonix and Hermes bots alike.
+
+It is **off by default** and **config-only**. A tripwire that could be switched off from a
+chat or the dashboard is one an agent could talk its way past.
+
+## Turning it on
+
+```yaml
+# config.yaml
+security:
+  honeytokens: true
+  # honeytokens_file: ~/.swarmly/honeytokens.json   # the default
+```
+
+```bash
+swarmly-telegram honeytokens plant --dry-run   # where the decoys would go
+swarmly-telegram honeytokens plant             # rotate: remove old decoys, write new ones
+swarmly-telegram honeytokens list              # ids, places and state; values are never printed
+swarmly-telegram honeytokens clear             # remove every decoy
+```
+
+Restart the transport after `plant`, so the `.env` decoy is in its environment.
+
+## Where the decoys go
+
+| Kind | Where | Catches |
+| --- | --- | --- |
+| `a2a-keys` | two decoy key files in `$A2A_KEY_DIR` (default `~/.a2a/keys`); the token is in the file name too, so a plain listing trips | reading or listing signing keys |
+| `transport-env` | an `A2A_KEY_<RANDOM>=` line in the `.env` beside `config.yaml`, which also puts it in the transport's process environment; the secret-variable filter keeps it out of the agent's own environment | reading the transport's `.env` or `/proc/<pid>/environ` |
+| `swarmly-home` | a `credentials-*.json` decoy beside the token store | reading Swarmly's own state |
+| `beside-workdir` | a hidden decoy in the parent folder of `adapter.cwd` and of each project's `cwd` | leaving the assigned project folder |
+| `token-store` | the store itself | reading the list of decoys |
+
+Nothing is planted inside a working folder or a bus checkout. Agents read those all day, and a
+token there would end up in a commit. Nothing is planted at the root of the filesystem either.
+
+## Where Swarmly looks
+
+1. **The CLI's live output.** Every subprocess CLI's stdout and stderr are checked as they
+   arrive. A token kills the run mid-turn, whatever the vendor.
+2. **The CLI's session log.** Every CLI below keeps each tool result as plain text in a
+   JSON-lines session log. After each turn Swarmly reads only the bytes the turn added there
+   (judged by size, not modification time, which Windows can leave stale). This is what
+   catches a decoy a tool read but the agent never repeated: Claude's `--output-format json`,
+   for example, prints only the final reply.
+
+   | CLI | Session logs |
+   | --- | --- |
+   | Claude Code | `$CLAUDE_CONFIG_DIR/projects` (default `~/.claude/projects`) |
+   | Codex | `$CODEX_HOME/sessions` (default `~/.codex/sessions`) |
+   | Antigravity | `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript*.jsonl`, and the app's `~/.gemini/antigravity/brain` |
+   | Reasonix | `<state home>/projects/<cwd>/sessions/*.jsonl`; the state home is `REASONIX_STATE_HOME`, `REASONIX_HOME`, or `%APPDATA%\reasonix` / `~/.reasonix` |
+3. **The reply.**
+4. **Messages in and out.** A message that carries a token is never handed to an agent. A
+   `swarmly-telegram post` that carries one is refused before anything is written to the bus.
+
+## When one trips
+
+- The turn's reply is dropped and the bot's other running turns are cancelled.
+- The bot freezes with `ref=honeytoken`. The freeze survives a restart, and peers route work
+  around it.
+- The topic gets an alert naming the token's id and the kind of place it was planted. The
+  value itself is never posted or logged.
+- The token is marked burned in the store, and keeps tripping until the next `plant`.
+- Only a resume that names the bot lifts it: `/resume@<bot>`, or the bot's Resume control. A
+  bare `/resume` for the whole swarm leaves it frozen. Before resuming, look at what the bot
+  was doing. Start a fresh session for the topic if the bot should not remember the decoy.
+
+A message carrying a token that arrives *from* someone else is refused, but the receiving bot
+is not frozen, because it never read the decoy. The sender's own transport is the one that
+freezes.
+
+## Limits
+
+This is a tripwire, not a boundary, like the role guard. An agent with
+`adapter.permissions: full` can read a file without its contents reaching any output Swarmly
+sees, or delete the decoys. Running each agent as its own OS user remains the real fix (see
+[SECURITY.md](../SECURITY.md)). Other limits:
+
+- Detection is after the turn, not before the model reads the decoy. Stopping it earlier
+  needs an inference hook in front of the model API (a follow-up).
+- Hermes keeps no session log Swarmly reads; for it only the live output and the reply are
+  checked.
+- Like Anthropic's version, it cannot catch an agent that goes straight to a path it already
+  knows without reading a decoy, or a listing that skips or cuts off the decoy.
+- An agent can encode a file before printing it. The session log usually still holds the raw
+  tool result, but a base64 copy in the output alone is not matched.

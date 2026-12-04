@@ -62,6 +62,12 @@ reports of new ways to exploit them are welcome.
 - **The swarm safety guard is advisory** for every CLI except Claude Code, which has an
   enforcing hook. Agents that share an OS user with `~/.a2a/keys` can read those keys.
 
+- **Honeytokens detect; they do not contain.** With `security.honeytokens: true`
+  ([docs/HONEYTOKENS.md](docs/HONEYTOKENS.md)), a bot that reads a planted decoy is frozen, but
+  an agent with full permissions can read a file without its contents reaching any output the
+  transport checks, or remove the decoys. Reports of ways to read a decoy without tripping are
+  welcome; they are expected, not new.
+
 ## Handling secrets
 
 - Bot tokens and `A2A_KEY_*` signing keys belong in the environment or an untracked `.env`. Never

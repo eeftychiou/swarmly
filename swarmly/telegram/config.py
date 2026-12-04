@@ -194,7 +194,7 @@ def _parse_float(where: str, value: Any, default: float) -> float:
 #: against :class:`ChannelLimits`.
 KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
     "": ("agent", "peers", "adapter", "limits", "fallback", "bus", "projects", "github",
-         "control", "web", "public_redactions", "swarm", "state"),
+         "control", "web", "public_redactions", "swarm", "state", "security"),
     "agent": ("name", "alias", "bot_token", "bot_token_env", "home_channel_id",
               "admin_user_id", "maintainer_username", "allowed_users", "git_name",
               "git_email", "role"),
@@ -207,6 +207,7 @@ KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
             "mirror_handoffs"),
     "fallback": ("gitbus_root", "gitbus_ref", "gitbus_poll_minutes"),
     "projects": ("repo", "cwd", "topics", "worktrees", "reply_chars"),
+    "security": ("honeytokens", "honeytokens_file"),
     "github": ("login", "token_env", "poll_minutes", "mark_read", "tracking_label",
                "backlog_hours"),
     # issue #117: where the pinned dashboard lives -- it rides the heartbeat, so no interval
@@ -237,7 +238,7 @@ def unknown_keys(data: Dict[str, Any]) -> List[str]:
             found.append(f"{where}: unknown key, ignored{hint}")
 
     report("", data, KNOWN_KEYS[""])
-    for section in ("agent", "adapter", "bus", "fallback", "github", "swarm"):
+    for section in ("agent", "adapter", "bus", "fallback", "github", "swarm", "security"):
         raw = data.get(section)
         if isinstance(raw, dict):
             report(section, raw, KNOWN_KEYS[section])
@@ -1115,6 +1116,21 @@ class WebSettings:
 
 
 @dataclass
+class SecuritySettings:
+    """Tripwires the transport runs on every turn (``swarmly/honeytokens.py``). Off by default.
+
+    Config-only on purpose (AGENTS.md section 6, rule 5): a tripwire that could be switched
+    off from a chat or the dashboard is one an agent with the admin's ear could talk off.
+    """
+
+    #: Check every turn's output, the CLI's session log and every message in and out for the
+    #: decoys ``swarmly-telegram honeytokens plant`` wrote; freeze the bot on a hit.
+    honeytokens: bool = False
+    #: Where the token store is (default ``~/.swarmly/honeytokens.json``).
+    honeytokens_file: Optional[str] = None
+
+
+@dataclass
 class AgentConfig:
     """The whole per-agent configuration."""
 
@@ -1133,6 +1149,8 @@ class AgentConfig:
     web: Optional[WebSettings] = None
     #: The topic registry's shared state store (off by default).
     state: StateSettings = field(default_factory=StateSettings)
+    #: Honeytokens and other tripwires (off by default).
+    security: SecuritySettings = field(default_factory=SecuritySettings)
     #: Issue #22: literal -> replacement, applied to everything that leaves the host (bus
     #: payloads and GitHub-facing text). Empty by default: nothing is redacted until the
     #: operator names what is sensitive on this machine.
@@ -1555,6 +1573,17 @@ class AgentConfig:
                 raise ConfigError("public_redactions: an empty key cannot be redacted")
             public_redactions[text] = str(replacement)
 
+        security_raw = data.get("security")
+        security = SecuritySettings()
+        if isinstance(security_raw, dict):
+            file_raw = str(security_raw.get("honeytokens_file") or "").strip()
+            security = SecuritySettings(
+                honeytokens=_parse_bool("security.honeytokens",
+                                        security_raw.get("honeytokens", False)),
+                honeytokens_file=file_raw or None)
+        elif security_raw is not None:
+            raise ConfigError("'security' must be a mapping")
+
         unknown = unknown_keys(data)
         # Review P1-8: only numeric user ids authorise a person.
         unknown += [f"agent.allowed_users: {name!r} is a handle, ignored: list the person's "
@@ -1566,7 +1595,7 @@ class AgentConfig:
         swarm = dict(swarm_raw) if isinstance(swarm_raw, dict) else {}
         return cls(identity=identity, peers=peers, peer_roles=peer_roles, adapter=adapter, limits=limits,
                    fallback=fallback, bus=bus, projects=projects_dict, github=github,
-                   control=control, web=web, state=state,
+                   control=control, web=web, state=state, security=security,
                    public_redactions=public_redactions, swarm=swarm, source_path=source_path,
                    _bus_poll_minutes_explicit=bool(bus_poll_explicit),
                    unknown_keys=unknown)

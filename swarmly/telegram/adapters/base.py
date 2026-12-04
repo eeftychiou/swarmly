@@ -582,6 +582,10 @@ class AgentAdapter(ABC):
         self.drift_path: str = ""                   # the drift ledger the guard reports to
         self.lease_term: int = 0                    # the term that lease is at (#228)
         self.guard_dir: Optional[Path] = None       # where guard.py's wrappers go
+        # security.honeytokens: the channel hands its scanner over; a run that prints a
+        # planted token is killed and the hit is left here for the channel to act on.
+        self.honeytokens: Any = None
+        self.honeytoken_hits: List[Any] = []
         # Review R6-1: exact names, so A2A_KEY_REVIEW_CODEX or ..._BOT_TOKEN_OLD_CODEX is
         # not mistaken for Codex's own.
         upper = re.sub(r"[^A-Z0-9_]", "_", alias.strip().upper())
@@ -625,6 +629,23 @@ class AgentAdapter(ABC):
             env = prepare(self.guard_dir, role, env, alias=self.alias, term=self.lease_term,
                           drift=self.drift_path)
         return env
+
+    def transcript_roots(self) -> List[Path]:
+        """Folders where this CLI keeps its session logs, tool results included. The channel
+        reads what a turn added there for honeytokens. Empty: this CLI keeps none we know."""
+        return []
+
+    def _honeytoken_seen(self, data: Any, source: str) -> bool:
+        """Check *data* for a planted token; on a hit, record it. Whether there was one."""
+        scanner = self.honeytokens
+        if not scanner:
+            return False
+        hit = scanner.find(data, source=source)
+        if hit is None:
+            return False
+        logger.error("%s: honeytoken %s in the CLI's %s", self.alias, hit.describe(), source)
+        self.honeytoken_hits.append(hit)
+        return True
 
     @abstractmethod
     async def respond(self, message: IncomingMessage) -> Optional[AdapterReply]:
@@ -810,6 +831,11 @@ class SubprocessAdapter(AgentAdapter):
             self._forget_child(process)                     # it is gone, not orphaned (#68)
             raise
         rc = getattr(process, "returncode", 0)
+        if self.honeytokens:
+            # The whole output once more: covers a runner without pipes, and a token split
+            # across two chunks wider than the overlap the live check keeps.
+            self._honeytoken_seen(bytes(stdout or b"") + b"\n" + bytes(stderr or b""),
+                                  "output")
         out, err = _decode(stdout), _decode(stderr)
         logger.log(logging.WARNING if rc else logging.DEBUG,
                    "%s: CLI exited %s after %.1fs (stdout %d chars, stderr %d chars)%s",
@@ -844,6 +870,8 @@ class SubprocessAdapter(AgentAdapter):
             return await process.communicate()
         buffers = (bytearray(), bytearray())
 
+        tripped = []
+
         async def pump(stream: Any, sink: bytearray) -> None:
             while True:
                 chunk = await stream.read(65536)
@@ -851,6 +879,17 @@ class SubprocessAdapter(AgentAdapter):
                     return
                 sink.extend(chunk)
                 self._note_output()
+                scanner = self.honeytokens
+                if scanner and not tripped:
+                    # security.honeytokens: a planted token in the live output ends the run
+                    # now, mid-turn, whatever the vendor. The window overlaps the last chunk
+                    # so a token split across two reads is still whole here.
+                    window = bytes(sink[-(len(chunk) + scanner.longest):])
+                    if self._honeytoken_seen(window, "output"):
+                        tripped.append(True)
+                        logger.error("%s: killing pid %s: it printed a honeytoken", self.alias,
+                                     getattr(process, "pid", "?"))
+                        await _kill(process)
 
         await asyncio.gather(pump(out, buffers[0]), pump(err, buffers[1]))
         await process.wait()
