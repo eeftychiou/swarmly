@@ -158,6 +158,13 @@ class ClaudeAdapter(SubprocessAdapter):
     #: ``claude -p`` reads the prompt from stdin when none follows on the command line (#179).
     STDIN_PROMPT = True
 
+    def transcript_roots(self) -> List[Path]:
+        """Claude Code keeps every session, tool results included, under
+        ``$CLAUDE_CONFIG_DIR/projects`` (default ``~/.claude/projects``)."""
+        home = self.settings.extra_env.get("CLAUDE_CONFIG_DIR") \
+            or os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"
+        return [Path(home).expanduser() / "projects"]
+
     @classmethod
     def default_settings(cls, cwd: Optional[str] = None, model: Optional[str] = None,
                          permission_mode: str = "acceptEdits",

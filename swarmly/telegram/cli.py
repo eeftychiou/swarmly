@@ -181,6 +181,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="emit the report as JSON instead of lines",
     )
 
+    honey = sub.add_parser(
+        "honeytokens",
+        help=("plant, list or clear the decoy secrets security.honeytokens checks every turn "
+              "for (swarmly/honeytokens.py)"))
+    honey.add_argument("action", choices=("plant", "list", "clear"),
+                       help="plant: rotate every decoy (old ones are removed); list: show "
+                            "ids and locations, never values; clear: remove them all")
+    honey.add_argument("--dry-run", action="store_true",
+                       help="with plant: print where decoys would go and write nothing")
+
     gh_poll = sub.add_parser(
         "gh-poll", aliases=["github-poll"],
         help="run one GitHub notifications backstop cycle (no Telegram token or transport required)",
@@ -638,11 +648,12 @@ async def _post(config: AgentConfig, args) -> int:
     from swarmly.bus import MissingKeyError
     from swarmly.telegram.relay import NoBusError
     from swarmly.transports.git import BusPushError
+    from swarmly.honeytokens import HoneytokenRefused
     try:
         result = await post_and_notify(channel, to=args.to, text=args.text,
                                        intent=args.intent.upper(),
                                        telegram_type=args.telegram_type, notify=notify)
-    except (MissingKeyError, NoBusError) as exc:
+    except (MissingKeyError, NoBusError, HoneytokenRefused) as exc:
         print(f"Not sent: {exc}", file=sys.stderr)
         return 2
     except BusPushError as exc:
@@ -652,6 +663,45 @@ async def _post(config: AgentConfig, args) -> int:
         if notify:
             await channel.bot.session.close()
     print(json.dumps(result.as_dict()))
+    return 0
+
+
+def _honeytokens(config, args) -> int:
+    """``swarmly-telegram honeytokens plant|list|clear``. Values are never printed."""
+    from swarmly import honeytokens as ht
+    store = ht.store_for(config)
+    home = str(Path.home())
+
+    def show(path: str) -> str:
+        return path.replace(home, "~", 1) if path.startswith(home) else path
+
+    if args.action == "plant" and args.dry_run:
+        for kind, target in ht.planned_locations(config, store):
+            print(f"{kind:15} {show(str(target))}")
+        print(f"{ht.STORE:15} {show(str(store.path))}")
+        return 0
+    if args.action == "plant":
+        store = ht.plant(config, store)
+        for token in store.tokens:
+            print(f"{token.id}  {token.where:15} {show(token.path)}")
+        print(f"\nplanted {len(store.tokens)} honeytokens; store: {show(str(store.path))}")
+        if not config.security.honeytokens:
+            print("security.honeytokens is off in this config: nothing checks for them until "
+                  "it is on")
+        print("restart the transport so the .env decoy is in its environment")
+        return 0
+    if args.action == "clear":
+        removed = ht.clear(store)
+        print(f"removed {removed} decoys; the store is empty")
+        return 0
+    if not store.tokens:
+        print(f"no honeytokens in {show(str(store.path))}: run `swarmly-telegram honeytokens "
+              "plant`")
+        return 0
+    for token in store.tokens:
+        state = (time.strftime("burned %Y-%m-%d %H:%M", time.localtime(token.burned))
+                 if token.burned else "live")
+        print(f"{token.id}  {token.where:15} {state:22} {show(token.path)}")
     return 0
 
 
@@ -1077,6 +1127,8 @@ def main(argv: Optional[list] = None) -> int:
             return _heartbeat_check(config, args)
         if args.command == "audit-public":
             return _audit_public(config, args)
+        if args.command == "honeytokens":
+            return _honeytokens(config, args)
         if args.command == "check":
             return asyncio.run(_check(config, live=not args.offline))
         return asyncio.run(handlers[args.command](config))

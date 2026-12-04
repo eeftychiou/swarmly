@@ -103,6 +103,13 @@ class CodexAdapter(SubprocessAdapter):
     TYPE = "codex"
     SESSIONS_STATE = "codex-sessions"
 
+    def transcript_roots(self) -> List[Path]:
+        """Codex keeps each session's rollout, tool output included, under
+        ``$CODEX_HOME/sessions`` (default ``~/.codex/sessions``)."""
+        home = self.settings.extra_env.get("CODEX_HOME") \
+            or os.environ.get("CODEX_HOME") or "~/.codex"
+        return [Path(home).expanduser() / "sessions"]
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._threads: Dict[str, str] = {}          # context_id -> Codex thread_id
@@ -515,6 +522,10 @@ class CodexThreadAdapter(AgentAdapter):
     """
 
     TYPE = "codex_thread"
+
+    def transcript_roots(self) -> List[Path]:
+        """The queued session's rollout lives where every Codex session does."""
+        return CodexAdapter.transcript_roots(self)  # type: ignore[arg-type]
 
     @classmethod
     def default_settings(cls, cwd: Optional[str] = None, thread: Optional[str] = None,

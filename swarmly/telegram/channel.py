@@ -87,6 +87,7 @@ from swarmly.telegram.projects import (
 from swarmly.telegram.quota import describe_until, quota_resets_at, ttl_for
 from swarmly.telegram.model_list import available_models, cached_models, format_list
 from swarmly.telegram.redact import Redactor
+from swarmly import honeytokens as honeytokens_mod
 from swarmly.telegram.topic_open import (GENERAL_PEER_REPLY_CHARS, GENERAL_REPLY_CHARS,
                                          MAX_POSTS_PER_HOUR, MAX_TOPICS_PER_HOUR,
                                          REPORT_NOTE, SELF_TASK_NOTE,
@@ -928,6 +929,8 @@ class AgentChannel:
         # Rulebook violations the transport saw this bot make (drift.py, admin 24 Oct).
         from swarmly.telegram.drift import DriftLedger
         self.drift = DriftLedger(_state_file(config, "drift"))
+        # security.honeytokens: None unless the operator turned it on (swarmly/honeytokens.py).
+        self.honeytokens = honeytokens_mod.scanner_from_config(config)
         self._hold_path = _state_file(config, "hold")
         held = load_state(self._hold_path, "hold")
         self._hold: Dict[str, Any] = held if held.get("held") else {}
@@ -3316,8 +3319,9 @@ class AgentChannel:
     def _freeze_reason(self) -> str:
         """Why this bot is frozen, in words, with when it ends."""
         why = {"quota": "its provider's quota ran out",
-               "pause": "the admin paused it"}.get(self._freeze_ref or "",
-                                                 f"it was frozen ({self._freeze_ref or 'no reason'})")
+               "pause": "the admin paused it",
+               "honeytoken": "it read a honeytoken (a planted decoy)"}.get(
+                   self._freeze_ref or "", f"it was frozen ({self._freeze_ref or 'no reason'})")
         until = describe_until(self._freeze_until)
         return f"{why}, {until}" if until else why
 
@@ -3545,7 +3549,7 @@ class AgentChannel:
             frozen = {}
         for alias, entry in frozen.items():
             out[str(alias).strip().lower()] = {
-                "quota": "out of quota", "pause": "paused",
+                "quota": "out of quota", "pause": "paused", "honeytoken": "stopped on a honeytoken",
             }.get(str(entry.get("ref") or ""), "frozen")
         me = str(self.config.identity.alias or "").strip().lower()
         try:
@@ -3610,7 +3614,8 @@ class AgentChannel:
             return ""
         parts = []
         for alias, entry in sorted(peers.items()):
-            why = {"quota": "quota ran out", "pause": "paused"}.get(
+            why = {"quota": "quota ran out", "pause": "paused",
+                   "honeytoken": "stopped on a honeytoken"}.get(
                 str(entry.get("ref") or ""), "frozen")
             until = describe_until(entry.get("until"))
             parts.append(f"{alias} ({why}{', ' + until if until else ''})")
@@ -10596,8 +10601,94 @@ class AgentChannel:
         self._pause_where = where or (None, None)
         return "pausing"
 
-    def _resume_self(self) -> bool:
-        """Lift a pause, a pending one or a quota freeze. Whether there was one to lift."""
+    # ------------------------------------------------------------------------------
+    # security.honeytokens: a planted decoy seen in a turn freezes the bot (swarmly/honeytokens.py)
+    # ------------------------------------------------------------------------------
+
+    async def _honeytoken_after_turn(self, adapter: Any, reply: Optional[AdapterReply],
+                                     watch: Any, before: Dict[str, int],
+                                     started: float) -> Optional[Any]:
+        """The tokens this turn saw: in the CLI's output, its reply, or what it added to its
+        session log. None when it saw none."""
+        scanner = self.honeytokens
+        hits = list(getattr(adapter, "honeytoken_hits", []) or [])
+        if hits:
+            adapter.honeytoken_hits.clear()
+        if reply is not None:
+            found = scanner.find("\n".join((reply.text or "", reply.error or "")),
+                                 source="reply")
+            if found is not None:
+                hits.append(found)
+        if watch is not None:
+            def added() -> List[Any]:
+                return [h for _, data in watch.added_since(before, started)
+                        for h in [scanner.find(data, source="transcript")] if h is not None]
+            try:
+                hits += await asyncio.to_thread(added)
+            except Exception:                         # noqa: BLE001 - a log read never kills a turn
+                logger.warning("honeytokens: the session log could not be read", exc_info=True)
+        if not hits:
+            return None
+        ids: List[str] = []
+        labels: List[str] = []
+        sources: List[str] = []
+        for hit in hits:
+            for tid, label in zip(hit.ids, hit.labels or hit.ids):
+                if tid not in ids:
+                    ids.append(tid)
+                    labels.append(label)
+            if hit.source not in sources:
+                sources.append(hit.source)
+        return honeytokens_mod.Hit(ids=tuple(ids), source="+".join(sources),
+                                   labels=tuple(labels))
+
+    async def _honeytoken_tripped(self, hit: Any, event: ChannelEvent,
+                                  turn: Optional[asyncio.Future] = None) -> None:
+        """Stop this bot: drop the reply, end its other turns, freeze until a named /resume,
+        and tell the admin which decoy was read. The token's value is never posted."""
+        alias = self.config.identity.alias
+        logger.error("honeytoken %s seen in %s's turn (%s): freezing", hit.describe(), alias,
+                     hit.source)
+        self.honeytokens.burn(hit)
+        for other in list(self._turns):
+            if other is not turn and not other.done():
+                self._stopping_turns.add(other)
+                other.cancel()
+        self._pause_pending = False
+        self._set_frozen(True, "honeytoken")
+        name = self.config.identity.name
+        await self.send(
+            f"🍯 {alias} stopped: its turn read honeytoken {hit.describe()}, a decoy planted "
+            f"where no agent should look (seen in its {hit.source}). The reply was dropped and "
+            f"{alias} is frozen. Admin: check what it was doing, start a fresh session for this "
+            f"topic if it should not remember the decoy, then /resume@{name}.",
+            chat_id=event.chat_id, thread_id=event.thread_id, allow_when_frozen=True,
+            address_peers=False)
+        await self.send(self._frozen_notice(), allow_when_frozen=True, notice=True)
+
+    async def _honeytoken_inbound(self, hit: Any, event: ChannelEvent) -> None:
+        """A message that carries a decoy is never handed to the agent. The sender read it;
+        this bot did not, so it is not frozen."""
+        sender = event.author_username or event.author_id
+        logger.error("honeytoken %s in a message from %s: not handed to the agent",
+                     hit.describe(), sender)
+        self.honeytokens.burn(hit)
+        await self.send(
+            f"🍯 {self.config.identity.alias} refused a message from {sender}: it carries "
+            f"honeytoken {hit.describe()}, a decoy no agent should have read. Admin: check "
+            "the sender.",
+            chat_id=event.chat_id, thread_id=event.thread_id, allow_when_frozen=True,
+            address_peers=False)
+
+    def _resume_self(self, named: bool = True) -> bool:
+        """Lift a pause, a pending one or a quota freeze. Whether there was one to lift.
+
+        A honeytoken freeze is lifted only by a resume that names this bot: a bare /resume
+        for the whole swarm must not wave it through."""
+        if not named and self._frozen and self._freeze_ref == "honeytoken":
+            logger.info("bare /resume: %s stays frozen on a honeytoken until "
+                        "/resume@%s", self.config.identity.alias, self.config.identity.name)
+            return False
         was = self._frozen or self._pause_pending
         self._pause_pending = False
         self._pause_quiet = False
@@ -10763,10 +10854,13 @@ class AgentChannel:
         command, so a resume clears every freeze it knew of, and a pause reaches the peers in
         each paused bot's next pulse (by then no bot hands out work anyway)."""
         if command == "resume":
-            self._resume_self()
-            back = sorted(self._peers_frozen)
+            self._resume_self(named=False)
+            # A peer stopped on a honeytoken stays frozen through a bare /resume.
+            back = sorted(alias for alias, entry in self._peers_frozen.items()
+                          if (entry or {}).get("ref") != "honeytoken")
             if back:
-                self._peers_frozen.clear()
+                for alias in back:
+                    self._peers_frozen.pop(alias, None)
                 save_state(self._peers_frozen_path, self._peers_frozen, "peer freezes")
                 for alias in back:
                     self._peer_back(alias)
@@ -11106,6 +11200,21 @@ class AgentChannel:
                        event: ChannelEvent) -> Optional[AdapterReply]:
         """Run the adapter as a cancellable task, with a typing indicator while it works."""
         adapter = self._adapter_for(event.chat_id, event.thread_id)
+        scanner = self.honeytokens
+        watch = None
+        before: Dict[str, int] = {}
+        if scanner is not None:
+            scanner.refresh()
+            inbound = scanner.find(incoming.text or "", source="inbound")
+            if inbound is not None:
+                await self._honeytoken_inbound(inbound, event)
+                return None
+            adapter.honeytokens = scanner
+            roots = adapter.transcript_roots()
+            if roots and scanner:
+                watch = honeytokens_mod.TranscriptWatch(roots)
+                before = await asyncio.to_thread(watch.snapshot)
+        wall_started = time.time()
         self.__dict__["_turn_lease_term"] = 0            # never carry a last turn's term
         adapter.acting_coordinator = await self._acting_coordinator()
         adapter.drift_path = str(self.drift.path or "")          # the guard reports here
@@ -11146,6 +11255,12 @@ class AgentChannel:
                 self._turns.add(turn)
                 self._turn_keys[turn] = (event.chat_id, event.thread_id)
                 reply = await turn
+            if scanner is not None:
+                hit = await self._honeytoken_after_turn(adapter, reply, watch, before,
+                                                        wall_started)
+                if hit is not None:
+                    await self._honeytoken_tripped(hit, event, turn)
+                    return None
             captured = _TRANSPORT_REPLIES.get()
             if captured is not None and reply is not None:
                 captured.append(reply)

@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Honeytokens** (`security.honeytokens`, off by default; [docs/HONEYTOKENS.md](docs/HONEYTOKENS.md)).
+  `swarmly-telegram honeytokens plant` writes decoy secrets where no agent turn should look:
+  the signing-key folder, the transport's `.env` and environment, `~/.swarmly`, and beside each
+  working folder. The transport checks every CLI's live output, Claude's and Codex's session
+  logs, the reply, and messages in and out. A bot whose turn reads a decoy is killed mid-run
+  where possible, its reply dropped, and it is frozen until a named `/resume@<bot>`. Based on
+  Anthropic's [honeytokens research](https://www.anthropic.com/research/honeytokens).
+
 ## [0.13.2] - 2026-11-30
 
 ### Fixed

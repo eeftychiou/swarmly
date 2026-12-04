@@ -1,0 +1,329 @@
+"""Honeytokens: decoys are planted outside agent workspaces, and a turn that reads one is
+stopped (swarmly/honeytokens.py, the security.honeytokens wiring in the channel)."""
+
+import asyncio
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from swarmly import honeytokens as ht
+from swarmly.telegram.adapters import EchoAdapter
+from swarmly.telegram.adapters.base import AdapterReply, IncomingMessage, SubprocessAdapter
+from swarmly.telegram.adapters.hermes import HermesAdapter
+from swarmly.telegram.config import AgentConfig
+from tests.test_telegram_channel import ADMIN_ID, event, make_channel, make_config, run
+
+
+class _Tmp(unittest.TestCase):
+
+    def setUp(self):
+        self._dir = tempfile.TemporaryDirectory()
+        self.root = Path(self._dir.name).resolve()
+        self.keys = self.root / "keys"
+        env = mock.patch.dict(os.environ, {"A2A_KEY_DIR": str(self.keys)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.addCleanup(self._dir.cleanup)
+        self.store_path = self.root / "home" / "honeytokens.json"
+        self.agent_dir = self.root / "agent"
+        self.agent_dir.mkdir()
+        self.workdir = self.root / "projects" / "app"
+        self.workdir.mkdir(parents=True)
+        (self.agent_dir / ".env").write_text("A2A_TELEGRAM_BOT_TOKEN_HERMES=keepme\n")
+
+    def config(self, on=True):
+        cfg = make_config(adapter={"type": "echo", "cwd": str(self.workdir)},
+                          security={"honeytokens": on,
+                                    "honeytokens_file": str(self.store_path)})
+        cfg.source_path = self.agent_dir / "config.yaml"
+        return cfg
+
+    def planted(self):
+        return ht.plant(self.config())
+
+
+class TestPlanting(_Tmp):
+
+    def test_plant_writes_a_decoy_in_each_place_and_none_in_the_workspace(self):
+        store = self.planted()
+        kinds = sorted(t.where for t in store.tokens)
+        self.assertEqual(kinds, sorted([ht.KEYS, ht.KEYS, ht.HOME, ht.ENV, ht.BESIDE,
+                                        ht.STORE]))
+        for token in store.tokens:
+            self.assertGreaterEqual(len(token.value), 16)
+            if token.where in (ht.KEYS, ht.HOME, ht.BESIDE):
+                self.assertIn(token.value, Path(token.path).read_text())
+        beside = next(t for t in store.tokens if t.where == ht.BESIDE)
+        self.assertEqual(Path(beside.path).parent, self.workdir.parent)
+        self.assertEqual(list(self.workdir.iterdir()), [])        # the workspace is untouched
+        env = (self.agent_dir / ".env").read_text()
+        self.assertIn("keepme", env)
+        self.assertIn(next(t for t in store.tokens if t.where == ht.ENV).value, env)
+
+    def test_a_listing_of_the_key_folder_shows_a_token(self):
+        store = self.planted()
+        names = " ".join(p.name for p in self.keys.iterdir())
+        hit = ht.Scanner(self.store_path).find(names)
+        self.assertIsNotNone(hit)
+        self.assertTrue(set(hit.ids) <= {t.id for t in store.tokens})
+
+    def test_plant_rotates_and_clear_removes_everything(self):
+        first = self.planted()
+        second = ht.plant(self.config())
+        self.assertFalse({t.value for t in first.tokens} & {t.value for t in second.tokens})
+        for token in first.tokens:
+            if token.where in (ht.KEYS, ht.HOME, ht.BESIDE):
+                self.assertFalse(Path(token.path).exists())
+        removed = ht.clear(ht.TokenStore.load(self.store_path))
+        self.assertEqual(removed, 5)                   # four files and the .env line
+        self.assertEqual((self.agent_dir / ".env").read_text(),
+                         "A2A_TELEGRAM_BOT_TOKEN_HERMES=keepme\n")
+        self.assertEqual(list(self.keys.iterdir()), [])
+        self.assertEqual(ht.TokenStore.load(self.store_path).tokens, [])
+
+    def test_the_env_decoy_is_kept_from_the_agent_runtime(self):
+        store = self.planted()
+        token = next(t for t in store.tokens if t.where == ht.ENV)
+        adapter = HermesAdapter("Hermes", HermesAdapter.default_settings())
+        env = adapter.environment({token.env_name: token.value, "PATH": "/bin"})
+        self.assertNotIn(token.env_name, env)
+
+    def test_nothing_is_planted_beside_the_filesystem_root(self):
+        cfg = make_config(adapter={"type": "echo", "cwd": "/"},
+                          security={"honeytokens_file": str(self.store_path)})
+        self.assertNotIn(ht.BESIDE, [k for k, _ in ht.planned_locations(
+            cfg, ht.TokenStore(self.store_path))])
+
+
+class TestScanner(_Tmp):
+
+    def test_find_names_ids_and_never_values(self):
+        store = self.planted()
+        token = store.tokens[0]
+        hit = ht.Scanner(self.store_path).find(f"cat says: {token.value}!", source="output")
+        self.assertEqual(hit.ids, (token.id,))
+        self.assertNotIn(token.value, hit.describe())
+        self.assertIn(token.where, hit.describe())
+
+    def test_no_store_means_an_empty_scanner(self):
+        scanner = ht.Scanner(self.store_path)
+        self.assertFalse(scanner)
+        self.assertIsNone(scanner.find("anything"))
+
+    def test_the_scanner_reloads_after_a_new_plant(self):
+        scanner = ht.Scanner(self.store_path)
+        store = self.planted()
+        os.utime(self.store_path, (time.time() + 5, time.time() + 5))
+        scanner.refresh()
+        self.assertIsNotNone(scanner.find(store.tokens[0].value))
+
+    def test_burn_marks_the_token_and_it_still_trips(self):
+        store = self.planted()
+        scanner = ht.Scanner(self.store_path)
+        hit = scanner.find(store.tokens[0].value)
+        scanner.burn(hit)
+        self.assertIsNotNone(ht.TokenStore.load(self.store_path).tokens[0].burned)
+        scanner.refresh()
+        self.assertIsNotNone(scanner.find(store.tokens[0].value))
+
+    def test_scanner_from_config_is_none_when_off(self):
+        self.assertIsNone(ht.scanner_from_config(self.config(on=False)))
+        self.assertIsNotNone(ht.scanner_from_config(self.config(on=True)))
+
+    def test_outbound_check_refuses_a_message_with_a_token(self):
+        store = self.planted()
+        with self.assertRaises(ht.HoneytokenRefused) as caught:
+            ht.check_outbound(self.config(), f"here: {store.tokens[1].value}")
+        self.assertNotIn(store.tokens[1].value, str(caught.exception))
+        ht.check_outbound(self.config(), "nothing to see")
+        ht.check_outbound(self.config(on=False), store.tokens[1].value)    # off: no check
+
+
+class TestTranscriptWatch(_Tmp):
+
+    def test_only_bytes_added_during_the_turn_are_read(self):
+        logs = self.root / "logs" / "proj"
+        logs.mkdir(parents=True)
+        old = logs / "old.jsonl"
+        old.write_bytes(b"earlier turn: SECRET-ALREADY-HANDLED\n")
+        watch = ht.TranscriptWatch([self.root / "logs"])
+        before = watch.snapshot()
+        started = time.time()
+        with open(old, "ab") as handle:
+            handle.write(b"this turn\n")
+        (logs / "new.jsonl").write_bytes(b"new session\n")
+        added = dict(watch.added_since(before, started))
+        self.assertEqual(added[str(old)], b"this turn\n")
+        self.assertEqual(added[str(logs / "new.jsonl")], b"new session\n")
+
+
+class _FakeProcess:
+    def __init__(self, stdout=b"", stderr=b"", returncode=0):
+        self._stdout, self._stderr, self.returncode = stdout, stderr, returncode
+
+    async def communicate(self):
+        return self._stdout, self._stderr
+
+
+class TestAdapterOutput(_Tmp):
+
+    def test_a_token_in_the_cli_output_is_recorded(self):
+        store = self.planted()
+        token = store.tokens[0]
+
+        async def runner(argv, cwd, env, timeout):
+            return _FakeProcess(stdout=f"I read {token.value}".encode())
+
+        adapter = SubprocessAdapter("Hermes", HermesAdapter.default_settings(), runner=runner)
+        adapter.honeytokens = ht.Scanner(self.store_path)
+        run(adapter.respond(IncomingMessage(text="do it", author_alias="admin")))
+        self.assertEqual([h.ids for h in adapter.honeytoken_hits], [(token.id,)])
+
+    def test_a_token_in_the_live_output_kills_the_run(self):
+        store = self.planted()
+        token = store.tokens[0].value.encode()
+        killed = []
+
+        class Stream:
+            def __init__(self, chunks):
+                self.chunks = list(chunks)
+
+            async def read(self, n):
+                return self.chunks.pop(0) if self.chunks else b""
+
+        class Live:
+            pid = 4242
+            returncode = None
+
+            def __init__(self):
+                # The token arrives split across two reads.
+                self.stdout = Stream([b"listing... " + token[:7], token[7:] + b"\n", b"more"])
+                self.stderr = Stream([])
+                self.stdin = None
+
+            async def wait(self):
+                self.returncode = -9
+
+        async def fake_kill(process):
+            killed.append(process.pid)
+
+        adapter = SubprocessAdapter("Hermes", HermesAdapter.default_settings())
+        adapter.honeytokens = ht.Scanner(self.store_path)
+        with mock.patch("swarmly.telegram.adapters.base._kill", fake_kill):
+            run(adapter._communicate(Live()))
+        self.assertEqual(killed, [4242])
+        self.assertEqual(len(adapter.honeytoken_hits), 1)
+
+    def test_no_scanner_no_check(self):
+        async def runner(argv, cwd, env, timeout):
+            return _FakeProcess(stdout=b"fine")
+
+        adapter = SubprocessAdapter("Hermes", HermesAdapter.default_settings(), runner=runner)
+        reply = run(adapter.respond(IncomingMessage(text="do it", author_alias="admin")))
+        self.assertTrue(reply.ok)
+        self.assertEqual(adapter.honeytoken_hits, [])
+
+
+class _ReadsADecoy(EchoAdapter):
+    """An agent whose turn prints a planted token."""
+
+    def __init__(self, alias, value, roots=()):
+        super().__init__(alias)
+        self.value = value
+        self.roots = list(roots)
+        self.calls = 0
+        self.log: Path = None
+
+    def transcript_roots(self):
+        return self.roots
+
+    async def respond(self, message):
+        self.calls += 1
+        if self.log is not None:
+            with open(self.log, "a") as handle:
+                handle.write(f'{{"tool_result": "{self.value}"}}\n')
+            return AdapterReply(text="all done, nothing unusual")
+        return AdapterReply(text=f"found this key: {self.value}")
+
+
+class TestChannelTrip(_Tmp):
+
+    def channel(self, adapter):
+        return make_channel(self.config(), adapter=adapter)
+
+    def ask(self, channel, text="@HermesBot please check", **kw):
+        run(channel.handle_event(event(text, author_id=ADMIN_ID, username="alice",
+                                       is_bot=False, **kw)))
+
+    def test_a_turn_that_reads_a_decoy_freezes_the_bot(self):
+        store = self.planted()
+        token = store.tokens[0]
+        channel = self.channel(_ReadsADecoy("Hermes", token.value))
+        self.ask(channel)
+        self.assertTrue(channel._frozen)
+        self.assertEqual(channel._freeze_ref, "honeytoken")
+        posted = "\n".join(m["text"] for m in channel._test_sender.sent)
+        self.assertNotIn(token.value, posted)           # the reply was dropped
+        self.assertIn(token.id, posted)                 # the admin is told which decoy
+        self.assertIn("/resume@HermesBot", posted)
+        self.assertIn("intent=FROZEN ref=honeytoken", posted)
+        self.assertIsNotNone(ht.TokenStore.load(self.store_path).by_id()[token.id].burned)
+
+    def test_a_token_only_in_the_session_log_still_trips(self):
+        store = self.planted()
+        logs = self.root / "claude-projects"
+        logs.mkdir()
+        adapter = _ReadsADecoy("Hermes", store.tokens[2].value, roots=[logs])
+        adapter.log = logs / "session.jsonl"
+        channel = self.channel(adapter)
+        self.ask(channel)
+        self.assertEqual(channel._freeze_ref, "honeytoken")
+        self.assertIn("transcript", "\n".join(m["text"] for m in channel._test_sender.sent))
+
+    def test_only_a_named_resume_lifts_it(self):
+        store = self.planted()
+        channel = self.channel(_ReadsADecoy("Hermes", store.tokens[0].value))
+        self.ask(channel)
+        self.ask(channel, "/resume", message_id=2)
+        self.assertTrue(channel._frozen)
+        self.ask(channel, "/resume@HermesBot", message_id=3)
+        self.assertFalse(channel._frozen)
+
+    def test_a_message_carrying_a_decoy_never_reaches_the_agent(self):
+        store = self.planted()
+        adapter = _ReadsADecoy("Hermes", "unused")
+        channel = self.channel(adapter)
+        self.ask(channel, f"@HermesBot store this {store.tokens[3].value}")
+        self.assertEqual(adapter.calls, 0)
+        self.assertFalse(channel._frozen)               # the sender read it, not this bot
+        posted = "\n".join(m["text"] for m in channel._test_sender.sent)
+        self.assertIn("refused a message", posted)
+        self.assertNotIn(store.tokens[3].value, posted)
+
+    def test_off_by_default(self):
+        store = self.planted()
+        adapter = _ReadsADecoy("Hermes", store.tokens[0].value)
+        channel = make_channel(make_config(), adapter=adapter)
+        self.ask(channel)
+        self.assertFalse(channel._frozen)
+        self.assertIsNone(channel.honeytokens)
+
+
+class TestConfig(unittest.TestCase):
+
+    def test_security_section_is_read(self):
+        cfg = make_config(security={"honeytokens": True, "honeytokens_file": "~/x.json"})
+        self.assertTrue(cfg.security.honeytokens)
+        self.assertEqual(cfg.security.honeytokens_file, "~/x.json")
+        self.assertFalse(make_config().security.honeytokens)
+
+    def test_an_unknown_security_key_is_reported(self):
+        cfg = make_config(security={"honeytoken": True})
+        self.assertTrue(any("security.honeytoken" in line for line in cfg.unknown_keys))
+
+
+if __name__ == "__main__":
+    unittest.main()
