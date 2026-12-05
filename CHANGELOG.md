@@ -6,6 +6,21 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-05
+
+### Added
+
+- **Sandbox** (`run --sandbox`, or `sandbox.backend: docker`; off by default;
+  [docs/SANDBOX.md](docs/SANDBOX.md)). Each turn's CLI runs, with its usual command, in one
+  Docker container per agent that holds only the agent's working folders and its own login.
+  The CLI keeps its full permissions inside the box. Works with Docker Desktop on Windows and
+  macOS and Docker Engine on Linux, for Claude Code, Codex, Reasonix and Antigravity (`agy -p`).
+  A `/stop` or a timeout ends the run inside the container too. `swarmly-telegram
+  sandbox-login` signs a CLI in inside its container once; `swarmly-telegram sandbox-build`
+  builds the image from the Dockerfile shipped in the package. Git sync and topic worktrees
+  run inside the container for a sandboxed agent, so the host never runs git in a checkout
+  the agent can write.
+
 ## [0.14.0] - 2026-12-04
 
 ### Added
@@ -1083,7 +1098,8 @@ First public release.
   GitHub as the durable plane.
 - Roles: coordinator, developer, reviewer, QA tester, researcher, or your own.
 
-[Unreleased]: https://github.com/eeftychiou/swarmly/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/eeftychiou/swarmly/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/eeftychiou/swarmly/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/eeftychiou/swarmly/compare/v0.13.2...v0.14.0
 [0.13.2]: https://github.com/eeftychiou/swarmly/compare/v0.13.1...v0.13.2
 [0.13.1]: https://github.com/eeftychiou/swarmly/compare/v0.13.0...v0.13.1

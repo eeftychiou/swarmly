@@ -216,7 +216,9 @@ Reasonix run anything without asking (at `standard` Claude runs commands and wri
 own tools, and Antigravity's default command skips approvals. Keep the group and the bus
 repository private. Anyone who can address the bot can therefore run code as the user the
 transport runs as. Run each agent as a separate OS user, or in a container or VM, and give
-that account only the files and credentials the agent needs.
+that account only the files and credentials the agent needs. `run --sandbox`
+(`sandbox.backend: docker`) runs each turn's CLI in a Docker container with only the agent's
+working folders and its own login: [SANDBOX.md](SANDBOX.md).
 
 ### Codex — `type: codex`
 

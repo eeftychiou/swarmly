@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import dataclasses
 import json
 import logging
 import os
@@ -31,6 +32,7 @@ from swarmly import __version__
 from swarmly.logsetup import configure as configure_logging
 from swarmly.telegram.channel import AgentChannel, TopicGone, peer_web_ports
 from swarmly.telegram.config import AgentConfig, ConfigError
+from swarmly.telegram.sandbox import UNSANDBOXABLE_TYPES
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -102,8 +104,22 @@ def build_parser() -> argparse.ArgumentParser:
     status = sub.add_parser("reply-status", help="inspect a reply ticket without posting")
     status.add_argument("ticket")
 
-    sub.add_parser("run", help="start long polling and serve the channel; exits 4 "
-                               "when another live transport holds the instance lock")
+    run = sub.add_parser("run", help="start long polling and serve the channel; exits 4 "
+                                     "when another live transport holds the instance lock")
+    run.add_argument("--sandbox", nargs="?", const="docker", choices=("docker", "off"),
+                     default=None,
+                     help="run the agent's CLI in a container (docker); the same as "
+                          "sandbox.backend in config.yaml, which this overrides")
+    login = sub.add_parser("sandbox-login",
+                           help="sign the agent's CLI in inside its sandbox container (once; "
+                                "the login is kept in the sandbox home)")
+    login.add_argument("--shell", action="store_true",
+                       help="open a shell in the container instead of the CLI's sign-in")
+    build = sub.add_parser("sandbox-build",
+                           help="build the sandbox image (sandbox.image, default "
+                                "swarmly-agent:latest) from the Dockerfile shipped with swarmly")
+    build.add_argument("--build-arg", action="append", default=[], metavar="NAME=VALUE",
+                       help="passed to docker build, e.g. INSTALL_AGY=0 (repeatable)")
 
     poll = sub.add_parser(
         "bus-poll",
@@ -321,11 +337,34 @@ async def _check(config: AgentConfig, live: bool = False) -> int:
                 print(f"command         : {command_line}")
             except ConfigError as exc:
                 print(f"command         : INVALID — {exc}")
+    sandboxed = config.sandbox.enabled
+    if sandboxed:
+        from swarmly.telegram.sandbox import docker_available, image_present
+        print(f"sandbox         : docker, image {config.sandbox.image}")
+        for root in config.sandbox.roots:
+            print(f"sandbox mount   : {root}")
+        if live and not docker_available(config.sandbox.docker):
+            problems.append(f"'{config.sandbox.docker}' does not answer (docker version) -- "
+                            "the sandbox needs Docker running: install Docker Desktop or "
+                            "Docker Engine, or turn sandbox.backend off")
+        elif live and not image_present(config.sandbox):
+            problems.append(f"sandbox image {config.sandbox.image} not found -- build it "
+                            "once: swarmly-telegram sandbox-build")
+        if config.identity.role:
+            print("sandbox note    : the role guard (gh/git wrappers) does not run inside "
+                  "the container")
     if command_line and config.adapter.type in _CLI_ADAPTER_TYPES:
         cwds_to_check = [(config.adapter.cwd, "adapter.cwd")]
         for pkey, proj in config.projects.items():
             cwds_to_check.append((proj.cwd, f"project {pkey}"))
         for cwd_path, cwd_label in cwds_to_check:
+            if sandboxed:
+                # The CLI runs in the image, not on PATH; the folder must exist to be mounted
+                # (docker would otherwise create it, owned by root).
+                if cwd_path and not os.path.isdir(os.path.expanduser(str(cwd_path))):
+                    problems.append(f"{cwd_label} {cwd_path} does not exist -- the sandbox "
+                                    "cannot mount it")
+                continue
             missing = _missing_program(command_line, cwd_path)
             if missing:
                 hint = ""
@@ -720,6 +759,30 @@ def _reply(config, args) -> int:
     return 3  # durable submission is NOT proof of Telegram delivery
 
 
+async def _sandbox_login(config: AgentConfig, shell: bool = False) -> int:
+    """Start the agent's container and run its CLI's own sign-in there, interactively.
+
+    Works whether or not ``sandbox.backend`` is set, so the login can be done before the
+    first ``run --sandbox``. The login lands in the sandbox home and outlives the container.
+    """
+    from swarmly.telegram.sandbox import (DockerSandbox, SandboxError, login_argv)
+
+    settings = dataclasses.replace(config.sandbox, backend="docker")
+    sandbox = DockerSandbox(settings, config.identity.alias)
+    try:
+        await sandbox.ensure(sweep=False)      # never end a running transport's turns
+        argv = login_argv(sandbox, "shell" if shell else config.adapter.type,
+                          config.adapter.cwd)
+    except (SandboxError, OSError) as exc:
+        print(f"sandbox error: {exc}", file=sys.stderr)
+        return 1
+    print(f"container {sandbox.name}, home {sandbox.host_home}")
+    if not shell:
+        print("sign in with the CLI's own prompt; quit it when the login is done")
+    program = shutil.which(argv[0]) or argv[0]
+    return subprocess.call([program, *argv[1:]])
+
+
 async def _run(config: AgentConfig) -> int:
     """Start the long-poll transport under the single-instance lock (issue #77).
 
@@ -751,6 +814,11 @@ async def _run(config: AgentConfig) -> int:
             "run: took over the instance lock (%s)", lock.note)
     # Issue #123: the transport (and only the transport) arms the adapter's fail-fast
     # gate -- one-shot bus-poll and CI keep the documented blocking fallback.
+    if config.sandbox.enabled and config.identity.role:
+        logging.getLogger("swarmly.telegram.cli").warning(
+            "sandbox: agent.role is %s, but the role guard's gh/git wrappers do not run inside "
+            "the container; the agent's GH_TOKEN there is limited only by that account",
+            config.identity.role)
     channel = AgentChannel(config, transport=True)
     try:
         await channel.start()
@@ -1111,6 +1179,14 @@ def main(argv: Optional[list] = None) -> int:
         "swarmly-telegram %s for %s (version %s, config %s, debug log %s)", args.command,
         config.identity.alias, __version__, args.config, log_path or "off")
 
+    sandbox_flag = getattr(args, "sandbox", None)
+    if sandbox_flag:
+        # `run --sandbox` turns the container on (or `--sandbox off` turns it off) for this run.
+        config.sandbox = dataclasses.replace(config.sandbox, backend=sandbox_flag)
+        if config.sandbox.enabled and config.adapter.type in UNSANDBOXABLE_TYPES:
+            print(f"config error: --sandbox cannot run adapter.type {config.adapter.type}: it "
+                  "drives a desktop app's live session, not a CLI", file=sys.stderr)
+            return 2
     handlers = {"check": _check, "whoami": _whoami, "run": _run, "discover": _discover}
     try:
         if args.command in ("reply", "reply-status"):
@@ -1131,6 +1207,13 @@ def main(argv: Optional[list] = None) -> int:
             return _honeytokens(config, args)
         if args.command == "check":
             return asyncio.run(_check(config, live=not args.offline))
+        if args.command == "sandbox-login":
+            return asyncio.run(_sandbox_login(config, shell=args.shell))
+        if args.command == "sandbox-build":
+            from swarmly.telegram.sandbox import build_argv
+            argv = build_argv(config.sandbox, args.build_arg)
+            print(" ".join(argv))
+            return subprocess.call([shutil.which(argv[0]) or argv[0], *argv[1:]])
         return asyncio.run(handlers[args.command](config))
     except KeyboardInterrupt:
         logging.getLogger("swarmly.telegram.cli").info("stopped by keyboard interrupt")

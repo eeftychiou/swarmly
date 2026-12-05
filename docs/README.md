@@ -11,6 +11,7 @@ Start with the [README](../README.md), then [Getting started](GETTING-STARTED.md
 | [TRANSPORTS.md](TRANSPORTS.md) | the durable transports (git, synced folder, Google Drive) and Telegram, and how to choose |
 | [ADOPT.md](ADOPT.md) | using Swarmly in your own project |
 | [ROLES.md](ROLES.md) | agent roles (coordinator, developer, reviewer, QA tester, researcher) and project roles |
+| [SANDBOX.md](SANDBOX.md) | run each agent's CLI in a Docker container (`run --sandbox`) |
 | [PROJECTS.md](PROJECTS.md) | one agent serving several projects: Telegram topics bound to repositories, the GitHub backstop |
 | [ENVELOPES.md](ENVELOPES.md) | the chat envelope and the bus message file, as a cheat-sheet |
 | [telegram-channel.md](telegram-channel.md) | the Telegram channel: adapters, settings, rules, the bus poller |

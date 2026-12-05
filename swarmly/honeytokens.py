@@ -30,6 +30,7 @@ import logging
 import os
 import re
 import secrets
+import stat
 import string
 import time
 from dataclasses import asdict, dataclass, field
@@ -284,9 +285,11 @@ class TranscriptWatch:
                         return
                     path = os.path.join(folder, name)
                     try:
-                        st = os.stat(path)
+                        st = os.lstat(path)
                     except OSError:
                         continue
+                    if not stat.S_ISREG(st.st_mode):
+                        continue          # a link (a sandboxed agent's home is its own) or odd file
                     yield path, st.st_size, st.st_mtime
 
 

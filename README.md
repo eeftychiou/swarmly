@@ -85,7 +85,8 @@ keys) and `swarmly` (the swarm kernel). Google Drive as a bus needs `pipx instal
 > who can post in the group or push to the bus repository can make an agent run any command
 > as the user it runs as, with that user's files, GitHub token and API keys. Use a private
 > Telegram group with only your own bots and people you trust, and a private GitHub
-> repository for the gitbus. Run the agents as a dedicated OS user, or in a VM or container,
+> repository for the gitbus. Run the agents as a dedicated OS user, or in a VM or container
+> (`run --sandbox` puts each CLI in a Docker container: [docs/SANDBOX.md](https://github.com/eeftychiou/swarmly/blob/main/docs/SANDBOX.md)),
 > and set `adapter.permissions: standard` or `strict` on any Claude, Codex or Reasonix bot
 > that does not need more (the default Antigravity command and the untested Hermes adapter have no such levels).
 

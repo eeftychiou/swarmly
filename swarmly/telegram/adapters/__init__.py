@@ -93,6 +93,11 @@ def build_adapter(config: AgentConfig, runner: Optional[Runner] = None, *,
         adapter = ADAPTER_TYPES[kind](config.identity.alias, settings, runner=runner,
                                       git_identity=identity)
     apply_role(adapter, config)
+    sandbox_settings = getattr(config, "sandbox", None)
+    if sandbox_settings is not None and sandbox_settings.enabled \
+            and isinstance(adapter, SubprocessAdapter):
+        from swarmly.telegram.sandbox import for_agent
+        adapter.sandbox = for_agent(sandbox_settings, config.identity.alias)
     github = getattr(config, "github", None)
     if github is not None and github.token_env:
         adapter.github_token_env = github.token_env
