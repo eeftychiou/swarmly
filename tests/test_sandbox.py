@@ -87,6 +87,7 @@ class TestPaths(unittest.TestCase):
         self.assertEqual(sb.container_path(r"\\nas\share\x", windows=True),
                          "/unc/nas/share/x")
 
+    @unittest.skipIf(os.name == "nt", "POSIX paths; Windows mapping is tested above")
     def test_a_turn_outside_the_mounts_is_refused(self):
         box = sb.DockerSandbox(settings(roots=["/work/repo"]), "Codex", windows=False)
         with mock.patch.object(sb.Path, "resolve", lambda self: self):
@@ -110,7 +111,10 @@ class TestPaths(unittest.TestCase):
 class TestContainer(unittest.TestCase):
 
     def box(self, **raw):
-        return sb.DockerSandbox(settings(**raw), "Codex", windows=False)
+        # Roots given as they would be resolved on a POSIX host, on any test host.
+        s = settings(**raw)
+        s.roots = ["/work/repo"]
+        return sb.DockerSandbox(s, "Codex", windows=False)
 
     def test_run_args_mount_only_the_work_folders_and_the_home(self):
         box = self.box(home="/srv/codex-home", memory="4g", pids_limit=256, user="1000:1000")
@@ -118,7 +122,7 @@ class TestContainer(unittest.TestCase):
         joined = " ".join(args)
         self.assertIn("--cap-drop ALL", joined)
         self.assertIn("no-new-privileges", joined)
-        self.assertIn("-v /srv/codex-home:/home/agent", joined)
+        self.assertIn(f"-v {Path('/srv/codex-home')}:/home/agent", joined)
         self.assertIn("-v /work/repo:/work/repo", joined)
         self.assertNotIn("docker.sock", joined)
         self.assertEqual(args.count("-v"), 2)
@@ -132,15 +136,17 @@ class TestContainer(unittest.TestCase):
     def test_exec_keeps_the_argv_and_passes_values_by_name(self):
         box = self.box()
         argv = ["codex", "exec", "--json", "say; rm -rf /"]
-        out = box.exec_argv(argv, cwd="/work/repo", env_names=["GH_TOKEN"], turn_id="t1")
+        with mock.patch.object(box, "map_cwd", return_value="/work/repo"):
+            out = box.exec_argv(argv, cwd="/work/repo", env_names=["GH_TOKEN"], turn_id="t1")
+            with_stdin = box.exec_argv(argv, cwd="/work/repo", env_names=[], turn_id="t",
+                                       stdin=True)
         self.assertEqual(out[:2], ["docker", "exec"])
         self.assertNotIn("-i", out)
         self.assertEqual(out[out.index("-w") + 1], "/work/repo")
         self.assertEqual(out[out.index("-e") + 1], "GH_TOKEN")      # a name, never a value
         self.assertEqual(out[-len(argv):], argv)
         self.assertIn("setsid", out)
-        self.assertIn("-i", box.exec_argv(argv, cwd="/work/repo", env_names=[], turn_id="t",
-                                          stdin=True))
+        self.assertIn("-i", with_stdin)
 
     def test_env_names_leave_the_transport_secrets_out(self):
         env = {"GH_TOKEN": "g", "GIT_AUTHOR_NAME": "Codex", "OPENAI_API_KEY": "k",
@@ -165,6 +171,11 @@ class FakeProcess:
     async def communicate(self, data=None):
         self.returncode = self._rc
         return self._out, self._err
+
+    async def wait(self):
+        if self.returncode is None:
+            self.returncode = self._rc
+        return self.returncode
 
     def kill(self):
         self.returncode = -9
@@ -213,7 +224,9 @@ class TestAdapterWiring(unittest.TestCase):
 
         killer = asyncio.run(run())
         argv, kwargs = calls[0]
-        self.assertEqual(argv[:2], ("docker", "exec"))
+        # On Windows the client is resolved to docker.exe's full path.
+        self.assertEqual(Path(argv[0]).stem.lower(), "docker")
+        self.assertEqual(argv[1], "exec")
         self.assertEqual(list(argv[-3:]), ["mycli", "--print", "hi"])
         self.assertIn(box.name, argv)
         self.assertNotIn("A2A_TELEGRAM_BOT_TOKEN_CODEX", argv)
