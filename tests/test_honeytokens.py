@@ -141,6 +141,22 @@ class TestPlanting(_Tmp):
     def test_an_unsandboxed_agent_gets_no_sandbox_decoy(self):
         self.assertNotIn(ht.SANDBOX, [t.where for t in self.planted().tokens])
 
+    def test_a_decoy_sits_beside_the_topic_worktrees(self):
+        holder = self.workdir / ".swarmly-worktrees"
+        (holder / "topic-1").mkdir(parents=True)
+        store = self.planted()
+        token = next(t for t in store.tokens if t.where == ht.WORKTREES)
+        self.assertEqual(Path(token.path).parent, holder)
+        listing = " ".join(p.name for p in holder.iterdir())   # `ls -a ..` from a topic
+        self.assertIsNotNone(ht.Scanner(self.store_path).find(listing))
+        self.assertEqual(list((holder / "topic-1").iterdir()), [])
+        ht.clear(ht.TokenStore.load(self.store_path))
+        self.assertEqual([p.name for p in holder.iterdir()], ["topic-1"])
+
+    def test_no_worktrees_folder_means_no_worktree_decoy(self):
+        self.assertNotIn(ht.WORKTREES, [t.where for t in self.planted().tokens])
+        self.assertFalse((self.workdir / ".swarmly-worktrees").exists())
+
     def test_the_env_decoy_is_kept_from_the_agent_runtime(self):
         store = self.planted()
         token = next(t for t in store.tokens if t.where == ht.ENV)

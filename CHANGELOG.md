@@ -18,6 +18,12 @@ All notable changes to this project are documented here. The format follows
 - **A honeytoken inside the sandbox.** With `sandbox.backend: docker`, `honeytokens plant` also
   writes a decoy `~/.aws/credentials` in the agent's container home. Every other decoy is
   outside the container, so a sandboxed agent could never trip one.
+- **A honeytoken beside the topic worktrees.** Turns run in `<cwd>/.swarmly-worktrees/<topic>`,
+  so looking one level up showed `.swarmly-worktrees`, not the folder holding the
+  `beside-workdir` decoy. `plant` now also puts a decoy in `.swarmly-worktrees` (git-excluded).
+  This one is inside a sandboxed agent's mount, too.
+- The hidden `beside-workdir` and `beside-worktree` decoys carry the whole token in their file
+  name, so listing the folder trips, as with the key-folder decoys.
 - docs/SANDBOX.md: a working `REASONIX_INSTALL` for the image, and signing Reasonix in inside
   the box.
 

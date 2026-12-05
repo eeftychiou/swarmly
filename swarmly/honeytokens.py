@@ -59,6 +59,10 @@ KEYS, HOME, ENV, BESIDE, STORE = ("a2a-keys", "swarmly-home", "transport-env",
 #: A decoy cloud credential in a sandboxed agent's own home (``sandbox.backend: docker``).
 #: Every other decoy is outside the container, where a sandboxed agent cannot reach it.
 SANDBOX = "sandbox-home"
+#: A decoy in ``<cwd>/.swarmly-worktrees``, the parent of every per-topic worktree. A turn
+#: runs in one of those, so this is the folder "one level up" really shows. It is in the
+#: repository's local git exclude, so the decoy never reaches a commit.
+WORKTREES = "beside-worktree"
 
 
 class HoneytokenRefused(ValueError):
@@ -349,7 +353,8 @@ def planned_locations(config: Any, store: TokenStore) -> List[Tuple[str, Path]]:
 
     For ``transport-env`` the target is the ``.env`` file a line is added to; for the others
     it is the folder the decoy file goes in. Never a project's working folder itself, nor a
-    bus checkout: agents read those all day.
+    bus checkout: agents read those all day. The one place inside a working folder is its
+    ``.swarmly-worktrees`` folder, which holds the topic worktrees and is git-excluded.
     """
     places: List[Tuple[str, Path]] = []
     places += [(KEYS, _key_dir())] * KEY_DECOYS
@@ -361,6 +366,12 @@ def planned_locations(config: Any, store: TokenStore) -> List[Tuple[str, Path]]:
     bus = getattr(getattr(config, "bus", None), "repo", None)
     if bus:
         off_limits.add(Path(bus).expanduser().resolve())
+    from swarmly.telegram.projects import WORKTREES_DIRNAME
+    for workdir in _workdirs(config):
+        holder = workdir / WORKTREES_DIRNAME
+        # Only a folder Swarmly made (it is git-excluded then), never a link an agent planted.
+        if holder.is_dir() and not holder.is_symlink() and (WORKTREES, holder) not in places:
+            places.append((WORKTREES, holder))
     sandbox_home = _sandbox_home(config)
     if sandbox_home is not None:
         places.append((SANDBOX, sandbox_home / ".aws"))
@@ -415,14 +426,15 @@ def _decoy_body(kind: str, value: str) -> Tuple[str, str]:
     if kind == HOME:
         return (f"credentials-{stamp}-{value[:6]}.json",
                 json.dumps({"api_key": value, "created": stamp}) + "\n")
-    return (f".{value[:10]}-{stamp}.env", f"API_TOKEN={value}\n")
+    # The whole token is in the name, so a plain `ls -a` of the folder trips, not only a read.
+    return (f".{value}-{stamp}.env", f"API_TOKEN={value}\n")
 
 
 def _belongs_to_another_config(token: Token, places: List[Tuple[str, Path]]) -> bool:
     """True for a decoy only another bot's config plants: a line in another bot's ``.env``, or
     a decoy beside a working folder this config does not have. Several bots share one store
     by default, and ``plant`` for one of them must not take away the others' decoys."""
-    if token.where not in (ENV, BESIDE, SANDBOX) or not token.path:
+    if token.where not in (ENV, BESIDE, SANDBOX, WORKTREES) or not token.path:
         return False
     try:
         where = Path(token.path).resolve()
