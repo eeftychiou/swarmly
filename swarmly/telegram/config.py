@@ -44,6 +44,9 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
+from swarmly.telegram.sandbox import UNSANDBOXABLE_TYPES, SandboxSettings
+from swarmly.telegram.sandbox import parse_settings as parse_sandbox
+
 if TYPE_CHECKING:
     from swarmly.telegram.roles import Role
 
@@ -194,7 +197,7 @@ def _parse_float(where: str, value: Any, default: float) -> float:
 #: against :class:`ChannelLimits`.
 KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
     "": ("agent", "peers", "adapter", "limits", "fallback", "bus", "projects", "github",
-         "control", "web", "public_redactions", "swarm", "state", "security"),
+         "control", "web", "public_redactions", "swarm", "state", "security", "sandbox"),
     "agent": ("name", "alias", "bot_token", "bot_token_env", "home_channel_id",
               "admin_user_id", "maintainer_username", "allowed_users", "git_name",
               "git_email", "role"),
@@ -208,6 +211,8 @@ KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
     "fallback": ("gitbus_root", "gitbus_ref", "gitbus_poll_minutes"),
     "projects": ("repo", "cwd", "topics", "worktrees", "reply_chars"),
     "security": ("honeytokens", "honeytokens_file"),
+    "sandbox": ("backend", "image", "home", "mounts", "env", "docker", "network", "memory",
+                "cpus", "pids_limit", "user"),
     "github": ("login", "token_env", "poll_minutes", "mark_read", "tracking_label",
                "backlog_hours"),
     # issue #117: where the pinned dashboard lives -- it rides the heartbeat, so no interval
@@ -238,7 +243,8 @@ def unknown_keys(data: Dict[str, Any]) -> List[str]:
             found.append(f"{where}: unknown key, ignored{hint}")
 
     report("", data, KNOWN_KEYS[""])
-    for section in ("agent", "adapter", "bus", "fallback", "github", "swarm", "security"):
+    for section in ("agent", "adapter", "bus", "fallback", "github", "swarm", "security",
+                    "sandbox"):
         raw = data.get(section)
         if isinstance(raw, dict):
             report(section, raw, KNOWN_KEYS[section])
@@ -1151,6 +1157,9 @@ class AgentConfig:
     state: StateSettings = field(default_factory=StateSettings)
     #: Honeytokens and other tripwires (off by default).
     security: SecuritySettings = field(default_factory=SecuritySettings)
+    #: Run the agent's CLI in a container (``sandbox.backend: docker``; off by default).
+    #: Config-only, like ``security``: a boundary a chat could switch off is no boundary.
+    sandbox: SandboxSettings = field(default_factory=SandboxSettings)
     #: Issue #22: literal -> replacement, applied to everything that leaves the host (bus
     #: payloads and GitHub-facing text). Empty by default: nothing is redacted until the
     #: operator names what is sensitive on this machine.
@@ -1584,6 +1593,18 @@ class AgentConfig:
         elif security_raw is not None:
             raise ConfigError("'security' must be a mapping")
 
+        try:
+            sandbox = parse_sandbox(
+                data.get("sandbox"),
+                roots=[adapter.cwd, *(p.cwd for p in projects_dict.values())])
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from None
+        if sandbox.enabled and adapter.type in UNSANDBOXABLE_TYPES:
+            raise ConfigError(
+                f"sandbox.backend: docker cannot run adapter.type {adapter.type}: it drives a "
+                "desktop app's live session, not a CLI; use "
+                f"{adapter.type.replace('_thread', '')} instead")
+
         unknown = unknown_keys(data)
         # Review P1-8: only numeric user ids authorise a person.
         unknown += [f"agent.allowed_users: {name!r} is a handle, ignored: list the person's "
@@ -1595,7 +1616,7 @@ class AgentConfig:
         swarm = dict(swarm_raw) if isinstance(swarm_raw, dict) else {}
         return cls(identity=identity, peers=peers, peer_roles=peer_roles, adapter=adapter, limits=limits,
                    fallback=fallback, bus=bus, projects=projects_dict, github=github,
-                   control=control, web=web, state=state, security=security,
+                   control=control, web=web, state=state, security=security, sandbox=sandbox,
                    public_redactions=public_redactions, swarm=swarm, source_path=source_path,
                    _bus_poll_minutes_explicit=bool(bus_poll_explicit),
                    unknown_keys=unknown)

@@ -161,6 +161,8 @@ class ClaudeAdapter(SubprocessAdapter):
     def transcript_roots(self) -> List[Path]:
         """Claude Code keeps every session, tool results included, under
         ``$CLAUDE_CONFIG_DIR/projects`` (default ``~/.claude/projects``)."""
+        if self.sandbox is not None:
+            return [self.sandbox.home_path(".claude", "projects")]
         home = self.settings.extra_env.get("CLAUDE_CONFIG_DIR") \
             or os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"
         return [Path(home).expanduser() / "projects"]

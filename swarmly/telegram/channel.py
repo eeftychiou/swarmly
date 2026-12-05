@@ -954,7 +954,8 @@ class AgentChannel:
             self.replies = ReplyStore(reply_state_path(config),
                                       reply_chars=config.limits.reply_chars)
 
-        self.router = ProjectRouter(list(config.projects.values()), config.identity.home_channel_id)
+        self.router = ProjectRouter(list(config.projects.values()), config.identity.home_channel_id,
+                                    relative_worktrees=_relative_worktrees(config))
         self._project_adapters: Dict[str, AgentAdapter] = {}
         # Issue #63: /cleanup. The ledger is the only record of the General message ids this
         # transport could still delete (the Bot API cannot list a chat's history), and the
@@ -1059,7 +1060,8 @@ class AgentChannel:
         key = (str(base), name)
         with self._topic_folders_lock:                 # one creation per topic, even raced
             if key not in self._topic_folders:
-                self._topic_folders[key] = ensure_topic_worktree(base, name)
+                extra = {"relative": True} if _relative_worktrees(self.config) else {}
+                self._topic_folders[key] = ensure_topic_worktree(base, name, **extra)
             return self._topic_folders[key]
 
     async def resolve_topic_folder(self, chat_id: int, thread_id: Optional[int]) -> None:
@@ -14143,6 +14145,13 @@ def _store_unreadable(store: Any) -> bool:
     every row another bot published -- missing, never empty.
     """
     return "state store" in list(getattr(store, "unreadable", None) or [])
+
+
+def _relative_worktrees(config: AgentConfig) -> bool:
+    """Whether topic worktrees link by relative paths: in a sandbox on Windows, where the
+    container sees the checkout at another path (``/c/...``), an absolute link breaks git."""
+    sandbox = getattr(config, "sandbox", None)
+    return bool(sandbox is not None and sandbox.enabled and os.name == "nt")
 
 
 def _state_file(config: AgentConfig, stem: str, suffix: Optional[str] = None) -> Optional[Path]:

@@ -1,0 +1,343 @@
+"""sandbox.backend: docker -- each turn's CLI runs, unchanged, in the agent's container."""
+
+import asyncio
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from swarmly.telegram import sandbox as sb
+from swarmly.telegram.adapters import build_adapter
+from swarmly.telegram.adapters.base import IncomingMessage, SubprocessAdapter, _kill
+from swarmly.telegram.config import AdapterSettings, AgentConfig, ConfigError
+
+
+def settings(**raw):
+    roots = raw.pop("roots", ["/work/repo"])
+    return sb.parse_settings({"backend": "docker", **raw}, roots=roots)
+
+
+def config(adapter_type="codex", sandbox=None, cwd=None, projects=None):
+    data = {"agent": {"alias": "Codex", "name": "CodexBot"},
+            "adapter": {"type": adapter_type, "cwd": cwd or tempfile.gettempdir()}}
+    if sandbox is not None:
+        data["sandbox"] = sandbox
+    if projects:
+        data["projects"] = projects
+    return AgentConfig.from_dict(data)
+
+
+class TestSettings(unittest.TestCase):
+
+    def test_off_by_default(self):
+        cfg = config()
+        self.assertFalse(cfg.sandbox.enabled)
+        self.assertEqual(cfg.sandbox.backend, "off")
+
+    def test_docker_backend_and_its_roots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp, "repo")
+            other = Path(tmp, "other")
+            repo.mkdir()
+            other.mkdir()
+            cfg = config(sandbox={"backend": "docker", "mounts": [str(other)]}, cwd=str(repo),
+                         projects={"web": {"repo": "o/web", "cwd": str(repo / "sub"),
+                                           "topics": [5]}})
+            self.assertTrue(cfg.sandbox.enabled)
+            # repo/sub is inside repo: one mount shows both.
+            self.assertEqual(sorted(cfg.sandbox.roots),
+                             sorted([str(repo.resolve()), str(other.resolve())]))
+
+    def test_bad_values_name_the_key(self):
+        for raw, word in (({"backend": "podman"}, "sandbox.backend"),
+                          ({"backend": "docker", "env": "X"}, "sandbox.env"),
+                          ({"backend": "docker", "env": ["1BAD"]}, "sandbox.env"),
+                          ({"backend": "docker", "pids_limit": 0}, "sandbox.pids_limit")):
+            with self.assertRaises(ConfigError) as caught:
+                config(sandbox=raw)
+            self.assertIn(word, str(caught.exception))
+
+    def test_unknown_key_is_reported(self):
+        cfg = config(sandbox={"backend": "docker", "imgae": "x"})
+        self.assertTrue(any("sandbox.imgae" in line for line in cfg.unknown_keys))
+
+    def test_desktop_session_adapters_are_refused(self):
+        for kind in ("codex_thread", "antigravity_thread"):
+            with self.assertRaises(ConfigError) as caught:
+                AgentConfig.from_dict({
+                    "agent": {"alias": "A", "name": "ABot"},
+                    "adapter": {"type": kind, "cwd": tempfile.gettempdir(),
+                                "conversation": "x"},
+                    "sandbox": {"backend": "docker"}})
+            self.assertIn("live session", str(caught.exception))
+
+
+class TestPaths(unittest.TestCase):
+
+    def test_posix_paths_are_the_same_inside(self):
+        self.assertEqual(sb.container_path("/home/efty/repo", windows=False), "/home/efty/repo")
+
+    def test_windows_paths(self):
+        self.assertEqual(sb.container_path(r"C:\Users\eftyc\repo", windows=True),
+                         "/c/Users/eftyc/repo")
+        self.assertEqual(sb.container_path(r"D:\\", windows=True), "/d")
+        self.assertEqual(sb.container_path(r"\\nas\share\x", windows=True),
+                         "/unc/nas/share/x")
+
+    def test_a_turn_outside_the_mounts_is_refused(self):
+        box = sb.DockerSandbox(settings(roots=["/work/repo"]), "Codex", windows=False)
+        with mock.patch.object(sb.Path, "resolve", lambda self: self):
+            self.assertEqual(box.map_cwd("/work/repo/.swarmly-worktrees/topic-7"),
+                             "/work/repo/.swarmly-worktrees/topic-7")
+            with self.assertRaises(sb.SandboxError):
+                box.map_cwd("/work/repository")           # a prefix, not a child
+            with self.assertRaises(sb.SandboxError):
+                box.map_cwd("/etc")
+
+    def test_windows_containment_ignores_case(self):
+        self.assertTrue(sb._inside(r"c:\users\x\repo\wt", r"C:\Users\x\repo", windows=True))
+        self.assertFalse(sb._inside(r"C:\Users\x\repo2", r"C:\Users\x\repo", windows=True))
+
+    def test_names(self):
+        self.assertEqual(sb.container_name("Antigravity Bot"), "swarmly-antigravity-bot")
+        self.assertEqual(sb.default_home("Codex"),
+                         Path.home() / ".swarmly" / "sandbox" / "codex")
+
+
+class TestContainer(unittest.TestCase):
+
+    def box(self, **raw):
+        return sb.DockerSandbox(settings(**raw), "Codex", windows=False)
+
+    def test_run_args_mount_only_the_work_folders_and_the_home(self):
+        box = self.box(home="/srv/codex-home", memory="4g", pids_limit=256, user="1000:1000")
+        args = box.run_args()
+        joined = " ".join(args)
+        self.assertIn("--cap-drop ALL", joined)
+        self.assertIn("no-new-privileges", joined)
+        self.assertIn("-v /srv/codex-home:/home/agent", joined)
+        self.assertIn("-v /work/repo:/work/repo", joined)
+        self.assertNotIn("docker.sock", joined)
+        self.assertEqual(args.count("-v"), 2)
+        self.assertIn("--user 1000:1000", joined)
+        self.assertEqual(args[-3:], [sb.DEFAULT_IMAGE, "sleep", "infinity"])
+
+    def test_changed_settings_change_the_spec(self):
+        self.assertNotEqual(self.box(image="a").spec_hash(), self.box(image="b").spec_hash())
+        self.assertEqual(self.box().spec_hash(), self.box().spec_hash())
+
+    def test_exec_keeps_the_argv_and_passes_values_by_name(self):
+        box = self.box()
+        argv = ["codex", "exec", "--json", "say; rm -rf /"]
+        out = box.exec_argv(argv, cwd="/work/repo", env_names=["GH_TOKEN"], turn_id="t1")
+        self.assertEqual(out[:2], ["docker", "exec"])
+        self.assertNotIn("-i", out)
+        self.assertEqual(out[out.index("-w") + 1], "/work/repo")
+        self.assertEqual(out[out.index("-e") + 1], "GH_TOKEN")      # a name, never a value
+        self.assertEqual(out[-len(argv):], argv)
+        self.assertIn("setsid", out)
+        self.assertIn("-i", box.exec_argv(argv, cwd="/work/repo", env_names=[], turn_id="t",
+                                          stdin=True))
+
+    def test_env_names_leave_the_transport_secrets_out(self):
+        env = {"GH_TOKEN": "g", "GIT_AUTHOR_NAME": "Codex", "OPENAI_API_KEY": "k",
+               "A2A_TELEGRAM_BOT_TOKEN_CODEX": "bot", "PATH": "/usr/bin", "HOME": "/h",
+               "MY_VAR": "v", "SHELL_THING": "x"}
+        names = self.box(env=["MY_VAR"]).env_names(env)
+        self.assertEqual(set(names), {"GH_TOKEN", "GIT_AUTHOR_NAME", "OPENAI_API_KEY", "MY_VAR"})
+
+    def test_one_object_per_agent(self):
+        s = settings()
+        self.assertIs(sb.for_agent(s, "Codex"), sb.for_agent(s, "Codex"))
+        self.assertIsNone(sb.for_agent(sb.SandboxSettings(), "Codex"))
+
+
+class FakeProcess:
+    def __init__(self, rc=0, out=b"done", err=b""):
+        self.returncode = None
+        self.pid = 4242
+        self._rc, self._out, self._err = rc, out, err
+        self.stdin = None
+
+    async def communicate(self, data=None):
+        self.returncode = self._rc
+        return self._out, self._err
+
+    def kill(self):
+        self.returncode = -9
+
+
+class TestAdapterWiring(unittest.TestCase):
+
+    def test_build_adapter_attaches_the_container(self):
+        cfg = config(sandbox={"backend": "docker"})
+        adapter = build_adapter(cfg)
+        self.assertIsInstance(adapter.sandbox, sb.DockerSandbox)
+        self.assertIs(build_adapter(cfg).sandbox, adapter.sandbox)
+        self.assertIsNone(build_adapter(config()).sandbox)
+        self.assertIsNone(build_adapter(config("echo", sandbox={"backend": "docker"})).sandbox)
+
+    def test_transcripts_and_state_are_read_from_the_sandbox_home(self):
+        with tempfile.TemporaryDirectory() as home:
+            for kind, rel in (("claude", ".claude/projects"), ("codex", ".codex/sessions"),
+                              ("reasonix", ".reasonix/projects"),
+                              ("antigravity", ".gemini/antigravity-cli/brain")):
+                adapter = build_adapter(config(kind, sandbox={"backend": "docker",
+                                                              "home": home}))
+                roots = adapter.transcript_roots()
+                self.assertIn(Path(home) / rel, roots, kind)
+
+    def test_a_turn_runs_in_the_container_and_a_stop_ends_it_there(self):
+        cfg = config("custom", sandbox={"backend": "docker"})
+        cfg.adapter.command = "mycli --print {prompt}"
+        adapter = build_adapter(cfg)
+        box = adapter.sandbox
+        calls = []
+
+        async def fake_exec(*argv, **kwargs):
+            calls.append((argv, kwargs))
+            return FakeProcess()
+
+        async def run():
+            with mock.patch.object(box, "ensure", mock.AsyncMock()), \
+                    mock.patch("asyncio.create_subprocess_exec", fake_exec), \
+                    mock.patch.dict(os.environ, {"A2A_TELEGRAM_BOT_TOKEN_CODEX": "bot"}):
+                process = await adapter._sandbox_runner(
+                    ["mycli", "--print", "hi"], cfg.adapter.cwd, adapter.environment())
+                with mock.patch.object(box, "kill_turn", mock.AsyncMock()) as killer:
+                    await _kill(process)
+                return killer
+
+        killer = asyncio.run(run())
+        argv, kwargs = calls[0]
+        self.assertEqual(argv[:2], ("docker", "exec"))
+        self.assertEqual(list(argv[-3:]), ["mycli", "--print", "hi"])
+        self.assertIn(box.name, argv)
+        self.assertNotIn("A2A_TELEGRAM_BOT_TOKEN_CODEX", argv)
+        killer.assert_awaited_once()
+
+    def test_a_sandbox_problem_is_a_failed_turn_not_a_crash(self):
+        cfg = config("custom", sandbox={"backend": "docker"})
+        cfg.adapter.command = "mycli {prompt}"
+        adapter = build_adapter(cfg)
+        with mock.patch.object(adapter.sandbox, "ensure",
+                               mock.AsyncMock(side_effect=sb.SandboxError("no docker"))):
+            reply = asyncio.run(adapter.respond(IncomingMessage(text="hi", author_alias="Efty")))
+        self.assertFalse(reply.ok)
+        self.assertIn("sandbox: no docker", reply.error)
+
+
+class TestEnsure(unittest.TestCase):
+
+    def run_ensure(self, answers):
+        box = sb.DockerSandbox(settings(home=tempfile.mkdtemp()), "Codex", windows=False)
+        seen = []
+
+        async def fake(*args, timeout=sb.DOCKER_TIMEOUT):
+            seen.append(args)
+            for prefix, answer in answers:
+                if args[:len(prefix)] == prefix:
+                    return answer(box) if callable(answer) else answer
+            return 0, "", ""
+
+        with mock.patch.object(box, "_docker", fake):
+            asyncio.run(box.ensure())
+        return box, seen
+
+    def test_creates_the_container_when_missing(self):
+        _, seen = self.run_ensure([(("inspect",), (1, "", "No such object"))])
+        self.assertTrue(any(a[0] == "run" for a in seen))
+        self.assertTrue(any(a[0] == "exec" for a in seen))      # the leftover-turn sweep
+
+    def test_replaces_a_container_made_with_other_settings(self):
+        _, seen = self.run_ensure([(("inspect",), (0, "true oldspec", ""))])
+        self.assertIn(("rm", "-f", "swarmly-codex"), seen)
+        self.assertTrue(any(a[0] == "run" for a in seen))
+
+    def test_starts_a_stopped_container(self):
+        _, seen = self.run_ensure([(("inspect",), lambda box: (0, f"false {box.spec_hash()}", ""))])
+        self.assertIn(("start", "swarmly-codex"), seen)
+        self.assertFalse(any(a[0] == "run" for a in seen))
+
+    def test_a_failed_create_says_why(self):
+        with self.assertRaises(sb.SandboxError) as caught:
+            self.run_ensure([(("inspect",), (1, "", "")),
+                             (("run",), (125, "", "Unable to find image 'x'"))])
+        self.assertIn("Unable to find image", str(caught.exception))
+
+
+class TestCli(unittest.TestCase):
+
+    def test_run_sandbox_flag_turns_it_on(self):
+        from swarmly.telegram import cli
+        seen = {}
+
+        async def fake_run(cfg):
+            seen["sandbox"] = cfg.sandbox
+            return 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "config.yaml")
+            path.write_text("agent: {alias: Codex, name: CodexBot}\n"
+                            f"adapter: {{type: codex, cwd: '{tmp}'}}\n", encoding="utf-8")
+            with mock.patch.object(cli, "_run", fake_run), \
+                    mock.patch.object(cli, "configure_logging", return_value=None):
+                self.assertEqual(cli.main(["--config", str(path), "run", "--sandbox"]), 0)
+        self.assertTrue(seen["sandbox"].enabled)
+
+
+class TestRelativeWorktrees(unittest.TestCase):
+
+    def test_relative_links_only_when_asked(self):
+        from swarmly.telegram import projects
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(argv)
+            if "add" in argv:
+                Path(argv[argv.index("add") + 1]).mkdir(parents=True)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(projects.subprocess, "run", fake_run), \
+                mock.patch.object(projects, "_ensure_git_exclude"):
+            projects.ensure_topic_worktree(tmp, "topic-1", relative=True)
+            projects.ensure_topic_worktree(tmp, "topic-2")
+        adds = [c for c in calls if "add" in c]
+        self.assertIn("worktree.useRelativePaths=true", adds[0])
+        self.assertNotIn("worktree.useRelativePaths=true", adds[1])
+
+
+@unittest.skipUnless(os.environ.get("SWARMLY_DOCKER_TESTS") and shutil.which("docker"),
+                     "set SWARMLY_DOCKER_TESTS=1 with Docker and the swarmly-agent image")
+class TestRealDocker(unittest.TestCase):
+    """A real container: a turn runs inside, and a timeout ends it inside too."""
+
+    def test_turn_and_stop(self):
+        with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as home:
+            s = sb.parse_settings({"backend": "docker", "home": home}, roots=[work])
+            st = AdapterSettings(type="custom", cwd=work, timeout_seconds=3,
+                                 command="sh -c {prompt}")
+            adapter = SubprocessAdapter("SandboxTest", st)
+            adapter.sandbox = sb.DockerSandbox(s, "SandboxTest")
+            try:
+                process, out, _ = asyncio.run(adapter._run(
+                    adapter.build_argv("pwd; echo $GIT_AUTHOR_NAME; touch made")))
+                self.assertEqual(process.returncode, 0)
+                self.assertIn(b"SandboxTest", out)
+                self.assertTrue(Path(work, "made").exists())
+                with self.assertRaises(asyncio.TimeoutError):
+                    asyncio.run(adapter._run(adapter.build_argv("sleep 120")))
+                ps = subprocess.run(["docker", "exec", adapter.sandbox.name, "ps", "-eo", "cmd"],
+                                    capture_output=True, text=True).stdout
+                self.assertNotIn("sleep 120", ps)
+            finally:
+                subprocess.run(["docker", "rm", "-f", adapter.sandbox.name],
+                               capture_output=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

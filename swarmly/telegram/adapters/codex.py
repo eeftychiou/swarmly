@@ -106,6 +106,8 @@ class CodexAdapter(SubprocessAdapter):
     def transcript_roots(self) -> List[Path]:
         """Codex keeps each session's rollout, tool output included, under
         ``$CODEX_HOME/sessions`` (default ``~/.codex/sessions``)."""
+        if self.sandbox is not None:
+            return [self.sandbox.home_path(".codex", "sessions")]
         home = self.settings.extra_env.get("CODEX_HOME") \
             or os.environ.get("CODEX_HOME") or "~/.codex"
         return [Path(home).expanduser() / "sessions"]
@@ -314,7 +316,13 @@ class CodexAdapter(SubprocessAdapter):
         if "exec" not in template[1:] or "--ignore-user-config" in template \
                 or any("mcp_servers.a2a" in t for t in template):
             return argv
-        if not a2a_server_configured(self.environment()):
+        if self.sandbox is not None:
+            # The container's Codex reads its own ~/.codex, kept in the sandbox home.
+            configured = a2a_server_configured(
+                {"CODEX_HOME": str(self.sandbox.home_path(".codex"))})
+        else:
+            configured = a2a_server_configured(self.environment())
+        if not configured:
             return argv
         at = argv.index("exec", 1) + 1
         return argv[:at] + a2a_approval_args() + argv[at:]

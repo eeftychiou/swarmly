@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Sandbox** (`run --sandbox`, or `sandbox.backend: docker`; off by default;
+  [docs/SANDBOX.md](docs/SANDBOX.md)). Each turn's CLI runs, with its usual command, in one
+  Docker container per agent that holds only the agent's working folders and its own login.
+  The CLI keeps its full permissions inside the box. Works with Docker Desktop on Windows and
+  macOS and Docker Engine on Linux, for Claude Code, Codex, Reasonix and Antigravity (`agy -p`).
+  A `/stop` or a timeout ends the run inside the container too. `swarmly-telegram
+  sandbox-login` signs a CLI in inside its container once; `docker/sandbox/Dockerfile` builds
+  the image.
+
 ## [0.14.0] - 2026-12-04
 
 ### Added

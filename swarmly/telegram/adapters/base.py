@@ -31,6 +31,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tup
 
 from swarmly.telegram.children import ChildRegistry
 from swarmly.telegram.config import AdapterSettings
+from swarmly.telegram.sandbox import SandboxError
 
 #: Review P0-6: variables a runtime never inherits (unless listed in adapter.pass_env):
 #: bot and doorbell tokens, bus signing keys, passwords, access tokens and credentials
@@ -586,6 +587,9 @@ class AgentAdapter(ABC):
         # planted token is killed and the hit is left here for the channel to act on.
         self.honeytokens: Any = None
         self.honeytoken_hits: List[Any] = []
+        # sandbox.backend: docker -- the agent's container (swarmly/telegram/sandbox.py);
+        # None runs the CLI on the host, as before.
+        self.sandbox: Any = None
         # Review R6-1: exact names, so A2A_KEY_REVIEW_CODEX or ..._BOT_TOKEN_OLD_CODEX is
         # not mistaken for Codex's own.
         upper = re.sub(r"[^A-Z0-9_]", "_", alias.strip().upper())
@@ -795,6 +799,8 @@ class SubprocessAdapter(AgentAdapter):
     # -- execution ---------------------------------------------------------------------
     def _default_runner(self, argv: Sequence[str], cwd: Optional[str], env: Dict[str, str],
                         timeout: float) -> Awaitable[Any]:
+        if self.sandbox is not None:
+            return self._sandbox_runner(argv, cwd, env)
         exec_argv = windows_argv(argv) if _ON_WINDOWS else list(argv)
         # No stdin: a CLI that reads it when it is not a terminal (``codex exec`` does)
         # sees EOF at once. Its own process group (POSIX) lets a timeout or /stop end
@@ -805,6 +811,45 @@ class SubprocessAdapter(AgentAdapter):
         return asyncio.create_subprocess_exec(
             *exec_argv, cwd=cwd, env=env, stdin=stdin,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, **extra)
+
+    async def _sandbox_runner(self, argv: Sequence[str], cwd: Optional[str],
+                              env: Dict[str, str]) -> Any:
+        """Start the same argv inside the agent's container (sandbox.backend: docker).
+
+        The argv is not changed: it runs under ``docker exec`` in the folder ``cwd`` maps to,
+        with the environment narrowed to what a CLI needs. The returned process carries a
+        ``swarmly_sandbox_kill`` coroutine function, so a stop or a timeout also ends the
+        run inside the container (ending ``docker exec`` alone would not).
+        """
+        sandbox = self.sandbox
+        await sandbox.ensure()
+        turn_id = sandbox.new_turn_id()
+        names = sandbox.env_names(env, extra=[*self.settings.pass_env,
+                                              *self.settings.extra_env])
+        stdin_text = self._stdin_text.get()
+        exec_argv = sandbox.exec_argv(argv, cwd=cwd, env_names=names, turn_id=turn_id,
+                                      stdin=stdin_text is not None)
+        if _ON_WINDOWS:
+            exec_argv = windows_argv(exec_argv)
+        # The docker client needs the host's own PATH and profile to run; the values the
+        # container gets are read from here by name (-e NAME), never put on a command line.
+        client_env = dict(os.environ)
+        client_env.update({name: env[name] for name in names})
+        extra: Dict[str, Any] = {} if os.name == "nt" else {"start_new_session": True}
+        process = await asyncio.create_subprocess_exec(
+            *exec_argv, env=client_env,
+            stdin=(asyncio.subprocess.PIPE if stdin_text is not None
+                   else asyncio.subprocess.DEVNULL),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, **extra)
+
+        async def kill_inside() -> None:
+            await sandbox.kill_turn(turn_id)
+
+        try:
+            process.swarmly_sandbox_kill = kill_inside
+        except AttributeError:                           # pragma: no cover - a slotted stub
+            pass
+        return process
 
     async def _run(self, argv: Sequence[str]) -> Any:
         logger.debug("%s: running %s in %s (timeout %ss)", self.alias, _describe_argv(argv),
@@ -940,6 +985,9 @@ class SubprocessAdapter(AgentAdapter):
         except BatchFileRefused as exc:
             return AdapterReply(ok=False, error=f"{self.alias} could not start: {exc}",
                                 duration_seconds=time.monotonic() - started)
+        except SandboxError as exc:
+            return AdapterReply(ok=False, error=f"{self.alias} sandbox: {exc}",
+                                duration_seconds=time.monotonic() - started)
         except PermissionError as exc:
             return AdapterReply(ok=False, error=f"{self.alias} permission error (check binary path, cwd, or directory collision): {exc}",
                                 duration_seconds=time.monotonic() - started)
@@ -1018,6 +1066,15 @@ async def _kill(process: Any) -> None:
     leave the real CLI running, still writing to the session the next turn resumes."""
     if getattr(process, "returncode", 0) is not None:
         return
+    inside = getattr(process, "swarmly_sandbox_kill", None)
+    if callable(inside):
+        # A sandboxed run: end the process group inside the container first, then the
+        # docker client below (which alone would leave the CLI running in there).
+        try:
+            await asyncio.wait_for(inside(), timeout=30)
+        except Exception:                                # noqa: BLE001 - the client still dies
+            logger.warning("could not stop the sandboxed run inside its container",
+                           exc_info=True)
     pid = getattr(process, "pid", None)
     if isinstance(pid, int) and pid > 0:
         try:

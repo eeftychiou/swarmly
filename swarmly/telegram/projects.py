@@ -54,7 +54,7 @@ def _ensure_git_exclude(base_cwd: Path) -> None:
 
 
 def ensure_topic_worktree(base_cwd: Union[str, Path], name: str, *,
-                          create: bool = True) -> Optional[Path]:
+                          create: bool = True, relative: bool = False) -> Optional[Path]:
     """One topic's own working copy of ``base_cwd`` (#486).
 
     ``<base_cwd>/.swarmly-worktrees/<name>``, created on first use: a fetch, then
@@ -62,6 +62,10 @@ def ensure_topic_worktree(base_cwd: Union[str, Path], name: str, *,
     ``.swarmly-worktrees/`` added to ``.git/info/exclude`` rather than the tracked
     ``.gitignore``. ``create=False`` only names the folder (for /status and /where): no
     fetch, no worktree.
+
+    ``relative=True`` links the worktree to its repository by relative paths (git 2.48+;
+    older git ignores the setting), so the copy still works where the same folder shows up
+    at another path -- a sandbox container on Windows sees ``C:\\x`` as ``/c/x``.
 
     Returns ``None`` when the copy cannot be made. The caller then knows ``base_cwd`` is
     shared: a turn there must run **alone** (the shared lock), never beside another turn.
@@ -80,8 +84,9 @@ def ensure_topic_worktree(base_cwd: Union[str, Path], name: str, *,
             timeout=30,
         )
         target.parent.mkdir(parents=True, exist_ok=True)
+        git = ["git", "-c", "worktree.useRelativePaths=true"] if relative else ["git"]
         res = subprocess.run(
-            ["git", "-C", str(base), "worktree", "add", str(target), "origin/HEAD", "--detach"],
+            [*git, "-C", str(base), "worktree", "add", str(target), "origin/HEAD", "--detach"],
             capture_output=True,
             text=True,
             check=False,
@@ -89,7 +94,7 @@ def ensure_topic_worktree(base_cwd: Union[str, Path], name: str, *,
         )
         if res.returncode != 0:
             res = subprocess.run(
-                ["git", "-C", str(base), "worktree", "add", str(target), "HEAD", "--detach"],
+                [*git, "-C", str(base), "worktree", "add", str(target), "HEAD", "--detach"],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -123,11 +128,13 @@ class ProjectRouter:
         self,
         projects: Union[Sequence[ProjectSettings], Dict[str, ProjectSettings]],
         home_chat_id: Optional[int] = None,
+        relative_worktrees: bool = False,
     ):
         self._projects: List[ProjectSettings] = (
             list(projects.values()) if isinstance(projects, dict) else list(projects)
         )
         self._home_chat_id: Optional[int] = home_chat_id
+        self._relative_worktrees = relative_worktrees
 
     def project_for(self, chat_id: int, thread_id: Optional[int]) -> Optional[ProjectSettings]:
         """Return the ProjectSettings bound to (chat_id, thread_id), or None for General / unbound."""
@@ -166,5 +173,6 @@ class ProjectRouter:
         base_cwd = Path(project.cwd).expanduser().resolve()
         if not project.worktrees:
             return base_cwd
-        target = ensure_topic_worktree(base_cwd, f"topic-{thread_id}", create=create)
+        extra = {"relative": True} if self._relative_worktrees else {}
+        target = ensure_topic_worktree(base_cwd, f"topic-{thread_id}", create=create, **extra)
         return base_cwd if target is None else target

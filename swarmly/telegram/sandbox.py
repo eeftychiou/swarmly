@@ -1,0 +1,439 @@
+"""Run an agent's CLI inside a container: ``sandbox.backend: docker`` or ``run --sandbox``.
+
+Every runtime is code execution, and at ``adapter.permissions: full`` (the default) a CLI runs
+anything without asking. The documented boundary has always been "a separate OS user, a
+container or a VM". This module is the container: one long-lived container per agent, and
+each turn's command, unchanged, run inside it with ``docker exec``.
+
+What the container sees:
+
+- the folders the agent works in (``adapter.cwd``, every ``projects.<key>.cwd`` and
+  ``sandbox.mounts``), each at a path derived from the host path -- the same path on Linux and
+  macOS, ``/c/Users/...`` for ``C:\\Users\\...`` on Windows -- so topic worktrees under those
+  folders come along;
+- its own home folder (``sandbox.home``, default ``~/.swarmly/sandbox/<alias>``) mounted at
+  ``/home/agent``: the CLI's login and sessions live there, survive a rebuilt container, and
+  stay readable by the transport (session resume, the honeytoken transcript scan);
+- the environment the turn would have had, narrowed to what a CLI needs (the agent's git
+  identity, its ``GH_TOKEN``, ``pass_env``, ``extra_env``, the CLIs' own API-key variables and
+  ``sandbox.env``). Values travel by name (``-e NAME``), never on a command line.
+
+Nothing else from the host is mounted: not the user's home, SSH keys, other repositories or
+other agents' logins, and never the Docker socket. The transport, its bot token and bus keys
+stay on the host.
+
+Stopping a turn: ending ``docker exec`` does not end the process it started inside the
+container, so each turn runs under ``setsid`` with its process-group id written to a file,
+and a stop or a timeout kills that group inside the container as well.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import ntpath
+import os
+import re
+import shutil
+import subprocess
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+logger = logging.getLogger("swarmly.telegram.sandbox")
+
+BACKENDS = ("off", "docker")
+DEFAULT_IMAGE = "swarmly-agent:latest"
+#: The home folder inside the container (the image's ``agent`` user).
+CONTAINER_HOME = "/home/agent"
+#: Where each turn's process-group id is written inside the container.
+PID_DIR = "/tmp/swarmly-turns"
+#: A ``docker`` call that manages the container (inspect, run, start) may take this long.
+DOCKER_TIMEOUT = 120.0
+
+#: Environment names a CLI reads its login or API key from. Passed into the container when
+#: the transport's environment has them (the secret filter in adapters/base.py already lets
+#: API keys through to a host run, so a sandboxed run gets the same).
+CLI_AUTH_ENV = (
+    "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY",
+    "GEMINI_API_KEY", "DEEPSEEK_API_KEY",
+)
+#: Names the adapter itself sets for every run.
+RUN_ENV = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
+           "GH_TOKEN", "A2A_AGENT_ALIAS")
+
+#: Adapter types that drive a desktop app's live session rather than starting a CLI, so
+#: there is nothing to put in a container.
+UNSANDBOXABLE_TYPES = ("codex_thread", "antigravity_thread")
+
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+class SandboxError(RuntimeError):
+    """The container cannot be used for this turn; the message says why, in one line."""
+
+
+@dataclass
+class SandboxSettings:
+    """``sandbox:`` in config.yaml. Off unless ``backend`` is ``docker``."""
+
+    backend: str = "off"
+    image: str = DEFAULT_IMAGE
+    #: Host folder mounted as the container's home (default ``~/.swarmly/sandbox/<alias>``).
+    home: Optional[str] = None
+    #: Extra host folders the container sees, beside adapter.cwd and the projects' cwds.
+    mounts: List[str] = field(default_factory=list)
+    #: Extra environment variable names passed into the container.
+    env: List[str] = field(default_factory=list)
+    #: The docker client to call (a name on PATH or a full path).
+    docker: str = "docker"
+    #: A docker network to attach the container to (default: docker's own default).
+    network: Optional[str] = None
+    memory: Optional[str] = None
+    cpus: Optional[str] = None
+    pids_limit: Optional[int] = None
+    #: ``uid:gid`` the container runs as. Default: the host user's on Linux and macOS (so
+    #: files the agent writes are yours), the image's ``agent`` user on Windows.
+    user: Optional[str] = None
+    #: The folders the container mounts, resolved at load (adapter.cwd, projects, mounts).
+    roots: List[str] = field(default_factory=list)
+
+    @property
+    def enabled(self) -> bool:
+        return self.backend == "docker"
+
+
+def parse_settings(raw: Any, *, roots: Sequence[Optional[str]] = ()) -> SandboxSettings:
+    """``sandbox:`` from config.yaml; ValueError names the offending key."""
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError("'sandbox' must be a mapping")
+    backend = str(raw.get("backend") or "off").strip().lower()
+    if backend in ("none", "false", "no"):
+        backend = "off"
+    if backend not in BACKENDS:
+        raise ValueError(f"sandbox.backend must be one of {', '.join(BACKENDS)} (got {backend!r})")
+
+    def names(key: str) -> List[str]:
+        value = raw.get(key) or []
+        if isinstance(value, str) or not isinstance(value, (list, tuple)):
+            raise ValueError(f"sandbox.{key} must be a list")
+        return [str(v).strip() for v in value if str(v).strip()]
+
+    env = names("env")
+    for name in env:
+        if not _ENV_NAME.fullmatch(name):
+            raise ValueError(f"sandbox.env: {name!r} is not an environment variable name")
+    mounts = names("mounts")
+    pids = raw.get("pids_limit")
+    if pids is not None:
+        try:
+            pids = int(pids)
+        except (TypeError, ValueError):
+            raise ValueError(f"sandbox.pids_limit must be a whole number (got {pids!r})") from None
+        if pids <= 0:
+            raise ValueError("sandbox.pids_limit must be positive")
+
+    def text(key: str, default: Optional[str] = None) -> Optional[str]:
+        value = raw.get(key)
+        return str(value).strip() or default if value is not None else default
+
+    settings = SandboxSettings(
+        backend=backend, image=text("image", DEFAULT_IMAGE) or DEFAULT_IMAGE,
+        home=text("home"), mounts=mounts, env=env, docker=text("docker", "docker") or "docker",
+        network=text("network"), memory=text("memory"), cpus=text("cpus"), pids_limit=pids,
+        user=text("user"))
+    settings.roots = resolve_roots([*roots, *mounts])
+    return settings
+
+
+def resolve_roots(paths: Sequence[Optional[str]]) -> List[str]:
+    """Absolute, de-duplicated folders; a folder inside another listed one is dropped (the
+    outer mount already shows it)."""
+    out: List[str] = []
+    for raw in paths:
+        if not raw or not str(raw).strip():
+            continue
+        path = str(Path(str(raw)).expanduser().resolve())
+        if path not in out:
+            out.append(path)
+    keep = [p for p in out if not any(other != p and _inside(p, other) for other in out)]
+    return sorted(keep, key=lambda p: (len(p), p))
+
+
+def _norm(path: str, windows: bool) -> str:
+    return ntpath.normcase(path).rstrip("\\/") if windows else path.rstrip("/")
+
+
+def _inside(path: str, root: str, windows: Optional[bool] = None) -> bool:
+    windows = (os.name == "nt") if windows is None else windows
+    p, r = _norm(path, windows), _norm(root, windows)
+    sep = "\\" if windows else "/"
+    return p == r or p.startswith(r + sep)
+
+
+def container_path(host: str, windows: Optional[bool] = None) -> str:
+    """Where a host path appears inside the container: the same path on POSIX hosts;
+    ``C:\\Users\\x`` -> ``/c/Users/x`` and ``\\\\server\\share\\x`` -> ``/unc/server/share/x``
+    on Windows."""
+    windows = (os.name == "nt") if windows is None else windows
+    if not windows:
+        return str(PurePosixPath(host))
+    pure = PureWindowsPath(host)
+    drive = pure.drive
+    rest = [part for part in pure.parts[1:]]
+    if len(drive) == 2 and drive[1] == ":":
+        head = f"/{drive[0].lower()}"
+    elif drive.startswith("\\\\"):
+        head = "/unc/" + "/".join(p for p in drive.strip("\\").split("\\") if p)
+    else:
+        head = ""
+    return "/".join([head, *rest]) if rest else (head or "/")
+
+
+def container_name(alias: str) -> str:
+    slug = re.sub(r"[^a-z0-9_.-]+", "-", alias.strip().lower()).strip("-.") or "agent"
+    return f"swarmly-{slug}"
+
+
+def default_home(alias: str) -> Path:
+    slug = re.sub(r"[^a-z0-9_.-]+", "_", alias.strip().lower()).strip("._") or "agent"
+    return Path.home() / ".swarmly" / "sandbox" / slug
+
+
+class DockerSandbox:
+    """One agent's container. Shared by every adapter of that agent (see :func:`for_agent`)."""
+
+    def __init__(self, settings: SandboxSettings, alias: str, *,
+                 windows: Optional[bool] = None) -> None:
+        self.settings = settings
+        self.alias = alias
+        self.windows = (os.name == "nt") if windows is None else windows
+        self.name = container_name(alias)
+        self.host_home = Path(settings.home).expanduser() if settings.home else default_home(alias)
+        self._lock: Optional[asyncio.Lock] = None
+        self._ready = False
+        self._swept = False
+
+    # -- what the container is -----------------------------------------------------------
+    def user(self) -> Optional[str]:
+        if self.settings.user:
+            return self.settings.user
+        if self.windows or not hasattr(os, "getuid"):
+            return None
+        return f"{os.getuid()}:{os.getgid()}"
+
+    def run_args(self) -> List[str]:
+        """``docker run`` arguments (without the docker program) that create the container."""
+        args = ["run", "-d", "--name", self.name, "--init",
+                "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                "--label", "swarmly.sandbox=1", "--label", f"swarmly.agent={self.alias}"]
+        user = self.user()
+        if user:
+            args += ["--user", user]
+        if self.settings.network:
+            args += ["--network", self.settings.network]
+        if self.settings.memory:
+            args += ["--memory", self.settings.memory]
+        if self.settings.cpus:
+            args += ["--cpus", self.settings.cpus]
+        if self.settings.pids_limit:
+            args += ["--pids-limit", str(self.settings.pids_limit)]
+        args += ["-e", f"HOME={CONTAINER_HOME}",
+                 "-v", f"{self.host_home}:{CONTAINER_HOME}"]
+        for root in self.settings.roots:
+            args += ["-v", f"{root}:{container_path(root, self.windows)}"]
+        args += ["--label", f"swarmly.spec={self.spec_hash()}",
+                 self.settings.image, "sleep", "infinity"]
+        return args
+
+    def spec_hash(self) -> str:
+        """A digest of what the container was created with: a changed mount, image or limit
+        means the container is replaced, not reused."""
+        spec = {"image": self.settings.image, "home": str(self.host_home),
+                "roots": self.settings.roots, "user": self.user(),
+                "network": self.settings.network, "memory": self.settings.memory,
+                "cpus": self.settings.cpus, "pids": self.settings.pids_limit, "v": 1}
+        return hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()[:16]
+
+    def map_cwd(self, cwd: Optional[str]) -> str:
+        """The container path a turn runs in; SandboxError when the folder is not mounted."""
+        if not cwd:
+            if not self.settings.roots:
+                raise SandboxError("the sandbox has no folder to work in: set adapter.cwd")
+            cwd = self.settings.roots[0]
+        host = str(Path(cwd).expanduser().resolve())
+        if not any(_inside(host, root, self.windows) for root in self.settings.roots):
+            raise SandboxError(
+                f"{host} is not mounted in the sandbox; add it to adapter.cwd, a project's cwd "
+                "or sandbox.mounts")
+        return container_path(host, self.windows)
+
+    def env_names(self, env: Mapping[str, str], extra: Sequence[str] = ()) -> List[str]:
+        """The names of ``env`` that go into the container."""
+        wanted = [*RUN_ENV, *CLI_AUTH_ENV, *self.settings.env, *extra]
+        out: List[str] = []
+        for name in wanted:
+            if name in env and name not in out and name not in ("HOME", "PATH"):
+                out.append(name)
+        return out
+
+    # -- one turn ------------------------------------------------------------------------
+    def exec_argv(self, argv: Sequence[str], *, cwd: Optional[str], env_names: Sequence[str],
+                  turn_id: str, stdin: bool = False) -> List[str]:
+        """``docker exec`` that runs ``argv`` unchanged inside the container, in its own
+        process group, whose id is written where :meth:`kill_argv` finds it."""
+        out = [self.settings.docker, "exec"]
+        if stdin:
+            out.append("-i")
+        out += ["-w", self.map_cwd(cwd)]
+        for name in env_names:
+            out += ["-e", name]
+        pidfile = f"{PID_DIR}/{turn_id}.pid"
+        # $$ is the group leader setsid made; the file goes when the command ends.
+        script = ('mkdir -p "${0%/*}" && echo $$ > "$0" || exit 125; '
+                  '"$@"; rc=$?; rm -f "$0"; exit $rc')
+        out += [self.name, "setsid", "-w", "sh", "-c", script, pidfile, *argv]
+        return out
+
+    def kill_argv(self, turn_id: str) -> List[str]:
+        pidfile = f"{PID_DIR}/{turn_id}.pid"
+        # dash's kill takes no "--": a negative pid after the signal names the group.
+        script = ('p=$(cat "$0" 2>/dev/null) && [ -n "$p" ] && kill -KILL "-$p"; '
+                  'rm -f "$0"')
+        return [self.settings.docker, "exec", self.name, "sh", "-c", script, pidfile]
+
+    def sweep_argv(self) -> List[str]:
+        """Kill every turn a previous transport left running (it can no longer read them)."""
+        script = (f'for f in {PID_DIR}/*.pid; do [ -f "$f" ] || continue; '
+                  'p=$(cat "$f"); [ -n "$p" ] && kill -KILL "-$p" 2>/dev/null; rm -f "$f"; done')
+        return [self.settings.docker, "exec", self.name, "sh", "-c", script]
+
+    @staticmethod
+    def new_turn_id() -> str:
+        return uuid.uuid4().hex
+
+    # -- lifecycle -----------------------------------------------------------------------
+    async def _docker(self, *args: str, timeout: float = DOCKER_TIMEOUT) -> Tuple[int, str, str]:
+        program = self.settings.docker
+        if self.windows:
+            program = shutil.which(program) or program
+        try:
+            process = await asyncio.create_subprocess_exec(
+                program, *args, stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        except OSError as exc:
+            return 127, "", str(exc)
+        try:
+            out, err = await asyncio.wait_for(process.communicate(), timeout=timeout)
+        except asyncio.TimeoutError:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            return 124, "", f"docker {args[0]} timed out after {timeout:.0f}s"
+        return (process.returncode or 0,
+                out.decode("utf-8", "replace").strip(), err.decode("utf-8", "replace").strip())
+
+    async def ensure(self) -> None:
+        """Make sure the container exists, matches the config and runs; create it if not."""
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        async with self._lock:
+            if self._ready and await self._running():
+                return
+            self._ready = False
+            rc, out, _ = await self._docker(
+                "inspect", "-f", '{{.State.Running}} {{index .Config.Labels "swarmly.spec"}}',
+                self.name)
+            if rc == 0:
+                running, _, spec = out.partition(" ")
+                if spec.strip() != self.spec_hash():
+                    logger.info("%s: sandbox settings changed; replacing container %s",
+                                self.alias, self.name)
+                    await self._docker("rm", "-f", self.name)
+                    rc = 1
+                elif running.strip() != "true":
+                    rc, _, err = await self._docker("start", self.name)
+                    if rc != 0:
+                        raise SandboxError(f"could not start container {self.name}: "
+                                           f"{_first_line(err)}")
+            if rc != 0:
+                self.host_home.mkdir(parents=True, exist_ok=True)
+                rc, _, err = await self._docker(*self.run_args())
+                if rc != 0:
+                    raise SandboxError(f"could not create container {self.name} from "
+                                       f"{self.settings.image}: {_first_line(err)}")
+                logger.info("%s: started sandbox container %s (%s)", self.alias, self.name,
+                            self.settings.image)
+            if not self._swept:
+                self._swept = True
+                await self._docker(*self.sweep_argv()[1:], timeout=30)
+            self._ready = True
+
+    async def _running(self) -> bool:
+        rc, out, _ = await self._docker("inspect", "-f", "{{.State.Running}}", self.name,
+                                        timeout=30)
+        return rc == 0 and out.strip() == "true"
+
+    async def kill_turn(self, turn_id: str) -> None:
+        await self._docker(*self.kill_argv(turn_id)[1:], timeout=30)
+
+    # -- transcript and state paths on the host ------------------------------------------
+    def home_path(self, *parts: str) -> Path:
+        """A path under the container's home, as the host sees it."""
+        return self.host_home.joinpath(*parts)
+
+
+def _first_line(text: str) -> str:
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    return (lines[-1] if lines else "unknown error")[:200]
+
+
+_SANDBOXES: Dict[str, DockerSandbox] = {}
+
+
+def for_agent(settings: SandboxSettings, alias: str) -> Optional[DockerSandbox]:
+    """The agent's container, one object per container name and settings; None when off."""
+    if not settings.enabled:
+        return None
+    probe = DockerSandbox(settings, alias)
+    key = f"{probe.name}:{probe.spec_hash()}:{settings.docker}"
+    existing = _SANDBOXES.get(key)
+    if existing is None:
+        _SANDBOXES[key] = existing = probe
+    return existing
+
+
+#: The command each CLI signs in with, run interactively in the container by
+#: ``swarmly-telegram sandbox-login``. Antigravity takes the copy-and-paste Google sign-in
+#: because ``SSH_CONNECTION`` is set (the image sets it; repeated here for older images).
+LOGIN_COMMANDS: Dict[str, List[str]] = {
+    "claude": ["claude"],
+    "claude_thread": ["claude"],
+    "codex": ["codex", "login", "--device-auth"],
+    "antigravity": ["env", "SSH_CONNECTION=sandbox 0 sandbox 0", "agy"],
+    "reasonix": ["reasonix"],
+}
+
+
+def login_argv(sandbox: DockerSandbox, adapter_type: str, cwd: Optional[str]) -> List[str]:
+    command = LOGIN_COMMANDS.get(adapter_type, ["bash"])
+    return [sandbox.settings.docker, "exec", "-it", "-w", sandbox.map_cwd(cwd), sandbox.name,
+            *command]
+
+
+def docker_available(docker: str = "docker") -> bool:
+    """Whether the docker client answers (``docker version``); used by ``check``."""
+    program = shutil.which(docker) or docker
+    try:
+        done = subprocess.run([program, "version", "--format", "{{.Server.Version}}"],
+                              capture_output=True, text=True, timeout=20,
+                              stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0 and bool(done.stdout.strip())

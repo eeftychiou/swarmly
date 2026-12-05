@@ -98,6 +98,9 @@ class ReasonixAdapter(SubprocessAdapter):
         ``<state home>/projects/<cwd>/sessions/*.jsonl``. The state home is
         ``REASONIX_STATE_HOME``, else ``REASONIX_HOME``, else ``%APPDATA%\\reasonix`` on
         Windows and ``~/.reasonix`` elsewhere."""
+        if self.sandbox is not None:
+            root = self.sandbox.home_path(".reasonix")
+            return [root / "projects", root / "sessions"]
         env = {**os.environ, **self.settings.extra_env}
         home = env.get("REASONIX_STATE_HOME") or env.get("REASONIX_HOME")
         if not home:

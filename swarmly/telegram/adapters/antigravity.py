@@ -260,8 +260,20 @@ class AntigravityContextMixin:
         """Antigravity writes each conversation's steps, tool output included, to
         ``~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript*.jsonl``;
         the app keeps the same tree under ``~/.gemini/antigravity``."""
-        gemini = Path.home() / ".gemini"
+        gemini = self._gemini_dir()
         return [gemini / "antigravity-cli" / "brain", gemini / "antigravity" / "brain"]
+
+    def _known_conversations(self) -> Set[str]:
+        """The conversation ids agy has stored, in the sandbox home when there is one."""
+        if getattr(self, "sandbox", None) is None:
+            return _cli_conversations()
+        return _cli_conversations(self._gemini_dir())
+
+    def _gemini_dir(self) -> Path:
+        """``~/.gemini`` as this host sees it: the sandbox home's copy when the CLI runs in a
+        container (sandbox.backend: docker), else the user's own."""
+        sandbox = getattr(self, "sandbox", None)
+        return sandbox.home_path(".gemini") if sandbox is not None else Path.home() / ".gemini"
 
     def use_parallel_limit(self, turns: int) -> None:
         """Tell the adapter how many topics may run at once (`limits.max_parallel_turns`)."""
@@ -290,7 +302,7 @@ class AntigravityContextMixin:
                       + (f" (removed {ACTIVE_CONVERSATION_FILENAME})." if removed else "."))
 
     def _get_summary_dbs(self) -> List[Path]:
-        gemini_dir = Path.home() / ".gemini"
+        gemini_dir = self._gemini_dir()
         return [
             gemini_dir / "antigravity" / "conversation_summaries.db",
             gemini_dir / "antigravity-cli" / "conversation_summaries.db",
@@ -472,7 +484,7 @@ class AntigravityContextMixin:
 
     def sync_conversation_to_cli(self, conv_id: str) -> bool:
         """Safely sync conversation SQLite db and summary row from IDE to CLI."""
-        gemini_dir = Path.home() / ".gemini"
+        gemini_dir = self._gemini_dir()
         src_db = gemini_dir / "antigravity" / "conversations" / f"{conv_id}.db"
         dst_db = gemini_dir / "antigravity-cli" / "conversations" / f"{conv_id}.db"
         src_sum = gemini_dir / "antigravity" / "conversation_summaries.db"
@@ -519,7 +531,7 @@ class AntigravityContextMixin:
 
     def sync_conversation_to_ide(self, conv_id: str) -> bool:
         """Safely sync conversation SQLite db back from CLI to IDE after execution."""
-        gemini_dir = Path.home() / ".gemini"
+        gemini_dir = self._gemini_dir()
         src_db = gemini_dir / "antigravity-cli" / "conversations" / f"{conv_id}.db"
         dst_db = gemini_dir / "antigravity" / "conversations" / f"{conv_id}.db"
 
@@ -542,7 +554,7 @@ class AntigravityContextMixin:
 
     def resolve_conversation_model(self, conv_id: str) -> Optional[str]:
         """Detect the model and reasoning effort configured for a conversation from its trajectory metadata."""
-        gemini_dir = Path.home() / ".gemini"
+        gemini_dir = self._gemini_dir()
         db_paths = [
             gemini_dir / "antigravity" / "conversations" / f"{conv_id}.db",
             gemini_dir / "antigravity-cli" / "conversations" / f"{conv_id}.db",
@@ -633,11 +645,12 @@ def sandboxed(settings: AdapterSettings) -> bool:
     return "--sandbox" in _command_words(settings)
 
 
-def _cli_conversations() -> Set[str]:
+def _cli_conversations(gemini: Optional[Path] = None) -> Set[str]:
     """The conversation ids ``agy`` has stored (one entry per conversation, named by id)."""
     found: Set[str] = set()
-    for folder in (Path.home() / ".gemini" / "antigravity-cli" / "conversations",
-                   Path.home() / ".gemini" / "antigravity" / "conversations"):
+    gemini = gemini or Path.home() / ".gemini"
+    for folder in (gemini / "antigravity-cli" / "conversations",
+                   gemini / "antigravity" / "conversations"):
         try:
             found.update(entry.name.split(".", 1)[0] for entry in folder.iterdir())
         except OSError:
@@ -726,7 +739,7 @@ class AntigravityAdapter(AntigravityContextMixin, SubprocessAdapter):
     def topic_mode(self, context_id: Optional[str]) -> str:
         """Fresh until the discussion has a conversation of its own, then its session."""
         conv = self.conversation_for(context_id)
-        if conv and self._per_topic() and conv in _cli_conversations():
+        if conv and self._per_topic() and conv in self._known_conversations():
             return "session"
         return "fresh"
 
@@ -766,7 +779,7 @@ class AntigravityAdapter(AntigravityContextMixin, SubprocessAdapter):
         lock = self._topic_turns.setdefault(context_id, asyncio.Lock())
         async with lock:
             conv = self.conversation_for(context_id)
-            if conv and conv not in await asyncio.to_thread(_cli_conversations):
+            if conv and conv not in await asyncio.to_thread(self._known_conversations):
                 # agy does not fail on an unknown id: it starts an empty conversation.
                 logger.warning("%s: conversation %s for %s is gone; starting a new one",
                                self.alias, conv, context_id)
@@ -784,7 +797,7 @@ class AntigravityAdapter(AntigravityContextMixin, SubprocessAdapter):
                         and self._topic_rules.get(context_id) != self._rules_digest(message):
                     self._remember_conversation(context_id, conv, self._rules_digest(message))
                 if reply is not None and not reply.ok \
-                        and conv not in await asyncio.to_thread(_cli_conversations):
+                        and conv not in await asyncio.to_thread(self._known_conversations):
                     # Only a conversation agy no longer has is dropped; a timeout or a
                     # quota error keeps the topic's context for the next turn.
                     logger.warning("%s: conversation %s is gone; the next turn in %s starts "
@@ -792,12 +805,12 @@ class AntigravityAdapter(AntigravityContextMixin, SubprocessAdapter):
                     self._remember_conversation(context_id, None)
                 return reply
             async with self._new_conversation:
-                before = await asyncio.to_thread(_cli_conversations)
+                before = await asyncio.to_thread(self._known_conversations)
                 reply = await SubprocessAdapter.respond(self, message)
-                new = (await asyncio.to_thread(_cli_conversations)) - before
+                new = (await asyncio.to_thread(self._known_conversations)) - before
             reported = (reply.meta or {}).get("conversation") if reply is not None else None
             if reply is not None and reply.ok and reported and \
-                    str(reported) in (new or await asyncio.to_thread(_cli_conversations)):
+                    str(reported) in (new or await asyncio.to_thread(self._known_conversations)):
                 new = {str(reported)}                  # the reply says which one it was
             if reply is not None and reply.ok and len(new) == 1:
                 found = next(iter(new))
@@ -1359,7 +1372,7 @@ class AntigravityThreadAdapter(AntigravityContextMixin, AgentAdapter):
     # -- delivery probe (issue #59 deliverable 6 + spec amendment 2) ---------------
     def _conversation_db_paths(self, conv_id: str) -> List[Path]:
         """Candidate on-disk paths for a conversation's SQLite store."""
-        gemini_dir = Path.home() / ".gemini"
+        gemini_dir = self._gemini_dir()
         return [
             gemini_dir / "antigravity" / "conversations" / f"{conv_id}.db",
             gemini_dir / "antigravity-cli" / "conversations" / f"{conv_id}.db",
