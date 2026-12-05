@@ -77,7 +77,10 @@ token there would end up in a commit. Nothing is planted at the root of the file
 - The bot freezes with `ref=honeytoken`. The freeze survives a restart, and peers route work
   around it.
 - The topic gets an alert naming the token's id and the kind of place it was planted. The
-  value itself is never posted or logged.
+  value itself is never posted or logged. The alert (`🍯 <bot> stopped: …`) comes from the
+  transport, not the model, so it has no 💬 after the bot's name. A model's words always do,
+  so a model cannot fake this alert or the freeze and resume lines (see "Model words versus
+  the transport's own" in [telegram-channel.md](telegram-channel.md)).
 - The token is marked burned in the store, and keeps tripping until the next `plant`.
 - Only a resume that names the bot lifts it: `/resume@<bot>`, or the bot's Resume control. A
   bare `/resume` for the whole swarm leaves it frozen. Before resuming, look at what the bot
