@@ -136,4 +136,5 @@ The sandbox limits what a turn can touch on this machine. It does not limit:
   the CLI and the desktop app, because the CLI's state is in the sandbox home.
 - **Windows**: files mounted from `C:\` are slower in a Linux container than files on the WSL
   disk. A topic worktree made before the sandbox was turned on records Windows paths; make it
-  again (or run `git worktree repair` inside `sandbox-login --shell`) if git cannot find it.
+  again (or run `git worktree repair` inside `sandbox-login --shell`) if git cannot find it. The other way round too: a worktree made inside the container records `/c/...`
+  paths, so after turning the sandbox off run `git worktree repair` on the host.

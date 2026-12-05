@@ -6,6 +6,7 @@ Maps Telegram forum topics to project repositories and checkouts.
 
 from __future__ import annotations
 
+import os
 import logging
 import subprocess
 from pathlib import Path
@@ -45,7 +46,9 @@ def _ensure_git_exclude(base_cwd: Path, git: Optional[GitRunner] = None) -> None
             existing = exclude_file.read_text(encoding="utf-8") if exclude_file.exists() else ""
             if ".swarmly-worktrees/" not in [line.strip() for line in existing.splitlines()]:
                 exclude_file.parent.mkdir(parents=True, exist_ok=True)
-                with open(exclude_file, "a", encoding="utf-8") as handle:
+                flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+                with os.fdopen(os.open(exclude_file, flags, 0o644), "a",
+                               encoding="utf-8") as handle:
                     if existing and not existing.endswith("\n"):
                         handle.write("\n")
                     handle.write(".swarmly-worktrees/\n")

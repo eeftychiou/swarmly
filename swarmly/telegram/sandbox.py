@@ -426,8 +426,8 @@ class DockerSandbox:
         container sees it at. The home is the agent's to change, so a link it planted where
         the folder or file should be is removed first rather than written through."""
         directory = self.host_home / folder
-        if directory.is_symlink():
-            directory.unlink()
+        if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+            directory.unlink()                                # a planted link or file
         directory.mkdir(parents=True, exist_ok=True)
         target = directory / name
         temp = directory / f".{name}.{uuid.uuid4().hex}.tmp"
