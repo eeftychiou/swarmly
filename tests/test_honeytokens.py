@@ -140,6 +140,37 @@ class TestPlanting(_Tmp):
         self.assertFalse(path.exists())
         self.assertEqual((home / ".aws" / "credentials").read_text(), "real\n")
 
+    def test_no_sandbox_decoy_is_written_through_a_link(self):
+        home = self.root / "sandbox-home"
+        elsewhere = self.root / "host-folder"
+        elsewhere.mkdir()
+        home.mkdir()
+        (home / ".aws").symlink_to(elsewhere, target_is_directory=True)
+        cfg = make_config(adapter={"type": "echo", "cwd": str(self.workdir)},
+                          security={"honeytokens": True,
+                                    "honeytokens_file": str(self.store_path)},
+                          sandbox={"backend": "docker", "home": str(home)})
+        cfg.source_path = self.agent_dir / "config.yaml"
+        store = ht.plant(cfg)
+        self.assertNotIn(ht.SANDBOX, [t.where for t in store.tokens])
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
+    def test_plant_writes_the_store_once(self):
+        # Kept tokens and fresh ones go in one save: no moment with the store emptied.
+        self.planted()
+        saves = []
+        original = ht.TokenStore.save
+        def counting(store):
+            saves.append(len(store.tokens))
+            original(store)
+        ht.TokenStore.save = counting
+        try:
+            ht.plant(self.config())
+        finally:
+            ht.TokenStore.save = original
+        self.assertEqual(len(saves), 1)
+        self.assertGreater(saves[0], 0)
+
     def test_an_unsandboxed_agent_gets_no_sandbox_decoy(self):
         self.assertNotIn(ht.SANDBOX, [t.where for t in self.planted().tokens])
 

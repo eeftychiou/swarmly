@@ -17,15 +17,20 @@ All notable changes to this project are documented here. The format follows
 - **`honeytokens plant` keeps the other bots' decoys.** Bots on one machine share the token
   store, and `plant` cleared all of it first, so planting once per bot left a `.env` decoy only
   in the last bot's `.env`. `plant` now rotates the shared decoys and the current config's own,
-  and keeps the decoys only another bot's config plants. Found in a live test on Windows.
+  and keeps the decoys only another bot's config plants, saving the store once. Found in a
+  live test on Windows. It also plants no sandbox decoy through a symbolic link.
 
 ### Added
 
 - **Model replies are marked, and cannot pass for the transport.** Every post a model wrote
   goes out as `[Alias] 💬 …`. The transport's own alerts, freezes, resumes and notices carry
   no 💬. Peers strip the mark when they read a post, and never treat marked text as a
-  transport notice. A transport-only `[A2A …]` header (presence, receipt, freeze, control)
-  on the first line of model text is defused before it is posted. `limits.model_mark: false`
+  transport notice. On the first line of model text only conversation headers stay live
+  (`REQUEST`, `RESPONSE`, `BLOCKED`, an `FYI` or `CLOSED` note, `ALERT intent=ESCALATION`).
+  Every header a peer acts on without a model (presence, `ACK`, receipts, `STATUS FREEZE` or
+  `RESUME`, state, probe and control notes) is defused before posting, and again by a peer
+  reading a marked post. A bot stopped on a honeytoken takes `FREEZE`/`RESUME` lines from the
+  admin only. `limits.model_mark: false`
   turns the mark off for a swarm that mixes versions. The honeytoken alert (🍯) now counts as
   a transport notice for peers too.
 - **A honeytoken inside the sandbox.** With `sandbox.backend: docker`, `honeytokens plant` also

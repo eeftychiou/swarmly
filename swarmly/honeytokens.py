@@ -393,8 +393,10 @@ def planned_locations(config: Any, store: TokenStore) -> List[Tuple[str, Path]]:
     return places
 
 
-def clear(store: TokenStore) -> int:
-    """Remove every decoy the store records and empty it. How many were removed."""
+def clear(store: TokenStore, save: bool = True) -> int:
+    """Remove every decoy the store records and empty it. How many were removed. With
+    *save* off the emptied store is not written: ``plant`` writes it once, kept tokens and
+    fresh ones together, so a cut between the two steps loses no other bot's decoys."""
     removed = 0
     for token in store.tokens:
         try:
@@ -417,7 +419,8 @@ def clear(store: TokenStore) -> int:
         except OSError as exc:
             logger.warning("could not remove decoy %s: %s", token.label(), exc)
     store.tokens = []
-    store.save()
+    if save:
+        store.save()
     return removed
 
 
@@ -462,7 +465,7 @@ def plant(config: Any, store: Optional[TokenStore] = None) -> TokenStore:
     places = planned_locations(config, store)
     kept = [t for t in store.tokens if _belongs_to_another_config(t, places)]
     store.tokens = [t for t in store.tokens if t not in kept]
-    clear(store)
+    clear(store, save=False)
     now = time.time()
     tokens: List[Token] = list(kept)
     for n, (kind, target) in enumerate(places, start=1):
@@ -479,6 +482,11 @@ def plant(config: Any, store: Optional[TokenStore] = None) -> TokenStore:
                 target.write_text(text + f"{name}={value}\n", encoding="utf-8")
                 _private(target)
                 tokens.append(Token(tid, value, kind, str(target), name, now))
+                continue
+            if kind == SANDBOX and (target.is_symlink() or target.parent.is_symlink()):
+                # The agent owns its sandbox home: a link there could aim a write anywhere
+                # on the host. No decoy rather than one written through it.
+                logger.warning("not planting a decoy in %s: it is a symbolic link", target)
                 continue
             target.mkdir(parents=True, exist_ok=True)
             name, body = _decoy_body(kind, value)

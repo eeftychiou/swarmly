@@ -99,7 +99,8 @@ from swarmly.telegram.topic_open import (GENERAL_PEER_REPLY_CHARS, GENERAL_REPLY
 from swarmly.telegram.lessons import Lessons, describe as describe_memory
 from swarmly.telegram.topic_memory import TopicMemory
 from swarmly.telegram.topics import TopicMap, name_from_message
-from swarmly.telegram.wire import (PREFIX, Envelope, MessageType, addressed, format_message,
+from swarmly.telegram.wire import (MACHINE_NOTE_INTENTS, MACHINE_STATUS_INTENTS, PREFIX,
+                               Envelope, MessageType, addressed, format_message,
                                has_explicit_envelope, ignored_envelope_marker,
                                markdown_entities, markdown_html, parse_message,
                                strip_autolinks,
@@ -461,14 +462,33 @@ MODEL_MARK = "💬"
 _MODEL_MARKED = re.compile(r"^(\s*\[[A-Za-z0-9_-]{1,32}\] )" + re.escape(MODEL_MARK) + r" ?")
 
 
-#: Envelope types and intents only a transport writes: the machine lines peers act on without
-#: a model (presence, receipts, freezes, control). A model may still write a NOTE, a CLOSED
-#: or an ESCALATION header; these it may not.
-_TRANSPORT_TYPES = frozenset({MessageType.HELLO, MessageType.BYE, MessageType.RECEIPT})
+#: Intents only a transport writes, whatever the envelope type: presence, receipts, freezes,
+#: control, membership.
 _TRANSPORT_INTENTS = frozenset({
-    "ONLINE", "OFFLINE", "SEEN", "PULSE", "FROZEN", "RESUMED", "QUEUED", "CONTROL", "WELCOME",
-    "JOIN", "PRESENT", "TOPIC_GONE", "SYNC", "ROLE", "UNAUTHORIZED", "RECEIPT_FAILED",
-    "OVERDUE", "OVERDUE_DIGEST"})
+    "ONLINE", "OFFLINE", "SEEN", "PULSE", "FROZEN", "RESUMED", "FREEZE", "RESUME", "QUEUED",
+    "CONTROL", "WELCOME", "JOIN", "PRESENT", "TOPIC_GONE", "SYNC", "ROLE", "UNAUTHORIZED",
+    "RECEIPT_FAILED", "OVERDUE", "OVERDUE_DIGEST", "RECEIPT", "STATE", "SNAPSHOT", "PROBE",
+    "ALERT"})
+#: The machine notes a model may still write: a sign-off (its own tickets only) and an FYI.
+_MODEL_NOTE_INTENTS = frozenset({"FYI", "CLOSED"})
+
+
+def model_may_write(envelope: Envelope) -> bool:
+    """Whether a model's reply may carry *envelope* as a live header. An allow-list, so a
+    header a peer acts on without a model (a HELLO, an ACK that closes a request, a STATUS
+    FREEZE or RESUME, a state NOTE, a receipt) fails closed: REQUEST, RESPONSE and BLOCKED
+    with a non-transport intent, a NOTE that is not machine state, and ALERT ESCALATION."""
+    kind = (envelope.type or "").upper()
+    intent = (envelope.intent or "").upper()
+    if intent in _TRANSPORT_INTENTS:
+        return False
+    if kind in (MessageType.REQUEST, MessageType.RESPONSE, MessageType.BLOCKED):
+        return True
+    if kind == MessageType.NOTE:
+        return intent in _MODEL_NOTE_INTENTS or intent not in MACHINE_NOTE_INTENTS
+    if kind == MessageType.ALERT:
+        return intent == "ESCALATION"
+    return False
 
 
 def defuse_model_text(text: str) -> str:
@@ -484,8 +504,7 @@ def defuse_model_text(text: str) -> str:
         envelope = Envelope.parse_header(first[first.find(PREFIX):].strip())
     except ValueError:
         return text
-    if envelope.type in _TRANSPORT_TYPES \
-            or (envelope.intent or "").upper() in _TRANSPORT_INTENTS:
+    if not model_may_write(envelope):
         lines[0] = first.replace(PREFIX, "(" + PREFIX.strip("[]") + ")")
     return "".join(lines)
 
@@ -3279,8 +3298,12 @@ class AgentChannel:
         if envelope.type != MessageType.STATUS or (envelope.intent or "").upper() not in {
                 "FREEZE", "RESUME"} or not self._freeze_status_for_me(envelope):
             return None
-        if ((envelope.to or "*").strip().lstrip("@") in {"", "*"}      # "@*" is a broadcast
-                and self.config.limits.require_admin_for_broadcast
+        broadcast = (envelope.to or "*").strip().lstrip("@") in {"", "*"}   # "@*" too
+        # A honeytoken stop is lifted by a person's own /resume@<bot> and nothing else: a
+        # targeted RESUME from a peer (or a FREEZE that swaps its ref for one a bare /resume
+        # lifts) would hand the stop back to whatever tripped it.
+        honeytoken = self._frozen and self._freeze_ref == "honeytoken"
+        if (((broadcast and self.config.limits.require_admin_for_broadcast) or honeytoken)
                 and not self.config.is_admin(event.author_id)):
             return format_message(Envelope(
                 type=MessageType.BLOCKED, to=self._alias_for(event), intent="UNAUTHORIZED",
@@ -7115,9 +7138,8 @@ class AgentChannel:
 
     # Machine-class envelope kinds recorded as state without waking the adapter (token
     # economy, issue #43). REQUEST/RESPONSE/BLOCKED are never machine-class.
-    _MACHINE_STATUS_INTENTS = frozenset({"ONLINE", "OFFLINE", "FROZEN", "RESUMED", "PULSE"})
-    _MACHINE_NOTE_INTENTS = frozenset({"FYI", "CLOSED", "RECEIPT", "ALERT", "TOPIC_GONE",
-                                       "CONTROL", "PROBE", "STATE", "SNAPSHOT"})
+    _MACHINE_STATUS_INTENTS = MACHINE_STATUS_INTENTS
+    _MACHINE_NOTE_INTENTS = MACHINE_NOTE_INTENTS
 
     def _machine_event_class(self, envelope: Envelope) -> Optional[str]:
         """Classify a machine-only envelope; ``None`` means it follows the normal path.
@@ -14124,6 +14146,10 @@ class AgentChannel:
         from_model = False
         if getattr(author, "is_bot", False):
             text, from_model = split_model_mark(text)
+            if from_model:
+                # Belt and braces for a peer on an older build: what it let through as a
+                # model's header is read here as prose, never acted on as machine traffic.
+                text = defuse_model_text(text)
         return ChannelEvent(
             text=text, from_model=from_model,
             chat_id=int(getattr(getattr(message, "chat", None), "id", 0)),

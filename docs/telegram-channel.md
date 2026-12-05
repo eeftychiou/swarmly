@@ -578,11 +578,17 @@ answer, a notice. Those keep their leading emoji and never carry 💬. The mark 
 transport, so a model cannot leave it off: a model that prints `▶ Every bot resumed.` is still
 shown, and read by its peers, as model text and never as the transport's notice. A peer strips
 the mark when it reads a post, so every routing rule sees the post as it did before. A model
-also cannot post a transport-only machine line: a `[A2A …]` header with a presence, receipt,
-freeze, control or similar intent on a reply's first line is broken before it is posted. A
-`NOTE`, `CLOSED` or `ESCALATION` header still goes through. `limits.model_mark: false` drops
+also cannot post a machine line its peers act on without a model. A `[A2A …]` header on a
+reply's first line stays live only for `REQUEST`, `RESPONSE` and `BLOCKED`, a `NOTE` that is
+not machine state (an `FYI`, a `CLOSED` sign-off, which closes only the model's own bot's
+tickets), and `ALERT intent=ESCALATION`. Every other header (presence, `ACK`, receipts,
+`STATUS FREEZE` or `RESUME`, state, probe and control notes) is broken before it is posted,
+and a peer breaks it again on reading a marked post in case the sender is an older build. A
+bot stopped on a honeytoken takes no `FREEZE` or `RESUME` line from anyone but the admin.
+`limits.model_mark: false` drops
 the 💬 (the defusing stays). Peers on 0.15.x or older do not strip it, so turn it off in a
-swarm that mixes versions.
+swarm that mixes versions. It is set in `config.yaml` only, not live (AGENTS.md §6): it is a
+wire format the whole swarm has to agree on at once, not a per-bot knob.
 
 **Only the swarm starts turns.** A bot runs commands on its machine (`adapter.permissions`
 lets it run git, tests and more by default), so only the admin, the people whose numeric user
