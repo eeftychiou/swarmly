@@ -837,6 +837,11 @@ class ChannelLimits:
     multi_mention: str = "first"                        # a person names several bots: "first" or "all" act
     strangers: str = "ignore"                           # outside the swarm: "ignore" or "answer"
     general_turns: str = "allow"                        # model turns in General/Swarm pulse: "allow" or "never"
+    #: Put 💬 after the banner of every post a model wrote, so people and peers can tell it from
+    #: the transport's own notices. Peers on 0.15.x or older do not strip it: turn it off in a
+    #: swarm that mixes versions. config.yaml only, never a live override (AGENTS.md §6): it
+    #: is a wire format every bot must agree on, not a per-bot operational knob.
+    model_mark: bool = True
     #: Issue #63: ``/cleanup topics done`` deletes a topic whose linked issue or PR is closed
     #: or merged only once it has been idle this many hours. 0 offers it as soon as the item
     #: is done.
