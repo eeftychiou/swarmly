@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **A tripped honeytoken's value no longer reaches the debug log.** With `-v`, the CLI's
+  "stdout head" debug line quoted the output a decoy was in. Logged CLI output now shows
+  `[honeytoken <id>]` instead. Found in a live test.
 - **`honeytokens plant` keeps the other bots' decoys.** Bots on one machine share the token
   store, and `plant` cleared all of it first, so planting once per bot left a `.env` decoy only
   in the last bot's `.env`. `plant` now rotates the shared decoys and the current config's own,

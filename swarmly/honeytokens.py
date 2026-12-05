@@ -199,6 +199,15 @@ class Scanner:
         return Hit(ids=tuple(found), source=source,
                    labels=tuple(index[i].label() for i in found))
 
+    def redact(self, text: str) -> str:
+        """*text* with every planted token replaced by ``[honeytoken <id>]``: for logs, which
+        must never hold a token's value."""
+        if self._pattern is None or not text:
+            return text
+        for value, token in self._tokens.items():
+            text = text.replace(value.decode("ascii"), f"[honeytoken {token.id}]")
+        return text
+
     def burn(self, hit: Hit) -> None:
         """Record *hit* in the store (best effort: a store that cannot be written still trips)."""
         try:

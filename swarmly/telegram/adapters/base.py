@@ -883,6 +883,9 @@ class SubprocessAdapter(AgentAdapter):
             self._honeytoken_seen(bytes(stdout or b"") + b"\n" + bytes(stderr or b""),
                                   "output")
         out, err = _decode(stdout), _decode(stderr)
+        if self.honeytokens:
+            # The debug lines below quote the output: never a planted token's value.
+            out, err = self.honeytokens.redact(out), self.honeytokens.redact(err)
         logger.log(logging.WARNING if rc else logging.DEBUG,
                    "%s: CLI exited %s after %.1fs (stdout %d chars, stderr %d chars)%s",
                    self.alias, rc, time.monotonic() - started, len(out), len(err),

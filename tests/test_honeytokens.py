@@ -307,6 +307,21 @@ class TestAdapterOutput(_Tmp):
         run(adapter.respond(IncomingMessage(text="do it", author_alias="admin")))
         self.assertEqual([h.ids for h in adapter.honeytoken_hits], [(token.id,)])
 
+    def test_the_debug_log_never_holds_a_token_value(self):
+        store = self.planted()
+        token = store.tokens[0]
+
+        async def runner(argv, cwd, env, timeout):
+            return _FakeProcess(stdout=f"I read {token.value}".encode())
+
+        adapter = SubprocessAdapter("Hermes", HermesAdapter.default_settings(), runner=runner)
+        adapter.honeytokens = ht.Scanner(self.store_path)
+        with self.assertLogs("swarmly", level="DEBUG") as logs:
+            run(adapter.respond(IncomingMessage(text="do it", author_alias="admin")))
+        text = "\n".join(logs.output)
+        self.assertNotIn(token.value, text)
+        self.assertIn(f"[honeytoken {token.id}]", text)
+
     def test_a_token_in_the_live_output_kills_the_run(self):
         store = self.planted()
         token = store.tokens[0].value.encode()
