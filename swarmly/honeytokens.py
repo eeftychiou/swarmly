@@ -391,13 +391,33 @@ def _decoy_body(kind: str, value: str) -> Tuple[str, str]:
     return (f".{value[:10]}-{stamp}.env", f"API_TOKEN={value}\n")
 
 
+def _belongs_to_another_config(token: Token, places: List[Tuple[str, Path]]) -> bool:
+    """True for a decoy only another bot's config plants: a line in another bot's ``.env``, or
+    a decoy beside a working folder this config does not have. Several bots share one store
+    by default, and ``plant`` for one of them must not take away the others' decoys."""
+    if token.where not in (ENV, BESIDE) or not token.path:
+        return False
+    try:
+        where = Path(token.path).resolve()
+    except OSError:
+        where = Path(token.path)
+    target = where if token.where == ENV else where.parent
+    return (token.where, target) not in places
+
+
 def plant(config: Any, store: Optional[TokenStore] = None) -> TokenStore:
-    """Rotate every decoy: remove the old ones, write a fresh set, and save the store."""
+    """Rotate this config's decoys and the shared ones: remove the old ones, write a fresh
+    set, and save the store. Decoys only another bot's config plants (its ``.env`` line, a
+    decoy beside its own working folders) stay as they are, so a store shared by several bots
+    keeps a decoy for each of them; run ``plant`` with that bot's config to rotate those."""
     store = store or TokenStore.load(_store_path_for(config))
+    places = planned_locations(config, store)
+    kept = [t for t in store.tokens if _belongs_to_another_config(t, places)]
+    store.tokens = [t for t in store.tokens if t not in kept]
     clear(store)
     now = time.time()
-    tokens: List[Token] = []
-    for n, (kind, target) in enumerate(planned_locations(config, store), start=1):
+    tokens: List[Token] = list(kept)
+    for n, (kind, target) in enumerate(places, start=1):
         value = new_token()
         tid = f"ht-{secrets.token_hex(3)}"
         try:

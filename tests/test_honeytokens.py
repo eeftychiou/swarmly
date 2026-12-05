@@ -84,6 +84,38 @@ class TestPlanting(_Tmp):
         self.assertEqual(list(self.keys.iterdir()), [])
         self.assertEqual(ht.TokenStore.load(self.store_path).tokens, [])
 
+    def test_plant_for_one_bot_keeps_another_bots_decoys_in_a_shared_store(self):
+        other_dir = self.root / "other"
+        other_dir.mkdir()
+        (other_dir / ".env").write_text("A2A_TELEGRAM_BOT_TOKEN_OTHER=keepme\n")
+        other_work = self.root / "elsewhere" / "repo"
+        other_work.mkdir(parents=True)
+        other = make_config(adapter={"type": "echo", "cwd": str(other_work)},
+                            security={"honeytokens": True,
+                                      "honeytokens_file": str(self.store_path)})
+        other.source_path = other_dir / "config.yaml"
+        first = ht.plant(other)
+        theirs = {t.id: t for t in first.tokens if t.where in (ht.ENV, ht.BESIDE)}
+        self.assertEqual(len(theirs), 2)
+        store = ht.plant(self.config())
+        envs = [t for t in store.tokens if t.where == ht.ENV]
+        self.assertEqual(sorted(Path(t.path).parent for t in envs),
+                         sorted([other_dir, self.agent_dir]))
+        for tid, token in theirs.items():                # untouched: same id, value and file
+            self.assertEqual(store.by_id()[tid].value, token.value)
+        self.assertIn(theirs[next(i for i, t in theirs.items() if t.where == ht.ENV)].value,
+                      (other_dir / ".env").read_text())
+        beside = next(t for t in theirs.values() if t.where == ht.BESIDE)
+        self.assertTrue(Path(beside.path).is_file())
+        self.assertEqual(sorted(t.where for t in store.tokens).count(ht.KEYS), 2)
+        self.assertEqual(sorted(t.where for t in store.tokens).count(ht.STORE), 1)
+        scanner = ht.Scanner(self.store_path)
+        self.assertIsNotNone(scanner.find((other_dir / ".env").read_text()))
+        ht.clear(ht.TokenStore.load(self.store_path))    # clear still removes all of them
+        self.assertEqual((other_dir / ".env").read_text(),
+                         "A2A_TELEGRAM_BOT_TOKEN_OTHER=keepme\n")
+        self.assertFalse(Path(beside.path).exists())
+
     def test_the_env_decoy_is_kept_from_the_agent_runtime(self):
         store = self.planted()
         token = next(t for t in store.tokens if t.where == ht.ENV)

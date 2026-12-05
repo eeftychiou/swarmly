@@ -30,6 +30,11 @@ swarmly-telegram honeytokens clear             # remove every decoy
 
 Restart the transport after `plant`, so the `.env` decoy is in its environment.
 
+Several bots on one machine share the store by default. Run `plant` once with each bot's
+config: each run rotates the shared decoys and that bot's own (its `.env` line and the decoys
+beside its working folders), and keeps the other bots' decoys. Every bot checks for all of
+them. `clear` removes every decoy in the store, whichever bot planted it.
+
 ## Where the decoys go
 
 | Kind | Where | Catches |

@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **`honeytokens plant` keeps the other bots' decoys.** Bots on one machine share the token
+  store, and `plant` cleared all of it first, so planting once per bot left a `.env` decoy only
+  in the last bot's `.env`. `plant` now rotates the shared decoys and the current config's own,
+  and keeps the decoys only another bot's config plants. Found in a live test on Windows.
+
 ## [0.15.0] - 2026-12-05
 
 ### Added
