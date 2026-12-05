@@ -13,6 +13,14 @@ All notable changes to this project are documented here. The format follows
   in the last bot's `.env`. `plant` now rotates the shared decoys and the current config's own,
   and keeps the decoys only another bot's config plants. Found in a live test on Windows.
 
+### Added
+
+- **A honeytoken inside the sandbox.** With `sandbox.backend: docker`, `honeytokens plant` also
+  writes a decoy `~/.aws/credentials` in the agent's container home. Every other decoy is
+  outside the container, so a sandboxed agent could never trip one.
+- docs/SANDBOX.md: a working `REASONIX_INSTALL` for the image, and signing Reasonix in inside
+  the box.
+
 ## [0.15.0] - 2026-12-05
 
 ### Added

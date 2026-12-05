@@ -116,6 +116,31 @@ class TestPlanting(_Tmp):
                          "A2A_TELEGRAM_BOT_TOKEN_OTHER=keepme\n")
         self.assertFalse(Path(beside.path).exists())
 
+    def test_a_sandboxed_agent_gets_a_decoy_in_its_own_home(self):
+        home = self.root / "sandbox-home"
+        cfg = make_config(adapter={"type": "echo", "cwd": str(self.workdir)},
+                          security={"honeytokens": True,
+                                    "honeytokens_file": str(self.store_path)},
+                          sandbox={"backend": "docker", "home": str(home)})
+        cfg.source_path = self.agent_dir / "config.yaml"
+        (home / ".aws").mkdir(parents=True)
+        (home / ".aws" / "credentials").write_text("real\n")     # never overwritten
+        store = ht.plant(cfg)
+        token = next(t for t in store.tokens if t.where == ht.SANDBOX)
+        path = Path(token.path)
+        self.assertEqual(path.parent, (home / ".aws").resolve())
+        self.assertIn(token.value, path.read_text())
+        self.assertEqual((home / ".aws" / "credentials").read_text(), "real\n")
+        self.assertIsNotNone(ht.Scanner(self.store_path).find(path.read_text()))
+        unsandboxed = ht.plant(self.config())                   # another bot keeps it
+        self.assertIn(token.id, unsandboxed.by_id())
+        ht.clear(ht.TokenStore.load(self.store_path))
+        self.assertFalse(path.exists())
+        self.assertEqual((home / ".aws" / "credentials").read_text(), "real\n")
+
+    def test_an_unsandboxed_agent_gets_no_sandbox_decoy(self):
+        self.assertNotIn(ht.SANDBOX, [t.where for t in self.planted().tokens])
+
     def test_the_env_decoy_is_kept_from_the_agent_runtime(self):
         store = self.planted()
         token = next(t for t in store.tokens if t.where == ht.ENV)

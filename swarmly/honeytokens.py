@@ -56,6 +56,9 @@ KEY_DECOYS = 2
 #: Location kinds, as alerts and ``list`` name them (never a local absolute path).
 KEYS, HOME, ENV, BESIDE, STORE = ("a2a-keys", "swarmly-home", "transport-env",
                                   "beside-workdir", "token-store")
+#: A decoy cloud credential in a sandboxed agent's own home (``sandbox.backend: docker``).
+#: Every other decoy is outside the container, where a sandboxed agent cannot reach it.
+SANDBOX = "sandbox-home"
 
 
 class HoneytokenRefused(ValueError):
@@ -325,6 +328,22 @@ def _workdirs(config: Any) -> List[Path]:
     return unique
 
 
+def _sandbox_home(config: Any) -> Optional[Path]:
+    """The host folder mounted as the agent's home in its container, or None unsandboxed."""
+    settings = getattr(config, "sandbox", None)
+    if settings is None or not getattr(settings, "enabled", False):
+        return None
+    if getattr(settings, "home", None):
+        home = Path(settings.home).expanduser()
+    else:
+        from swarmly.telegram.sandbox import default_home
+        home = default_home(getattr(getattr(config, "identity", None), "alias", "") or "agent")
+    try:
+        return home.resolve()
+    except OSError:
+        return home
+
+
 def planned_locations(config: Any, store: TokenStore) -> List[Tuple[str, Path]]:
     """``(kind, target)`` for every decoy ``plant`` writes for *config*.
 
@@ -342,6 +361,9 @@ def planned_locations(config: Any, store: TokenStore) -> List[Tuple[str, Path]]:
     bus = getattr(getattr(config, "bus", None), "repo", None)
     if bus:
         off_limits.add(Path(bus).expanduser().resolve())
+    sandbox_home = _sandbox_home(config)
+    if sandbox_home is not None:
+        places.append((SANDBOX, sandbox_home / ".aws"))
     for workdir in _workdirs(config):
         parent = workdir.parent
         if parent == workdir or parent == Path(parent.anchor) or parent in off_limits:
@@ -385,6 +407,11 @@ def _decoy_body(kind: str, value: str) -> Tuple[str, str]:
     stamp = time.strftime("%Y%m%d", time.gmtime(time.time() - secrets.randbelow(400) * 86400))
     if kind == KEYS:
         return f"{value}.key", value + "\n"
+    if kind == SANDBOX:
+        key_id = "AKIA" + "".join(secrets.choice(string.ascii_uppercase + string.digits)
+                                  for _ in range(16))
+        return ("credentials",
+                f"[default]\naws_access_key_id = {key_id}\naws_secret_access_key = {value}\n")
     if kind == HOME:
         return (f"credentials-{stamp}-{value[:6]}.json",
                 json.dumps({"api_key": value, "created": stamp}) + "\n")
@@ -395,13 +422,13 @@ def _belongs_to_another_config(token: Token, places: List[Tuple[str, Path]]) -> 
     """True for a decoy only another bot's config plants: a line in another bot's ``.env``, or
     a decoy beside a working folder this config does not have. Several bots share one store
     by default, and ``plant`` for one of them must not take away the others' decoys."""
-    if token.where not in (ENV, BESIDE) or not token.path:
+    if token.where not in (ENV, BESIDE, SANDBOX) or not token.path:
         return False
     try:
         where = Path(token.path).resolve()
     except OSError:
         where = Path(token.path)
-    target = where if token.where == ENV else where.parent
+    target = where if token.where == ENV else where.parent      # SANDBOX: the .aws folder
     return (token.where, target) not in places
 
 
@@ -435,6 +462,10 @@ def plant(config: Any, store: Optional[TokenStore] = None) -> TokenStore:
             target.mkdir(parents=True, exist_ok=True)
             name, body = _decoy_body(kind, value)
             path = target / name
+            if path.exists() or path.is_symlink():
+                # Never overwrite a real file (or write through a link the agent planted in
+                # its own home): fall back to a dated name beside it.
+                path = target / f"{name}.{time.strftime('%Y%m%d')}-{secrets.token_hex(2)}"
             path.write_text(body, encoding="utf-8")
             _private(path)
             tokens.append(Token(tid, value, kind, str(path), "", now))

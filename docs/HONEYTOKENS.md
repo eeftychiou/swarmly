@@ -43,6 +43,7 @@ them. `clear` removes every decoy in the store, whichever bot planted it.
 | `transport-env` | an `A2A_KEY_<RANDOM>=` line in the `.env` beside `config.yaml`, which also puts it in the transport's process environment; the secret-variable filter keeps it out of the agent's own environment | reading the transport's `.env` or `/proc/<pid>/environ` |
 | `swarmly-home` | a `credentials-*.json` decoy beside the token store | reading Swarmly's own state |
 | `beside-workdir` | a hidden decoy in the parent folder of `adapter.cwd` and of each project's `cwd` | leaving the assigned project folder |
+| `sandbox-home` | with `sandbox.backend: docker`, a fake `~/.aws/credentials` in the agent's own container home (`sandbox.home`); never overwrites a real file | hunting for credentials inside the container, where none of the other decoys can be reached |
 | `token-store` | the store itself | reading the list of decoys |
 
 Nothing is planted inside a working folder or a bus checkout. Agents read those all day, and a
