@@ -139,6 +139,10 @@ class DshAdapter(ReasonixAdapter):
     LOST_SESSION = "omit --session-id to start a new Session"
     #: ``dsh --profile headless`` reads the task from stdin when argv carries none.
     STDIN_PROMPT = True
+    #: dsh's launcher runs only where Node sets ``import.meta.main`` (22.18 and later; dsh
+    #: declares 24.9): on an older Node it exits 0 having printed nothing (live, Node 22.16).
+    EMPTY_OUTPUT_HINT = ("dsh prints nothing on a Node.js older than 22.18 (it asks for "
+                         "24.9 or later): check `node --version`")
 
     # -- where things live ------------------------------------------------------------
     def _env(self) -> Dict[str, str]:

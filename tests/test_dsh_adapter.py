@@ -212,6 +212,15 @@ class DshTest(unittest.TestCase):
         self.assertEqual(adapter.transcript_roots(),
                          [Path("/host/sandbox/.dsh/swarmly-sessions")])
 
+    def test_an_empty_run_names_the_node_version(self):
+        async def runner(argv, cwd, env, timeout):
+            return Done("", "", 0)              # dsh on Node 22.16: nothing, exit 0
+
+        reply = asyncio.run(self.adapter(runner=runner).respond(
+            IncomingMessage(text="hi", author_alias="a")))
+        self.assertFalse(reply.ok)
+        self.assertIn("node --version", reply.error)
+
     def test_a_long_prompt_moves_to_stdin(self):
         adapter = self.adapter()
         prompt = "x" * 30_000

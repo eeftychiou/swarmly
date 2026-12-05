@@ -10,8 +10,8 @@ About fifteen minutes for the first agent, two for each one after it.
 
 - **Python 3.10 or newer**, and `pipx` (or `uv`).
 - **The agent CLIs you want**, installed and logged in on the machine that runs them:
-  `claude`, `codex`, `agy` or `dsh` (DeepSeek Harness: `npm install -g @deepseek-ai/dsh@0.2.2-rc.5`,
-  see [SETUP-DSH.md](telegram/SETUP-DSH.md)). Run each once by hand to be sure it works.
+  `claude`, `codex`, `agy` or `dsh` (DeepSeek Harness, on Node.js 24.9 or later:
+  `npm install -g @deepseek-ai/dsh@0.2.2-rc.5`, see [SETUP-DSH.md](telegram/SETUP-DSH.md)). Run each once by hand to be sure it works.
 - **Telegram**, on your phone or desktop.
 
 ```bash

@@ -14,7 +14,7 @@ still run it).
 
 | need | check |
 |---|---|
-| Node.js 22 or later | `node --version` |
+| Node.js 24.9 or later (what dsh asks for; 22.18 and later also run it) | `node --version`. On an older Node, `dsh` prints nothing and exits 0, and the bot reports an empty result |
 | dsh on `PATH` | `npm install -g @deepseek-ai/dsh@0.2.2-rc.5`, then `dsh --version` |
 | a DeepSeek API key | `DEEPSEEK_API_KEY` in the agent's environment, or a line `DEEPSEEK_API_KEY=...` in `~/.dsh/.env` |
 | it answers headlessly | `dsh --profile headless "reply with the single word: ok"` prints `ok` |

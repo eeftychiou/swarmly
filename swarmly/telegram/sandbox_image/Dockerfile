@@ -15,6 +15,7 @@ ARG INSTALL_AGY=1
 # DeepSeek Harness (dsh) is a developer preview with breaking changes expected, so the version
 # is pinned (the one swarmly's dsh adapter was checked against). It installs about 1.3 GB of
 # packages, so it is off unless asked for: --build-arg INSTALL_DSH=1
+# It asks for Node 24.9; the node:22 base (22.18 or later) runs it (checked: 22.23.5).
 ARG INSTALL_DSH=0
 ARG DSH_VERSION=0.2.2-rc.5
 # Reasonix (archived upstream 2026-11-12; use dsh above) has no npm package; pass the install command for your release, e.g.
