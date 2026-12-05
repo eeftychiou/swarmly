@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **A bare `/resume` names the bots it leaves frozen.** It said "Every bot resumed." while a
+  bot stopped on a honeytoken stayed frozen. A named resume of such a bot now posts
+  `RESUMED ref=honeytoken`, not `ref=pause`. Found in a live test.
 - **A tripped honeytoken's value no longer reaches the debug log.** With `-v`, the CLI's
   "stdout head" debug line quoted the output a decoy was in. Logged CLI output now shows
   `[honeytoken <id>]` instead. Found in a live test.

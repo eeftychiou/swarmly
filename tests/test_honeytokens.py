@@ -431,6 +431,21 @@ class TestChannelTrip(_Tmp):
         self.assertTrue(channel._frozen)
         self.ask(channel, "/resume@HermesBot", message_id=3)
         self.assertFalse(channel._frozen)
+        posted = "\n".join(m["text"] for m in channel._test_sender.sent)
+        self.assertIn("intent=RESUMED ref=honeytoken", posted)   # peers see what was lifted
+
+    def test_a_bare_resume_names_the_bots_still_frozen_on_a_honeytoken(self):
+        store = self.planted()
+        channel = self.channel(_ReadsADecoy("Hermes", store.tokens[0].value))
+        channel.is_coordinator = lambda **_: True
+        channel._peers_frozen["Codex"] = {"ref": "honeytoken", "until": None}
+        channel._peers_frozen["Antigravity"] = {"ref": "pause", "until": None}
+        channel._test_sender.sent.clear()
+        self.ask(channel, "/resume", message_id=2)
+        posted = "\n".join(m["text"] for m in channel._test_sender.sent)
+        self.assertIn("Every bot resumed except Codex", posted)
+        self.assertNotIn("Antigravity", channel._peers_frozen)
+        self.assertIn("Codex", channel._peers_frozen)
 
     def test_a_message_carrying_a_decoy_never_reaches_the_agent(self):
         store = self.planted()

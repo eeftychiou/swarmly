@@ -10851,11 +10851,13 @@ class AgentChannel:
         alias = self.config.identity.alias
         if command == "resume":
             self._announce_resumed = self._freeze_ref == "quota"     # peers route around it
+            lifted = "honeytoken" if self._freeze_ref == "honeytoken" else "pause"
             if not self._resume_self():
                 return f"▶ {alias} was not paused."
             # A machine RESUMED line too: peers drop the freeze and route work here again.
+            # Its ref says which freeze was lifted, so peers can tell a honeytoken stop is over.
             return format_message(Envelope(type=MessageType.STATUS, to="*", intent="RESUMED",
-                                           ref="pause", rev=self._running_revision),
+                                           ref=lifted, rev=self._running_revision),
                                   f"▶ {alias} resumed.")
         done = self._pause_self((event.chat_id, event.thread_id))
         if done == "already":
@@ -10881,7 +10883,15 @@ class AgentChannel:
                 save_state(self._peers_frozen_path, self._peers_frozen, "peer freezes")
                 for alias in back:
                     self._peer_back(alias)
-            text = "▶ Every bot resumed."
+            held = sorted(alias for alias, entry in self._peers_frozen.items()
+                          if (entry or {}).get("ref") == "honeytoken")
+            if self._frozen and self._freeze_ref == "honeytoken":
+                held = sorted(set(held) | {self.config.identity.alias})
+            if held:
+                text = ("▶ Every bot resumed except " + ", ".join(held) + ": stopped on a "
+                        "honeytoken, each needs its own /resume@<bot>.")
+            else:
+                text = "▶ Every bot resumed."
         else:
             self._pause_self((event.chat_id, event.thread_id), quiet=True)
             # Every peer saw the same command: route around all of them now, without waiting
