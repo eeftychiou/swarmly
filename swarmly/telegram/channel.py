@@ -99,7 +99,7 @@ from swarmly.telegram.topic_open import (GENERAL_PEER_REPLY_CHARS, GENERAL_REPLY
 from swarmly.telegram.lessons import Lessons, describe as describe_memory
 from swarmly.telegram.topic_memory import TopicMemory
 from swarmly.telegram.topics import TopicMap, name_from_message
-from swarmly.telegram.wire import (Envelope, MessageType, addressed, format_message,
+from swarmly.telegram.wire import (PREFIX, Envelope, MessageType, addressed, format_message,
                                has_explicit_envelope, ignored_envelope_marker,
                                markdown_entities, markdown_html, parse_message,
                                strip_autolinks,
@@ -380,7 +380,7 @@ def _default_gitbus_read(root: Path, ref: Optional[str] = None) -> List[Any]:
 
 
 _BANNER_AND_MENTIONS = re.compile(r"^(?:\s*(?:\[[^\]\n]{1,40}\]|@\w+)[:,]?)+\s*")
-_NOTICE_PREFIXES = ("⚠️", "↪", "❌", "🟢", "✅", "👀", "⏳", "♻️", "🧊", "▶", "[system]",
+_NOTICE_PREFIXES = ("⚠️", "↪", "❌", "🟢", "✅", "👀", "⏳", "♻️", "🧊", "▶", "🍯", "[system]",
                     "[status]")
 #: The silent-end fallback (#497), after the alias. A peer on 0.13.1 or older sends it with no
 #: notice prefix, so it is also recognised by its words.
@@ -450,6 +450,60 @@ def machine_prose(text: str) -> str:
     should read. (Before, only mentions were stripped, so "[Claude] ⚠️ ..." notices from a
     peer read as prose and started turns.)"""
     return _BANNER_AND_MENTIONS.sub("", (text or "").strip())
+
+
+#: Marks a post as a model's words. The transport puts it in front of every reply, brief or
+#: answer from token space (``send(token=True)``), right after the "[Alias]" banner, so a
+#: person sees which posts came from an LLM, and a peer reads everything after it as prose:
+#: a model can print "🍯 Codex stopped ..." or "▶ Every bot resumed.", and it is still shown
+#: and read as something the model said, never as the transport's own notice.
+MODEL_MARK = "💬"
+_MODEL_MARKED = re.compile(r"^(\s*\[[A-Za-z0-9_-]{1,32}\] )" + re.escape(MODEL_MARK) + r" ?")
+
+
+#: Envelope types and intents only a transport writes: the machine lines peers act on without
+#: a model (presence, receipts, freezes, control). A model may still write a NOTE, a CLOSED
+#: or an ESCALATION header; these it may not.
+_TRANSPORT_TYPES = frozenset({MessageType.HELLO, MessageType.BYE, MessageType.RECEIPT})
+_TRANSPORT_INTENTS = frozenset({
+    "ONLINE", "OFFLINE", "SEEN", "PULSE", "FROZEN", "RESUMED", "QUEUED", "CONTROL", "WELCOME",
+    "JOIN", "PRESENT", "TOPIC_GONE", "SYNC", "ROLE", "UNAUTHORIZED", "RECEIPT_FAILED",
+    "OVERDUE", "OVERDUE_DIGEST"})
+
+
+def defuse_model_text(text: str) -> str:
+    """*text* from token space with a transport-only header on its first line broken, so a
+    model cannot post a machine line (a FROZEN, a RESUMED, a HELLO) that peers would act on.
+    Line 1 is cut the way :func:`parse_message` cuts it, so no ``\\r`` or U+2028 hides one."""
+    text = text or ""
+    lines = text.splitlines(keepends=True)
+    if not lines or PREFIX not in lines[0]:
+        return text
+    first = lines[0]
+    try:
+        envelope = Envelope.parse_header(first[first.find(PREFIX):].strip())
+    except ValueError:
+        return text
+    if envelope.type in _TRANSPORT_TYPES \
+            or (envelope.intent or "").upper() in _TRANSPORT_INTENTS:
+        lines[0] = first.replace(PREFIX, "(" + PREFIX.strip("[]") + ")")
+    return "".join(lines)
+
+
+def mark_model_text(text: str, mark: bool = True) -> str:
+    """*text* from token space as it is posted: defused (always), and behind
+    :data:`MODEL_MARK` unless ``limits.model_mark`` is off."""
+    text = defuse_model_text(text)
+    return f"{MODEL_MARK} {text}" if mark else text
+
+
+def split_model_mark(text: str) -> Tuple[str, bool]:
+    """A peer's post without its :data:`MODEL_MARK`, and whether it carried one. The banner
+    stays, so everything that reads a post reads it as it did before the mark."""
+    match = _MODEL_MARKED.match(text or "")
+    if match is None:
+        return text, False
+    return match.group(1) + text[match.end():], True
 
 
 def is_terminal_peer_ack(text: str) -> bool:
@@ -562,6 +616,7 @@ class ChannelEvent:
     replies_to_peer: Optional[str] = None  # the handle of another bot this message replies to
     self_task: bool = False                # a brief this agent gave itself (topic or membership)
     reassembled: bool = False              # #29: the split parts of one reply, joined already
+    from_model: bool = False               # a peer's post behind MODEL_MARK: a model's words
 
 
 class ControlRefused(Exception):
@@ -1189,6 +1244,8 @@ class AgentChannel:
         if not text:
             return True
         prose = machine_prose(text)
+        if event.from_model:                  # a model's words: only a sign-off is "machine"
+            return is_terminal_peer_ack(prose)
         return (is_notice_prose(prose) or is_command_reply(text)
                 or is_terminal_peer_ack(prose))
 
@@ -1494,9 +1551,10 @@ class AgentChannel:
         # notice goes out as a reply, so it used to start a "reply to this bot" turn).
         if event.author_is_bot and event.text:
             prose = machine_prose(event.text)
-            if is_notice_prose(prose):
+            # A model's words are never the transport's notice, whatever they start with.
+            if not event.from_model and is_notice_prose(prose):
                 return False, "automated status/notice from peer bot"
-            if is_command_reply(event.text):
+            if not event.from_model and is_command_reply(event.text):
                 return False, "built-in command reply from peer bot (machine traffic)"
             # Issue #27: a list a peer bot writes ("@a, @b, @c" on one line or several) is a
             # hand-off, not a roster: every @handle in it counts as addressed. Only the
@@ -10012,14 +10070,14 @@ class AgentChannel:
                 self._paused_topics.discard(key)
                 self._save_turn_state()
 
-        if event.author_is_bot and event.thread_id is not None \
+        if event.author_is_bot and event.thread_id is not None and not event.from_model \
                 and "paused after" in machine_prose(event.text or "")[:40]:
             # A peer already said this topic is paused: one notice per pause, not one per bot,
             # and no "still paused" reminder right behind it (live run: three notices in 14 s).
             self._paused_topics.add((event.chat_id, event.thread_id))
             self._pause_reminded[(event.chat_id, event.thread_id)] = self._clock()
             self._save_turn_state()
-        if event.author_is_bot and event.thread_id is not None \
+        if event.author_is_bot and event.thread_id is not None and not event.from_model \
                 and "still paused here" in machine_prose(event.text or "")[:40]:
             # The same for the reminder: one per topic per window, whichever bot posts it.
             self._pause_reminded[(event.chat_id, event.thread_id)] = self._clock()
@@ -12371,7 +12429,8 @@ class AgentChannel:
         if envelope is not None and envelope.type in (MessageType.HELLO, MessageType.BYE,
                                                       MessageType.RECEIPT, MessageType.ACK):
             return True
-        return machine_prose(event.text or "").startswith(("🟢", "👀", "⏳", "♻️"))
+        return not event.from_model \
+            and machine_prose(event.text or "").startswith(("🟢", "👀", "⏳", "♻️"))
 
     def _log_topic(self, chat_id: int, thread_id: Optional[int], who: str, text: str,
                    message_id: Optional[int]) -> None:
@@ -12458,7 +12517,8 @@ class AgentChannel:
         for alias, target in self.config.peers.items():
             if who and str(target).lstrip("@").lower() == who:
                 key = (int(event.chat_id), event.thread_id, alias)
-                if prose.startswith("⏳") and key in self._pending_handoffs:
+                if prose.startswith("⏳") and not event.from_model \
+                        and key in self._pending_handoffs:
                     self._pending_handoffs[key].update(at=self._clock(), nudged=False)
                 else:
                     self._pending_handoffs.pop(key, None)
@@ -13287,6 +13347,8 @@ class AgentChannel:
             if not text.strip():
                 return None
             self._watch_ci(text, destination, thread_id)
+            if token:
+                text = mark_model_text(text, self.config.limits.model_mark)
         topic = (destination, thread_id)
         async with self._send_lock_for(topic):
             if callable(text):
@@ -13299,6 +13361,8 @@ class AgentChannel:
                 # taken from the callable's source would miss the link it renders
                 # (issue #24 review).
                 self._watch_ci(text, destination, thread_id)
+                if token:
+                    text = mark_model_text(text, self.config.limits.model_mark)
             parts = self.split_outgoing(strip_autolinks(str(text)))
             first = None
             self._gone_topics.discard(topic)
@@ -14056,8 +14120,12 @@ class AgentChannel:
         replies_to_peer = (str(getattr(replied, "username", "") or "").lower() or None) if (
             replied is not None and not topic_root and getattr(replied, "is_bot", False)
             and not replies_to_bot) else None
+        text = getattr(message, "text", None) or getattr(message, "caption", None) or ""
+        from_model = False
+        if getattr(author, "is_bot", False):
+            text, from_model = split_model_mark(text)
         return ChannelEvent(
-            text=getattr(message, "text", None) or getattr(message, "caption", None) or "",
+            text=text, from_model=from_model,
             chat_id=int(getattr(getattr(message, "chat", None), "id", 0)),
             author_id=getattr(author, "id", None),
             author_username=getattr(author, "username", None),

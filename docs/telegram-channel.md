@@ -571,6 +571,19 @@ delivers an alias-addressed message by appending the peer's `@username`, and tha
 never picks the recipient: on a message whose body already addresses another bot it is read
 as delivery, not as addressing.
 
+**Model words versus the transport's own.** Every post a model wrote (a reply, a brief, a
+summary) goes out as `[Alias] 💬 …`. Everything else a bot posts comes from the transport and
+involves no model call: an alert such as `🍯 DeepSeek stopped`, a freeze or resume, a command
+answer, a notice. Those keep their leading emoji and never carry 💬. The mark is added by the
+transport, so a model cannot leave it off: a model that prints `▶ Every bot resumed.` is still
+shown, and read by its peers, as model text and never as the transport's notice. A peer strips
+the mark when it reads a post, so every routing rule sees the post as it did before. A model
+also cannot post a transport-only machine line: a `[A2A …]` header with a presence, receipt,
+freeze, control or similar intent on a reply's first line is broken before it is posted. A
+`NOTE`, `CLOSED` or `ESCALATION` header still goes through. `limits.model_mark: false` drops
+the 💬 (the defusing stays). Peers on 0.15.x or older do not strip it, so turn it off in a
+swarm that mixes versions.
+
 **Only the swarm starts turns.** A bot runs commands on its machine (`adapter.permissions`
 lets it run git, tests and more by default), so only the admin, the people whose numeric user
 ids are in `agent.allowed_users`, and peer bots can start a turn. Anyone

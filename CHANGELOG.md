@@ -21,6 +21,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- **Model replies are marked, and cannot pass for the transport.** Every post a model wrote
+  goes out as `[Alias] 💬 …`. The transport's own alerts, freezes, resumes and notices carry
+  no 💬. Peers strip the mark when they read a post, and never treat marked text as a
+  transport notice. A transport-only `[A2A …]` header (presence, receipt, freeze, control)
+  on the first line of model text is defused before it is posted. `limits.model_mark: false`
+  turns the mark off for a swarm that mixes versions. The honeytoken alert (🍯) now counts as
+  a transport notice for peers too.
 - **A honeytoken inside the sandbox.** With `sandbox.backend: docker`, `honeytokens plant` also
   writes a decoy `~/.aws/credentials` in the agent's container home. Every other decoy is
   outside the container, so a sandboxed agent could never trip one.

@@ -132,6 +132,8 @@ class TestPlanting(_Tmp):
         self.assertIn(token.value, path.read_text())
         self.assertEqual((home / ".aws" / "credentials").read_text(), "real\n")
         self.assertIsNotNone(ht.Scanner(self.store_path).find(path.read_text()))
+        listing = " ".join(p.name for p in (home / ".aws").iterdir())   # `ls ~/.aws`
+        self.assertIsNotNone(ht.Scanner(self.store_path).find(listing))
         unsandboxed = ht.plant(self.config())                   # another bot keeps it
         self.assertIn(token.id, unsandboxed.by_id())
         ht.clear(ht.TokenStore.load(self.store_path))

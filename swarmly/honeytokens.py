@@ -486,7 +486,8 @@ def plant(config: Any, store: Optional[TokenStore] = None) -> TokenStore:
             if path.exists() or path.is_symlink():
                 # Never overwrite a real file (or write through a link the agent planted in
                 # its own home): fall back to a dated name beside it.
-                path = target / f"{name}.{time.strftime('%Y%m%d')}-{secrets.token_hex(2)}"
+                # The token is in the fallback's name, so a listing of the folder still trips.
+                path = target / f"{name}.{value}"
             path.write_text(body, encoding="utf-8")
             _private(path)
             tokens.append(Token(tid, value, kind, str(path), "", now))
