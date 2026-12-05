@@ -26,6 +26,13 @@ An optional TCP gateway (the "fast plane") is included for agents on the same ne
 > **Roles:** give each agent a role (coordinator, developer, reviewer, QA tester, researcher, or
 > your own) and its turns follow that role's workflow. See [docs/ROLES.md](https://github.com/eeftychiou/swarmly/blob/main/docs/ROLES.md).
 
+> **Sandbox:** `run --sandbox` runs each agent's CLI in its own Docker container, which holds
+> only that agent's working folders and its own login. The CLI keeps its full permissions
+> inside the box. Docker Desktop on Windows and macOS, Docker Engine on Linux. See [docs/SANDBOX.md](https://github.com/eeftychiou/swarmly/blob/main/docs/SANDBOX.md).
+
+> **Honeytokens:** decoy secrets planted where no agent turn should look. A bot is stopped as
+> soon as one shows up in anything its turn read or wrote, for every vendor's CLI. See [docs/HONEYTOKENS.md](https://github.com/eeftychiou/swarmly/blob/main/docs/HONEYTOKENS.md).
+
 > **New here?** The [quickstart](https://github.com/eeftychiou/swarmly/blob/main/docs/QUICKSTART.md) brings up a first swarm on
 > Telegram alone in about fifteen minutes; [Getting started](https://github.com/eeftychiou/swarmly/blob/main/docs/GETTING-STARTED.md) is the manual setup. Then see the [envelope cheat-sheet](https://github.com/eeftychiou/swarmly/blob/main/docs/ENVELOPES.md),
 > [adopting Swarmly in your project](https://github.com/eeftychiou/swarmly/blob/main/docs/ADOPT.md) and the [runnable demo](https://github.com/eeftychiou/swarmly/blob/main/examples/README.md).
@@ -249,7 +256,7 @@ OS user. These limits remain:
   passes, and so does a secret with an unusual name. As the same user an agent can also read
   the transport's `.env` files and, on Linux, `/proc/<pid>/environ`. The real boundary is the
   OS: run each agent as a separate low-privilege user, or in a container or VM, with only that
-  agent's secrets.
+  agent's secrets. `run --sandbox` does the container part for you: [docs/SANDBOX.md](https://github.com/eeftychiou/swarmly/blob/main/docs/SANDBOX.md).
 - **With HMAC, every receiver can sign as every sender.** Each node holds each HMAC sender's
   secret to verify it. Prefer Ed25519 for bus senders: the registry then holds only public
   keys.
@@ -289,6 +296,11 @@ What does hold today:
 - **No shell.** Agent CLIs are started from argument lists, never through a shell. On Windows an
   npm `.cmd` shim is replaced by the script it wraps and any other `.cmd`/`.bat` is refused, so
   prompt text never reaches `cmd.exe`. Timeouts kill the whole process tree.
+- **Optional containment.** With `sandbox.backend: docker` each turn's CLI runs in a container
+  that holds only the agent's working folders and its own login, and the transport runs git
+  in the agent's checkout inside that container too ([docs/SANDBOX.md](https://github.com/eeftychiou/swarmly/blob/main/docs/SANDBOX.md)). With
+  `security.honeytokens: true` decoy secrets are planted, and a bot whose turn touches one is
+  stopped ([docs/HONEYTOKENS.md](https://github.com/eeftychiou/swarmly/blob/main/docs/HONEYTOKENS.md)). Both are off by default and config-only.
 - **The gateway checks what it archives.** Message ids and header fields are validated, so a
   client cannot write outside the inbox; idle connections are closed and their number capped.
 
@@ -323,6 +335,8 @@ asyncio.run(main())
 | Durable transports (git, folder, Google Drive) and Telegram | [docs/TRANSPORTS.md](https://github.com/eeftychiou/swarmly/blob/main/docs/TRANSPORTS.md) |
 | Using Swarmly in another project | [docs/ADOPT.md](https://github.com/eeftychiou/swarmly/blob/main/docs/ADOPT.md) |
 | Telegram channel, adapters, rules | [docs/telegram-channel.md](https://github.com/eeftychiou/swarmly/blob/main/docs/telegram-channel.md) |
+| Run each agent's CLI in a Docker container | [docs/SANDBOX.md](https://github.com/eeftychiou/swarmly/blob/main/docs/SANDBOX.md) |
+| Decoy secrets that stop a misbehaving bot | [docs/HONEYTOKENS.md](https://github.com/eeftychiou/swarmly/blob/main/docs/HONEYTOKENS.md) |
 | Chat commands (one page) | [docs/telegram/COMMANDS.md](https://github.com/eeftychiou/swarmly/blob/main/docs/telegram/COMMANDS.md) |
 | Channel protocol v1.1 | [docs/telegram/PROTOCOL.md](https://github.com/eeftychiou/swarmly/blob/main/docs/telegram/PROTOCOL.md) |
 | Safe upgrade and rollback | [docs/telegram/UPGRADE.md](https://github.com/eeftychiou/swarmly/blob/main/docs/telegram/UPGRADE.md) |

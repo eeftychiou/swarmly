@@ -40,7 +40,9 @@ reports of new ways to exploit them are welcome.
   (tokens, `A2A_KEY_*`, passwords), but that is a denylist: the CLI's own API key and secrets
   with other names still pass. As the same user an agent can read the transport's `.env` files
   and, on Linux, `/proc/<pid>/environ`. The boundary is the OS: run each agent as its own
-  low-privilege user, or in a container or VM.
+  low-privilege user, or in a container or VM. `run --sandbox` puts each agent's CLI in its
+  own Docker container ([docs/SANDBOX.md](docs/SANDBOX.md)); it still has the network, the
+  agent's own credentials and its mounted folders.
 - **With HMAC, every receiver can sign as every sender,** because each node holds each HMAC
   sender's secret. Prefer Ed25519 for bus senders.
 - **Write access to the bus repository is the trust anchor.** Each node trusts the keys and

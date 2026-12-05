@@ -12,6 +12,7 @@ Start with the [README](../README.md), then [Getting started](GETTING-STARTED.md
 | [ADOPT.md](ADOPT.md) | using Swarmly in your own project |
 | [ROLES.md](ROLES.md) | agent roles (coordinator, developer, reviewer, QA tester, researcher) and project roles |
 | [SANDBOX.md](SANDBOX.md) | run each agent's CLI in a Docker container (`run --sandbox`) |
+| [HONEYTOKENS.md](HONEYTOKENS.md) | decoy secrets that stop a bot whose turn touches one (`security.honeytokens`) |
 | [PROJECTS.md](PROJECTS.md) | one agent serving several projects: Telegram topics bound to repositories, the GitHub backstop |
 | [ENVELOPES.md](ENVELOPES.md) | the chat envelope and the bus message file, as a cheat-sheet |
 | [telegram-channel.md](telegram-channel.md) | the Telegram channel: adapters, settings, rules, the bus poller |
