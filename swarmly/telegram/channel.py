@@ -954,8 +954,9 @@ class AgentChannel:
             self.replies = ReplyStore(reply_state_path(config),
                                       reply_chars=config.limits.reply_chars)
 
+        git = self._sandbox_git()
         self.router = ProjectRouter(list(config.projects.values()), config.identity.home_channel_id,
-                                    relative_worktrees=_relative_worktrees(config))
+                                    **({"git": git} if git is not None else {}))
         self._project_adapters: Dict[str, AgentAdapter] = {}
         # Issue #63: /cleanup. The ledger is the only record of the General message ids this
         # transport could still delete (the Bot API cannot list a chat's history), and the
@@ -1060,7 +1061,8 @@ class AgentChannel:
         key = (str(base), name)
         with self._topic_folders_lock:                 # one creation per topic, even raced
             if key not in self._topic_folders:
-                extra = {"relative": True} if _relative_worktrees(self.config) else {}
+                git = self._sandbox_git()
+                extra = {"git": git} if git is not None else {}
                 self._topic_folders[key] = ensure_topic_worktree(base, name, **extra)
             return self._topic_folders[key]
 
@@ -10514,14 +10516,27 @@ class AgentChannel:
             return incoming
         path = workdir or adapter.cwd or "."
         from swarmly.telegram.git_sync import sync_checkout
+        git = self._sandbox_git()
         try:
-            line = await asyncio.to_thread(sync_checkout, path)
+            line = await asyncio.to_thread(sync_checkout, path, git)
         except Exception:                                  # noqa: BLE001 - the turn goes on
             logger.warning("git sync in %s failed", path, exc_info=True)
             return incoming
         if not line:
             return incoming
         return dataclasses.replace(incoming, text=f"{incoming.text}\n\n{line}")
+
+    def _sandbox_git(self) -> Optional[Callable[..., Tuple[int, str]]]:
+        """With the sandbox on, a git runner that works inside the agent's container (git in
+        a checkout the agent can write must not run as the host user); None otherwise."""
+        sandbox = getattr(self.adapter, "sandbox", None)
+        if sandbox is None:
+            return None
+        env = self.adapter.environment()
+
+        def git(path: str, *args: str, timeout: float = 15) -> Tuple[int, str]:
+            return sandbox.git(path, *args, timeout=timeout, env={**os.environ, **env})
+        return git
 
     async def _take_turn(self, lock: asyncio.Lock) -> None:
         """Take the turn lock, then a parallel-topic slot."""
@@ -14147,18 +14162,16 @@ def _store_unreadable(store: Any) -> bool:
     return "state store" in list(getattr(store, "unreadable", None) or [])
 
 
-def _relative_worktrees(config: AgentConfig) -> bool:
-    """Whether topic worktrees link by relative paths: in a sandbox on Windows, where the
-    container sees the checkout at another path (``/c/...``), an absolute link breaks git."""
-    sandbox = getattr(config, "sandbox", None)
-    return bool(sandbox is not None and sandbox.enabled and os.name == "nt")
-
-
 def _state_file(config: AgentConfig, stem: str, suffix: Optional[str] = None) -> Optional[Path]:
     """``<stem>-<alias>[-<suffix>].json`` beside the transport's other state; None when it has no
     home (then that state lives in memory only)."""
     if config.source_path is None:
         return None
+    sandbox = getattr(config, "sandbox", None)
+    if sandbox is not None and sandbox.enabled and stem.endswith("-sessions"):
+        # A session id from a host run names a session the container's home has not got
+        # (and back): each mode keeps its own, so switching never resumes the wrong one.
+        stem = f"{stem}-sandbox"
     try:
         from swarmly.telegram.poll import state_dir
         alias = re.sub(r"[^a-z0-9_.-]+", "_", config.identity.alias.lower()).strip("._") or "agent"

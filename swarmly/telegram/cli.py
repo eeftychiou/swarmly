@@ -115,6 +115,11 @@ def build_parser() -> argparse.ArgumentParser:
                                 "the login is kept in the sandbox home)")
     login.add_argument("--shell", action="store_true",
                        help="open a shell in the container instead of the CLI's sign-in")
+    build = sub.add_parser("sandbox-build",
+                           help="build the sandbox image (sandbox.image, default "
+                                "swarmly-agent:latest) from the Dockerfile shipped with swarmly")
+    build.add_argument("--build-arg", action="append", default=[], metavar="NAME=VALUE",
+                       help="passed to docker build, e.g. INSTALL_AGY=0 (repeatable)")
 
     poll = sub.add_parser(
         "bus-poll",
@@ -332,8 +337,9 @@ async def _check(config: AgentConfig, live: bool = False) -> int:
                 print(f"command         : {command_line}")
             except ConfigError as exc:
                 print(f"command         : INVALID — {exc}")
-    if config.sandbox.enabled:
-        from swarmly.telegram.sandbox import docker_available
+    sandboxed = config.sandbox.enabled
+    if sandboxed:
+        from swarmly.telegram.sandbox import docker_available, image_present
         print(f"sandbox         : docker, image {config.sandbox.image}")
         for root in config.sandbox.roots:
             print(f"sandbox mount   : {root}")
@@ -341,15 +347,24 @@ async def _check(config: AgentConfig, live: bool = False) -> int:
             problems.append(f"'{config.sandbox.docker}' does not answer (docker version) -- "
                             "the sandbox needs Docker running: install Docker Desktop or "
                             "Docker Engine, or turn sandbox.backend off")
+        elif live and not image_present(config.sandbox):
+            problems.append(f"sandbox image {config.sandbox.image} not found -- build it "
+                            "once: swarmly-telegram sandbox-build")
         if config.identity.role:
             print("sandbox note    : the role guard (gh/git wrappers) does not run inside "
                   "the container")
-        command_line = None                       # the CLI runs in the image, not on PATH
     if command_line and config.adapter.type in _CLI_ADAPTER_TYPES:
         cwds_to_check = [(config.adapter.cwd, "adapter.cwd")]
         for pkey, proj in config.projects.items():
             cwds_to_check.append((proj.cwd, f"project {pkey}"))
         for cwd_path, cwd_label in cwds_to_check:
+            if sandboxed:
+                # The CLI runs in the image, not on PATH; the folder must exist to be mounted
+                # (docker would otherwise create it, owned by root).
+                if cwd_path and not os.path.isdir(os.path.expanduser(str(cwd_path))):
+                    problems.append(f"{cwd_label} {cwd_path} does not exist -- the sandbox "
+                                    "cannot mount it")
+                continue
             missing = _missing_program(command_line, cwd_path)
             if missing:
                 hint = ""
@@ -755,7 +770,7 @@ async def _sandbox_login(config: AgentConfig, shell: bool = False) -> int:
     settings = dataclasses.replace(config.sandbox, backend="docker")
     sandbox = DockerSandbox(settings, config.identity.alias)
     try:
-        await sandbox.ensure()
+        await sandbox.ensure(sweep=False)      # never end a running transport's turns
         argv = login_argv(sandbox, "shell" if shell else config.adapter.type,
                           config.adapter.cwd)
     except (SandboxError, OSError) as exc:
@@ -799,6 +814,11 @@ async def _run(config: AgentConfig) -> int:
             "run: took over the instance lock (%s)", lock.note)
     # Issue #123: the transport (and only the transport) arms the adapter's fail-fast
     # gate -- one-shot bus-poll and CI keep the documented blocking fallback.
+    if config.sandbox.enabled and config.identity.role:
+        logging.getLogger("swarmly.telegram.cli").warning(
+            "sandbox: agent.role is %s, but the role guard's gh/git wrappers do not run inside "
+            "the container; the agent's GH_TOKEN there is limited only by that account",
+            config.identity.role)
     channel = AgentChannel(config, transport=True)
     try:
         await channel.start()
@@ -1189,6 +1209,11 @@ def main(argv: Optional[list] = None) -> int:
             return asyncio.run(_check(config, live=not args.offline))
         if args.command == "sandbox-login":
             return asyncio.run(_sandbox_login(config, shell=args.shell))
+        if args.command == "sandbox-build":
+            from swarmly.telegram.sandbox import build_argv
+            argv = build_argv(config.sandbox, args.build_arg)
+            print(" ".join(argv))
+            return subprocess.call([shutil.which(argv[0]) or argv[0], *argv[1:]])
         return asyncio.run(handlers[args.command](config))
     except KeyboardInterrupt:
         logging.getLogger("swarmly.telegram.cli").info("stopped by keyboard interrupt")

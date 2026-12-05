@@ -1,6 +1,7 @@
 # The image `sandbox.backend: docker` runs an agent's CLI in (docs/SANDBOX.md).
 #
-#   docker build -t swarmly-agent:latest docker/sandbox
+#   swarmly-telegram sandbox-build          (or, from a checkout:)
+#   docker build -t swarmly-agent:latest swarmly/telegram/sandbox_image
 #
 # One image serves every agent; leave out a CLI with --build-arg INSTALL_<NAME>=0.
 # The container's home (/home/agent) is a host folder mounted at run time, so nothing the

@@ -38,6 +38,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -161,8 +162,8 @@ def resolve_roots(paths: Sequence[Optional[str]]) -> List[str]:
         path = str(Path(str(raw)).expanduser().resolve())
         if path not in out:
             out.append(path)
-    keep = [p for p in out if not any(other != p and _inside(p, other) for other in out)]
-    return sorted(keep, key=lambda p: (len(p), p))
+    # Config order is kept: the first root is adapter.cwd, the fallback working folder.
+    return [p for p in out if not any(other != p and _inside(p, other) for other in out)]
 
 
 def _norm(path: str, windows: bool) -> str:
@@ -215,9 +216,12 @@ class DockerSandbox:
         self.windows = (os.name == "nt") if windows is None else windows
         self.name = container_name(alias)
         self.host_home = Path(settings.home).expanduser() if settings.home else default_home(alias)
-        self._lock: Optional[asyncio.Lock] = None
+        # A thread lock, not an asyncio one: the container is shared by adapters whose turns
+        # may run on different event loops (and by worktree creation in worker threads).
+        self._lock = threading.Lock()
         self._ready = False
         self._swept = False
+        self._image_id = ""
 
     # -- what the container is -----------------------------------------------------------
     def user(self) -> Optional[str]:
@@ -225,6 +229,8 @@ class DockerSandbox:
             return self.settings.user
         if self.windows or not hasattr(os, "getuid"):
             return None
+        if os.getuid() == 0:
+            return None              # a transport run as root: the image's own `agent` user
         return f"{os.getuid()}:{os.getgid()}"
 
     def run_args(self) -> List[str]:
@@ -248,6 +254,7 @@ class DockerSandbox:
         for root in self.settings.roots:
             args += ["-v", f"{root}:{container_path(root, self.windows)}"]
         args += ["--label", f"swarmly.spec={self.spec_hash()}",
+                 "--label", f"swarmly.image={self._image_id}",
                  self.settings.image, "sleep", "infinity"]
         return args
 
@@ -295,7 +302,7 @@ class DockerSandbox:
             out += ["-e", name]
         pidfile = f"{PID_DIR}/{turn_id}.pid"
         # $$ is the group leader setsid made; the file goes when the command ends.
-        script = ('mkdir -p "${0%/*}" && echo $$ > "$0" || exit 125; '
+        script = ('mkdir -p "${0%/*}" && echo $$ > "$0" || exit 120; '
                   '"$@"; rc=$?; rm -f "$0"; exit $rc')
         out += [self.name, "setsid", "-w", "sh", "-c", script, pidfile, *argv]
         return out
@@ -303,7 +310,10 @@ class DockerSandbox:
     def kill_argv(self, turn_id: str) -> List[str]:
         pidfile = f"{PID_DIR}/{turn_id}.pid"
         # dash's kill takes no "--": a negative pid after the signal names the group.
-        script = ('p=$(cat "$0" 2>/dev/null) && [ -n "$p" ] && kill -KILL "-$p"; '
+        # A stop in a turn's first moments may come before the file is written: wait for
+        # it up to two seconds, so the run is not left going unsupervised.
+        script = ('i=0; while [ ! -s "$0" ] && [ $i -lt 20 ]; do sleep 0.1; i=$((i+1)); done; '
+                  'p=$(cat "$0" 2>/dev/null) && [ -n "$p" ] && kill -KILL "-$p"; '
                   'rm -f "$0"')
         return [self.settings.docker, "exec", self.name, "sh", "-c", script, pidfile]
 
@@ -318,70 +328,113 @@ class DockerSandbox:
         return uuid.uuid4().hex
 
     # -- lifecycle -----------------------------------------------------------------------
-    async def _docker(self, *args: str, timeout: float = DOCKER_TIMEOUT) -> Tuple[int, str, str]:
-        program = self.settings.docker
-        if self.windows:
-            program = shutil.which(program) or program
+    def _docker(self, *args: str, timeout: float = DOCKER_TIMEOUT,
+                env: Optional[Mapping[str, str]] = None) -> Tuple[int, str, str]:
+        """Run one docker command (blocking): ``(returncode, stdout, stderr)``."""
+        program = shutil.which(self.settings.docker) or self.settings.docker
         try:
-            process = await asyncio.create_subprocess_exec(
-                program, *args, stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            done = subprocess.run([program, *args], capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace", timeout=timeout,
+                                  stdin=subprocess.DEVNULL,
+                                  env=dict(env) if env is not None else None)
+        except subprocess.TimeoutExpired:
+            return 124, "", f"docker {args[0]} timed out after {timeout:.0f}s"
         except OSError as exc:
             return 127, "", str(exc)
-        try:
-            out, err = await asyncio.wait_for(process.communicate(), timeout=timeout)
-        except asyncio.TimeoutError:
-            try:
-                process.kill()
-            except ProcessLookupError:
-                pass
-            return 124, "", f"docker {args[0]} timed out after {timeout:.0f}s"
-        return (process.returncode or 0,
-                out.decode("utf-8", "replace").strip(), err.decode("utf-8", "replace").strip())
+        return done.returncode, (done.stdout or "").strip(), (done.stderr or "").strip()
 
-    async def ensure(self) -> None:
-        """Make sure the container exists, matches the config and runs; create it if not."""
-        if self._lock is None:
-            self._lock = asyncio.Lock()
-        async with self._lock:
-            if self._ready and await self._running():
+    async def ensure(self, sweep: bool = True) -> None:
+        """Make sure the container exists, matches the config and runs (off the loop)."""
+        await asyncio.to_thread(self.ensure_sync, sweep)
+
+    def ensure_sync(self, sweep: bool = True) -> None:
+        """Make sure the container exists, matches the config and the current image, and
+        runs; create or replace it if not. ``sweep`` ends turns a previous transport left
+        running in it (once per process); ``sandbox-login`` passes False, so a login beside
+        a running transport does not end that transport's turns."""
+        with self._lock:
+            if self._ready and self._running():
                 return
             self._ready = False
-            rc, out, _ = await self._docker(
-                "inspect", "-f", '{{.State.Running}} {{index .Config.Labels "swarmly.spec"}}',
-                self.name)
+            rc, image_id, err = self._docker("image", "inspect", "-f", "{{.Id}}",
+                                             self.settings.image, timeout=30)
+            if rc != 0:
+                raise SandboxError(
+                    f"image {self.settings.image} not found ({_first_line(err)}); build it "
+                    "once: swarmly-telegram sandbox-build")
+            self._image_id = image_id
+            rc, out, _ = self._docker(
+                "inspect", "-f", '{{.State.Running}} {{index .Config.Labels "swarmly.spec"}} '
+                '{{index .Config.Labels "swarmly.image"}}', self.name, timeout=30)
             if rc == 0:
-                running, _, spec = out.partition(" ")
-                if spec.strip() != self.spec_hash():
-                    logger.info("%s: sandbox settings changed; replacing container %s",
-                                self.alias, self.name)
-                    await self._docker("rm", "-f", self.name)
+                running, spec, made_from = (out.split() + ["", "", ""])[:3]
+                if spec != self.spec_hash() or made_from != image_id:
+                    logger.info("%s: sandbox settings or image changed; replacing container "
+                                "%s", self.alias, self.name)
+                    self._docker("rm", "-f", self.name)
                     rc = 1
-                elif running.strip() != "true":
-                    rc, _, err = await self._docker("start", self.name)
+                elif running != "true":
+                    rc, _, err = self._docker("start", self.name)
                     if rc != 0:
                         raise SandboxError(f"could not start container {self.name}: "
                                            f"{_first_line(err)}")
             if rc != 0:
                 self.host_home.mkdir(parents=True, exist_ok=True)
-                rc, _, err = await self._docker(*self.run_args())
+                rc, _, err = self._docker(*self.run_args())
                 if rc != 0:
                     raise SandboxError(f"could not create container {self.name} from "
                                        f"{self.settings.image}: {_first_line(err)}")
                 logger.info("%s: started sandbox container %s (%s)", self.alias, self.name,
                             self.settings.image)
-            if not self._swept:
+            if sweep and not self._swept:
                 self._swept = True
-                await self._docker(*self.sweep_argv()[1:], timeout=30)
+                self._docker(*self.sweep_argv()[1:], timeout=30)
             self._ready = True
 
-    async def _running(self) -> bool:
-        rc, out, _ = await self._docker("inspect", "-f", "{{.State.Running}}", self.name,
-                                        timeout=30)
+    def _running(self) -> bool:
+        rc, out, _ = self._docker("inspect", "-f", "{{.State.Running}}", self.name, timeout=30)
         return rc == 0 and out.strip() == "true"
 
     async def kill_turn(self, turn_id: str) -> None:
-        await self._docker(*self.kill_argv(turn_id)[1:], timeout=30)
+        await asyncio.to_thread(self._docker, *self.kill_argv(turn_id)[1:], timeout=30)
+
+    # -- git inside the container ----------------------------------------------------------
+    def git(self, path: str, *args: str, timeout: float = 15,
+            env: Optional[Mapping[str, str]] = None) -> Tuple[int, str]:
+        """Run git in ``path`` inside the container (blocking), as git_sync's ``_git`` does.
+
+        The checkout is writable by the agent, so its ``.git/config`` and hooks are the
+        agent's to change: git run there by the host user could run whatever they name
+        (hooks, fsmonitor, filters, credential helpers). Inside the container it runs with
+        the agent's own reach and nothing more. Fetching over HTTPS uses the agent's
+        ``GH_TOKEN`` through ``gh`` when the environment has one."""
+        source = dict(env if env is not None else os.environ)
+        cmd = ["exec", "-w", self.map_cwd(path), "-e", "GIT_TERMINAL_PROMPT=0"]
+        if source.get("GH_TOKEN"):
+            cmd += ["-e", "GH_TOKEN"]
+        cmd += [self.name, "git", "-c", "credential.helper=",
+                "-c", "credential.helper=!gh auth git-credential", *args]
+        try:
+            self.ensure_sync()
+        except SandboxError as exc:
+            return 1, str(exc)
+        rc, out, err = self._docker(*cmd, timeout=timeout, env=source)
+        return rc, out or err
+
+    def write_home_file(self, folder: str, name: str, text: str) -> str:
+        """Write ``text`` to ``<home>/<folder>/<name>`` from the host and return the path the
+        container sees it at. The home is the agent's to change, so a link it planted where
+        the folder or file should be is removed first rather than written through."""
+        directory = self.host_home / folder
+        if directory.is_symlink():
+            directory.unlink()
+        directory.mkdir(parents=True, exist_ok=True)
+        target = directory / name
+        temp = directory / f".{name}.{uuid.uuid4().hex}.tmp"
+        with open(temp, "x", encoding="utf-8") as handle:     # "x": never an existing link
+            handle.write(text)
+        os.replace(temp, target)                              # replaces a link, not its target
+        return f"{CONTAINER_HOME}/{folder}/{name}"
 
     # -- transcript and state paths on the host ------------------------------------------
     def home_path(self, *parts: str) -> Path:
@@ -390,8 +443,10 @@ class DockerSandbox:
 
 
 def _first_line(text: str) -> str:
-    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
-    return (lines[-1] if lines else "unknown error")[:200]
+    """The line of a docker error that says what went wrong (not its "See --help" tail)."""
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()
+             and not line.strip().startswith("See '")]
+    return (lines[0] if lines else "unknown error")[:200]
 
 
 _SANDBOXES: Dict[str, DockerSandbox] = {}
@@ -425,6 +480,28 @@ def login_argv(sandbox: DockerSandbox, adapter_type: str, cwd: Optional[str]) ->
     command = LOGIN_COMMANDS.get(adapter_type, ["bash"])
     return [sandbox.settings.docker, "exec", "-it", "-w", sandbox.map_cwd(cwd), sandbox.name,
             *command]
+
+
+#: The image's Dockerfile, shipped with the package (``swarmly-telegram sandbox-build``).
+IMAGE_DIR = Path(__file__).resolve().parent / "sandbox_image"
+
+
+def build_argv(settings: SandboxSettings, build_args: Sequence[str] = ()) -> List[str]:
+    """``docker build`` for the sandbox image, from the Dockerfile in the package."""
+    out = [settings.docker, "build", "-t", settings.image]
+    for arg in build_args:
+        out += ["--build-arg", arg]
+    return out + [str(IMAGE_DIR)]
+
+
+def image_present(settings: SandboxSettings) -> bool:
+    program = shutil.which(settings.docker) or settings.docker
+    try:
+        done = subprocess.run([program, "image", "inspect", settings.image],
+                              capture_output=True, timeout=20, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
 
 
 def docker_available(docker: str = "docker") -> bool:

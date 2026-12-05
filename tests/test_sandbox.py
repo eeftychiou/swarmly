@@ -245,11 +245,13 @@ class TestAdapterWiring(unittest.TestCase):
 
 class TestEnsure(unittest.TestCase):
 
-    def run_ensure(self, answers):
+    IMAGE = (("image", "inspect"), (0, "sha256:new", ""))
+
+    def run_ensure(self, answers, sweep=True):
         box = sb.DockerSandbox(settings(home=tempfile.mkdtemp()), "Codex", windows=False)
         seen = []
 
-        async def fake(*args, timeout=sb.DOCKER_TIMEOUT):
+        def fake(*args, timeout=sb.DOCKER_TIMEOUT, env=None):
             seen.append(args)
             for prefix, answer in answers:
                 if args[:len(prefix)] == prefix:
@@ -257,29 +259,166 @@ class TestEnsure(unittest.TestCase):
             return 0, "", ""
 
         with mock.patch.object(box, "_docker", fake):
-            asyncio.run(box.ensure())
+            asyncio.run(box.ensure(sweep=sweep))
         return box, seen
 
     def test_creates_the_container_when_missing(self):
-        _, seen = self.run_ensure([(("inspect",), (1, "", "No such object"))])
-        self.assertTrue(any(a[0] == "run" for a in seen))
+        _, seen = self.run_ensure([self.IMAGE, (("inspect",), (1, "", "No such object"))])
+        run = next(a for a in seen if a[0] == "run")
+        self.assertIn("swarmly.image=sha256:new", run)
         self.assertTrue(any(a[0] == "exec" for a in seen))      # the leftover-turn sweep
 
+    def test_login_does_not_sweep(self):
+        _, seen = self.run_ensure([self.IMAGE, (("inspect",), (1, "", ""))], sweep=False)
+        self.assertFalse(any(a[0] == "exec" for a in seen))
+
     def test_replaces_a_container_made_with_other_settings(self):
-        _, seen = self.run_ensure([(("inspect",), (0, "true oldspec", ""))])
+        _, seen = self.run_ensure([self.IMAGE, (("inspect",), (0, "true oldspec sha256:new", ""))])
         self.assertIn(("rm", "-f", "swarmly-codex"), seen)
         self.assertTrue(any(a[0] == "run" for a in seen))
 
+    def test_a_rebuilt_image_replaces_the_container(self):
+        _, seen = self.run_ensure([self.IMAGE, (("inspect",), lambda box: (
+            0, f"true {box.spec_hash()} sha256:old", ""))])
+        self.assertIn(("rm", "-f", "swarmly-codex"), seen)
+
     def test_starts_a_stopped_container(self):
-        _, seen = self.run_ensure([(("inspect",), lambda box: (0, f"false {box.spec_hash()}", ""))])
+        _, seen = self.run_ensure([self.IMAGE, (("inspect",), lambda box: (
+            0, f"false {box.spec_hash()} sha256:new", ""))])
         self.assertIn(("start", "swarmly-codex"), seen)
         self.assertFalse(any(a[0] == "run" for a in seen))
 
+    def test_a_missing_image_says_how_to_build_it(self):
+        with self.assertRaises(sb.SandboxError) as caught:
+            self.run_ensure([(("image", "inspect"), (1, "", "Error: No such image: x"))])
+        self.assertIn("sandbox-build", str(caught.exception))
+
     def test_a_failed_create_says_why(self):
         with self.assertRaises(sb.SandboxError) as caught:
-            self.run_ensure([(("inspect",), (1, "", "")),
-                             (("run",), (125, "", "Unable to find image 'x'"))])
-        self.assertIn("Unable to find image", str(caught.exception))
+            self.run_ensure([self.IMAGE, (("inspect",), (1, "", "")),
+                             (("run",), (125, "", "docker: Error response: no space\n"
+                                                  "See 'docker run --help'."))])
+        self.assertIn("no space", str(caught.exception))
+
+
+class TestHostSafety(unittest.TestCase):
+    """The agent can write its checkout's .git and its home: the host must not run git there
+    or write through links it planted."""
+
+    def test_git_sync_runs_through_the_given_runner(self):
+        from swarmly.telegram import git_sync
+        calls = []
+
+        def git(path, *args, timeout=15):
+            calls.append(args)
+            answers = {("rev-parse", "--is-inside-work-tree"): (0, "true"),
+                       ("symbolic-ref", "--short", "-q", "HEAD"): (0, "main")}
+            return answers.get(args, (0, ""))
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(git_sync.subprocess, "run",
+                                  side_effect=AssertionError("host git ran")):
+            line = git_sync.sync_checkout(tmp, git)
+        self.assertIn("main", line)
+        self.assertIn(("fetch", "--quiet", "--prune", "origin"), calls)
+
+    def test_sandboxed_worktree_is_made_by_the_runner_with_a_relative_target(self):
+        from swarmly.telegram import projects
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, ".git", "info").mkdir(parents=True)
+
+            def git(path, *args, timeout=15):
+                calls.append(args)
+                if args[:2] == ("worktree", "add"):
+                    Path(tmp, args[2]).mkdir(parents=True)
+                return 0, ""
+
+            with mock.patch.object(projects.subprocess, "run",
+                                   side_effect=AssertionError("host git ran")):
+                made = projects.ensure_topic_worktree(tmp, "topic-3", git=git)
+            self.assertEqual(made, projects.topic_worktree_path(tmp, "topic-3"))
+            self.assertIn(".swarmly-worktrees/",
+                          Path(tmp, ".git", "info", "exclude").read_text())
+        add = next(c for c in calls if c[:2] == ("worktree", "add"))
+        self.assertEqual(add[2], ".swarmly-worktrees/topic-3")
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_exclude_is_not_written_through_a_planted_link(self):
+        from swarmly.telegram import projects
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
+            victim = Path(outside, "victim")
+            victim.write_text("keep\n")
+            Path(tmp, ".git", "info").mkdir(parents=True)
+            Path(tmp, ".git", "info", "exclude").symlink_to(victim)
+            projects._ensure_git_exclude(Path(tmp), git=lambda *a, **k: (0, ""))
+            self.assertEqual(victim.read_text(), "keep\n")
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_rules_file_replaces_a_planted_link(self):
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as outside:
+            victim = Path(outside, "victim")
+            victim.write_text("keep")
+            box = sb.DockerSandbox(settings(home=home), "Codex", windows=False)
+            Path(home, ".swarmly-rules").symlink_to(outside, target_is_directory=True)
+            where = box.write_home_file(".swarmly-rules", "victim", "rules")
+            self.assertEqual(victim.read_text(), "keep")
+            self.assertEqual(where, "/home/agent/.swarmly-rules/victim")
+            self.assertEqual(Path(home, ".swarmly-rules", "victim").read_text(), "rules")
+
+    def test_claude_rules_go_in_the_sandbox_home(self):
+        with tempfile.TemporaryDirectory() as home:
+            adapter = build_adapter(config("claude", sandbox={"backend": "docker",
+                                                              "home": home}))
+            argv = adapter.add_system_rules(["claude", "-p", "--", "hi"], "RULES")
+            path = argv[argv.index("--append-system-prompt-file") + 1]
+            self.assertTrue(path.startswith("/home/agent/.swarmly-rules/"))
+            name = path.rsplit("/", 1)[1]
+            self.assertEqual(Path(home, ".swarmly-rules", name).read_text(), "RULES")
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_transcript_scan_skips_links(self):
+        from swarmly.honeytokens import TranscriptWatch
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as outside:
+            Path(outside, "secret.jsonl").write_text("x")
+            Path(root, "a.jsonl").write_text("y")
+            Path(root, "b.jsonl").symlink_to(Path(outside, "secret.jsonl"))
+            self.assertEqual([Path(p).name for p in TranscriptWatch([Path(root)]).snapshot()],
+                             ["a.jsonl"])
+
+    def test_no_ide_sync_in_the_sandbox(self):
+        adapter = build_adapter(config("antigravity", sandbox={"backend": "docker"}))
+        self.assertFalse(adapter.sync_conversation_to_cli("abc"))
+        self.assertFalse(adapter.sync_conversation_to_ide("abc"))
+
+    def test_sessions_are_kept_apart_per_mode(self):
+        from swarmly.telegram.channel import _state_file
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp, "config.yaml")
+            on = config(sandbox={"backend": "docker"})
+            off = config()
+            on.source_path = off.source_path = src
+            with mock.patch.dict(os.environ, {"SWARMLY_STATE_ROOT": tmp}):
+                self.assertIn("codex-sessions-sandbox-", _state_file(on, "codex-sessions").name)
+                self.assertNotIn("sandbox", _state_file(off, "codex-sessions").name)
+                self.assertNotIn("sandbox", _state_file(on, "children").name)
+
+    def test_a_second_stop_still_ends_the_client(self):
+        killed = []
+
+        class Proc:
+            returncode = None
+            pid = None
+
+            async def swarmly_sandbox_kill(self):
+                raise asyncio.CancelledError
+
+            def kill(self):
+                killed.append(True)
+
+        with self.assertRaises(asyncio.CancelledError):
+            asyncio.run(_kill(Proc()))
+        self.assertEqual(killed, [True])
 
 
 class TestCli(unittest.TestCase):
@@ -302,28 +441,6 @@ class TestCli(unittest.TestCase):
         self.assertTrue(seen["sandbox"].enabled)
 
 
-class TestRelativeWorktrees(unittest.TestCase):
-
-    def test_relative_links_only_when_asked(self):
-        from swarmly.telegram import projects
-        calls = []
-
-        def fake_run(argv, **kwargs):
-            calls.append(argv)
-            if "add" in argv:
-                Path(argv[argv.index("add") + 1]).mkdir(parents=True)
-            return subprocess.CompletedProcess(argv, 0, "", "")
-
-        with tempfile.TemporaryDirectory() as tmp, \
-                mock.patch.object(projects.subprocess, "run", fake_run), \
-                mock.patch.object(projects, "_ensure_git_exclude"):
-            projects.ensure_topic_worktree(tmp, "topic-1", relative=True)
-            projects.ensure_topic_worktree(tmp, "topic-2")
-        adds = [c for c in calls if "add" in c]
-        self.assertIn("worktree.useRelativePaths=true", adds[0])
-        self.assertNotIn("worktree.useRelativePaths=true", adds[1])
-
-
 @unittest.skipUnless(os.environ.get("SWARMLY_DOCKER_TESTS") and shutil.which("docker"),
                      "set SWARMLY_DOCKER_TESTS=1 with Docker and the swarmly-agent image")
 class TestRealDocker(unittest.TestCase):
@@ -331,6 +448,9 @@ class TestRealDocker(unittest.TestCase):
 
     def test_turn_and_stop(self):
         with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as home:
+            # As root on the host the container runs as the image's own user.
+            os.chmod(work, 0o777)
+            os.chmod(home, 0o777)
             s = sb.parse_settings({"backend": "docker", "home": home}, roots=[work])
             st = AdapterSettings(type="custom", cwd=work, timeout_seconds=3,
                                  command="sh -c {prompt}")

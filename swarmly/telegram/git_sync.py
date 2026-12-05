@@ -14,7 +14,7 @@ import logging
 import os
 import subprocess
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +38,7 @@ def _first_line(text: str) -> str:
     return (lines[-1] if lines else "unknown error")[:160]
 
 
-def _contained(path: str, default: str) -> bool:
+def _contained(path: str, default: str, _git: Callable[..., Tuple[int, str]] = _git) -> bool:
     """Whether ``default`` already holds every change on HEAD: merged in, rebased (each
     patch already there, ``git cherry``) or squash-merged (merging HEAD would change
     nothing; live test: both stale branches had been squash-merged)."""
@@ -53,11 +53,17 @@ def _contained(path: str, default: str) -> bool:
     return code == 0 and bool(tree) and merged.splitlines()[:1] == [tree]
 
 
-def sync_checkout(path: str) -> Optional[str]:
+def sync_checkout(path: str, git: Optional[Callable[..., Tuple[int, str]]] = None
+                  ) -> Optional[str]:
     """Fetch ``origin`` in ``path`` and fast-forward its branch when the tree is clean.
-    Returns the line for the agent's prompt, or None when ``path`` is not a git checkout."""
+    Returns the line for the agent's prompt, or None when ``path`` is not a git checkout.
+
+    ``git`` runs one git command (``git(path, *args, timeout=...)``); a sandboxed agent's
+    checkout passes the container's, so git never runs as the host user in a folder whose
+    ``.git`` the agent can rewrite (sandbox.py)."""
     if not path or not Path(path).is_dir():
         return None
+    _git = git or globals()["_git"]
     code, out = _git(path, "rev-parse", "--is-inside-work-tree")
     if code != 0 or out != "true":
         return None
@@ -97,7 +103,7 @@ def sync_checkout(path: str) -> Optional[str]:
         # Live test: two agents sat on feature branches merged long ago and worked there.
         # Said as fact, not as "merged": a branch made from an older main looks the same.
         _, behind_default = _git(path, "rev-list", "--count", f"HEAD..{default}")
-        if behind_default not in ("", "0") and _contained(path, default):
+        if behind_default not in ("", "0") and _contained(path, default, _git):
             facts.append(f"every change on this branch is already in {default}, which is "
                          f"{behind_default} commit(s) ahead; start new work from {default}")
     where = f"{branch or 'a detached HEAD'} at {head or 'unknown'}"

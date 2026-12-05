@@ -14,8 +14,10 @@ All notable changes to this project are documented here. The format follows
   The CLI keeps its full permissions inside the box. Works with Docker Desktop on Windows and
   macOS and Docker Engine on Linux, for Claude Code, Codex, Reasonix and Antigravity (`agy -p`).
   A `/stop` or a timeout ends the run inside the container too. `swarmly-telegram
-  sandbox-login` signs a CLI in inside its container once; `docker/sandbox/Dockerfile` builds
-  the image.
+  sandbox-login` signs a CLI in inside its container once; `swarmly-telegram sandbox-build`
+  builds the image from the Dockerfile shipped in the package. Git sync and topic worktrees
+  run inside the container for a sandboxed agent, so the host never runs git in a checkout
+  the agent can write.
 
 ## [0.14.0] - 2026-12-04
 

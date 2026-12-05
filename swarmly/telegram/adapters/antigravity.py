@@ -484,6 +484,10 @@ class AntigravityContextMixin:
 
     def sync_conversation_to_cli(self, conv_id: str) -> bool:
         """Safely sync conversation SQLite db and summary row from IDE to CLI."""
+        if getattr(self, "sandbox", None) is not None:
+            # No desktop app runs in the container, and the host must not copy databases
+            # through links the agent could plant in its home.
+            return False
         gemini_dir = self._gemini_dir()
         src_db = gemini_dir / "antigravity" / "conversations" / f"{conv_id}.db"
         dst_db = gemini_dir / "antigravity-cli" / "conversations" / f"{conv_id}.db"
@@ -531,6 +535,10 @@ class AntigravityContextMixin:
 
     def sync_conversation_to_ide(self, conv_id: str) -> bool:
         """Safely sync conversation SQLite db back from CLI to IDE after execution."""
+        if getattr(self, "sandbox", None) is not None:
+            # No desktop app runs in the container, and the host must not copy databases
+            # through links the agent could plant in its home.
+            return False
         gemini_dir = self._gemini_dir()
         src_db = gemini_dir / "antigravity-cli" / "conversations" / f"{conv_id}.db"
         dst_db = gemini_dir / "antigravity" / "conversations" / f"{conv_id}.db"
@@ -640,7 +648,8 @@ def skips_approvals(settings: AdapterSettings) -> bool:
 
 
 def sandboxed(settings: AdapterSettings) -> bool:
-    """Whether an explicit ``adapter.command`` asks for ``--sandbox``; the ``agy -p``
+    """Whether an explicit ``adapter.command`` asks for agy's own ``--sandbox`` flag (not the
+    Docker sandbox of ``sandbox.backend``, swarmly/telegram/sandbox.py); the ``agy -p``
     fallback of ``antigravity_thread`` keeps it (review P0-5)."""
     return "--sandbox" in _command_words(settings)
 

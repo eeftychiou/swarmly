@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -1067,14 +1068,22 @@ async def _kill(process: Any) -> None:
     if getattr(process, "returncode", 0) is not None:
         return
     inside = getattr(process, "swarmly_sandbox_kill", None)
-    if callable(inside):
-        # A sandboxed run: end the process group inside the container first, then the
-        # docker client below (which alone would leave the CLI running in there).
-        try:
-            await asyncio.wait_for(inside(), timeout=30)
-        except Exception:                                # noqa: BLE001 - the client still dies
-            logger.warning("could not stop the sandboxed run inside its container",
-                           exc_info=True)
+    if not inspect.iscoroutinefunction(inside):
+        await _kill_host(process)
+        return
+    # A sandboxed run: end the process group inside the container, then the docker client
+    # (which alone would leave the CLI running in there). The client is ended even when a
+    # second /stop cancels this wait; the in-container kill runs in a worker thread, which a
+    # cancel does not stop, so it still lands.
+    try:
+        await asyncio.wait_for(inside(), timeout=30)
+    except Exception:                                    # noqa: BLE001 - the client still dies
+        logger.warning("could not stop the sandboxed run inside its container", exc_info=True)
+    finally:
+        await _kill_host(process)
+
+
+async def _kill_host(process: Any) -> None:
     pid = getattr(process, "pid", None)
     if isinstance(pid, int) and pid > 0:
         try:

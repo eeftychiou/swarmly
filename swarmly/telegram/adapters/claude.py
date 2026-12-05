@@ -222,7 +222,14 @@ class ClaudeAdapter(SubprocessAdapter):
         return False
 
     def add_system_rules(self, argv: List[str], rules: str) -> List[str]:
-        flags = ["--append-system-prompt-file", str(rules_file(self.alias, rules))]
+        if self.sandbox is not None:
+            # The container cannot see the host's temp folder: the file goes in its home.
+            safe = "".join(c if c.isalnum() else "-" for c in self.alias.lower()) or "agent"
+            place = self.sandbox.write_home_file(".swarmly-rules",
+                                                 f"{safe}-{rules_digest(rules)}.txt", rules)
+        else:
+            place = str(rules_file(self.alias, rules))
+        flags = ["--append-system-prompt-file", place]
         at = argv.index("--") if "--" in argv else len(argv) - 1
         return argv[:at] + flags + argv[at:]
 

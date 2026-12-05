@@ -69,7 +69,7 @@ include = ["swarmly*"]
 
 [tool.setuptools.package-data]
 "swarmly.swarm" = ["protocol.yaml"]
-"swarmly.telegram" = ["templates/*.yaml", "templates/*.json"]
+"swarmly.telegram" = ["templates/*.yaml", "templates/*.json", "sandbox_image/Dockerfile"]
 "swarmly.telegram.roles" = ["*.md"]
 
 [tool.ruff]
