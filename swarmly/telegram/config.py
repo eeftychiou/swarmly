@@ -13,7 +13,7 @@ One ``config.yaml`` per agent:
       Codex: example_codex_bot              # alias -> Telegram username (no @ needed)
       Antigravity: example_agy_bot
     adapter:
-      type: hermes                     # codex | codex_thread | claude | claude_thread | hermes | antigravity | reasonix | echo | custom
+      type: hermes                     # codex | codex_thread | claude | claude_thread | hermes | antigravity | dsh | reasonix | echo | custom
       cwd: /home/user/projects/your-project
       timeout_seconds: 900
     fallback:
@@ -274,6 +274,9 @@ DEFAULT_COMMANDS: Dict[str, str] = {
     # Reasonix (DeepSeek): '--' ends its flags, so a prompt starting with '-' stays the task.
     "reasonix": "reasonix run -p --output-format text {model} {effort} {permissions} -- "
                 "{prompt}",
+    # DeepSeek Harness: no --model flag; the dsh adapter turns {model} and {effort} into a
+    # profile patch (swarmly/telegram/adapters/dsh.py). '--' keeps a '-' prompt the task.
+    "dsh": "dsh --profile headless --json {model} {effort} {permissions} -- {prompt}",
     "echo": "",                          # in-process, never spawns anything
 }
 
@@ -334,6 +337,15 @@ PERMISSION_FLAGS["reasonix"] = {
     "standard": "--permission-mode auto",
     "full": "--permission-mode bypassPermissions",
 }
+# DeepSeek Harness 0.2.2's presets (dsh-permission-presets): read-only, workspace-write
+# (writes in the working folder, commands in its own OS sandbox) and danger-full-access.
+# Headless cannot answer an approval, so every level passes --approval-policy never: what
+# would need one is refused. dsh has nothing between workspace-write and full access.
+PERMISSION_FLAGS["dsh"] = {
+    "strict": "--permission-mode workspace-write --approval-policy never",
+    "standard": "--permission-mode workspace-write --approval-policy never",
+    "full": "--permission-mode danger-full-access --approval-policy never",
+}
 
 #: adapter.model and ``/model``: one model name, never a flag or a second argument.
 MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\[\]/-]*")
@@ -347,7 +359,7 @@ _AGY_WORD = r"[A-Za-z0-9][A-Za-z0-9._+-]*(?: \([A-Za-z0-9][A-Za-z0-9._+-]*\))?"
 _AGY_MODEL = re.compile(rf"{_AGY_WORD}(?: {_AGY_WORD})*")
 _AGY_MODEL_TYPES = ("antigravity", "antigravity_thread")
 #: Adapter types whose default command takes a model.
-MODEL_TYPES = ("codex", "claude", "claude_thread", "reasonix", "antigravity")
+MODEL_TYPES = ("codex", "claude", "claude_thread", "reasonix", "dsh", "antigravity")
 #: adapter.effort: the reasoning effort, mapped onto each CLI's own flag. Codex has no max.
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 EFFORT_FLAGS: Dict[str, str] = {
@@ -356,6 +368,8 @@ EFFORT_FLAGS: Dict[str, str] = {
     "claude_thread": "--effort {effort}",
     "antigravity": "--effort {effort}",
     "reasonix": "--effort {effort}",
+    # dsh has off|low|high|max: medium runs as high and xhigh as max (adapters/dsh.py).
+    "dsh": "--effort {effort}",
 }
 
 
@@ -419,6 +433,12 @@ def model_problem(adapter_type: str, name: str) -> Optional[str]:
             return None
         return (f"{name!r} is not a Reasonix provider name: use one from reasonix.toml, "
                 "e.g. deepseek-flash or deepseek-pro")
+    if adapter_type == "dsh":
+        # A DeepSeek model id (deepseek-flash, deepseek-v4-pro): lowercase, deepseek-*.
+        if re.fullmatch(r"deepseek-[a-z0-9][a-z0-9._-]*", name):
+            return None
+        return (f"{name!r} is not a DeepSeek model: use a deepseek-* id, "
+                "e.g. deepseek-flash or deepseek-v4-pro")
     return f"the {adapter_type} adapter has no model setting"
 
 

@@ -6,6 +6,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **DeepSeek Harness** (`adapter.type: dsh`, `swarmly --cli dsh`;
+  [docs/telegram/SETUP-DSH.md](docs/telegram/SETUP-DSH.md)). DeepSeek's own open-source agent
+  replaces Reasonix, which was archived upstream on 2026-11-12. Each message runs
+  `dsh --profile headless --json`, and each topic keeps its own dsh session (`--session-id`).
+  dsh has no `--model` flag, so the model and reasoning effort go into a profile patch the
+  adapter passes with `--patch`. The same patch writes the bot's session logs uncompressed to
+  `~/.dsh/swarmly-sessions`, so the honeytoken transcript scan can read them, and turns off
+  dsh's extra session-title model call. Checked against `@deepseek-ai/dsh` 0.2.2-rc.5, a
+  developer preview. The sandbox image installs it with `--build-arg INSTALL_DSH=1` (pinned
+  by `DSH_VERSION`), and `sandbox-login` saves the DeepSeek API key in the sandbox home.
+  The `reasonix` adapter keeps working.
+
 ## [0.15.0] - 2026-12-05
 
 ### Added

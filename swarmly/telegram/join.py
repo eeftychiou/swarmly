@@ -43,6 +43,7 @@ CLI_ADAPTERS = {
     "codex": "codex",
     "agy": "antigravity",
     "antigravity": "antigravity",
+    "dsh": "dsh",
     "reasonix": "reasonix",
 }
 #: Where each bot's files live, one folder per bot username.

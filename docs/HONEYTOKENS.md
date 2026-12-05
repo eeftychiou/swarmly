@@ -7,7 +7,7 @@ comes from Anthropic's research post
 their replay of 1,294 sandbox escapes, decoys would have stopped about 93% of them, with no
 false positives. Anthropic's reference server works only through Claude Enterprise inference
 hooks. Swarmly runs every vendor's CLI itself, so it runs the same check locally for Claude,
-Codex, Antigravity, Reasonix and Hermes bots alike.
+Codex, Antigravity, DeepSeek Harness, Reasonix and Hermes bots alike.
 
 It is **off by default** and **config-only**. A tripwire that could be switched off from a
 chat or the dashboard is one an agent could talk its way past.
@@ -58,6 +58,7 @@ token there would end up in a commit. Nothing is planted at the root of the file
    | Claude Code | `$CLAUDE_CONFIG_DIR/projects` (default `~/.claude/projects`) |
    | Codex | `$CODEX_HOME/sessions` (default `~/.codex/sessions`) |
    | Antigravity | `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript*.jsonl`, and the app's `~/.gemini/antigravity/brain` |
+   | DeepSeek Harness | `$DSH_HOME/swarmly-sessions` (default `~/.dsh/swarmly-sessions`). The adapter's profile patch writes the bot's sessions there uncompressed: dsh's own `sessions` store is Zstandard, which the scan can't read |
    | Reasonix | `<state home>/projects/<cwd>/sessions/*.jsonl`; the state home is `REASONIX_STATE_HOME`, `REASONIX_HOME`, or `%APPDATA%\reasonix` / `~/.reasonix` |
 3. **The reply.**
 4. **Messages in and out.** A message that carries a token is never handed to an agent. A

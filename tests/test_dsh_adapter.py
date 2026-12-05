@@ -1,0 +1,225 @@
+"""The DeepSeek Harness adapter: ``dsh --profile headless --json`` per message, the model in
+a profile patch, one dsh session per topic, and plain-text session logs for the honeytoken
+scan. The event shapes below are what dsh 0.2.2-rc.5 printed in a real run (2026-12-05)."""
+
+import asyncio
+import json
+import os
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import mock
+
+from swarmly.telegram.adapters import DshAdapter, build_adapter
+from swarmly.telegram.adapters.base import IncomingMessage
+from swarmly.telegram.adapters.dsh import parse_events, patch_text
+from swarmly.telegram.config import AgentConfig, model_problem
+from swarmly.telegram.model_list import static_models
+
+
+def config(tmp, **adapter):
+    return AgentConfig.from_dict({
+        "agent": {"name": "deepseek_bot", "alias": "DeepSeek", "bot_token": "1:x",
+                  "home_channel_id": -1, "admin_user_id": 1, "role": "developer"},
+        "adapter": {"type": "dsh", "cwd": tmp, **adapter}})
+
+
+def run_output(session="session-0d75cc6f", text="hello", kind="completed"):
+    reason = {"kind": kind} if kind == "completed" else {
+        "kind": "error", "error": {"message": "DeepSeek Messages transport failed",
+                                   "code": "TRANSPORT"}}
+    events = [
+        {"type": "session", "sessionId": session, "cwd": "/w"},
+        {"type": "status", "phase": "turn_start", "turn": 1},
+        {"type": "status", "phase": "step_start", "turn": 1, "step": 1},
+        {"type": "tool_call", "callId": "t1", "tool": "read", "input": {"file_path": "/x"}},
+        {"type": "tool_result", "callId": "t1", "status": "completed", "result": "1: x"},
+        {"type": "status", "phase": "step_end", "turn": 1, "step": 1,
+         "usage": {"inputTokens": 100, "outputTokens": 5, "totalTokens": 105}},
+        {"type": "text", "text": text},
+        {"type": "status", "phase": "step_end", "turn": 1, "step": 2,
+         "usage": {"inputTokens": 120, "outputTokens": 7, "totalTokens": 127}},
+        {"type": "status", "phase": "turn_end", "turn": 1, "reason": reason},
+        {"type": "final", "sessionId": session, "reason": reason,
+         "text": text if kind == "completed" else ""},
+    ]
+    return "\n".join(json.dumps(e) for e in events) + "\n"
+
+
+class Done:
+    def __init__(self, out="", err="", returncode=0):
+        self.out, self.err, self.returncode = out, err, returncode
+
+    async def communicate(self):
+        return self.out.encode(), self.err.encode()
+
+
+class DshTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.home = Path(self.tmp.name) / "dsh-home"
+        patcher = mock.patch.dict(os.environ, {"DSH_HOME": str(self.home)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.tmp.cleanup)
+
+    def adapter(self, runner=None, **settings):
+        return build_adapter(config(self.tmp.name, **settings), runner=runner)
+
+    def test_default_command_is_headless_json_with_a_patch_and_no_approvals(self):
+        adapter = self.adapter()
+        self.assertIsInstance(adapter, DshAdapter)
+        argv = adapter.build_argv("-rm everything? no: say hi")
+        self.assertEqual(argv[:3], ["dsh", "--profile", "headless"])
+        self.assertEqual(argv[3], "--patch")
+        self.assertIn("--json", argv)
+        self.assertEqual(argv[argv.index("--permission-mode") + 1], "danger-full-access")
+        self.assertEqual(argv[argv.index("--approval-policy") + 1], "never")
+        self.assertNotIn("--model", argv)
+        self.assertEqual(argv[-2:], ["--", "-rm everything? no: say hi"])
+        patch = Path(argv[4])
+        self.assertEqual(patch.parent, self.home / "swarmly")
+        text = patch.read_text(encoding="utf-8")
+        self.assertIn("compression: none", text)
+        self.assertIn("dshHomePath('swarmly-sessions')", text)
+        self.assertIn("id: session-title-llm", text)
+        self.assertNotIn("agent-default-model", text)        # dsh's own default model
+
+    def test_permission_levels(self):
+        expected = {"strict": "workspace-write", "standard": "workspace-write",
+                    "full": "danger-full-access"}
+        for level, mode in expected.items():
+            with self.subTest(level=level):
+                argv = self.adapter(permissions=level).build_argv("x")
+                self.assertEqual(argv[argv.index("--permission-mode") + 1], mode)
+                self.assertEqual(argv[argv.index("--approval-policy") + 1], "never")
+
+    def test_model_and_effort_go_into_the_patch_not_the_command_line(self):
+        argv = self.adapter(model="deepseek-v4-pro", effort="xhigh").build_argv("x")
+        self.assertNotIn("--model", argv)
+        self.assertNotIn("--effort", argv)
+        text = Path(argv[argv.index("--patch") + 1]).read_text(encoding="utf-8")
+        self.assertIn("id: agent-default-model", text)
+        self.assertIn("provider: deepseek-official", text)
+        self.assertIn('model: "deepseek-v4-pro"', text)
+        self.assertIn("reasoningEffort: max", text)          # dsh has no xhigh
+        self.assertIn("reasoningEffort: high", patch_text(None, "high"))
+
+    def test_a_topic_model_choice_reaches_the_patch(self):
+        calls = []
+
+        async def runner(argv, cwd, env, timeout):
+            calls.append(list(argv))
+            return Done(run_output())
+
+        adapter = self.adapter(runner=runner, model="deepseek-flash")
+        asyncio.run(adapter.respond(IncomingMessage(text="hi", author_alias="a",
+                                                    model="deepseek-v4-pro")))
+        text = Path(calls[0][calls[0].index("--patch") + 1]).read_text(encoding="utf-8")
+        self.assertIn('model: "deepseek-v4-pro"', text)
+
+    def test_model_names(self):
+        for ok in ("deepseek-flash", "deepseek-v4-pro"):
+            self.assertIsNone(model_problem("dsh", ok), ok)
+        for bad in ("opus", "gpt-5", "DeepSeek-Pro", "mimo-pro", "two words"):
+            self.assertIsNotNone(model_problem("dsh", bad), bad)
+        self.assertEqual(static_models("dsh"), ["deepseek-flash", "deepseek-v4-pro"])
+
+    def test_parse_output_reads_the_final_event_and_sums_the_usage(self):
+        reply = self.adapter().parse_output(run_output(text="the answer"), 1.0)
+        self.assertTrue(reply.ok)
+        self.assertEqual(reply.text, "the answer")
+        self.assertEqual(reply.meta["session_id"], "session-0d75cc6f")
+        self.assertEqual(reply.meta["tokens_in"], 220)
+        self.assertEqual(reply.meta["tokens_out"], 12)
+
+    def test_a_failed_turn_says_why(self):
+        adapter = self.adapter()
+        out = run_output(kind="error")
+        self.assertEqual(adapter.failure_summary(out, "dsh: TRANSPORT: x\n", 1),
+                         "TRANSPORT: DeepSeek Messages transport failed")
+        reply = adapter.parse_output(out, 1.0)
+        self.assertFalse(reply.ok)
+        self.assertIn("TRANSPORT", reply.error)
+        # A stream cut off before its final event is not a reply.
+        cut = "\n".join(run_output().splitlines()[:5])
+        self.assertFalse(adapter.parse_output(cut, 1.0).ok)
+        self.assertEqual(parse_events("not json\n")[0], [])
+
+    def test_each_topic_keeps_its_session_and_a_lost_one_starts_again(self):
+        calls = []
+        outputs = [
+            Done(run_output(session="session-aaaaaaaa", text="one")),
+            Done(run_output(session="session-aaaaaaaa", text="two")),
+            Done("", 'dsh: session "session-aaaaaaaa" does not exist; omit --session-id to '
+                     "start a new Session\n", 1),
+            Done(run_output(session="session-bbbbbbbb", text="three")),
+        ]
+
+        async def runner(argv, cwd, env, timeout):
+            calls.append(list(argv))
+            return outputs.pop(0)
+
+        adapter = self.adapter(runner=runner)
+        adapter.use_state_file(Path(self.tmp.name) / "dsh-sessions.json")
+
+        def say(text):
+            return asyncio.run(adapter.respond(IncomingMessage(
+                text=text, author_alias="Efty", context_id="topic-7")))
+
+        self.assertEqual(say("first").text, "one")
+        self.assertNotIn("--session-id", calls[0])
+        self.assertEqual(adapter.session_for("topic-7"), "session-aaaaaaaa")
+        self.assertEqual(adapter.topic_mode("topic-7"), "session")
+        self.assertEqual(say("second").text, "two")
+        self.assertEqual(calls[1][calls[1].index("--session-id") + 1], "session-aaaaaaaa")
+        self.assertEqual(say("third").text, "three")
+        self.assertIn("--session-id", calls[2])
+        self.assertNotIn("--session-id", calls[3])
+        self.assertEqual(adapter.session_for("topic-7"), "session-bbbbbbbb")
+        saved = json.loads((Path(self.tmp.name) / "dsh-sessions.json").read_text())
+        self.assertEqual(saved["topic-7"]["session"], "session-bbbbbbbb")
+
+    def test_a_custom_command_is_left_alone(self):
+        adapter = self.adapter(command="my-wrapper --model x {prompt}")
+        self.assertEqual(adapter.build_argv("hi"), ["my-wrapper", "--model", "x", "hi"])
+        self.assertFalse(adapter._sessions_supported())
+
+    def test_transcripts_are_the_plain_text_store(self):
+        adapter = self.adapter()
+        self.assertEqual(adapter.transcript_roots(), [self.home / "swarmly-sessions"])
+        env = adapter.environment({"PATH": "/bin"})
+        self.assertEqual(env["DSH_TELEMETRY_DISABLED"], "1")
+        adapter.settings.extra_env["DSH_TELEMETRY_DISABLED"] = ""
+        self.assertEqual(adapter.environment({"PATH": "/bin"})["DSH_TELEMETRY_DISABLED"], "")
+
+    def test_in_the_sandbox_the_patch_and_transcripts_are_in_its_home(self):
+        written = {}
+
+        class Box:
+            def write_home_file(self, folder, name, text):
+                written[(folder, name)] = text
+                return f"/home/agent/{folder}/{name}"
+
+            def home_path(self, *parts):
+                return Path("/host/sandbox").joinpath(*parts)
+
+        adapter = self.adapter()
+        adapter.sandbox = Box()
+        argv = adapter.build_argv("hi")
+        self.assertTrue(argv[argv.index("--patch") + 1].startswith("/home/agent/.dsh/swarmly/"))
+        self.assertEqual([folder for folder, _ in written], [".dsh/swarmly"])
+        self.assertEqual(adapter.transcript_roots(),
+                         [Path("/host/sandbox/.dsh/swarmly-sessions")])
+
+    def test_a_long_prompt_moves_to_stdin(self):
+        adapter = self.adapter()
+        prompt = "x" * 30_000
+        argv, stdin = adapter.prompt_off_argv(adapter.build_argv(prompt), prompt)
+        self.assertEqual(stdin, prompt)
+        self.assertNotIn(prompt, argv)
+        self.assertNotEqual(argv[-1], "--")
+
+
+if __name__ == "__main__":
+    unittest.main()

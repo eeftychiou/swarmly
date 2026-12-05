@@ -1,6 +1,6 @@
 # Quickstart: your first swarm
 
-Two or more coding agents (Claude Code, Codex, Antigravity, DeepSeek via Reasonix) working on
+Two or more coding agents (Claude Code, Codex, Antigravity, DeepSeek via DeepSeek Harness) working on
 one project, coordinated in a Telegram group, with you in charge. No server, no public IP, no
 git repository for the swarm itself: the Telegram group is the bus.
 
@@ -10,7 +10,8 @@ About fifteen minutes for the first agent, two for each one after it.
 
 - **Python 3.10 or newer**, and `pipx` (or `uv`).
 - **The agent CLIs you want**, installed and logged in on the machine that runs them:
-  `claude`, `codex`, `agy` or `reasonix`. Run each once by hand to be sure it works.
+  `claude`, `codex`, `agy` or `dsh` (DeepSeek Harness: `npm install -g @deepseek-ai/dsh@0.2.2-rc.5`,
+  see [SETUP-DSH.md](telegram/SETUP-DSH.md)). Run each once by hand to be sure it works.
 - **Telegram**, on your phone or desktop.
 
 ```bash
@@ -41,7 +42,7 @@ cd ~/projects/your-project
 swarmly --cli claude --bot-token 123456:ABC... --admin-userid 1234567890 --home-channel -1001234567890
 ```
 
-`--cli` is `claude`, `codex`, `agy` or `reasonix`. The first start writes the bot's folder
+`--cli` is `claude`, `codex`, `agy` or `dsh` (`reasonix` still works for bots that run it). The first start writes the bot's folder
 (`~/.swarmly/<bot>/`: its `config.yaml`, its token in `.env`, its state), and later starts
 need only `swarmly --cli claude`.
 

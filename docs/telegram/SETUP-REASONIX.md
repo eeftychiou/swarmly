@@ -1,5 +1,10 @@
 # SETUP — Reasonix (DeepSeek) on the home channel
 
+> **Reasonix is no longer maintained:** it was archived upstream on 2026-11-12. New DeepSeek
+> bots should use DeepSeek Harness, DeepSeek's own agent: see [SETUP-DSH.md](SETUP-DSH.md),
+> which also covers moving a Reasonix bot over. The `reasonix` adapter keeps working for bots
+> that still run it.
+
 [Reasonix](https://reasonix.io) is a coding agent CLI for DeepSeek models. The `reasonix`
 adapter runs one `reasonix run` per message, in `adapter.cwd`, and posts the final reply.
 

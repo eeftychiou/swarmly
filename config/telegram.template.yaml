@@ -72,7 +72,7 @@ adapter:
   # codex only: once a topic's session has read this many input tokens in one turn, the next
   # turn starts a new session from the topic recap (0 never rotates).
   # session_token_limit: 10000000
-  # reasonix only: turns a topic's session may run before the next one starts fresh (0 = never).
+  # reasonix and dsh only: turns a topic's session may run before the next one starts fresh (0 = never).
   # session_turn_limit: 150
 
   # What the CLI may do without asking (codex, claude, claude_thread; ignored when `command`
