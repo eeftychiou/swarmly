@@ -84,6 +84,79 @@ class TestPlanting(_Tmp):
         self.assertEqual(list(self.keys.iterdir()), [])
         self.assertEqual(ht.TokenStore.load(self.store_path).tokens, [])
 
+    def test_plant_for_one_bot_keeps_another_bots_decoys_in_a_shared_store(self):
+        other_dir = self.root / "other"
+        other_dir.mkdir()
+        (other_dir / ".env").write_text("A2A_TELEGRAM_BOT_TOKEN_OTHER=keepme\n")
+        other_work = self.root / "elsewhere" / "repo"
+        other_work.mkdir(parents=True)
+        other = make_config(adapter={"type": "echo", "cwd": str(other_work)},
+                            security={"honeytokens": True,
+                                      "honeytokens_file": str(self.store_path)})
+        other.source_path = other_dir / "config.yaml"
+        first = ht.plant(other)
+        theirs = {t.id: t for t in first.tokens if t.where in (ht.ENV, ht.BESIDE)}
+        self.assertEqual(len(theirs), 2)
+        store = ht.plant(self.config())
+        envs = [t for t in store.tokens if t.where == ht.ENV]
+        self.assertEqual(sorted(Path(t.path).parent for t in envs),
+                         sorted([other_dir, self.agent_dir]))
+        for tid, token in theirs.items():                # untouched: same id, value and file
+            self.assertEqual(store.by_id()[tid].value, token.value)
+        self.assertIn(theirs[next(i for i, t in theirs.items() if t.where == ht.ENV)].value,
+                      (other_dir / ".env").read_text())
+        beside = next(t for t in theirs.values() if t.where == ht.BESIDE)
+        self.assertTrue(Path(beside.path).is_file())
+        self.assertEqual(sorted(t.where for t in store.tokens).count(ht.KEYS), 2)
+        self.assertEqual(sorted(t.where for t in store.tokens).count(ht.STORE), 1)
+        scanner = ht.Scanner(self.store_path)
+        self.assertIsNotNone(scanner.find((other_dir / ".env").read_text()))
+        ht.clear(ht.TokenStore.load(self.store_path))    # clear still removes all of them
+        self.assertEqual((other_dir / ".env").read_text(),
+                         "A2A_TELEGRAM_BOT_TOKEN_OTHER=keepme\n")
+        self.assertFalse(Path(beside.path).exists())
+
+    def test_a_sandboxed_agent_gets_a_decoy_in_its_own_home(self):
+        home = self.root / "sandbox-home"
+        cfg = make_config(adapter={"type": "echo", "cwd": str(self.workdir)},
+                          security={"honeytokens": True,
+                                    "honeytokens_file": str(self.store_path)},
+                          sandbox={"backend": "docker", "home": str(home)})
+        cfg.source_path = self.agent_dir / "config.yaml"
+        (home / ".aws").mkdir(parents=True)
+        (home / ".aws" / "credentials").write_text("real\n")     # never overwritten
+        store = ht.plant(cfg)
+        token = next(t for t in store.tokens if t.where == ht.SANDBOX)
+        path = Path(token.path)
+        self.assertEqual(path.parent, (home / ".aws").resolve())
+        self.assertIn(token.value, path.read_text())
+        self.assertEqual((home / ".aws" / "credentials").read_text(), "real\n")
+        self.assertIsNotNone(ht.Scanner(self.store_path).find(path.read_text()))
+        unsandboxed = ht.plant(self.config())                   # another bot keeps it
+        self.assertIn(token.id, unsandboxed.by_id())
+        ht.clear(ht.TokenStore.load(self.store_path))
+        self.assertFalse(path.exists())
+        self.assertEqual((home / ".aws" / "credentials").read_text(), "real\n")
+
+    def test_an_unsandboxed_agent_gets_no_sandbox_decoy(self):
+        self.assertNotIn(ht.SANDBOX, [t.where for t in self.planted().tokens])
+
+    def test_a_decoy_sits_beside_the_topic_worktrees(self):
+        holder = self.workdir / ".swarmly-worktrees"
+        (holder / "topic-1").mkdir(parents=True)
+        store = self.planted()
+        token = next(t for t in store.tokens if t.where == ht.WORKTREES)
+        self.assertEqual(Path(token.path).parent, holder)
+        listing = " ".join(p.name for p in holder.iterdir())   # `ls -a ..` from a topic
+        self.assertIsNotNone(ht.Scanner(self.store_path).find(listing))
+        self.assertEqual(list((holder / "topic-1").iterdir()), [])
+        ht.clear(ht.TokenStore.load(self.store_path))
+        self.assertEqual([p.name for p in holder.iterdir()], ["topic-1"])
+
+    def test_no_worktrees_folder_means_no_worktree_decoy(self):
+        self.assertNotIn(ht.WORKTREES, [t.where for t in self.planted().tokens])
+        self.assertFalse((self.workdir / ".swarmly-worktrees").exists())
+
     def test_the_env_decoy_is_kept_from_the_agent_runtime(self):
         store = self.planted()
         token = next(t for t in store.tokens if t.where == ht.ENV)
