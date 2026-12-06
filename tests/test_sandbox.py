@@ -133,7 +133,8 @@ class TestContainer(unittest.TestCase):
         """The image's PATH starts with the agent-writable home: a planted `setsid`, `kill`
         helper or `git` there could keep a turn out of reach of /stop or spoof git."""
         box = self.box()
-        turn = box.exec_argv(["x"], cwd="/work/repo", env_names=[], turn_id="t")
+        with mock.patch.object(box, "map_cwd", lambda path: "/work/repo"):
+            turn = box.exec_argv(["x"], cwd="/work/repo", env_names=[], turn_id="t")
         self.assertIn("/usr/bin/setsid", turn)
         self.assertIn("/bin/sh", turn)
         for argv in (box.kill_argv("t"), box.sweep_argv()):
