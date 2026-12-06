@@ -90,7 +90,7 @@ peers:
   Antigravity: AntigravityBot
 
 adapter:
-  type: hermes                                   # codex | claude | hermes | antigravity | reasonix | echo | custom
+  type: hermes                                   # codex | claude | hermes | antigravity | dsh | reasonix | echo | custom
   cwd: /home/user/projects/your-project
   timeout_seconds: 900
 ```
@@ -210,8 +210,8 @@ The prompt is passed as a **single argv element** (no shell), so
 message text can never be interpreted as a command.
 
 **Every agent runtime is code execution.** Whatever a message asks, the agent may do with its
-tools: at `adapter.permissions: full`, the default for every runtime, Claude, Codex and
-Reasonix run anything without asking (at `standard` Claude runs commands and writes files in
+tools: at `adapter.permissions: full`, the default for every runtime, Claude, Codex,
+DeepSeek Harness and Reasonix run anything without asking (at `standard` Claude runs commands and writes files in
 `adapter.cwd` and Reasonix runs any shell command its own rules do not deny), Hermes runs its
 own tools, and Antigravity's default command skips approvals. Keep the group and the bus
 repository private. Anyone who can address the bot can therefore run code as the user the
@@ -322,7 +322,7 @@ troubleshooting are covered in [`telegram/SETUP-CLAUDE.md`](telegram/SETUP-CLAUD
 `adapter.permissions: standard` allows git but not `gh`. `adapter.allow_commands: [gh]` adds
 it for Claude at `standard` only: each name becomes `Bash(<name>:*)` and `PowerShell(<name>:*)`,
 with every subcommand and argument. The setting changes nothing at `strict` or `full`, with
-`adapter.command`, or for Codex, Hermes, Reasonix and Antigravity (Codex has no tool list: its sandbox
+`adapter.command`, or for Codex, Hermes, DeepSeek Harness, Reasonix and Antigravity (Codex has no tool list: its sandbox
 decides, and `standard` already gives it network access). A shell or launcher name such as
 `bash`, `sh`, `pwsh`, `env`, `xargs`, `sudo` or `node` allows every command.
 
@@ -367,16 +367,18 @@ instead. No extra accounts or Apps are involved.
 
 ### Choosing the model — `adapter.model` and `/model`
 
-`adapter.model` sets the model a `codex`, `claude`, `claude_thread`, `reasonix` or
-`antigravity` bot runs (`-m` for Codex, `--model` for Claude Code, Reasonix and `agy`); without
-it the CLI's own default applies. The admin can switch a
+`adapter.model` sets the model a `codex`, `claude`, `claude_thread`, `dsh`, `reasonix` or
+`antigravity` bot runs (`-m` for Codex, `--model` for Claude Code, Reasonix and `agy`, and a
+profile patch for DeepSeek Harness, which has no model flag); without it the CLI's own
+default applies. The admin can switch a
 bot's model at runtime, per topic:
 
 - `/model@<bot>` shows the model the bot runs in this topic, and the models it can switch to:
   Claude Code's aliases; what `agy models` prints for Antigravity (id and engine name); the
   models Codex's own picker shows (from `~/.codex/models_cache.json`); every provider model
   `reasonix doctor --json` reports for Reasonix, or the provider names its `reasonix.toml`
-  declares when the CLI cannot answer. The CLI is asked once and its answer kept
+  declares when the CLI cannot answer; `deepseek-flash` and `deepseek-v4-pro` for DeepSeek
+  Harness (its bundled catalog: dsh has no list command). The CLI is asked once and its answer kept
   for an hour — and a bot looks its list up in the background at start and on every retry
   beat, so its dashboard card offers a Model pick without anyone sending it `/model` first.
   A bot whose lookup fails publishes an empty list, and its card says it has nothing to pick
@@ -398,7 +400,8 @@ as an ordinary turn and switches nothing.
 A bot only switches within its own CLI: Antigravity takes a model id from `agy models`;
 Claude Code takes `opus`, `sonnet`, `haiku`, `best`,
 `opusplan` (optionally with `[1m]`) or a `claude-*` name; Codex takes `gpt-*`, `o3`/`o4-*` or
-`codex-*` names; Reasonix takes a lowercase provider name from its `reasonix.toml`, such as
+`codex-*` names; DeepSeek Harness takes a `deepseek-*` id such as `deepseek-v4-pro`;
+Reasonix takes a lowercase provider name from its `reasonix.toml`, such as
 `deepseek-flash` or `deepseek-pro` (swarmly lists the names that file declares but does not
 validate against it, so a name it lacks fails the turn; switch back with `/model` and the right
 name). Anything else is refused, except the name
@@ -411,7 +414,9 @@ switch it.
 
 `adapter.effort` (`low`, `medium`, `high`, `xhigh` or `max`) sets how hard the model thinks,
 mapped onto each CLI's own flag: `-c model_reasoning_effort=<level>` for Codex (which has no
-`max`), `--effort <level>` for Claude Code, `agy` and Reasonix. Unset, the CLI's own default
+`max`), `--effort <level>` for Claude Code, `agy` and Reasonix, and `reasoningEffort` in the
+profile patch for DeepSeek Harness (`low`, `high` or `max`: `medium` runs as `high` and `xhigh`
+as `max`). Unset, the CLI's own default
 applies (for Codex, whatever `~/.codex/config.toml` says). `check` refuses a level the CLI
 lacks, and `/status` shows `effort=`. The admin can change it at runtime, per bot and per
 topic, the same way as `/model`:
@@ -449,7 +454,25 @@ no session id — and it loads tools, memory, rules and the working directory's 
 usual. `--usage-file PATH` writes a JSON cost report after the run; profiles are selected via
 the environment (`HERMES_PROFILE`), so pass it through `extra_env`.
 
+### DeepSeek Harness (DeepSeek) — `type: dsh`
+
+`dsh --profile headless --patch <file> --json --permission-mode MODE --approval-policy never -- "<prompt>"`
+
+DeepSeek's own open-source agent, in developer preview (checked against 0.2.2-rc.5; needs
+Node.js 24.9 or later, 22.18 also runs it). Each topic keeps its own dsh session: the first
+turn reads `sessionId` from the `session` event, later turns add `--session-id`, and the reply
+is the `final` event's `text`. `strict` and `standard` map to `workspace-write` (writes in the
+working folder, commands in dsh's own OS sandbox), `full` to `danger-full-access`; every level
+passes `--approval-policy never`, so a headless run refuses what would need approval. The
+`--patch` overlay the adapter writes carries the model and effort, turns off dsh's extra
+session-title call, and writes the bot's sessions uncompressed to `~/.dsh/swarmly-sessions`
+so the honeytoken transcript scan can read them. dsh loads `AGENTS.md` and `CLAUDE.md`
+itself. The key comes from `DEEPSEEK_API_KEY` or `~/.dsh/.env`.
+[SETUP-DSH.md](telegram/SETUP-DSH.md) has the steps.
+
 ### Reasonix (DeepSeek) — `type: reasonix`
+
+Reasonix was archived upstream on 2026-11-12: new DeepSeek bots should use `dsh` above.
 
 `reasonix run -p --output-format text [--model NAME] --permission-mode MODE -- "<prompt>"`
 
@@ -824,7 +847,7 @@ topics" — rather than naming another topic's start time. When the turn ends, e
 one turn, oldest first, instead of one turn each.
 
 **A turn that hits the time limit continues.** When a topic turn of a runtime that resumes
-its session (Codex, Reasonix, `claude_thread`, Antigravity) is stopped at
+its session (Codex, DeepSeek Harness, Reasonix, `claude_thread`, Antigravity) is stopped at
 `adapter.timeout_seconds`, it posts "⏳ … timed out …; it continues where it stopped" instead
 of ❌ (peers read it as busy), and the bot's next turn
 in that topic resumes the session with a note to carry on from where it stopped, in smaller
@@ -839,11 +862,12 @@ length cap and `NO_REPLY` (inside the inline rules for runtimes without a system
 **One topic, one context.** Each runtime that can resume a session keeps one per forum
 topic, so a long task keeps its whole history in the agent's own context, with the prompt
 cache intact: Codex (`codex exec … resume <thread>`), `claude_thread` (`--resume <id>`),
-Reasonix (`reasonix run --resume <session_id>`, the id read from `--output-format json` on
-the topic's first turn) and Antigravity print mode (`agy -p --conversation <id>`, the id
+DeepSeek Harness (`dsh --profile headless --session-id <id>`, the id read from the `--json`
+`session` event on the topic's first turn), Reasonix (`reasonix run --resume <session_id>`,
+the id read from `--output-format json` on the topic's first turn) and Antigravity print mode (`agy -p --conversation <id>`, the id
 taken from the conversation agy stores on the topic's first turn; not when a conversation
 is configured). Session ids are kept under the transport's state folder, one file per bot,
-and survive restarts. A Reasonix topic session is retired after `adapter.session_turn_limit`
+and survive restarts. A DeepSeek Harness or Reasonix topic session is retired after `adapter.session_turn_limit`
 turns (default 150; `0` never rotates): every turn re-reads the whole session, so a long
 topic gets slower and dearer.
 

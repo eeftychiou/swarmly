@@ -30,8 +30,8 @@ All notable changes to this project are documented here. The format follows
   adapter passes with `--patch`. The same patch writes the bot's session logs uncompressed to
   `~/.dsh/swarmly-sessions`, so the honeytoken transcript scan can read them, and turns off
   dsh's extra session-title model call. Checked against `@deepseek-ai/dsh` 0.2.2-rc.5, a
-  developer preview. The sandbox image installs it with `--build-arg INSTALL_DSH=1` (pinned
-  by `DSH_VERSION`), and `sandbox-login` saves the DeepSeek API key in the sandbox home.
+  developer preview. The sandbox image includes it by default (`--build-arg INSTALL_DSH=0`
+  leaves it out; pinned by `DSH_VERSION`), and `sandbox-login` saves the DeepSeek API key in the sandbox home.
   dsh needs Node.js 24.9 or later (22.18 also runs it): on an older Node it prints nothing,
   and the adapter's error now says to check `node --version`. The `reasonix` adapter keeps
   working.

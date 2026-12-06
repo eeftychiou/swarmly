@@ -93,10 +93,11 @@ swarmly-telegram run
 
 ## 4. In the Docker sandbox
 
-The sandbox image leaves dsh out by default, because it adds about 1.3 GB. Build it in:
+The sandbox image includes dsh by default (it adds about 1.3 GB; `--build-arg INSTALL_DSH=0`
+leaves it out):
 
 ```bash
-swarmly-telegram sandbox-build --build-arg INSTALL_DSH=1
+swarmly-telegram sandbox-build
 ```
 
 The image pins `DSH_VERSION=0.2.2-rc.5`; pass `--build-arg DSH_VERSION=...` to try another

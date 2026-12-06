@@ -30,8 +30,9 @@ Swarmly's command for each CLI does not change. The same `claude -p ...`, `codex
   ```
 
   This builds `swarmly-agent:latest` from the Dockerfile that ships with swarmly
-  (`swarmly/telegram/sandbox_image/Dockerfile`). It holds Node, git, `gh`, Python, Claude Code, Codex and the Antigravity CLI. Leave a CLI out
-  with `sandbox-build --build-arg INSTALL_CLAUDE=0` (or `INSTALL_CODEX`, `INSTALL_AGY`). Reasonix 2.x has no
+  (`swarmly/telegram/sandbox_image/Dockerfile`). It holds Node, git, `gh`, Python, Claude Code, Codex, the Antigravity CLI and DeepSeek
+  Harness (`dsh`). Leave a CLI out
+  with `sandbox-build --build-arg INSTALL_CLAUDE=0` (or `INSTALL_CODEX`, `INSTALL_AGY`, `INSTALL_DSH`). Reasonix 2.x has no
   npm package: pass its install command as `--build-arg REASONIX_INSTALL="..."`. To update the
   CLIs, rebuild the image; the next turn sees the new image and replaces the container.
 
@@ -61,8 +62,8 @@ Swarmly's command for each CLI does not change. The same `claude -p ...`, `codex
   `CLAUDE_CODE_OAUTH_TOKEN`, `OPENAI_API_KEY`, `CODEX_API_KEY`, `GEMINI_API_KEY`,
   `DEEPSEEK_API_KEY`) is passed in when the transport has it.
 
-  **DeepSeek Harness** (`adapter.type: dsh`) is not in the image by default, because it adds
-  about 1.3 GB. Build it in with `sandbox-build --build-arg INSTALL_DSH=1`; the version is
+  **DeepSeek Harness** (`adapter.type: dsh`) is in the image by default. It adds about 1.3 GB,
+  so leave it out with `sandbox-build --build-arg INSTALL_DSH=0` if no bot uses it. The version is
   pinned by `DSH_VERSION` (default `0.2.2-rc.5`, a developer preview). Headless dsh has no
   sign-in of its own: `sandbox-login` asks for the DeepSeek API key and saves it to
   `~/.dsh/.env` in the sandbox home, or pass `DEEPSEEK_API_KEY` in as above
