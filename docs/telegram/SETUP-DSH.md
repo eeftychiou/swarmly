@@ -10,6 +10,12 @@ still run it).
 > changes. The adapter was checked against `@deepseek-ai/dsh` **0.2.2-rc.5**: install that
 > version, and test a newer one on one bot before upgrading the rest.
 
+**Tested live** (2026-12-05, Windows 11, Docker Desktop, dsh 0.2.2-rc.5 in the sandbox image):
+two turns in one topic resumed the same dsh session and the second remembered the first; the
+honeytoken transcript scan saw a decoy the agent read, in the plain `session.v4.jsonl` under
+`<sandbox home>/.dsh/swarmly-sessions`; `adapter.model: deepseek-v4-pro` with
+`adapter.effort: max` ran on that model and effort; `sandbox-login` saved the key with mode 600.
+
 ## 1. Prerequisites
 
 | need | check |
@@ -93,14 +99,16 @@ swarmly-telegram run
 
 ## 4. In the Docker sandbox
 
-The sandbox image leaves dsh out by default, because it adds about 1.3 GB. Build it in:
+The sandbox image leaves dsh out by default, because it adds about 1.3 GB (an image with
+dsh and none of the other CLIs is about 2.1 GB). Build it in:
 
 ```bash
 swarmly-telegram sandbox-build --build-arg INSTALL_DSH=1
 ```
 
 The image pins `DSH_VERSION=0.2.2-rc.5`; pass `--build-arg DSH_VERSION=...` to try another
-version. Then give the box the key, either by passing `DEEPSEEK_API_KEY` from the transport's
+version. The image's Node.js (22.23 in `node:22-bookworm-slim`) runs dsh, although npm warns
+that dsh asks for 24.9. Then give the box the key, either by passing `DEEPSEEK_API_KEY` from the transport's
 environment (it is passed in by name), or with
 
 ```bash
