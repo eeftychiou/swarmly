@@ -33,7 +33,7 @@ This document describes the component relationships, data flow, and architectura
 - **Status Snapshots, Pulse & Usage Accounting (#166)**:
   - `status_snapshot` captures real-time bot state, active topic, queues, resolved model/effort, and safe drift metrics without invoking model turns.
   - Heartbeat status snapshots report per-bot drift metrics (`drift_score`, `drift_hard`, `drift_resets_today`, `drift_standing`, newest violation kind and age) without exposing sensitive evidence strings or session identifiers (#452).
-  - Snapshot and pulse align with `online_notice` resolution: adapters supporting reasoning effort (Antigravity, Reasonix, Codex, Claude) default to `"the model default"` when effort is unspecified, or infer effort from tiered model names (e.g., `Gemini 3.1 Pro (High)` -> `high`).
+  - Snapshot and pulse align with `online_notice` resolution: adapters supporting reasoning effort (Antigravity, DeepSeek Harness, Reasonix, Codex, Claude) default to `"the model default"` when effort is unspecified, or infer effort from tiered model names (e.g., `Gemini 3.1 Pro (High)` -> `high`).
   - Antigravity runs in plain-text print mode (`agy -p`) without token counters in its SQLite metadata (`gen_metadata`); its usage remains unknown in turn ledgers and pulse by design.
   - Token parsing in `usage_tokens()` defensively normalizes nested and top-level snake_case and camelCase token payloads across model providers.
 - **Web Dashboard & Multi-Bot Drift Table (#452)**:

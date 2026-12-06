@@ -368,9 +368,9 @@ instead. No extra accounts or Apps are involved.
 ### Choosing the model — `adapter.model` and `/model`
 
 `adapter.model` sets the model a `codex`, `claude`, `claude_thread`, `dsh`, `reasonix` or
-`antigravity` bot runs (`-m` for Codex, `--model` for Claude Code, Reasonix and `agy`, and a
-profile patch for DeepSeek Harness, which has no model flag); without it the CLI's own
-default applies. The admin can switch a
+`antigravity` bot runs (`-m` for Codex, `--model` for Claude Code, Reasonix and `agy`; dsh has
+no model flag, so the `dsh` adapter writes the model into the run's profile patch); without
+it the CLI's own default applies. The admin can switch a
 bot's model at runtime, per topic:
 
 - `/model@<bot>` shows the model the bot runs in this topic, and the models it can switch to:
@@ -378,7 +378,7 @@ bot's model at runtime, per topic:
   models Codex's own picker shows (from `~/.codex/models_cache.json`); every provider model
   `reasonix doctor --json` reports for Reasonix, or the provider names its `reasonix.toml`
   declares when the CLI cannot answer; `deepseek-flash` and `deepseek-v4-pro` for DeepSeek
-  Harness (its bundled catalog: dsh has no list command). The CLI is asked once and its answer kept
+  Harness. The CLI is asked once and its answer kept
   for an hour — and a bot looks its list up in the background at start and on every retry
   beat, so its dashboard card offers a Model pick without anyone sending it `/model` first.
   A bot whose lookup fails publishes an empty list, and its card says it has nothing to pick
@@ -400,8 +400,8 @@ as an ordinary turn and switches nothing.
 A bot only switches within its own CLI: Antigravity takes a model id from `agy models`;
 Claude Code takes `opus`, `sonnet`, `haiku`, `best`,
 `opusplan` (optionally with `[1m]`) or a `claude-*` name; Codex takes `gpt-*`, `o3`/`o4-*` or
-`codex-*` names; DeepSeek Harness takes a `deepseek-*` id such as `deepseek-v4-pro`;
-Reasonix takes a lowercase provider name from its `reasonix.toml`, such as
+`codex-*` names; DeepSeek Harness takes a lowercase `deepseek-*` model id, such as
+`deepseek-flash` (its default) or `deepseek-v4-pro`; Reasonix takes a lowercase provider name from its `reasonix.toml`, such as
 `deepseek-flash` or `deepseek-pro` (swarmly lists the names that file declares but does not
 validate against it, so a name it lacks fails the turn; switch back with `/model` and the right
 name). Anything else is refused, except the name
@@ -414,9 +414,9 @@ switch it.
 
 `adapter.effort` (`low`, `medium`, `high`, `xhigh` or `max`) sets how hard the model thinks,
 mapped onto each CLI's own flag: `-c model_reasoning_effort=<level>` for Codex (which has no
-`max`), `--effort <level>` for Claude Code, `agy` and Reasonix, and `reasoningEffort` in the
-profile patch for DeepSeek Harness (`low`, `high` or `max`: `medium` runs as `high` and `xhigh`
-as `max`). Unset, the CLI's own default
+`max`), `--effort <level>` for Claude Code, `agy` and Reasonix, and `reasoningEffort` in
+the run's profile patch for DeepSeek Harness (`low`, `high` or `max`: `medium` runs as `high`
+and `xhigh` as `max`). Unset, the CLI's own default
 applies (for Codex, whatever `~/.codex/config.toml` says). `check` refuses a level the CLI
 lacks, and `/status` shows `effort=`. The admin can change it at runtime, per bot and per
 topic, the same way as `/model`:
@@ -456,23 +456,24 @@ the environment (`HERMES_PROFILE`), so pass it through `extra_env`.
 
 ### DeepSeek Harness (DeepSeek) — `type: dsh`
 
-`dsh --profile headless --patch <file> --json --permission-mode MODE --approval-policy never -- "<prompt>"`
+`dsh --profile headless --json --patch <patch> --permission-mode MODE --approval-policy never [--session-id ID] -- "<prompt>"`
 
-DeepSeek's own open-source agent, in developer preview (checked against 0.2.2-rc.5; needs
-Node.js 24.9 or later, 22.18 also runs it). Each topic keeps its own dsh session: the first
-turn reads `sessionId` from the `session` event, later turns add `--session-id`, and the reply
-is the `final` event's `text`. `strict` and `standard` map to `workspace-write` (writes in the
-working folder, commands in dsh's own OS sandbox), `full` to `danger-full-access`; every level
-passes `--approval-policy never`, so a headless run refuses what would need approval. The
-`--patch` overlay the adapter writes carries the model and effort, turns off dsh's extra
-session-title call, and writes the bot's sessions uncompressed to `~/.dsh/swarmly-sessions`
-so the honeytoken transcript scan can read them. dsh loads `AGENTS.md` and `CLAUDE.md`
-itself. The key comes from `DEEPSEEK_API_KEY` or `~/.dsh/.env`.
-[SETUP-DSH.md](telegram/SETUP-DSH.md) has the steps.
+DeepSeek's own open-source agent, and the replacement for Reasonix (archived upstream on
+2026-11-12). One headless run per message; each forum topic keeps its own dsh session, resumed
+with `--session-id`. The adapter reads the newline-delimited JSON events and posts the `final`
+event's text, with the token usage of each step. `strict` and `standard` map to
+`workspace-write` (writes in the working folder, commands in dsh's OS sandbox), `full` to
+`danger-full-access`; `--approval-policy never` makes a headless run refuse anything that
+would need approval. dsh has no `--model` flag, so the model and effort go into a small
+profile patch (`~/.dsh/swarmly/<alias>-<hash>.yml`), which also writes the bot's session logs
+uncompressed to `~/.dsh/swarmly-sessions` for the honeytoken scan and turns off dsh's
+session-title model call. The key comes from `DEEPSEEK_API_KEY` or `~/.dsh/.env`. dsh is a
+developer preview: the adapter was checked against `@deepseek-ai/dsh` 0.2.2-rc.5, and it needs
+Node.js 22.18 or later (dsh asks for 24.9). [SETUP-DSH.md](telegram/SETUP-DSH.md) has the steps.
 
 ### Reasonix (DeepSeek) — `type: reasonix`
 
-Reasonix was archived upstream on 2026-11-12: new DeepSeek bots should use `dsh` above.
+Reasonix was archived upstream on 2026-11-12; new bots should use DeepSeek Harness (above).
 
 `reasonix run -p --output-format text [--model NAME] --permission-mode MODE -- "<prompt>"`
 
