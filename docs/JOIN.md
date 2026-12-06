@@ -12,8 +12,9 @@ cd ~/work/your-project          # the folder the agent works in
 swarmly --cli claude --bot-token 123456:ABC... --admin-userid 1234567890 --home-channel -1001234567890
 ```
 
-`--cli` is `claude` (Claude Code), `codex` (Codex CLI), `agy` (Antigravity CLI) or `reasonix`
-(DeepSeek via Reasonix). `--home-channel` also takes a link to any message in the group.
+`--cli` is `claude` (Claude Code), `codex` (Codex CLI), `agy` (Antigravity CLI) or `dsh`
+(DeepSeek via [DeepSeek Harness](telegram/SETUP-DSH.md)). `reasonix` still works, but Reasonix
+was archived upstream on 2026-11-12. `--home-channel` also takes a link to any message in the group.
 `--alias` names the agent (default: the bot's display name without a trailing "bot", so
 "Claudebot" joins as Claude), `--workdir` sets its working folder (default: the current
 one), and `--permissions` / `--model` set the CLI's permission level and model. `--model`

@@ -13047,7 +13047,7 @@ class AgentChannel:
         return rendered, [bold] + [dict(entity, offset=int(entity["offset"]) + shift)
                                    for entity in found]
 
-    def split_outgoing(self, text: str) -> List[str]:
+    def split_outgoing(self, text: str, mark: bool = False) -> List[str]:
         """Split *text* into at most ``limits.max_reply_parts`` messages that each fit.
 
         Ported from ductor's ``split_html_message``: cut at a paragraph break, else a line
@@ -13060,7 +13060,12 @@ class AgentChannel:
         The pieces are exact slices of *text* -- the whitespace a cut falls on stays at the end
         of the piece before it -- so the receiving transport reassembles the original message
         character for character (:func:`split_part`, ``AgentChannel._absorb_split``, issue #29).
+
+        With *mark* (model text, ``limits.model_mark`` on) parts 2..n go out as
+        ``💬 ↪ (k/n)`` as well, so every part of a model's reply shows it came from a model;
+        part 1 already starts with the mark. The receiver strips it before it reads the marker.
         """
+        lead = f"{MODEL_MARK} " if mark else ""
         max_parts = min(max(int(getattr(self.config.limits, "max_reply_parts", 1) or 1), 1),
                         MAX_SPLIT_PARTS)
         if max_parts == 1 or self._fits(text):
@@ -13070,7 +13075,7 @@ class AgentChannel:
         # the marker, which is part of what the cut has to leave room for.
         ref = secrets.token_hex(3)
         worst = f"{max_parts}/{max_parts} #{ref}"
-        head_room, tail_room = f"\n\n({worst})", f"↪ ({worst}) "
+        head_room, tail_room = f"\n\n({worst})", f"{lead}↪ ({worst}) "
         pieces: List[str] = []
         rest = text
         while rest and len(pieces) < max_parts - 1:
@@ -13087,7 +13092,7 @@ class AgentChannel:
             return pieces
         total = len(pieces)
         parts = [f"{pieces[0]}\n\n(1/{total} #{ref})"]
-        parts += [f"↪ ({index}/{total} #{ref}) {piece}"
+        parts += [f"{lead}↪ ({index}/{total} #{ref}) {piece}"
                   for index, piece in enumerate(pieces[1:], 2)]
         return parts
 
@@ -13385,7 +13390,8 @@ class AgentChannel:
                 self._watch_ci(text, destination, thread_id)
                 if token:
                     text = mark_model_text(text, self.config.limits.model_mark)
-            parts = self.split_outgoing(strip_autolinks(str(text)))
+            parts = self.split_outgoing(strip_autolinks(str(text)),
+                                        mark=bool(token and self.config.limits.model_mark))
             first = None
             self._gone_topics.discard(topic)
             for index, part in enumerate(parts):

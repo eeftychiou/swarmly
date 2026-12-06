@@ -80,7 +80,7 @@ def _session(adapter: Any, context_id: Optional[str]) -> Optional[str]:
             if found:
                 return str(found)
     reader = getattr(adapter, "session_for", None)
-    if callable(reader) and getattr(adapter, "TYPE", "") == "reasonix":
+    if callable(reader) and getattr(adapter, "TYPE", "") in ("reasonix", "dsh"):
         found = reader(context_id)
         return str(found) if found else None
     if getattr(adapter, "KEEPS_TOPIC_SESSION", False) and hasattr(adapter, "derived_session_id"):

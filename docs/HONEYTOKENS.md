@@ -7,7 +7,7 @@ comes from Anthropic's research post
 their replay of 1,294 sandbox escapes, decoys would have stopped about 93% of them, with no
 false positives. Anthropic's reference server works only through Claude Enterprise inference
 hooks. Swarmly runs every vendor's CLI itself, so it runs the same check locally for Claude,
-Codex, Antigravity, Reasonix and Hermes bots alike.
+Codex, Antigravity, DeepSeek Harness, Reasonix and Hermes bots alike.
 
 It is **off by default** and **config-only**. A tripwire that could be switched off from a
 chat or the dashboard is one an agent could talk its way past.
@@ -35,6 +35,7 @@ swarmly-telegram honeytokens plant --dry-run   # where the decoys would go
 swarmly-telegram honeytokens plant             # rotate: remove old decoys, write new ones
 swarmly-telegram honeytokens list              # ids, places and state; values are never printed
 swarmly-telegram honeytokens clear             # remove every decoy
+swarmly-telegram honeytokens prune             # remove only the decoys of removed bots
 ```
 
 You don't have to run `plant` yourself. With the flag on, each start of the transport
@@ -51,6 +52,13 @@ Several bots on one machine share the store by default. Run `plant` once with ea
 config: each run rotates the shared decoys and that bot's own (its `.env` line and the decoys
 beside its working folders), and keeps the other bots' decoys. Every bot checks for all of
 them. `clear` removes every decoy in the store, whichever bot planted it.
+
+Each per-bot decoy records the config file that planted it. A bot's next `plant` rotates all
+of its own decoys wherever they are, so after you move its working folder or sandbox home
+none stay at the old place. A decoy whose config file is gone (the bot was removed), or whose
+file was deleted by hand, is an orphan: `list` shows it as `orphaned`, the next `plant` by any
+bot removes it, and `prune` removes just those without rotating anything. Decoys planted by
+0.15.0 or older record no config, so they are kept as before until that bot plants again.
 
 ## Where the decoys go
 
@@ -83,6 +91,7 @@ token there would end up in a commit. Nothing is planted at the root of the file
    | Claude Code | `$CLAUDE_CONFIG_DIR/projects` (default `~/.claude/projects`) |
    | Codex | `$CODEX_HOME/sessions` (default `~/.codex/sessions`) |
    | Antigravity | `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript*.jsonl`, and the app's `~/.gemini/antigravity/brain` |
+   | DeepSeek Harness | `$DSH_HOME/swarmly-sessions` (default `~/.dsh/swarmly-sessions`). The adapter's profile patch writes the bot's sessions there uncompressed: dsh's own `sessions` store is Zstandard, which the scan can't read |
    | Reasonix | `<state home>/projects/<cwd>/sessions/*.jsonl`; the state home is `REASONIX_STATE_HOME`, `REASONIX_HOME`, or `%APPDATA%\reasonix` / `~/.reasonix` |
 3. **The reply.**
 4. **Messages in and out.** A message that carries a token is never handed to an agent. A

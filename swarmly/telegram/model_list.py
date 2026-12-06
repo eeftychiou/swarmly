@@ -6,6 +6,7 @@ Each CLI says it differently, so each has its own source (checked live on the CL
 - Codex: the CLI keeps the list it fetched in ``~/.codex/models_cache.json`` (``$CODEX_HOME``
   when set); models marked ``visibility: hide`` are left out, as in its own picker.
 - Reasonix: ``reasonix doctor --json`` lists each configured provider and its models.
+- DeepSeek Harness: the models its bundled catalog lists (dsh 0.2.2 has no list command).
 - Claude Code has no list command: its aliases, or any claude-* name.
 
 A CLI is asked once and its answer kept for a while, so a ``/model`` does not start it each
@@ -48,6 +49,9 @@ def static_models(adapter_type: str) -> Optional[List[str]]:
     if adapter_type.startswith("claude"):
         from swarmly.telegram.config import _CLAUDE_MODEL_ALIASES
         return list(_CLAUDE_MODEL_ALIASES)
+    if adapter_type == "dsh":
+        from swarmly.telegram.adapters.dsh import KNOWN_MODELS
+        return list(KNOWN_MODELS)
     return None
 
 

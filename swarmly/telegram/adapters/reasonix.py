@@ -92,6 +92,9 @@ class ReasonixAdapter(SubprocessAdapter):
     TYPE = "reasonix"
     WANTS_TOPIC_RECAP = True                  # until a topic has a session of its own
     SESSIONS_STATE = "reasonix-sessions"
+    #: The CLI's name in log lines, and the line it prints for a session id it does not know.
+    RUNTIME = "Reasonix"
+    LOST_SESSION = "no session matches"
 
     def transcript_roots(self) -> List[Path]:
         """Reasonix appends every message, tool results included, to
@@ -127,7 +130,7 @@ class ReasonixAdapter(SubprocessAdapter):
         """Keep each discussion's session id in ``path`` (JSON) across restarts."""
         self._state_path = path
         self._handovers.attach(path)
-        for context_id, entry in load_state(path, f"{self.alias}: Reasonix sessions").items():
+        for context_id, entry in load_state(path, f"{self.alias}: {self.RUNTIME} sessions").items():
             if not isinstance(entry, dict):
                 continue
             session, rules = entry.get("session"), entry.get("rules")
@@ -174,7 +177,7 @@ class ReasonixAdapter(SubprocessAdapter):
         save_state(self._state_path, {
             key: {"session": value, "rules": self._rules_held.get(key),
                   "turns": self._session_turns.get(key, 0)}
-            for key, value in self._sessions.items()}, f"{self.alias}: Reasonix sessions")
+            for key, value in self._sessions.items()}, f"{self.alias}: {self.RUNTIME} sessions")
 
     def _turn_limit(self) -> int:
         limit = self.settings.session_turn_limit
@@ -216,8 +219,8 @@ class ReasonixAdapter(SubprocessAdapter):
         """The retiring session writes its handover; the next turn starts a new session from
         it, ahead of the topic recap."""
         session = self.session_for(context_id) or ""
-        logger.info("%s: Reasonix session for %s has run %d turns; handing over to a new one",
-                    self.alias, context_id, self._session_turns.get(context_id, 0))
+        logger.info("%s: %s session for %s has run %d turns; handing over to a new one",
+                    self.alias, self.RUNTIME, context_id, self._session_turns.get(context_id, 0))
         text: Optional[str] = None
         try:
             reply = await self._run_in(dataclasses.replace(
@@ -250,7 +253,7 @@ class ReasonixAdapter(SubprocessAdapter):
                     message, text=self._handovers.lead(context_id) + (message.text or ""))
             reply = await self._run_in(message, session or "")
             if session and reply is not None and not reply.ok \
-                    and "no session matches" in (reply.error or ""):
+                    and self.LOST_SESSION in (reply.error or ""):
                 logger.warning("%s: session %s for %s is gone; starting a new one",
                                self.alias, session, context_id)
                 self._remember(context_id, None)
@@ -284,7 +287,7 @@ class ReasonixAdapter(SubprocessAdapter):
     def failure_summary(self, out: str, err: str, returncode: int) -> str:
         # A lost session is told apart by this line wherever it sits in the output.
         for line in f"{err}\n{out}".splitlines():
-            if "no session matches" in line:
+            if self.LOST_SESSION in line:
                 return line.strip()[:200]
         return super().failure_summary(out, err, returncode)
 

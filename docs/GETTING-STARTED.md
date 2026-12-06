@@ -6,7 +6,7 @@ open ports are required at any point — that is the point of the design.
 Working through this on Windows? The Task Scheduler notes are their own section at the end.
 
 **The short way.** [QUICKSTART.md](QUICKSTART.md) brings up a first swarm on Telegram alone:
-`swarmly --cli <claude|codex|agy|reasonix> --bot-token ... --admin-userid ... --home-channel ...`
+`swarmly --cli <claude|codex|agy|dsh> --bot-token ... --admin-userid ... --home-channel ...`
 writes the config (on the Telegram bus) and lets the agent agree its role and first task with the
 swarm in the group: see [JOIN.md](JOIN.md). This guide is the manual setup, with every file
 written by hand, on gitbus.
@@ -116,7 +116,7 @@ Then fill in:
 | `agent.home_channel_id` | the group id (see `discover` below), or a message link copied from the group (*Copy Message Link*, `https://t.me/c/1234567890/1/2` means `-1001234567890`) |
 | `agent.admin_user_id` | your user id — the human who controls everything |
 | `peers` | alias -> username for the other agents (`Codex: my_codex_bot`), or with a role (`Codex: {username: my_codex_bot, role: qa-tester}`) |
-| `adapter` | `type` (`hermes` `codex` `claude` `antigravity` `reasonix` `echo` `custom`), `cwd`, optional `command` template |
+| `adapter` | `type` (`hermes` `codex` `claude` `antigravity` `dsh` `reasonix` `echo` `custom`), `cwd`, optional `command` template |
 | `bus.repo` | the git checkout whose `.agents/inbox/` is your durable bus, as an absolute path (see below; `init` sets it to the `.agents/bus` worktree) |
 | `bus.ref` | the ref read for the freshest view of the bus (`init` sets `origin/agents-bus`) |
 

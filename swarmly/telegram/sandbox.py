@@ -473,6 +473,12 @@ LOGIN_COMMANDS: Dict[str, List[str]] = {
     "codex": ["codex", "login", "--device-auth"],
     "antigravity": ["env", "SSH_CONNECTION=sandbox 0 sandbox 0", "agy"],
     "reasonix": ["reasonix"],
+    # dsh headless reads DEEPSEEK_API_KEY or ~/.dsh/.env, never a key the GUI saved, so
+    # signing in is writing that file (or passing DEEPSEEK_API_KEY into the container).
+    "dsh": ["bash", "-c",
+            'umask 077 && mkdir -p ~/.dsh && read -rsp "DeepSeek API key: " key && echo '
+            '&& printf "DEEPSEEK_API_KEY=%s\\n" "$key" > ~/.dsh/.env '
+            '&& echo "Saved to ~/.dsh/.env in the sandbox home." && dsh --version'],
 }
 
 

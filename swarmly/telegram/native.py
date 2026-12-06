@@ -67,6 +67,7 @@ BINARY = {
     "codex": "codex", "codex_thread": "codex",
     "antigravity": "agy", "antigravity_thread": "agy",
     "reasonix": "reasonix", "reasonix_thread": "reasonix",
+    "dsh": "dsh",
     "hermes": "hermes",
 }
 
@@ -161,6 +162,14 @@ ALLOWLISTS: Dict[str, Allowlist] = {
         read=("/status", "/model", "/context", "/cost", "/help"),
         changes=("/clear", "/new"),
         model=("/compact", "/review", "/init"),
+    ),
+    # DeepSeek Harness: one-shot flags only. Its sessions live in a store of the adapter's
+    # own (adapters/dsh.py), which an interactive ``dsh tui`` does not open.
+    "dsh": Allowlist(
+        one_shot=(("--version",), ("-V",), ("--help",)),
+        read=(),
+        changes=(),
+        model=(),
     ),
     "hermes": Allowlist(
         one_shot=(("--version",), ("-v",), ("--help",)),
