@@ -602,7 +602,9 @@ class TestReviewFindings(_Tmp):
             for _ in range(3):
                 again, planted = ht.ensure_planted(cfg)
                 self.assertEqual(planted, [])
-        self.assertEqual({t.value for t in again.tokens}, values)
+        kept = {t.value for t in again.tokens}
+        self.assertTrue(kept <= values)                       # nothing new was written
+        self.assertEqual(values - kept, {t.value for t in store.tokens if t.where == ht.KEYS})
 
     def test_a_burned_token_survives_a_restart(self):
         cfg = self.config()
@@ -634,3 +636,35 @@ class TestReviewFindings(_Tmp):
         self.assertEqual(out["security"], {"honeytokens": True, "honeytokens_file": "/x.json"})
         inline = "security: {honeytokens_file: /x.json}\n"
         self.assertEqual(with_honeytokens(inline), inline)
+
+
+class TestSecondReview(_Tmp):
+
+    def test_an_unwritable_store_plants_nothing(self):
+        cfg = self.config()
+        with mock.patch.object(ht.TokenStore, "save", side_effect=OSError("read-only")):
+            for _ in range(3):
+                with self.assertRaises(OSError):
+                    ht.ensure_planted(cfg)
+        self.assertEqual((self.agent_dir / ".env").read_text(),
+                         "A2A_TELEGRAM_BOT_TOKEN_HERMES=keepme\n")
+        self.assertFalse(self.keys.exists() and any(self.keys.iterdir()))
+
+    def test_a_vanished_decoy_is_replaced_not_piled_up(self):
+        cfg = self.config()
+        with mock.patch.dict(os.environ, {}):
+            store, _ = ht.ensure_planted(cfg)
+            env = next(t for t in store.tokens if t.where == ht.ENV)
+            (self.agent_dir / ".env").write_text("A2A_TELEGRAM_BOT_TOKEN_HERMES=keepme\n")
+            os.environ.pop(env.env_name, None)
+            again, planted = ht.ensure_planted(cfg)
+            self.assertEqual(planted, [ht.ENV])
+            envs = [t for t in again.tokens if t.where == ht.ENV]
+            self.assertEqual(len(envs), 1)
+            self.assertNotIn(env.env_name, os.environ)
+            self.assertEqual(os.environ[envs[0].env_name], envs[0].value)
+
+    def test_a_comment_inside_the_security_block_is_part_of_it(self):
+        from swarmly.telegram.join import with_honeytokens
+        text = "security:\n  honeytokens_file: /x\n# note\n  honeytokens: false\n"
+        self.assertEqual(with_honeytokens(text), text)

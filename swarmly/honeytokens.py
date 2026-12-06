@@ -517,26 +517,37 @@ def plant(config: Any, store: Optional[TokenStore] = None) -> TokenStore:
     return store
 
 
+def _in_place(token: Token) -> bool:
+    """Whether a token's decoy is still where it was planted: its file, or its ``.env`` line."""
+    if not token.path:
+        return False
+    path = Path(token.path)
+    try:
+        if token.where == ENV:
+            return f"{token.env_name}={token.value}" in path.read_text(encoding="utf-8-sig")
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _place_of(token: Token) -> Tuple[str, Path]:
+    path = Path(token.path)
+    try:
+        path = path.resolve()
+    except OSError:
+        pass
+    return (token.where, path if token.where == ENV else path.parent)
+
+
 def missing_decoys(config: Any, store: TokenStore) -> List[Tuple[str, Path]]:
     """The places *config* plants a decoy that hold none: never planted, or the decoy file or
     ``.env`` line gone. A burned decoy still counts as in place: it keeps tripping, and its
     record is the evidence of the trip, so only an explicit ``plant`` rotates it."""
     have: Dict[Tuple[str, Path], int] = {}
     for token in store.tokens:
-        if not token.path or token.where == STORE:
+        if token.where == STORE or not _in_place(token):
             continue
-        path = Path(token.path)
-        try:
-            if token.where == ENV:
-                if f"{token.env_name}={token.value}" not in path.read_text(encoding="utf-8-sig"):
-                    continue
-                key = (ENV, path.resolve())
-            else:
-                if not path.is_file():
-                    continue
-                key = (token.where, path.parent.resolve())
-        except OSError:
-            continue
+        key = _place_of(token)
         have[key] = have.get(key, 0) + 1
     missing: List[Tuple[str, Path]] = []
     for kind, target in planned_locations(config, store):
@@ -558,7 +569,8 @@ def ensure_planted(config: Any) -> Tuple[Optional[TokenStore], List[str]]:
 
     Only the missing places are written: decoys in place, burned ones and other bots' are left
     alone, so a start never rotates anything (``plant`` does that on demand), and a place
-    that cannot be written is simply tried again on the next start.
+    that cannot be written is simply tried again on the next start. The store is written
+    first: a decoy is never planted unless its record can be kept, or it could never trip.
 
     The ``.env`` decoy is also put in this process's environment, as if it had been loaded
     at start: otherwise it would only be there from the next restart."""
@@ -569,26 +581,30 @@ def ensure_planted(config: Any) -> Tuple[Optional[TokenStore], List[str]]:
     missing = missing_decoys(config, store)
     planted: List[str] = []
     if missing:
+        wanted = {(kind, target.resolve()) for kind, target in missing}
+        # Records of decoys that are gone from a place about to be replanted: drop them, so
+        # they do not pile up. Burned ones stay, as the evidence of a trip.
+        stale = [t for t in store.tokens if t.where != STORE and t.burned is None
+                 and not _in_place(t) and _place_of(t) in wanted]
+        store.tokens = [t for t in store.tokens if t not in stale]
         now = time.time()
+        if not any(t.where == STORE for t in store.tokens):
+            store.tokens.append(Token(f"ht-{secrets.token_hex(3)}", new_token(), STORE,
+                                      str(store.path), "", now))
+        store.save()                 # raises when the store cannot be written: plant nothing
         for kind, target in missing:
             token = _plant_at(kind, target, now)
             if token is not None:
                 store.tokens.append(token)
                 planted.append(kind)
-        if not any(t.where == STORE for t in store.tokens):
-            store.tokens.append(Token(f"ht-{secrets.token_hex(3)}", new_token(), STORE,
-                                      str(store.path), "", now))
-        store.save()
+        if planted:
+            store.save()
     env = Path(config.source_path).expanduser().resolve().parent / ".env" \
         if getattr(config, "source_path", None) else None
     for token in store.tokens:
-        if token.where == ENV and env is not None and token.env_name and token.path:
-            try:
-                same = Path(token.path).resolve() == env
-            except OSError:
-                same = False
-            if same and token.burned is None:
-                os.environ.setdefault(token.env_name, token.value)
+        if token.where == ENV and env is not None and token.env_name and token.path \
+                and token.burned is None and _place_of(token)[1] == env and _in_place(token):
+            os.environ.setdefault(token.env_name, token.value)
     return store, sorted(set(planted))
 
 

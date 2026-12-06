@@ -171,7 +171,7 @@ def with_honeytokens(text: str) -> str:
         return text
     children = []
     for line in lines[head + 1:]:
-        if line.strip() and not line[:1].isspace():
+        if line.strip() and not line[:1].isspace() and not line.startswith("#"):
             break                                      # the next top-level key
         children.append(line)
     if any(re.match(r"\s+honeytokens\s*:", line) for line in children):
