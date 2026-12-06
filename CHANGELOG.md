@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **A GitHub account for the swarm** ([docs/PROJECTS.md](docs/PROJECTS.md) §6): why the bots
+  share one machine account rather than the owner's login or one account each, and the setup
+  steps: invite it as a collaborator, a classic token with minimal scopes, `.env` and
+  `config.yaml`, and routing `git push` through `gh` so pushes use it too.
+- `swarmly-telegram check` prints which GitHub login and token variable the agent uses, and
+  notes when that variable is unset: the agent's `gh` then acts as the machine's own login,
+  usually the owner's.
+
 ## [0.16.0] - 2026-12-06
 
 ### Added
