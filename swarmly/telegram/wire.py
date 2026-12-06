@@ -51,6 +51,13 @@ class MessageType:
     ALL = (HELLO, ACK, REQUEST, RESPONSE, STATUS, BLOCKED, NOTE, BYE, RECEIPT, ALERT)
 
 
+
+#: Machine-class envelope kinds recorded as state without waking the adapter (token economy,
+#: issue #43): the one list the channel, ``bus-poll`` and the model-text defuse all read.
+MACHINE_STATUS_INTENTS = frozenset({"ONLINE", "OFFLINE", "FROZEN", "RESUMED", "PULSE"})
+MACHINE_NOTE_INTENTS = frozenset({"FYI", "CLOSED", "RECEIPT", "ALERT", "TOPIC_GONE",
+                                  "CONTROL", "PROBE", "STATE", "SNAPSHOT"})
+
 @dataclass
 class Envelope:
     """The machine-first header of a channel message.

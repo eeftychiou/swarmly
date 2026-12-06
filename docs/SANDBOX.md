@@ -34,6 +34,19 @@ Swarmly's command for each CLI does not change. The same `claude -p ...`, `codex
   with `sandbox-build --build-arg INSTALL_CLAUDE=0` (or `INSTALL_CODEX`, `INSTALL_AGY`). Reasonix 2.x has no
   npm package: pass its install command as `--build-arg REASONIX_INSTALL="..."`. To update the
   CLIs, rebuild the image; the next turn sees the new image and replaces the container.
+
+  For Reasonix, take the Linux CLI archive from the
+  [Reasonix release](https://github.com/esengine/DeepSeek-Reasonix/releases) that matches the
+  version on the host, with its hash from that release's `SHA256SUMS`. For v2.35.0 on x64:
+
+  ```
+  swarmly-telegram sandbox-build --build-arg "REASONIX_INSTALL=set -e; cd /tmp; curl -fsSLo reasonix.tgz https://github.com/esengine/DeepSeek-Reasonix/releases/download/v2.35.0/reasonix-linux-amd64.tar.gz; echo 'cc95b0f7243548cc35c2f0cc1b580d56b49ee43d8eef7ed3b2460d3dd294dd3f  reasonix.tgz' | sha256sum -c -; mkdir rx; tar -xzf reasonix.tgz -C rx; install -m 755 $(find rx -type f -name reasonix | head -n1) /usr/local/bin/reasonix; rm -rf rx reasonix.tgz"
+  ```
+
+  The container can't see the host's Reasonix settings (`%APPDATA%\reasonix` on Windows), so
+  sign it in inside the box: `sandbox-login --shell`, then `reasonix setup`. Its key and model
+  are then kept in the agent's sandbox home. Or put `DEEPSEEK_API_KEY` in the transport's
+  `.env`, which the sandbox passes through by name.
 - **A login per agent**, once:
 
   ```

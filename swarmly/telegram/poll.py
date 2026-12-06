@@ -41,7 +41,8 @@ from swarmly.telegram.adapters.base import (AdapterReply, AgentAdapter, Incoming
                                            is_silent_reply, plain)
 from swarmly.telegram.config import (AgentConfig, DEFAULT_VERIFY_SETTLE_SECONDS,
                                  MAX_VERIFY_SETTLE_SECONDS)
-from swarmly.telegram.wire import Envelope, MessageType, format_message, parse_message
+from swarmly.telegram.wire import (MACHINE_NOTE_INTENTS, MACHINE_STATUS_INTENTS, Envelope,
+                                   MessageType, format_message, parse_message)
 
 logger = logging.getLogger("swarmly.telegram.poll")
 
@@ -1034,11 +1035,10 @@ class MachineEventClassifier:
     traffic (issue #59 deliverable 8).
     """
 
-    STATUS_INTENTS = frozenset({"ONLINE", "OFFLINE", "FROZEN", "RESUMED"})
-    # Kept in step with AgentChannel._MACHINE_NOTE_INTENTS (review, #263): a store line or a
-    # probe line must never open a model turn, whoever classifies it.
-    NOTE_INTENTS = frozenset({"FYI", "CLOSED", "RECEIPT", "ALERT", "TOPIC_GONE", "CONTROL",
-                              "PROBE", "STATE", "SNAPSHOT"})
+    # One list with AgentChannel's (review, #263): a store line or a probe line must never
+    # open a model turn, whoever classifies it.
+    STATUS_INTENTS = MACHINE_STATUS_INTENTS
+    NOTE_INTENTS = MACHINE_NOTE_INTENTS
 
     def __init__(self, channel: Any = None) -> None:
         # A channel may carry overridden sets (e.g. tests); fall back to the

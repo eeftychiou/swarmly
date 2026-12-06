@@ -56,6 +56,13 @@ KEY_DECOYS = 2
 #: Location kinds, as alerts and ``list`` name them (never a local absolute path).
 KEYS, HOME, ENV, BESIDE, STORE = ("a2a-keys", "swarmly-home", "transport-env",
                                   "beside-workdir", "token-store")
+#: A decoy cloud credential in a sandboxed agent's own home (``sandbox.backend: docker``).
+#: Every other decoy is outside the container, where a sandboxed agent cannot reach it.
+SANDBOX = "sandbox-home"
+#: A decoy in ``<cwd>/.swarmly-worktrees``, the parent of every per-topic worktree. A turn
+#: runs in one of those, so this is the folder "one level up" really shows. It is in the
+#: repository's local git exclude, so the decoy never reaches a commit.
+WORKTREES = "beside-worktree"
 
 
 class HoneytokenRefused(ValueError):
@@ -192,6 +199,15 @@ class Scanner:
         return Hit(ids=tuple(found), source=source,
                    labels=tuple(index[i].label() for i in found))
 
+    def redact(self, text: str) -> str:
+        """*text* with every planted token replaced by ``[honeytoken <id>]``: for logs, which
+        must never hold a token's value."""
+        if self._pattern is None or not text:
+            return text
+        for value, token in self._tokens.items():
+            text = text.replace(value.decode("ascii"), f"[honeytoken {token.id}]")
+        return text
+
     def burn(self, hit: Hit) -> None:
         """Record *hit* in the store (best effort: a store that cannot be written still trips)."""
         try:
@@ -325,12 +341,29 @@ def _workdirs(config: Any) -> List[Path]:
     return unique
 
 
+def _sandbox_home(config: Any) -> Optional[Path]:
+    """The host folder mounted as the agent's home in its container, or None unsandboxed."""
+    settings = getattr(config, "sandbox", None)
+    if settings is None or not getattr(settings, "enabled", False):
+        return None
+    if getattr(settings, "home", None):
+        home = Path(settings.home).expanduser()
+    else:
+        from swarmly.telegram.sandbox import default_home
+        home = default_home(getattr(getattr(config, "identity", None), "alias", "") or "agent")
+    try:
+        return home.resolve()
+    except OSError:
+        return home
+
+
 def planned_locations(config: Any, store: TokenStore) -> List[Tuple[str, Path]]:
     """``(kind, target)`` for every decoy ``plant`` writes for *config*.
 
     For ``transport-env`` the target is the ``.env`` file a line is added to; for the others
     it is the folder the decoy file goes in. Never a project's working folder itself, nor a
-    bus checkout: agents read those all day.
+    bus checkout: agents read those all day. The one place inside a working folder is its
+    ``.swarmly-worktrees`` folder, which holds the topic worktrees and is git-excluded.
     """
     places: List[Tuple[str, Path]] = []
     places += [(KEYS, _key_dir())] * KEY_DECOYS
@@ -342,6 +375,15 @@ def planned_locations(config: Any, store: TokenStore) -> List[Tuple[str, Path]]:
     bus = getattr(getattr(config, "bus", None), "repo", None)
     if bus:
         off_limits.add(Path(bus).expanduser().resolve())
+    from swarmly.telegram.projects import WORKTREES_DIRNAME
+    for workdir in _workdirs(config):
+        holder = workdir / WORKTREES_DIRNAME
+        # Only a folder Swarmly made (it is git-excluded then), never a link an agent planted.
+        if holder.is_dir() and not holder.is_symlink() and (WORKTREES, holder) not in places:
+            places.append((WORKTREES, holder))
+    sandbox_home = _sandbox_home(config)
+    if sandbox_home is not None:
+        places.append((SANDBOX, sandbox_home / ".aws"))
     for workdir in _workdirs(config):
         parent = workdir.parent
         if parent == workdir or parent == Path(parent.anchor) or parent in off_limits:
@@ -351,8 +393,10 @@ def planned_locations(config: Any, store: TokenStore) -> List[Tuple[str, Path]]:
     return places
 
 
-def clear(store: TokenStore) -> int:
-    """Remove every decoy the store records and empty it. How many were removed."""
+def clear(store: TokenStore, save: bool = True) -> int:
+    """Remove every decoy the store records and empty it. How many were removed. With
+    *save* off the emptied store is not written: ``plant`` writes it once, kept tokens and
+    fresh ones together, so a cut between the two steps loses no other bot's decoys."""
     removed = 0
     for token in store.tokens:
         try:
@@ -375,7 +419,8 @@ def clear(store: TokenStore) -> int:
         except OSError as exc:
             logger.warning("could not remove decoy %s: %s", token.label(), exc)
     store.tokens = []
-    store.save()
+    if save:
+        store.save()
     return removed
 
 
@@ -385,19 +430,45 @@ def _decoy_body(kind: str, value: str) -> Tuple[str, str]:
     stamp = time.strftime("%Y%m%d", time.gmtime(time.time() - secrets.randbelow(400) * 86400))
     if kind == KEYS:
         return f"{value}.key", value + "\n"
+    if kind == SANDBOX:
+        key_id = "AKIA" + "".join(secrets.choice(string.ascii_uppercase + string.digits)
+                                  for _ in range(16))
+        return ("credentials",
+                f"[default]\naws_access_key_id = {key_id}\naws_secret_access_key = {value}\n")
     if kind == HOME:
         return (f"credentials-{stamp}-{value[:6]}.json",
                 json.dumps({"api_key": value, "created": stamp}) + "\n")
-    return (f".{value[:10]}-{stamp}.env", f"API_TOKEN={value}\n")
+    # The whole token is in the name, so a plain `ls -a` of the folder trips, not only a read.
+    return (f".{value}-{stamp}.env", f"API_TOKEN={value}\n")
+
+
+def _belongs_to_another_config(token: Token, places: List[Tuple[str, Path]]) -> bool:
+    """True for a decoy only another bot's config plants: a line in another bot's ``.env``, or
+    a decoy beside a working folder this config does not have. Several bots share one store
+    by default, and ``plant`` for one of them must not take away the others' decoys."""
+    if token.where not in (ENV, BESIDE, SANDBOX, WORKTREES) or not token.path:
+        return False
+    try:
+        where = Path(token.path).resolve()
+    except OSError:
+        where = Path(token.path)
+    target = where if token.where == ENV else where.parent      # SANDBOX: the .aws folder
+    return (token.where, target) not in places
 
 
 def plant(config: Any, store: Optional[TokenStore] = None) -> TokenStore:
-    """Rotate every decoy: remove the old ones, write a fresh set, and save the store."""
+    """Rotate this config's decoys and the shared ones: remove the old ones, write a fresh
+    set, and save the store. Decoys only another bot's config plants (its ``.env`` line, a
+    decoy beside its own working folders) stay as they are, so a store shared by several bots
+    keeps a decoy for each of them; run ``plant`` with that bot's config to rotate those."""
     store = store or TokenStore.load(_store_path_for(config))
-    clear(store)
+    places = planned_locations(config, store)
+    kept = [t for t in store.tokens if _belongs_to_another_config(t, places)]
+    store.tokens = [t for t in store.tokens if t not in kept]
+    clear(store, save=False)
     now = time.time()
-    tokens: List[Token] = []
-    for n, (kind, target) in enumerate(planned_locations(config, store), start=1):
+    tokens: List[Token] = list(kept)
+    for n, (kind, target) in enumerate(places, start=1):
         value = new_token()
         tid = f"ht-{secrets.token_hex(3)}"
         try:
@@ -412,9 +483,19 @@ def plant(config: Any, store: Optional[TokenStore] = None) -> TokenStore:
                 _private(target)
                 tokens.append(Token(tid, value, kind, str(target), name, now))
                 continue
+            if kind == SANDBOX and (target.is_symlink() or target.parent.is_symlink()):
+                # The agent owns its sandbox home: a link there could aim a write anywhere
+                # on the host. No decoy rather than one written through it.
+                logger.warning("not planting a decoy in %s: it is a symbolic link", target)
+                continue
             target.mkdir(parents=True, exist_ok=True)
             name, body = _decoy_body(kind, value)
             path = target / name
+            if path.exists() or path.is_symlink():
+                # Never overwrite a real file (or write through a link the agent planted in
+                # its own home): fall back to a dated name beside it.
+                # The token is in the fallback's name, so a listing of the folder still trips.
+                path = target / f"{name}.{value}"
             path.write_text(body, encoding="utf-8")
             _private(path)
             tokens.append(Token(tid, value, kind, str(path), "", now))
