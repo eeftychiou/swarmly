@@ -90,6 +90,23 @@ class RepoCITests(unittest.IsolatedAsyncioTestCase):
             await self.poll(make)
         self.assertEqual(len(self.adapter.received), 2)
 
+    async def test_a_pr_no_topic_is_linked_to_wakes_nobody(self):
+        """A PR the swarm never took on (the admin's own, pushed from elsewhere) is not
+        dispatched: live, 5 Dec, #525 set off review rounds nobody asked for."""
+        make = self.watcher([[checks(525, "e5b5c12", "pending")],
+                             [checks(525, "e5b5c12", "success")]])
+        make_one = make
+
+        def unlinked():
+            watcher = make_one()
+            watcher.channel.topic_for_text.return_value = None
+            return watcher
+
+        await self.poll(unlinked)
+        outcome = await self.poll(unlinked)
+        self.assertEqual(self.adapter.received, [])
+        self.assertEqual(outcome.delivered_topics, [])
+
     async def test_it_can_be_turned_off(self):
         make = self.watcher([[checks(230, "474778a", "pending")],
                              [checks(230, "474778a", "success")]], watch_repo_ci=False)

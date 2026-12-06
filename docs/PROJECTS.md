@@ -297,6 +297,11 @@ swarmly-telegram --config config.yaml gh-poll --once --json
 - The pull request's own state is read in the same `gh` call: a PR that is already merged or
   closed wakes nobody (a merge notice or an upgrade call names landed work), and its watch is
   dropped on the first poll instead of waiting out the 12-hour TTL.
+- The coordinator's poll also watches CI on every open PR of the project's repository
+  (`github.watch_repo_ci`, on by default), so a merge does not wait on a reply naming the PR.
+  It wakes the coordinator only for a PR a work topic is linked to: a PR the swarm never took
+  on (your own, pushed from elsewhere to the same repository) is left alone, rather than
+  dispatched for review and QA.
 - The wake turn is admitted like a notification turn: a bound topic outside the home group with
   no context id (`SWARMLY_REDACTION_SECRET` unset) is refused and reported in the poll outcome,
   rather than run into the shared General session.

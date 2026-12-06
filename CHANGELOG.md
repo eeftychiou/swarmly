@@ -25,6 +25,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **The coordinator no longer dispatches PRs the swarm never took on.** The repo-wide CI watch
+  woke it when any open PR's checks finished, so a PR the admin pushed to the same repository
+  from elsewhere was handed to the reviewer and QA tester, from whatever topic the
+  coordinator had opened last (even a closed one), and every new head woke it again. It now
+  wakes only for a PR a work topic is linked to. Found in the 0.15.0 live test.
 - **A removed or moved bot leaves no decoys behind.** Bots sharing the token store kept each
   other's decoys forever, including those of a bot that was removed or had moved its working
   folder or sandbox home. A per-bot decoy now records the config that planted it: that bot's
