@@ -115,7 +115,9 @@ def run_test(group, lead, dashboard=True):
         group.pins.append(group.mint())    # the dashboard, pinned long ago
 
     async def go():
-        with mock.patch.object(store_probe, "PIN_AFTER_SECONDS", 0.05), \
+        # Long enough for every fake bot's burst to land before the file is posted, also on
+        # a loaded CI runner (0.05s let one line of a burst miss the snapshot there).
+        with mock.patch.object(store_probe, "PIN_AFTER_SECONDS", 0.3), \
                 mock.patch.object(store_probe, "PIN_WAIT_SECONDS", 1.0), \
                 mock.patch.object(store_probe, "RESULTS_WAIT_SECONDS", 1.0), \
                 mock.patch.object(store_probe, "SNAPSHOT_BYTES", 2048), \

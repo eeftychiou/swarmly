@@ -129,6 +129,32 @@ class TestContainer(unittest.TestCase):
         self.assertIn("--user 1000:1000", joined)
         self.assertEqual(args[-3:], [sb.DEFAULT_IMAGE, "sleep", "infinity"])
 
+    def test_account_argv(self):
+        self.assertEqual(self.box(user="1001:1002").account_argv()[-2:], ["1001", "1002"])
+        self.assertEqual(self.box(user="1001").account_argv()[-2:], ["1001", "0"])
+        self.assertIsNone(self.box(user="agent").account_argv())
+
+    def test_the_root_exec_runs_nothing_from_the_agents_home(self):
+        """It runs as uid 0, and the image's PATH starts with the agent-writable home: every
+        program in it is named by absolute path, under a PATH of system folders only."""
+        argv = self.box(user="1001:1002").account_argv()
+        self.assertIn(f"PATH={sb.ROOT_PATH}", argv)
+        self.assertNotIn("/home", sb.ROOT_PATH)
+        shell_at = argv.index("-c") - 1
+        self.assertEqual(argv[shell_at], "/bin/sh")
+        script = argv[shell_at + 2]
+        for word in ("getent", "sed"):
+            self.assertNotRegex(script, rf"(^|[\s;|&]){word}\b")
+
+    def test_ports_publish_on_loopback_only(self):
+        args = " ".join(self.box(ports=["3000", "8080:8000"]).run_args())
+        self.assertIn("-p 127.0.0.1:3000:3000", args)
+        self.assertIn("-p 127.0.0.1:8080:8000", args)
+        self.assertNotEqual(self.box(ports=["3000"]).spec_hash(), self.box().spec_hash())
+        for bad in (["0"], ["70000"], ["a:1"], ["1.2.3.4:80:80"]):
+            with self.assertRaises(ValueError):
+                settings(ports=bad)
+
     def test_changed_settings_change_the_spec(self):
         self.assertNotEqual(self.box(image="a").spec_hash(), self.box(image="b").spec_hash())
         self.assertEqual(self.box().spec_hash(), self.box().spec_hash())
@@ -263,14 +289,30 @@ class TestEnsure(unittest.TestCase):
         return box, seen
 
     def test_creates_the_container_when_missing(self):
-        _, seen = self.run_ensure([self.IMAGE, (("inspect",), (1, "", "No such object"))])
+        box, seen = self.run_ensure([self.IMAGE, (("inspect",), (1, "", "No such object"))])
         run = next(a for a in seen if a[0] == "run")
         self.assertIn("swarmly.image=sha256:new", run)
-        self.assertTrue(any(a[0] == "exec" for a in seen))      # the leftover-turn sweep
+        self.assertIn(tuple(box.sweep_argv()[1:]), seen)       # the leftover-turn sweep
 
     def test_login_does_not_sweep(self):
-        _, seen = self.run_ensure([self.IMAGE, (("inspect",), (1, "", ""))], sweep=False)
-        self.assertFalse(any(a[0] == "exec" for a in seen))
+        box, seen = self.run_ensure([self.IMAGE, (("inspect",), (1, "", ""))], sweep=False)
+        self.assertNotIn(tuple(box.sweep_argv()[1:]), seen)
+
+    def test_names_the_host_uid_inside(self):
+        box = sb.DockerSandbox(settings(home=tempfile.mkdtemp(), user="1001:1002"), "Codex",
+                               windows=False)
+        seen = []
+
+        def fake(*args, timeout=sb.DOCKER_TIMEOUT, env=None):
+            seen.append(args)
+            return (0, "sha256:new", "") if args[:2] == ("image", "inspect") else \
+                (1, "", "") if args[0] == "inspect" else (0, "", "")
+
+        with mock.patch.object(box, "_docker", fake):
+            asyncio.run(box.ensure())
+        account = next(a for a in seen if a[:3] == ("exec", "-u", "0"))
+        self.assertEqual(account[-2:], ("1001", "1002"))
+        self.assertIn("/etc/passwd", account[-4])
 
     def test_replaces_a_container_made_with_other_settings(self):
         _, seen = self.run_ensure([self.IMAGE, (("inspect",), (0, "true oldspec sha256:new", ""))])

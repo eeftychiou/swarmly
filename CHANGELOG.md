@@ -6,8 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-06
+
 ### Added
 
+- **The sandbox is ready for everyday development.** Checked in a real container as a
+  non-default uid: commits, `gh`, pushes, `pip` and `npm` installs, native builds, test runs
+  and local servers. The image adds a C toolchain, `pip` and `venv`, `jq`, `zip` and friends,
+  and an `EXTRA_PACKAGES` build argument for a project's own system packages. A push from a
+  turn signs in with the agent's `GH_TOKEN`, and GitHub SSH remotes go over HTTPS. `pip` and
+  `npm install -g` install into the home folder. Your uid gets a name inside the box, so
+  `ssh` and `whoami` work. New `sandbox.ports` opens a server in the box on 127.0.0.1.
 - **Honeytokens are planted on start** ([docs/HONEYTOKENS.md](docs/HONEYTOKENS.md)). With
   `security.honeytokens: true`, each start of the transport plants this bot's decoys that are
   missing (never planted, or removed), so turning the flag on is enough. A start never
@@ -1167,7 +1176,8 @@ First public release.
   GitHub as the durable plane.
 - Roles: coordinator, developer, reviewer, QA tester, researcher, or your own.
 
-[Unreleased]: https://github.com/eeftychiou/swarmly/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/eeftychiou/swarmly/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/eeftychiou/swarmly/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/eeftychiou/swarmly/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/eeftychiou/swarmly/compare/v0.13.2...v0.14.0
 [0.13.2]: https://github.com/eeftychiou/swarmly/compare/v0.13.1...v0.13.2

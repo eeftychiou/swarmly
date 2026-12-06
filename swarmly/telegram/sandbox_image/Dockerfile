@@ -22,10 +22,18 @@ ARG DSH_VERSION=0.2.2-rc.5
 #   --build-arg REASONIX_INSTALL="curl -fsSL https://.../install.sh | sh"
 ARG REASONIX_INSTALL=""
 
+# What agents reach for while developing: git and gh, a C toolchain for native npm and pip
+# packages, Python with pip and venv, and the usual archive and JSON tools. There is no sudo
+# in the box (no-new-privileges), so add what a project needs here, by name:
+#   --build-arg EXTRA_PACKAGES="postgresql-client golang"
+ARG EXTRA_PACKAGES=""
+
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      bash ca-certificates curl git gh less openssh-client procps python3 ripgrep \
-      util-linux \
+      bash build-essential ca-certificates curl file git gh jq less openssh-client \
+      pkg-config procps python-is-python3 python3 python3-dev python3-pip python3-venv \
+      ripgrep unzip util-linux wget xz-utils zip \
+      $EXTRA_PACKAGES \
  && rm -rf /var/lib/apt/lists/*
 
 # The image's user is `agent`, uid 1000 (the usual first user on a Linux host). On Linux
@@ -34,7 +42,13 @@ RUN usermod -l agent -d /home/agent -m node && groupmod -n agent node
 
 # A checkout mounted from the host belongs to another uid as git sees it; inside this
 # throwaway box every mounted folder is the agent's to work in.
-RUN git config --system safe.directory '*'
+RUN git config --system safe.directory '*' \
+# A push from the agent's own turn signs in with its GH_TOKEN through gh, as the transport's
+# git sync does. There are no SSH keys in the box, so GitHub SSH remotes go over HTTPS.
+ && git config --system credential.https://github.com.helper '' \
+ && git config --system --add credential.https://github.com.helper '!gh auth git-credential' \
+ && git config --system url.https://github.com/.insteadOf git@github.com: \
+ && git config --system --add url.https://github.com/.insteadOf ssh://git@github.com/
 
 RUN if [ "$INSTALL_CLAUDE" = "1" ]; then npm install -g @anthropic-ai/claude-code; fi \
  && if [ "$INSTALL_CODEX" = "1" ]; then npm install -g @openai/codex; fi \
@@ -59,6 +73,13 @@ ENV DISABLE_AUTOUPDATER=1 \
     DSH_TELEMETRY_DISABLED=1 \
     HOME=/home/agent \
     SSH_CONNECTION="sandbox 0 sandbox 0"
+
+# Global installs go to the agent's home, since the agent cannot write /usr: `npm install -g`
+# into ~/.npm-global, `pip install` (no venv) into ~/.local. The box is throwaway, so pip
+# may install outside a venv; the home is kept across containers like the logins.
+ENV NPM_CONFIG_PREFIX=/home/agent/.npm-global \
+    PIP_BREAK_SYSTEM_PACKAGES=1 \
+    PATH=/home/agent/.local/bin:/home/agent/.npm-global/bin:$PATH
 
 USER agent
 WORKDIR /home/agent
