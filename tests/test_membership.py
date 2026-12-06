@@ -283,8 +283,10 @@ class NewcomerTests(unittest.TestCase):
         message the way a person does, not just the row that happens to carry the mark. A
         message that went out whole (no split) is returned as it is.
         """
-        from swarmly.telegram.channel import split_part
-        texts = [row["text"] for row in channel._test_sender.sent]
+        from swarmly.telegram.channel import MODEL_MARK, split_part
+        # A receiver strips the 💬 every part of a model's reply carries before it joins them.
+        texts = [row["text"].removeprefix(MODEL_MARK + " ")
+                 for row in channel._test_sender.sent]
         pieces = [split_part(text) for text in texts]
         starts = [index for index, piece in enumerate(pieces)
                   if piece is not None and piece.index == 1

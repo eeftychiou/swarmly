@@ -8,6 +8,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **A removed or moved bot leaves no decoys behind.** Bots sharing the token store kept each
+  other's decoys forever, including those of a bot that was removed or had moved its working
+  folder or sandbox home. A per-bot decoy now records the config that planted it: that bot's
+  next `plant` rotates all of them wherever they are, and a decoy whose config or file is gone
+  is an orphan, shown by `honeytokens list`, removed by the next `plant` and by the new
+  `honeytokens prune`.
+- **Every part of a split model reply carries 💬.** Only the first part did. Parts 2 and on now
+  go out as `💬 ↪ (k/n)`, and peers strip the mark before joining the parts.
+
 - **A bare `/resume` names the bots it leaves frozen.** It said "Every bot resumed." while a
   bot stopped on a honeytoken stayed frozen. A named resume of such a bot now posts
   `RESUMED ref=honeytoken`, not `ref=pause`. Found in a live test.
