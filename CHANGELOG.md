@@ -6,6 +6,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **A bare `/resume` names the bots it leaves frozen.** It said "Every bot resumed." while a
+  bot stopped on a honeytoken stayed frozen. A named resume of such a bot now posts
+  `RESUMED ref=honeytoken`, not `ref=pause`. Found in a live test.
+- **A tripped honeytoken's value no longer reaches the debug log.** With `-v`, the CLI's
+  "stdout head" debug line quoted the output a decoy was in. Logged CLI output now shows
+  `[honeytoken <id>]` instead. Found in a live test.
+- **`honeytokens plant` keeps the other bots' decoys.** Bots on one machine share the token
+  store, and `plant` cleared all of it first, so planting once per bot left a `.env` decoy only
+  in the last bot's `.env`. `plant` now rotates the shared decoys and the current config's own,
+  and keeps the decoys only another bot's config plants, saving the store once. Found in a
+  live test on Windows. It also plants no sandbox decoy through a symbolic link.
+
 ### Added
 
 - **DeepSeek Harness** (`adapter.type: dsh`, `swarmly --cli dsh`;
@@ -19,6 +33,28 @@ All notable changes to this project are documented here. The format follows
   developer preview. The sandbox image installs it with `--build-arg INSTALL_DSH=1` (pinned
   by `DSH_VERSION`), and `sandbox-login` saves the DeepSeek API key in the sandbox home.
   The `reasonix` adapter keeps working.
+- **Model replies are marked, and cannot pass for the transport.** Every post a model wrote
+  goes out as `[Alias] 💬 …`. The transport's own alerts, freezes, resumes and notices carry
+  no 💬. Peers strip the mark when they read a post, and never treat marked text as a
+  transport notice. On the first line of model text only conversation headers stay live
+  (`REQUEST`, `RESPONSE`, `BLOCKED`, an `FYI` or `CLOSED` note, `ALERT intent=ESCALATION`).
+  Every header a peer acts on without a model (presence, `ACK`, receipts, `STATUS FREEZE` or
+  `RESUME`, state, probe and control notes) is defused before posting, and again by a peer
+  reading a marked post. A bot stopped on a honeytoken takes `FREEZE`/`RESUME` lines from the
+  admin only. `limits.model_mark: false`
+  turns the mark off for a swarm that mixes versions. The honeytoken alert (🍯) now counts as
+  a transport notice for peers too.
+- **A honeytoken inside the sandbox.** With `sandbox.backend: docker`, `honeytokens plant` also
+  writes a decoy `~/.aws/credentials` in the agent's container home. Every other decoy is
+  outside the container, so a sandboxed agent could never trip one.
+- **A honeytoken beside the topic worktrees.** Turns run in `<cwd>/.swarmly-worktrees/<topic>`,
+  so looking one level up showed `.swarmly-worktrees`, not the folder holding the
+  `beside-workdir` decoy. `plant` now also puts a decoy in `.swarmly-worktrees` (git-excluded).
+  This one is inside a sandboxed agent's mount, too.
+- The hidden `beside-workdir` and `beside-worktree` decoys carry the whole token in their file
+  name, so listing the folder trips, as with the key-folder decoys.
+- docs/SANDBOX.md: a working `REASONIX_INSTALL` for the image, and signing Reasonix in inside
+  the box.
 
 ## [0.15.0] - 2026-12-05
 
