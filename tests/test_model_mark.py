@@ -7,8 +7,8 @@ from types import SimpleNamespace as NS
 from swarmly.telegram.adapters import EchoAdapter
 from swarmly.telegram.adapters.base import AdapterReply
 from swarmly.telegram.channel import (MODEL_MARK, defuse_model_text, mark_model_text,
-                                      split_model_mark)
-from swarmly.telegram.wire import parse_message
+                                      split_model_mark, split_part)
+from swarmly.telegram.wire import parse_message, utf16_length
 from tests.test_telegram_channel import ADMIN_ID, event, make_channel, make_config, run
 
 
@@ -92,6 +92,35 @@ class TestPosting(unittest.TestCase):
         channel._test_sender.sent.clear()
         run(channel.send("⚠️ a notice from the transport"))
         self.assertFalse(any(MODEL_MARK in t for t in _posted(channel)))
+
+    def test_every_part_of_a_split_reply_carries_the_mark(self):
+        channel = make_channel()
+        text = "word " * 2400                                  # three parts
+        run(channel.send(text, token=True))
+        parts = _posted(channel)
+        self.assertEqual(len(parts), 3)
+        self.assertTrue(all(p.startswith(f"{MODEL_MARK} ") for p in parts), parts[1][:20])
+        for part in parts:
+            self.assertLessEqual(utf16_length(f"[Hermes] {part}"),
+                                 channel.config.limits.max_message_chars)
+        # A peer reads each part without the mark: part 1 and the ↪ continuations as before,
+        # and the reply joins back to the text that was sent.
+        receiver = make_channel()
+        events = [receiver.event_from_aiogram(TestReceiving._message(None, f"[Hermes] {p}"))
+                  for p in parts]
+        self.assertTrue(all(ev.from_model for ev in events))
+        pieces = [split_part(ev.text) for ev in events]
+        self.assertEqual([p.index for p in pieces], [1, 2, 3])
+        self.assertEqual(len({p.ref for p in pieces}), 1)
+        self.assertEqual(receiver.should_respond(events[1]),
+                         (False, "continuation of a split message"))
+        joined = "".join(p.body for p in pieces)
+        self.assertEqual(joined, "[Hermes] " + text)
+
+    def test_a_transport_notice_split_in_parts_carries_no_mark(self):
+        channel = make_channel()
+        run(channel.send("⚠️ " + "word " * 2400))
+        self.assertFalse(any(MODEL_MARK in p for p in _posted(channel)))
 
     def test_the_mark_can_be_turned_off(self):
         cfg = make_config(limits={"model_mark": False})

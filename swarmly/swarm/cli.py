@@ -380,7 +380,7 @@ def cmd_protocol_doc(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="swarmly", description="The Swarmly swarm governor. To start an agent that "
-        "joins a swarm in its Telegram group: swarmly --cli {agy,claude,codex,reasonix} "
+        "joins a swarm in its Telegram group: swarmly --cli {agy,claude,codex,dsh} "
         "--bot-token TOKEN --admin-userid ID --home-channel GROUP (docs/JOIN.md).")
     p.add_argument("--swarm", help="path to swarm.yaml (default: $A2A_SWARM or ./swarm.yaml)")
     p.add_argument("--as", dest="agent", help="agent identity (default: $A2A_AGENT)")

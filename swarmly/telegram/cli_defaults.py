@@ -11,6 +11,8 @@ places each CLI documents. It only reads; it never runs a CLI (that would cost a
   ``config.toml`` (``%APPDATA%\\reasonix`` on Windows, ``$XDG_CONFIG_HOME/reasonix`` or
   ``~/.config/reasonix`` elsewhere): ``default_model``; the effort is that model's
   ``default_effort`` in ``model_overrides``. This is the resolution order the file states.
+* **DeepSeek Harness** -- ``deepseek-flash`` at effort ``high``, the bundled defaults of the
+  profile the dsh adapter runs (its own patch names any other model).
 * **Claude Code** -- ``ANTHROPIC_MODEL`` and ``CLAUDE_CODE_EFFORT_LEVEL``, then ``model`` and
   ``effortLevel`` in ``.claude/settings.local.json``, ``.claude/settings.json`` (work
   directory) and ``~/.claude/settings.json``.
@@ -55,6 +57,10 @@ def cli_default(adapter_type: str, cwd: Optional[str] = None, *,
             return _codex(env, home)
         if adapter_type == "reasonix":
             return _reasonix(cwd, env, home, model=model)
+        if adapter_type == "dsh":
+            # The adapter always runs DeepSeek's own route; with no model chosen, the
+            # bundled default deepseek-flash at dsh's default effort, high (dsh 0.2.2).
+            return CliDefault(model=None if model else "deepseek-flash", effort="high")
         if adapter_type.startswith("claude"):
             return _claude(cwd, env, home)
         if adapter_type.startswith("antigravity"):

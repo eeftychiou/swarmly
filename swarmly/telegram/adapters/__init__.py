@@ -27,6 +27,7 @@ from swarmly.telegram.adapters.base import (
 )
 from swarmly.telegram.adapters.claude import ClaudeAdapter, ClaudeThreadAdapter
 from swarmly.telegram.adapters.codex import CodexAdapter, CodexThreadAdapter
+from swarmly.telegram.adapters.dsh import DshAdapter
 from swarmly.telegram.adapters.hermes import HermesAdapter
 from swarmly.telegram.adapters.reasonix import ReasonixAdapter
 from swarmly.telegram.config import AdapterSettings, AgentConfig, ConfigError
@@ -41,6 +42,7 @@ _RUNTIME_NAMES = {
     "hermes": "Hermes Agent", "antigravity": "the Google Antigravity CLI (agy)",
     "antigravity_thread": "the Google Antigravity CLI (agy)",
     "reasonix": "the Reasonix CLI with DeepSeek models",
+    "dsh": "DeepSeek Harness (dsh) with DeepSeek models",
 }
 
 ADAPTER_TYPES = {
@@ -52,6 +54,7 @@ ADAPTER_TYPES = {
     "antigravity": AntigravityAdapter,
     "antigravity_thread": AntigravityThreadAdapter,
     "reasonix": ReasonixAdapter,
+    "dsh": DshAdapter,
 }
 
 
@@ -155,6 +158,7 @@ __all__ = [
     "HermesAdapter",
     "IncomingMessage",
     "ReasonixAdapter",
+    "DshAdapter",
     "Runner",
     "SubprocessAdapter",
     "build_adapter",
