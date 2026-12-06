@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **The sandbox is ready for everyday development.** Checked in a real container as a
+  non-default uid: commits, `gh`, pushes, `pip` and `npm` installs, native builds, test runs
+  and local servers. The image adds a C toolchain, `pip` and `venv`, `jq`, `zip` and friends,
+  and an `EXTRA_PACKAGES` build argument for a project's own system packages. A push from a
+  turn signs in with the agent's `GH_TOKEN`, and GitHub SSH remotes go over HTTPS. `pip` and
+  `npm install -g` install into the home folder. Your uid gets a name inside the box, so
+  `ssh` and `whoami` work. New `sandbox.ports` opens a server in the box on 127.0.0.1.
+
 ### Fixed
 
 - **A bare `/resume` names the bots it leaves frozen.** It said "Every bot resumed." while a

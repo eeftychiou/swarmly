@@ -96,6 +96,9 @@ class SandboxSettings:
     memory: Optional[str] = None
     cpus: Optional[str] = None
     pids_limit: Optional[int] = None
+    #: Ports a server in the container is reachable on from this machine: ``"3000"`` or
+    #: ``"8080:3000"`` (host:container), published on 127.0.0.1 only.
+    ports: List[str] = field(default_factory=list)
     #: ``uid:gid`` the container runs as. Default: the host user's on Linux and macOS (so
     #: files the agent writes are yours), the image's ``agent`` user on Windows.
     user: Optional[str] = None
@@ -130,6 +133,11 @@ def parse_settings(raw: Any, *, roots: Sequence[Optional[str]] = ()) -> SandboxS
         if not _ENV_NAME.fullmatch(name):
             raise ValueError(f"sandbox.env: {name!r} is not an environment variable name")
     mounts = names("mounts")
+    ports = names("ports")
+    for port in ports:
+        if not re.fullmatch(r"\d{1,5}(:\d{1,5})?", port) or \
+                not all(0 < int(p) < 65536 for p in port.split(":")):
+            raise ValueError(f"sandbox.ports: {port!r} is not a port or host:container pair")
     pids = raw.get("pids_limit")
     if pids is not None:
         try:
@@ -147,7 +155,7 @@ def parse_settings(raw: Any, *, roots: Sequence[Optional[str]] = ()) -> SandboxS
         backend=backend, image=text("image", DEFAULT_IMAGE) or DEFAULT_IMAGE,
         home=text("home"), mounts=mounts, env=env, docker=text("docker", "docker") or "docker",
         network=text("network"), memory=text("memory"), cpus=text("cpus"), pids_limit=pids,
-        user=text("user"))
+        ports=ports, user=text("user"))
     settings.roots = resolve_roots([*roots, *mounts])
     return settings
 
@@ -233,6 +241,25 @@ class DockerSandbox:
             return None              # a transport run as root: the image's own `agent` user
         return f"{os.getuid()}:{os.getgid()}"
 
+    def account_argv(self) -> Optional[List[str]]:
+        """``docker exec`` arguments (without the docker program) that give the container's
+        uid a name, or None when it has one already (the image's ``agent``, uid 1000).
+
+        Run as your own uid, the container has no passwd entry for it, and ``ssh``,
+        ``whoami`` and some package managers refuse to work without one. The image's
+        ``agent`` line is renumbered to your uid and gid, so the name, home and shell stay."""
+        user = self.user()
+        if not user:
+            return None
+        uid, _, gid = user.partition(":")
+        if not uid.isdigit() or (gid and not gid.isdigit()):
+            return None                  # a user name, or something docker resolves itself
+        gid = gid or uid
+        script = ('getent passwd "$1" >/dev/null || sed -i "s/^agent:x:[0-9]*:[0-9]*:/'
+                  'agent:x:$1:$2:/" /etc/passwd; getent group "$2" >/dev/null || '
+                  'sed -i "s/^agent:x:[0-9]*:/agent:x:$2:/" /etc/group')
+        return ["exec", "-u", "0", self.name, "sh", "-c", script, "account", uid, gid]
+
     def run_args(self) -> List[str]:
         """``docker run`` arguments (without the docker program) that create the container."""
         args = ["run", "-d", "--name", self.name, "--init",
@@ -249,6 +276,9 @@ class DockerSandbox:
             args += ["--cpus", self.settings.cpus]
         if self.settings.pids_limit:
             args += ["--pids-limit", str(self.settings.pids_limit)]
+        for port in self.settings.ports:
+            host, _, inside = port.partition(":")
+            args += ["-p", f"127.0.0.1:{host}:{inside or host}"]
         args += ["-e", f"HOME={CONTAINER_HOME}",
                  "-v", f"{self.host_home}:{CONTAINER_HOME}"]
         for root in self.settings.roots:
@@ -265,6 +295,8 @@ class DockerSandbox:
                 "roots": self.settings.roots, "user": self.user(),
                 "network": self.settings.network, "memory": self.settings.memory,
                 "cpus": self.settings.cpus, "pids": self.settings.pids_limit, "v": 1}
+        if self.settings.ports:
+            spec["ports"] = self.settings.ports
         return hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()[:16]
 
     def map_cwd(self, cwd: Optional[str]) -> str:
@@ -386,6 +418,12 @@ class DockerSandbox:
                                        f"{self.settings.image}: {_first_line(err)}")
                 logger.info("%s: started sandbox container %s (%s)", self.alias, self.name,
                             self.settings.image)
+            account = self.account_argv()
+            if account:
+                rc, _, err = self._docker(*account, timeout=30)
+                if rc != 0:
+                    logger.warning("%s: could not name uid %s in the sandbox: %s", self.alias,
+                                   self.user(), _first_line(err))
             if sweep and not self._swept:
                 self._swept = True
                 self._docker(*self.sweep_argv()[1:], timeout=30)

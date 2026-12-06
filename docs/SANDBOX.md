@@ -80,6 +80,22 @@ runs as root, it runs as the image's `agent` user. It has normal network access.
 A turn whose folder is not mounted fails with a message naming the folder, rather than running
 somewhere else.
 
+## Developing inside the box
+
+The image is set up for the work an agent does in a repository:
+
+| | Inside the container |
+|---|---|
+| Git | Commits carry the agent's git identity. `git push` and `gh` sign in with the agent's `GH_TOKEN`. There are no SSH keys inside, so `git@github.com:` remotes go over HTTPS. |
+| Python | `python`, `pip`, `venv`. `pip install` outside a venv installs into the home folder (`~/.local`). |
+| Node | `node`, `npm`, `npx`. `npm install -g` installs into `~/.npm-global`, which is on `PATH`. |
+| Builds | `gcc`, `g++`, `make` and `pkg-config` for native npm and pip packages, plus `jq`, `rg`, `curl`, `wget`, `zip`, `unzip`, `xz`. |
+| Servers | A server started in a turn is reachable inside the box (`curl localhost:3000`). To open it from this machine, list its port in `sandbox.ports`. |
+| Your user | Your uid is named `agent` inside, so `ssh`, `whoami` and tools that look up the user work. |
+
+There is no `sudo` or `apt-get install` in a turn. Add the system packages a project needs
+when you build the image: `sandbox-build --build-arg EXTRA_PACKAGES="postgresql-client golang"`.
+
 ## Settings
 
 All optional except `backend`. The sandbox is config-only on purpose, like `security`: a
@@ -95,6 +111,7 @@ boundary that a chat command could switch off would not be a boundary.
 | `docker` | `docker` | the docker client to call |
 | `network` | docker's default | a docker network to attach to |
 | `memory`, `cpus`, `pids_limit` | none | resource limits (`4g`, `2`, `512`) |
+| `ports` | `[]` | ports to reach a server in the container on, from this machine only: `"3000"` or `"8080:3000"` (host:container) |
 | `user` | your uid:gid (Linux, macOS), image user (Windows, or as root) | the user the container runs as |
 
 A changed setting replaces the container at the next turn. The home folder, and with it the
