@@ -129,6 +129,25 @@ class TestContainer(unittest.TestCase):
         self.assertIn("--user 1000:1000", joined)
         self.assertEqual(args[-3:], [sb.DEFAULT_IMAGE, "sleep", "infinity"])
 
+    def test_control_commands_run_nothing_from_the_agents_path(self):
+        """The image's PATH starts with the agent-writable home: a planted `setsid`, `kill`
+        helper or `git` there could keep a turn out of reach of /stop or spoof git."""
+        box = self.box()
+        turn = box.exec_argv(["x"], cwd="/work/repo", env_names=[], turn_id="t")
+        self.assertIn("/usr/bin/setsid", turn)
+        self.assertIn("/bin/sh", turn)
+        for argv in (box.kill_argv("t"), box.sweep_argv()):
+            self.assertIn(f"PATH={sb.ROOT_PATH}", argv)
+            self.assertIn("/bin/sh", argv)
+            self.assertNotRegex(argv[-2] if argv[-1].endswith(".pid") else argv[-1],
+                                r"(^|[\s;(])(sleep|cat|rm) ")
+        seen = []
+        with mock.patch.object(box, "ensure_sync"), mock.patch.object(
+                box, "_docker", lambda *a, **k: seen.append(a) or (0, "", "")):
+            box.git("/work/repo", "status", env={"GH_TOKEN": "t"})
+        self.assertIn("/usr/bin/git", seen[0])
+        self.assertIn(f"PATH={sb.ROOT_PATH}", seen[0])
+
     def test_account_argv(self):
         self.assertEqual(self.box(user="1001:1002").account_argv()[-2:], ["1001", "1002"])
         self.assertEqual(self.box(user="1001").account_argv()[-2:], ["1001", "0"])
@@ -171,7 +190,7 @@ class TestContainer(unittest.TestCase):
         self.assertEqual(out[out.index("-w") + 1], "/work/repo")
         self.assertEqual(out[out.index("-e") + 1], "GH_TOKEN")      # a name, never a value
         self.assertEqual(out[-len(argv):], argv)
-        self.assertIn("setsid", out)
+        self.assertIn("/usr/bin/setsid", out)
         self.assertIn("-i", with_stdin)
 
     def test_env_names_leave_the_transport_secrets_out(self):
@@ -330,6 +349,26 @@ class TestEnsure(unittest.TestCase):
         self.assertIn(("start", "swarmly-codex"), seen)
         self.assertFalse(any(a[0] == "run" for a in seen))
 
+    def test_a_rebuilt_image_is_taken_at_the_next_turn(self):
+        box = sb.DockerSandbox(settings(home=tempfile.mkdtemp()), "Codex", windows=False)
+        box._ready = True
+        seen = []
+
+        def fake(*args, timeout=sb.DOCKER_TIMEOUT, env=None):
+            seen.append(args)
+            if args[:2] == ("image", "inspect"):
+                return 0, "sha256:new", ""
+            if args[0] == "inspect" and "swarmly.spec" in args[2]:
+                return 0, f"true {box.spec_hash()} sha256:old", ""
+            if args[0] == "inspect":
+                return 0, "true sha256:old", ""
+            return 0, "", ""
+
+        with mock.patch.object(box, "_docker", fake):
+            asyncio.run(box.ensure())
+        self.assertIn(("rm", "-f", "swarmly-codex"), seen)
+        self.assertTrue(any(a[0] == "run" for a in seen))
+
     def test_a_missing_image_says_how_to_build_it(self):
         with self.assertRaises(sb.SandboxError) as caught:
             self.run_ensure([(("image", "inspect"), (1, "", "Error: No such image: x"))])
@@ -346,6 +385,52 @@ class TestEnsure(unittest.TestCase):
 class TestHostSafety(unittest.TestCase):
     """The agent can write its checkout's .git and its home: the host must not run git there
     or write through links it planted."""
+
+    def test_ports_is_a_known_key(self):
+        from swarmly.telegram.config import unknown_keys
+        self.assertEqual(unknown_keys({"sandbox": {"backend": "docker", "ports": ["3000"]}}),
+                         [])
+
+    def test_the_operators_gh_token_does_not_reach_git_in_the_container(self):
+        from swarmly.telegram.channel import AgentChannel
+        seen = {}
+
+        class Box:
+            def git(self, path, *args, timeout=15, env=None):
+                seen.update(env or {})
+                return 0, ""
+
+        fake = mock.Mock()
+        fake.adapter.sandbox = Box()
+        fake.adapter.environment.return_value = {"GIT_AUTHOR_NAME": "Codex"}
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "operator-token"}):
+            AgentChannel._sandbox_git(fake)("/work/repo", "status")
+        self.assertNotIn("GH_TOKEN", seen)
+        self.assertEqual(seen["GIT_AUTHOR_NAME"], "Codex")
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_home_paths_through_a_link_are_not_followed(self):
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as real:
+            Path(real, "projects").mkdir()
+            os.symlink(real, Path(home, ".claude"))
+            box = sb.DockerSandbox(settings(home=home), "Claude", windows=False)
+            path = box.home_path(".claude", "projects")
+            self.assertFalse(path.exists())
+            self.assertNotIn(real, str(path))
+            Path(home, ".codex").mkdir()
+            self.assertEqual(box.home_path(".codex", "sessions"),
+                             Path(home, ".codex", "sessions"))
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_the_active_conversation_file_replaces_a_planted_link(self):
+        from swarmly.telegram.adapters.antigravity import _replace_file
+        with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as outside:
+            victim = Path(outside, "victim")
+            victim.write_text("keep")
+            os.symlink(victim, Path(work, ".active_conversation"))
+            _replace_file(Path(work, ".active_conversation"), "auto")
+            self.assertEqual(victim.read_text(), "keep")
+            self.assertEqual(Path(work, ".active_conversation").read_text(), "auto")
 
     def test_git_sync_runs_through_the_given_runner(self):
         from swarmly.telegram import git_sync

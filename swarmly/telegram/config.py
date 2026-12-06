@@ -212,7 +212,7 @@ KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
     "projects": ("repo", "cwd", "topics", "worktrees", "reply_chars"),
     "security": ("honeytokens", "honeytokens_file"),
     "sandbox": ("backend", "image", "home", "mounts", "env", "docker", "network", "memory",
-                "cpus", "pids_limit", "user"),
+                "cpus", "pids_limit", "ports", "user"),
     "github": ("login", "token_env", "poll_minutes", "mark_read", "tracking_label",
                "backlog_hours"),
     # issue #117: where the pinned dashboard lives -- it rides the heartbeat, so no interval

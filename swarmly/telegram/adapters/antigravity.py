@@ -260,20 +260,41 @@ class AntigravityContextMixin:
         """Antigravity writes each conversation's steps, tool output included, to
         ``~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript*.jsonl``;
         the app keeps the same tree under ``~/.gemini/antigravity``."""
-        gemini = self._gemini_dir()
-        return [gemini / "antigravity-cli" / "brain", gemini / "antigravity" / "brain"]
+        return [self._gemini_path("antigravity-cli", "brain"),
+                self._gemini_path("antigravity", "brain")]
 
     def _known_conversations(self) -> Set[str]:
         """The conversation ids agy has stored, in the sandbox home when there is one."""
         if getattr(self, "sandbox", None) is None:
             return _cli_conversations()
-        return _cli_conversations(self._gemini_dir())
+        found: Set[str] = set()
+        for app in ("antigravity-cli", "antigravity"):
+            folder = self._gemini_path(app, "conversations")
+            try:
+                found.update(entry.name.split(".", 1)[0] for entry in folder.iterdir())
+            except OSError:
+                continue
+        return found
 
     def _gemini_dir(self) -> Path:
         """``~/.gemini`` as this host sees it: the sandbox home's copy when the CLI runs in a
         container (sandbox.backend: docker), else the user's own."""
         sandbox = getattr(self, "sandbox", None)
         return sandbox.home_path(".gemini") if sandbox is not None else Path.home() / ".gemini"
+
+    def _gemini_path(self, *parts: str) -> Path:
+        """A path under ``~/.gemini``. In the sandbox home, a link anywhere on the way is not
+        followed (:meth:`DockerSandbox.home_path`): the agent owns those folders."""
+        sandbox = getattr(self, "sandbox", None)
+        if sandbox is not None:
+            return sandbox.home_path(".gemini", *parts)
+        return Path.home().joinpath(".gemini", *parts)
+
+    def _summary_db(self, path: Path) -> sqlite3.Connection:
+        """Open a conversation summary database: read-only when the agent owns it."""
+        if getattr(self, "sandbox", None) is not None:
+            return sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True)
+        return sqlite3.connect(path)
 
     def use_parallel_limit(self, turns: int) -> None:
         """Tell the adapter how many topics may run at once (`limits.max_parallel_turns`)."""
@@ -302,11 +323,8 @@ class AntigravityContextMixin:
                       + (f" (removed {ACTIVE_CONVERSATION_FILENAME})." if removed else "."))
 
     def _get_summary_dbs(self) -> List[Path]:
-        gemini_dir = self._gemini_dir()
-        return [
-            gemini_dir / "antigravity" / "conversation_summaries.db",
-            gemini_dir / "antigravity-cli" / "conversation_summaries.db",
-        ]
+        return [self._gemini_path("antigravity", "conversation_summaries.db"),
+                self._gemini_path("antigravity-cli", "conversation_summaries.db")]
 
     def resolve_conversation(self) -> Optional[Tuple[str, str]]:
         """Resolve the active conversation ID and title.
@@ -360,7 +378,7 @@ class AntigravityContextMixin:
                 if not sum_db.is_file():
                     continue
                 try:
-                    conn = sqlite3.connect(sum_db)
+                    conn = self._summary_db(sum_db)
                     try:
                         # Filter out subagent sessions (nesting_depth > 0 or parent_conversation_id)
                         # and killed sessions to target the main user session.
@@ -417,7 +435,7 @@ class AntigravityContextMixin:
             if self.settings.cwd:
                 active_file = Path(self.settings.cwd) / ACTIVE_CONVERSATION_FILENAME
                 try:
-                    active_file.write_text("auto", encoding="utf-8")
+                    _replace_file(active_file, "auto")
                 except Exception as exc:
                     return False, f"Failed to update {ACTIVE_CONVERSATION_FILENAME}: {exc}"
             return True, "Switched active context to auto-detection (most recent conversation for this workspace)."
@@ -431,7 +449,7 @@ class AntigravityContextMixin:
         if self.settings.cwd:
             active_file = Path(self.settings.cwd) / ACTIVE_CONVERSATION_FILENAME
             try:
-                active_file.write_text(conv_id, encoding="utf-8")
+                _replace_file(active_file, conv_id)
             except Exception as exc:
                 return False, f"Failed to update {ACTIVE_CONVERSATION_FILENAME}: {exc}"
 
@@ -453,7 +471,7 @@ class AntigravityContextMixin:
             if not sum_db.is_file():
                 continue
             try:
-                conn = sqlite3.connect(sum_db)
+                conn = self._summary_db(sum_db)
                 try:
                     if is_uuid:
                         row = conn.execute(
@@ -562,16 +580,13 @@ class AntigravityContextMixin:
 
     def resolve_conversation_model(self, conv_id: str) -> Optional[str]:
         """Detect the model and reasoning effort configured for a conversation from its trajectory metadata."""
-        gemini_dir = self._gemini_dir()
-        db_paths = [
-            gemini_dir / "antigravity" / "conversations" / f"{conv_id}.db",
-            gemini_dir / "antigravity-cli" / "conversations" / f"{conv_id}.db",
-        ]
+        db_paths = [self._gemini_path("antigravity", "conversations", f"{conv_id}.db"),
+                    self._gemini_path("antigravity-cli", "conversations", f"{conv_id}.db")]
         for db_path in db_paths:
             if not db_path.is_file():
                 continue
             try:
-                conn = sqlite3.connect(db_path)
+                conn = self._summary_db(db_path)
                 try:
                     rows = conn.execute("SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 5").fetchall()
                     for r in rows:
@@ -652,6 +667,15 @@ def sandboxed(settings: AdapterSettings) -> bool:
     Docker sandbox of ``sandbox.backend``, swarmly/telegram/sandbox.py); the ``agy -p``
     fallback of ``antigravity_thread`` keeps it (review P0-5)."""
     return "--sandbox" in _command_words(settings)
+
+
+def _replace_file(path: Path, text: str) -> None:
+    """Write *text* to *path* by renaming a new file over it: a link planted at *path* (the
+    working folder is the agent's to change) is replaced, never written through."""
+    temp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    with open(temp, "x", encoding="utf-8") as handle:
+        handle.write(text)
+    os.replace(temp, path)
 
 
 def _cli_conversations(gemini: Optional[Path] = None) -> Set[str]:
@@ -1381,11 +1405,8 @@ class AntigravityThreadAdapter(AntigravityContextMixin, AgentAdapter):
     # -- delivery probe (issue #59 deliverable 6 + spec amendment 2) ---------------
     def _conversation_db_paths(self, conv_id: str) -> List[Path]:
         """Candidate on-disk paths for a conversation's SQLite store."""
-        gemini_dir = self._gemini_dir()
-        return [
-            gemini_dir / "antigravity" / "conversations" / f"{conv_id}.db",
-            gemini_dir / "antigravity-cli" / "conversations" / f"{conv_id}.db",
-        ]
+        return [self._gemini_path("antigravity", "conversations", f"{conv_id}.db"),
+                self._gemini_path("antigravity-cli", "conversations", f"{conv_id}.db")]
 
     def _open_conversation_db(self, conv_id: str):
         """Open the first existing conversation DB read-only; ``None`` if absent.

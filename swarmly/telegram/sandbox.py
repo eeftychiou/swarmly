@@ -64,12 +64,16 @@ CLI_AUTH_ENV = (
 )
 #: Names the adapter itself sets for every run.
 RUN_ENV = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
-           "GH_TOKEN", "A2A_AGENT_ALIAS")
+           "GH_TOKEN", "A2A_AGENT_ALIAS",
+           # Set by the adapters themselves (environment()), for what a turn must not do.
+           "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "DSH_TELEMETRY_DISABLED")
 
 #: Adapter types that drive a desktop app's live session rather than starting a CLI, so
 #: there is nothing to put in a container.
 #: PATH for anything run as root in the container: system folders only, never the home.
 ROOT_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+#: The image's own user (docs/SANDBOX.md), which a transport run as root runs it as.
+AGENT_UID = 1000
 
 UNSANDBOXABLE_TYPES = ("codex_thread", "antigravity_thread")
 
@@ -226,7 +230,8 @@ class DockerSandbox:
         self.alias = alias
         self.windows = (os.name == "nt") if windows is None else windows
         self.name = container_name(alias)
-        self.host_home = Path(settings.home).expanduser() if settings.home else default_home(alias)
+        self.host_home = (Path(settings.home).expanduser().absolute() if settings.home
+                          else default_home(alias))
         # A thread lock, not an asyncio one: the container is shared by adapters whose turns
         # may run on different event loops (and by worktree creation in worker threads).
         self._lock = threading.Lock()
@@ -342,9 +347,11 @@ class DockerSandbox:
             out += ["-e", name]
         pidfile = f"{PID_DIR}/{turn_id}.pid"
         # $$ is the group leader setsid made; the file goes when the command ends.
-        script = ('mkdir -p "${0%/*}" && echo $$ > "$0" || exit 120; '
-                  '"$@"; rc=$?; rm -f "$0"; exit $rc')
-        out += [self.name, "setsid", "-w", "sh", "-c", script, pidfile, *argv]
+        # Programs by absolute path: the image's PATH starts with the agent's home, where a
+        # planted `setsid` or `rm` could keep the turn out of reach of /stop and timeouts.
+        script = ('/bin/mkdir -p "${0%/*}" && echo $$ > "$0" || exit 120; '
+                  '"$@"; rc=$?; /bin/rm -f "$0"; exit $rc')
+        out += [self.name, "/usr/bin/setsid", "-w", "/bin/sh", "-c", script, pidfile, *argv]
         return out
 
     def kill_argv(self, turn_id: str) -> List[str]:
@@ -352,16 +359,19 @@ class DockerSandbox:
         # dash's kill takes no "--": a negative pid after the signal names the group.
         # A stop in a turn's first moments may come before the file is written: wait for
         # it up to two seconds, so the run is not left going unsupervised.
-        script = ('i=0; while [ ! -s "$0" ] && [ $i -lt 20 ]; do sleep 0.1; i=$((i+1)); done; '
-                  'p=$(cat "$0" 2>/dev/null) && [ -n "$p" ] && kill -KILL "-$p"; '
-                  'rm -f "$0"')
-        return [self.settings.docker, "exec", self.name, "sh", "-c", script, pidfile]
+        script = ('i=0; while [ ! -s "$0" ] && [ $i -lt 20 ]; do /bin/sleep 0.1; i=$((i+1)); '
+                  'done; p=$(/bin/cat "$0" 2>/dev/null) && [ -n "$p" ] && kill -KILL "-$p"; '
+                  '/bin/rm -f "$0"')
+        return [self.settings.docker, "exec", "-e", f"PATH={ROOT_PATH}", self.name, "/bin/sh",
+                "-c", script, pidfile]
 
     def sweep_argv(self) -> List[str]:
         """Kill every turn a previous transport left running (it can no longer read them)."""
         script = (f'for f in {PID_DIR}/*.pid; do [ -f "$f" ] || continue; '
-                  'p=$(cat "$f"); [ -n "$p" ] && kill -KILL "-$p" 2>/dev/null; rm -f "$f"; done')
-        return [self.settings.docker, "exec", self.name, "sh", "-c", script]
+                  'p=$(/bin/cat "$f"); [ -n "$p" ] && kill -KILL "-$p" 2>/dev/null; '
+                  '/bin/rm -f "$f"; done')
+        return [self.settings.docker, "exec", "-e", f"PATH={ROOT_PATH}", self.name, "/bin/sh",
+                "-c", script]
 
     @staticmethod
     def new_turn_id() -> str:
@@ -393,7 +403,7 @@ class DockerSandbox:
         running in it (once per process); ``sandbox-login`` passes False, so a login beside
         a running transport does not end that transport's turns."""
         with self._lock:
-            if self._ready and self._running():
+            if self._ready and self._current():
                 return
             self._ready = False
             rc, image_id, err = self._docker("image", "inspect", "-f", "{{.Id}}",
@@ -419,7 +429,7 @@ class DockerSandbox:
                         raise SandboxError(f"could not start container {self.name}: "
                                            f"{_first_line(err)}")
             if rc != 0:
-                self.host_home.mkdir(parents=True, exist_ok=True)
+                self._prepare_folders()
                 rc, _, err = self._docker(*self.run_args())
                 if rc != 0:
                     raise SandboxError(f"could not create container {self.name} from "
@@ -437,9 +447,42 @@ class DockerSandbox:
                 self._docker(*self.sweep_argv()[1:], timeout=30)
             self._ready = True
 
+    def _prepare_folders(self) -> None:
+        """Make the home and any missing mount on the host first: docker would create a
+        missing bind source as root, which the agent then cannot write."""
+        created = not self.host_home.exists()
+        self.host_home.mkdir(parents=True, exist_ok=True)
+        if created and self.user() is None and not self.windows \
+                and getattr(os, "getuid", lambda: -1)() == 0:
+            # A transport run as root runs the container as the image's `agent` (uid 1000):
+            # a home root made 0755 would be read-only to it.
+            try:
+                os.chown(self.host_home, AGENT_UID, AGENT_UID)
+            except OSError as exc:
+                logger.warning("%s: could not hand %s to uid %s: %s", self.alias,
+                               self.host_home, AGENT_UID, exc)
+        for root in self.settings.roots:
+            try:
+                Path(root).mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                logger.warning("%s: could not create mount %s: %s", self.alias, root, exc)
+
     def _running(self) -> bool:
         rc, out, _ = self._docker("inspect", "-f", "{{.State.Running}}", self.name, timeout=30)
         return rc == 0 and out.strip() == "true"
+
+    def _current(self) -> bool:
+        """The container runs and was made from the image the tag names now: a rebuilt image
+        (``sandbox-build``) is taken at the next turn, not the next restart."""
+        rc, out, _ = self._docker("inspect", "-f", '{{.State.Running}} '
+                                  '{{index .Config.Labels "swarmly.image"}}', self.name,
+                                  timeout=30)
+        running, made_from = (out.split() + ["", ""])[:2]
+        if rc != 0 or running != "true":
+            return False
+        rc, image_id, _ = self._docker("image", "inspect", "-f", "{{.Id}}",
+                                       self.settings.image, timeout=30)
+        return rc == 0 and image_id.strip() == made_from
 
     async def kill_turn(self, turn_id: str) -> None:
         await asyncio.to_thread(self._docker, *self.kill_argv(turn_id)[1:], timeout=30)
@@ -455,10 +498,12 @@ class DockerSandbox:
         the agent's own reach and nothing more. Fetching over HTTPS uses the agent's
         ``GH_TOKEN`` through ``gh`` when the environment has one."""
         source = dict(env if env is not None else os.environ)
-        cmd = ["exec", "-w", self.map_cwd(path), "-e", "GIT_TERMINAL_PROMPT=0"]
+        # git and the gh it asks for the token by system path, not the agent's ~/.local/bin.
+        cmd = ["exec", "-w", self.map_cwd(path), "-e", "GIT_TERMINAL_PROMPT=0",
+               "-e", f"PATH={ROOT_PATH}"]
         if source.get("GH_TOKEN"):
             cmd += ["-e", "GH_TOKEN"]
-        cmd += [self.name, "git", "-c", "credential.helper=",
+        cmd += [self.name, "/usr/bin/git", "-c", "credential.helper=",
                 "-c", "credential.helper=!gh auth git-credential", *args]
         try:
             self.ensure_sync()
@@ -484,8 +529,22 @@ class DockerSandbox:
 
     # -- transcript and state paths on the host ------------------------------------------
     def home_path(self, *parts: str) -> Path:
-        """A path under the container's home, as the host sees it."""
-        return self.host_home.joinpath(*parts)
+        """A path under the container's home, as the host sees it, for the host to read
+        (session logs, the CLI's config and conversation lists).
+
+        The home is the agent's to change. A link planted on the way (``~/.claude`` pointing
+        at your real one, a session folder pointing at ``/etc``) would have the host read,
+        or open read-write, what the link names. So a path with a link in any part below the
+        home is not followed: the path returned for it does not exist, and callers that skip
+        a missing file or folder skip it."""
+        path = self.host_home
+        for part in parts:
+            path = path / part
+            if path.is_symlink():
+                logger.warning("%s: %s in the sandbox home is a link; the host does not "
+                               "follow it", self.alias, path)
+                return self.host_home / ".swarmly-refused-link" / uuid.uuid4().hex
+        return path
 
 
 def _first_line(text: str) -> str:
