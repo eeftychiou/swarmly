@@ -122,7 +122,7 @@ class TestContainer(unittest.TestCase):
         joined = " ".join(args)
         self.assertIn("--cap-drop ALL", joined)
         self.assertIn("no-new-privileges", joined)
-        self.assertIn(f"-v {Path('/srv/codex-home')}:/home/agent", joined)
+        self.assertIn(f"-v {Path('/srv/codex-home').absolute()}:/home/agent", joined)
         self.assertIn("-v /work/repo:/work/repo", joined)
         self.assertNotIn("docker.sock", joined)
         self.assertEqual(args.count("-v"), 2)
@@ -142,7 +142,8 @@ class TestContainer(unittest.TestCase):
             self.assertNotRegex(argv[-2] if argv[-1].endswith(".pid") else argv[-1],
                                 r"(^|[\s;(])(sleep|cat|rm) ")
         seen = []
-        with mock.patch.object(box, "ensure_sync"), mock.patch.object(
+        with mock.patch.object(box, "ensure_sync"), \
+                mock.patch.object(box, "map_cwd", lambda path: "/work/repo"), mock.patch.object(
                 box, "_docker", lambda *a, **k: seen.append(a) or (0, "", "")):
             box.git("/work/repo", "status", env={"GH_TOKEN": "t"})
         self.assertIn("/usr/bin/git", seen[0])
