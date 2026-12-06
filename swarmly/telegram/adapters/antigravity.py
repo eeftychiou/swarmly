@@ -340,7 +340,10 @@ class AntigravityContextMixin:
         query: Optional[str] = None
         if self.settings.cwd:
             active_file = Path(self.settings.cwd) / ACTIVE_CONVERSATION_FILENAME
-            if active_file.is_file():
+            # A sandboxed agent can write its working folder: a link it plants here is not
+            # followed (is_file() alone follows it, and opens a FIFO too).
+            linked = getattr(self, "sandbox", None) is not None and active_file.is_symlink()
+            if active_file.is_file() and not linked:
                 try:
                     content = active_file.read_text(encoding="utf-8").strip().lstrip("\ufeff").strip()
                     if content.lower() == "auto":

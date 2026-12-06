@@ -423,6 +423,16 @@ class TestHostSafety(unittest.TestCase):
                              Path(home, ".codex", "sessions"))
 
     @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
+    def test_a_home_file_is_not_written_through_a_link_higher_up(self):
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as outside:
+            os.symlink(outside, Path(home, ".dsh"))
+            box = sb.DockerSandbox(settings(home=home), "DeepSeek", windows=False)
+            box.write_home_file(".dsh/swarmly", "rules.md", "x")
+            self.assertEqual(os.listdir(outside), [])
+            self.assertTrue(Path(home, ".dsh", "swarmly", "rules.md").is_file())
+            self.assertFalse(Path(home, ".dsh").is_symlink())
+
+    @unittest.skipIf(os.name == "nt", "symlinks need privileges on Windows")
     def test_the_active_conversation_file_replaces_a_planted_link(self):
         from swarmly.telegram.adapters.antigravity import _replace_file
         with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as outside:

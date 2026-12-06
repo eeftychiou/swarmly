@@ -107,6 +107,27 @@ class RepoCITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.adapter.received, [])
         self.assertEqual(outcome.delivered_topics, [])
 
+    async def test_a_topic_linked_after_the_run_still_gets_its_wake(self):
+        """Skipping an unlinked PR records nothing, so linking it later wakes for that head
+        (and an agent's own per-PR watch on the same key is not spent by the skip)."""
+        make = self.watcher([[checks(530, "9274852", "pending")],
+                             [checks(530, "9274852", "success")],
+                             [checks(530, "9274852", "success")]])
+        state = {"linked": False}
+
+        def maybe_linked():
+            watcher = make()
+            watcher.channel.topic_for_text.return_value = (
+                (GROUP, 9400) if state["linked"] else None)
+            return watcher
+
+        await self.poll(maybe_linked)
+        await self.poll(maybe_linked)
+        self.assertEqual(self.adapter.received, [])
+        state["linked"] = True
+        await self.poll(maybe_linked)
+        self.assertEqual(len(self.adapter.received), 1)
+
     async def test_it_can_be_turned_off(self):
         make = self.watcher([[checks(230, "474778a", "pending")],
                              [checks(230, "474778a", "success")]], watch_repo_ci=False)

@@ -467,10 +467,6 @@ class DockerSandbox:
             except OSError as exc:
                 logger.warning("%s: could not create mount %s: %s", self.alias, root, exc)
 
-    def _running(self) -> bool:
-        rc, out, _ = self._docker("inspect", "-f", "{{.State.Running}}", self.name, timeout=30)
-        return rc == 0 and out.strip() == "true"
-
     def _current(self) -> bool:
         """The container runs and was made from the image the tag names now: a rebuilt image
         (``sandbox-build``) is taken at the next turn, not the next restart."""
@@ -497,7 +493,10 @@ class DockerSandbox:
         (hooks, fsmonitor, filters, credential helpers). Inside the container it runs with
         the agent's own reach and nothing more. Fetching over HTTPS uses the agent's
         ``GH_TOKEN`` through ``gh`` when the environment has one."""
-        source = dict(env if env is not None else os.environ)
+        # Without an explicit environment, the transport's own minus its GH_TOKEN: only the
+        # agent's token (passed in env by the channel) may reach the container.
+        source = dict(env) if env is not None else \
+            {k: v for k, v in os.environ.items() if k != "GH_TOKEN"}
         # git and the gh it asks for the token by system path, not the agent's ~/.local/bin.
         cmd = ["exec", "-w", self.map_cwd(path), "-e", "GIT_TERMINAL_PROMPT=0",
                "-e", f"PATH={ROOT_PATH}"]
@@ -516,10 +515,12 @@ class DockerSandbox:
         """Write ``text`` to ``<home>/<folder>/<name>`` from the host and return the path the
         container sees it at. The home is the agent's to change, so a link it planted where
         the folder or file should be is removed first rather than written through."""
-        directory = self.host_home / folder
-        if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
-            directory.unlink()                                # a planted link or file
-        directory.mkdir(parents=True, exist_ok=True)
+        directory = self.host_home
+        for part in Path(folder).parts:                       # every level, not the last
+            directory = directory / part
+            if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+                directory.unlink()                            # a planted link or file
+            directory.mkdir(exist_ok=True)
         target = directory / name
         temp = directory / f".{name}.{uuid.uuid4().hex}.tmp"
         with open(temp, "x", encoding="utf-8") as handle:     # "x": never an existing link
