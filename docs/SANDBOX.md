@@ -98,7 +98,7 @@ The image is set up for the work an agent does in a repository:
 | Python | `python`, `pip`, `venv`. `pip install` outside a venv installs into the home folder (`~/.local`). |
 | Node | `node`, `npm`, `npx`. `npm install -g` installs into `~/.npm-global`, which is on `PATH`. |
 | Builds | `gcc`, `g++`, `make` and `pkg-config` for native npm and pip packages, plus `jq`, `rg`, `curl`, `wget`, `zip`, `unzip`, `xz`. |
-| Servers | A server started in a turn is reachable inside the box (`curl localhost:3000`). To open it from this machine, list its port in `sandbox.ports`. |
+| Servers | A server started in a turn is reachable inside the box (`curl localhost:3000`). To open it from this machine, list its port in `sandbox.ports` and have the server listen on `0.0.0.0` (a server bound to `127.0.0.1` inside the box is not reachable through the published port). |
 | Your user | Your uid is named `agent` inside, so `ssh`, `whoami` and tools that look up the user work. |
 
 There is no `sudo` or `apt-get install` in a turn. Add the system packages a project needs
@@ -141,7 +141,11 @@ The agent can write its checkout, `.git` included, and its home. Git hooks and c
 checkout run whoever runs git there, so for a sandboxed agent the transport runs git sync
 before each turn and topic-worktree creation inside the container too, through `docker exec`.
 Topic worktrees are made at `.swarmly-worktrees/<topic>` inside the project checkout, so
-their paths are the same inside and outside. Files the transport writes into the sandbox home
+their paths are the same inside and outside. What the host reads from the sandbox home (session logs, the CLI's config, Antigravity's
+conversation lists) it reads without following a link the agent planted, and Antigravity's
+databases are opened read-only. Programs the transport runs in the container (the turn
+wrapper, `/stop`, git sync) are named by absolute path, because the image's `PATH` starts
+with folders in the agent's home. Files the transport writes into the sandbox home
 (the Claude rules file) replace a planted link rather than follow it. A sandboxed agent keeps
 its session list in its own file, so turning the sandbox on or off does not resume a session
 the other side cannot see.

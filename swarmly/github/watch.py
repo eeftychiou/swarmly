@@ -1233,21 +1233,36 @@ class GitHubWatcher:
             before = self.ci_state.reported_result(key)
             if before == revision:
                 continue
-            self.ci_state.mark_reported(key, revision)
-            changed = True
-            outcome.ci_watched += 1
             if checks.state == "pending" or before != f"{checks.head_sha}:pending":
+                self.ci_state.mark_reported(key, revision)
+                changed = True
+                outcome.ci_watched += 1
                 continue                                  # in flight, or never seen running
             where = default
             finder = getattr(self.channel, "topic_for_text", None)
             if callable(finder):
+                hit = None
                 try:
                     hit = finder(f"#{checks.number}")
-                    if isinstance(hit, tuple) and len(hit) == 2:
-                        where = (int(hit[0]), hit[1])
-                except Exception:                         # noqa: BLE001 - keep the default
+                except Exception:                         # noqa: BLE001 - treat as unlinked
                     logger.debug("repo CI: no topic lookup for #%s", checks.number,
                                  exc_info=True)
+                if not (isinstance(hit, tuple) and len(hit) == 2):
+                    # No work topic is linked to this PR, so it is not the swarm's work: a
+                    # PR the admin or another tool pushed to the same repo. Waking the
+                    # coordinator on it started an unasked review round (live, 5 Dec:
+                    # #525, the admin's own PR, was dispatched to Codex and Antigravity
+                    # from a closed test topic, and every new head woke it again).
+                    # Nothing is recorded: the run stays "seen running", so a topic linked
+                    # later still gets this head's wake, and an agent's own per-PR watch
+                    # (the same key) is left as it was.
+                    logger.debug("repo CI: %s#%s finished but no topic is linked to it; "
+                                 "not waking the coordinator", repo, checks.number)
+                    continue
+                where = (int(hit[0]), hit[1])
+            self.ci_state.mark_reported(key, revision)
+            changed = True
+            outcome.ci_watched += 1
             self.ci_state.drop(key)                       # one wake: the per-PR watch is spent
             wakes.append(({"repo": repo, "number": checks.number, "chat_id": where[0],
                            "thread_id": where[1], "project": project.key}, checks))

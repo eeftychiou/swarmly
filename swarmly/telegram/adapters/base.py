@@ -780,10 +780,16 @@ class SubprocessAdapter(AgentAdapter):
             raise ValueError(f"adapter '{self.settings.type}' produced an empty command")
         out: List[str] = []
         substituted = False
+        # Windows splitting keeps a quoted argument's quotes ('"gpt 5"'). CreateProcess takes
+        # them off again, but a sandboxed turn goes to a Linux container through docker exec,
+        # which would hand the CLI the quotes as part of the value.
+        unquote = os.name == "nt" and getattr(self, "sandbox", None) is not None
         for token in argv:
             if "{prompt}" in token:
                 out.append(token.replace("{prompt}", prompt))
                 substituted = True
+            elif unquote and len(token) >= 2 and token[0] == token[-1] and token[0] in "'\"":
+                out.append(token[1:-1])
             else:
                 out.append(token)
         if not substituted:

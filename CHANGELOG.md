@@ -25,6 +25,23 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **Sandbox hardening from the Antigravity (Hydrogen) review.** Git sync in the container
+  no longer receives the operator's `GH_TOKEN`, only the agent's own. The turn wrapper,
+  `/stop`, the leftover-turn sweep and git sync run programs by absolute path, so nothing
+  the agent puts in `~/.local/bin` can dodge a stop. The host no longer follows links the
+  agent plants in its sandbox home when it reads session logs, the CLI's config or
+  Antigravity's conversation lists, and opens those databases read-only; the
+  `.active_conversation` file replaces a planted link instead of writing through it. A
+  rebuilt image is taken at the next turn, not the next restart. `sandbox.ports` is a known
+  key (it warned "unknown key"). A transport run as root hands the new home to the image's
+  user, and a missing mount is created by the host user rather than as root by docker.
+  `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS` reaches a sandboxed Claude Code turn. On Windows, a
+  quoted argument in `adapter.command` reaches the container without its quotes.
+- **The coordinator no longer dispatches PRs the swarm never took on.** The repo-wide CI watch
+  woke it when any open PR's checks finished, so a PR the admin pushed to the same repository
+  from elsewhere was handed to the reviewer and QA tester, from whatever topic the
+  coordinator had opened last (even a closed one), and every new head woke it again. It now
+  wakes only for a PR a work topic is linked to. Found in the 0.15.0 live test.
 - **A removed or moved bot leaves no decoys behind.** Bots sharing the token store kept each
   other's decoys forever, including those of a bot that was removed or had moved its working
   folder or sandbox home. A per-bot decoy now records the config that planted it: that bot's

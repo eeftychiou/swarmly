@@ -10613,9 +10613,13 @@ class AgentChannel:
         if sandbox is None:
             return None
         env = self.adapter.environment()
+        # The docker client needs the transport's environment, but GH_TOKEN goes into the
+        # container only as the agent's own (environment() sets it from github.token_env):
+        # the operator's token must not reach git in a checkout the agent controls.
+        client = {k: v for k, v in os.environ.items() if k != "GH_TOKEN"}
 
         def git(path: str, *args: str, timeout: float = 15) -> Tuple[int, str]:
-            return sandbox.git(path, *args, timeout=timeout, env={**os.environ, **env})
+            return sandbox.git(path, *args, timeout=timeout, env={**client, **env})
         return git
 
     async def _take_turn(self, lock: asyncio.Lock) -> None:

@@ -52,6 +52,16 @@ class _Scripted(EchoAdapter):
         return AdapterReply(text=self.text)
 
 
+class _DecideOnly(_Scripted):
+    """Answers the role-deciding turn with the fixed text, and any other turn with prose."""
+
+    async def respond(self, message):
+        self.prompts.append(message.text)
+        if "A new agent joined the swarm:" in (message.text or ""):
+            return AdapterReply(text=self.text)
+        return AdapterReply(text="ok")
+
+
 def admins(*ids):
     """A lookup in which these user ids are bot administrators of the group."""
     names = {}
@@ -645,7 +655,11 @@ class TrustTests(unittest.TestCase):
 
     def test_the_deciding_turn_only_assigns_the_newcomer(self):
         with tempfile.TemporaryDirectory() as folder:
-            channel = self.coordinator(folder, adapter=_Scripted(
+            # The ROLE lines answer the deciding turn only. Any other coordinator turn may
+            # switch a peer's role on purpose (apply_role_lines), so a scripted answer
+            # repeated into any later turn (suspected in the Windows CI failures on main)
+            # would test that path instead of this one.
+            channel = self.coordinator(folder, adapter=_DecideOnly(
                 "ROLE: @codex_x_bot researcher\nROLE: @newbie_x_bot coordinator"))
             with_admins(channel, newbie_x_bot=500)
 
