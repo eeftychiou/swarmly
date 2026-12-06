@@ -49,7 +49,7 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--alias", default="Hermes",
                       help="the name the swarm calls this agent (default Hermes)")
     init.add_argument("--adapter", default="hermes",
-                      help="agent CLI to drive: hermes, codex, claude, antigravity, reasonix, "
+                      help="agent CLI to drive: hermes, codex, claude, antigravity, dsh, reasonix, "
                            "their *_thread variants, echo or custom (default hermes)")
     init.add_argument("--bus-repo", type=Path,
                       help="the git checkout whose .agents/inbox/ is this project's bus")
@@ -242,7 +242,7 @@ def build_parser() -> argparse.ArgumentParser:
 # this in step with the command-template registry: ``test_cli_adapter_types_cover...``
 # fails when a CLI-backed template type is added and left out.
 _CLI_ADAPTER_TYPES = ("codex", "codex_thread", "claude", "claude_thread", "hermes",
-                      "antigravity", "antigravity_thread", "reasonix")
+                      "antigravity", "antigravity_thread", "reasonix", "dsh")
 
 
 def _missing_program(command: str, cwd: Optional[str] = None) -> Optional[str]:

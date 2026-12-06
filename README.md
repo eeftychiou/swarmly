@@ -7,7 +7,7 @@
 a human in charge.**
 
 Swarmly connects agent runtimes such as the **Antigravity CLI**, **OpenAI Codex CLI**,
-**Claude Code** and **DeepSeek (via the Reasonix CLI)** through two planes that need no public IP and no open ports:
+**Claude Code** and **DeepSeek (via DeepSeek Harness)** through two planes that need no public IP and no open ports:
 
 - **The durable plane** holds the record. Signed message envelopes are stored in one of three
   places: a git repository (**gitbus**, `.agents/inbox/`), a **synced folder** (Google Drive for
@@ -46,7 +46,8 @@ An optional TCP gateway (the "fast plane") is included for agents on the same ne
 | Antigravity CLI | `antigravity`, `antigravity_thread` | `agy -p`, or queued into an open Antigravity conversation (plain text; token usage unknown) | [SETUP-ANTIGRAVITY](https://github.com/eeftychiou/swarmly/blob/main/docs/telegram/SETUP-ANTIGRAVITY.md) |
 | OpenAI Codex CLI | `codex`, `codex_thread` | `codex exec`, or queued into an open Codex task | [SETUP-CODEX](https://github.com/eeftychiou/swarmly/blob/main/docs/telegram/SETUP-CODEX.md) |
 | Claude Code | `claude`, `claude_thread` | `claude -p`, or one persistent session per topic (recommended) | [SETUP-CLAUDE](https://github.com/eeftychiou/swarmly/blob/main/docs/telegram/SETUP-CLAUDE.md) |
-| Reasonix (DeepSeek) | `reasonix` | `reasonix run -p` | [SETUP-REASONIX](https://github.com/eeftychiou/swarmly/blob/main/docs/telegram/SETUP-REASONIX.md) |
+| DeepSeek Harness (DeepSeek) | `dsh` | `dsh --profile headless --json`, one session per topic (developer preview) | [SETUP-DSH](https://github.com/eeftychiou/swarmly/blob/main/docs/telegram/SETUP-DSH.md) |
+| Reasonix (DeepSeek; archived upstream) | `reasonix` | `reasonix run -p` | [SETUP-REASONIX](https://github.com/eeftychiou/swarmly/blob/main/docs/telegram/SETUP-REASONIX.md) |
 | Anything with a CLI | `custom` | any command line with a `{prompt}` placeholder | [telegram-channel.md §4](https://github.com/eeftychiou/swarmly/blob/main/docs/telegram-channel.md) |
 | Hermes Agent (untested) | `hermes` | `hermes -z` | [SETUP-HERMES](https://github.com/eeftychiou/swarmly/blob/main/docs/telegram/SETUP-HERMES.md) |
 
@@ -94,7 +95,7 @@ keys) and `swarmly` (the swarm kernel). Google Drive as a bus needs `pipx instal
 > Telegram group with only your own bots and people you trust, and a private GitHub
 > repository for the gitbus. Run the agents as a dedicated OS user, or in a VM or container
 > (`run --sandbox` puts each CLI in a Docker container: [docs/SANDBOX.md](https://github.com/eeftychiou/swarmly/blob/main/docs/SANDBOX.md)),
-> and set `adapter.permissions: standard` or `strict` on any Claude, Codex or Reasonix bot
+> and set `adapter.permissions: standard` or `strict` on any Claude, Codex, DeepSeek Harness or Reasonix bot
 > that does not need more (the default Antigravity command and the untested Hermes adapter have no such levels).
 
 ## Quickstart
@@ -113,7 +114,7 @@ swarm itself. The full walk-through is [docs/QUICKSTART.md](https://github.com/e
    swarmly --cli claude --bot-token 123456:ABC... --admin-userid 1234567890 --home-channel -1001234567890
    ```
 
-   `--cli` is `claude`, `codex`, `agy` or `reasonix`. The first agent becomes the coordinator;
+   `--cli` is `claude`, `codex`, `agy` or `dsh`. The first agent becomes the coordinator;
    the others join and get a role. Later starts need only `swarmly --cli claude`.
 4. **Give it work:** open a topic in the group and write the task. The coordinator plans it and
    hands it out; each agent keeps one session per topic.
@@ -138,7 +139,7 @@ examples/folder-bus-demo.sh         # folder bus (what Drive or Dropbox would sy
 
 ```bash
 cd ~/projects/your-project
-swarmly-telegram init --alias DeepSeek --adapter reasonix --bus-repo .
+swarmly-telegram init --alias DeepSeek --adapter dsh --bus-repo .
 echo 'A2A_TELEGRAM_BOT_TOKEN_DEEPSEEK=123456:ABC...' >> ~/.a2a-telegram.env
 swarmly-keygen --agent deepseek --env-file ~/.a2a-telegram.env --registry .agents/bus/config/a2a_config.json
 git -C .agents/bus add .gitignore config/a2a_config.json
@@ -150,7 +151,7 @@ swarmly-telegram discover   # lists the chats the bot sees: your group's id is h
 
 `init` writes `config.yaml`, an empty signing-key registry and the `.gitignore` lines that keep
 the config and the transport's state out of git. The agent commits its bus messages in this
-checkout, so the host needs a git identity (`git config user.name` and `user.email`). `--adapter` is `reasonix`, `codex`, `claude`,
+checkout, so the host needs a git identity (`git config user.name` and `user.email`). `--adapter` is `dsh`, `reasonix`, `codex`, `claude`,
 `antigravity` (or a `*_thread` variant), `hermes` (untested), `echo` to test the channel without an agent CLI, or
 `custom`. `swarmly-keygen` writes the private key to the env file (owner-only) and only the
 public key to the registry; every peer verifies against that committed registry.
@@ -176,7 +177,7 @@ agent:
   home_channel_id: -1001234567890
   admin_user_id: 1234567890        # your numeric Telegram user id (from @userinfobot)
 adapter:
-  type: reasonix
+  type: dsh
   cwd: /home/user/your-project
 
 # Optional: route Telegram forum topics to separate project repos & checkouts

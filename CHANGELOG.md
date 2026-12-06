@@ -22,6 +22,19 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- **DeepSeek Harness** (`adapter.type: dsh`, `swarmly --cli dsh`;
+  [docs/telegram/SETUP-DSH.md](docs/telegram/SETUP-DSH.md)). DeepSeek's own open-source agent
+  replaces Reasonix, which was archived upstream on 2026-11-12. Each message runs
+  `dsh --profile headless --json`, and each topic keeps its own dsh session (`--session-id`).
+  dsh has no `--model` flag, so the model and reasoning effort go into a profile patch the
+  adapter passes with `--patch`. The same patch writes the bot's session logs uncompressed to
+  `~/.dsh/swarmly-sessions`, so the honeytoken transcript scan can read them, and turns off
+  dsh's extra session-title model call. Checked against `@deepseek-ai/dsh` 0.2.2-rc.5, a
+  developer preview. The sandbox image includes it by default (`--build-arg INSTALL_DSH=0`
+  leaves it out; pinned by `DSH_VERSION`), and `sandbox-login` saves the DeepSeek API key in the sandbox home.
+  dsh needs Node.js 24.9 or later (22.18 also runs it): on an older Node it prints nothing,
+  and the adapter's error now says to check `node --version`. The `reasonix` adapter keeps
+  working.
 - **Model replies are marked, and cannot pass for the transport.** Every post a model wrote
   goes out as `[Alias] 💬 …`. The transport's own alerts, freezes, resumes and notices carry
   no 💬. Peers strip the mark when they read a post, and never treat marked text as a

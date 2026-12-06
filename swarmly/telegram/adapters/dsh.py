@@ -1,0 +1,266 @@
+"""
+Adapter for **DeepSeek Harness** (``dsh``), DeepSeek's own open-source agent
+(github.com/deepseek-ai/deepseek-harness, npm ``@deepseek-ai/dsh``). It replaces Reasonix,
+which was archived upstream on 2026-11-12.
+
+Verified surface (``@deepseek-ai/dsh`` 0.2.2-rc.5, a developer preview, 2026-12-05):
+
+* ``dsh --profile headless [options] [task...]`` answers one task and exits: the answer on
+  stdout, diagnostics on stderr. ``-`` (or no task, with stdin not a terminal) reads the task
+  from stdin. Exit 0 only when the turn completed.
+* ``--json`` prints newline-delimited events instead: ``session`` (with ``sessionId``)
+  first, then ``status`` / ``text`` / ``thinking`` / ``tool_call`` / ``tool_result``, and a
+  closing ``final`` with ``sessionId``, ``reason`` (``{"kind": "completed"}`` on success)
+  and the lossless ``text`` of the answer. ``status`` events with ``phase: step_end`` carry
+  that step's ``usage``.
+* ``--session-id <id>`` resumes a saved session; an unknown id fails before anything runs
+  (``session "<id>" does not exist; omit --session-id to start a new Session``).
+* ``--permission-mode read-only|workspace-write|danger-full-access`` selects a preset and
+  ``--approval-policy ask|never`` follows it. Headless has no way to answer an approval, so
+  the default command always passes ``never``: whatever needs approval is refused.
+* There is no ``--model`` flag. The launcher's ``--patch <file>`` overlays profile rows, so
+  the adapter writes one with the ``agent-default-model`` row (provider ``deepseek-official``,
+  the model, and ``reasoningEffort`` off|low|high|max) and passes it.
+* The API key comes from ``DEEPSEEK_API_KEY``, then ``<cwd>/.env``, then ``$DSH_HOME/.env``
+  (``~/.dsh``). Headless ignores keys saved by the GUI.
+* Sessions are written to ``$DSH_HOME/sessions/<cwd slug>/<id>/session.v4.jsonl.zstd``:
+  Zstandard by default, which a byte scan cannot read. The same patch therefore points
+  the JSONL store at ``$DSH_HOME/swarmly-sessions`` with ``compression: none``: a separate
+  root, because one root holds one encoding. The honeytoken transcript scan reads it.
+
+The patch also turns off the extra model call dsh makes to title a new session.
+
+Each discussion keeps its own dsh session, exactly as with Reasonix: the first turn's
+``session`` event gives the id, later turns there add ``--session-id``. Default command::
+
+    dsh --profile headless --json {model} {effort} {permissions} -- {prompt}
+
+``{model}`` and ``{effort}`` render as ``--model``/``--effort`` like every other CLI; this
+adapter takes them off the command line and puts them in the patch instead.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import re
+import shlex
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from swarmly.telegram.adapters.base import (
+    AdapterReply,
+    SubprocessAdapter,
+    usage_tokens,
+)
+from swarmly.telegram.adapters.reasonix import ReasonixAdapter
+
+logger = logging.getLogger(__name__)
+
+#: The provider route DeepSeek's API key reaches (dsh-agent-default-model's default).
+PROVIDER = "deepseek-official"
+#: The model dsh runs when none is chosen, and the ones its bundled catalog lists.
+DEFAULT_MODEL = "deepseek-flash"
+KNOWN_MODELS = ("deepseek-flash", "deepseek-v4-pro")
+#: Where the plain-text session logs go, under the dsh home.
+SESSION_ROOT = "swarmly-sessions"
+#: Swarmly's effort levels on dsh's (off | low | high | max): dsh has no medium or xhigh.
+EFFORTS = {"low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max"}
+
+_PATCH_NAME = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def dsh_home(env: Dict[str, str]) -> Path:
+    """``$DSH_HOME``, else ``~/.dsh`` (dsh-home-paths)."""
+    return Path(env.get("DSH_HOME") or "~/.dsh").expanduser()
+
+
+def patch_text(model: Optional[str], effort: Optional[str]) -> str:
+    """The ``--patch`` overlay for one run: plain-text sessions, no titling call, and the
+    model and effort when chosen. Each row's config replaces the row's whole config, so the
+    store's root is given again."""
+    lines = [
+        "# Written by swarmly for its DeepSeek Harness bot; rewritten on every turn.",
+        "- id: session-persistence-jsonl",
+        "  config:",
+        f"    root: !!js dshHomePath('{SESSION_ROOT}')",
+        "    compression: none",
+        "- id: session-title-llm",
+        "  disabled: true",
+    ]
+    if model or effort:
+        lines += ["- id: agent-default-model", "  config:",
+                  f"    provider: {PROVIDER}",
+                  f"    model: {json.dumps(model or DEFAULT_MODEL)}"]
+        if effort:
+            lines.append(f"    reasoningEffort: {effort}")
+    return "\n".join(lines) + "\n"
+
+
+def parse_events(out: str) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Every JSON event in ``--json`` output, and the ``final`` one (or None)."""
+    events: List[Dict[str, Any]] = []
+    final: Optional[Dict[str, Any]] = None
+    for line in (out or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and isinstance(event.get("type"), str):
+            events.append(event)
+            if event["type"] == "final":
+                final = event
+    return events, final
+
+
+def _reason_text(reason: Any) -> str:
+    if not isinstance(reason, dict):
+        return "the run ended without a result"
+    error = reason.get("error")
+    if isinstance(error, dict):
+        code, message = error.get("code"), error.get("message")
+        return ": ".join(str(part) for part in (code, message) if part) or str(reason.get("kind"))
+    return str(reason.get("kind") or "unknown")
+
+
+class DshAdapter(ReasonixAdapter):
+    """Drive DeepSeek Harness headless, one process per message, resuming the topic's
+    session. The session bookkeeping (resume, hand-over, lost sessions) is Reasonix's."""
+
+    TYPE = "dsh"
+    SESSIONS_STATE = "dsh-sessions"
+    RUNTIME = "DeepSeek Harness"
+    LOST_SESSION = "omit --session-id to start a new Session"
+    #: ``dsh --profile headless`` reads the task from stdin when argv carries none.
+    STDIN_PROMPT = True
+    #: dsh's launcher runs only where Node sets ``import.meta.main`` (22.18 and later; dsh
+    #: declares 24.9): on an older Node it exits 0 having printed nothing (live, Node 22.16).
+    EMPTY_OUTPUT_HINT = ("dsh prints nothing on a Node.js older than 22.18 (it asks for "
+                         "24.9 or later): check `node --version`")
+
+    # -- where things live ------------------------------------------------------------
+    def _env(self) -> Dict[str, str]:
+        return {**os.environ, **self.settings.extra_env}
+
+    def transcript_roots(self) -> List[Path]:
+        """``<dsh home>/swarmly-sessions``: the plain-text JSONL logs the patch asks for.
+        The default ``sessions`` store is Zstandard and cannot be scanned, but a run that
+        wrote there was not started by this adapter."""
+        if self.sandbox is not None:
+            return [self.sandbox.home_path(".dsh", SESSION_ROOT)]
+        return [dsh_home(self._env()) / SESSION_ROOT]
+
+    def environment(self, base: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+        env = super().environment(base)
+        # dsh sends session telemetry to DeepSeek when feedback is given; a bot never
+        # gives any, and the owner can still turn it on with extra_env.
+        env.setdefault("DSH_TELEMETRY_DISABLED", "1")
+        return env
+
+    def _write_patch(self, model: Optional[str], effort: Optional[str]) -> str:
+        """Write this run's overlay and return the path the CLI sees it at."""
+        text = patch_text(model, effort)
+        digest = hashlib.sha256(text.encode()).hexdigest()[:12]
+        name = f"{_PATCH_NAME.sub('_', self.alias)[:40] or 'bot'}-{digest}.yml"
+        if self.sandbox is not None:
+            return self.sandbox.write_home_file(".dsh/swarmly", name, text)
+        folder = dsh_home(self._env()) / "swarmly"
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / name
+        if not (target.is_file() and not target.is_symlink()
+                and target.read_text(encoding="utf-8") == text):
+            temp = folder / f".{name}.{uuid.uuid4().hex}.tmp"
+            with open(temp, "x", encoding="utf-8") as handle:
+                handle.write(text)
+            os.replace(temp, target)
+        return str(target)
+
+    # -- command line -----------------------------------------------------------------
+    def _is_headless(self, argv: List[str]) -> bool:
+        return (bool(argv) and Path(argv[0].strip("'\"")).stem.lower() == "dsh"
+                and "--profile" in argv and argv.index("--profile") + 1 < len(argv)
+                and argv[argv.index("--profile") + 1] == "headless")
+
+    def _sessions_supported(self) -> bool:
+        """Only the headless profile can be resumed (not a custom wrapper)."""
+        template = shlex.split(self.settings.command_template(), posix=(os.name != "nt"))
+        return self._is_headless(template) and "--session-id" not in template
+
+    def build_argv(self, prompt: str) -> List[str]:
+        argv = SubprocessAdapter.build_argv(self, prompt)
+        if not self._is_headless(argv):
+            return argv
+        at = argv.index("--") if "--" in argv else len(argv) - 1
+        head, tail = argv[:at], argv[at:]
+        model = effort = None
+        for flag in ("--model", "--effort"):
+            while flag in head:
+                index = head.index(flag)
+                value = head[index + 1] if index + 1 < len(head) else None
+                del head[index:index + 2]
+                if flag == "--model":
+                    model = value
+                else:
+                    effort = EFFORTS.get(str(value or "").lower())
+        profile = head.index("--profile") + 2
+        head[profile:profile] = ["--patch", self._write_patch(model, effort)]
+        session = self._turn_session.get()
+        if session is not None and "--json" not in head:
+            head.append("--json")
+        if session:
+            head += ["--session-id", session]
+        return head + tail
+
+    # -- output -----------------------------------------------------------------------
+    def failure_summary(self, out: str, err: str, returncode: int) -> str:
+        for line in f"{err}\n{out}".splitlines():
+            if self.LOST_SESSION in line:
+                return line.strip()[:200]
+        events, final = parse_events(out)
+        if final is not None and final.get("reason"):
+            return _reason_text(final.get("reason"))[:200]
+        for event in reversed(events):
+            if event.get("type") == "error" and event.get("message"):
+                return str(event["message"])[:200]
+        return SubprocessAdapter.failure_summary(self, out, err, returncode)
+
+    def parse_output(self, out: str, duration: float) -> AdapterReply:
+        events, final = parse_events(out)
+        if not events:
+            return AdapterReply(text=self.trim(out.strip()), duration_seconds=duration) \
+                if out.strip() else AdapterReply(ok=False, duration_seconds=duration,
+                                                 error=f"{self.alias} produced an empty result")
+        if final is None:
+            return AdapterReply(ok=False, duration_seconds=duration,
+                                error=f"{self.alias} streamed no result (the run ended before "
+                                      "its final event)")
+        meta: Dict[str, Any] = {}
+        session = final.get("sessionId") or next(
+            (e.get("sessionId") for e in events if e.get("type") == "session"), None)
+        if session:
+            meta["session_id"] = str(session)
+        totals: Dict[str, int] = {}
+        steps = 0
+        for event in events:
+            if event.get("type") == "status" and event.get("phase") == "step_end":
+                steps += 1
+                for key, value in usage_tokens(event).items():
+                    totals[key] = totals.get(key, 0) + value
+        meta.update(totals)
+        if steps:
+            meta["num_turns"] = steps
+        reason = final.get("reason")
+        if not (isinstance(reason, dict) and reason.get("kind") == "completed"):
+            return AdapterReply(ok=False, duration_seconds=duration, meta=meta,
+                                error=f"{self.alias} failed: {_reason_text(reason)}")
+        text = str(final.get("text") or "").strip()
+        if not text:
+            return AdapterReply(ok=False, error=f"{self.alias} produced an empty result",
+                                duration_seconds=duration, meta=meta)
+        return AdapterReply(text=self.trim(text), duration_seconds=duration, meta=meta)

@@ -755,6 +755,8 @@ class SubprocessAdapter(AgentAdapter):
 
     #: Whether this CLI reads the prompt from stdin when argv carries none (``claude -p``).
     STDIN_PROMPT = False
+    #: Added to the error when a run exits 0 and prints nothing: what usually causes that.
+    EMPTY_OUTPUT_HINT = ""
 
     def prompt_off_argv(self, argv: List[str], prompt: str) -> Tuple[List[str], Optional[str]]:
         """``(argv, stdin_text)``: the prompt moves to stdin when it would make the command
@@ -1012,6 +1014,8 @@ class SubprocessAdapter(AgentAdapter):
                 detail = f"empty stdout; stderr: {last_err}"
             else:
                 detail = "empty stdout and stderr"
+            if self.EMPTY_OUTPUT_HINT:
+                detail = f"{detail}; {self.EMPTY_OUTPUT_HINT}"
             return AdapterReply(
                 ok=False,
                 error=f"{self.alias} produced no output ({detail}, returncode: {returncode}, duration: {duration:.1f}s)",
