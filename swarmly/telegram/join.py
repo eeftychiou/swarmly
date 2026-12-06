@@ -154,13 +154,33 @@ def render_config(username: str, alias: str, adapter: str, home_channel: int, ad
 
 def with_honeytokens(text: str) -> str:
     """*text* with ``security.honeytokens: true``. A config that already says anything about
-    ``security.honeytokens`` is left as the maintainer wrote it, even ``false``."""
-    if re.search(r"(?m)^security:\s*$", text):
-        if re.search(r"(?m)^  honeytokens:", text):
-            return text
-        return re.sub(r"(?m)^security:\s*$", "security:\n  honeytokens: true", text, count=1)
-    return text.rstrip("\n") + ("\n\n# Decoy secrets: a turn that reads one stops the bot "
-                                "(docs/HONEYTOKENS.md).\nsecurity:\n  honeytokens: true\n")
+    ``security.honeytokens`` is left as the maintainer wrote it, even ``false``; so is a
+    ``security:`` written in a form this line edit cannot extend safely (an inline mapping),
+    with a warning saying what to add by hand."""
+    lines = text.split("\n")
+    head = next((i for i, line in enumerate(lines) if re.match(r"security:(\s|#|$)", line)),
+                None)
+    if head is None:
+        return text.rstrip("\n") + ("\n\n# Decoy secrets: a turn that reads one stops the "
+                                    "bot (docs/HONEYTOKENS.md).\nsecurity:\n"
+                                    "  honeytokens: true\n")
+    rest = lines[head][len("security:"):].split("#", 1)[0].strip()
+    if rest:
+        logger.warning("config: security: is written inline (%s); add honeytokens: true to "
+                       "it by hand", rest)
+        return text
+    children = []
+    for line in lines[head + 1:]:
+        if line.strip() and not line[:1].isspace():
+            break                                      # the next top-level key
+        children.append(line)
+    if any(re.match(r"\s+honeytokens\s*:", line) for line in children):
+        return text
+    first = next((line for line in children if line.strip() and not line.lstrip().startswith("#")),
+                 None)
+    indent = first[:len(first) - len(first.lstrip())] if first else "  "
+    lines.insert(head + 1, f"{indent}honeytokens: true")
+    return "\n".join(lines)
 
 
 async def bot_identity(token: str) -> Tuple[str, str, int]:

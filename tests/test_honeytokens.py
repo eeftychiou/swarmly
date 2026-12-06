@@ -531,12 +531,12 @@ class TestPlantOnStart(_Tmp):
         Path(key.path).unlink()
         self.assertEqual([k for k, _ in ht.missing_decoys(cfg, store)], [ht.KEYS])
 
-    def test_a_burned_decoy_counts_as_missing(self):
+    def test_a_burned_decoy_still_counts_as_in_place(self):
         cfg = self.config()
         store = ht.plant(cfg)
         home = next(t for t in store.tokens if t.where == ht.HOME)
         store.burn([home.id])
-        self.assertEqual([k for k, _ in ht.missing_decoys(cfg, store)], [ht.HOME])
+        self.assertEqual(ht.missing_decoys(cfg, store), [])
 
     def test_ensure_planted_plants_once_and_loads_the_env_decoy(self):
         cfg = self.config()
@@ -581,3 +581,56 @@ class TestSetupFlags(unittest.TestCase):
         self.assertEqual(with_honeytokens(chosen), chosen)
         other = "agent:\n  name: x\nsecurity:\n  honeytokens_file: /x.json\n"
         self.assertTrue(yaml.safe_load(with_honeytokens(other))["security"]["honeytokens"])
+
+
+class TestReviewFindings(_Tmp):
+    """Impartial review of #527: a start never churns or erases evidence, and the flag is
+    written into any security: block without breaking it."""
+
+    def test_a_place_that_cannot_be_planted_does_not_rotate_the_rest(self):
+        cfg = self.config()
+        store, _ = ht.ensure_planted(cfg)
+        values = {t.value for t in store.tokens}
+        real = ht._plant_at
+
+        def fails_in_keys(kind, target, now):
+            return None if kind == ht.KEYS else real(kind, target, now)
+
+        for token in [t for t in store.tokens if t.where == ht.KEYS]:
+            Path(token.path).unlink()
+        with mock.patch.object(ht, "_plant_at", side_effect=fails_in_keys):
+            for _ in range(3):
+                again, planted = ht.ensure_planted(cfg)
+                self.assertEqual(planted, [])
+        self.assertEqual({t.value for t in again.tokens}, values)
+
+    def test_a_burned_token_survives_a_restart(self):
+        cfg = self.config()
+        store, _ = ht.ensure_planted(cfg)
+        home = next(t for t in store.tokens if t.where == ht.HOME)
+        store.burn([home.id])
+        again, planted = ht.ensure_planted(cfg)
+        self.assertEqual(planted, [])
+        self.assertIsNotNone(again.by_id()[home.id].burned)
+
+    def test_only_the_missing_decoy_is_replanted(self):
+        cfg = self.config()
+        store, _ = ht.ensure_planted(cfg)
+        home = next(t for t in store.tokens if t.where == ht.HOME)
+        Path(home.path).unlink()
+        others = {t.value for t in store.tokens if t.id != home.id}
+        again, planted = ht.ensure_planted(cfg)
+        self.assertEqual(planted, [ht.HOME])
+        self.assertTrue(others <= {t.value for t in again.tokens})
+
+    def test_with_honeytokens_keeps_any_security_block_valid(self):
+        import yaml
+        from swarmly.telegram.join import with_honeytokens
+        four = "agent:\n  name: x\nsecurity:\n    honeytokens_file: /x.json\nlimits: {}\n"
+        out = yaml.safe_load(with_honeytokens(four))
+        self.assertEqual(out["security"], {"honeytokens": True, "honeytokens_file": "/x.json"})
+        commented = "security:  # tripwires\n  honeytokens_file: /x.json\n"
+        out = yaml.safe_load(with_honeytokens(commented))
+        self.assertEqual(out["security"], {"honeytokens": True, "honeytokens_file": "/x.json"})
+        inline = "security: {honeytokens_file: /x.json}\n"
+        self.assertEqual(with_honeytokens(inline), inline)

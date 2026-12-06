@@ -39,10 +39,11 @@ swarmly-telegram honeytokens clear             # remove every decoy
 
 You don't have to run `plant` yourself. With the flag on, each start of the transport
 (`swarmly-telegram run`, or `swarmly --cli`) checks this bot's decoys and plants any that is
-missing: never planted, its file or `.env` line removed, or already seen in a turn. On the
-first start that plants the whole set, and puts the `.env` decoy straight into the
-transport's environment. Decoys that are all in place are left alone; `plant` still rotates
-them on demand.
+missing: never planted, or its file or `.env` line removed. Only the missing ones are written.
+On the first start that is the whole set, and the `.env` decoy goes straight into the
+transport's environment. A start never rotates anything: decoys in place, burned ones (the
+record of a trip) and other bots' are left alone, and `plant` rotates them on demand. A place
+that cannot be written is logged and tried again on the next start.
 
 After a manual `plant`, restart the transport so the new `.env` decoy is in its environment.
 
