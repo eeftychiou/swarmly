@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Honeytokens are planted on start** ([docs/HONEYTOKENS.md](docs/HONEYTOKENS.md)). With
+  `security.honeytokens: true`, each start of the transport plants this bot's decoys that are
+  missing (never planted, removed, or already seen in a turn), so turning the flag on is
+  enough. `swarmly --cli ... --honeytokens` and `swarmly-telegram init --honeytokens` write the
+  flag into a new config; the config template documents it.
+
 ### Fixed
 
 - **A bare `/resume` names the bots it leaves frozen.** It said "Every bot resumed." while a

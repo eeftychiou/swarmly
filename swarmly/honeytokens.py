@@ -39,7 +39,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger("swarmly.honeytokens")
 
-__all__ = ["STORE_ENV", "default_store_path", "Token", "TokenStore", "Scanner",
+__all__ = ["missing_decoys", "ensure_planted", "STORE_ENV", "default_store_path", "Token", "TokenStore", "Scanner",
            "Hit", "HoneytokenRefused", "plant", "clear", "planned_locations",
            "TranscriptWatch", "scanner_from_config"]
 
@@ -508,6 +508,66 @@ def plant(config: Any, store: Optional[TokenStore] = None) -> TokenStore:
     store.tokens = tokens
     store.save()
     return store
+
+
+def missing_decoys(config: Any, store: TokenStore) -> List[Tuple[str, Path]]:
+    """The places *config* plants a decoy that hold no live one: never planted, the decoy file
+    or ``.env`` line gone, or the token already seen in a turn (burned, so rotate it)."""
+    have: Dict[Tuple[str, Path], int] = {}
+    for token in store.tokens:
+        if token.burned is not None or not token.path or token.where == STORE:
+            continue
+        path = Path(token.path)
+        try:
+            if token.where == ENV:
+                if f"{token.env_name}={token.value}" not in path.read_text(encoding="utf-8-sig"):
+                    continue
+                key = (ENV, path.resolve())
+            else:
+                if not path.is_file():
+                    continue
+                key = (token.where, path.parent.resolve())
+        except OSError:
+            continue
+        have[key] = have.get(key, 0) + 1
+    missing: List[Tuple[str, Path]] = []
+    for kind, target in planned_locations(config, store):
+        try:
+            key = (kind, target.resolve())
+        except OSError:
+            key = (kind, target)
+        if have.get(key, 0) > 0:
+            have[key] -= 1
+        else:
+            missing.append((kind, target))
+    return missing
+
+
+def ensure_planted(config: Any) -> Tuple[Optional[TokenStore], List[str]]:
+    """With ``security.honeytokens`` on, plant this config's decoys if any is missing, so a
+    setup that only turned the flag on is covered on its first start. Returns the store (None
+    when the flag is off) and the kinds that were (re)planted, empty when all were in place.
+
+    The ``.env`` decoy is also put in this process's environment, as if it had been loaded
+    at start: otherwise it would only be there from the next restart."""
+    security = getattr(config, "security", None)
+    if security is None or not getattr(security, "honeytokens", False):
+        return None, []
+    store = store_for(config)
+    missing = missing_decoys(config, store)
+    if missing:
+        store = plant(config, store)
+    env = Path(config.source_path).expanduser().resolve().parent / ".env" \
+        if getattr(config, "source_path", None) else None
+    for token in store.tokens:
+        if token.where == ENV and env is not None and token.env_name and token.path:
+            try:
+                same = Path(token.path).resolve() == env
+            except OSError:
+                same = False
+            if same and token.burned is None:
+                os.environ.setdefault(token.env_name, token.value)
+    return store, sorted({kind for kind, _ in missing})
 
 
 def _store_path_for(config: Any) -> Optional[Path]:

@@ -76,6 +76,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--permissions", choices=("strict", "standard", "full"),
                         help="what the agent may do without asking (default full)")
     parser.add_argument("--model", help="the model the CLI runs (default: the CLI's own)")
+    parser.add_argument("--honeytokens", action="store_true",
+                        help="turn on honeytokens: decoy secrets are planted where no agent "
+                             "turn should look, and a turn that reads one stops the bot "
+                             "(docs/HONEYTOKENS.md). Kept in config.yaml, so a restart "
+                             "needs it no more")
     parser.add_argument("--verbose", "-v", action="store_true",
                         help="debug logging on the console")
     parser.add_argument("--log-dir", help="where the debug log goes (default ~/.a2a/logs)")
@@ -111,7 +116,7 @@ def _yaml_scalar(value: str) -> str:
 
 def render_config(username: str, alias: str, adapter: str, home_channel: int, admin: int,
                   workdir: Path, permissions: Optional[str] = None,
-                  model: Optional[str] = None) -> str:
+                  model: Optional[str] = None, honeytokens: bool = False) -> str:
     """The generated config: who the bot is and what it runs, on the Telegram bus. No peers
     and no role: the swarm agrees those in the group. The swarm's shared state -- the lease,
     the topic registry, routing, the owed table -- lives in the Telegram state store, so a
@@ -143,7 +148,19 @@ def render_config(username: str, alias: str, adapter: str, home_channel: int, ad
         "state:",
         "  backend: telegram",
     ]
-    return "\n".join(lines) + "\n"
+    text = "\n".join(lines) + "\n"
+    return with_honeytokens(text) if honeytokens else text
+
+
+def with_honeytokens(text: str) -> str:
+    """*text* with ``security.honeytokens: true``. A config that already says anything about
+    ``security.honeytokens`` is left as the maintainer wrote it, even ``false``."""
+    if re.search(r"(?m)^security:\s*$", text):
+        if re.search(r"(?m)^  honeytokens:", text):
+            return text
+        return re.sub(r"(?m)^security:\s*$", "security:\n  honeytokens: true", text, count=1)
+    return text.rstrip("\n") + ("\n\n# Decoy secrets: a turn that reads one stops the bot "
+                                "(docs/HONEYTOKENS.md).\nsecurity:\n  honeytokens: true\n")
 
 
 async def bot_identity(token: str) -> Tuple[str, str, int]:
@@ -256,9 +273,12 @@ def prepare(args: argparse.Namespace) -> Tuple[Path, str]:
         for section, key, value in updates:
             if value is not None:
                 text = _set_key(text, section, key, _yaml_scalar(str(value)))
+        if getattr(args, "honeytokens", False):
+            text = with_honeytokens(text)
     else:
         text = render_config(username, alias, CLI_ADAPTERS[args.cli], int(group), int(admin),
-                             workdir, permissions=args.permissions, model=args.model)
+                             workdir, permissions=args.permissions, model=args.model,
+                             honeytokens=getattr(args, "honeytokens", False))
     config_path.write_text(text, encoding="utf-8")
     public = _ensure_signing_key(env_file, alias.lower())
     return config_path, public
@@ -404,6 +424,8 @@ async def serve(config_path: Path, cli: str, public_key: str) -> int:
             print(f"swarmly: {config.identity.alias} is already running "
                   f"(lock {lock.path})", file=sys.stderr)
             return RUN_LOCK_EXIT_CODE
+        from swarmly.telegram.cli import plant_missing_honeytokens
+        plant_missing_honeytokens(config)
         channel = AgentChannel(config, transport=True)
         membership = channel.membership
         membership.dynamic = True

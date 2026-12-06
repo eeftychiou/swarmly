@@ -47,7 +47,7 @@ def _env_suffix(alias: str) -> str:
 def render_config(alias: str, adapter: str, bus_repo: Optional[Path],
                   cwd: Optional[Path], role: Optional[str] = None,
                   bus_ref: Optional[str] = None,
-                  home_channel: Optional[str] = None) -> str:
+                  home_channel: Optional[str] = None, honeytokens: bool = False) -> str:
     """The template with this agent's values in place. Every substitution must hit exactly
     once, so a template edit that moves a line fails loudly here instead of writing a config
     that silently keeps the example values."""
@@ -65,6 +65,8 @@ def render_config(alias: str, adapter: str, bus_repo: Optional[Path],
     ]
     if role:
         swaps.append((r"(?m)^(  )# role: developer( *)", f"role: {_yaml_path(role)}" + " " * 2))
+    if honeytokens:
+        swaps.append((r"(?m)^()# security:\n#   honeytokens: true()", "security:\n  honeytokens: true"))
     if bus_repo is not None:
         ref = f"\n  ref: {_yaml_path(bus_ref)}" if bus_ref else ""
         swaps.append((r"(?m)^()# bus:\n#   repo: /home/user/your-project()$",
@@ -339,7 +341,7 @@ def write_starter(config_path: Path, alias: str, adapter: str,
                   bus_repo: Optional[Path] = None, cwd: Optional[Path] = None,
                   force: bool = False, role: Optional[str] = None,
                   bus_branch: Optional[str] = BUS_BRANCH,
-                  home_channel: Optional[str] = None) -> List[str]:
+                  home_channel: Optional[str] = None, honeytokens: bool = False) -> List[str]:
     """Write the config (and, with a bus, its empty registry); return what to do next.
 
     ``home_channel`` (issue #11) sets ``agent.home_channel_id`` on a *fresh* config -- the
@@ -378,7 +380,7 @@ def write_starter(config_path: Path, alias: str, adapter: str,
         except RoleError as exc:
             raise InitError(str(exc)) from exc
     text = render_config(alias, adapter, bus_repo, cwd, role=role, bus_ref=bus_ref,
-                         home_channel=home_channel)
+                         home_channel=home_channel, honeytokens=honeytokens)
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text(text, encoding="utf-8")
 
@@ -418,4 +420,8 @@ def write_starter(config_path: Path, alias: str, adapter: str,
         f"  4. swarmly-telegram{flag} check",
         f"     swarmly-telegram{flag} run",
     ]
+    if honeytokens:
+        lines += ["", "Honeytokens are on: the first run plants decoy secrets where no agent "
+                      "turn should look", f"(preview them: swarmly-telegram{flag} honeytokens "
+                      "plant --dry-run; docs/HONEYTOKENS.md)."]
     return lines
