@@ -68,6 +68,9 @@ RUN_ENV = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COM
 
 #: Adapter types that drive a desktop app's live session rather than starting a CLI, so
 #: there is nothing to put in a container.
+#: PATH for anything run as root in the container: system folders only, never the home.
+ROOT_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+
 UNSANDBOXABLE_TYPES = ("codex_thread", "antigravity_thread")
 
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -254,11 +257,16 @@ class DockerSandbox:
         uid, _, gid = user.partition(":")
         if not uid.isdigit() or (gid and not gid.isdigit()):
             return None                  # a user name, or something docker resolves itself
-        gid = gid or uid
-        script = ('getent passwd "$1" >/dev/null || sed -i "s/^agent:x:[0-9]*:[0-9]*:/'
-                  'agent:x:$1:$2:/" /etc/passwd; getent group "$2" >/dev/null || '
-                  'sed -i "s/^agent:x:[0-9]*:/agent:x:$2:/" /etc/group')
-        return ["exec", "-u", "0", self.name, "sh", "-c", script, "account", uid, gid]
+        gid = gid or "0"                 # docker's group for a bare uid with no passwd line
+        # This runs as root, so nothing in it may come from a folder the agent can write:
+        # the image's PATH starts with the agent's home (~/.local/bin), where a planted `sh`,
+        # `getent` or `sed` would run as uid 0. Absolute paths and a fixed PATH only.
+        script = ('/usr/bin/getent passwd "$1" >/dev/null || /bin/sed -i '
+                  '"s/^agent:x:[0-9]*:[0-9]*:/agent:x:$1:$2:/" /etc/passwd; '
+                  '/usr/bin/getent group "$2" >/dev/null || /bin/sed -i '
+                  '"s/^agent:x:[0-9]*:/agent:x:$2:/" /etc/group')
+        return ["exec", "-u", "0", "-e", f"PATH={ROOT_PATH}", self.name, "/bin/sh", "-c",
+                script, "account", uid, gid]
 
     def run_args(self) -> List[str]:
         """``docker run`` arguments (without the docker program) that create the container."""

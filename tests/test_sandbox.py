@@ -131,8 +131,20 @@ class TestContainer(unittest.TestCase):
 
     def test_account_argv(self):
         self.assertEqual(self.box(user="1001:1002").account_argv()[-2:], ["1001", "1002"])
-        self.assertEqual(self.box(user="1001").account_argv()[-2:], ["1001", "1001"])
+        self.assertEqual(self.box(user="1001").account_argv()[-2:], ["1001", "0"])
         self.assertIsNone(self.box(user="agent").account_argv())
+
+    def test_the_root_exec_runs_nothing_from_the_agents_home(self):
+        """It runs as uid 0, and the image's PATH starts with the agent-writable home: every
+        program in it is named by absolute path, under a PATH of system folders only."""
+        argv = self.box(user="1001:1002").account_argv()
+        self.assertIn(f"PATH={sb.ROOT_PATH}", argv)
+        self.assertNotIn("/home", sb.ROOT_PATH)
+        shell_at = argv.index("-c") - 1
+        self.assertEqual(argv[shell_at], "/bin/sh")
+        script = argv[shell_at + 2]
+        for word in ("getent", "sed"):
+            self.assertNotRegex(script, rf"(^|[\s;|&]){word}\b")
 
     def test_ports_publish_on_loopback_only(self):
         args = " ".join(self.box(ports=["3000", "8080:8000"]).run_args())
