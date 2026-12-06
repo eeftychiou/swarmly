@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Honeytokens are planted on start** ([docs/HONEYTOKENS.md](docs/HONEYTOKENS.md)). With
+  `security.honeytokens: true`, each start of the transport plants this bot's decoys that are
+  missing (never planted, or removed), so turning the flag on is enough. A start never
+  rotates a decoy in place or a burned one; `honeytokens plant` still does that on demand. `swarmly --cli ... --honeytokens` and `swarmly-telegram init --honeytokens` write the
+  flag into a new config; the config template documents it.
+
 ### Fixed
 
 - **A removed or moved bot leaves no decoys behind.** Bots sharing the token store kept each

@@ -39,8 +39,8 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger("swarmly.honeytokens")
 
-__all__ = ["STORE_ENV", "default_store_path", "Token", "TokenStore", "Scanner",
-           "Hit", "HoneytokenRefused", "plant", "clear", "prune", "orphaned",
+__all__ = ["missing_decoys", "ensure_planted", "STORE_ENV", "default_store_path", "Token", "TokenStore",
+           "Scanner", "Hit", "HoneytokenRefused", "plant", "clear", "prune", "orphaned",
            "planned_locations", "TranscriptWatch", "scanner_from_config"]
 
 #: Overrides where the token store lives (default ``~/.swarmly/honeytokens.json``).
@@ -504,6 +504,44 @@ def _belongs_to_another_config(token: Token, places: List[Tuple[str, Path]],
     return (token.where, target) not in places
 
 
+def _plant_at(kind: str, target: Path, now: float, owner: str = "") -> Optional[Token]:
+    """Write one decoy of *kind* at *target*; its token, or None when it could not be planted.
+    A per-bot decoy is recorded against *owner*, the config that plants it."""
+    value = new_token()
+    tid = f"ht-{secrets.token_hex(3)}"
+    try:
+        if kind == ENV:
+            name = "A2A_KEY_" + "".join(secrets.choice(string.ascii_uppercase)
+                                        for _ in range(6))
+            text = target.read_text(encoding="utf-8-sig") if target.is_file() else ""
+            if text and not text.endswith("\n"):
+                text += "\n"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text + f"{name}={value}\n", encoding="utf-8")
+            _private(target)
+            return Token(tid, value, kind, str(target), name, now, owner=owner)
+        if kind == SANDBOX and (target.is_symlink() or target.parent.is_symlink()):
+            # The agent owns its sandbox home: a link there could aim a write anywhere
+            # on the host. No decoy rather than one written through it.
+            logger.warning("not planting a decoy in %s: it is a symbolic link", target)
+            return None
+        target.mkdir(parents=True, exist_ok=True)
+        name, body = _decoy_body(kind, value)
+        path = target / name
+        if path.exists() or path.is_symlink():
+            # Never overwrite a real file (or write through a link the agent planted in
+            # its own home): fall back to a dated name beside it.
+            # The token is in the fallback's name, so a listing of the folder still trips.
+            path = target / f"{name}.{value}"
+        path.write_text(body, encoding="utf-8")
+        _private(path)
+        return Token(tid, value, kind, str(path), "", now,
+                     owner=owner if kind in PER_BOT else "")
+    except OSError as exc:
+        logger.warning("could not plant a decoy in %s (%s): %s", target, kind, exc)
+        return None
+
+
 def plant(config: Any, store: Optional[TokenStore] = None) -> TokenStore:
     """Rotate this config's decoys and the shared ones: remove the old ones, write a fresh
     set, and save the store. Decoys only another bot's config plants (its ``.env`` line, a
@@ -519,40 +557,10 @@ def plant(config: Any, store: Optional[TokenStore] = None) -> TokenStore:
     clear(store, save=False)
     now = time.time()
     tokens: List[Token] = list(kept)
-    for n, (kind, target) in enumerate(places, start=1):
-        value = new_token()
-        tid = f"ht-{secrets.token_hex(3)}"
-        try:
-            if kind == ENV:
-                name = "A2A_KEY_" + "".join(secrets.choice(string.ascii_uppercase)
-                                            for _ in range(6))
-                text = target.read_text(encoding="utf-8-sig") if target.is_file() else ""
-                if text and not text.endswith("\n"):
-                    text += "\n"
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(text + f"{name}={value}\n", encoding="utf-8")
-                _private(target)
-                tokens.append(Token(tid, value, kind, str(target), name, now, owner=owner))
-                continue
-            if kind == SANDBOX and (target.is_symlink() or target.parent.is_symlink()):
-                # The agent owns its sandbox home: a link there could aim a write anywhere
-                # on the host. No decoy rather than one written through it.
-                logger.warning("not planting a decoy in %s: it is a symbolic link", target)
-                continue
-            target.mkdir(parents=True, exist_ok=True)
-            name, body = _decoy_body(kind, value)
-            path = target / name
-            if path.exists() or path.is_symlink():
-                # Never overwrite a real file (or write through a link the agent planted in
-                # its own home): fall back to a dated name beside it.
-                # The token is in the fallback's name, so a listing of the folder still trips.
-                path = target / f"{name}.{value}"
-            path.write_text(body, encoding="utf-8")
-            _private(path)
-            tokens.append(Token(tid, value, kind, str(path), "", now,
-                                owner=owner if kind in PER_BOT else ""))
-        except OSError as exc:
-            logger.warning("could not plant a decoy in %s (%s): %s", target, kind, exc)
+    for kind, target in places:
+        token = _plant_at(kind, target, now, owner)
+        if token is not None:
+            tokens.append(token)
     # The store itself holds every value: whoever reads it trips on all of them. This one
     # needs no decoy file of its own.
     tokens.append(Token(f"ht-{secrets.token_hex(3)}", new_token(), STORE, str(store.path),
@@ -560,6 +568,106 @@ def plant(config: Any, store: Optional[TokenStore] = None) -> TokenStore:
     store.tokens = tokens
     store.save()
     return store
+
+
+def _in_place(token: Token) -> bool:
+    """Whether a token's decoy is still where it was planted: its file, or its ``.env`` line."""
+    if not token.path:
+        return False
+    path = Path(token.path)
+    try:
+        if token.where == ENV:
+            return f"{token.env_name}={token.value}" in path.read_text(encoding="utf-8-sig")
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _place_of(token: Token) -> Tuple[str, Path]:
+    path = Path(token.path)
+    try:
+        path = path.resolve()
+    except OSError:
+        pass
+    return (token.where, path if token.where == ENV else path.parent)
+
+
+def missing_decoys(config: Any, store: TokenStore) -> List[Tuple[str, Path]]:
+    """The places *config* plants a decoy that hold none: never planted, or the decoy file or
+    ``.env`` line gone. A burned decoy still counts as in place: it keeps tripping, and its
+    record is the evidence of the trip, so only an explicit ``plant`` rotates it.
+
+    A per-bot place counts as covered only by a decoy this config planted, or by one from
+    before decoys recorded their config; :func:`orphaned` decoys never count."""
+    owner = _owner(config)
+    lost = {t.id for t in orphaned(store)}
+    have: Dict[Tuple[str, Path], int] = {}
+    for token in store.tokens:
+        if token.where == STORE or token.id in lost or not _in_place(token):
+            continue
+        if token.where in PER_BOT and token.owner and token.owner != owner:
+            continue
+        key = _place_of(token)
+        have[key] = have.get(key, 0) + 1
+    missing: List[Tuple[str, Path]] = []
+    for kind, target in planned_locations(config, store):
+        try:
+            key = (kind, target.resolve())
+        except OSError:
+            key = (kind, target)
+        if have.get(key, 0) > 0:
+            have[key] -= 1
+        else:
+            missing.append((kind, target))
+    return missing
+
+
+def ensure_planted(config: Any) -> Tuple[Optional[TokenStore], List[str]]:
+    """With ``security.honeytokens`` on, plant this config's decoys that are missing, so a
+    setup that only turned the flag on is covered on its first start. Returns the store (None
+    when the flag is off) and the kinds that were planted, empty when all were in place.
+
+    Only the missing places are written: decoys in place, burned ones and other bots' are left
+    alone, so a start never rotates anything (``plant`` does that on demand), and a place
+    that cannot be written is simply tried again on the next start. The store is written
+    first: a decoy is never planted unless its record can be kept, or it could never trip.
+
+    The ``.env`` decoy is also put in this process's environment, as if it had been loaded
+    at start: otherwise it would only be there from the next restart."""
+    security = getattr(config, "security", None)
+    if security is None or not getattr(security, "honeytokens", False):
+        return None, []
+    store = store_for(config)
+    missing = missing_decoys(config, store)
+    planted: List[str] = []
+    if missing:
+        wanted = {(kind, target.resolve()) for kind, target in missing}
+        # Records of decoys that are gone from a place about to be replanted: drop them, so
+        # they do not pile up. Burned ones stay, as the evidence of a trip.
+        owner = _owner(config)
+        stale = [t for t in store.tokens if t.where != STORE and t.burned is None
+                 and not _in_place(t) and _place_of(t) in wanted
+                 and (t.where not in PER_BOT or not t.owner or t.owner == owner)]
+        store.tokens = [t for t in store.tokens if t not in stale]
+        now = time.time()
+        if not any(t.where == STORE for t in store.tokens):
+            store.tokens.append(Token(f"ht-{secrets.token_hex(3)}", new_token(), STORE,
+                                      str(store.path), "", now))
+        store.save()                 # raises when the store cannot be written: plant nothing
+        for kind, target in missing:
+            token = _plant_at(kind, target, now, owner)
+            if token is not None:
+                store.tokens.append(token)
+                planted.append(kind)
+        if planted:
+            store.save()
+    env = Path(config.source_path).expanduser().resolve().parent / ".env" \
+        if getattr(config, "source_path", None) else None
+    for token in store.tokens:
+        if token.where == ENV and env is not None and token.env_name and token.path \
+                and token.burned is None and _place_of(token)[1] == env and _in_place(token):
+            os.environ.setdefault(token.env_name, token.value)
+    return store, sorted(set(planted))
 
 
 def _store_path_for(config: Any) -> Optional[Path]:

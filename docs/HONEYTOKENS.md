@@ -14,6 +14,15 @@ chat or the dashboard is one an agent could talk its way past.
 
 ## Turning it on
 
+At setup, pass `--honeytokens`:
+
+```bash
+swarmly --cli claude --bot-token ... --honeytokens        # the quickstart
+swarmly-telegram init --alias Codex --adapter codex --honeytokens
+```
+
+Either writes `security.honeytokens: true` into the bot's `config.yaml`. Or add it by hand:
+
 ```yaml
 # config.yaml
 security:
@@ -29,7 +38,15 @@ swarmly-telegram honeytokens clear             # remove every decoy
 swarmly-telegram honeytokens prune             # remove only the decoys of removed bots
 ```
 
-Restart the transport after `plant`, so the `.env` decoy is in its environment.
+You don't have to run `plant` yourself. With the flag on, each start of the transport
+(`swarmly-telegram run`, or `swarmly --cli`) checks this bot's decoys and plants any that is
+missing: never planted, or its file or `.env` line removed. Only the missing ones are written.
+On the first start that is the whole set, and the `.env` decoy goes straight into the
+transport's environment. A start never rotates anything: decoys in place, burned ones (the
+record of a trip) and other bots' are left alone, and `plant` rotates them on demand. A place
+that cannot be written is logged and tried again on the next start.
+
+After a manual `plant`, restart the transport so the new `.env` decoy is in its environment.
 
 Several bots on one machine share the store by default. Run `plant` once with each bot's
 config: each run rotates the shared decoys and that bot's own (its `.env` line and the decoys

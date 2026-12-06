@@ -621,3 +621,185 @@ class TestConfig(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPlantOnStart(_Tmp):
+    """Turning security.honeytokens on is enough: the first start plants what is missing."""
+
+    def test_missing_decoys_tracks_what_is_in_place(self):
+        cfg = self.config()
+        store = ht.TokenStore.load(self.store_path)
+        self.assertEqual(len(ht.missing_decoys(cfg, store)),
+                         len(ht.planned_locations(cfg, store)))
+        store = ht.plant(cfg)
+        self.assertEqual(ht.missing_decoys(cfg, store), [])
+        key = next(t for t in store.tokens if t.where == ht.KEYS)
+        Path(key.path).unlink()
+        self.assertEqual([k for k, _ in ht.missing_decoys(cfg, store)], [ht.KEYS])
+
+    def test_a_burned_decoy_still_counts_as_in_place(self):
+        cfg = self.config()
+        store = ht.plant(cfg)
+        home = next(t for t in store.tokens if t.where == ht.HOME)
+        store.burn([home.id])
+        self.assertEqual(ht.missing_decoys(cfg, store), [])
+
+    def test_ensure_planted_plants_once_and_loads_the_env_decoy(self):
+        cfg = self.config()
+        with mock.patch.dict(os.environ, {}):
+            store, planted = ht.ensure_planted(cfg)
+            self.assertIn(ht.ENV, planted)
+            env = next(t for t in store.tokens if t.where == ht.ENV)
+            self.assertEqual(os.environ.get(env.env_name), env.value)
+            values = {t.value for t in store.tokens}
+            again, planted_again = ht.ensure_planted(cfg)
+            self.assertEqual(planted_again, [])
+            self.assertEqual({t.value for t in again.tokens}, values)   # nothing rotated
+
+    def test_ensure_planted_does_nothing_when_off(self):
+        self.assertEqual(ht.ensure_planted(self.config(on=False)), (None, []))
+        self.assertFalse(self.store_path.exists())
+
+    def test_the_start_hook_never_raises(self):
+        from swarmly.telegram.cli import plant_missing_honeytokens
+        with mock.patch.object(ht, "ensure_planted", side_effect=OSError("disk full")):
+            plant_missing_honeytokens(self.config())        # logged, the start goes on
+
+
+class TestSetupFlags(unittest.TestCase):
+
+    def test_init_honeytokens_turns_it_on_in_the_config(self):
+        import yaml
+        from swarmly.telegram.init import render_config
+        on = yaml.safe_load(render_config("Codex", "codex", None, None, honeytokens=True))
+        off = yaml.safe_load(render_config("Codex", "codex", None, None))
+        self.assertEqual(on["security"], {"honeytokens": True})
+        self.assertNotIn("security", off)
+
+    def test_quickstart_honeytokens_turns_it_on_and_respects_an_explicit_choice(self):
+        import yaml
+        from swarmly.telegram.join import render_config, with_honeytokens
+        text = render_config("bot", "Bot", "claude", -100123, 1, Path("/work"),
+                             honeytokens=True)
+        self.assertTrue(yaml.safe_load(text)["security"]["honeytokens"])
+        self.assertEqual(with_honeytokens(text), text)
+        chosen = "agent:\n  name: x\nsecurity:\n  honeytokens: false\n"
+        self.assertEqual(with_honeytokens(chosen), chosen)
+        other = "agent:\n  name: x\nsecurity:\n  honeytokens_file: /x.json\n"
+        self.assertTrue(yaml.safe_load(with_honeytokens(other))["security"]["honeytokens"])
+
+
+class TestReviewFindings(_Tmp):
+    """Impartial review of #527: a start never churns or erases evidence, and the flag is
+    written into any security: block without breaking it."""
+
+    def test_a_place_that_cannot_be_planted_does_not_rotate_the_rest(self):
+        cfg = self.config()
+        store, _ = ht.ensure_planted(cfg)
+        values = {t.value for t in store.tokens}
+        real = ht._plant_at
+
+        def fails_in_keys(kind, target, now, owner=""):
+            return None if kind == ht.KEYS else real(kind, target, now, owner)
+
+        for token in [t for t in store.tokens if t.where == ht.KEYS]:
+            Path(token.path).unlink()
+        with mock.patch.object(ht, "_plant_at", side_effect=fails_in_keys):
+            for _ in range(3):
+                again, planted = ht.ensure_planted(cfg)
+                self.assertEqual(planted, [])
+        kept = {t.value for t in again.tokens}
+        self.assertTrue(kept <= values)                       # nothing new was written
+        self.assertEqual(values - kept, {t.value for t in store.tokens if t.where == ht.KEYS})
+
+    def test_a_burned_token_survives_a_restart(self):
+        cfg = self.config()
+        store, _ = ht.ensure_planted(cfg)
+        home = next(t for t in store.tokens if t.where == ht.HOME)
+        store.burn([home.id])
+        again, planted = ht.ensure_planted(cfg)
+        self.assertEqual(planted, [])
+        self.assertIsNotNone(again.by_id()[home.id].burned)
+
+    def test_only_the_missing_decoy_is_replanted(self):
+        cfg = self.config()
+        store, _ = ht.ensure_planted(cfg)
+        home = next(t for t in store.tokens if t.where == ht.HOME)
+        Path(home.path).unlink()
+        others = {t.value for t in store.tokens if t.id != home.id}
+        again, planted = ht.ensure_planted(cfg)
+        self.assertEqual(planted, [ht.HOME])
+        self.assertTrue(others <= {t.value for t in again.tokens})
+
+    def test_with_honeytokens_keeps_any_security_block_valid(self):
+        import yaml
+        from swarmly.telegram.join import with_honeytokens
+        four = "agent:\n  name: x\nsecurity:\n    honeytokens_file: /x.json\nlimits: {}\n"
+        out = yaml.safe_load(with_honeytokens(four))
+        self.assertEqual(out["security"], {"honeytokens": True, "honeytokens_file": "/x.json"})
+        commented = "security:  # tripwires\n  honeytokens_file: /x.json\n"
+        out = yaml.safe_load(with_honeytokens(commented))
+        self.assertEqual(out["security"], {"honeytokens": True, "honeytokens_file": "/x.json"})
+        inline = "security: {honeytokens_file: /x.json}\n"
+        self.assertEqual(with_honeytokens(inline), inline)
+
+
+class TestSecondReview(_Tmp):
+
+    def test_an_unwritable_store_plants_nothing(self):
+        cfg = self.config()
+        with mock.patch.object(ht.TokenStore, "save", side_effect=OSError("read-only")):
+            for _ in range(3):
+                with self.assertRaises(OSError):
+                    ht.ensure_planted(cfg)
+        self.assertEqual((self.agent_dir / ".env").read_text(),
+                         "A2A_TELEGRAM_BOT_TOKEN_HERMES=keepme\n")
+        self.assertFalse(self.keys.exists() and any(self.keys.iterdir()))
+
+    def test_a_vanished_decoy_is_replaced_not_piled_up(self):
+        cfg = self.config()
+        with mock.patch.dict(os.environ, {}):
+            store, _ = ht.ensure_planted(cfg)
+            env = next(t for t in store.tokens if t.where == ht.ENV)
+            (self.agent_dir / ".env").write_text("A2A_TELEGRAM_BOT_TOKEN_HERMES=keepme\n")
+            os.environ.pop(env.env_name, None)
+            again, planted = ht.ensure_planted(cfg)
+            self.assertEqual(planted, [ht.ENV])
+            envs = [t for t in again.tokens if t.where == ht.ENV]
+            self.assertEqual(len(envs), 1)
+            self.assertNotIn(env.env_name, os.environ)
+            self.assertEqual(os.environ[envs[0].env_name], envs[0].value)
+
+    def test_a_comment_inside_the_security_block_is_part_of_it(self):
+        from swarmly.telegram.join import with_honeytokens
+        text = "security:\n  honeytokens_file: /x\n# note\n  honeytokens: false\n"
+        self.assertEqual(with_honeytokens(text), text)
+
+
+class TestPlantOnStartOwners(_Tmp):
+    """Plant-on-start with a store shared by several bots: each counts only its own decoys."""
+
+    def second(self):
+        other = self.root / "other"
+        other.mkdir()
+        (other / "config.yaml").write_text("# another bot, same working folder\n")
+        cfg = self.config()
+        cfg.source_path = other / "config.yaml"
+        return cfg, other
+
+    def test_another_bots_decoy_beside_the_same_folder_does_not_cover_this_one(self):
+        ht.ensure_planted(self.config())
+        cfg, _ = self.second()
+        store, planted = ht.ensure_planted(cfg)
+        self.assertIn(ht.BESIDE, planted)
+        owners = {t.owner for t in store.tokens if t.where == ht.BESIDE}
+        self.assertEqual(len(owners), 2)
+        self.assertEqual(ht.ensure_planted(cfg)[1], [])
+        self.assertEqual(ht.ensure_planted(self.config())[1], [])
+
+    def test_an_orphaned_decoy_does_not_count(self):
+        cfg, other = self.second()
+        ht.ensure_planted(cfg)
+        (other / "config.yaml").unlink()                 # that bot was removed
+        store, planted = ht.ensure_planted(self.config())
+        self.assertIn(ht.BESIDE, planted)

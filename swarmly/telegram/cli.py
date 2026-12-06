@@ -68,6 +68,10 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--home-channel", metavar="GROUP",
                       help="the group's id (-100...) or a message link copied from it: written "
                            "into a new config, and with --from the group the config moves to")
+    init.add_argument("--honeytokens", action="store_true",
+                      help="turn on security.honeytokens in the new config: decoy secrets "
+                           "are planted on the first run, and a turn that reads one stops "
+                           "the bot (docs/HONEYTOKENS.md)")
     init.add_argument("--force", action="store_true", help="overwrite an existing config")
 
     check = sub.add_parser("check", help="validate the config, resolve the adapter CLI, ask "
@@ -706,6 +710,24 @@ async def _post(config: AgentConfig, args) -> int:
     return 0
 
 
+def plant_missing_honeytokens(config) -> None:
+    """security.honeytokens on: plant this bot's decoys on start if any is missing, so turning
+    the flag on (or ``init --honeytokens``) is enough. Never stops the start: a decoy that
+    cannot be written is logged and the transport runs with the ones it has."""
+    from swarmly import honeytokens as ht
+    log = logging.getLogger("swarmly.telegram.cli")
+    try:
+        store, planted = ht.ensure_planted(config)
+    except Exception:                                  # noqa: BLE001 - never blocks the start
+        log.warning("honeytokens: could not plant the decoys", exc_info=True)
+        return
+    if store is not None and planted:
+        log.info("honeytokens: planted decoys for %s (%s); store %s", config.identity.alias,
+                 ", ".join(planted), store.path)
+        print(f"honeytokens: planted decoys ({', '.join(planted)}); "
+              "`swarmly-telegram honeytokens list` shows where")
+
+
 def _honeytokens(config, args) -> int:
     """``swarmly-telegram honeytokens plant|list|clear|prune``. Values are never printed."""
     from swarmly import honeytokens as ht
@@ -827,6 +849,7 @@ async def _run(config: AgentConfig) -> int:
             "sandbox: agent.role is %s, but the role guard's gh/git wrappers do not run inside "
             "the container; the agent's GH_TOKEN there is limited only by that account",
             config.identity.role)
+    plant_missing_honeytokens(config)
     channel = AgentChannel(config, transport=True)
     try:
         await channel.start()
@@ -1158,7 +1181,8 @@ def _init(args: argparse.Namespace) -> int:
             lines = write_starter(Path(args.config), args.alias, args.adapter.strip().lower(),
                                   bus_repo=args.bus_repo, cwd=args.cwd, force=args.force,
                                   role=args.role, bus_branch=args.bus_branch.strip() or None,
-                                  home_channel=args.home_channel)
+                                  home_channel=args.home_channel,
+                                  honeytokens=args.honeytokens)
     except InitError as exc:
         print(f"init: {exc}", file=sys.stderr)
         return 2

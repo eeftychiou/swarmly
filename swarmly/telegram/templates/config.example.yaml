@@ -50,6 +50,13 @@ adapter:
 #     reply_chars: 1500             # optional: this project's topics get a longer reply budget
 #                                   # (default: limits.reply_chars, 500)
 
+# Optional: honeytokens (docs/HONEYTOKENS.md). Decoy secrets are planted on the first run
+# where no agent turn should look; a turn that reads one is stopped and the bot frozen.
+# Config-only on purpose: it cannot be switched off from a chat.
+# security:
+#   honeytokens: true
+#   honeytokens_file: ~/.swarmly/honeytokens.json   # the default
+
 # Optional: GitHub identity and notifications backstop (required when projects configured)
 # github:
 #   login: example-bot-login        # this agent's own GitHub account
