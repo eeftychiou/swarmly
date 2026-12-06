@@ -26,6 +26,7 @@ swarmly-telegram honeytokens plant --dry-run   # where the decoys would go
 swarmly-telegram honeytokens plant             # rotate: remove old decoys, write new ones
 swarmly-telegram honeytokens list              # ids, places and state; values are never printed
 swarmly-telegram honeytokens clear             # remove every decoy
+swarmly-telegram honeytokens prune             # remove only the decoys of removed bots
 ```
 
 Restart the transport after `plant`, so the `.env` decoy is in its environment.
@@ -34,6 +35,13 @@ Several bots on one machine share the store by default. Run `plant` once with ea
 config: each run rotates the shared decoys and that bot's own (its `.env` line and the decoys
 beside its working folders), and keeps the other bots' decoys. Every bot checks for all of
 them. `clear` removes every decoy in the store, whichever bot planted it.
+
+Each per-bot decoy records the config file that planted it. A bot's next `plant` rotates all
+of its own decoys wherever they are, so after you move its working folder or sandbox home
+none stay at the old place. A decoy whose config file is gone (the bot was removed), or whose
+file was deleted by hand, is an orphan: `list` shows it as `orphaned`, the next `plant` by any
+bot removes it, and `prune` removes just those without rotating anything. Decoys planted by
+0.15.0 or older record no config, so they are kept as before until that bot plants again.
 
 ## Where the decoys go
 

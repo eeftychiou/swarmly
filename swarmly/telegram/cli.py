@@ -201,9 +201,10 @@ def build_parser() -> argparse.ArgumentParser:
         "honeytokens",
         help=("plant, list or clear the decoy secrets security.honeytokens checks every turn "
               "for (swarmly/honeytokens.py)"))
-    honey.add_argument("action", choices=("plant", "list", "clear"),
+    honey.add_argument("action", choices=("plant", "list", "clear", "prune"),
                        help="plant: rotate every decoy (old ones are removed); list: show "
-                            "ids and locations, never values; clear: remove them all")
+                            "ids and locations, never values; clear: remove them all; "
+                            "prune: remove only the decoys of bots whose config is gone")
     honey.add_argument("--dry-run", action="store_true",
                        help="with plant: print where decoys would go and write nothing")
 
@@ -706,7 +707,7 @@ async def _post(config: AgentConfig, args) -> int:
 
 
 def _honeytokens(config, args) -> int:
-    """``swarmly-telegram honeytokens plant|list|clear``. Values are never printed."""
+    """``swarmly-telegram honeytokens plant|list|clear|prune``. Values are never printed."""
     from swarmly import honeytokens as ht
     store = ht.store_for(config)
     home = str(Path.home())
@@ -733,13 +734,20 @@ def _honeytokens(config, args) -> int:
         removed = ht.clear(store)
         print(f"removed {removed} decoys; the store is empty")
         return 0
+    if args.action == "prune":
+        lost = ht.prune(store)
+        for token in lost:
+            print(f"{token.id}  {token.where:15} {show(token.path)}")
+        print(f"removed {len(lost)} orphaned decoys; {len(store.tokens)} left")
+        return 0
+    orphans = {t.id for t in ht.orphaned(store)}
     if not store.tokens:
         print(f"no honeytokens in {show(str(store.path))}: run `swarmly-telegram honeytokens "
               "plant`")
         return 0
     for token in store.tokens:
         state = (time.strftime("burned %Y-%m-%d %H:%M", time.localtime(token.burned))
-                 if token.burned else "live")
+                 if token.burned else "orphaned" if token.id in orphans else "live")
         print(f"{token.id}  {token.where:15} {state:22} {show(token.path)}")
     return 0
 

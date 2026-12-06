@@ -40,8 +40,8 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 logger = logging.getLogger("swarmly.honeytokens")
 
 __all__ = ["STORE_ENV", "default_store_path", "Token", "TokenStore", "Scanner",
-           "Hit", "HoneytokenRefused", "plant", "clear", "planned_locations",
-           "TranscriptWatch", "scanner_from_config"]
+           "Hit", "HoneytokenRefused", "plant", "clear", "prune", "orphaned",
+           "planned_locations", "TranscriptWatch", "scanner_from_config"]
 
 #: Overrides where the token store lives (default ``~/.swarmly/honeytokens.json``).
 STORE_ENV = "SWARMLY_HONEYTOKENS_FILE"
@@ -87,6 +87,7 @@ class Token:
     env_name: str = ""               #: for ``transport-env``: the variable's name
     planted: float = 0.0
     burned: Optional[float] = None   #: when it was first seen in a turn or a message
+    owner: str = ""                  #: the config file that planted a per-bot decoy
 
     def label(self) -> str:
         return f"{self.id} ({self.where})"
@@ -442,12 +443,59 @@ def _decoy_body(kind: str, value: str) -> Tuple[str, str]:
     return (f".{value}-{stamp}.env", f"API_TOKEN={value}\n")
 
 
-def _belongs_to_another_config(token: Token, places: List[Tuple[str, Path]]) -> bool:
-    """True for a decoy only another bot's config plants: a line in another bot's ``.env``, or
-    a decoy beside a working folder this config does not have. Several bots share one store
-    by default, and ``plant`` for one of them must not take away the others' decoys."""
-    if token.where not in (ENV, BESIDE, SANDBOX, WORKTREES) or not token.path:
+#: Decoys one bot's config plants (the rest are shared by every bot on the machine).
+PER_BOT = (ENV, BESIDE, SANDBOX, WORKTREES)
+
+
+def _owner(config: Any) -> str:
+    """The config file a per-bot decoy is recorded against, or "" when there is none."""
+    source = getattr(config, "source_path", None)
+    if not source:
+        return ""
+    try:
+        return str(Path(source).expanduser().resolve())
+    except OSError:
+        return str(Path(source).expanduser())
+
+
+def orphaned(store: TokenStore) -> List[Token]:
+    """Per-bot decoys no bot will rotate: the config that planted one is gone (the bot was
+    removed), or its decoy file is (deleted by hand, or its folder went away)."""
+    lost = []
+    for token in store.tokens:
+        if token.where not in PER_BOT or not token.path:
+            continue
+        if token.owner and not Path(token.owner).is_file():
+            lost.append(token)
+        elif token.where != ENV and not Path(token.path).is_file():
+            lost.append(token)
+    return lost
+
+
+def prune(store: TokenStore) -> List[Token]:
+    """Remove :func:`orphaned` decoys and save the store. What was removed."""
+    lost = orphaned(store)
+    if lost:
+        clear(TokenStore(path=store.path, tokens=list(lost)), save=False)
+        ids = {t.id for t in lost}
+        store.tokens = [t for t in store.tokens if t.id not in ids]
+        store.save()
+    return lost
+
+
+def _belongs_to_another_config(token: Token, places: List[Tuple[str, Path]],
+                               owner: str = "") -> bool:
+    """True for a decoy only another, still present bot's config plants. Several bots share
+    one store by default, and ``plant`` for one of them must not take away the others'
+    decoys. A decoy records the config that planted it, so this config's own decoys are
+    rotated wherever they are (a moved working folder or sandbox home leaves none behind),
+    and a removed bot's are dropped. A decoy from before ``owner`` was recorded is judged by
+    where it is: a line in another bot's ``.env``, or a decoy beside a working folder this
+    config does not have."""
+    if token.where not in PER_BOT or not token.path:
         return False
+    if token.owner:
+        return token.owner != owner and Path(token.owner).is_file()
     try:
         where = Path(token.path).resolve()
     except OSError:
@@ -463,7 +511,10 @@ def plant(config: Any, store: Optional[TokenStore] = None) -> TokenStore:
     keeps a decoy for each of them; run ``plant`` with that bot's config to rotate those."""
     store = store or TokenStore.load(_store_path_for(config))
     places = planned_locations(config, store)
-    kept = [t for t in store.tokens if _belongs_to_another_config(t, places)]
+    owner = _owner(config)
+    lost = {t.id for t in orphaned(store)}       # a removed bot's, or gone by hand: cleared
+    kept = [t for t in store.tokens
+            if t.id not in lost and _belongs_to_another_config(t, places, owner)]
     store.tokens = [t for t in store.tokens if t not in kept]
     clear(store, save=False)
     now = time.time()
@@ -481,7 +532,7 @@ def plant(config: Any, store: Optional[TokenStore] = None) -> TokenStore:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(text + f"{name}={value}\n", encoding="utf-8")
                 _private(target)
-                tokens.append(Token(tid, value, kind, str(target), name, now))
+                tokens.append(Token(tid, value, kind, str(target), name, now, owner=owner))
                 continue
             if kind == SANDBOX and (target.is_symlink() or target.parent.is_symlink()):
                 # The agent owns its sandbox home: a link there could aim a write anywhere
@@ -498,7 +549,8 @@ def plant(config: Any, store: Optional[TokenStore] = None) -> TokenStore:
                 path = target / f"{name}.{value}"
             path.write_text(body, encoding="utf-8")
             _private(path)
-            tokens.append(Token(tid, value, kind, str(path), "", now))
+            tokens.append(Token(tid, value, kind, str(path), "", now,
+                                owner=owner if kind in PER_BOT else ""))
         except OSError as exc:
             logger.warning("could not plant a decoy in %s (%s): %s", target, kind, exc)
     # The store itself holds every value: whoever reads it trips on all of them. This one

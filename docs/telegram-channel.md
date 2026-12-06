@@ -572,7 +572,7 @@ never picks the recipient: on a message whose body already addresses another bot
 as delivery, not as addressing.
 
 **Model words versus the transport's own.** Every post a model wrote (a reply, a brief, a
-summary) goes out as `[Alias] 💬 …`. Everything else a bot posts comes from the transport and
+summary) goes out as `[Alias] 💬 …`, and every later part of a split reply as `[Alias] 💬 ↪ (k/n) …`. Everything else a bot posts comes from the transport and
 involves no model call: an alert such as `🍯 DeepSeek stopped`, a freeze or resume, a command
 answer, a notice. Those keep their leading emoji and never carry 💬. The mark is added by the
 transport, so a model cannot leave it off: a model that prints `▶ Every bot resumed.` is still
