@@ -821,3 +821,44 @@ coordinator, or the acting coordinator when the coordinator is the one down, hea
 DOWN, it posts one line to the admin — "⚠️ DeepSeek has been silent since 18:30" — deduped once
 per episode. A peer that comes back gets one "back" line and nothing more. `/status` and `/swarm`
 show `peers=Claudebot:up,DeepSeek:down(12m)`; a busy peer shows `busy(3m)`.
+
+---
+
+## 12. Shared role rules and control lines
+
+Standing role files (`swarmly/telegram/roles/*.md`) carry only a one-line summary of these
+cross-role rules so every turn's prompt stays compact:
+
+- **One dispatcher (#227):** only the coordinator (or acting coordinator under the bus lease,
+  §7) briefs, assigns, or hands work to a peer. Non-coordinators report peer work or bugs to
+  the coordinator rather than dispatching peers directly.
+- **No peer nudging vs. delivery retries (#33, #57):** chasing a stalled owner belongs solely to
+  the coordinator (asks once before reassigning or escalating). Retrying an un-ACKed `REQUEST`
+  at `ttl` via `/ping@<peer>` and the §5 escalation ladder is a delivery retry by the sender,
+  not a nudge.
+- **Admin deploys (#66):** only the admin installs, upgrades, pulls, or switches `swarmly`
+  ([UPGRADE.md](UPGRADE.md)); agents never instruct peers to deploy, and merge notices state
+  only the PR and merge commit.
+- **Signed PR comment verdicts (#228):** because bots share one GitHub account, formal GitHub
+  reviews (Approve / Request changes) are unavailable (`403`) and ignored by `merge_gate.py`.
+  Reviewer (`Verdict: merge` or `Verdict: fix-first`) and QA (`QA: pass` or `QA: fail`) post
+  PR **comments** naming the 7+ character head SHA and ending with `— <alias>`. Neither role
+  writes the other's verdict word except a **transport-declared** QA stand-in (never the PR
+  author), which still executes real acceptance checks and records the commands and head SHA.
+- **Acceptance-test-first:** for behaviour changes, the developer runs the new acceptance test
+  against the parent commit and quotes a `Red:` block (test id, command, and assertion failure
+  line — not an import, collection, or fixture error) plus `Verified:` (exact commands using
+  `.venv` and results). Docs-only PRs and pure refactors state why there is no red step.
+- **Control lines (stripped by the transport before posting):**
+  - `NEW_TOPIC: #<n> <title>` — open a topic for a tracking issue.
+  - `LINK: <ref> [as work|reference|tracking] [— title]` — register a topic link (§11.3).
+  - `ASSIGN: @<bot> <ref|L1> as <role>` — assign a linked item to an agent.
+  - `PHASE: <ref|L1> <phase>` — update item phase (`research`, `design`, `development`,
+    `review`, `qa`, `done`, `blocked`).
+  - `WAIT <kind> [owner/repo]#<n> [head <sha>] [from <alias>]` — open an owed row (`ci`,
+    `review`, `qa`, `merge`, `progress`, `handoff`, `answer`/`admin`); replaces retired `WAKE`
+    timers (#165). Do not declare `WAIT ci` on a deliberately red head.
+  - `NEXT_STEP: <action>` — record a durable coordinator `self` row (§8).
+  - `ROLE: @<bot> <role> [<reason>]` — coordinator-only runtime role assignment (cannot move
+    the coordinator role; see [ROLES.md](../ROLES.md)).
+
