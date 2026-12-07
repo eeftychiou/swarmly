@@ -47,6 +47,8 @@ import logging
 import os
 import re
 import shlex
+import shutil
+import stat
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -71,6 +73,27 @@ SESSION_ROOT = "swarmly-sessions"
 EFFORTS = {"low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max"}
 
 _PATCH_NAME = re.compile(r"[^A-Za-z0-9._-]+")
+
+#: dsh's bash tool runs every command with the variables named like
+#: ``/KEY|PASSWORD|SECRET|TOKEN/i`` removed (@deepseek-ai/dsh-subprocess, scrubbedParentEnv),
+#: and has no setting to keep one. Every name gh reads its token from contains TOKEN, so the
+#: agent's GH_TOKEN (github.token_env) also travels as this name, which survives, and a ``gh``
+#: wrapper first on the shell's PATH puts it back. git pushes through ``gh auth
+#: git-credential`` (the sandbox image's helper), so they find the wrapper too.
+GH_AUTH_ENV = "SWARMLY_GH_AUTH"
+#: Where gh is in the sandbox image (Debian's package).
+SANDBOX_GH = "/usr/bin/gh"
+
+
+def gh_wrapper(real_gh: str) -> str:
+    """The POSIX ``gh`` wrapper that restores GH_TOKEN from :data:`GH_AUTH_ENV`."""
+    return ("#!/bin/sh\n"
+            "# Written by swarmly's dsh adapter: dsh's shell drops variables named *TOKEN*,\n"
+            f"# so the agent's GitHub token arrives as {GH_AUTH_ENV} and goes back here.\n"
+            f'if [ -z "${{GH_TOKEN:-}}" ] && [ -n "${{{GH_AUTH_ENV}:-}}" ]; then\n'
+            f'  GH_TOKEN="${{{GH_AUTH_ENV}}}"; export GH_TOKEN\n'
+            "fi\n"
+            f"exec {shlex.quote(real_gh)} \"$@\"\n")
 
 
 def dsh_home(env: Dict[str, str]) -> Path:
@@ -156,12 +179,74 @@ class DshAdapter(ReasonixAdapter):
             return [self.sandbox.home_path(".dsh", SESSION_ROOT)]
         return [dsh_home(self._env()) / SESSION_ROOT]
 
+    def _wrapper_folder(self) -> Path:
+        return dsh_home(self._env()) / "swarmly" / "bin"
+
     def environment(self, base: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-        env = super().environment(base)
+        source = dict(base if base is not None else os.environ)
+        if source.get("PATH") and os.name != "nt" and self.sandbox is None:
+            # Our gh wrapper is put first again below. Left in here, the role guard (run by
+            # super()) would take it for the real gh, and the two wrappers would exec each other.
+            folder = self._wrapper_folder()
+            source["PATH"] = os.pathsep.join(part for part in source["PATH"].split(os.pathsep)
+                                             if part and Path(part) != folder)
+        env = super().environment(source)
         # dsh sends session telemetry to DeepSeek when feedback is given; a bot never
         # gives any, and the owner can still turn it on with extra_env.
         env.setdefault("DSH_TELEMETRY_DISABLED", "1")
+        if env.get("GH_TOKEN"):
+            self._carry_gh_token(env)
         return env
+
+    def _carry_gh_token(self, env: Dict[str, str]) -> None:
+        """Give the agent's GitHub token a name dsh's shell keeps, and put a ``gh`` that
+        reads it first on that shell's PATH (see :data:`GH_AUTH_ENV`)."""
+        try:
+            if self.sandbox is not None:
+                # The image's PATH starts with ~/.local/bin; the home is the agent's own.
+                self._write_wrapper_in_sandbox()
+            elif os.name != "nt":
+                folder = self._wrapper_folder()
+                # The real gh is looked up without our own folder, so a PATH that already
+                # starts with it (a run whose env came from an earlier one) still finds it.
+                rest = [part for part in env.get("PATH", "").split(os.pathsep)
+                        if part and Path(part) != folder]
+                # which(path="") would search the working directory: no PATH, no gh.
+                real = shutil.which("gh", path=os.pathsep.join(rest)) if rest else None
+                if not real:
+                    return                       # no gh to wrap: nothing for it to use
+                self._write_executable(folder, "gh", gh_wrapper(real))
+                env["PATH"] = os.pathsep.join([str(folder), *rest])
+            else:
+                return                           # a Windows host shell: no wrapper yet
+        except OSError as exc:
+            logger.warning("%s: could not write the gh wrapper for dsh (%s); gh in its "
+                           "shell will not see the GitHub token", self.alias, exc)
+            return
+        env[GH_AUTH_ENV] = env["GH_TOKEN"]
+
+    def _write_wrapper_in_sandbox(self) -> None:
+        text = gh_wrapper(SANDBOX_GH)
+        target = self.sandbox.home_path(".local", "bin", "gh")
+        # Bytes, not text: a CRLF copy (an older Windows write) must count as different.
+        if not (target.is_file() and not target.is_symlink()
+                and target.read_bytes() == text.encode("utf-8")):
+            self.sandbox.write_home_file(".local/bin", "gh", text)
+            target = self.sandbox.home_path(".local", "bin", "gh")
+        if target.is_file():
+            target.chmod(target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    @staticmethod
+    def _write_executable(folder: Path, name: str, text: str) -> None:
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / name
+        if not (target.is_file() and not target.is_symlink()
+                and target.read_bytes() == text.encode("utf-8")):
+            temp = folder / f".{name}.{uuid.uuid4().hex}.tmp"
+            with open(temp, "x", encoding="utf-8", newline="\n") as handle:
+                handle.write(text)
+            os.replace(temp, target)
+        target.chmod(0o755)
 
     def _write_patch(self, model: Optional[str], effort: Optional[str]) -> str:
         """Write this run's overlay and return the path the CLI sees it at."""

@@ -66,7 +66,9 @@ CLI_AUTH_ENV = (
 RUN_ENV = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
            "GH_TOKEN", "A2A_AGENT_ALIAS",
            # Set by the adapters themselves (environment()), for what a turn must not do.
-           "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "DSH_TELEMETRY_DISABLED")
+           "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "DSH_TELEMETRY_DISABLED",
+           # dsh's copy of GH_TOKEN under a name its shell keeps (adapters/dsh.py).
+           "SWARMLY_GH_AUTH")
 
 #: Adapter types that drive a desktop app's live session rather than starting a CLI, so
 #: there is nothing to put in a container.
@@ -523,7 +525,9 @@ class DockerSandbox:
             directory.mkdir(exist_ok=True)
         target = directory / name
         temp = directory / f".{name}.{uuid.uuid4().hex}.tmp"
-        with open(temp, "x", encoding="utf-8") as handle:     # "x": never an existing link
+        # newline="\n": a script written from a Windows host must not get CRLF line ends,
+        # or Linux reads "#!/bin/sh\r" as the interpreter and refuses to run it.
+        with open(temp, "x", encoding="utf-8", newline="\n") as handle:  # "x": never a link
             handle.write(text)
         os.replace(temp, target)                              # replaces a link, not its target
         return f"{CONTAINER_HOME}/{folder}/{name}"

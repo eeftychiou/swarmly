@@ -390,6 +390,24 @@ async def _check(config: AgentConfig, live: bool = False) -> int:
             print(f"project {pkey:<7} : {proj.cwd} ({proj.repo})")
     print(f"peers           : {', '.join(config.peers) or '(none configured)'}")
     notes: list = []
+    github = config.github
+    if github is not None and github.token_env \
+            and not re.search(r"\b(ghp|gho|ghu|ghs|ghr)_|github_pat_", github.token_env):
+        # The token is the agent's GitHub identity. Without it the runtime's `gh` (and git
+        # through gh) falls back to whatever account is signed in on this machine -- usually
+        # the owner's -- and nothing says so until GitHub shows the owner doing the bots' work.
+        held = bool(os.environ.get(github.token_env))
+        login = f"@{github.login}" if github.login else "(no login)"
+        print(f"github          : {login}, token from {github.token_env} "
+              f"({'present' if held else 'MISSING'})")
+        if not held:
+            notes.append(
+                f"github.token_env names {github.token_env}, which is not set (environment, "
+                "the .env beside this config, ~/.a2a-telegram.env or ~/.env): this agent's gh "
+                "then acts as the account signed in on this machine (gh auth status)"
+                + (f", not as {login}" if github.login else "")
+                + ". Put the bot account's token there -- docs/PROJECTS.md, \"A GitHub "
+                "account for the swarm\"")
     print(f"bus transport   : {_describe_bus(config, problems, notes)}")
     web = getattr(config, "web", None)
     if web is not None and getattr(web, "enabled", False):

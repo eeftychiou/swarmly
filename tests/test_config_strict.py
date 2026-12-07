@@ -3,8 +3,10 @@ keys it does not read, instead of guessing or ignoring them without a word."""
 
 import asyncio
 import io
+import os
 import unittest
 from contextlib import redirect_stdout
+from unittest import mock
 
 from swarmly.telegram import cli
 from swarmly.telegram.config import ConfigError, unknown_keys
@@ -101,6 +103,50 @@ class TestUnknownKeys(unittest.TestCase):
 
     def test_a_complete_config_has_none(self):
         self.assertEqual(make_config().unknown_keys, [])
+
+
+class TestGitHubTokenInCheck(unittest.TestCase):
+    """`check` says whose token the agent's gh will use: a missing github.token_env falls back
+    to the machine's own gh login (usually the owner), which used to go unnoticed."""
+
+    def _check(self, env):
+        config = make_config(github={"login": "swarm-bot", "token_env": "GH_TOKEN_UNIT_SWARM",
+                                     "poll_minutes": 0})
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=False), redirect_stdout(out):
+            if not env:
+                os.environ.pop("GH_TOKEN_UNIT_SWARM", None)
+            asyncio.run(cli._check(config))
+        return out.getvalue()
+
+    def test_a_missing_token_is_named_with_the_fallback(self):
+        text = self._check({})
+        self.assertIn("github          : @swarm-bot, token from GH_TOKEN_UNIT_SWARM (MISSING)", text)
+        self.assertIn("acts as the account signed in on this machine", text)
+
+    def test_a_present_token_is_reported_without_a_note(self):
+        text = self._check({"GH_TOKEN_UNIT_SWARM": "ghp_" + "x" * 36})
+        self.assertIn("token from GH_TOKEN_UNIT_SWARM (present)", text)
+        self.assertNotIn("acts as the account signed in on this machine", text)
+        self.assertNotIn("ghp_", text)
+
+    def test_a_token_pasted_into_token_env_is_a_problem_and_never_printed(self):
+        token = "ghp_" + "A1b2" * 9
+        config = make_config(github={"login": "swarm-bot", "token_env": token,
+                                     "poll_minutes": 0})
+        problems = config.validate()
+        self.assertTrue(any("holds a GitHub token" in p for p in problems), problems)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = asyncio.run(cli._check(config))
+        self.assertEqual(code, 1)
+        self.assertIn("holds a GitHub token", out.getvalue())
+        self.assertNotIn(token, out.getvalue())
+
+    def test_a_pasted_env_line_with_a_token_is_caught_too(self):
+        config = make_config(github={"login": "swarm-bot", "poll_minutes": 0,
+                                     "token_env": "GH_TOKEN=github_pat_" + "x" * 40})
+        self.assertTrue(any("holds a GitHub token" in p for p in config.validate()))
 
 
 if __name__ == "__main__":

@@ -130,10 +130,12 @@ projects:
 
 # GitHub durable plane and notification backstop
 github:
-  login: swarmly-hermes-bot            # this agent's own GitHub username (required unless poll_minutes: 0)
-  token_env: GH_TOKEN_HERMES           # env var holding that account's token (default GH_TOKEN);
+  login: example-swarm-bot             # the swarm's GitHub machine account, the same in every
+                                       # bot's config (required unless poll_minutes: 0)
+  token_env: GH_TOKEN_SWARM            # env var holding that account's token (default GH_TOKEN);
                                        # the agent's runtime gets it as GH_TOKEN, so its `gh`
-                                       # acts as the agent. Never point it at the owner's token.
+                                       # acts as the swarm account. Never point it at the
+                                       # owner's token -- see "A GitHub account for the swarm".
   poll_minutes: 5                      # backstop poll interval in minutes (0 disables backstop)
   mark_read: true                      # mark handled notifications as read on GitHub
   tracking_label: tracking             # label that marks a tracking issue: a close with
@@ -307,9 +309,89 @@ swarmly-telegram --config config.yaml gh-poll --once --json
   rather than run into the shared General session.
 
 ### GitHub token permissions
-When generating a Personal Access Token (PAT) for the agent:
-- **Classic token** (needed for the backstop: GitHub's notifications API does not accept
-  fine-grained tokens): `repo`, `notifications` and `read:org` scopes.
+- **Classic token** (needed for the backstop: GitHub's notifications API accepts only classic
+  personal access tokens): `repo` (or just `public_repo` when every project repository is
+  public) and `notifications`; add `read:org` when a repository belongs to an organization.
+  Leave `workflow` out unless the swarm should edit `.github/workflows/`: without it no bot
+  can change CI or the publish pipeline.
 - **Fine-grained token** (routing and `gh` use without the backstop, `github.poll_minutes: 0`):
-  Read and Write for **Issues** and **Pull requests**, Read-only for **Metadata**.
-- Store the token in an environment variable (e.g. `GH_TOKEN_HERMES`) referenced by `github.token_env` in `config.yaml`.
+  Read and Write for **Contents** (pushing branches), **Issues** and **Pull requests**,
+  Read-only for **Metadata**.
+- Store the token in an environment variable (e.g. `GH_TOKEN_SWARM`) referenced by `github.token_env` in `config.yaml`.
+
+---
+
+## 6. A GitHub account for the swarm
+
+Without a `github:` token the bots' `gh` uses whatever account is signed in on the machine,
+usually the owner's. Every comment, PR and merge then shows as the owner, the bots hold the
+owner's full rights (settings, other repositories, deleting them), and the coordinator cannot
+tell the owner's own PRs from the swarm's. Give the swarm an account of its own.
+
+**One account for the whole swarm, not one per bot.** Swarmly is built for one shared login:
+only the bot holding the coordinator lease reads its notifications (#83), merges and verdicts
+carry the bot's name inside the comment (#228), and the merge gate counts signed comment
+verdicts, not GitHub reviews. GitHub's Terms of Service also let a person keep **no more than
+one free machine account** in addition to their free personal account, so per-bot accounts
+would each have to be paid and would buy nothing the swarm uses.
+
+### Setup
+
+1. **Create the account.** In a private browser window, sign up at github.com with an
+   address you control (a plus address such as `you+swarm@example.com` works). Pick a name
+   that says what it is, for example `<you>-swarm-bot`. Turn on two-factor authentication
+   and keep the recovery codes. In the profile bio, say it is a machine account run by
+   `@<you>`.
+2. **Give it access to each project repository.** As the owner: the repository's
+   **Settings → Collaborators → Add people**, invite the account. On a personal repository a
+   collaborator can push, comment and merge but cannot change settings. In an organization,
+   give it the **Write** role. Then, signed in as the bot, accept the invitation
+   (`https://github.com/<owner>/<repo>/invitations`) and set the repository's **Watch** to
+   **All Activity**, so new issues and PRs reach its notifications and the backstop.
+3. **Create its token.** Signed in as the bot: **Settings → Developer settings → Personal
+   access tokens → Tokens (classic) → Generate new token (classic)**, with the scopes under
+   "GitHub token permissions" above and an expiry (90 days, with a reminder to renew).
+4. **Put the token where the bots read it**: the `.env` beside each bot's `config.yaml`, or
+   once in `~/.a2a-telegram.env` for every bot on the host:
+   ```dotenv
+   GH_TOKEN_SWARM=ghp_...
+   ```
+   Remove any line that hands the bots the owner's token (for example a `GH_TOKEN=` set to it).
+5. **Name it in every bot's `config.yaml`**, the same in each, since any bot may hold the
+   coordinator lease:
+   ```yaml
+   github:
+     login: <you>-swarm-bot
+     token_env: GH_TOKEN_SWARM
+   ```
+6. **Let git push as the account too.** The runtime's `gh` uses the token, but a plain
+   `git push` over HTTPS uses the machine's credential helper (on Windows, Git Credential
+   Manager, which holds the owner's login). In each checkout the bots push from, route
+   github.com through `gh`, which hands git the token when `GH_TOKEN` is set and its own
+   login otherwise:
+   ```bash
+   git config credential.https://github.com.helper ""
+   git config --add credential.https://github.com.helper '!gh auth git-credential'
+   ```
+   The Docker sandbox already does this. Commit authorship is unchanged: commits keep the
+   agent's own git identity (`AGENTS.md` §4).
+7. **Restart the bots and check.** `swarmly-telegram --config config.yaml check` prints
+   `github : @<you>-swarm-bot, token from GH_TOKEN_SWARM (present)`, and notes it when the
+   variable is missing. `swarmly-telegram --config config.yaml gh-poll --once` proves the
+   token against GitHub.
+
+**DeepSeek Harness (`type: dsh`).** dsh's shell drops every variable whose name contains
+`KEY`, `PASSWORD`, `SECRET` or `TOKEN`, so `GH_TOKEN` never reaches the commands it runs. The
+dsh adapter therefore also passes the token as `SWARMLY_GH_AUTH` and puts a small `gh` wrapper
+first on that shell's PATH (`~/.local/bin/gh` in the sandbox, `~/.dsh/swarmly/bin/gh` on a
+Linux or macOS host) that sets `GH_TOKEN` from it. Pushes go through `gh` as well. A dsh bot
+on a Windows host without the sandbox gets no wrapper yet.
+
+**A host whose own `gh` is signed in.** Wherever the token does not reach a command, `gh`
+falls back to the login stored on that machine. To keep that login for your own use (or
+another agent's) while the bot never sees it, give the bot's service an empty gh config of
+its own, for example `Environment=GH_CONFIG_DIR=%h/.config/gh-swarmly` in its systemd unit:
+a lost token then fails loudly instead of acting as the owner.
+
+The token reaches every agent's runtime as `GH_TOKEN`, and a turn can print it: treat it as
+shared by the whole swarm, and revoke it from the bot account's settings if one leaks.

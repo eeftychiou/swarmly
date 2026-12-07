@@ -212,6 +212,117 @@ class DshTest(unittest.TestCase):
         self.assertEqual(adapter.transcript_roots(),
                          [Path("/host/sandbox/.dsh/swarmly-sessions")])
 
+    @unittest.skipIf(os.name == "nt", "the host wrapper is POSIX only")
+    def test_the_github_token_survives_dshs_shell_scrub_on_the_host(self):
+        import subprocess
+        bin_dir = Path(self.tmp.name) / "bin"
+        bin_dir.mkdir()
+        fake = bin_dir / "gh"
+        fake.write_text('#!/bin/sh\necho "token=${GH_TOKEN:-none} args=$*"\n')
+        fake.chmod(0o755)
+        adapter = self.adapter()
+        adapter.github_token_env = "GH_TOKEN_UNIT"
+        env = adapter.environment({"PATH": f"{bin_dir}:/bin:/usr/bin", "GH_TOKEN_UNIT": "tok123"})
+        self.assertEqual(env["GH_TOKEN"], "tok123")
+        self.assertEqual(env["SWARMLY_GH_AUTH"], "tok123")
+        wrapper_dir = self.home / "swarmly" / "bin"
+        self.assertTrue(env["PATH"].startswith(str(wrapper_dir) + os.pathsep))
+        # What dsh's bash child sees: every *TOKEN* name gone.
+        scrubbed = {k: v for k, v in env.items()
+                    if not any(w in k.upper() for w in ("KEY", "PASSWORD", "SECRET", "TOKEN"))}
+        out = subprocess.run(["gh", "api", "user"], env=scrubbed, capture_output=True,
+                             text=True, check=True).stdout
+        self.assertEqual(out.strip(), "token=tok123 args=api user")
+        # A second run neither rewrites the wrapper into itself nor stacks PATH entries.
+        adapter.environment({"PATH": env["PATH"], "GH_TOKEN_UNIT": "tok123"})
+        self.assertIn(str(fake), (wrapper_dir / "gh").read_text())
+
+    @unittest.skipIf(os.name == "nt", "the host wrapper is POSIX only")
+    def test_a_path_that_already_starts_with_the_wrapper_still_gets_the_token(self):
+        bin_dir = Path(self.tmp.name) / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "gh").write_text("#!/bin/sh\n")
+        (bin_dir / "gh").chmod(0o755)
+        adapter = self.adapter()
+        adapter.github_token_env = "GH_TOKEN_UNIT"
+        first = adapter.environment({"PATH": str(bin_dir), "GH_TOKEN_UNIT": "tok"})
+        again = adapter.environment({"PATH": first["PATH"], "GH_TOKEN_UNIT": "tok"})
+        self.assertEqual(again["SWARMLY_GH_AUTH"], "tok")
+        self.assertEqual(again["PATH"], first["PATH"])        # one entry, not two
+        wrapper = (self.home / "swarmly" / "bin" / "gh").read_text()
+        self.assertIn(f"exec {bin_dir / 'gh'}", wrapper)
+        self.assertNotIn("\r", wrapper)
+
+    @unittest.skipIf(os.name == "nt", "the host wrapper is POSIX only")
+    def test_with_the_role_guard_the_two_wrappers_never_exec_each_other(self):
+        import subprocess
+        bin_dir = Path(self.tmp.name) / "bin"
+        bin_dir.mkdir()
+        fake = bin_dir / "gh"
+        fake.write_text('#!/bin/sh\necho "real token=${GH_TOKEN:-none}"\n')
+        fake.chmod(0o755)
+        adapter = self.adapter()
+        adapter.github_token_env = "GH_TOKEN_UNIT"
+        adapter.role_name = "developer"
+        adapter.guard_dir = Path(self.tmp.name) / "guard"
+        base = {"PATH": f"{bin_dir}:/bin:/usr/bin", "GH_TOKEN_UNIT": "tok123",
+                "HOME": self.tmp.name}
+        first = adapter.environment(base)
+        # A transport started from a shell whose PATH already holds both wrappers.
+        again = adapter.environment({**base, "PATH": first["PATH"]})
+        scrubbed = {k: v for k, v in again.items()
+                    if not any(w in k.upper() for w in ("KEY", "PASSWORD", "SECRET", "TOKEN"))}
+        out = subprocess.run(["gh", "api", "user"], env=scrubbed, capture_output=True,
+                             text=True, timeout=30)
+        self.assertEqual(out.stdout.strip(), "real token=tok123", out.stderr)
+
+    def test_a_copy_inherited_from_the_host_never_reaches_a_runtime(self):
+        from swarmly.telegram.adapters.base import is_secret_env
+        self.assertTrue(is_secret_env("SWARMLY_GH_AUTH"))
+        env = self.adapter().environment({"PATH": "/bin", "SWARMLY_GH_AUTH": "stale"})
+        self.assertNotIn("SWARMLY_GH_AUTH", env)
+
+    def test_the_sandbox_writes_home_files_with_unix_line_ends(self):
+        from types import SimpleNamespace
+        from swarmly.telegram.sandbox import DockerSandbox
+        home = Path(self.tmp.name) / "box"
+        home.mkdir()
+        fake = SimpleNamespace(host_home=home)
+        DockerSandbox.write_home_file(fake, ".local/bin", "gh", "#!/bin/sh\nexec gh\n")
+        self.assertEqual((home / ".local" / "bin" / "gh").read_bytes(), b"#!/bin/sh\nexec gh\n")
+
+    def test_no_github_token_means_no_wrapper_and_no_copy(self):
+        env = self.adapter().environment({"PATH": "/bin"})
+        self.assertNotIn("SWARMLY_GH_AUTH", env)
+        self.assertFalse((self.home / "swarmly" / "bin").exists())
+
+    def test_in_the_sandbox_the_gh_wrapper_goes_first_on_the_images_path(self):
+        host_home = Path(self.tmp.name) / "box-home"
+        host_home.mkdir()
+
+        class Box:
+            def write_home_file(self, folder, name, text):
+                target = host_home / folder / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text)
+                return f"/home/agent/{folder}/{name}"
+
+            def home_path(self, *parts):
+                return host_home.joinpath(*parts)
+
+        adapter = self.adapter()
+        adapter.sandbox = Box()
+        adapter.github_token_env = "GH_TOKEN_UNIT"
+        env = adapter.environment({"PATH": "/bin", "GH_TOKEN_UNIT": "tok123"})
+        self.assertEqual(env["SWARMLY_GH_AUTH"], "tok123")
+        self.assertEqual(env["PATH"], "/bin")           # the image's own PATH applies inside
+        wrapper = host_home / ".local" / "bin" / "gh"
+        self.assertIn("exec /usr/bin/gh", wrapper.read_text())
+        if os.name != "nt":
+            self.assertTrue(os.access(wrapper, os.X_OK))
+        from swarmly.telegram.sandbox import RUN_ENV
+        self.assertIn("SWARMLY_GH_AUTH", RUN_ENV)
+
     def test_an_empty_run_names_the_node_version(self):
         async def runner(argv, cwd, env, timeout):
             return Done("", "", 0)              # dsh on Node 22.16: nothing, exit 0

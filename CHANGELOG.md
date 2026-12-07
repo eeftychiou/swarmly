@@ -6,6 +6,25 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **A GitHub account for the swarm** ([docs/PROJECTS.md](docs/PROJECTS.md) §6): why the bots
+  share one machine account rather than the owner's login or one account each, and the setup
+  steps: invite it as a collaborator, a classic token with minimal scopes, `.env` and
+  `config.yaml`, and routing `git push` through `gh` so pushes use it too.
+- `swarmly-telegram check` prints which GitHub login and token variable the agent uses, and
+  notes when that variable is unset: the agent's `gh` then acts as the machine's own login,
+  usually the owner's. A GitHub token pasted into `github.token_env` (which takes the name of
+  the variable holding it) is now a config problem, named without printing the token.
+
+### Fixed
+
+- **dsh bots can use `gh` with the swarm's token.** DeepSeek Harness strips every variable
+  named `*TOKEN*` from its shell, so `GH_TOKEN` never reached `gh`, which fell back to the
+  machine's own login or to none. The dsh adapter now also passes it as `SWARMLY_GH_AUTH`,
+  with a `gh` wrapper first on the shell's PATH that restores it (in the sandbox and on a
+  POSIX host).
+
 ## [0.16.0] - 2026-12-06
 
 ### Added
