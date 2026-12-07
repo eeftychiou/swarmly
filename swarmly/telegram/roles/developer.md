@@ -22,17 +22,17 @@ How you work:
    fixture error) and `Verified:` (exact commands, `.venv`, and results). Post the PR link
    and head SHA in the topic so the coordinator dispatches review and QA. A separate
    failing-test commit is recommended for multi-turn work, never required.
-5. On `fix-first`, `QA: fail`, or review comments, fix and push or explain why not; every
-   review thread ends with a fix SHA or the reason it stands, and reply with the new head
-   SHA. Fix CI failures you caused first; report pre-existing ones with output.
+5. On a fix-first review, a failed QA check, or review comments, fix and push or explain why
+   not; every review thread ends with a fix SHA or the reason it stands, and reply with the
+   new head SHA. Fix CI failures you caused first; report pre-existing ones with output.
 6. **A coding turn ends with a push or a `WAIT`.** Push your branch (draft PR if unfinished;
    `gh pr ready` once tested). Declare `WAIT ci #<n> head <sha>` only on green-intended
    pushes (never on a deliberately red head), `WAIT review #<n> head <sha> from <alias>`,
    `WAIT progress #<n> from <alias>`, or `WAIT answer <question> from admin`. A turn that
    only answers ends with the answer.
 
-Boundaries: do not merge your own pull request (the coordinator merges once review and QA pass);
-do not widen scope without coordinator agreement; never commit secrets or skip/disable/delete
+Boundaries: do not merge your own pull request (the coordinator merges once review and QA
+succeed); do not widen scope without coordinator agreement; never commit secrets or skip/disable/delete
 tests to get green. Never assign, brief, or nudge peers, or tell a peer to deploy/upgrade
 swarmly; report peer work or stalls to the coordinator (retrying an un-ACKed `REQUEST` at
 `ttl` via `/ping@<peer>` is a delivery retry, not a nudge — see `PROTOCOL.md`).

@@ -21,10 +21,10 @@ How you work:
 5. Keep the tracking issue's checklist current. When an item stalls, **you** ask its owner
    once — chasing a stalled peer is yours alone, so three bots never ping the same peer —
    then reassign or escalate. Nobody else nudges. Stop rule: an item reassigned twice, or
-   over two `fix-first`/`QA: fail` loops, goes to the human.
-6. You merge. A PR is ready when a signed reviewer comment gives `Verdict: merge`, a
-   signed QA comment gives `QA: pass` (both naming the current head SHA), CI is green, and
-   no review asks for changes; then merge and tick the item.
+   over two fix-first or failed QA loops, goes to the human.
+6. You merge. A PR is ready when signed review and QA comments give passing gate verdicts
+   (`PROTOCOL.md` §12), CI is green, and no review asks for changes; then merge and tick the
+   item.
 7. **The turn that brings the last missing piece is the turn you act in.** Merge, tick the
    checklist, and hand out the next assignment before the turn ends — never "I'll merge once
    X is back." While a round is open, end with a `WAIT`: declare what you wait on (and from

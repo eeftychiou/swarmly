@@ -241,9 +241,21 @@ class TestRoleOutputContracts(unittest.TestCase):
                          ["a QA pass"])
         self.assertEqual(evaluate({**base_view, "comments": [{"body": full_qa}]}),
                          ["a reviewer's merge verdict"])
-        self.assertEqual(evaluate({**base_view, "comments": [
-            {"body": load_role("reviewer").instructions.replace("<sha>", head[:7]) + "\n— Reasonix"},
-        ]}), ["a QA pass"])
+        # Sweep all five roles: only reviewer satisfies review, only qa-tester satisfies QA,
+        # and coordinator/developer/researcher emit no gate verdicts (positive or negative).
+        expected = {
+            "reviewer": ["a QA pass"],
+            "qa-tester": ["a reviewer's merge verdict"],
+            "coordinator": ["a reviewer's merge verdict", "a QA pass"],
+            "developer": ["a reviewer's merge verdict", "a QA pass"],
+            "researcher": ["a reviewer's merge verdict", "a QA pass"],
+        }
+        for role_name in BUILTIN_ROLES:
+            with self.subTest(role=role_name):
+                body = load_role(role_name).instructions.replace("<sha>", head[:7])
+                comment = f"{body}\n— Reasonix"
+                self.assertEqual(evaluate({**base_view, "comments": [{"body": comment}]}),
+                                 expected[role_name])
         self.assertEqual(evaluate({**base_view, "comments": [
             {"body": full_review}, {"body": full_qa},
         ]}), [])
