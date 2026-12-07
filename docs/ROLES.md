@@ -14,11 +14,11 @@ not do), so agents check each other instead of overlapping.
 
 | Role | What it does | Must not |
 |---|---|---|
-| `coordinator` | turns a goal into a tracking issue and small issues with acceptance criteria, assigns them — the only role that briefs or hands work to a bot, keeps status, is the only one who nudges a stalled peer (once, before reassigning or escalating), merges PRs once approved, QA-passed and green in the same turn the last missing piece arrives, posts the round-end report in the round's topic when the tracking issue closes (`github.tracking_label`), escalates to the human | write product code, approve PRs, merge before review and QA, decide what only the human can, tell a peer to install/upgrade/pull/switch swarmly — the admin deploys |
-| `developer` | implements assigned issues as tested pull requests, answers review | merge its own PR, widen scope, skip tests |
-| `reviewer` | reviews pull requests in one pass with every blocker listed, severities, and a **merge** (Approve) / **fix-first** (Request changes) verdict | push to the author's branch, approve its own work, report blockers one review at a time |
-| `qa-tester` | tests a PR against its acceptance criteria, reports **pass** / **fail** with reproduction steps, files bugs | fix product code, report checks it did not run |
-| `researcher` | answers technical questions with sources and a recommendation on the issue that asked | change the project's code |
+| `coordinator` | turns a goal into a tracking issue and small issues (or slices) with acceptance criteria, assigns them via `ASSIGN:` (holding blocked slices) — the only role that briefs or hands work to a bot, keeps status, is the only one who nudges a stalled peer (once, before reassigning or escalating; escalates after two reassignments or >2 `fix-first`/`QA: fail` loops), merges PRs once reviewed (`Verdict: merge`), QA-passed (`QA: pass`) and green in the same turn the last missing piece arrives, posts the round-end report in the round's topic when the tracking issue closes (`github.tracking_label`), escalates to the human | write product code, approve PRs, merge before review and QA, decide what only the human can, tell a peer to install/upgrade/pull/switch swarmly — the admin deploys |
+| `developer` | implements assigned issues as tested pull requests (acceptance-test-first with `Red:` / `Verified:`), posts PR + head SHA in the topic, answers review with fix SHAs | merge its own PR, widen scope, skip tests, push `WAIT ci` on a deliberately red head |
+| `reviewer` | reviews pull requests in one pass with every blocker listed, severities, head SHA, and a signed `Verdict: merge` / `Verdict: fix-first` PR comment (never formal GitHub review) | push to the author's branch, approve its own work, report blockers one review at a time, write QA's verdict unless transport-declared stand-in |
+| `qa-tester` | tests a PR's acceptance criteria and regressions end-to-end, reports head SHA, commands, and `QA: pass` / `QA: fail` signed PR comment (unrun checks marked "not run"), files bugs | fix product code, push commits to the PR branch under test, report checks it did not run, write reviewer's verdict |
+| `researcher` | answers technical questions within a stated time box using primary sources (version + date), naming the decision and owner in a signed issue comment | change the project's code or commit scratch files |
 
 The full text of each is in [`swarmly/telegram/roles/`](../swarmly/telegram/roles/).
 
@@ -30,9 +30,11 @@ not pinged by three bots at once.
 
 **Only the lease holder dispatches (#227).** The coordinator — whoever holds the lease, the
 configured one or the acting coordinator after a failover — is the one that briefs, assigns and
-hands work to a bot. Every other role says so in its own text: it reports the work it sees to
-the coordinator, and the coordinator hands it over. A reviewer's "Codex should review #170", or
-a developer's wake naming three bots, is a second dispatcher the round does not have.
+hands work to a bot. Each role carries a one-line statement of the dispatcher, nudge, and
+admin-deploys rules; the full rules, escalation ladder, and control-line syntax (`LINK:`,
+`ASSIGN:`, `PHASE:`, `WAIT`, `NEXT_STEP:`, `ROLE:`) live in
+[`telegram/PROTOCOL.md`](telegram/PROTOCOL.md). A reviewer's "Codex should review #170", or
+a developer's message naming three bots, is a second dispatcher the round does not have.
 
 **A parent issue closes with its last slice (#227).** When an issue lists sub-issues or pull
 requests — a checklist, or a line that says what the list is ("split into #a, #b", "slices:
@@ -74,8 +76,8 @@ The coordinator role can be held by an **acting coordinator** under an append-on
 - When the appointed coordinator is offline, frozen, or its lease lapses past `takeover_minutes`,
   the first eligible successor in succession order (`reviewer` -> `qa-tester` -> `developer`)
   takes over as acting coordinator at term `N+1`.
-- The acting coordinator inherits coordinator duties: merging approved, QA-passed, green PRs in
-  the same turn, nudging stalled peers, arming WAKE timers, and posting round reports.
+- The acting coordinator inherits coordinator duties: merging reviewed, QA-passed, green PRs in
+  the same turn, nudging stalled peers, declaring `WAIT` rows, and posting round reports.
 - An acting coordinator does **not** inherit owner or admin powers (`/role`, `/admit`, `/remove`).
 - A demoted or returning coordinator yields the lease and steps down to peer.
 

@@ -113,29 +113,171 @@ class TestPrompt(unittest.TestCase):
             self.assertEqual(build_adapter(config(tmp)).role_text, "")
 
 
-class TestOnlyTheLeaseHolderDispatches(unittest.TestCase):
-    """#227 item 1: a peer reports to the coordinator; only the coordinator hands work out.
+class TestSharedRoleRules(unittest.TestCase):
+    """Cross-role rules asserted once each (#533/#538): dispatch, nudging, admin deploys,
+    merger boundaries, WAIT line parsing, and role size bounds."""
 
-    The 22 Oct cases: a reviewer sent another reviewer to a PR, and a developer posted a wake
-    that pinged three bots. A prompt cannot stop a model, but the role texts are what every
-    turn is framed with, so the rule has to be in them — and tested there.
-    """
-
-    def test_every_other_role_says_it_does_not_dispatch(self):
-        from swarmly.telegram.roles import BUILTIN_ROLES, load_role
-        for name in BUILTIN_ROLES:
-            if name == "coordinator":
-                continue
+    def test_builtin_role_sizes_stay_within_budget(self):
+        self.assertLessEqual(len(load_role("coordinator").instructions), 4500)
+        for name, cap in (("developer", 2784), ("reviewer", 2873),
+                          ("qa-tester", 1927), ("researcher", 1473)):
             with self.subTest(role=name):
-                text = load_role(name).instructions
-                self.assertIn("never brief or assign another bot", text)
-                self.assertIn("coordinator", text)
+                self.assertLessEqual(len(load_role(name).instructions), cap)
 
-    def test_the_coordinator_is_the_one_dispatcher(self):
-        from swarmly.telegram.roles import load_role
-        text = load_role("coordinator").instructions
-        self.assertIn("You are the one dispatcher", text)
-        self.assertNotIn("never brief or assign another bot", text)   # it does dispatch
+    def test_dispatcher_nudge_and_admin_deploys_rules(self):
+        coord = flat("coordinator")
+        self.assertIn("You are the one dispatcher", coord)
+        self.assertIn("chasing a stalled peer is yours alone", coord)
+        self.assertIn("The admin deploys; you do not", coord)
+        self.assertIn("You merge", coord)
+        self.assertIn("never switch roles for availability", coord)
+        self.assertIn("ROLE: @<bot> <role> <reason>", coord)
+        self.assertNotIn("Never assign, brief, or nudge peers", coord)
+        self.assertNotIn("delivery retry", coord)
+
+        for name in ("developer", "reviewer", "qa-tester", "researcher"):
+            with self.subTest(role=name):
+                text = flat(name)
+                self.assertIn("Never assign, brief, or nudge peers, or tell a peer to "
+                              "deploy/upgrade swarmly", text)
+                self.assertIn("report peer work or stalls to the coordinator", text)
+                self.assertIn("retrying an un-ACKed `REQUEST` at `ttl` via `/ping@<peer>` is a "
+                              "delivery retry, not a nudge", text)
+                self.assertIn("`PROTOCOL.md`", text)
+                self.assertNotIn("The admin deploys; you do not", text)
+
+    def test_only_coordinator_merges_and_reviewer_uses_pr_comments(self):
+        for name in ("developer", "reviewer", "qa-tester"):
+            with self.subTest(role=name):
+                self.assertIn("coordinator merges", flat(name))
+        self.assertIn("never a formal GitHub review", flat("reviewer"))
+
+    def test_wait_examples_parse(self):
+        from swarmly.telegram.wait_line import parse_line as parse_wait
+        root = Path(__file__).resolve().parent.parent
+        sources = [
+            ("coordinator.md", load_role("coordinator").instructions, 5),
+            ("developer.md", load_role("developer").instructions, 4),
+            ("PROTOCOL.md §12", (root / "docs" / "telegram" / "PROTOCOL.md").read_text(
+                encoding="utf-8").split("## 12.", 1)[1], 4),
+        ]
+        for label, text_block, minimum in sources:
+            seen = 0
+            for line in text_block.splitlines():
+                for piece in line.split("`")[1::2]:
+                    text = piece.strip()
+                    if not text.startswith("WAIT "):
+                        continue
+                    text = (text.replace("[owner/repo]", "").replace("<n>", "75")
+                            .replace("<sha>", "38f1977").replace("<peer>", "Reasonix")
+                            .replace("<alias>", "Reasonix").replace("<question>", "the creds"))
+                    kinds = (("review", "qa", "merge") if " head " in text
+                             else ("progress", "handoff")) if "<kind>" in text else ("",)
+                    for k in kinds:
+                        candidate = text.replace("<kind>", k) if k else text
+                        with self.subTest(source=label, line=candidate):
+                            parse_wait(candidate, topic="tg-1", at=1000.0)
+                    seen += 1
+            self.assertGreaterEqual(seen, minimum, f"{label}: too few WAIT examples")
+
+
+class TestRoleOutputContracts(unittest.TestCase):
+    """#538: each role names its output contract, and pasting the real contract text from
+    reviewer.md and qa-tester.md with a head and signature satisfies merge_gate.evaluate()."""
+
+    @staticmethod
+    def _contract_template(role_name: str, head: str, alias: str) -> str:
+        text = load_role(role_name).instructions
+        after = text.split("**Output contract:**", 1)[1]
+        for span in after.split("`")[1::2]:
+            if "<sha>" in span:
+                return span.replace("<sha>", head[:7]) + f"\n— {alias}"
+        raise AssertionError(f"{role_name}: no <sha> contract template found")
+
+    @staticmethod
+    def _contract_block(role_name: str, head: str, alias: str) -> str:
+        text = load_role(role_name).instructions
+        block = text.split("**Output contract:**", 1)[1].split("Boundaries:", 1)[0].strip()
+        return block.replace("<sha>", head[:7]).replace("<your alias>", alias) + f"\n— {alias}"
+
+    def test_roles_state_output_contracts(self):
+        dev = flat("developer")
+        self.assertIn("Red:", dev)
+        self.assertIn("Verified:", dev)
+        self.assertIn("Do not edit the red test to make the fix pass", dev)
+        self.assertIn("red CI alone is not evidence", dev)
+        self.assertIn("coding turn ends with a push or a `WAIT`", dev)
+        self.assertIn("Verdict: merge", flat("reviewer"))
+        self.assertIn("fix-first", flat("reviewer"))
+        self.assertIn("alone on the last line", flat("reviewer"))
+        self.assertIn("QA: pass", flat("qa-tester"))
+        self.assertIn("write `fail` instead of `pass`", load_role("qa-tester").instructions)
+        self.assertIn("alone on the last line", flat("qa-tester"))
+        self.assertIn("Output contract:", flat("researcher"))
+
+    def test_reviewer_and_qa_contract_comments_satisfy_merge_gate(self):
+        from swarmly.telegram.merge_gate import evaluate
+        head = "abcdef1234567"
+        base_view = {
+            "headRefOid": head,
+            "statusCheckRollup": [{"conclusion": "SUCCESS", "status": "COMPLETED"}],
+            "commits": [{"authors": [{"name": "Antigravity"}]}],
+        }
+        review_comment = self._contract_template("reviewer", head, "Reasonix")
+        qa_comment = self._contract_template("qa-tester", head, "Codex")
+        self.assertEqual(evaluate({**base_view, "comments": [{"body": review_comment}]}),
+                         ["a QA pass"])
+        self.assertEqual(evaluate({**base_view, "comments": [{"body": qa_comment}]}),
+                         ["a reviewer's merge verdict"])
+        self.assertEqual(evaluate({**base_view, "comments": [
+            {"body": review_comment}, {"body": qa_comment},
+        ]}), [])
+
+        # Even pasting the full Output contract paragraph must neither trigger fix-first/fail
+        # nor satisfy the other role's half of the gate on its own.
+        full_qa = self._contract_block("qa-tester", head, "Codex")
+        full_review = self._contract_block("reviewer", head, "Reasonix")
+        self.assertEqual(evaluate({**base_view, "comments": [{"body": full_review}]}),
+                         ["a QA pass"])
+        self.assertEqual(evaluate({**base_view, "comments": [{"body": full_qa}]}),
+                         ["a reviewer's merge verdict"])
+        # Sweep all five roles: only reviewer satisfies review, only qa-tester satisfies QA,
+        # and coordinator/developer/researcher emit no gate verdicts (positive or negative).
+        expected = {
+            "reviewer": ["a QA pass"],
+            "qa-tester": ["a reviewer's merge verdict"],
+            "coordinator": ["a reviewer's merge verdict", "a QA pass"],
+            "developer": ["a reviewer's merge verdict", "a QA pass"],
+            "researcher": ["a reviewer's merge verdict", "a QA pass"],
+        }
+        for role_name in BUILTIN_ROLES:
+            with self.subTest(role=role_name):
+                body = load_role(role_name).instructions.replace("<sha>", head[:7])
+                comment = f"{body}\n— Reasonix"
+                self.assertEqual(evaluate({**base_view, "comments": [{"body": comment}]}),
+                                 expected[role_name])
+        self.assertEqual(evaluate({**base_view, "comments": [
+            {"body": full_review}, {"body": full_qa},
+        ]}), [])
+
+        # Negative controls: missing head, inline signature, author self-signature, or fix-first.
+        self.assertTrue(evaluate({**base_view, "comments": [
+            {"body": review_comment.replace(head[:7], "no-sha")}, {"body": qa_comment},
+        ]}))
+        inline_qa = qa_comment.replace("\n— ", " — ")
+        inline_missing = evaluate({**base_view, "comments": [
+            {"body": review_comment}, {"body": inline_qa},
+        ]})
+        self.assertIn("a QA pass", inline_missing)
+        self.assertTrue(any("unsigned verdict" in m for m in inline_missing))
+        self.assertTrue(evaluate({**base_view, "comments": [
+            {"body": self._contract_template("reviewer", head, "Antigravity")},
+            {"body": qa_comment},
+        ]}))
+        self.assertTrue(evaluate({**base_view, "comments": [
+            {"body": review_comment.replace("Verdict: merge", "Verdict: fix-first")},
+            {"body": qa_comment},
+        ]}))
 
 
 class TestChannelSurfaces(unittest.TestCase):
@@ -224,14 +366,14 @@ class TestTheCoordinatorActsInTheTurnThatUnblocksIt(unittest.TestCase):
     piece, so a round cannot stall on "I'll merge once X is back"."""
 
     def test_the_role_says_to_act_in_that_turn(self):
-        # Whitespace is flattened: the role text wraps, the rule is what matters.
-        instructions = " ".join(load_role("coordinator").instructions.split())
+        instructions = flat("coordinator")
         self.assertIn("The turn that brings the last missing piece is the turn you act in",
                       instructions)
-        self.assertIn("merge, tick the checklist, and hand out the next assignment before "
+        self.assertIn("Merge, tick the checklist, and hand out the next assignment before "
                       "the turn ends", instructions)
-        self.assertIn("Never \"I'll merge once X is back\"", instructions)
-        self.assertIn("a promise to act later is how a round stalls", instructions)
+        self.assertIn("never \"I'll merge once X is back.\"", instructions)
+        self.assertIn("declare what you wait on (and from whom when a peer owes it)",
+                      instructions)
 
     def test_only_the_coordinator_carries_the_rule(self):
         for name in ("developer", "reviewer", "qa-tester", "researcher"):
@@ -262,98 +404,5 @@ class TestTheReviewerListsEveryBlockerInOnePass(unittest.TestCase):
                 self.assertNotIn("One pass, every blocker", load_role(name).instructions)
 
 
-class TestOnlyTheCoordinatorNudges(unittest.TestCase):
-    """Issue #33: one role chases a stalled peer, once, so three bots do not ping it."""
-
-    NUDGE_RULE = ("only the coordinator nudges a stalled agent, once, before it reassigns or "
-                  "escalates")
-
-    def test_the_coordinator_is_the_one_who_asks_once(self):
-        instructions = flat("coordinator")
-        self.assertIn("you ask its owner once", instructions)
-        self.assertIn("chasing a stalled peer is yours alone", instructions)
-        self.assertIn("Nobody else nudges", instructions)
-
-    def test_every_other_role_reports_the_stall_instead(self):
-        for name in ("developer", "reviewer", "qa-tester", "researcher"):
-            with self.subTest(role=name):
-                instructions = flat(name)
-                self.assertIn(self.NUDGE_RULE, instructions)
-                self.assertIn("report the stall to it instead", instructions)
-
-
-class TestTheDeliveryRetryIsNotANudge(unittest.TestCase):
-    """Issue #57: the prompts said "do not chase a peer that is not answering", which an agent
-    can read as "no ACK, so skip the ladder". The ACK-less retry is carved out explicitly."""
-
-    def test_every_prompt_that_forbids_chasing_allows_the_retry(self):
-        for name in ("developer", "reviewer", "qa-tester", "researcher"):
-            with self.subTest(role=name):
-                instructions = flat(name)
-                self.assertIn("A REQUEST of yours still without an ACK is not that", instructions)
-                self.assertIn("at its `ttl`, re-send it with `/ping`, then take the next rung "
-                              "of the escalation ladder", instructions)
-                self.assertIn("a retry is not a nudge", instructions)
-
-    def test_the_retry_is_only_carved_out_where_chasing_is_forbidden(self):
-        self.assertNotIn("do not chase a peer", flat("coordinator").lower())
-        self.assertIn("chasing a stalled peer is yours alone", flat("coordinator"))
-        # The coordinator is the one who chases, so the carve-out must not leak into its
-        # prompt: it would read as permission it does not need and blur the rule (#59).
-        self.assertNotIn("a retry is not a nudge", flat("coordinator"))
-
-
-class TestBuiltinRolesNameTheMerger(unittest.TestCase):
-    def test_the_coordinator_merges_and_nobody_else_does(self):
-        self.assertIn("You merge", load_role("coordinator").instructions)
-        for name in ("developer", "reviewer", "qa-tester"):
-            with self.subTest(role=name):
-                self.assertIn("coordinator merges", load_role(name).instructions)
-        self.assertIn("Request changes", load_role("reviewer").instructions)
-
-
-class TestTheAdminDeploys(unittest.TestCase):
-    """Issue #66: the coordinator never tells a peer to install, upgrade, pull or switch the
-    swarmly it runs on -- the admin deploys, and a merge notice only says what landed."""
-
-    def test_the_rendered_coordinator_prompt_carries_the_rule(self):
-        prompt = " ".join(load_role("coordinator").prompt().split())
-        self.assertIn("The admin deploys; you do not", prompt)
-        self.assertIn("Never tell a peer to install, upgrade, pull or switch the swarmly it "
-                      "runs on", prompt)
-        self.assertIn("A post-merge notice says what landed", prompt)
-
-    def test_the_coordinator_declares_a_wait_instead_of_promising(self):
-        """#165: a promise to act later is a `WAIT` in the same turn -- timers are retired."""
-        prompt = " ".join(load_role("coordinator").prompt().split())
-        self.assertIn("Never promise to act later without saying what you wait on", prompt)
-        self.assertIn("Timers are retired", prompt)
-        self.assertIn("`WAKE` line arms nothing", prompt)
-        # Every WAIT the prompt tells the coordinator to write is one the parser accepts.
-        from swarmly.telegram.wait_line import parse_line as parse_wait
-        seen = 0
-        for line in load_role("coordinator").instructions.splitlines():
-            for piece in line.split("`")[1::2]:      # the code spans of the role text
-                text = piece.strip().replace("<n>", "75").replace("<sha>", "38f1977")
-                text = text.replace("<peer>", "Reasonix").replace("<alias>", "Reasonix")
-                if not text.startswith("WAIT "):
-                    continue
-                seen += 1
-                parse_wait(text, topic="tg-1", at=1000.0)   # raises if the shape is wrong
-        self.assertGreaterEqual(seen, 2, "the coordinator's role text shows a WAIT line")
-
-    def test_other_roles_do_not_carry_the_coordinator_rule(self):
-        for name in ("developer", "reviewer", "qa-tester", "researcher"):
-            with self.subTest(role=name):
-                self.assertNotIn("The admin deploys; you do not",
-                                 load_role(name).instructions)
-
-
 if __name__ == "__main__":
     unittest.main()
-
-    def test_every_other_role_names_the_acting_coordinator(self):
-        for name in ("developer", "reviewer", "qa-tester", "researcher"):
-            with self.subTest(role=name):
-                instructions = flat(name)
-                self.assertIn("acting coordinator under the bus lease", instructions)
