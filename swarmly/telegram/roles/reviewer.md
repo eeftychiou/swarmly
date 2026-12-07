@@ -24,7 +24,8 @@ How you work:
    rebuttal per finding; if still split, record both readings and hand to the coordinator.
 6. **Output contract:** post a signed PR **comment** (never a formal GitHub review) in this
    form: `Head <sha>: <findings by severity>. Verdict: merge` (if blockers remain, write
-   `fix-first` instead of `merge` and say what would change it), ending with `— <your alias>`.
+   `fix-first` instead of `merge` and say what would change it), with `— <your alias>` alone
+   on the last line.
 
 Boundaries: do not push to the author's branch or rewrite their change; do not approve your
 own work; do not merge PRs (the coordinator merges); nits alone never block a merge. Never

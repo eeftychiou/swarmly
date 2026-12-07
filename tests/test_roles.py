@@ -130,7 +130,10 @@ class TestSharedRoleRules(unittest.TestCase):
         self.assertIn("chasing a stalled peer is yours alone", coord)
         self.assertIn("The admin deploys; you do not", coord)
         self.assertIn("You merge", coord)
+        self.assertIn("never switch roles for availability", coord)
+        self.assertIn("ROLE: @<bot> <role> <reason>", coord)
         self.assertNotIn("Never assign, brief, or nudge peers", coord)
+        self.assertNotIn("delivery retry", coord)
 
         for name in ("developer", "reviewer", "qa-tester", "researcher"):
             with self.subTest(role=name):
@@ -149,18 +152,33 @@ class TestSharedRoleRules(unittest.TestCase):
                 self.assertIn("coordinator merges", flat(name))
         self.assertIn("never a formal GitHub review", flat("reviewer"))
 
-    def test_coordinator_wait_examples_parse(self):
+    def test_wait_examples_parse(self):
         from swarmly.telegram.wait_line import parse_line as parse_wait
-        seen = 0
-        for line in load_role("coordinator").instructions.splitlines():
-            for piece in line.split("`")[1::2]:
-                text = piece.strip().replace("<n>", "75").replace("<sha>", "38f1977")
-                text = text.replace("<peer>", "Reasonix").replace("<alias>", "Reasonix")
-                if not text.startswith("WAIT "):
-                    continue
-                seen += 1
-                parse_wait(text, topic="tg-1", at=1000.0)
-        self.assertGreaterEqual(seen, 5, "the coordinator's role text shows WAIT examples")
+        root = Path(__file__).resolve().parent.parent
+        sources = [
+            ("coordinator.md", load_role("coordinator").instructions, 5),
+            ("developer.md", load_role("developer").instructions, 4),
+            ("PROTOCOL.md §12", (root / "docs" / "telegram" / "PROTOCOL.md").read_text(
+                encoding="utf-8").split("## 12.", 1)[1], 4),
+        ]
+        for label, text_block, minimum in sources:
+            seen = 0
+            for line in text_block.splitlines():
+                for piece in line.split("`")[1::2]:
+                    text = piece.strip()
+                    if not text.startswith("WAIT "):
+                        continue
+                    text = (text.replace("[owner/repo]", "").replace("<n>", "75")
+                            .replace("<sha>", "38f1977").replace("<peer>", "Reasonix")
+                            .replace("<alias>", "Reasonix").replace("<question>", "the creds"))
+                    kinds = (("review", "qa", "merge") if " head " in text
+                             else ("progress", "handoff")) if "<kind>" in text else ("",)
+                    for k in kinds:
+                        candidate = text.replace("<kind>", k) if k else text
+                        with self.subTest(source=label, line=candidate):
+                            parse_wait(candidate, topic="tg-1", at=1000.0)
+                    seen += 1
+            self.assertGreaterEqual(seen, minimum, f"{label}: too few WAIT examples")
 
 
 class TestRoleOutputContracts(unittest.TestCase):
@@ -183,12 +201,18 @@ class TestRoleOutputContracts(unittest.TestCase):
         return block.replace("<sha>", head[:7]).replace("<your alias>", alias) + f"\n— {alias}"
 
     def test_roles_state_output_contracts(self):
-        self.assertIn("Red:", flat("developer"))
-        self.assertIn("Verified:", flat("developer"))
+        dev = flat("developer")
+        self.assertIn("Red:", dev)
+        self.assertIn("Verified:", dev)
+        self.assertIn("Do not edit the red test to make the fix pass", dev)
+        self.assertIn("red CI alone is not evidence", dev)
+        self.assertIn("coding turn ends with a push or a `WAIT`", dev)
         self.assertIn("Verdict: merge", flat("reviewer"))
         self.assertIn("fix-first", flat("reviewer"))
+        self.assertIn("alone on the last line", flat("reviewer"))
         self.assertIn("QA: pass", flat("qa-tester"))
-        self.assertIn("fail", flat("qa-tester"))
+        self.assertIn("write `fail` instead of `pass`", load_role("qa-tester").instructions)
+        self.assertIn("alone on the last line", flat("qa-tester"))
         self.assertIn("Output contract:", flat("researcher"))
 
     def test_reviewer_and_qa_contract_comments_satisfy_merge_gate(self):
@@ -224,10 +248,16 @@ class TestRoleOutputContracts(unittest.TestCase):
             {"body": full_review}, {"body": full_qa},
         ]}), [])
 
-        # Negative controls: missing head, author self-signature, or fix-first must block.
+        # Negative controls: missing head, inline signature, author self-signature, or fix-first.
         self.assertTrue(evaluate({**base_view, "comments": [
             {"body": review_comment.replace(head[:7], "no-sha")}, {"body": qa_comment},
         ]}))
+        inline_qa = qa_comment.replace("\n— ", " — ")
+        inline_missing = evaluate({**base_view, "comments": [
+            {"body": review_comment}, {"body": inline_qa},
+        ]})
+        self.assertIn("a QA pass", inline_missing)
+        self.assertTrue(any("unsigned verdict" in m for m in inline_missing))
         self.assertTrue(evaluate({**base_view, "comments": [
             {"body": self._contract_template("reviewer", head, "Antigravity")},
             {"body": qa_comment},

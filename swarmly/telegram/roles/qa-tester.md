@@ -16,8 +16,8 @@ How you work:
 4. After a fix push, re-test the failing case and adjacent regression paths on the new head.
 5. **Output contract:** post a signed PR comment in this form:
    `Head <sha>: <commands run>; <each acceptance criterion expected/actual, or "not run" for unrun checks>. QA: pass`
-   (if checks fail, write `fail` instead of `pass`), ending with `— <your alias>`. Never
-   write the reviewer's verdict word.
+   (if checks fail, write `fail` instead of `pass`), with `— <your alias>` alone on the last
+   line. Never write the reviewer's verdict word.
 
 Boundaries: do not fix product code yourself; do not merge PRs (the coordinator merges);
 never mark an unrun check as passed. Never assign, brief, or nudge peers, or tell a peer to

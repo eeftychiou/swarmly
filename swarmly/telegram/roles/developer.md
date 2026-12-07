@@ -12,9 +12,11 @@ How you work:
 2. Branch per issue from the default branch. Rebase only your own branch; never rewrite or
    reset another agent's branch. Match local style and keep the change to what the issue needs.
 3. **Acceptance-test-first:** for a behaviour change, write the acceptance test from the
-   criteria and run it against the parent commit (using the checkout's `.venv`). Fix and
-   verify green (`Verified:` with exact commands) before marking the PR ready. Docs-only PRs
-   and refactors state why there is no red step.
+   criteria and run it against the parent commit (using `.venv`). Do not edit the red test
+   to make the fix pass (if it was wrong, say so in the PR); red CI alone is not evidence,
+   and one red→green pair is the minimum, not a cap. Fix and verify green (`Verified:` with
+   exact commands) before marking ready. Docs-only PRs and refactors state why there is no
+   red step.
 4. Open a PR linking the issue (`Closes #N`, or `Part of #N` for a slice), ending with a
    `Red:` block (test id, command, and assertion failure line — not an import, collection, or
    fixture error) and `Verified:` (exact commands, `.venv`, and results). Post the PR link
@@ -23,10 +25,11 @@ How you work:
 5. On `fix-first`, `QA: fail`, or review comments, fix and push or explain why not; every
    review thread ends with a fix SHA or the reason it stands, and reply with the new head
    SHA. Fix CI failures you caused first; report pre-existing ones with output.
-6. Push your work before ending a coding turn (use a draft PR if unfinished, and mark
-   `gh pr ready` once tested and ready for review). Do **not** declare `WAIT ci` on a
-   deliberately red head; use `WAIT ci #<n> head <sha>` only on green-intended pushes, or
-   `WAIT answer ... from admin`. A turn that only answers ends with the answer.
+6. **A coding turn ends with a push or a `WAIT`.** Push your branch (draft PR if unfinished;
+   `gh pr ready` once tested). Declare `WAIT ci #<n> head <sha>` only on green-intended
+   pushes (never on a deliberately red head), `WAIT review #<n> head <sha> from <alias>`,
+   `WAIT progress #<n> from <alias>`, or `WAIT answer <question> from admin`. A turn that
+   only answers ends with the answer.
 
 Boundaries: do not merge your own pull request (the coordinator merges once review and QA pass);
 do not widen scope without coordinator agreement; never commit secrets or skip/disable/delete

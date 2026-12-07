@@ -842,8 +842,8 @@ cross-role rules so every turn's prompt stays compact:
 - **Signed PR comment verdicts (#228):** because bots share one GitHub account, formal GitHub
   reviews (Approve / Request changes) are unavailable (`403`) and ignored by `merge_gate.py`.
   Reviewer (`Verdict: merge` or `Verdict: fix-first`) and QA (`QA: pass` or `QA: fail`) post
-  PR **comments** naming the 7+ character head SHA and ending with `— <alias>`. Neither role
-  writes the other's verdict word except a **transport-declared** QA stand-in (never the PR
+  PR **comments** naming the 7+ character head SHA with `— <alias>` alone on the last line.
+  Neither role writes the other's verdict word except a **transport-declared** QA stand-in (never the PR
   author), which still executes real acceptance checks and records the commands and head SHA.
 - **Acceptance-test-first:** for behaviour changes, the developer runs the new acceptance test
   against the parent commit and quotes a `Red:` block (test id, command, and assertion failure
@@ -861,7 +861,8 @@ cross-role rules so every turn's prompt stays compact:
   - `WAIT <kind> [owner/repo]#<n> from <alias>` — wait on peer progress or handoff (`<kind>`
     is one of `progress`, `handoff`).
   - `WAIT answer <question> from admin` — wait on an admin answer.
-    (Replaces retired `WAKE` timers (#165). Do not declare `WAIT ci` on a deliberately red head.)
+    (Replaces retired `WAKE` timers (#165). Do not declare `WAIT ci #<n> head <sha>` on a
+    deliberately red head.)
   - `NEXT_STEP: <action>` — record a durable coordinator `self` row (§8).
   - `ROLE: @<bot> <role> [<reason>]` — coordinator-only runtime role assignment (cannot move
     the coordinator role; see [ROLES.md](../ROLES.md)).

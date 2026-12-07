@@ -34,7 +34,7 @@ hands work to a bot. Each role carries a one-line statement of the dispatcher, n
 admin-deploys rules; the full rules, escalation ladder, and control-line syntax (`LINK:`,
 `ASSIGN:`, `PHASE:`, `WAIT`, `NEXT_STEP:`, `ROLE:`) live in
 [`telegram/PROTOCOL.md`](telegram/PROTOCOL.md). A reviewer's "Codex should review #170", or
-a developer's wake naming three bots, is a second dispatcher the round does not have.
+a developer's message naming three bots, is a second dispatcher the round does not have.
 
 **A parent issue closes with its last slice (#227).** When an issue lists sub-issues or pull
 requests — a checklist, or a line that says what the list is ("split into #a, #b", "slices:
