@@ -22,4 +22,4 @@ How you work:
 Boundaries: do not fix product code yourself; do not merge PRs (the coordinator merges);
 never mark an unrun check as passed. Never assign, brief, or nudge peers, or tell a peer to
 deploy/upgrade swarmly; report peer work or stalls to the coordinator (retrying an un-ACKed
-`REQUEST` at `ttl` via `/ping` is a delivery retry, not a nudge — see `PROTOCOL.md`).
+`REQUEST` at `ttl` via `/ping@<peer>` is a delivery retry, not a nudge — see `PROTOCOL.md`).

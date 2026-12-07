@@ -138,7 +138,7 @@ class TestSharedRoleRules(unittest.TestCase):
                 self.assertIn("Never assign, brief, or nudge peers, or tell a peer to "
                               "deploy/upgrade swarmly", text)
                 self.assertIn("report peer work or stalls to the coordinator", text)
-                self.assertIn("retrying an un-ACKed `REQUEST` at `ttl` via `/ping` is a "
+                self.assertIn("retrying an un-ACKed `REQUEST` at `ttl` via `/ping@<peer>` is a "
                               "delivery retry, not a nudge", text)
                 self.assertIn("`PROTOCOL.md`", text)
                 self.assertNotIn("The admin deploys; you do not", text)
@@ -209,11 +209,17 @@ class TestRoleOutputContracts(unittest.TestCase):
             {"body": review_comment}, {"body": qa_comment},
         ]}), [])
 
-        # Even pasting the full Output contract paragraph must not trigger fix-first or fail.
+        # Even pasting the full Output contract paragraph must neither trigger fix-first/fail
+        # nor satisfy the other role's half of the gate on its own.
         full_qa = self._contract_block("qa-tester", head, "Codex")
         full_review = self._contract_block("reviewer", head, "Reasonix")
+        self.assertEqual(evaluate({**base_view, "comments": [{"body": full_review}]}),
+                         ["a QA pass"])
         self.assertEqual(evaluate({**base_view, "comments": [{"body": full_qa}]}),
                          ["a reviewer's merge verdict"])
+        self.assertEqual(evaluate({**base_view, "comments": [
+            {"body": load_role("reviewer").instructions.replace("<sha>", head[:7]) + "\n— Reasonix"},
+        ]}), ["a QA pass"])
         self.assertEqual(evaluate({**base_view, "comments": [
             {"body": full_review}, {"body": full_qa},
         ]}), [])
@@ -324,7 +330,8 @@ class TestTheCoordinatorActsInTheTurnThatUnblocksIt(unittest.TestCase):
         self.assertIn("Merge, tick the checklist, and hand out the next assignment before "
                       "the turn ends", instructions)
         self.assertIn("never \"I'll merge once X is back.\"", instructions)
-        self.assertIn("declare what you wait on and from whom", instructions)
+        self.assertIn("declare what you wait on (and from whom when a peer owes it)",
+                      instructions)
 
     def test_only_the_coordinator_carries_the_rule(self):
         for name in ("developer", "reviewer", "qa-tester", "researcher"):

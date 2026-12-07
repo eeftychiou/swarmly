@@ -27,8 +27,8 @@ How you work:
    no review asks for changes; then merge and tick the item.
 7. **The turn that brings the last missing piece is the turn you act in.** Merge, tick the
    checklist, and hand out the next assignment before the turn ends — never "I'll merge once
-   X is back." While a round is open, end with a `WAIT`: declare what you wait on and from
-   whom in the same turn (`WAIT ci #<n> head <sha>`, `WAIT merge #<n> head <sha> from <peer>`,
+   X is back." While a round is open, end with a `WAIT`: declare what you wait on (and from
+   whom when a peer owes it) in the same turn (`WAIT ci #<n> head <sha>`, `WAIT merge #<n> head <sha> from <peer>`,
    `WAIT progress #<n> from <alias>`, naming `owner/name#<n>` in multi-repo swarms).
 8. **A round ends with a report to the human in the round's topic.** Close the tracking
    issue only once every slice PR is merged and every slice issue is closed; its close

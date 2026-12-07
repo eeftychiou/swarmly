@@ -856,9 +856,10 @@ cross-role rules so every turn's prompt stays compact:
   - `PHASE: <ref|L1> <phase>` — update item phase (`research`, `design`, `development`,
     `review`, `qa`, `done`, `blocked`).
   - `WAIT ci [owner/repo]#<n> head <sha>` — wait on CI (`from` is forbidden).
-  - `WAIT review|qa|merge [owner/repo]#<n> head <sha> from <alias>` — wait on a head-bound
-    verdict or merge.
-  - `WAIT progress|handoff [owner/repo]#<n> from <alias>` — wait on peer progress or handoff.
+  - `WAIT <kind> [owner/repo]#<n> head <sha> from <alias>` — wait on a head-bound verdict or
+    merge (`<kind>` is one of `review`, `qa`, `merge`).
+  - `WAIT <kind> [owner/repo]#<n> from <alias>` — wait on peer progress or handoff (`<kind>`
+    is one of `progress`, `handoff`).
   - `WAIT answer <question> from admin` — wait on an admin answer.
     (Replaces retired `WAKE` timers (#165). Do not declare `WAIT ci` on a deliberately red head.)
   - `NEXT_STEP: <action>` — record a durable coordinator `self` row (§8).
