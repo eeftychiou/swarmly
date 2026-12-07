@@ -222,7 +222,7 @@ class TestTakingOverAFrozenOrFormerCoordinatorsRows(unittest.TestCase):
         self.addCleanup(channel._test_table[0].cleanup)
         channel.is_coordinator = lambda **_kwargs: True
         channel._former_coordinator = "Codex"
-        channel._adopt_pending = pending
+        channel._adopt_pending = {"*"} if pending else set()
         channel.topics.remember(GROUP, 5122, "round 5")
         return channel
 
@@ -264,6 +264,39 @@ class TestTakingOverAFrozenOrFormerCoordinatorsRows(unittest.TestCase):
         self.open_row(channel, "handoff", woken="", wakes=1, woken_at=1000.0)
         self.assertEqual(channel.owed_wake_tick(now=1060.0), [])
         self.assertEqual(channel._test_turns, [])              # grace still running
+
+    def test_the_coordinators_own_self_step_is_not_adopted(self):
+        """#549 review: a ``self:`` row is the coordinator's own step, not inherited work."""
+        channel = self.channel()
+        here = channel.topics.context(GROUP, 5122)
+        step = ow.self_step_row(debtor="Hermes", step="inspect topic B", topic=here, at=900.0)
+        step.woken = "due"                                    # claimed once already
+        step.wakes = 1
+        step.woken_at = 0.0                                   # long past the grace
+        channel._test_table[1].save_all([step])
+        self.assertEqual(channel.owed_wake_tick(now=1000.0), [])
+        self.assertEqual(channel._test_turns, [])
+        self.assertTrue(channel._test_table[1].load()[0].is_open)
+
+    def test_an_adoption_batch_over_the_cap_keeps_its_forced_wakes(self):
+        """#549 review: a row deferred by the per-tick cap must not lose adopt_now and wait
+        out the 600 s grace or escalate to the admin."""
+        from swarmly.telegram.owed_wake import MAX_WAKES_PER_TICK
+        channel = self.channel()
+        rows = []
+        for thread in (5122, 5123, 5124):
+            channel.topics.remember(GROUP, thread, f"round {thread}")
+            token = channel.topics.context(GROUP, thread)
+            rows.append(ow.Row(kind="handoff", debtor="Codex", item="#549",
+                               owes="an answer", topic=token, key_extra=token,
+                               wakes=1, woken_at=900.0))
+        channel._test_table[1].save_all(rows)
+        channel.owed_wake_tick(now=1000.0)
+        self.assertEqual(len(channel._test_turns), MAX_WAKES_PER_TICK)
+        self.assertEqual(len(channel._adopt_pending), 1)      # the deferred row is kept
+        channel.owed_wake_tick(now=1060.0)                    # well inside WAKE_GRACE
+        self.assertEqual(len(channel._test_turns), 3)         # ... and is woken at once
+        self.assertFalse(channel._adopt_pending)
 
 
 class TestTheBusyHoldAndTheBudget(unittest.TestCase):

@@ -152,7 +152,8 @@ def _adopted_text(row: Row) -> str:
 def plan(rows: Iterable[Row], *, now: Optional[float] = None,
          bots: Optional[Iterable[str]] = None, admin_topic: str = "",
          adopt: Optional[Callable[[Row], bool]] = None,
-         adopt_now: bool = False) -> List[Wake]:
+         adopt_now: bool = False,
+         adopt_ids: Optional[Iterable[str]] = None) -> List[Wake]:
     """The wakes this table earns right now -- none when nothing changed.
 
     A row wakes its debtor when the value observed for it differs from the value that last
@@ -166,10 +167,13 @@ def plan(rows: Iterable[Row], *, now: Optional[float] = None,
     (#548). Those rows owe no delta: a ``handoff``/``progress``/``merge`` row has no observed
     value at all, and one the former coordinator already woke must still reach its successor.
     *adopt_now* is the takeover's first tick: every adoptable row wakes at once, and its wake
-    count starts again, because the debt has a new debtor. Later ticks use the ordinary
+    count starts again, because the debt has a new debtor. *adopt_ids* limits that forcing to
+    the rows a previous tick planned but could not start (a busy topic, the per-tick cap), so
+    they keep their turn instead of waiting out the grace. Later ticks use the ordinary
     grace-then-admin ladder, so adoption does not become a wake on every beat.
     """
     moment = time.time() if now is None else float(now)
+    forced_ids = set(adopt_ids) if adopt_ids is not None else None
     wakes: List[Wake] = []
     for row in sorted(rows, key=lambda item: item.id):
         if not row.is_open:
@@ -177,7 +181,8 @@ def plan(rows: Iterable[Row], *, now: Optional[float] = None,
         if not _addressable(row.debtor, bots):
             continue                       # CI, the admin, or nobody this swarm can wake
         if adopt is not None and adopt(row):
-            if adopt_now or int(row.wakes) <= 0:
+            forced = adopt_now and (forced_ids is None or row.id in forced_ids)
+            if forced or int(row.wakes) <= 0:
                 wakes.append(Wake(row=row.id, debtor=row.debtor, topic=row.topic,
                                   text=_adopted_text(row), adopted=True))
             else:

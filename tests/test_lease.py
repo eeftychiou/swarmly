@@ -525,6 +525,7 @@ class TestLeaseSuccession(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(claude.lease_store().state(now=1000.0).live(1000.0))
 
             claude._set_frozen(True, "quota", 1600.0)
+            await claude.lease_settled()                 # the freeze yield is spawned at once
             self.assertIsNone(await claude.check_lease(now=1001.0))
             state = claude.lease_store().state(now=1001.0)
             self.assertFalse(state.live(1001.0))
@@ -610,6 +611,25 @@ class TestLeaseSuccession(unittest.IsolatedAsyncioTestCase):
             self.assertIn("taken over from Claude", turns[0])
             self.assertEqual(store.load()[0].wakes, 1)
 
+    async def test_a_frozen_developers_handoff_is_not_adopted(self):
+        """#549 review: only the coordinator's own work comes with the role. A frozen
+        developer's hand-off stays theirs (pause) or bounces (quota); a merge is the
+        coordinator's whatever peer it was opened by."""
+        from swarmly.telegram.owed_wake import Wake
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clock = {"t": 1000.0}
+            claude = self.channel(root, "Claude", "coordinator",
+                                  {"Codex": "reviewer"}, clock)
+            await claude.check_lease(now=1000.0)
+            claude._peers_frozen["Codex"] = {"until": None, "ref": "pause"}
+            for kind in ("handoff", "progress"):
+                wake = Wake(row=f"{kind}:549::Codex", debtor="Codex", topic="", text="")
+                with self.subTest(kind=kind):
+                    self.assertFalse(claude._may_adopt_coordinator_row(wake, now=1001.0))
+            merge = Wake(row="merge:549::Codex", debtor="Codex", topic="", text="")
+            self.assertTrue(claude._may_adopt_coordinator_row(merge, now=1001.0))
+
     async def test_role_promotion_adopts_the_replaced_coordinators_rows(self):
         """#549 review: ``/role`` replaces an up coordinator, so it must adopt rows too."""
         from swarmly.telegram import owed as ow
@@ -629,7 +649,10 @@ class TestLeaseSuccession(unittest.IsolatedAsyncioTestCase):
             turns = []
             codex._run_own_task = lambda text, chat, thread, name: turns.append(text)
 
-            await codex._announce_promotion(None)
+            task = codex._on_promoted_to_coordinator()
+            if task is not None:
+                await task
+            await codex.lease_settled()
             self.assertEqual(codex.lease_store().state(now=1000.0).holder, "Codex")
             self.assertEqual(getattr(codex, "_former_coordinator", ""), "Claude")
             self.assertEqual(len(turns), 1)

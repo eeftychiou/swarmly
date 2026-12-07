@@ -890,7 +890,11 @@ class AgentChannel:
         self._former_path = _state_file(config, "former-coordinator")
         _former = load_state(self._former_path, "former coordinator")
         self._former_coordinator = str(_former.get("alias") or "").strip()
-        self._adopt_pending = bool(_former.get("pending"))
+        _pending = _former.get("pending")
+        if isinstance(_pending, list):
+            self._adopt_pending: Set[str] = {str(item) for item in _pending if str(item).strip()}
+        else:
+            self._adopt_pending = {"*"} if _pending else set()
         # Token economy (issue #43): machine-class traffic recorded as state, not model turns.
         self._machine_log: deque = deque(maxlen=50)
         self._peer_last_seen: Dict[str, Dict[str, Any]] = {}
@@ -3360,12 +3364,13 @@ class AgentChannel:
         if who.lower() == str(self.config.identity.alias or "").strip().lower():
             return
         self._former_coordinator = who
-        self._adopt_pending = bool(who)
+        self._adopt_pending = {"*"} if who else set()
         self._save_former_coordinator()
 
     def _save_former_coordinator(self) -> None:
         save_state(self._former_path,
-                   {"alias": self._former_coordinator, "pending": bool(self._adopt_pending)},
+                   {"alias": self._former_coordinator,
+                    "pending": sorted(getattr(self, "_adopt_pending", set()) or ())},
                    "former coordinator")
 
     def _set_frozen(self, frozen: bool, ref: Optional[str],
@@ -8827,15 +8832,25 @@ class AgentChannel:
         kind = str(wake.row).split(":", 1)[0].strip().lower()
         if kind not in ("merge", "handoff", "progress", "self"):
             return False
+        debtor = str(wake.debtor or "").strip().lower()
+        me = str(self.config.identity.alias or "").strip().lower()
+        if not debtor or debtor == me:
+            return False                # own rows follow the ordinary rules; a self: is not adopted
         if kind == "self":
             return True
-        debtor = str(wake.debtor or "").strip().lower()
         frozen = {str(alias).strip().lower() for alias in self.frozen_peers()}
-        if debtor in frozen:
-            return True
         former = str(getattr(self, "_former_coordinator", "") or "").strip().lower()
         if debtor and debtor == former:
             return True
+        if debtor in frozen:
+            # Only the coordinator's own work comes with the role. A frozen developer's or
+            # reviewer's hand-off is not adopted: on a pause it stays theirs, and on a quota
+            # freeze it bounces -- waking a coordinator turn about it would be spent for
+            # nothing (#549 review). A merge row is the exception: it is the coordinator's.
+            if kind == "merge":
+                return True
+            named = str(getattr(self.membership.state, "coordinator", None) or "").strip().lower()
+            return bool(named) and debtor == named
         if kind != "merge":
             return False
         try:
@@ -8893,17 +8908,23 @@ class AgentChannel:
                 Wake(row=row.id, debtor=row.debtor, topic=row.topic, text=""),
                 now=moment, coordinator=coordinator)
 
-        adopt_now = bool(getattr(self, "_adopt_pending", False))
+        pending = set(getattr(self, "_adopt_pending", set()) or ())
+        adopt_now = bool(pending)
+        # "*" is the takeover: force every adoptable row this tick. Otherwise the set names the
+        # adopted rows a previous tick planned but could not start -- a busy topic or the cap --
+        # so they keep their turn instead of waiting out the 10-minute grace (#549 review).
+        force_ids = None if "*" in pending else pending
         wakes = plan(rows, now=moment, bots=self.owed_bots(), admin_topic="",
-                     adopt=adopt, adopt_now=adopt_now)
-        if adopt_now:
-            self._adopt_pending = False
-            self._save_former_coordinator()
+                     adopt=adopt, adopt_now=adopt_now, adopt_ids=force_ids)
         if not wakes:
+            if adopt_now:
+                self._adopt_pending = set()
+                self._save_former_coordinator()
             return []
         done: List[str] = []
         acted: List[Any] = []
         fired: Set[Any] = set()
+        deferred: Set[str] = set()             # adopted rows this tick could not start
         me = str(getattr(self.config.identity, "alias", "") or "").strip().lower()
         for wake in wakes:
             # Every bot's table folds every writer's documents, so a peer's debt is on this
@@ -8921,16 +8942,22 @@ class AgentChannel:
                 done.append(f"{wake.row}: held: owed by {wake.debtor}, not me")
                 continue
             if len(acted) >= MAX_WAKES_PER_TICK:
+                if wake.adopted:
+                    deferred.add(wake.row)
                 done.append(f"{wake.row}: held: the tick's wake budget is spent")
                 continue
             target = self._place_target(wake.topic)
             if target is None:
+                if wake.adopted:
+                    deferred.add(wake.row)
                 done.append(f"{wake.row}: held: no discussion to wake in")
                 continue
             key = (int(target[0]), target[1])
             if key in self._busy_since or key in fired:
                 # A turn is already running here, or one already started in this pass: the
                 # debt stays armed and is looked at again on the next tick.
+                if wake.adopted:
+                    deferred.add(wake.row)
                 done.append(f"{wake.row}: held: turn running")
                 continue
             is_self_step = str(wake.row).startswith("self:")
@@ -8950,6 +8977,8 @@ class AgentChannel:
                 # are the debt's own. Reaching the cap pauses them and tells the admin once.
                 budget = self.owed_budget()
                 if not budget.allow(round_key, now=moment):
+                    if wake.adopted:
+                        deferred.add(wake.row)
                     done.append(f"{wake.row}: held: the round's wake budget is spent")
                     # The notice is said once per round per day -- not once per process: a
                     # boolean left it silent forever after the first day (#191 review).
@@ -8973,6 +9002,11 @@ class AgentChannel:
             except Exception:                      # noqa: BLE001 - the turn is already running
                 logger.warning("owed wake: could not record what woke; it may repeat",
                                exc_info=True)
+        if adopt_now:
+            # Only what this tick could not start stays forced; rows it woke are done, and a
+            # row gone from the table drops out on the next tick.
+            self._adopt_pending = deferred
+            self._save_former_coordinator()
         if done:
             logger.info("owed wake: %s", "; ".join(done[:8]))
         return done
