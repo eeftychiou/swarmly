@@ -83,6 +83,36 @@ _PATCH_NAME = re.compile(r"[^A-Za-z0-9._-]+")
 GH_AUTH_ENV = "SWARMLY_GH_AUTH"
 #: Where gh is in the sandbox image (Debian's package).
 SANDBOX_GH = "/usr/bin/gh"
+#: The same scrub drops ``GIT_CONFIG_KEY_<n>`` but keeps ``GIT_CONFIG_COUNT``, so with the
+#: role guard's ``core.hooksPath`` (set that way) every git in dsh's shell failed with
+#: "missing config key GIT_CONFIG_KEY_0". The adapter moves the whole set to these names
+#: and a ``git`` wrapper beside the gh one puts it back.
+GIT_CFG_COUNT = "SWARMLY_GIT_CFG_COUNT"
+GIT_CFG_NAME = "SWARMLY_GIT_CFG_NAME_"
+GIT_CFG_VALUE = "SWARMLY_GIT_CFG_VALUE_"
+
+
+def git_wrapper(real_git: str) -> str:
+    """The POSIX ``git`` wrapper that restores ``GIT_CONFIG_*`` from :data:`GIT_CFG_COUNT`.
+    A caller that sets GIT_CONFIG_COUNT itself (the guard's hooks use ``=0`` to read the
+    repository's own settings) is left alone. Values are read through the shell's own
+    expansion, never pasted into the eval'd text."""
+    return ("#!/bin/sh\n"
+            "# Written by swarmly's dsh adapter: dsh's shell drops GIT_CONFIG_KEY_*, so the\n"
+            f"# role guard's git settings arrive as {GIT_CFG_COUNT}/... and go back here.\n"
+            f'n="${{{GIT_CFG_COUNT}:-}}"\n'
+            'case "$n" in ""|*[!0-9]*) n="" ;; esac\n'
+            'if [ -n "$n" ] && [ -z "${GIT_CONFIG_COUNT:-}" ]; then\n'
+            "  i=0\n"
+            '  while [ "$i" -lt "$n" ]; do\n'
+            f'    eval "GIT_CONFIG_KEY_$i=\\"\\${{{GIT_CFG_NAME}$i}}\\"; '
+            f'GIT_CONFIG_VALUE_$i=\\"\\${{{GIT_CFG_VALUE}$i}}\\"; '
+            'export GIT_CONFIG_KEY_$i GIT_CONFIG_VALUE_$i"\n'
+            "    i=$((i + 1))\n"
+            "  done\n"
+            '  GIT_CONFIG_COUNT="$n"; export GIT_CONFIG_COUNT\n'
+            "fi\n"
+            f"exec {shlex.quote(real_git)} \"$@\"\n")
 
 
 def gh_wrapper(real_gh: str) -> str:
@@ -196,7 +226,35 @@ class DshAdapter(ReasonixAdapter):
         env.setdefault("DSH_TELEMETRY_DISABLED", "1")
         if env.get("GH_TOKEN"):
             self._carry_gh_token(env)
+        if env.get("GIT_CONFIG_COUNT") and self.sandbox is None and os.name != "nt":
+            self._carry_git_config(env)
         return env
+
+    def _carry_git_config(self, env: Dict[str, str]) -> None:
+        """Move ``GIT_CONFIG_COUNT``/``KEY_n``/``VALUE_n`` (the role guard's hooks path) to
+        names dsh's shell keeps, with a ``git`` first on its PATH that restores them."""
+        try:
+            count = int(env["GIT_CONFIG_COUNT"])
+        except ValueError:
+            return
+        folder = self._wrapper_folder()
+        rest = [part for part in env.get("PATH", "").split(os.pathsep)
+                if part and Path(part) != folder]
+        real = shutil.which("git", path=os.pathsep.join(rest)) if rest else None
+        if not real:
+            return
+        try:
+            self._write_executable(folder, "git", git_wrapper(real))
+        except OSError as exc:
+            logger.warning("%s: could not write the git wrapper for dsh (%s); git in its "
+                           "shell runs without the role guard's settings", self.alias, exc)
+            return
+        for i in range(count):
+            env[f"{GIT_CFG_NAME}{i}"] = env.pop(f"GIT_CONFIG_KEY_{i}", "")
+            env[f"{GIT_CFG_VALUE}{i}"] = env.pop(f"GIT_CONFIG_VALUE_{i}", "")
+        env[GIT_CFG_COUNT] = env.pop("GIT_CONFIG_COUNT")
+        if not env.get("PATH", "").startswith(str(folder) + os.pathsep):
+            env["PATH"] = os.pathsep.join([str(folder), *rest])
 
     def _carry_gh_token(self, env: Dict[str, str]) -> None:
         """Give the agent's GitHub token a name dsh's shell keeps, and put a ``gh`` that

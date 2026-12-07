@@ -15,6 +15,7 @@ from swarmly.telegram.adapters.base import IncomingMessage
 from swarmly.telegram.adapters.dsh import parse_events, patch_text
 from swarmly.telegram.config import AgentConfig, model_problem
 from swarmly.telegram.model_list import static_models
+from tests.gitenv import git_env
 
 
 def config(tmp, **adapter):
@@ -275,6 +276,53 @@ class DshTest(unittest.TestCase):
         out = subprocess.run(["gh", "api", "user"], env=scrubbed, capture_output=True,
                              text=True, timeout=30)
         self.assertEqual(out.stdout.strip(), "real token=tok123", out.stderr)
+
+    @unittest.skipIf(os.name == "nt", "the host wrapper is POSIX only")
+    def test_the_role_guards_git_settings_survive_dshs_scrub(self):
+        import shutil
+        import subprocess
+        if not shutil.which("git"):
+            self.skipTest("no git")
+        repo = Path(self.tmp.name) / "repo"
+        subprocess.run(["git", "init", "-q", str(repo)], check=True, env=git_env())
+        adapter = self.adapter()
+        adapter.role_name = "developer"
+        adapter.guard_dir = Path(self.tmp.name) / "guard"
+        base = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": self.tmp.name}
+        env = adapter.environment(base)
+        self.assertNotIn("GIT_CONFIG_COUNT", env)
+        self.assertEqual(env["SWARMLY_GIT_CFG_COUNT"], "1")
+        self.assertEqual(env["SWARMLY_GIT_CFG_NAME_0"], "core.hooksPath")
+
+        def scrub(values):
+            return {k: v for k, v in values.items()
+                    if not any(w in k.upper() for w in ("KEY", "PASSWORD", "SECRET", "TOKEN"))}
+
+        hooks = str(adapter.guard_dir / "hooks")
+        out = subprocess.run(["git", "-C", str(repo), "config", "core.hooksPath"],
+                             env=git_env(scrub(env)), capture_output=True, text=True)
+        self.assertEqual((out.returncode, out.stdout.strip()), (0, hooks), out.stderr)
+        # What the guard's pass-through hooks do: GIT_CONFIG_COUNT=0 reads the repository's
+        # own settings, so the wrapper must not put the override back.
+        out = subprocess.run(["git", "-C", str(repo), "config", "core.hooksPath"],
+                             env=git_env(scrub(env), GIT_CONFIG_COUNT="0"),
+                             capture_output=True, text=True)
+        self.assertEqual(out.stdout.strip(), "")
+        # Without the adapter's move, the scrub leaves GIT_CONFIG_COUNT alone: git refuses.
+        # (GIT_CONFIG_KEY_0 is gone, GIT_CONFIG_VALUE_0 and GIT_CONFIG_COUNT stay.)
+        plain = git_env(scrub(base), GIT_CONFIG_COUNT="1", GIT_CONFIG_VALUE_0=hooks)
+        self.assertEqual(subprocess.run(["git", "-C", str(repo), "status"], env=plain,
+                                        capture_output=True).returncode, 128)
+
+    def test_in_the_sandbox_git_settings_are_left_alone(self):
+        adapter = self.adapter()
+        adapter.sandbox = object()
+        env = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "a.b", "GIT_CONFIG_VALUE_0": "c"}
+        with mock.patch.object(type(adapter), "_carry_git_config") as carry:
+            with mock.patch("swarmly.telegram.adapters.base.SubprocessAdapter.environment",
+                            return_value=dict(env)):
+                adapter.environment({})
+        carry.assert_not_called()
 
     def test_a_copy_inherited_from_the_host_never_reaches_a_runtime(self):
         from swarmly.telegram.adapters.base import is_secret_env

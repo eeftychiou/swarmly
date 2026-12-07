@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **git works in a dsh turn with a role.** dsh's shell drops every `GIT_CONFIG_KEY_<n>` (its
+  filter matches `KEY`) but keeps `GIT_CONFIG_COUNT`, so with the role guard's
+  `core.hooksPath` every git command there failed with "missing config key
+  GIT_CONFIG_KEY_0" (exit 128). The dsh adapter now moves the set to `SWARMLY_GIT_CFG_*` and
+  a `git` wrapper beside its `gh` one restores it (POSIX host without the sandbox; the
+  sandbox gets no guard settings).
+
 ### Added
 
 - **A GitHub account for the swarm** ([docs/PROJECTS.md](docs/PROJECTS.md) §6): why the bots
