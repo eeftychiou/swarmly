@@ -130,6 +130,19 @@ class TestGitHubTokenInCheck(unittest.TestCase):
         self.assertNotIn("acts as the account signed in on this machine", text)
         self.assertNotIn("ghp_", text)
 
+    def test_a_token_pasted_into_token_env_is_a_problem_and_never_printed(self):
+        token = "ghp_" + "A1b2" * 9
+        config = make_config(github={"login": "swarm-bot", "token_env": token,
+                                     "poll_minutes": 0})
+        problems = config.validate()
+        self.assertTrue(any("holds a GitHub token" in p for p in problems), problems)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = asyncio.run(cli._check(config))
+        self.assertEqual(code, 1)
+        self.assertIn("holds a GitHub token", out.getvalue())
+        self.assertNotIn(token, out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1807,6 +1807,13 @@ class AgentConfig:
                 problems.append("github.poll_minutes must be an integer >= 0")
             if not self.github.token_env:
                 problems.append("github.token_env must not be empty")
+            elif re.match(r"(ghp|gho|ghu|ghs|ghr)_|github_pat_", self.github.token_env):
+                # A pasted token where its variable's name belongs: it would be looked up as
+                # a variable name, found nowhere, and the agent left on the machine's login.
+                problems.append("github.token_env holds a GitHub token, not the name of the "
+                                "variable that holds it: put the token in .env (e.g. "
+                                "GH_TOKEN_SWARM=...), set token_env: GH_TOKEN_SWARM, and "
+                                "revoke the token if this file was shared")
             elif re.search(r"^A2A_KEY_|BOT_TOKEN", self.github.token_env, re.I):
                 # Its value reaches the agent's runtime as GH_TOKEN.
                 problems.append(f"github.token_env {self.github.token_env!r} names a bus key or "

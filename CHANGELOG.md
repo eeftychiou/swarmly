@@ -14,7 +14,8 @@ All notable changes to this project are documented here. The format follows
   `config.yaml`, and routing `git push` through `gh` so pushes use it too.
 - `swarmly-telegram check` prints which GitHub login and token variable the agent uses, and
   notes when that variable is unset: the agent's `gh` then acts as the machine's own login,
-  usually the owner's.
+  usually the owner's. A GitHub token pasted into `github.token_env` (which takes the name of
+  the variable holding it) is now a config problem, named without printing the token.
 
 ## [0.16.0] - 2026-12-06
 
