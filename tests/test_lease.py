@@ -597,7 +597,7 @@ class TestLeaseSuccession(unittest.IsolatedAsyncioTestCase):
 
             store = ow.OwedStore("Codex", state_dir=root / "owed", clock=lambda: 1000.0)
             store.save_all([ow.Row(kind="handoff", debtor="Claude", owes="an answer",
-                                   item="#549")])
+                                   item="#549", created_at=900.0)])
             codex.owed_store = lambda: store
             turns = []
             codex._run_own_task = lambda text, chat, thread, name: turns.append(text)
@@ -606,6 +606,32 @@ class TestLeaseSuccession(unittest.IsolatedAsyncioTestCase):
             claim = await codex.check_lease(now=1001.0)
             self.assertIsNotNone(claim)
             self.assertEqual(claim.term, 2)
+            self.assertEqual(getattr(codex, "_former_coordinator", ""), "Claude")
+            self.assertEqual(len(turns), 1)
+            self.assertIn("taken over from Claude", turns[0])
+            self.assertEqual(store.load()[0].wakes, 1)
+
+    async def test_a_handed_over_lease_adopts_the_former_coordinators_rows(self):
+        """#549 review: the dashboard hand-over / fail-back path must record and wake too."""
+        from swarmly.telegram import owed as ow
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clock = {"t": 1000.0}
+            claude = self.channel(root, "Claude", "coordinator",
+                                  {"Codex": "reviewer"}, clock)
+            codex = self.channel(root, "Codex", "reviewer",
+                                 {"Claude": "coordinator"}, clock)
+            await claude.check_lease(now=1000.0)
+            store = ow.OwedStore("Codex", state_dir=root / "owed", clock=lambda: 1000.0)
+            store.save_all([ow.Row(kind="handoff", debtor="Claude", owes="an answer",
+                                   item="#549", created_at=900.0)])
+            codex.owed_store = lambda: store
+            turns = []
+            codex._run_own_task = lambda text, chat, thread, name: turns.append(text)
+
+            await claude.hand_over_lease("Codex")
+            term = await codex._take_handed_lease()
+            self.assertIsNotNone(term)
             self.assertEqual(getattr(codex, "_former_coordinator", ""), "Claude")
             self.assertEqual(len(turns), 1)
             self.assertIn("taken over from Claude", turns[0])
@@ -644,7 +670,7 @@ class TestLeaseSuccession(unittest.IsolatedAsyncioTestCase):
 
             store = ow.OwedStore("Codex", state_dir=root / "owed", clock=lambda: 1000.0)
             store.save_all([ow.Row(kind="progress", debtor="Claude", owes="a next step",
-                                   item="#549")])
+                                   item="#549", created_at=900.0)])
             codex.owed_store = lambda: store
             turns = []
             codex._run_own_task = lambda text, chat, thread, name: turns.append(text)
@@ -1662,7 +1688,8 @@ class TestConfiguredCoordinatorTakesItsRoleBack(TestSuccessionOnExpiry):
 
         state_dir = Path(bus).parent / "owed-claude"
         store = ow.OwedStore("Claude", state_dir=state_dir, clock=lambda: now)
-        store.save_all([ow.Row(kind="handoff", debtor="Codex", owes="an answer", item="#549")])
+        store.save_all([ow.Row(kind="handoff", debtor="Codex", owes="an answer",
+                                   item="#549", created_at=900.0)])
         channel.owed_store = lambda: store
         turns = []
         channel._run_own_task = lambda text, chat, thread, name: turns.append(text)

@@ -890,6 +890,7 @@ class AgentChannel:
         self._former_path = _state_file(config, "former-coordinator")
         _former = load_state(self._former_path, "former coordinator")
         self._former_coordinator = str(_former.get("alias") or "").strip()
+        self._former_at = float(_former.get("takeover_at") or 0.0)
         _pending = _former.get("pending")
         if isinstance(_pending, list):
             self._adopt_pending: Set[str] = {str(item) for item in _pending if str(item).strip()}
@@ -3353,23 +3354,30 @@ class AgentChannel:
             return None
         return Path(source).with_suffix(".freeze.json")
 
-    def _set_former_coordinator(self, alias: str) -> None:
+    def _set_former_coordinator(self, alias: str, *, takeover_at: Optional[float] = None
+                                ) -> None:
         """Record the coordinator this bot took the role from (#548), and persist it.
 
         The takeover's first ``owed_wake_tick`` must adopt the demoted coordinator's
         ``merge``/``handoff``/``progress``/``self:`` rows; a restart between the claim and that
-        tick would otherwise lose the adoption (#549 review). A bot never records itself.
+        tick would otherwise lose the adoption (#549 review). ``takeover_at`` bounds that
+        adoption in time: only rows that existed at the takeover are the former coordinator's,
+        so a peer that resumes as a developer is not shadowed by its old role (#549 review).
+        A bot never records itself.
         """
         who = str(alias or "").strip()
         if who.lower() == str(self.config.identity.alias or "").strip().lower():
             return
         self._former_coordinator = who
+        self._former_at = float(takeover_at if takeover_at is not None
+                                else self._lease_clock())
         self._adopt_pending = {"*"} if who else set()
         self._save_former_coordinator()
 
     def _save_former_coordinator(self) -> None:
         save_state(self._former_path,
                    {"alias": self._former_coordinator,
+                    "takeover_at": float(getattr(self, "_former_at", 0.0) or 0.0),
                     "pending": sorted(getattr(self, "_adopt_pending", set()) or ())},
                    "former coordinator")
 
@@ -6582,6 +6590,8 @@ class AgentChannel:
                 logger.warning("lease: could not post the failed hand-over", exc_info=True)
             return None
         self._forget_lease_cache()
+        self._set_former_coordinator(str(getattr(state, "holder", "") or "").strip(),
+                                     takeover_at=self._lease_clock())
         term = int(getattr(row, "term", 0) or 0)
         logger.warning("lease: %s took term %d on the admin's hand-over from %s",
                        me, term, getattr(state, "holder", "") or "nobody")
@@ -6595,6 +6605,10 @@ class AgentChannel:
                 notice=True, allow_when_frozen=True)
         except Exception:                          # noqa: BLE001 - the claim is the point
             logger.warning("lease: could not post the hand-over notice", exc_info=True)
+        try:
+            self.owed_wake_tick(now=self._lease_clock())
+        except Exception:                          # noqa: BLE001 - the claim stands
+            logger.warning("lease: hand-over could not wake the owed rows", exc_info=True)
         # The dashboard: the new holder pins its own copy and retires the old one (#117).
         await self.refresh_control_center()
         return term
@@ -7802,7 +7816,8 @@ class AgentChannel:
         row = store.claim(term=current.term + 1, promoted=True)
         # #549 review: /role replaces an up coordinator too, so its rows must be adopted just
         # as on a succession takeover (the wake itself runs on the loop, in _announce_promotion).
-        self._set_former_coordinator(str(current.holder or "").strip())
+        self._set_former_coordinator(str(current.holder or "").strip(),
+                                     takeover_at=self._lease_clock())
         self._forget_lease_cache()
         logger.info("lease: %s took term %d on the admin's /role",
                     self.config.identity.alias, row.term)
@@ -8816,7 +8831,8 @@ class AgentChannel:
                 f"with no news the admin is told instead, and the row stops asking.)")
 
     def _may_adopt_coordinator_row(self, wake: Any, *, now: Optional[float] = None,
-                                   coordinator: Optional[bool] = None) -> bool:
+                                   coordinator: Optional[bool] = None,
+                                   created_at: Optional[float] = None) -> bool:
         """Whether the active coordinator may wake a row a peer opened (#548).
 
         A frozen peer's coordinator work -- ``merge``, ``handoff``, ``progress``, ``self:`` --
@@ -8841,7 +8857,9 @@ class AgentChannel:
         frozen = {str(alias).strip().lower() for alias in self.frozen_peers()}
         former = str(getattr(self, "_former_coordinator", "") or "").strip().lower()
         if debtor and debtor == former:
-            return True
+            at = float(getattr(self, "_former_at", 0.0) or 0.0)
+            if created_at is None or not at or float(created_at) <= at:
+                return True
         if debtor in frozen:
             # Only the coordinator's own work comes with the role. A frozen developer's or
             # reviewer's hand-off is not adopted: on a pause it stays theirs, and on a quota
@@ -8906,7 +8924,7 @@ class AgentChannel:
                 coordinator = bool(self.is_coordinator(now=moment))
             return self._may_adopt_coordinator_row(
                 Wake(row=row.id, debtor=row.debtor, topic=row.topic, text=""),
-                now=moment, coordinator=coordinator)
+                now=moment, coordinator=coordinator, created_at=row.created_at)
 
         pending = set(getattr(self, "_adopt_pending", set()) or ())
         adopt_now = bool(pending)
@@ -8925,6 +8943,7 @@ class AgentChannel:
         acted: List[Any] = []
         fired: Set[Any] = set()
         deferred: Set[str] = set()             # adopted rows this tick could not start
+        by_id = {row.id: row for row in rows}
         me = str(getattr(self.config.identity, "alias", "") or "").strip().lower()
         for wake in wakes:
             # Every bot's table folds every writer's documents, so a peer's debt is on this
@@ -8937,8 +8956,9 @@ class AgentChannel:
                     done.append(f"{wake.row}: held: the escalation is the coordinator's to post")
                     continue
             elif (str(wake.debtor or "").strip().lower() != me and
-                  not self._may_adopt_coordinator_row(wake, now=moment,
-                                                      coordinator=coordinator)):
+                  not self._may_adopt_coordinator_row(
+                      wake, now=moment, coordinator=coordinator,
+                      created_at=getattr(by_id.get(wake.row), "created_at", None))):
                 done.append(f"{wake.row}: held: owed by {wake.debtor}, not me")
                 continue
             if len(acted) >= MAX_WAKES_PER_TICK:
@@ -9343,11 +9363,13 @@ class AgentChannel:
         if not frozen:
             return rows
         former = str(getattr(self, "_former_coordinator", "") or "").strip().lower()
+        former_at = float(getattr(self, "_former_at", 0.0) or 0.0)
         bounced: List[Any] = []
         for row in rows:
             if str(row.debtor or "").strip().lower() not in frozen or row.kind != "handoff" or not row.is_open:
                 continue
-            if former and str(row.debtor or "").strip().lower() == former:
+            if (former and str(row.debtor or "").strip().lower() == former
+                    and (not former_at or float(row.created_at or 0.0) <= former_at)):
                 continue                # the demoted coordinator's hand-off is the new one's to take
             row.state, row.updated_at = "closed", moment
             row.closed_by = f"{row.debtor} cannot act (out of quota): the hand-off bounced"
@@ -9715,7 +9737,8 @@ class AgentChannel:
                     return None
                 logger.info("lease: %s (configured coordinator) reclaimed coordinator role at term %d from %s",
                             self.config.identity.alias, next_term, state.holder)
-                self._set_former_coordinator(str(state.holder or "").strip())
+                self._set_former_coordinator(str(state.holder or "").strip(),
+                                             takeover_at=moment)
                 await self._announce_reclaim(next_term, state.holder, mine)
                 try:
                     self.owed_wake_tick(now=moment)
@@ -9783,7 +9806,7 @@ class AgentChannel:
                 return None
             logger.warning("lease: coordinator lease taken over by %s at term %d (%s)",
                            self.config.identity.alias, next_term, state.status)
-            self._set_former_coordinator(str(state.holder or "").strip())
+            self._set_former_coordinator(str(state.holder or "").strip(), takeover_at=moment)
             await self._announce_takeover(next_term, state.status, mine)
             try:
                 self.owed_wake_tick(now=moment)
@@ -9826,12 +9849,12 @@ class AgentChannel:
         holder = str(getattr(state, "holder", "") or "").strip()
         if not holder or holder.lower() == self.config.identity.alias.strip().lower():
             return False
-        frozen = {str(alias).strip().lower() for alias in self.frozen_peers()}
-        if holder.lower() in frozen:
-            return True
         try:
             if not state.live(self._lease_clock()):
-                return False
+                return False                 # a lapsed term is succession's, not a freeze
+            frozen = {str(alias).strip().lower() for alias in self.frozen_peers()}
+            if holder.lower() in frozen:
+                return True
             return bool(self.presence().is_down(holder, self.presence_clock()))
         except Exception:                        # noqa: BLE001 - unknown is not DOWN
             return False

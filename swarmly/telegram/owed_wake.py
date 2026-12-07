@@ -180,6 +180,10 @@ def plan(rows: Iterable[Row], *, now: Optional[float] = None,
             continue
         if not _addressable(row.debtor, bots):
             continue                       # CI, the admin, or nobody this swarm can wake
+        observed = str(row.observed or "").strip()
+        woken = str(row.woken or "").strip()
+        if row.kind == "self" and observed == woken:
+            continue                    # a plan step is claimed once; failures do not loop
         if adopt is not None and adopt(row):
             forced = adopt_now and (forced_ids is None or row.id in forced_ids)
             if forced or int(row.wakes) <= 0:
@@ -190,12 +194,8 @@ def plan(rows: Iterable[Row], *, now: Optional[float] = None,
                 if repeat is not None:
                     wakes.append(repeat)
             continue
-        observed = str(row.observed or "").strip()
         if not observed:
             continue                       # nothing observed yet: no news either way
-        woken = str(row.woken or "").strip()
-        if row.kind == "self" and observed == woken:
-            continue                    # a plan step is claimed once; failures do not loop
         if observed == woken:
             repeat = _repeat(row, moment, admin_topic)
             if repeat is not None:
