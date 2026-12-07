@@ -1567,6 +1567,28 @@ class TestConfiguredCoordinatorTakesItsRoleBack(TestSuccessionOnExpiry):
                             if "reclaimed the coordinator role" in t]
         self.assertEqual(len(reclaim_notices2), 1)
 
+    def test_reclaiming_wakes_the_former_coordinators_owed_rows(self):
+        """Codex review of #549: the reclaim path recorded the former holder but never woke
+        the owed rows, so a demoted coordinator's handoff waited for an unrelated beat."""
+        import asyncio
+        channel, bus, _noted = self.channel(
+            role="coordinator", alias="Claude",
+            peers={"Codex": {"username": "codex_bot", "role": "reviewer"}},
+            settle=0.0)
+        channel.config.limits.coordinator_reclaim_idle_seconds = 180.0
+        now = channel._clock()
+        holder = ls.LeaseStore("Codex", transport=channel.lease_store().transport, root=bus,
+                               clock=lambda: now, ttl_seconds=3600.0, rank=0)
+        holder.claim(term=1)
+
+        woken = []
+        channel.owed_wake_tick = lambda **kwargs: (
+            woken.append(getattr(channel, "_former_coordinator", "")) or [])
+
+        self.assertIsNotNone(asyncio.run(channel.check_lease(now=now + 200)))
+        self.assertEqual(woken, ["Codex"])
+        self.assertEqual(channel.lease_store().state(now=now + 200).holder, "Claude")
+
     def test_named_coordinator_does_not_reclaim_while_busy(self):
         import asyncio
         channel, bus, _noted = self.channel(

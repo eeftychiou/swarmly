@@ -9597,6 +9597,10 @@ class AgentChannel:
                             self.config.identity.alias, next_term, state.holder)
                 self._former_coordinator = str(state.holder or "").strip()
                 await self._announce_reclaim(next_term, state.holder, mine)
+                try:
+                    self.owed_wake_tick()
+                except Exception:                # noqa: BLE001 - the lease is already ours
+                    logger.warning("lease: reclaim could not wake the owed rows", exc_info=True)
                 return mine
 
         # A holder that presence marks DOWN has lost the lease now, not when it expires: the

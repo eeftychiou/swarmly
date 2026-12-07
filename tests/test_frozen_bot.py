@@ -141,6 +141,8 @@ class TestTheFiveHourLimit(unittest.TestCase):
         self.assertEqual(quota_resets_at("resets 7pm", NOW), local)
 
     def test_a_bare_number_is_not_a_reset_time(self):
+        # DeepSeek QA of #549: "resets 3h" (no "in") and "retry 3 times" are counts, not clocks.
+        self.assertIsNone(quota_resets_at("quota resets 3h", NOW))
         self.assertIsNone(quota_resets_at("quota exceeded, retry 3 times", NOW))
         self.assertIsNone(quota_resets_at("quota exceeded, retry 3", NOW))
 
