@@ -379,5 +379,16 @@ and would buy nothing the swarm uses.
    variable is missing. `swarmly-telegram --config config.yaml gh-poll --once` proves the
    token against GitHub.
 
+**DeepSeek Harness (`type: dsh`).** dsh's shell drops every variable whose name contains
+`KEY`, `PASSWORD`, `SECRET` or `TOKEN`, so `GH_TOKEN` never reaches the commands it runs. The
+dsh adapter therefore also passes the token as `SWARMLY_GH_AUTH` and puts a small `gh` wrapper
+first on that shell's PATH (`~/.local/bin/gh` in the sandbox, `~/.dsh/swarmly/bin/gh` on a
+Linux or macOS host) that sets `GH_TOKEN` from it. Pushes go through `gh` as well. A dsh bot
+on a Windows host without the sandbox gets no wrapper yet.
+
+**A host whose own `gh` is signed in.** Wherever the token does not reach a command, `gh`
+falls back to the login stored on that machine. On a host that runs only bots, sign that
+login out (`gh auth logout`) so a lost token fails loudly instead of acting as the owner.
+
 The token reaches every agent's runtime as `GH_TOKEN`, and a turn can print it: treat it as
 shared by the whole swarm, and revoke it from the bot account's settings if one leaks.

@@ -17,6 +17,14 @@ All notable changes to this project are documented here. The format follows
   usually the owner's. A GitHub token pasted into `github.token_env` (which takes the name of
   the variable holding it) is now a config problem, named without printing the token.
 
+### Fixed
+
+- **dsh bots can use `gh` with the swarm's token.** DeepSeek Harness strips every variable
+  named `*TOKEN*` from its shell, so `GH_TOKEN` never reached `gh`, which fell back to the
+  machine's own login or to none. The dsh adapter now also passes it as `SWARMLY_GH_AUTH`,
+  with a `gh` wrapper first on the shell's PATH that restores it (in the sandbox and on a
+  POSIX host).
+
 ## [0.16.0] - 2026-12-06
 
 ### Added
