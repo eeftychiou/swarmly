@@ -8775,6 +8775,9 @@ class AgentChannel:
         frozen = {str(alias).strip().lower() for alias in self.frozen_peers()}
         if debtor in frozen:
             return True
+        former = str(getattr(self, "_former_coordinator", "") or "").strip().lower()
+        if debtor and debtor == former:
+            return True
         if kind != "merge":
             return False
         try:
@@ -9592,6 +9595,7 @@ class AgentChannel:
                     return None
                 logger.info("lease: %s (configured coordinator) reclaimed coordinator role at term %d from %s",
                             self.config.identity.alias, next_term, state.holder)
+                self._former_coordinator = str(state.holder or "").strip()
                 await self._announce_reclaim(next_term, state.holder, mine)
                 return mine
 
@@ -9655,6 +9659,7 @@ class AgentChannel:
                 return None
             logger.warning("lease: coordinator lease taken over by %s at term %d (%s)",
                            self.config.identity.alias, next_term, state.status)
+            self._former_coordinator = str(state.holder or "").strip()
             await self._announce_takeover(next_term, state.status, mine)
             try:
                 self.owed_wake_tick()

@@ -555,6 +555,33 @@ class TestLeaseSuccession(unittest.IsolatedAsyncioTestCase):
             wake = Wake(row="verdict:547:abcdef0:Claude", debtor="Claude", topic="", text="")
             self.assertFalse(codex._may_adopt_coordinator_row(wake, now=1001.0))
 
+    async def test_former_coordinator_handoff_and_progress_rows_are_adopted(self):
+        """Codex review of #549: a demoted coordinator that is still up leaves handoff and
+        progress rows that the new coordinator must take over, not only merge rows."""
+        from swarmly.telegram.owed_wake import Wake
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clock = {"t": 1000.0}
+            claude = self.channel(root, "Claude", "coordinator",
+                                  {"Codex": "reviewer"}, clock)
+            codex = self.channel(root, "Codex", "reviewer",
+                                 {"Claude": "coordinator"}, clock)
+            await claude.check_lease(now=1000.0)
+            claude.lease_store().yield_lease(reason="role moved", now=1000.0, term=1)
+            self.assertNotIn("Claude", codex.frozen_peers())
+
+            claim = await codex.check_lease(now=1001.0)
+            self.assertIsNotNone(claim)
+            self.assertEqual(claim.term, 2)
+            self.assertEqual(getattr(codex, "_former_coordinator", ""), "Claude")
+
+            for kind in ("handoff", "progress", "merge"):
+                wake = Wake(row=f"{kind}:547::Claude", debtor="Claude", topic="", text="")
+                with self.subTest(kind=kind):
+                    self.assertTrue(codex._may_adopt_coordinator_row(wake, now=1001.0))
+            wake = Wake(row="progress:547::DeepSeek", debtor="DeepSeek", topic="", text="")
+            self.assertFalse(codex._may_adopt_coordinator_row(wake, now=1001.0))
+
     async def test_the_tick_after_a_clean_takeover_renews_at_n_plus_1(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
