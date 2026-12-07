@@ -387,8 +387,10 @@ Linux or macOS host) that sets `GH_TOKEN` from it. Pushes go through `gh` as wel
 on a Windows host without the sandbox gets no wrapper yet.
 
 **A host whose own `gh` is signed in.** Wherever the token does not reach a command, `gh`
-falls back to the login stored on that machine. On a host that runs only bots, sign that
-login out (`gh auth logout`) so a lost token fails loudly instead of acting as the owner.
+falls back to the login stored on that machine. To keep that login for your own use (or
+another agent's) while the bot never sees it, give the bot's service an empty gh config of
+its own, for example `Environment=GH_CONFIG_DIR=%h/.config/gh-swarmly` in its systemd unit:
+a lost token then fails loudly instead of acting as the owner.
 
 The token reaches every agent's runtime as `GH_TOKEN`, and a turn can print it: treat it as
 shared by the whole swarm, and revoke it from the bot account's settings if one leaks.
