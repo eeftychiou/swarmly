@@ -2,6 +2,9 @@
 
 import datetime as dt
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -125,6 +128,52 @@ class TestQuotaFreeze(unittest.TestCase):
         admin_says(channel, "/resume@HermesBot")
         self.assertFalse(channel._frozen)
         self.assertTrue(any("intent=RESUMED" in s["text"] for s in channel._test_sender.sent))
+
+
+class TestTheFiveHourLimit(unittest.TestCase):
+    """#548: a provider limit with only an hour ("resets 7pm") froze Claude 7 turns late."""
+
+    MESSAGE = "You've hit your 5-hour limit · resets 7pm (UTC)"
+
+    def test_an_hour_only_reset_is_parsed(self):
+        utc = dt.datetime.fromtimestamp(NOW, dt.timezone.utc).replace(
+            hour=19, minute=0, second=0, microsecond=0).timestamp()
+        local = dt.datetime.fromtimestamp(NOW).replace(
+            hour=19, minute=0, second=0, microsecond=0)
+        if local.timestamp() <= NOW:
+            local += dt.timedelta(days=1)          # 19:00 here already passed: it is tomorrow
+        self.assertEqual(quota_resets_at(self.MESSAGE, NOW), utc)
+        self.assertEqual(quota_resets_at("resets 7pm", NOW), local.timestamp())
+
+    @unittest.skipIf(sys.platform == "win32", "TZ is not a Windows knob")
+    def test_the_utc_zone_is_not_the_hosts_local_one(self):
+        """#549 review: a UTC CI makes local == UTC and hides this, so read it from New York."""
+        expected = dt.datetime.fromtimestamp(NOW, dt.timezone.utc).replace(
+            hour=19, minute=0, second=0, microsecond=0).timestamp()
+        code = ("import time; time.tzset()\n"
+                "from swarmly.telegram.quota import quota_resets_at\n"
+                f"print(quota_resets_at('resets 7pm (UTC)', {NOW!r}))\n")
+        out = subprocess.check_output(
+            [sys.executable, "-c", code], env=dict(os.environ, TZ="America/New_York"),
+            cwd=str(Path(__file__).resolve().parents[1]), text=True)
+        self.assertEqual(float(out.strip()), expected)
+        self.assertNotEqual(expected, NOW + 16 * 3600)   # 7pm in New York (EST) is +16h
+
+    def test_a_bare_number_is_not_a_reset_time(self):
+        # DeepSeek QA of #549: "resets 3h" (no "in") and "retry 3 times" are counts, not clocks.
+        self.assertIsNone(quota_resets_at("quota resets 3h", NOW))
+        self.assertIsNone(quota_resets_at("quota exceeded, retry 3 times", NOW))
+        self.assertIsNone(quota_resets_at("quota exceeded, retry 3", NOW))
+
+    def test_the_five_hour_limit_freezes_on_the_first_failure(self):
+        channel = make_channel(make_config(adapter={"type": "claude"}))
+        channel._wall = lambda: NOW
+        run(channel._note_adapter_failure(self.MESSAGE))
+        self.assertTrue(channel._frozen)
+        self.assertEqual(channel._freeze_until,
+                         dt.datetime.fromtimestamp(NOW, dt.timezone.utc).replace(
+                             hour=19, minute=0, second=0, microsecond=0).timestamp())
+        self.assertIn("intent=FROZEN ref=quota", channel._test_sender.last)
 
 
 class TestPersistedFreeze(unittest.TestCase):

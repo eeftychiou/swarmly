@@ -119,6 +119,23 @@ class MergeGateTests(unittest.TestCase):
         bullets = mg.evaluate(self.view("0636b79\n- Verdict: merge\n- QA: pass"))
         self.assertIn("unsigned", bullets[-1])               # a bullet is not a signature
 
+    def test_the_coordinator_does_not_merge_a_pr_it_authored(self):
+        """#549 review: the author rule skips the author's own verdicts, not their own merge."""
+        body = "0636b79 Verdict: merge. QA: pass.\n— Reasonix"
+        self.assertEqual(mg.evaluate(self.view(body), alias="Codex"),
+                         ["a coordinator other than the PR's author (Codex)"])
+        self.assertEqual(mg.evaluate(self.view(body), alias="Antigravity"), [])
+        self.assertEqual(mg.evaluate(self.view(body)), [])       # no alias: no check
+
+    def test_the_merge_check_reads_the_alias_the_guard_bakes_in(self):
+        import json
+        from unittest import mock
+        view = self.view("0636b79 Verdict: merge. QA: pass.\n— Reasonix")
+        done = mock.Mock(returncode=0, stdout=json.dumps(view))
+        with mock.patch.object(mg.subprocess, "run", return_value=done):
+            why = mg.check("gh", ["pr", "merge", "1"], {"SWARMLY_ALIAS": "Codex"})
+        self.assertIn("PR's author (Codex)", why)
+
     def test_a_merge_without_a_number_is_looked_up_or_refused(self):
         """#247 review: `gh pr merge`, `--squash` alone or a branch skipped the gate."""
         self.assertEqual(mg.pr_target(["pr", "merge", "--squash"]),

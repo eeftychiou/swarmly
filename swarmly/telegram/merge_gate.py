@@ -89,8 +89,19 @@ def _ci(rollup: Any) -> str:
     return state
 
 
-def evaluate(view: Dict[str, Any]) -> List[str]:
-    """What the PR still lacks on its head; empty when the gate is met."""
+def _authored_by(view: Dict[str, Any], alias: str) -> bool:
+    """Whether *alias* wrote a commit on this PR (the PR's author, in the swarm's terms)."""
+    who = str(alias or "").strip().lower()
+    return bool(who) and who in _authors(view)
+
+
+def evaluate(view: Dict[str, Any], *, alias: str = "") -> List[str]:
+    """What the PR still lacks on its head; empty when the gate is met.
+
+    *alias* is the bot the guard speaks for (``SWARMLY_ALIAS``): it may not merge a PR it
+    authored itself (#549 review) -- the rulebook's author check was only applied to verdict
+    comments, not to who runs ``gh pr merge``.
+    """
     head = str(view.get("headRefOid") or "")
     missing: List[str] = []
     ci = _ci(view.get("statusCheckRollup"))
@@ -125,6 +136,8 @@ def evaluate(view: Dict[str, Any]) -> List[str]:
                                                         if review == "fix-first" else ""))
     if qa != "pass":
         missing.append("a QA pass" + (" (the latest says fail)" if qa == "fail" else ""))
+    if _authored_by(view, alias):
+        missing.append(f"a coordinator other than the PR's author ({str(alias).strip()})")
     if missing and unsigned:
         missing.append("(an unsigned verdict on this head was not counted: sign it `— <alias>`)")
     if missing and own:
@@ -191,7 +204,7 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str]) -> Optional[st
             return None            # gh reports an unreadable PR itself when the merge runs
         return ("the merge gate cannot tell which pull request this merges; "
                 "run `gh pr merge <number>`")
-    missing = evaluate(view)
+    missing = evaluate(view, alias=str(env.get("SWARMLY_ALIAS") or ""))
     if not missing:
         return None
     head = str(view.get("headRefOid") or "")[:7]

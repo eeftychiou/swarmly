@@ -25,10 +25,12 @@ _IN = re.compile(r"\b(?:retry|try again|reset|resets|available again|again)\s+(?
 _RETRY_AFTER = re.compile(r"\bretry[- ]after[:=\s]+(\d+)\b", re.IGNORECASE)
 _MONTHS = {name: i for i, name in enumerate(
     ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1)}
-_AT = re.compile(r"\b(?:try again|retry|resets?|available again)\s+(?:at|on)\s+"
+_AT = re.compile(r"\b(?:try again|retry|resets?|available again)\s+(?:at\s+|on\s+)?"
                  r"(?:(?P<month>[A-Za-z]{3})[a-z]*\.?\s+(?P<day>\d{1,2})(?:st|nd|rd|th)?,?\s+"
                  r"(?:(?P<year>\d{4}),?\s+)?(?:at\s+)?)?"
-                 r"(?P<hour>\d{1,2}):(?P<minute>\d{2})\s*(?P<ampm>[AaPp]\.?[Mm]\.?)?",
+                 r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*"
+                 r"(?P<ampm>[AaPp]\.?[Mm]\.?)?"
+                 r"\s*(?P<zone>\(?(?:UTC|GMT)\)?)?",
                  re.IGNORECASE)
 
 
@@ -52,22 +54,30 @@ def quota_resets_at(text: str, now: float) -> Optional[float]:
 
 
 def _clock_time(match: "re.Match[str]", now: float) -> Optional[float]:
-    hour, minute = int(match.group("hour")), int(match.group("minute"))
+    hour = int(match.group("hour"))
+    minute = int(match.group("minute") or 0)
     ampm = (match.group("ampm") or "").lower().replace(".", "")
+    if match.group("minute") is None and not ampm:
+        return None                       # "retry 3 times" is a count, not a time
     if ampm == "pm" and hour < 12:
         hour += 12
     elif ampm == "am" and hour == 12:
         hour = 0
     if hour > 23 or minute > 59:
         return None
-    today = dt.datetime.fromtimestamp(now)
+    # A stated zone wins over the machine's: "(UTC)" on a host west of Greenwich is not local.
+    # Only the zone written beside the time counts -- a "UTC" elsewhere in the error is not it.
+    utc = bool(match.group("zone"))
+    zone = dt.timezone.utc if utc else None
+    today = dt.datetime.fromtimestamp(now, zone)
     try:
         if match.group("month"):
             month = _MONTHS.get(match.group("month")[:3].lower())
             if month is None:
                 return None
             year = int(match.group("year") or today.year)
-            when = dt.datetime(year, month, int(match.group("day")), hour, minute)
+            when = dt.datetime(year, month, int(match.group("day")), hour, minute,
+                               tzinfo=zone)
             if not match.group("year") and when.timestamp() < now - 86400:
                 when = when.replace(year=year + 1)         # "Jan 2" read in December
         else:
