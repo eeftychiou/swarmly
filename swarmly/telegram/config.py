@@ -1807,7 +1807,7 @@ class AgentConfig:
                 problems.append("github.poll_minutes must be an integer >= 0")
             if not self.github.token_env:
                 problems.append("github.token_env must not be empty")
-            elif re.match(r"(ghp|gho|ghu|ghs|ghr)_|github_pat_", self.github.token_env):
+            elif re.search(r"\b(ghp|gho|ghu|ghs|ghr)_|github_pat_", self.github.token_env):
                 # A pasted token where its variable's name belongs: it would be looked up as
                 # a variable name, found nowhere, and the agent left on the machine's login.
                 problems.append("github.token_env holds a GitHub token, not the name of the "

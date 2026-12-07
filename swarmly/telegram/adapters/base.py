@@ -40,7 +40,8 @@ from swarmly.telegram.sandbox import SandboxError
 #: OPENAI_API_KEY still pass (the CLI needs them to run at all), and so does any secret
 #: whose name matches none of these (docs/telegram-channel.md, "What a runtime inherits").
 SECRET_ENV = re.compile(
-    r"TOKEN|SECRET|PASSWORD|PASSWD|^A2A_KEY_|CREDENTIALS|_PAT$|_PASS$|_PWD$", re.I)
+    r"TOKEN|SECRET|PASSWORD|PASSWD|^A2A_KEY_|CREDENTIALS|_PAT$|_PASS$|_PWD$"
+    r"|^SWARMLY_GH_AUTH$", re.I)    # the dsh adapter's copy of GH_TOKEN (adapters/dsh.py)
 
 #: Names SECRET_ENV matches that are not secrets: A2A_KEY_DIR is the key folder's path.
 NOT_SECRET_ENV = frozenset({"A2A_KEY_DIR"})

@@ -525,7 +525,9 @@ class DockerSandbox:
             directory.mkdir(exist_ok=True)
         target = directory / name
         temp = directory / f".{name}.{uuid.uuid4().hex}.tmp"
-        with open(temp, "x", encoding="utf-8") as handle:     # "x": never an existing link
+        # newline="\n": a script written from a Windows host must not get CRLF line ends,
+        # or Linux reads "#!/bin/sh\r" as the interpreter and refuses to run it.
+        with open(temp, "x", encoding="utf-8", newline="\n") as handle:  # "x": never a link
             handle.write(text)
         os.replace(temp, target)                              # replaces a link, not its target
         return f"{CONTAINER_HOME}/{folder}/{name}"

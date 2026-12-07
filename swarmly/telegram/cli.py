@@ -392,7 +392,7 @@ async def _check(config: AgentConfig, live: bool = False) -> int:
     notes: list = []
     github = config.github
     if github is not None and github.token_env \
-            and not re.match(r"(ghp|gho|ghu|ghs|ghr)_|github_pat_", github.token_env):
+            and not re.search(r"\b(ghp|gho|ghu|ghs|ghr)_|github_pat_", github.token_env):
         # The token is the agent's GitHub identity. Without it the runtime's `gh` (and git
         # through gh) falls back to whatever account is signed in on this machine -- usually
         # the owner's -- and nothing says so until GitHub shows the owner doing the bots' work.

@@ -237,6 +237,37 @@ class DshTest(unittest.TestCase):
         adapter.environment({"PATH": env["PATH"], "GH_TOKEN_UNIT": "tok123"})
         self.assertIn(str(fake), (wrapper_dir / "gh").read_text())
 
+    @unittest.skipIf(os.name == "nt", "the host wrapper is POSIX only")
+    def test_a_path_that_already_starts_with_the_wrapper_still_gets_the_token(self):
+        bin_dir = Path(self.tmp.name) / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "gh").write_text("#!/bin/sh\n")
+        (bin_dir / "gh").chmod(0o755)
+        adapter = self.adapter()
+        adapter.github_token_env = "GH_TOKEN_UNIT"
+        first = adapter.environment({"PATH": str(bin_dir), "GH_TOKEN_UNIT": "tok"})
+        again = adapter.environment({"PATH": first["PATH"], "GH_TOKEN_UNIT": "tok"})
+        self.assertEqual(again["SWARMLY_GH_AUTH"], "tok")
+        self.assertEqual(again["PATH"], first["PATH"])        # one entry, not two
+        wrapper = (self.home / "swarmly" / "bin" / "gh").read_text()
+        self.assertIn(f"exec {bin_dir / 'gh'}", wrapper)
+        self.assertNotIn("\r", wrapper)
+
+    def test_a_copy_inherited_from_the_host_never_reaches_a_runtime(self):
+        from swarmly.telegram.adapters.base import is_secret_env
+        self.assertTrue(is_secret_env("SWARMLY_GH_AUTH"))
+        env = self.adapter().environment({"PATH": "/bin", "SWARMLY_GH_AUTH": "stale"})
+        self.assertNotIn("SWARMLY_GH_AUTH", env)
+
+    def test_the_sandbox_writes_home_files_with_unix_line_ends(self):
+        from types import SimpleNamespace
+        from swarmly.telegram.sandbox import DockerSandbox
+        home = Path(self.tmp.name) / "box"
+        home.mkdir()
+        fake = SimpleNamespace(host_home=home)
+        DockerSandbox.write_home_file(fake, ".local/bin", "gh", "#!/bin/sh\nexec gh\n")
+        self.assertEqual((home / ".local" / "bin" / "gh").read_bytes(), b"#!/bin/sh\nexec gh\n")
+
     def test_no_github_token_means_no_wrapper_and_no_copy(self):
         env = self.adapter().environment({"PATH": "/bin"})
         self.assertNotIn("SWARMLY_GH_AUTH", env)

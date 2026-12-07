@@ -143,6 +143,11 @@ class TestGitHubTokenInCheck(unittest.TestCase):
         self.assertIn("holds a GitHub token", out.getvalue())
         self.assertNotIn(token, out.getvalue())
 
+    def test_a_pasted_env_line_with_a_token_is_caught_too(self):
+        config = make_config(github={"login": "swarm-bot", "poll_minutes": 0,
+                                     "token_env": "GH_TOKEN=github_pat_" + "x" * 40})
+        self.assertTrue(any("holds a GitHub token" in p for p in config.validate()))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -315,7 +315,8 @@ swarmly-telegram --config config.yaml gh-poll --once --json
   Leave `workflow` out unless the swarm should edit `.github/workflows/`: without it no bot
   can change CI or the publish pipeline.
 - **Fine-grained token** (routing and `gh` use without the backstop, `github.poll_minutes: 0`):
-  Read and Write for **Issues** and **Pull requests**, Read-only for **Metadata**.
+  Read and Write for **Contents** (pushing branches), **Issues** and **Pull requests**,
+  Read-only for **Metadata**.
 - Store the token in an environment variable (e.g. `GH_TOKEN_SWARM`) referenced by `github.token_env` in `config.yaml`.
 
 ---
@@ -330,9 +331,9 @@ tell the owner's own PRs from the swarm's. Give the swarm an account of its own.
 **One account for the whole swarm, not one per bot.** Swarmly is built for one shared login:
 only the bot holding the coordinator lease reads its notifications (#83), merges and verdicts
 carry the bot's name inside the comment (#228), and the merge gate counts signed comment
-verdicts, not GitHub reviews. GitHub's Terms of Service also allow each person **one free
-machine account** besides their personal one, so per-bot accounts would each have to be paid
-and would buy nothing the swarm uses.
+verdicts, not GitHub reviews. GitHub's Terms of Service also let a person keep **no more than
+one free machine account** in addition to their free personal account, so per-bot accounts
+would each have to be paid and would buy nothing the swarm uses.
 
 ### Setup
 

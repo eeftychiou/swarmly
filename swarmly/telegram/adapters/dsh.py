@@ -197,11 +197,15 @@ class DshAdapter(ReasonixAdapter):
                 self._write_wrapper_in_sandbox()
             elif os.name != "nt":
                 folder = dsh_home(self._env()) / "swarmly" / "bin"
-                real = shutil.which("gh", path=env.get("PATH"))
-                if not real or Path(real).parent == folder:
+                # The real gh is looked up without our own folder, so a PATH that already
+                # starts with it (a run whose env came from an earlier one) still finds it.
+                rest = [part for part in env.get("PATH", "").split(os.pathsep)
+                        if part and Path(part) != folder]
+                real = shutil.which("gh", path=os.pathsep.join(rest))
+                if not real:
                     return                       # no gh to wrap: nothing for it to use
                 self._write_executable(folder, "gh", gh_wrapper(real))
-                env["PATH"] = os.pathsep.join([str(folder), env.get("PATH", "")])
+                env["PATH"] = os.pathsep.join([str(folder), *rest])
             else:
                 return                           # a Windows host shell: no wrapper yet
         except OSError as exc:
@@ -213,8 +217,9 @@ class DshAdapter(ReasonixAdapter):
     def _write_wrapper_in_sandbox(self) -> None:
         text = gh_wrapper(SANDBOX_GH)
         target = self.sandbox.home_path(".local", "bin", "gh")
+        # Bytes, not text: a CRLF copy (an older Windows write) must count as different.
         if not (target.is_file() and not target.is_symlink()
-                and target.read_text(encoding="utf-8") == text):
+                and target.read_bytes() == text.encode("utf-8")):
             self.sandbox.write_home_file(".local/bin", "gh", text)
             target = self.sandbox.home_path(".local", "bin", "gh")
         if target.is_file():
@@ -225,9 +230,9 @@ class DshAdapter(ReasonixAdapter):
         folder.mkdir(parents=True, exist_ok=True)
         target = folder / name
         if not (target.is_file() and not target.is_symlink()
-                and target.read_text(encoding="utf-8") == text):
+                and target.read_bytes() == text.encode("utf-8")):
             temp = folder / f".{name}.{uuid.uuid4().hex}.tmp"
-            with open(temp, "x", encoding="utf-8") as handle:
+            with open(temp, "x", encoding="utf-8", newline="\n") as handle:
                 handle.write(text)
             os.replace(temp, target)
         target.chmod(0o755)
