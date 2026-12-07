@@ -127,6 +127,28 @@ class TestQuotaFreeze(unittest.TestCase):
         self.assertTrue(any("intent=RESUMED" in s["text"] for s in channel._test_sender.sent))
 
 
+class TestTheFiveHourLimit(unittest.TestCase):
+    """#548: a provider limit with only an hour ("resets 7pm") froze Claude 7 turns late."""
+
+    MESSAGE = "You've hit your 5-hour limit · resets 7pm (UTC)"
+
+    def test_an_hour_only_reset_is_parsed(self):
+        expected = dt.datetime.fromtimestamp(NOW).replace(
+            hour=19, minute=0, second=0, microsecond=0).timestamp()
+        self.assertEqual(quota_resets_at(self.MESSAGE, NOW), expected)
+        self.assertEqual(quota_resets_at("resets 7pm", NOW), expected)
+
+    def test_the_five_hour_limit_freezes_on_the_first_failure(self):
+        channel = make_channel(make_config(adapter={"type": "claude"}))
+        channel._wall = lambda: NOW
+        run(channel._note_adapter_failure(self.MESSAGE))
+        self.assertTrue(channel._frozen)
+        self.assertEqual(channel._freeze_until,
+                         dt.datetime.fromtimestamp(NOW).replace(
+                             hour=19, minute=0, second=0, microsecond=0).timestamp())
+        self.assertIn("intent=FROZEN ref=quota", channel._test_sender.last)
+
+
 class TestPersistedFreeze(unittest.TestCase):
 
     def setUp(self):

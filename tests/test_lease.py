@@ -493,6 +493,68 @@ class TestLeaseSuccession(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ag_claim.alias, "Antigravity")
             self.assertEqual(antigravity.lease_store().state(now=1700.0).holder, "Antigravity")
 
+    async def test_a_frozen_holder_is_taken_over_immediately(self):
+        """#548: Claude froze on its 5-hour limit but kept the live lease; presence said UP,
+        so the successor waited for takeover_minutes. A frozen holder is down for the lease."""
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clock = {"t": 1000.0}
+            claude = self.channel(root, "Claude", "coordinator",
+                                  {"Codex": "reviewer"}, clock)
+            codex = self.channel(root, "Codex", "reviewer",
+                                 {"Claude": "coordinator"}, clock)
+            await claude.check_lease(now=1000.0)
+            self.assertEqual(claude.lease_store().state(now=1000.0).holder, "Claude")
+
+            codex._peers_frozen["Claude"] = {"until": None, "reason": "test"}
+            claim = await codex.check_lease(now=1001.0)
+            self.assertIsNotNone(claim)
+            self.assertEqual(claim.term, 2)
+            self.assertEqual(claim.alias, "Codex")
+
+    async def test_freezing_the_coordinator_yields_the_lease(self):
+        """#548: a frozen coordinator gives the lease up now, not when it expires."""
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clock = {"t": 1000.0}
+            claude = self.channel(root, "Claude", "coordinator",
+                                  {"Codex": "reviewer"}, clock)
+            codex = self.channel(root, "Codex", "reviewer",
+                                 {"Claude": "coordinator"}, clock)
+            await claude.check_lease(now=1000.0)
+            self.assertTrue(claude.lease_store().state(now=1000.0).live(1000.0))
+
+            claude._set_frozen(True, "quota", 1600.0)
+            self.assertIsNone(await claude.check_lease(now=1001.0))
+            state = claude.lease_store().state(now=1001.0)
+            self.assertFalse(state.live(1001.0))
+            self.assertFalse(state.holds("Claude", 1001.0))
+
+            claim = await codex.check_lease(now=1001.0)
+            self.assertIsNotNone(claim)
+            self.assertEqual(claim.term, 2)
+            self.assertEqual(claim.alias, "Codex")
+
+    async def test_the_new_coordinator_adopts_a_frozen_coordinators_merge_row(self):
+        from swarmly.telegram.owed_wake import Wake
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clock = {"t": 1000.0}
+            claude = self.channel(root, "Claude", "coordinator",
+                                  {"Codex": "reviewer"}, clock)
+            codex = self.channel(root, "Codex", "reviewer",
+                                 {"Claude": "coordinator"}, clock)
+            await claude.check_lease(now=1000.0)
+            codex._peers_frozen["Claude"] = {"until": None, "reason": "test"}
+            self.assertIsNotNone(await codex.check_lease(now=1001.0))
+
+            wake = Wake(row="merge:547:abcdef0:Claude", debtor="Claude", topic="", text="")
+            self.assertTrue(codex._may_adopt_coordinator_row(wake, now=1001.0))
+            wake = Wake(row="progress:533::Claude", debtor="Claude", topic="", text="")
+            self.assertTrue(codex._may_adopt_coordinator_row(wake, now=1001.0))
+            wake = Wake(row="verdict:547:abcdef0:Claude", debtor="Claude", topic="", text="")
+            self.assertFalse(codex._may_adopt_coordinator_row(wake, now=1001.0))
+
     async def test_the_tick_after_a_clean_takeover_renews_at_n_plus_1(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

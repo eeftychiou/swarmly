@@ -3325,12 +3325,15 @@ class AgentChannel:
 
     #: Failure text that counts toward the quota-freeze threshold: a rate limit is retried by
     #: the next turn, so a few in a row mean the provider is not answering this bot at all.
-    _QUOTA_SIGNATURE = re.compile(r"429|quota|usage limit|token plan|rate limit", re.IGNORECASE)
+    _QUOTA_SIGNATURE = re.compile(
+        r"429|quota|usage limit|token plan|rate limit|\b\d+-hour limit\b|hit your .*?limit",
+        re.IGNORECASE)
     #: Failure text saying the quota itself is gone. Only these freeze on the first failure,
     #: and only with a reset time: a plain 429 with `Retry-After: 30` is a blip, and declaring
     #: the bot FROZEN over it hands its work to its peers for half a minute (#51 review).
     _QUOTA_EXHAUSTED_SIGNATURE = re.compile(
-        r"quota|usage limit|token plan|out of credits|credit balance|insufficient", re.IGNORECASE)
+        r"quota|usage limit|token plan|out of credits|credit balance|insufficient"
+        r"|\b\d+-hour limit\b|hit your .*?limit", re.IGNORECASE)
 
     def _freeze_state_path(self) -> Optional[Path]:
         """Where the freeze flag persists next to the config (survives restarts, #49.F)."""
@@ -3347,6 +3350,10 @@ class AgentChannel:
         self._frozen = frozen
         self._freeze_ref = ref if frozen else None
         self._freeze_until = until if frozen else None
+        if frozen and not was:
+            self._lease_yield_reason = ref or "freeze"
+        elif not frozen:
+            self._lease_yield_reason = None
         self._frozen_told.clear()
         if not frozen:
             self._quota_failures = 0
@@ -3395,6 +3402,7 @@ class AgentChannel:
         self._frozen = True
         self._freeze_ref = ref
         self._freeze_until = until
+        self._lease_yield_reason = ref or "freeze"
         logger.info("freeze state restored from %s (ref=%s)", path, ref)
         await self.send(self._frozen_notice(), allow_when_frozen=True, notice=True)
 
@@ -8747,6 +8755,34 @@ class AgentChannel:
                 f"not answer with a status line. (Row {wake.row}; after {MAX_WAKES} wake-ups "
                 f"with no news the admin is told instead, and the row stops asking.)")
 
+    def _may_adopt_coordinator_row(self, wake: Any, *, now: Optional[float] = None) -> bool:
+        """Whether the active coordinator may wake a row a peer opened (#548).
+
+        A frozen peer's coordinator work -- ``merge``, ``handoff``, ``progress``, ``self:`` --
+        is the new coordinator's: it cannot wait for the freeze to end. A ``merge`` row also
+        passes when its debtor is no longer the lease holder, which is the demoted-coordinator
+        case; the other kinds need the debtor frozen, because a developer's ``progress`` row is
+        not coordinator work. (A merge the new coordinator authored itself is still refused by
+        the merge gate, which ignores the author's own signature.)"""
+        if not self.is_coordinator(now=now):
+            return False
+        kind = str(wake.row).split(":", 1)[0].strip().lower()
+        if kind not in ("merge", "handoff", "progress", "self"):
+            return False
+        if kind == "self":
+            return True
+        debtor = str(wake.debtor or "").strip().lower()
+        frozen = {str(alias).strip().lower() for alias in self.frozen_peers()}
+        if debtor in frozen:
+            return True
+        if kind != "merge":
+            return False
+        try:
+            holder = str(self.lease_store().state(now=self._lease_clock()).holder or "")
+        except Exception:                        # noqa: BLE001 - no lease, no adoption
+            return False
+        return bool(holder) and holder.strip().lower() != debtor
+
     def owed_wake_tick(self, *, now: Optional[float] = None) -> List[str]:
         """Start one turn for each row whose fact has changed, and none for the rest (#163).
 
@@ -8800,7 +8836,7 @@ class AgentChannel:
                     done.append(f"{wake.row}: held: the escalation is the coordinator's to post")
                     continue
             elif (str(wake.debtor or "").strip().lower() != me and
-                  not (str(wake.row).startswith("self:") and self.is_coordinator(now=moment))):
+                  not self._may_adopt_coordinator_row(wake, now=moment)):
                 done.append(f"{wake.row}: held: owed by {wake.debtor}, not me")
                 continue
             if len(acted) >= MAX_WAKES_PER_TICK:
@@ -9480,6 +9516,8 @@ class AgentChannel:
                 and not self.store_lease_on():
             return None
         if self._frozen or self._pause_pending:
+            if self._frozen:
+                await self._yield_lease_on_freeze()
             return None
         if self._going_offline:
             # The yield is written and the fold is no longer live, so this tick would read as
@@ -9618,14 +9656,49 @@ class AgentChannel:
             logger.warning("lease: coordinator lease taken over by %s at term %d (%s)",
                            self.config.identity.alias, next_term, state.status)
             await self._announce_takeover(next_term, state.status, mine)
+            try:
+                self.owed_wake_tick()
+            except Exception:                    # noqa: BLE001 - the lease is already ours
+                logger.warning("lease: takeover could not wake the owed rows", exc_info=True)
             return mine
         return None
 
+    async def _yield_lease_on_freeze(self) -> None:
+        """A frozen coordinator gives the lease up now, not when it expires (#548).
+
+        A pause or a quota freeze leaves the bot alive on Telegram, so presence alone never
+        elects a successor; without this the swarm waits ``takeover_minutes`` for a lease
+        nobody is renewing. A non-holder has nothing to yield and clears the request."""
+        reason = getattr(self, "_lease_yield_reason", None)
+        if not reason:
+            return
+        try:
+            store = self.lease_store()
+            moment = self._lease_clock()
+            state = await asyncio.to_thread(store.state, now=moment)
+            if not state.holds(self.config.identity.alias, moment):
+                self._lease_yield_reason = None
+                return
+            await asyncio.to_thread(store.yield_lease, reason=f"frozen ({reason})",
+                                    now=moment, term=state.term)
+            self._forget_lease_cache()
+            self._lease_yield_reason = None
+            logger.warning("lease: %s yielded term %d because it is frozen (%s)",
+                           self.config.identity.alias, state.term, reason)
+        except Exception:                        # noqa: BLE001 - a freeze must survive
+            logger.warning("lease: could not yield the lease on freeze", exc_info=True)
+
     def _lease_holder_down(self, state: Any) -> bool:
-        """Whether the live lease's holder is DOWN on Telegram presence (and is not us)."""
+        """Whether the live lease's holder cannot hold it now (and is not us).
+
+        DOWN on Telegram presence, or FROZEN: a paused or quota-frozen bot keeps pulsing UP,
+        so presence alone would leave the round waiting for ``takeover_minutes`` (#548)."""
         holder = str(getattr(state, "holder", "") or "").strip()
         if not holder or holder.lower() == self.config.identity.alias.strip().lower():
             return False
+        frozen = {str(alias).strip().lower() for alias in self.frozen_peers()}
+        if holder.lower() in frozen:
+            return True
         try:
             if not state.live(self._lease_clock()):
                 return False

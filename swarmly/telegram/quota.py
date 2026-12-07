@@ -25,10 +25,11 @@ _IN = re.compile(r"\b(?:retry|try again|reset|resets|available again|again)\s+(?
 _RETRY_AFTER = re.compile(r"\bretry[- ]after[:=\s]+(\d+)\b", re.IGNORECASE)
 _MONTHS = {name: i for i, name in enumerate(
     ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1)}
-_AT = re.compile(r"\b(?:try again|retry|resets?|available again)\s+(?:at|on)\s+"
+_AT = re.compile(r"\b(?:try again|retry|resets?|available again)\s+(?:at\s+|on\s+)?"
                  r"(?:(?P<month>[A-Za-z]{3})[a-z]*\.?\s+(?P<day>\d{1,2})(?:st|nd|rd|th)?,?\s+"
                  r"(?:(?P<year>\d{4}),?\s+)?(?:at\s+)?)?"
-                 r"(?P<hour>\d{1,2}):(?P<minute>\d{2})\s*(?P<ampm>[AaPp]\.?[Mm]\.?)?",
+                 r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*"
+                 r"(?P<ampm>[AaPp]\.?[Mm]\.?)?",
                  re.IGNORECASE)
 
 
@@ -52,7 +53,8 @@ def quota_resets_at(text: str, now: float) -> Optional[float]:
 
 
 def _clock_time(match: "re.Match[str]", now: float) -> Optional[float]:
-    hour, minute = int(match.group("hour")), int(match.group("minute"))
+    hour = int(match.group("hour"))
+    minute = int(match.group("minute") or 0)
     ampm = (match.group("ampm") or "").lower().replace(".", "")
     if ampm == "pm" and hour < 12:
         hour += 12
