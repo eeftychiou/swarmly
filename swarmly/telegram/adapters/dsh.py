@@ -179,8 +179,18 @@ class DshAdapter(ReasonixAdapter):
             return [self.sandbox.home_path(".dsh", SESSION_ROOT)]
         return [dsh_home(self._env()) / SESSION_ROOT]
 
+    def _wrapper_folder(self) -> Path:
+        return dsh_home(self._env()) / "swarmly" / "bin"
+
     def environment(self, base: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-        env = super().environment(base)
+        source = dict(base if base is not None else os.environ)
+        if source.get("PATH") and os.name != "nt" and self.sandbox is None:
+            # Our gh wrapper is put first again below. Left in here, the role guard (run by
+            # super()) would take it for the real gh, and the two wrappers would exec each other.
+            folder = self._wrapper_folder()
+            source["PATH"] = os.pathsep.join(part for part in source["PATH"].split(os.pathsep)
+                                             if part and Path(part) != folder)
+        env = super().environment(source)
         # dsh sends session telemetry to DeepSeek when feedback is given; a bot never
         # gives any, and the owner can still turn it on with extra_env.
         env.setdefault("DSH_TELEMETRY_DISABLED", "1")
@@ -196,12 +206,13 @@ class DshAdapter(ReasonixAdapter):
                 # The image's PATH starts with ~/.local/bin; the home is the agent's own.
                 self._write_wrapper_in_sandbox()
             elif os.name != "nt":
-                folder = dsh_home(self._env()) / "swarmly" / "bin"
+                folder = self._wrapper_folder()
                 # The real gh is looked up without our own folder, so a PATH that already
                 # starts with it (a run whose env came from an earlier one) still finds it.
                 rest = [part for part in env.get("PATH", "").split(os.pathsep)
                         if part and Path(part) != folder]
-                real = shutil.which("gh", path=os.pathsep.join(rest))
+                # which(path="") would search the working directory: no PATH, no gh.
+                real = shutil.which("gh", path=os.pathsep.join(rest)) if rest else None
                 if not real:
                     return                       # no gh to wrap: nothing for it to use
                 self._write_executable(folder, "gh", gh_wrapper(real))

@@ -404,8 +404,9 @@ async def _check(config: AgentConfig, live: bool = False) -> int:
             notes.append(
                 f"github.token_env names {github.token_env}, which is not set (environment, "
                 "the .env beside this config, ~/.a2a-telegram.env or ~/.env): this agent's gh "
-                "then acts as the account signed in on this machine (gh auth status), not as "
-                f"{login}. Put the bot account's token there -- docs/PROJECTS.md, \"A GitHub "
+                "then acts as the account signed in on this machine (gh auth status)"
+                + (f", not as {login}" if github.login else "")
+                + ". Put the bot account's token there -- docs/PROJECTS.md, \"A GitHub "
                 "account for the swarm\"")
     print(f"bus transport   : {_describe_bus(config, problems, notes)}")
     web = getattr(config, "web", None)

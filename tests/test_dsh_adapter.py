@@ -253,6 +253,29 @@ class DshTest(unittest.TestCase):
         self.assertIn(f"exec {bin_dir / 'gh'}", wrapper)
         self.assertNotIn("\r", wrapper)
 
+    @unittest.skipIf(os.name == "nt", "the host wrapper is POSIX only")
+    def test_with_the_role_guard_the_two_wrappers_never_exec_each_other(self):
+        import subprocess
+        bin_dir = Path(self.tmp.name) / "bin"
+        bin_dir.mkdir()
+        fake = bin_dir / "gh"
+        fake.write_text('#!/bin/sh\necho "real token=${GH_TOKEN:-none}"\n')
+        fake.chmod(0o755)
+        adapter = self.adapter()
+        adapter.github_token_env = "GH_TOKEN_UNIT"
+        adapter.role_name = "developer"
+        adapter.guard_dir = Path(self.tmp.name) / "guard"
+        base = {"PATH": f"{bin_dir}:/bin:/usr/bin", "GH_TOKEN_UNIT": "tok123",
+                "HOME": self.tmp.name}
+        first = adapter.environment(base)
+        # A transport started from a shell whose PATH already holds both wrappers.
+        again = adapter.environment({**base, "PATH": first["PATH"]})
+        scrubbed = {k: v for k, v in again.items()
+                    if not any(w in k.upper() for w in ("KEY", "PASSWORD", "SECRET", "TOKEN"))}
+        out = subprocess.run(["gh", "api", "user"], env=scrubbed, capture_output=True,
+                             text=True, timeout=30)
+        self.assertEqual(out.stdout.strip(), "real token=tok123", out.stderr)
+
     def test_a_copy_inherited_from_the_host_never_reaches_a_runtime(self):
         from swarmly.telegram.adapters.base import is_secret_env
         self.assertTrue(is_secret_env("SWARMLY_GH_AUTH"))

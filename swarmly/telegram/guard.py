@@ -438,7 +438,11 @@ def prepare(folder: Path, role: str, env: Dict[str, str], *, alias: str = "",
     # #245 review: a caller that does not know the term (a /model rewrite, a restart before
     # the lease is read) must not erase the one the wrapper already carries.
     term = int(term or 0) or _baked_term(folder)
-    real = {tool: shutil.which(tool, path=path) for tool in TOOLS}
+    # Never this folder itself: a PATH that already holds the wrapper (an env from an earlier
+    # run) would make the wrapper its own "real" gh and loop.
+    search = os.pathsep.join(part for part in path.split(os.pathsep)
+                             if part and Path(part) != folder)
+    real = {tool: shutil.which(tool, path=search) if search else None for tool in TOOLS}
     if not any(real.values()):
         return env
     run = f'"{sys.executable}" -I -S "{Path(__file__).resolve()}"'
