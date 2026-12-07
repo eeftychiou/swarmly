@@ -56,20 +56,26 @@ def _clock_time(match: "re.Match[str]", now: float) -> Optional[float]:
     hour = int(match.group("hour"))
     minute = int(match.group("minute") or 0)
     ampm = (match.group("ampm") or "").lower().replace(".", "")
+    if match.group("minute") is None and not ampm:
+        return None                       # "retry 3 times" is a count, not a time
     if ampm == "pm" and hour < 12:
         hour += 12
     elif ampm == "am" and hour == 12:
         hour = 0
     if hour > 23 or minute > 59:
         return None
-    today = dt.datetime.fromtimestamp(now)
+    # A stated zone wins over the machine's: "(UTC)" on a host west of Greenwich is not local.
+    utc = bool(re.search(r"\b(?:UTC|GMT)\b", match.string or "", re.IGNORECASE))
+    zone = dt.timezone.utc if utc else None
+    today = dt.datetime.fromtimestamp(now, zone)
     try:
         if match.group("month"):
             month = _MONTHS.get(match.group("month")[:3].lower())
             if month is None:
                 return None
             year = int(match.group("year") or today.year)
-            when = dt.datetime(year, month, int(match.group("day")), hour, minute)
+            when = dt.datetime(year, month, int(match.group("day")), hour, minute,
+                               tzinfo=zone)
             if not match.group("year") and when.timestamp() < now - 86400:
                 when = when.replace(year=year + 1)         # "Jan 2" read in December
         else:

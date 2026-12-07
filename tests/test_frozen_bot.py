@@ -133,10 +133,16 @@ class TestTheFiveHourLimit(unittest.TestCase):
     MESSAGE = "You've hit your 5-hour limit · resets 7pm (UTC)"
 
     def test_an_hour_only_reset_is_parsed(self):
-        expected = dt.datetime.fromtimestamp(NOW).replace(
+        utc = dt.datetime.fromtimestamp(NOW, dt.timezone.utc).replace(
             hour=19, minute=0, second=0, microsecond=0).timestamp()
-        self.assertEqual(quota_resets_at(self.MESSAGE, NOW), expected)
-        self.assertEqual(quota_resets_at("resets 7pm", NOW), expected)
+        local = dt.datetime.fromtimestamp(NOW).replace(
+            hour=19, minute=0, second=0, microsecond=0).timestamp()
+        self.assertEqual(quota_resets_at(self.MESSAGE, NOW), utc)
+        self.assertEqual(quota_resets_at("resets 7pm", NOW), local)
+
+    def test_a_bare_number_is_not_a_reset_time(self):
+        self.assertIsNone(quota_resets_at("quota exceeded, retry 3 times", NOW))
+        self.assertIsNone(quota_resets_at("quota exceeded, retry 3", NOW))
 
     def test_the_five_hour_limit_freezes_on_the_first_failure(self):
         channel = make_channel(make_config(adapter={"type": "claude"}))
@@ -144,7 +150,7 @@ class TestTheFiveHourLimit(unittest.TestCase):
         run(channel._note_adapter_failure(self.MESSAGE))
         self.assertTrue(channel._frozen)
         self.assertEqual(channel._freeze_until,
-                         dt.datetime.fromtimestamp(NOW).replace(
+                         dt.datetime.fromtimestamp(NOW, dt.timezone.utc).replace(
                              hour=19, minute=0, second=0, microsecond=0).timestamp())
         self.assertIn("intent=FROZEN ref=quota", channel._test_sender.last)
 
