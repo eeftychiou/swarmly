@@ -162,45 +162,71 @@ class TestSharedRoleRules(unittest.TestCase):
 
 
 class TestRoleOutputContracts(unittest.TestCase):
-    """#538: each role names its output contract, and reviewer/QA contracts satisfy merge_gate."""
+    """#538: each role names its output contract, and pasting the real contract text from
+    reviewer.md and qa-tester.md with a head and signature satisfies merge_gate.evaluate()."""
+
+    @staticmethod
+    def _contract_template(role_name: str, head: str, alias: str) -> str:
+        text = load_role(role_name).instructions
+        after = text.split("**Output contract:**", 1)[1]
+        for span in after.split("`")[1::2]:
+            if "<sha>" in span:
+                return span.replace("<sha>", head[:7]) + f"\n— {alias}"
+        raise AssertionError(f"{role_name}: no <sha> contract template found")
+
+    @staticmethod
+    def _contract_block(role_name: str, head: str, alias: str) -> str:
+        text = load_role(role_name).instructions
+        block = text.split("**Output contract:**", 1)[1].split("Boundaries:", 1)[0].strip()
+        return block.replace("<sha>", head[:7]).replace("<your alias>", alias) + f"\n— {alias}"
 
     def test_roles_state_output_contracts(self):
         self.assertIn("Red:", flat("developer"))
         self.assertIn("Verified:", flat("developer"))
         self.assertIn("Verdict: merge", flat("reviewer"))
-        self.assertIn("Verdict: fix-first", flat("reviewer"))
+        self.assertIn("fix-first", flat("reviewer"))
         self.assertIn("QA: pass", flat("qa-tester"))
-        self.assertIn("QA: fail", flat("qa-tester"))
+        self.assertIn("fail", flat("qa-tester"))
         self.assertIn("Output contract:", flat("researcher"))
 
     def test_reviewer_and_qa_contract_comments_satisfy_merge_gate(self):
         from swarmly.telegram.merge_gate import evaluate
         head = "abcdef1234567"
-        review_text = flat("reviewer")
-        qa_text = flat("qa-tester")
-        self.assertIn("Verdict: merge", review_text)
-        self.assertIn("QA: pass", qa_text)
-
         base_view = {
             "headRefOid": head,
             "statusCheckRollup": [{"conclusion": "SUCCESS", "status": "COMPLETED"}],
             "commits": [{"authors": [{"name": "Antigravity"}]}],
         }
-        review_comment = f"Head {head[:7]}: findings checked.\nVerdict: merge\n— Reasonix"
-        qa_comment = f"Head {head[:7]}: all acceptance criteria verified.\nQA: pass\n— Codex"
+        review_comment = self._contract_template("reviewer", head, "Reasonix")
+        qa_comment = self._contract_template("qa-tester", head, "Codex")
+        self.assertEqual(evaluate({**base_view, "comments": [{"body": review_comment}]}),
+                         ["a QA pass"])
+        self.assertEqual(evaluate({**base_view, "comments": [{"body": qa_comment}]}),
+                         ["a reviewer's merge verdict"])
         self.assertEqual(evaluate({**base_view, "comments": [
             {"body": review_comment}, {"body": qa_comment},
         ]}), [])
 
+        # Even pasting the full Output contract paragraph must not trigger fix-first or fail.
+        full_qa = self._contract_block("qa-tester", head, "Codex")
+        full_review = self._contract_block("reviewer", head, "Reasonix")
+        self.assertEqual(evaluate({**base_view, "comments": [{"body": full_qa}]}),
+                         ["a reviewer's merge verdict"])
+        self.assertEqual(evaluate({**base_view, "comments": [
+            {"body": full_review}, {"body": full_qa},
+        ]}), [])
+
         # Negative controls: missing head, author self-signature, or fix-first must block.
         self.assertTrue(evaluate({**base_view, "comments": [
-            {"body": "Verdict: merge\n— Reasonix"}, {"body": qa_comment},
+            {"body": review_comment.replace(head[:7], "no-sha")}, {"body": qa_comment},
         ]}))
         self.assertTrue(evaluate({**base_view, "comments": [
-            {"body": f"Head {head[:7]}\nVerdict: merge\n— Antigravity"}, {"body": qa_comment},
+            {"body": self._contract_template("reviewer", head, "Antigravity")},
+            {"body": qa_comment},
         ]}))
         self.assertTrue(evaluate({**base_view, "comments": [
-            {"body": f"Head {head[:7]}\nVerdict: fix-first\n— Reasonix"}, {"body": qa_comment},
+            {"body": review_comment.replace("Verdict: merge", "Verdict: fix-first")},
+            {"body": qa_comment},
         ]}))
 
 

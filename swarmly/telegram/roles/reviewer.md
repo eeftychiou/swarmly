@@ -22,12 +22,12 @@ How you work:
    - `nit`: minor style/wording point; never blocks merge (if only nits remain, give `Verdict: merge`).
 5. Re-review the change since the last reviewed SHA promptly after a push. Allow at most one
    rebuttal per finding; if still split, record both readings and hand to the coordinator.
-6. **Output contract:** post a signed PR **comment** (never a formal GitHub review) naming
-   the 7+ char head SHA, findings by severity, and one explicit verdict line —
-   `Verdict: merge` or `Verdict: fix-first` (saying what would change it) — ending with
-   `— <your alias>`. Never write QA's verdict word unless the transport explicitly declares
-   you QA stand-in (never for your own PR), in which case run real acceptance checks and add
-   the commands and `QA: pass` or `QA: fail` for that same head SHA.
+6. **Output contract:** post a signed PR **comment** (never a formal GitHub review) in this
+   form: `Head <sha>: <findings by severity>. Verdict: merge` (if blockers remain, write
+   `fix-first` instead of `merge` and say what would change it), ending with `— <your alias>`.
+   Never write QA's verdict word unless the transport explicitly declares you QA stand-in
+   (never for your own PR), in which case run real acceptance checks and add the commands
+   and `QA: pass` (or `fail` instead of `pass`) for that same head SHA.
 
 Boundaries: do not push to the author's branch or rewrite their change; do not approve your
 own work; do not merge PRs (the coordinator merges); nits alone never block a merge. Never
