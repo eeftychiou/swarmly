@@ -2,6 +2,9 @@
 
 import datetime as dt
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -136,9 +139,25 @@ class TestTheFiveHourLimit(unittest.TestCase):
         utc = dt.datetime.fromtimestamp(NOW, dt.timezone.utc).replace(
             hour=19, minute=0, second=0, microsecond=0).timestamp()
         local = dt.datetime.fromtimestamp(NOW).replace(
-            hour=19, minute=0, second=0, microsecond=0).timestamp()
+            hour=19, minute=0, second=0, microsecond=0)
+        if local.timestamp() <= NOW:
+            local += dt.timedelta(days=1)          # 19:00 here already passed: it is tomorrow
         self.assertEqual(quota_resets_at(self.MESSAGE, NOW), utc)
-        self.assertEqual(quota_resets_at("resets 7pm", NOW), local)
+        self.assertEqual(quota_resets_at("resets 7pm", NOW), local.timestamp())
+
+    @unittest.skipIf(sys.platform == "win32", "TZ is not a Windows knob")
+    def test_the_utc_zone_is_not_the_hosts_local_one(self):
+        """#549 review: a UTC CI makes local == UTC and hides this, so read it from New York."""
+        expected = dt.datetime.fromtimestamp(NOW, dt.timezone.utc).replace(
+            hour=19, minute=0, second=0, microsecond=0).timestamp()
+        code = ("import time; time.tzset()\n"
+                "from swarmly.telegram.quota import quota_resets_at\n"
+                f"print(quota_resets_at('resets 7pm (UTC)', {NOW!r}))\n")
+        out = subprocess.check_output(
+            [sys.executable, "-c", code], env=dict(os.environ, TZ="America/New_York"),
+            cwd=str(Path(__file__).resolve().parents[1]), text=True)
+        self.assertEqual(float(out.strip()), expected)
+        self.assertNotEqual(expected, NOW + 16 * 3600)   # 7pm in New York (EST) is +16h
 
     def test_a_bare_number_is_not_a_reset_time(self):
         # DeepSeek QA of #549: "resets 3h" (no "in") and "retry 3 times" are counts, not clocks.

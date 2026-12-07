@@ -29,7 +29,8 @@ _AT = re.compile(r"\b(?:try again|retry|resets?|available again)\s+(?:at\s+|on\s
                  r"(?:(?P<month>[A-Za-z]{3})[a-z]*\.?\s+(?P<day>\d{1,2})(?:st|nd|rd|th)?,?\s+"
                  r"(?:(?P<year>\d{4}),?\s+)?(?:at\s+)?)?"
                  r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*"
-                 r"(?P<ampm>[AaPp]\.?[Mm]\.?)?",
+                 r"(?P<ampm>[AaPp]\.?[Mm]\.?)?"
+                 r"\s*(?P<zone>\(?(?:UTC|GMT)\)?)?",
                  re.IGNORECASE)
 
 
@@ -65,7 +66,8 @@ def _clock_time(match: "re.Match[str]", now: float) -> Optional[float]:
     if hour > 23 or minute > 59:
         return None
     # A stated zone wins over the machine's: "(UTC)" on a host west of Greenwich is not local.
-    utc = bool(re.search(r"\b(?:UTC|GMT)\b", match.string or "", re.IGNORECASE))
+    # Only the zone written beside the time counts -- a "UTC" elsewhere in the error is not it.
+    utc = bool(match.group("zone"))
     zone = dt.timezone.utc if utc else None
     today = dt.datetime.fromtimestamp(now, zone)
     try:

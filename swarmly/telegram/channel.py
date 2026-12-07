@@ -884,6 +884,13 @@ class AgentChannel:
             str(alias): dict(entry) for alias, entry in
             load_state(self._peers_frozen_path, "peer freezes").items()
             if isinstance(entry, dict)}
+        # #548: the coordinator this bot took the role from, and whether the takeover's first
+        # wake tick still has to adopt its owed rows. Kept on disk: a restart as acting
+        # coordinator must still take over a demoted coordinator's hand-offs (#549 review).
+        self._former_path = _state_file(config, "former-coordinator")
+        _former = load_state(self._former_path, "former coordinator")
+        self._former_coordinator = str(_former.get("alias") or "").strip()
+        self._adopt_pending = bool(_former.get("pending"))
         # Token economy (issue #43): machine-class traffic recorded as state, not model turns.
         self._machine_log: deque = deque(maxlen=50)
         self._peer_last_seen: Dict[str, Dict[str, Any]] = {}
@@ -3342,6 +3349,25 @@ class AgentChannel:
             return None
         return Path(source).with_suffix(".freeze.json")
 
+    def _set_former_coordinator(self, alias: str) -> None:
+        """Record the coordinator this bot took the role from (#548), and persist it.
+
+        The takeover's first ``owed_wake_tick`` must adopt the demoted coordinator's
+        ``merge``/``handoff``/``progress``/``self:`` rows; a restart between the claim and that
+        tick would otherwise lose the adoption (#549 review). A bot never records itself.
+        """
+        who = str(alias or "").strip()
+        if who.lower() == str(self.config.identity.alias or "").strip().lower():
+            return
+        self._former_coordinator = who
+        self._adopt_pending = bool(who)
+        self._save_former_coordinator()
+
+    def _save_former_coordinator(self) -> None:
+        save_state(self._former_path,
+                   {"alias": self._former_coordinator, "pending": bool(self._adopt_pending)},
+                   "former coordinator")
+
     def _set_frozen(self, frozen: bool, ref: Optional[str],
                     until: Optional[float] = None) -> None:
         self._note_state(frozen=frozen, ref=ref)
@@ -3352,6 +3378,7 @@ class AgentChannel:
         self._freeze_until = until if frozen else None
         if frozen and not was:
             self._lease_yield_reason = ref or "freeze"
+            self._spawn_freeze_yield()
         elif not frozen:
             self._lease_yield_reason = None
         self._frozen_told.clear()
@@ -7688,6 +7715,24 @@ class AgentChannel:
         task.add_done_callback(tasks.discard)
         return task
 
+    def _spawn_freeze_yield(self) -> None:
+        """Yield the lease now that this bot is frozen, not at the next beat (#549 review).
+
+        A pause or a quota freeze leaves the bot alive on Telegram, so presence alone never
+        elects a successor; the beat can be a minute away, and the round should not wait for a
+        lease nobody is renewing. No loop means no turn to start: ``check_lease`` yields on its
+        next call."""
+        if not self._has_lease_bus():
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = self.__dict__.get("_freeze_yield_task")
+        if task is not None and not task.done():
+            return
+        self.__dict__["_freeze_yield_task"] = self._spawn_lease_task(self._yield_lease_on_freeze())
+
     async def lease_settled(self) -> None:
         """Wait for the lease work started in the background (a /role claim or yield)."""
         tasks = list(self.__dict__.get("_lease_tasks", ()))
@@ -7750,6 +7795,9 @@ class AgentChannel:
         store = self.lease_store()
         current = store.state()
         row = store.claim(term=current.term + 1, promoted=True)
+        # #549 review: /role replaces an up coordinator too, so its rows must be adopted just
+        # as on a succession takeover (the wake itself runs on the loop, in _announce_promotion).
+        self._set_former_coordinator(str(current.holder or "").strip())
         self._forget_lease_cache()
         logger.info("lease: %s took term %d on the admin's /role",
                     self.config.identity.alias, row.term)
@@ -7757,6 +7805,7 @@ class AgentChannel:
 
     async def _announce_promotion(self, event: Optional[ChannelEvent]) -> None:
         alias = self.config.identity.alias
+        claimed = False
         if not self._has_lease_bus():
             text = f"\u2705 {alias} is coordinator."
         else:
@@ -7764,10 +7813,16 @@ class AgentChannel:
                 async with self._lease_lock():
                     row = await asyncio.to_thread(self._claim_on_promotion)
                 text = f"\u2705 {alias} is coordinator at term {row.term}."
+                claimed = True
             except Exception as exc:                   # noqa: BLE001 - said, not swallowed
                 logger.warning("lease: failed to claim on promotion", exc_info=True)
                 text = (f"\u26a0\ufe0f {alias} has the coordinator role here, but its lease "
                         f"claim did not reach the bus: {str(exc)[:200]}")
+        if claimed:
+            try:
+                self.owed_wake_tick(now=self._lease_clock())
+            except Exception:                          # noqa: BLE001 - the claim stands
+                logger.warning("lease: promotion could not wake the owed rows", exc_info=True)
         try:
             if event is None:
                 await self.send(text, notice=True)
@@ -8755,16 +8810,19 @@ class AgentChannel:
                 f"not answer with a status line. (Row {wake.row}; after {MAX_WAKES} wake-ups "
                 f"with no news the admin is told instead, and the row stops asking.)")
 
-    def _may_adopt_coordinator_row(self, wake: Any, *, now: Optional[float] = None) -> bool:
+    def _may_adopt_coordinator_row(self, wake: Any, *, now: Optional[float] = None,
+                                   coordinator: Optional[bool] = None) -> bool:
         """Whether the active coordinator may wake a row a peer opened (#548).
 
         A frozen peer's coordinator work -- ``merge``, ``handoff``, ``progress``, ``self:`` --
         is the new coordinator's: it cannot wait for the freeze to end. A ``merge`` row also
         passes when its debtor is no longer the lease holder, which is the demoted-coordinator
         case; the other kinds need the debtor frozen, because a developer's ``progress`` row is
-        not coordinator work. (A merge the new coordinator authored itself is still refused by
-        the merge gate, which ignores the author's own signature.)"""
-        if not self.is_coordinator(now=now):
+        not coordinator work. (The merge gate refuses a merge by the PR's own author --
+        ``SWARMLY_ALIAS`` against the PR's commit authors -- so adoption cannot become a
+        self-merge, #549 review.) *coordinator* saves the lease read when a caller already
+        knows the answer."""
+        if not (self.is_coordinator(now=now) if coordinator is None else coordinator):
             return False
         kind = str(wake.row).split(":", 1)[0].strip().lower()
         if kind not in ("merge", "handoff", "progress", "self"):
@@ -8801,7 +8859,7 @@ class AgentChannel:
         admin, and held by everyone else.
         """
         from swarmly.telegram.owed_guard import WakeBudget, budget_notice
-        from swarmly.telegram.owed_wake import MAX_WAKES_PER_TICK, mark_woken, plan
+        from swarmly.telegram.owed_wake import MAX_WAKES_PER_TICK, Wake, mark_woken, plan
         if self.held():
             return ["held: no owed wake while the swarm is on hold"]
         moment = time.time() if now is None else float(now)
@@ -8821,7 +8879,26 @@ class AgentChannel:
         # The roster, not the table: a row whose debtor is CI or the admin is observed here and
         # woken nowhere -- there is no turn behind those names. An escalation goes to General,
         # the place the admin is addressed in, not to the discussion the debt lives in.
-        wakes = plan(rows, now=moment, bots=self.owed_bots(), admin_topic="")
+        # #548/#549: a row the coordinator has taken over from a frozen or former coordinator
+        # is ours to start, even when it carries no observed value (a hand-off, a progress row,
+        # a merge) and even when the former coordinator had already woken it. The takeover's
+        # first tick adopts them at once; later ticks use the ordinary grace-then-admin ladder.
+        coordinator: Optional[bool] = None
+
+        def adopt(row: Any) -> bool:
+            nonlocal coordinator
+            if coordinator is None:
+                coordinator = bool(self.is_coordinator(now=moment))
+            return self._may_adopt_coordinator_row(
+                Wake(row=row.id, debtor=row.debtor, topic=row.topic, text=""),
+                now=moment, coordinator=coordinator)
+
+        adopt_now = bool(getattr(self, "_adopt_pending", False))
+        wakes = plan(rows, now=moment, bots=self.owed_bots(), admin_topic="",
+                     adopt=adopt, adopt_now=adopt_now)
+        if adopt_now:
+            self._adopt_pending = False
+            self._save_former_coordinator()
         if not wakes:
             return []
         done: List[str] = []
@@ -8839,7 +8916,8 @@ class AgentChannel:
                     done.append(f"{wake.row}: held: the escalation is the coordinator's to post")
                     continue
             elif (str(wake.debtor or "").strip().lower() != me and
-                  not self._may_adopt_coordinator_row(wake, now=moment)):
+                  not self._may_adopt_coordinator_row(wake, now=moment,
+                                                      coordinator=coordinator)):
                 done.append(f"{wake.row}: held: owed by {wake.debtor}, not me")
                 continue
             if len(acted) >= MAX_WAKES_PER_TICK:
@@ -8856,13 +8934,18 @@ class AgentChannel:
                 done.append(f"{wake.row}: held: turn running")
                 continue
             is_self_step = str(wake.row).startswith("self:")
-            if has_bus and (wake.debtor.strip().lower() == me or is_self_step):
+            # A row taken over from a frozen or former coordinator is coordinator work even
+            # though its debtor is someone else: it counts against the round's budget like the
+            # coordinator's own wakes, or adoption would be the one unbudgeted burst (#549).
+            delegated = str(wake.debtor or "").strip().lower() != me and not is_self_step
+            if has_bus and (wake.debtor.strip().lower() == me or is_self_step or delegated):
                 # A round budget needs a round, and a round lives on the bus: without one there
                 # is nothing to count against, and no lease worth reading for it.
                 if counts_budget is None:
                     counts_budget = self.is_coordinator()
                     round_key = self.owed_round_key() if counts_budget else ""
-            if counts_budget and (wake.debtor.strip().lower() == me or is_self_step):
+            if counts_budget and (wake.debtor.strip().lower() == me or is_self_step
+                                  or delegated):
                 # #164: a round's coordinator wakes are budgeted; a developer's or a reviewer's
                 # are the debt's own. Reaching the cap pauses them and tells the admin once.
                 budget = self.owed_budget()
@@ -9225,10 +9308,13 @@ class AgentChannel:
             return rows
         if not frozen:
             return rows
+        former = str(getattr(self, "_former_coordinator", "") or "").strip().lower()
         bounced: List[Any] = []
         for row in rows:
             if str(row.debtor or "").strip().lower() not in frozen or row.kind != "handoff" or not row.is_open:
                 continue
+            if former and str(row.debtor or "").strip().lower() == former:
+                continue                # the demoted coordinator's hand-off is the new one's to take
             row.state, row.updated_at = "closed", moment
             row.closed_by = f"{row.debtor} cannot act (out of quota): the hand-off bounced"
             bounced.append(row)
@@ -9595,10 +9681,10 @@ class AgentChannel:
                     return None
                 logger.info("lease: %s (configured coordinator) reclaimed coordinator role at term %d from %s",
                             self.config.identity.alias, next_term, state.holder)
-                self._former_coordinator = str(state.holder or "").strip()
+                self._set_former_coordinator(str(state.holder or "").strip())
                 await self._announce_reclaim(next_term, state.holder, mine)
                 try:
-                    self.owed_wake_tick()
+                    self.owed_wake_tick(now=moment)
                 except Exception:                # noqa: BLE001 - the lease is already ours
                     logger.warning("lease: reclaim could not wake the owed rows", exc_info=True)
                 return mine
@@ -9663,10 +9749,10 @@ class AgentChannel:
                 return None
             logger.warning("lease: coordinator lease taken over by %s at term %d (%s)",
                            self.config.identity.alias, next_term, state.status)
-            self._former_coordinator = str(state.holder or "").strip()
+            self._set_former_coordinator(str(state.holder or "").strip())
             await self._announce_takeover(next_term, state.status, mine)
             try:
-                self.owed_wake_tick()
+                self.owed_wake_tick(now=moment)
             except Exception:                    # noqa: BLE001 - the lease is already ours
                 logger.warning("lease: takeover could not wake the owed rows", exc_info=True)
             return mine
@@ -9683,13 +9769,14 @@ class AgentChannel:
             return
         try:
             store = self.lease_store()
-            moment = self._lease_clock()
-            state = await asyncio.to_thread(store.state, now=moment)
-            if not state.holds(self.config.identity.alias, moment):
-                self._lease_yield_reason = None
-                return
-            await asyncio.to_thread(store.yield_lease, reason=f"frozen ({reason})",
-                                    now=moment, term=state.term)
+            async with self._lease_lock():
+                moment = self._lease_clock()
+                state = await asyncio.to_thread(store.state, now=moment)
+                if not state.holds(self.config.identity.alias, moment):
+                    self._lease_yield_reason = None
+                    return
+                await asyncio.to_thread(store.yield_lease, reason=f"frozen ({reason})",
+                                        now=moment, term=state.term)
             self._forget_lease_cache()
             self._lease_yield_reason = None
             logger.warning("lease: %s yielded term %d because it is frozen (%s)",
@@ -9726,7 +9813,7 @@ class AgentChannel:
         me = self.config.identity.alias.strip().lower()
         if not named or named.lower() == me:
             return False
-        if named in self.frozen_peers():
+        if named.lower() in {str(alias or "").strip().lower() for alias in self.frozen_peers()}:
             return False                         # frozen cannot lead: succession goes ahead
         try:
             table, now = self.presence(), self.presence_clock()

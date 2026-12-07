@@ -40,7 +40,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import Iterable, List, Optional, Sequence
+from typing import Callable, Iterable, List, Optional, Sequence
 
 from swarmly.telegram.owed import ADMIN, CI, Row
 
@@ -71,6 +71,7 @@ class Wake:
     topic: str                  # where the turn goes: the row's discussion, or the admin's
     text: str                   # the delta, in one line
     escalated: bool = False     # this one goes to the admin, not to the debtor
+    adopted: bool = False       # taken over from a frozen/former coordinator (#548)
 
 
 def _short(head: object) -> str:
@@ -139,12 +140,19 @@ def _repeat(row: Row, moment: float, admin_topic: str) -> Optional[Wake]:
                           f"{row.wakes} wake-ups, and nothing changed since"),
                     escalated=True)
     return Wake(row=row.id, debtor=row.debtor, topic=row.topic,
-                text=(f"{_where(row)} -- still {row.observed}, nothing has changed since the "
-                      f"last wake ({row.wakes} of {MAX_WAKES})"))
+                text=(f"{_where(row)} -- still {row.observed or 'owed'}, nothing has changed "
+                      f"since the last wake ({row.wakes} of {MAX_WAKES})"))
+
+
+def _adopted_text(row: Row) -> str:
+    """The line for a row a new coordinator takes over: what is owed, and from whom."""
+    return f"{_where(row)} -- taken over from {row.debtor or 'the former coordinator'}"
 
 
 def plan(rows: Iterable[Row], *, now: Optional[float] = None,
-         bots: Optional[Iterable[str]] = None, admin_topic: str = "") -> List[Wake]:
+         bots: Optional[Iterable[str]] = None, admin_topic: str = "",
+         adopt: Optional[Callable[[Row], bool]] = None,
+         adopt_now: bool = False) -> List[Wake]:
     """The wakes this table earns right now -- none when nothing changed.
 
     A row wakes its debtor when the value observed for it differs from the value that last
@@ -153,17 +161,33 @@ def plan(rows: Iterable[Row], *, now: Optional[float] = None,
     that the table stops asking, because a debt nobody acts on is the admin's to see, not a
     bot's to be nagged about. An escalation goes to *admin_topic* -- the transport passes the
     place the admin is spoken to, never the row's own discussion (#163 review).
+
+    *adopt* marks the rows a new coordinator has taken over from a frozen or former one
+    (#548). Those rows owe no delta: a ``handoff``/``progress``/``merge`` row has no observed
+    value at all, and one the former coordinator already woke must still reach its successor.
+    *adopt_now* is the takeover's first tick: every adoptable row wakes at once, and its wake
+    count starts again, because the debt has a new debtor. Later ticks use the ordinary
+    grace-then-admin ladder, so adoption does not become a wake on every beat.
     """
     moment = time.time() if now is None else float(now)
     wakes: List[Wake] = []
     for row in sorted(rows, key=lambda item: item.id):
         if not row.is_open:
             continue
+        if not _addressable(row.debtor, bots):
+            continue                       # CI, the admin, or nobody this swarm can wake
+        if adopt is not None and adopt(row):
+            if adopt_now or int(row.wakes) <= 0:
+                wakes.append(Wake(row=row.id, debtor=row.debtor, topic=row.topic,
+                                  text=_adopted_text(row), adopted=True))
+            else:
+                repeat = _repeat(row, moment, admin_topic)
+                if repeat is not None:
+                    wakes.append(repeat)
+            continue
         observed = str(row.observed or "").strip()
         if not observed:
             continue                       # nothing observed yet: no news either way
-        if not _addressable(row.debtor, bots):
-            continue                       # CI, the admin, or nobody this swarm can wake
         woken = str(row.woken or "").strip()
         if row.kind == "self" and observed == woken:
             continue                    # a plan step is claimed once; failures do not loop
@@ -196,7 +220,10 @@ def mark_woken(rows: Sequence[Row], wakes: Sequence[Wake], *, now: Optional[floa
             row.escalated = True
         else:
             observed = str(row.observed or "").strip()
-            if observed != str(row.woken or "").strip():
+            if wake.adopted:
+                row.wakes = 0              # a new debtor: the old count is not its record
+                row.escalated = False
+            elif observed != str(row.woken or "").strip():
                 row.wakes = 0              # new news: a fresh count, and no stale escalation
                 row.escalated = False
             row.woken = observed

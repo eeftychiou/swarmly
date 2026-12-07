@@ -214,5 +214,54 @@ class TestTheRoundFiveReplays(unittest.TestCase):
         self.assertIn("#146", wakes[0].text)
 
 
+class TestAdoptingAFormerCoordinatorsRows(unittest.TestCase):
+    """#549 review: adoption must reach ``plan``, not only the transport's gate.
+
+    A ``merge``/``handoff``/``progress`` row carries no observed value, and one the former
+    coordinator already woke has spent its news -- both were dropped before the transport could
+    take them over, and the monkeypatched test could not see it.
+    """
+
+    def handoff(self, **fields):
+        fields.setdefault("kind", "handoff")
+        fields.setdefault("debtor", "Claude")
+        fields.setdefault("owes", "an answer")
+        fields.setdefault("observed", "")
+        return row(**fields)
+
+    def test_an_unobserved_hand_off_is_woken_when_it_is_adoptable(self):
+        owed = self.handoff()
+        self.assertEqual(wk.plan([owed], now=1000.0), [])       # nothing to wake by news
+        wakes = wk.plan([owed], now=1000.0, adopt=lambda _row: True)
+        self.assertEqual(len(wakes), 1)
+        self.assertTrue(wakes[0].adopted)
+        self.assertEqual(wakes[0].debtor, "Claude")
+        self.assertIn("an answer", wakes[0].text)
+        self.assertIn("taken over from Claude", wakes[0].text)
+
+    def test_adoption_is_not_a_wake_every_beat(self):
+        owed = self.handoff()
+        wakes = wk.plan([owed], now=1000.0, adopt=lambda _row: True)
+        owed = wk.mark_woken([owed], wakes, now=1000.0)[0]
+        self.assertEqual(owed.wakes, 1)
+        self.assertEqual(wk.plan([owed], now=1060.0, adopt=lambda _row: True), [])
+        nudge = wk.plan([owed], now=1000.0 + wk.WAKE_GRACE + 1, adopt=lambda _row: True)
+        self.assertEqual(len(nudge), 1)
+        self.assertFalse(nudge[0].adopted)
+        self.assertIn("nothing has changed since the last wake", nudge[0].text)
+
+    def test_the_takeover_tick_wakes_a_row_the_former_coordinator_had_woken(self):
+        owed = self.handoff(observed="pending", woken="pending", wakes=1, woken_at=900.0)
+        self.assertEqual(wk.plan([owed], now=1000.0, adopt=lambda _row: True), [])
+        wakes = wk.plan([owed], now=1000.0, adopt=lambda _row: True, adopt_now=True)
+        self.assertEqual([(wake.adopted, wake.debtor) for wake in wakes], [(True, "Claude")])
+        owed = wk.mark_woken([owed], wakes, now=1000.0)[0]
+        self.assertEqual((owed.wakes, owed.escalated), (1, False))   # a fresh count
+
+    def test_a_row_nobody_can_adopt_stays_quiet(self):
+        owed = self.handoff()
+        self.assertEqual(wk.plan([owed], now=1000.0, adopt=lambda _row: False), [])
+
+
 if __name__ == "__main__":                       # pragma: no cover
     unittest.main()

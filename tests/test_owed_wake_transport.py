@@ -209,6 +209,63 @@ class TestNoNewsNoTurnInTheTransport(unittest.TestCase):
         self.assertEqual(channel._test_turns, [])
 
 
+class TestTakingOverAFrozenOrFormerCoordinatorsRows(unittest.TestCase):
+    """#549 review: adoption through the real store and the transport's wake path.
+
+    A ``handoff``/``progress``/``merge`` row has no observed value, and once the former
+    coordinator had woken it its news looked spent -- ``plan`` dropped both before the
+    transport could take the row over. This is the path the earlier synthetic test missed.
+    """
+
+    def channel(self, *, pending=True):
+        channel = channel_with_table(role="coordinator")
+        self.addCleanup(channel._test_table[0].cleanup)
+        channel.is_coordinator = lambda **_kwargs: True
+        channel._former_coordinator = "Codex"
+        channel._adopt_pending = pending
+        channel.topics.remember(GROUP, 5122, "round 5")
+        return channel
+
+    def open_row(self, channel, kind, **fields):
+        here = channel.topics.context(GROUP, 5122)
+        fields.setdefault("debtor", "Codex")
+        fields.setdefault("item", "#549")
+        fields.setdefault("owes", "an answer" if kind == "handoff" else "a next step")
+        fields.setdefault("topic", here)
+        fields.setdefault("key_extra", here)
+        row = ow.Row(kind=kind, **fields)
+        channel._test_table[1].save_all([row])
+        return row
+
+    def test_an_unobserved_hand_off_wakes_on_the_takeover_tick(self):
+        channel = self.channel()
+        self.open_row(channel, "handoff")
+        done = channel.owed_wake_tick(now=1000.0)
+        self.assertEqual(len(channel._test_turns), 1)
+        self.assertIn("taken over from Codex", channel._test_turns[0][0])
+        self.assertIn("woke Codex", " ".join(done))
+        saved = channel._test_table[1].load()[0]
+        self.assertEqual(saved.wakes, 1)
+        self.assertFalse(channel._adopt_pending)               # the takeover tick is spent
+        self.assertEqual(channel.owed_wake_tick(now=1060.0), [])
+        self.assertEqual(len(channel._test_turns), 1)          # not a wake every beat
+
+    def test_a_row_the_former_coordinator_woke_wakes_again_at_the_takeover(self):
+        channel = self.channel()
+        self.open_row(channel, "progress", item="#549", wakes=2, woken_at=900.0,
+                      escalated=True)
+        channel.owed_wake_tick(now=1000.0)
+        self.assertEqual(len(channel._test_turns), 1)
+        saved = channel._test_table[1].load()[0]
+        self.assertEqual((saved.wakes, saved.escalated), (1, False))   # a fresh count
+
+    def test_an_ordinary_tick_does_not_force_a_respent_wake(self):
+        channel = self.channel(pending=False)
+        self.open_row(channel, "handoff", woken="", wakes=1, woken_at=1000.0)
+        self.assertEqual(channel.owed_wake_tick(now=1060.0), [])
+        self.assertEqual(channel._test_turns, [])              # grace still running
+
+
 class TestTheBusyHoldAndTheBudget(unittest.TestCase):
 
     def channel(self):

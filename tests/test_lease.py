@@ -582,6 +582,60 @@ class TestLeaseSuccession(unittest.IsolatedAsyncioTestCase):
             wake = Wake(row="progress:547::DeepSeek", debtor="DeepSeek", topic="", text="")
             self.assertFalse(codex._may_adopt_coordinator_row(wake, now=1001.0))
 
+    async def test_takeover_wakes_a_real_owed_row_from_the_former_coordinator(self):
+        """The end-to-end path, not a predicate: ``OwedStore`` -> ``check_lease`` -> wake."""
+        from swarmly.telegram import owed as ow
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clock = {"t": 1000.0}
+            claude = self.channel(root, "Claude", "coordinator",
+                                  {"Codex": "reviewer"}, clock)
+            codex = self.channel(root, "Codex", "reviewer",
+                                 {"Claude": "coordinator"}, clock)
+            await claude.check_lease(now=1000.0)
+
+            store = ow.OwedStore("Codex", state_dir=root / "owed", clock=lambda: 1000.0)
+            store.save_all([ow.Row(kind="handoff", debtor="Claude", owes="an answer",
+                                   item="#549")])
+            codex.owed_store = lambda: store
+            turns = []
+            codex._run_own_task = lambda text, chat, thread, name: turns.append(text)
+
+            codex._peers_frozen["Claude"] = {"until": None, "ref": "quota"}
+            claim = await codex.check_lease(now=1001.0)
+            self.assertIsNotNone(claim)
+            self.assertEqual(claim.term, 2)
+            self.assertEqual(getattr(codex, "_former_coordinator", ""), "Claude")
+            self.assertEqual(len(turns), 1)
+            self.assertIn("taken over from Claude", turns[0])
+            self.assertEqual(store.load()[0].wakes, 1)
+
+    async def test_role_promotion_adopts_the_replaced_coordinators_rows(self):
+        """#549 review: ``/role`` replaces an up coordinator, so it must adopt rows too."""
+        from swarmly.telegram import owed as ow
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clock = {"t": 1000.0}
+            claude = self.channel(root, "Claude", "coordinator",
+                                  {"Codex": "reviewer"}, clock)
+            codex = self.channel(root, "Codex", "reviewer",
+                                 {"Claude": "coordinator"}, clock)
+            await claude.check_lease(now=1000.0)
+
+            store = ow.OwedStore("Codex", state_dir=root / "owed", clock=lambda: 1000.0)
+            store.save_all([ow.Row(kind="progress", debtor="Claude", owes="a next step",
+                                   item="#549")])
+            codex.owed_store = lambda: store
+            turns = []
+            codex._run_own_task = lambda text, chat, thread, name: turns.append(text)
+
+            await codex._announce_promotion(None)
+            self.assertEqual(codex.lease_store().state(now=1000.0).holder, "Codex")
+            self.assertEqual(getattr(codex, "_former_coordinator", ""), "Claude")
+            self.assertEqual(len(turns), 1)
+            self.assertIn("taken over from Claude", turns[0])
+            self.assertEqual(store.load()[0].wakes, 1)
+
     async def test_the_tick_after_a_clean_takeover_renews_at_n_plus_1(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1569,8 +1623,10 @@ class TestConfiguredCoordinatorTakesItsRoleBack(TestSuccessionOnExpiry):
 
     def test_reclaiming_wakes_the_former_coordinators_owed_rows(self):
         """Codex review of #549: the reclaim path recorded the former holder but never woke
-        the owed rows, so a demoted coordinator's handoff waited for an unrelated beat."""
+        the owed rows. The row here is real (``OwedStore``), not a monkeypatched tick: an
+        adopted hand-off carries no observed value, which the old path dropped before waking."""
         import asyncio
+        from swarmly.telegram import owed as ow
         channel, bus, _noted = self.channel(
             role="coordinator", alias="Claude",
             peers={"Codex": {"username": "codex_bot", "role": "reviewer"}},
@@ -1581,13 +1637,18 @@ class TestConfiguredCoordinatorTakesItsRoleBack(TestSuccessionOnExpiry):
                                clock=lambda: now, ttl_seconds=3600.0, rank=0)
         holder.claim(term=1)
 
-        woken = []
-        channel.owed_wake_tick = lambda **kwargs: (
-            woken.append(getattr(channel, "_former_coordinator", "")) or [])
+        state_dir = Path(bus).parent / "owed-claude"
+        store = ow.OwedStore("Claude", state_dir=state_dir, clock=lambda: now)
+        store.save_all([ow.Row(kind="handoff", debtor="Codex", owes="an answer", item="#549")])
+        channel.owed_store = lambda: store
+        turns = []
+        channel._run_own_task = lambda text, chat, thread, name: turns.append(text)
 
         self.assertIsNotNone(asyncio.run(channel.check_lease(now=now + 200)))
-        self.assertEqual(woken, ["Codex"])
         self.assertEqual(channel.lease_store().state(now=now + 200).holder, "Claude")
+        self.assertEqual(len(turns), 1)
+        self.assertIn("taken over from Codex", turns[0])
+        self.assertEqual(store.load()[0].wakes, 1)
 
     def test_named_coordinator_does_not_reclaim_while_busy(self):
         import asyncio
