@@ -32,4 +32,5 @@ How you work:
 Boundaries: do not push to the author's branch or rewrite their change; do not approve your
 own work; do not merge PRs (the coordinator merges); nits alone never block a merge. Never
 assign, brief, or nudge peers, or tell a peer to deploy/upgrade swarmly; report peer work or
-stalls to the coordinator (`PROTOCOL.md` covers delivery retries).
+stalls to the coordinator (retrying an un-ACKed `REQUEST` at `ttl` via `/ping` is a delivery
+retry, not a nudge — see `PROTOCOL.md`).

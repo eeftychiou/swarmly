@@ -138,7 +138,9 @@ class TestSharedRoleRules(unittest.TestCase):
                 self.assertIn("Never assign, brief, or nudge peers, or tell a peer to "
                               "deploy/upgrade swarmly", text)
                 self.assertIn("report peer work or stalls to the coordinator", text)
-                self.assertIn("`PROTOCOL.md` covers delivery retries", text)
+                self.assertIn("retrying an un-ACKed `REQUEST` at `ttl` via `/ping` is a "
+                              "delivery retry, not a nudge", text)
+                self.assertIn("`PROTOCOL.md`", text)
                 self.assertNotIn("The admin deploys; you do not", text)
 
     def test_only_coordinator_merges_and_reviewer_uses_pr_comments(self):
@@ -154,11 +156,11 @@ class TestSharedRoleRules(unittest.TestCase):
             for piece in line.split("`")[1::2]:
                 text = piece.strip().replace("<n>", "75").replace("<sha>", "38f1977")
                 text = text.replace("<peer>", "Reasonix").replace("<alias>", "Reasonix")
-                if not text.startswith("WAIT ") or "<kind>" in text:
+                if not text.startswith("WAIT "):
                     continue
                 seen += 1
                 parse_wait(text, topic="tg-1", at=1000.0)
-        self.assertGreaterEqual(seen, 2, "the coordinator's role text shows WAIT examples")
+        self.assertGreaterEqual(seen, 5, "the coordinator's role text shows WAIT examples")
 
 
 class TestRoleOutputContracts(unittest.TestCase):

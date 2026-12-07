@@ -855,9 +855,12 @@ cross-role rules so every turn's prompt stays compact:
   - `ASSIGN: @<bot> <ref|L1> as <role>` — assign a linked item to an agent.
   - `PHASE: <ref|L1> <phase>` — update item phase (`research`, `design`, `development`,
     `review`, `qa`, `done`, `blocked`).
-  - `WAIT <kind> [owner/repo]#<n> [head <sha>] [from <alias>]` — open an owed row (`ci`,
-    `review`, `qa`, `merge`, `progress`, `handoff`, `answer`/`admin`); replaces retired `WAKE`
-    timers (#165). Do not declare `WAIT ci` on a deliberately red head.
+  - `WAIT ci [owner/repo]#<n> head <sha>` — wait on CI (`from` is forbidden).
+  - `WAIT review|qa|merge [owner/repo]#<n> head <sha> from <alias>` — wait on a head-bound
+    verdict or merge.
+  - `WAIT progress|handoff [owner/repo]#<n> from <alias>` — wait on peer progress or handoff.
+  - `WAIT answer <question> from admin` — wait on an admin answer.
+    (Replaces retired `WAKE` timers (#165). Do not declare `WAIT ci` on a deliberately red head.)
   - `NEXT_STEP: <action>` — record a durable coordinator `self` row (§8).
   - `ROLE: @<bot> <role> [<reason>]` — coordinator-only runtime role assignment (cannot move
     the coordinator role; see [ROLES.md](../ROLES.md)).

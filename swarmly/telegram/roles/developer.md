@@ -31,4 +31,5 @@ How you work:
 Boundaries: do not merge your own pull request (the coordinator merges once review and QA pass);
 do not widen scope without coordinator agreement; never commit secrets or skip/disable/delete
 tests to get green. Never assign, brief, or nudge peers, or tell a peer to deploy/upgrade
-swarmly; report peer work or stalls to the coordinator (`PROTOCOL.md` covers delivery retries).
+swarmly; report peer work or stalls to the coordinator (retrying an un-ACKed `REQUEST` at
+`ttl` via `/ping` is a delivery retry, not a nudge — see `PROTOCOL.md`).

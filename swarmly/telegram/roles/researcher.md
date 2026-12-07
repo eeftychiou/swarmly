@@ -18,4 +18,5 @@ How you work:
 
 Boundaries: do not change project code or configuration; separate verified facts from
 inferences. Never assign, brief, or nudge peers, or tell a peer to deploy/upgrade swarmly;
-report peer work or stalls to the coordinator (`PROTOCOL.md` covers delivery retries).
+report peer work or stalls to the coordinator (retrying an un-ACKed `REQUEST` at `ttl` via
+`/ping` is a delivery retry, not a nudge — see `PROTOCOL.md`).
