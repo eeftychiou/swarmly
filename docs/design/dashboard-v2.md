@@ -1,9 +1,11 @@
-# Dashboard v2: projects, turns and costs, desktop access (design, rev 3, 8 Dec)
+# Dashboard v2: projects, turns and costs, desktop access (design, rev 4, 8 Dec)
 
 Status: **draft for the admin's review**. Nothing here is built yet. Rev 2 folded in the admin's
 answers to D1 to D6 and split the plan into phases (§12). Rev 3 answers Q1 to Q4: desk on CT100,
 same-host quarantine on, multi-role bots with any member able to coordinate, fees split by tokens,
-and a swarm that keeps working with two bots online (§6.2).
+and a swarm that keeps working with two bots online (§6.2). Rev 4 applies the swarm's review of
+rev 3 on #555 and the admin's answers to R1 to R6 (§11): a wider Phase 1 hole, a renamed release
+command, evidence-bound quarantine, a derived auto-pause, a lossless ledger, and smaller slices.
 
 Builds on the Hydrogen design review of the v0.16 dashboard (lease coupling, Options A to D),
 the swarm-managed projects merged in #551/#552
@@ -124,8 +126,13 @@ that escaped its sandbox, or tripped a honeytoken, ask a peer to resume it.
 stop (`_handle_freeze_status` checks `event.author_id`), but a dashboard `bot.resume` arrives as a
 CONTROL note from the coordinator and calls `_resume_self()` with `named=True`, which **does** lift
 a honeytoken stop (`channel.py`, `apply_control_note` → `_run_control_now("bot.resume")`). So
-today the coordinator bot, or anything that can post as it, can unfreeze a honeytoken stop. Phase 1
-closes this first.
+today the coordinator bot, or anything that can post as it, can unfreeze a honeytoken stop.
+
+It is wider than the note path: a Resume pressed on the frozen bot's **own** page or Mini App
+reaches the same `_run_control_now("bot.resume")` from `_run_control`, and `_apply_remote_pick` /
+`_control_event` build synthetic events with `author_id=admin_user_id`. The fix therefore lives in
+`_resume_self` itself: a security-ref freeze lifts only through the typed, admin-verified command
+path, whatever the caller. Phase 1 closes this first.
 
 ### 4.2 The rule: tiers of actions, authority by Telegram sender id
 
@@ -142,34 +149,58 @@ closes this first.
 - "The desk" means a message whose `from.id` equals the configured `desk.user_id`. Tiers 0 to 2
   only.
 - The coordinator keeps tier 0 only. It no longer relays the admin's presses: the desk does.
-- `by=` stays in notes for the record, and is checked as well, but never grants anything by itself.
+  **Until Phase 3 (3.2)** there is no desk, so the table carries a temporary row: the coordinator's
+  relay of an admin press is accepted for tiers 1 and 2 (never tier 3). 3.2 deletes the row.
+- **Principals, not raw ids.** A CONTROL note has no Telegram `from.id`, so the check takes a
+  resolved principal (admin, desk, coordinator, peer, quarantined) built from a Telegram update *or*
+  a bus note's sender alias: `may_command(principal, action)`. The admin test reuses
+  `_bot_account_post` (`sender_chat`, forwards, `via_bot`). `desk.user_id` unset means no desk
+  authority.
+- `by=` stays in notes for the record, and is checked as well, but never grants anything by itself,
+  and neither does a synthetic `author_id`.
 
 ### 4.3 Quarantine: peers isolate a stopped bot, whatever it does
 
 A honeytoken stop today relies on the stopped bot's own transport honouring its freeze. A bot whose
 host was compromised may not. So the stop becomes swarm-wide:
 
-- When a bot trips a honeytoken, or a peer refuses a message carrying one (`_honeytoken_inbound`),
-  the bot that saw it writes `quarantine/<alias>` to the store: `{since, reason, seen_by}`. Any
-  bot may write it; nobody but tier 3 may clear it.
+- **Evidence-bound writes (R5).** A bot that trips a honeytoken quarantines **itself**. A peer that
+  refuses a message carrying one (`_honeytoken_inbound`) may quarantine **the sender only**, and
+  only with the honeytoken id it saw in that message: `quarantine/<alias>` =
+  `{since, reason, seen_by, evidence: <honeytoken id>, event}`. A record without evidence from the
+  writer's own inbound is ignored. A bot already quarantined cannot write quarantines; the desk
+  cannot be quarantined. Nobody but tier 3 may clear one.
+- **Residual risk, accepted:** an escaped agent can still trip its own decoy on purpose, or make a
+  peer see one, and so stop bots on its host. Stopping is the safe direction; it cannot release.
 - Every transport, **in code before routing**, then ignores the quarantined bot: its messages, its
   CONTROL notes, its STATE writes, its lease claims, its ASSIGN lines and its PR verdicts. Its
-  owed rows are reassigned by the coordinator.
+  owed rows are reassigned by the coordinator. The merge gate runs offline (`guard.py`, `gh` JSON
+  only), so the transport also writes the quarantine set to a local file the gate reads, the way
+  `SWARMLY_APPROVALS_FILE` works.
 - The pinned card and the page show it in red, with the reason and the time.
 - **Same-host quarantine (Q2, decided: on).** An agent that escaped its sandbox on a machine can
   read every bot token on that machine and post as any of those bots. So when one bot trips, every
-  bot on the **same machine** is quarantined too (each pulse carries a hashed host fingerprint).
-  `security.quarantine_host` (config-only) defaults to `true`; the cost is that one trip on the
-  Windows PC stops all four bots there until the admin releases them.
+  bot on the **same machine** is quarantined too (each pulse carries a host fingerprint: an HMAC of
+  the hostname under a host-held secret, so a bot cannot claim another host's fingerprint by hashing
+  its name). `security.quarantine_host` (config-only) defaults to `true`; the cost is that one trip
+  on the Windows PC stops all four bots there until the admin releases them. Limits: bots in
+  containers that share a hostname and secret count as one host; the desk's own container is out of
+  scope.
 
 ### 4.4 Lifting a quarantine
 
-1. The quarantined bot's transport (or, if it is silent, the desk) posts a release card: reason,
-   time, and a 6-digit one-time code, valid 10 minutes.
-2. The admin types `/release@<bot> <code>` in Telegram, from their own account. No button: a typed
-   command with a code that only appeared in the chat proves a person read it.
-3. Every peer checks `from.id == admin_user_id` and the code against the card itself, then clears
-   `quarantine/<alias>` in its own view. The quarantined bot unfreezes only when it sees the same.
+1. A **non-quarantined** bot posts the release card: the desk when it runs, else (Phase 1) the
+   first non-quarantined peer that sees the record. Never the quarantined bot, which would know its
+   own code. **One card per quarantine event**: a same-host event gets one card listing every alias
+   it releases. The card has the reason, the time and a 6-digit one-time code, valid 10 minutes.
+2. The admin types `/unquarantine@<bot> <code>` in Telegram, from their own account (`/release` is
+   taken: it lifts `/hold`). No button: a typed command with a code that only appeared in the chat
+   proves a person read it. The code grants nothing by itself; `from.id == admin_user_id` is the
+   gate.
+3. Every peer checks `from.id == admin_user_id` and the code against a card posted by a
+   non-quarantined bot, then clears every alias of that event in its own view. The code is
+   **single-use**: the clear is recorded against the event, and a replayed or older code is refused.
+   The quarantined bot unfreezes only when it sees the same.
 4. The page shows "Release in Telegram" with a link to the card. It has no release button, and
    the local token (§9) cannot release, because both live on hosts an agent might reach.
 
@@ -199,8 +230,9 @@ updated_at}` (#551). Extend it:
 }
 ```
 
-- **Compatibility.** A record with `enabled` but no `state` reads as active or paused. Writers
-  write both for one release.
+- **Compatibility.** A record with `enabled` but no `state` reads as active or paused. When both
+  are present, `state` wins; config `enabled` applies only when the store record has no `state`.
+  `/project enable|disable` write `state`. Writers write both for one release.
 - **Key.** From the repo name, lower-case `[a-z0-9-]`, unique; the admin may override it.
 - **Members:** alias → `{roles: [...]}`, one or more roles per bot (§6.1). Exactly one member holds
   `coordinator`. A combination the compatibility table forbids is refused when assigned. Member
@@ -216,8 +248,9 @@ updated_at}` (#551). Extend it:
 
 ### 5.3 Checkouts (D4, agreed)
 
-- Path: `<workspace.root>/<key>/<alias>`. `workspace.root` defaults to `<launch dir>/projects`,
-  never inside a git checkout.
+- Path (R2): keep #551's `<workspace.root>/<key>-<alias>` (`config.default_project_cwd()`), so no
+  existing checkout moves. `adapter.cwd` is reused when it already is the project's repo (no second
+  clone). The fallback when `workspace.root` is unset must never resolve inside a git work tree.
 - A bot clones on the first beat after it is assigned, never at add time. An unassigned bot never
   clones. `projects.<key>.cwd` stays a local override.
 - Unassigning or archiving leaves the checkout; the page shows its path and size.
@@ -283,9 +316,12 @@ When three or more eligible bots are up, the gate also wants the reviewer and th
 **different** bots. With fewer, one bot may give both, and the gate marks the PR *single verifier*
 in its merge line and on the page, so the admin can see which merges had only one checker.
 `merge_gate.evaluate()` checks the signatures. A bot acting as coordinator after a failover inherits
-these rules, so it can never merge its own PR. (The swarm shares one GitHub account, so the gate reads
-the `— <alias>` signature and cross-checks it against the Telegram line that announced the verdict,
-whose sender id Telegram sets.)
+these rules, so it can never merge its own PR. **Eligible** means an online project member holding
+that role, snapshotted when the head is first reviewed and kept in the merge ledger, so a peer
+going offline later never flips a PR's result. (The swarm shares one GitHub account, so the
+`— <alias>` signature is an **attestation, not authentication**, as `merge_gate.py` already says.
+Binding a verdict to a Telegram sender id is not part of the gate (R6); if wanted later it is its
+own optional slice with its own record, and never decides whether a verdict counts.)
 
 **When a security review is required:** a PR touching `governance.protected_paths`, auth, the
 guard, the sandbox, honeytokens, `webui.py`/`desk/`, or anything that handles tokens. The list is
@@ -310,13 +346,17 @@ comes out as:
 | 3 | coordinator, qa-tester, security-reviewer | developer, architect | reviewer, developer, researcher |
 
 With two bots every PR is *single verifier*, and every rule still holds: the developer never checks
-or merges its own work. With one bot online the project pauses itself and tells the admin, because
-nobody could check that bot's work.
+or merges its own work. With one bot online, or with two when the coordinator is down and the
+survivor would have to hold coordinator + developer, the project is **auto-paused** and the admin
+told, because nobody could check that bot's work (R3). Auto-pause is a **derived** condition, not a
+store write (project writes are admin-only): routing is suppressed and the page and pulse show
+"auto-paused: <reason>". It clears by itself on the first beat with enough eligible bots.
 
 ### 6.3 One coordinator per project, with its own context
 
 - **Project lease.** `lease/<key>` in the store, same mechanics as today's swarm lease (term, TTL,
-  renew on beat), held only by members.
+  renew on beat), held only by members. It needs the store lease (`state.lease: store`); a
+  gitbus-lease swarm keeps one coordinator for all projects.
 - **Any member can coordinate (Q3).** Normally the member with the `coordinator` role holds it.
   When that bot is down, paused, frozen or quarantined past the TTL, the **next member in the
   project's order** that is up takes the lease as *acting coordinator*, whatever its other roles.
@@ -379,11 +419,16 @@ Extend `usage.Entry`, written at the time of the turn:
 | `adapter`, `account` | new | adapter type, and the billing account (§7.3) |
 | `model` | exists | as reported |
 | `tokens_fresh_in`, `tokens_cache_read`, `tokens_cache_write`, `tokens_out`, `tokens_reasoning` | new (split) | kept apart; `tokens_in` stays as their sum for older readers |
+| `turn_id` | new | a uuid made at turn start; the de-dup key (§7.4) |
 | `cost_usd` | exists | **reported** cost only |
+| `cost_kind` | new | `spend` (metered money) or `api_equivalent` (what a plan runtime reports) |
 | `cost_est_usd`, `price_id` | new | computed (§7.3), with the price row used |
 
-Adapters already parse these numbers and then sum them; they keep them apart instead
-(`adapters/base.py`, `antigravity.py`, `codex.py`, `claude.py`, `dsh.py`, `reasonix.py`).
+Splitting the kinds is a rewrite, not a rename: `base.usage_tokens()` sums cache into `tokens_in`
+and never returns the parts, Antigravity folds cache and thinking, and the OpenAI/DeepSeek cached
+and reasoning details are not read at all. Each adapter declares which kinds it can report (a
+capability table with recorded-JSON tests). A kind the adapter does not report is `None`, never
+`0`; a reported zero stays `0`.
 
 ### 7.3 The price book
 
@@ -417,8 +462,10 @@ prices:                         # per adapter + model; history kept, never overw
 - **Matching** a turn: the account from the bot; the price row by adapter + model (exact, then
   longest glob), the latest `valid_from` not after the turn's start; the window by the turn's start
   time. No match: `cost_est_usd = None`, and the page shows "no price for <model>".
-- **Computation:** `Σ tokens_kind × usd_per_mtok[kind] × window.multiplier / 1e6`. Unknown tokens of
-  a needed kind make the estimate `None`, not a partial sum.
+- **Computation:** `Σ tokens_kind × usd_per_mtok[kind] × window.multiplier / 1e6`. A needed kind
+  the adapter **reports** but is missing from the row makes the estimate `None`, not a partial sum;
+  a kind the adapter cannot report is priced at its folded total and the row is marked *approx.*
+  Spend sums only rows with `cost_kind: spend` on a metered account.
 - **Updating prices.** Shipped defaults come with `source` and `as_of` on every row. On demand
   (`/price check`, a page button) the desk fetches a public price list (LiteLLM's
   `model_prices_and_context_window.json` and the OpenRouter models API both publish per-token
@@ -428,14 +475,16 @@ prices:                         # per adapter + model; history kept, never overw
 - **Splitting a plan fee across projects (Q4, decided: by tokens).** Example: Claudebot's plan
   costs a fixed fee a month and Claudebot works on two projects. If 70% of its tokens this month
   went to project A, project A is charged 70% of the fee and project B 30%. Shown as "allocated",
-  recomputed live as the month goes.
+  recomputed live as the month goes. The first month, and any month with rows written before the
+  ledger v2 fields, is marked *partial*.
 
 ### 7.4 Getting every bot's turns to the desk
 
-Each pulse carries the turns finished since the previous beat, as compact rows (cap 10 per beat;
-more are counted and summarised), plus today's per-project totals. The desk appends the rows to its
-own ledger, de-duplicated by `(alias, started)`, so it has the **full history of every bot on every
-host**, and survives worker restarts. The pulse stays under 1,500 characters.
+Each bot keeps its own `usage.jsonl` as a durable **spool**. Each pulse carries the bot's spool
+cursor, today's per-project totals and up to 10 rows after the desk's last acknowledged cursor; the
+desk acks what it stored, and the bot sends the next rows on the next beat, so a burst is delayed,
+never lost. The desk de-duplicates by `turn_id`. Only then does it have the full history of every
+bot on every host across restarts. The pulse stays under 1,500 characters.
 
 ### 7.5 What the page shows
 
@@ -469,10 +518,11 @@ Destructive actions use the existing two-tap confirm.
 
 **Per-host local token, loopback only**, served by the desk (and accepted read-only by the fallback):
 
-- `~/.swarmly/dashboard.token` (32 random bytes, URL-safe), created on first start, readable only
-  by the desk's OS user. `swarmly-telegram desk url` prints `http://127.0.0.1:8787/#t=<token>`.
+- The desk **must** run as its own OS user. `~/.swarmly/dashboard.token` (32 random bytes,
+  URL-safe), created on first start with mode `0600`. `swarmly-telegram desk url` prints `http://127.0.0.1:8787/#t=<token>`.
   The token never goes to Telegram or the logs beyond that one line.
-- The page moves the token from the URL fragment to `sessionStorage` and sends it as
+- The page moves the token from the URL fragment to `sessionStorage`, strips `#t=` with
+  `history.replaceState` (so it does not stay in browser history), and sends it as
   `Authorization: Bearer <token>`.
 - Accepted only when the TCP peer address (`client_address`, not the `Host` header) is loopback
   **and** `Host` is a loopback name, so a proxy rewriting `Host` cannot make a remote request look
@@ -519,6 +569,17 @@ admin (the #551 owner rule). Per-bot actions go out as the desk's CONTROL notes 
 | Q3 | Who coordinates when the coordinator is away? | Any member, by project order; bots hold several compatible roles; per-PR separation keeps it safe (§6.1 to §6.3) |
 | Q4 | How is a plan's monthly fee split across projects? | By each project's share of that bot's tokens (§7.3) |
 
+**Rev 3 review on #555 (all five bots: Plan: changes), answered by the admin (rev 4):**
+
+| # | Question | Answer |
+|---|---|---|
+| R1 | Name of the release command (`/release` lifts `/hold`) | `/unquarantine@<bot> <code>` (§4.4) |
+| R2 | Checkout path | Keep #551's `<key>-<alias>` and the `adapter.cwd` reuse (§5.3) |
+| R3 | Auto-pause with one bot, or two with the coordinator down | Derived condition, never a store write; clears itself (§6.2) |
+| R4 | Phase 1 order | 1.1 → 1.2 → 1.3a ∥ 1.5 → 1.3b → 1.4 (§12) |
+| R5 | Who may write a quarantine | Evidence-bound: self, or a peer with the honeytoken id it saw; desk never (§4.3) |
+| R6 | Telegram identity cross-check in the merge gate | Dropped; signatures are attestation; optional later slice (§6.1) |
+
 No questions are open.
 
 ---
@@ -540,22 +601,29 @@ Admin reviews this document; this PR merged. **Gate:** merged.
 
 ### Phase 1: security baseline (§4)
 
+Order: **1.1 → 1.2 → 1.3a ∥ 1.5 → 1.3b → 1.4** (1.4 needs the record from 1.3a and the check from
+1.2). Every slice touches auth, freeze or quarantine code, so each needs a review from a bot that is
+not its author.
+
 | # | Slice | Files | Size | Done when |
 |---|---|---|---|---|
-| 1.1 | **Close the honeytoken hole.** A CONTROL `bot.resume` never lifts a security stop; only a typed command from `admin_user_id` does. | `channel.py` (`_run_control_now`, `_resume_self`) | S | Test: coordinator's `bot.resume` note leaves a honeytoken stop in place; admin `/resume@bot` still works until 1.4 replaces it. |
-| 1.2 | **Authority tiers.** One table of action → tier; one check `may_command(sender_id, action)`; `sender_chat` never the admin. | new `swarmly/telegram/authority.py`, `channel.py` (call sites), `config.py` (`desk.user_id`) | M | Table-driven tests for every tier × sender kind. |
-| 1.3 | **Quarantine record and ignore.** `quarantine/<alias>` written on trip or inbound hit; all inbound from a quarantined bot dropped before routing. | `channel.py`, `state_link.py`, `routing.py` | M | Tests: messages, notes, STATE, lease claims, ASSIGN from a quarantined bot all ignored. |
-| 1.4 | **Release with a code.** Release card, `/release@bot <code>`, peers verify sender id and code. | `channel.py`, `commands.py` | M | Tests: wrong code, expired code, non-admin, anonymous admin, peer bot all refused; admin with code releases everywhere. |
-| 1.5 | **Same-host quarantine** (`security.quarantine_host`). Pulse carries a host fingerprint (hashed hostname). | `channel.py`, `config.py` | S | Test: one trip quarantines every bot with the same fingerprint when on. |
+| 1.1 | **Close the honeytoken hole.** A security-ref freeze lifts only through the typed, admin-verified command path, for every caller of `_resume_self`: CONTROL note, the bot's own page or Mini App press, synthetic events. | `channel.py` (`_resume_self`, `_run_control_now`, `_run_control`) | S | Tests: a coordinator's `bot.resume` note, a local `/api/action` Resume, and a typed `/resume@bot` from a non-admin each leave a honeytoken stop in place; admin `/resume@bot` still lifts it until 1.4 replaces it; pause and quota resumes unchanged. |
+| 1.2 | **Authority tiers.** One table of action → tier; principal resolution from a Telegram update or a bus note; one check `may_command(principal, action)`; admin test reuses `_bot_account_post`; temporary coordinator-relay row for tiers 1–2 (never 3) until 3.2. | new `swarmly/telegram/authority.py`, `channel.py` (call sites), `config.py` (`desk.user_id`) | M | Table-driven tests for every tier × principal; `by=` and a synthetic `author_id` never grant; `sender_chat`/forward never the admin; today's dashboard Pause and settings still work through the coordinator. |
+| 1.3a | **Quarantine record and ingress drop.** Evidence-bound `quarantine/<alias>` (self on trip; a peer on an inbound hit, with the honeytoken id); a quarantined bot's messages, notes, STATE writes and lease claims dropped before any side effect. | `channel.py`, `state_link.py`, `routing.py` | M | Tests: each ingress kind from a quarantined bot ignored; a record without the writer's own evidence ignored; a quarantined bot cannot write quarantines; the desk cannot be quarantined. |
+| 1.3b | **Quarantine in the gate and owed rows.** Quarantined bots' ASSIGN lines and PR verdicts ignored; the transport writes the quarantine set to a local file the offline gate reads; owed rows reassigned by the coordinator. | `merge_gate.py`, `guard.py`, `channel.py`, `owed.py` | M | Tests: a verdict signed by a quarantined bot does not count; an ASSIGN from one is ignored; its owed rows move. |
+| 1.4 | **Unquarantine with a code.** One release card per quarantine event, from a non-quarantined bot; `/unquarantine@bot <code>`; single-use, replay-safe; peers verify sender id and code. | `channel.py`, `commands.py` | M | Tests: wrong, expired, replayed code; non-admin; anonymous admin; peer bot; a card posted by the quarantined bot: all refused. The admin with the code releases every alias of the event everywhere; `/release` still lifts `/hold`. |
+| 1.5 | **Same-host quarantine** (`security.quarantine_host`). Pulse carries an HMAC host fingerprint. | `channel.py`, `config.py` | S | Tests: one trip quarantines every bot with the same fingerprint when on, none when off; a fingerprint not made with the host secret does not match. |
 
-**Gate:** a drill on the real swarm: plant-and-trip a honeytoken on one bot; peers ignore it; no
-bot and no page can release it; the admin's `/release@bot <code>` does.
+**Gate:** a drill on the real swarm: plant-and-trip a honeytoken on one bot; its host peers are
+quarantined and the others ignore them; a dashboard Resume (the coordinator's page **and** the frozen
+bot's own page) is refused; no bot and no page can release it; the admin's
+`/unquarantine@bot <code>` does, once.
 
 ### Phase 2: the desk, read-only (§3, §9)
 
 | # | Slice | Files | Size | Done when |
 |---|---|---|---|---|
-| 2.1 | **Split the page into static files** (`swarmly/telegram/web/`), no visible change. | `webui.py`, new `web/`, `pyproject.toml` | M | `/`, `/app.js`, `/style.css` served with the right types; wheel contains them. |
+| 2.1 | **Split the page into static files** (`swarmly/telegram/web/`), no visible change. | `webui.py`, new `web/`, `pyproject.toml` | M | `/`, `/app.js`, `/style.css` served with the right types; a test builds the wheel and finds them. |
 | 2.2 | **Desk process skeleton.** `swarmly-telegram desk run`, `desk.yaml` schema, own bot token, connects, reads updates. | new `swarmly/telegram/desk/{__init__,config,app}.py`, `cli.py` | M | Starts with a fake bot; `check` validates `desk.yaml`. |
 | 2.3 | **Desk reads the store and pulses** (state_link read-only, rebuild from pin; pulses from Telegram or refs). | `desk/state.py`, `state_link.py` (read-only flag) | M | With recorded updates, the desk's view equals a worker's. |
 | 2.4 | **Desk serves the page read-only**, Mini App `initData` with its own token. | `desk/app.py`, `webui.py` | S | Page renders from the desk with every worker stopped. |
@@ -579,11 +647,11 @@ desktop.
 
 | # | Slice | Files | Size | Done when |
 |---|---|---|---|---|
-| 4.1 | Record v2 (`state`, `members`), compatibility. | `projects.py`, `config.py` | S | Round-trips; old records read correctly. |
+| 4.1 | Record v2 (`state`, `members`), compatibility, `state` vs `enabled` precedence. | `projects.py`, `config.py`, `commands.py` | S | Round-trips; old records read correctly; `state` wins when both disagree; `/project enable|disable` write `state`. |
 | 4.2 | Add from URL, key, reachability check. | `projects.py`, `commands.py` | S | URL shapes, duplicates, 404 message. |
 | 4.3 | Pause, resume, archive and their effects. | `channel.py`, `projects.py` | M | Paused reply, poll skip, owed closed, archive hidden. |
 | 4.4 | Assign, unassign, change roles, set order. Compatibility table enforced. | `commands.py`, `channel.py`, new `swarmly/telegram/role_rules.py` | S | Admin only; exactly one coordinator; coordinator + developer refused; table-driven tests. |
-| 4.5 | Per-bot checkout on assignment (§5.3). | `config.py`, `projects.py`, `channel.py` | M | Unassigned never clones; path rule; override wins. |
+| 4.5 | Per-bot checkout on assignment (§5.3). | `config.py`, `projects.py`, `channel.py` | M | Unassigned never clones; `<key>-<alias>` kept; `adapter.cwd` reused when it is the repo; the fallback never resolves inside a work tree; override wins. |
 | 4.6 | Desk actions for projects. | `desk/actions.py` | S | Each project action from the page writes the store. |
 
 **Gate:** add a real project from the page, assign two bots, see both clone, pause it, resume it.
@@ -594,46 +662,51 @@ desktop.
 |---|---|---|---|---|
 | 5.1 | **Non-member IGNORE** in `routing.decide`; membership in owed/WAIT/poll. | `routing.py`, `channel.py` | M | Tests: peer, coordinator and ASSIGN to a non-member all ignored with zero adapter calls; admin gets the one line. |
 | 5.2 | **Roles per project at turn time.** A turn's role brief combines the bot's roles in that project. | `channel.py` (`_role`, `_role_brief`), `config.py` | S | Turn carries every project role; General uses `agent.role`. |
-| 5.3 | **Project lease** with succession by member order; hand-back at round boundary; swarm lease no longer dispatches projects. | `lease.py`, `store_lease.py`, `channel.py` | M | Failover to the next member up; hand-back when the coordinator returns. |
+| 5.3a | **Project lease** `lease/<key>`, store only (`state.lease: store` precondition). | `store_lease.py`, `channel.py` | S | Members only; claim, renew and expire; refused without the store lease. |
+| 5.3b | **Succession and hand-back** by member order, at the round boundary. | `store_lease.py`, `channel.py` | S | Failover to the next member up; hand-back when the coordinator returns; derived auto-pause when the survivor would hold coordinator + developer. |
+| 5.3c | **Swarm lease stops dispatching projects.** | `lease.py`, `channel.py`, `routing.py` | S | Project topics route by the project lease; General by the swarm lease. |
 | 5.4 | **Project brief** prepended in code, session-cached, capped. | new `swarmly/telegram/project_brief.py`, `channel.py` | S | Brief built from store; sent once per session; under the cap. |
 | 5.5 | **Hand-over post** to the acting coordinator; per-project `lessons`. | `channel.py`, `topic_memory.py` | S | Acting coordinator's first turn sees the brief and round state. |
-| 5.6 | **Per-PR separation in the merge gate** (author gives no verdict, merger is not the author; distinct reviewer and QA when 3+ eligible bots are up, else *single verifier*; signature cross-checked with the Telegram sender). | `merge_gate.py`, `push_checks.py` | M | Tests: author's own verdict refused; acting coordinator cannot merge its own PR; two-bot PR merges marked single verifier; with three bots up, same reviewer and QA refused. |
+| 5.6 | **Per-PR separation in the merge gate** (author gives no verdict, merger is not the author; distinct reviewer and QA when 3+ eligible bots are up, else *single verifier*). Eligibility read from the snapshot taken at first review, written by the transport to a local file the gate reads. No Telegram cross-check (R6). | `merge_gate.py`, `push_checks.py`, `guard.py`, `channel.py` | M | Tests: author's own verdict refused; acting coordinator cannot merge its own PR; two-bot PR merges marked single verifier; with three bots eligible, same reviewer and QA refused; a peer going offline after review does not change the result. |
 | 5.7 | **Security review required** for `security.review_paths`; `Security: pass/block` read by the gate. | `merge_gate.py`, `config.py` | S | PR touching a listed path cannot merge without a pass from a bot that is not the author. |
-| 5.8 | **Role coverage**: needed roles per project, lend uncovered roles to online members by order and compatibility, return at round boundary, pause the project with one bot online. | new `swarmly/telegram/role_rules.py` (shared with 4.4), `channel.py` | M | Tests: the two-bot and three-bot layouts of §6.2; one bot online pauses the project; lent roles shown in the pulse. |
+| 5.8 | **Role coverage**: needed roles per project, lend uncovered roles to online members by order and compatibility, return at round boundary, derived auto-pause (§6.2). | new `swarmly/telegram/role_rules.py` (shared with 4.4), `channel.py` | M | Tests: the two-bot and three-bot layouts of §6.2; one bot online auto-pauses without a store write and clears when a second returns; lent roles shown in the pulse. |
 | 5.9 | **New role files** `architect.md`, `security-reviewer.md`; coordinator text for project coordination and acting coordinators; docs/ROLES.md. Protected: needs `/approve`. | `roles/*.md`, `docs/ROLES.md` | M | Admin-approved. |
 
 **Gate:** two projects run at once with different coordinators; stopping one coordinator moves
-only its project to the next member; a non-member bot spends zero tokens on either; the gate refuses a PR whose author also gave its verdict; with only two bots online a project still runs a slice from issue to merge.
+only its project to the next member; a non-member bot spends zero tokens on either; the gate refuses a PR whose author also gave its verdict; with only two bots online (coordinator up) a project still runs a slice from issue to merge, and with the coordinator down it shows auto-paused.
 
 ### Phase 6: turns and costs (§7)
 
 | # | Slice | Files | Size | Done when |
 |---|---|---|---|---|
-| 6.1 | Ledger v2 fields; old rows load. | `usage.py` | S | Round-trip; `tokens_in` still the sum. |
-| 6.2 | Adapters keep token kinds apart. | `adapters/*.py` | M | Per-adapter tests on recorded JSON. |
+| 6.1 | Ledger v2 fields (incl. `turn_id`, `cost_kind`); old rows load. | `usage.py` | S | Round-trip; `tokens_in` still the sum; a missing kind stays `None`. |
+| 6.2 | Adapters keep token kinds apart: rewrite `usage_tokens`, per-adapter capability table. | `adapters/*.py` | M | Per-adapter tests on recorded JSON; "not reported" (`None`) distinct from a reported `0`. |
 | 6.3 | Record project, role, adapter, account at turn time. | `channel.py` | S | A project turn records them. |
 | 6.4 | **Price book**: accounts, prices with `valid_from` and windows, matching, `/price`, `/account`. Shipped defaults each cite `source` and `as_of`. | new `swarmly/telegram/prices.py`, `prices.yaml`, `commands.py` | M | Matching (exact, glob, history, window) tests; a test fails any default row without a source. |
-| 6.5 | Cost estimate per turn. | `usage.py`, `channel.py` | S | Arithmetic incl. off-peak; unknown → `None`. |
-| 6.6 | Pulse carries turn rows and per-project totals; desk ledger de-duplicates. | `channel.py`, `desk/ledger.py` | M | Cap and summary; restart-safe de-dup. |
-| 6.7 | Plan-fee allocation and plan use. | `desk/costs.py` | S | Month allocation tests; quota shown where reported. |
+| 6.5 | Cost estimate per turn. | `usage.py`, `channel.py` | S | Arithmetic incl. off-peak; unknown → `None`; a Claude-on-plan turn never lands in Spend. |
+| 6.6 | Spool cursor in the pulse, desk ack and backfill; desk ledger de-duplicates by `turn_id`. | `channel.py`, `desk/ledger.py` | M | A burst of more than 10 turns arrives whole over later beats; restart-safe de-dup. |
+| 6.7 | Plan-fee allocation and plan use. | `desk/costs.py` | S | Month allocation tests; first month marked partial; quota shown where reported. |
 | 6.8 | "Check prices" diff from LiteLLM/OpenRouter, accepted row by row. | `desk/price_check.py` | M | Diff from a recorded fixture; nothing applied without acceptance; a malformed upstream is refused. |
 
-**Gate:** a week of real turns shows spend for the DeepSeek and Reasonix bots matching their
-provider dashboards within 5%, and plan use for the subscription bots.
+**Gate:** a week of real turns, from the desk's spool-backed ledger, shows spend for the DeepSeek
+and Reasonix bots matching their provider dashboards within 5%, and plan use for the subscription
+bots.
 
 ### Phase 7: the page (§8)
 
 | # | Slice | Files | Size | Done when |
 |---|---|---|---|---|
+| 7.0 | **Browser test harness** (Playwright in an optional test extra and a CI job), or, if the admin prefers no browser in CI, server-rendered HTML assertions instead. | `pyproject.toml`, `.github/**` (protected: `/approve`), tests | S | One smoke test runs in CI against a fake provider. |
 | 7.1 | API endpoints (§10). | `desk/app.py` | M | Auth tests; no identifiers in output. |
-| 7.2 | Tabs and Overview. | `web/*` | M | Playwright smoke test on a fake provider. |
+| 7.2 | Tabs and Overview. | `web/*` | M | Smoke test on the 7.0 harness. |
 | 7.3 | Projects tab. | `web/*` | M | Each action calls the right endpoint. |
 | 7.4 | Turns & costs tab. | `web/*` | M | Filters; reported / est. / API-eq. labels; three totals. |
-| 7.5 | Bots tab (incl. quarantine and "Release in Telegram") and Settings (accounts, price book, diff). | `web/*` | M | Smoke tests. |
-| 7.6 | Docs: dashboard, desk, projects, commands, honeytokens (release flow). | docs | S | Every new command and endpoint documented. |
+| 7.5 | Bots tab (incl. quarantine and "Release in Telegram") and Settings (accounts, price book, diff). | `web/*` | M | Smoke tests on the 7.0 harness. |
+| 7.6 | Docs: dashboard, desk, projects, commands, honeytokens (`/unquarantine` flow). | docs | S | Every new command and endpoint documented. |
 
 **Gate:** the admin runs the swarm for a day from the page alone.
 
 **Parallel work.** Within a phase, slices without a file in common may run in parallel (e.g. 2.1
-beside 2.2; 6.1 to 6.4 beside each other). Phases 4 and 6 may overlap once Phase 3's gate is passed,
-since they touch different files; Phase 5 needs 4.
+beside 2.2; 6.1, 6.2 and 6.4 beside each other). Phases 4 and 6 may overlap once Phase 3's gate is
+passed, except for their `channel.py` slices, which run in one lane (4.3 → 4.5 → 6.3 → 6.6) because
+the file is ~16k lines and parallel PRs on it conflict; Phase 5 needs 4.
