@@ -2,7 +2,8 @@
 
 Status: **draft for the admin's review**. Nothing here is built yet. Rev 2 folded in the admin's
 answers to D1 to D6 and split the plan into phases (§12). Rev 3 answers Q1 to Q4: desk on CT100,
-same-host quarantine on, multi-role bots with any member able to coordinate, fees split by tokens.
+same-host quarantine on, multi-role bots with any member able to coordinate, fees split by tokens,
+and a swarm that keeps working with two bots online (§6.2).
 
 Builds on the Hydrogen design review of the v0.16 dashboard (lease coupling, Options A to D),
 the swarm-managed projects merged in #551/#552
@@ -188,7 +189,7 @@ updated_at}` (#551). Extend it:
   "topics": [312, 315],
   "worktrees": false,
   "reply_chars": null,
-  "members": {                            // order = coordinator succession (§6.2)
+  "members": {                            // order = coordinator succession (§6.3)
     "Claudebot": {"roles": ["coordinator", "reviewer"]},
     "Hydrogen":  {"roles": ["architect", "security-reviewer"]},
     "Codex":     {"roles": ["developer"]},
@@ -269,20 +270,50 @@ Considered and not added: a separate *debugger* (a developer's job on its own PR
 ✗ coordinator + developer: the coordinator merges, so it would merge its own code, and it would
 assign work to itself. ✓\* allowed as standing roles, but never on the same PR (below).
 
-**Per-PR separation, enforced by the merge gate, not by trust.** For every PR: the author, the
-reviewer who gives `Verdict: merge`, the QA who gives `QA: pass`, and the security reviewer who gives
-`Security: pass` (when one is required) must be **different bots**, and the merger must not be the
-author. `merge_gate.evaluate()` checks the signatures and refuses otherwise. A bot acting as
-coordinator after a failover inherits this rule, so a developer that becomes acting coordinator can
-never merge its own PR. (The swarm shares one GitHub account, so the gate reads the `— <alias>`
-signature and cross-checks it against the Telegram line that announced the verdict, whose sender id
-Telegram sets.)
+**A bot holds all its roles at once.** Roles are not switched one at a time: every turn a bot takes
+in a project carries the combined brief of all its roles there, and it acts in whichever role the
+work in front of it needs (write the fix, then review a peer's PR, then run QA on another).
+
+**Per-PR separation, enforced by the merge gate, not by trust.** For every PR the **author** may
+not give any verdict on it (`Verdict:`, `QA:`, `Security:`), and the **merger** may not be the
+author. That is the whole hard rule, and two bots always satisfy it: one writes, the other checks
+and merges.
+
+When three or more eligible bots are up, the gate also wants the reviewer and the QA to be
+**different** bots. With fewer, one bot may give both, and the gate marks the PR *single verifier*
+in its merge line and on the page, so the admin can see which merges had only one checker.
+`merge_gate.evaluate()` checks the signatures. A bot acting as coordinator after a failover inherits
+these rules, so it can never merge its own PR. (The swarm shares one GitHub account, so the gate reads
+the `— <alias>` signature and cross-checks it against the Telegram line that announced the verdict,
+whose sender id Telegram sets.)
 
 **When a security review is required:** a PR touching `governance.protected_paths`, auth, the
 guard, the sandbox, honeytokens, `webui.py`/`desk/`, or anything that handles tokens. The list is
 config (`security.review_paths`), with that default.
 
-### 6.2 One coordinator per project, with its own context
+### 6.2 Role coverage: the swarm works with two bots
+
+Each project lists the roles it needs (default: coordinator, developer, reviewer, qa-tester; plus
+security-reviewer when `security.review_paths` is set; architect and researcher optional). On every
+beat the transport checks, in code, which needed roles have **no member online**. Each uncovered
+role is lent to the first online member, in project order, that may hold it alongside its own roles
+under the compatibility table. The bot becomes *acting <role>*, its turn brief gains that role, and
+the page shows the lent role in amber. When the regular holder comes back, the lent role returns at
+the next round boundary.
+
+Coordinator + developer stays banned even when lending, so with two bots online the layout always
+comes out as:
+
+| Bots online | Bot 1 | Bot 2 | Bot 3 |
+|---|---|---|---|
+| 2 | coordinator, reviewer, qa-tester, security-reviewer | developer, architect, researcher | – |
+| 3 | coordinator, qa-tester, security-reviewer | developer, architect | reviewer, developer, researcher |
+
+With two bots every PR is *single verifier*, and every rule still holds: the developer never checks
+or merges its own work. With one bot online the project pauses itself and tells the admin, because
+nobody could check that bot's work.
+
+### 6.3 One coordinator per project, with its own context
 
 - **Project lease.** `lease/<key>` in the store, same mechanics as today's swarm lease (term, TTL,
   renew on beat), held only by members.
@@ -302,7 +333,7 @@ config (`security.review_paths`), with that default.
   the topic, so the acting coordinator starts with the same context.
 - Routing's `Facts.coordinator` becomes the **project** lease holder for a project's topics.
 
-### 6.3 Non-members ignore a project, in the transport (D5, confirmed)
+### 6.4 Non-members ignore a project, in the transport (D5, confirmed)
 
 Checked in code: routing is already a pure transport decision taken before any adapter runs
 (`swarmly/telegram/routing.py`, `decide(facts, message)`), and the paused-project check already
@@ -474,9 +505,9 @@ admin (the #551 owner rule). Per-bot actions go out as the desk's CONTROL notes 
 |---|---|---|---|
 | D1 | Keep the page inside the bots? | Yes, but solve "coordinator offline"; consider standalone | **Standalone desk** (§3.3) with a read-only fallback in the workers |
 | D2 | Per-bot notes from any peer? | No: bots are all group admins; a stopped bot must not be released by a peer | **Tiers by Telegram sender id; quarantine; release only by the admin on Telegram with a code** (§4) |
-| D3 | Project coordinator? | Yes, each with its own context | **Project lease, succession by member order, project brief** (§6.2) |
+| D3 | Project coordinator? | Yes, each with its own context | **Project lease, succession by member order, project brief** (§6.3) |
 | D4 | Checkout path | Yes | as rev 1 (§5.3) |
-| D5 | Non-members ignore a project? | Yes, in the transport, no tokens | **`IGNORE` rule in `routing.decide`**, confirmed feasible (§6.3) |
+| D5 | Non-members ignore a project? | Yes, in the transport, no tokens | **`IGNORE` rule in `routing.decide`**, confirmed feasible (§6.4) |
 | D6 | Cost presentation | AGY, Claude, Codex on plans; DeepSeek and Reasonix metered; prices flexible | **Two billing modes, price book with history and windows, accepted diffs** (§7) |
 
 **Rev 2 questions, answered (rev 3):**
@@ -485,7 +516,7 @@ admin (the #551 owner rule). Per-bot actions go out as the desk's CONTROL notes 
 |---|---|---|
 | Q1 | Where does the desk run? | CT100, the always-on Linux host, in its own container (§3.3) |
 | Q2 | Quarantine every bot on a machine when one trips? | On by default (§4.3) |
-| Q3 | Who coordinates when the coordinator is away? | Any member, by project order; bots hold several compatible roles; per-PR separation keeps it safe (§6.1, §6.2) |
+| Q3 | Who coordinates when the coordinator is away? | Any member, by project order; bots hold several compatible roles; per-PR separation keeps it safe (§6.1 to §6.3) |
 | Q4 | How is a plan's monthly fee split across projects? | By each project's share of that bot's tokens (§7.3) |
 
 No questions are open.
@@ -566,12 +597,13 @@ desktop.
 | 5.3 | **Project lease** with succession by member order; hand-back at round boundary; swarm lease no longer dispatches projects. | `lease.py`, `store_lease.py`, `channel.py` | M | Failover to the next member up; hand-back when the coordinator returns. |
 | 5.4 | **Project brief** prepended in code, session-cached, capped. | new `swarmly/telegram/project_brief.py`, `channel.py` | S | Brief built from store; sent once per session; under the cap. |
 | 5.5 | **Hand-over post** to the acting coordinator; per-project `lessons`. | `channel.py`, `topic_memory.py` | S | Acting coordinator's first turn sees the brief and round state. |
-| 5.6 | **Per-PR separation in the merge gate** (author, verdicts and merger all distinct; signature cross-checked with the Telegram sender). | `merge_gate.py`, `push_checks.py` | M | Tests: author's own verdict refused; same bot as reviewer and QA refused; acting coordinator cannot merge its own PR. |
+| 5.6 | **Per-PR separation in the merge gate** (author gives no verdict, merger is not the author; distinct reviewer and QA when 3+ eligible bots are up, else *single verifier*; signature cross-checked with the Telegram sender). | `merge_gate.py`, `push_checks.py` | M | Tests: author's own verdict refused; acting coordinator cannot merge its own PR; two-bot PR merges marked single verifier; with three bots up, same reviewer and QA refused. |
 | 5.7 | **Security review required** for `security.review_paths`; `Security: pass/block` read by the gate. | `merge_gate.py`, `config.py` | S | PR touching a listed path cannot merge without a pass from a bot that is not the author. |
-| 5.8 | **New role files** `architect.md`, `security-reviewer.md`; coordinator text for project coordination and acting coordinators; docs/ROLES.md. Protected: needs `/approve`. | `roles/*.md`, `docs/ROLES.md` | M | Admin-approved. |
+| 5.8 | **Role coverage**: needed roles per project, lend uncovered roles to online members by order and compatibility, return at round boundary, pause the project with one bot online. | new `swarmly/telegram/role_rules.py` (shared with 4.4), `channel.py` | M | Tests: the two-bot and three-bot layouts of §6.2; one bot online pauses the project; lent roles shown in the pulse. |
+| 5.9 | **New role files** `architect.md`, `security-reviewer.md`; coordinator text for project coordination and acting coordinators; docs/ROLES.md. Protected: needs `/approve`. | `roles/*.md`, `docs/ROLES.md` | M | Admin-approved. |
 
 **Gate:** two projects run at once with different coordinators; stopping one coordinator moves
-only its project to the next member; a non-member bot spends zero tokens on either; the gate refuses a PR whose author also gave its verdict.
+only its project to the next member; a non-member bot spends zero tokens on either; the gate refuses a PR whose author also gave its verdict; with only two bots online a project still runs a slice from issue to merge.
 
 ### Phase 6: turns and costs (§7)
 
