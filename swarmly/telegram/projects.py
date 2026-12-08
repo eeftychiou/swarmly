@@ -14,7 +14,7 @@ import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
-from swarmly.telegram.config import AgentConfig, ProjectSettings, default_project_cwd
+from swarmly.telegram.config import AgentConfig, ProjectSettings, project_cwd_for
 
 logger = logging.getLogger("swarmly.telegram.projects")
 
@@ -305,8 +305,8 @@ def merge_projects(
                 enabled = bool(rec.get("enabled"))
             else:
                 enabled = bool(local.enabled) if local else True
-            cwd = (local.cwd if local and local.cwd else "") or default_project_cwd(
-                root, pkey, alias
+            cwd = (local.cwd if local and local.cwd else "") or project_cwd_for(
+                config, pkey, repo
             )
             if local is not None and local._worktrees_explicit is not None:
                 worktrees = bool(local._worktrees_explicit)
@@ -343,7 +343,7 @@ def merge_projects(
     for pkey, local in config_projects.items():
         if pkey in merged:
             continue
-        cwd = local.cwd or default_project_cwd(root, pkey, alias)
+        cwd = local.cwd or project_cwd_for(config, pkey, local.repo)
         merged[pkey] = ProjectSettings(
             key=local.key,
             repo=local.repo,

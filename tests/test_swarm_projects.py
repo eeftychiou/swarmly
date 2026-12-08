@@ -762,3 +762,39 @@ class TestDisabledProjectEffects(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestProjectCwdFromAdapterCwd(unittest.TestCase):
+    """With no projects.<key>.cwd and no workspace.root, adapter.cwd decides (admin, 8 Dec)."""
+
+    @staticmethod
+    def _checkout(path: Path, origin: str) -> None:
+        (path / ".git").mkdir(parents=True)
+        (path / ".git" / "config").write_text(
+            '[core]\n\tbare = false\n[remote "origin"]\n\turl = ' + origin + "\n",
+            encoding="utf-8")
+
+    def test_same_repo_uses_adapter_cwd_other_repo_goes_beside_it(self):
+        from swarmly.telegram.config import checkout_repo, project_cwd_for
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "pr3-deepseek"
+            self._checkout(home, "https://github.com/eeftychiou/swarmly.git")
+            self.assertEqual(checkout_repo(str(home)), "eeftychiou/swarmly")
+            cfg = make_config(adapter={"type": "echo", "cwd": str(home)})
+            self.assertEqual(project_cwd_for(cfg, "swarmly", "eeftychiou/Swarmly"), str(home))
+            other = project_cwd_for(cfg, "showcase", "eeftychiou/swarmly-showcase")
+            self.assertEqual(Path(other).parent, Path(tmp))
+            self.assertTrue(Path(other).name.startswith("showcase-"))
+            self.assertEqual(
+                make_config(adapter={"type": "echo", "cwd": str(home)},
+                            projects={"showcase": {"repo": "eeftychiou/swarmly-showcase",
+                                                   "topics": [12]}}).validate(), [])
+
+    def test_ssh_origin_and_no_adapter_cwd(self):
+        from swarmly.telegram.config import checkout_repo, project_cwd_for
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "co"
+            self._checkout(home, "git@github.com:Owner/Name.git")
+            self.assertEqual(checkout_repo(str(home)), "owner/name")
+            self.assertEqual(checkout_repo(str(Path(tmp) / "missing")), "")
+        self.assertEqual(project_cwd_for(make_config(), "x", "o/x"), "")

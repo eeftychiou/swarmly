@@ -309,12 +309,9 @@ async def _check(config: AgentConfig, live: bool = False) -> int:
             print(f"command         : {command_line}  (+ --resume {session})")
             print(f"session         : {session} ({origin})")
             if config.projects:
-                from swarmly.telegram.config import default_project_cwd
+                from swarmly.telegram.config import project_cwd_for
                 for pkey, proj in sorted(config.projects.items()):
-                    p_cwd = proj.cwd or default_project_cwd(
-                        getattr(getattr(config, "workspace", None), "root", None),
-                        pkey, config.identity.alias,
-                    )
+                    p_cwd = proj.cwd or project_cwd_for(config, pkey, proj.repo)
                     if p_cwd:
                         p_session = ClaudeThreadAdapter.derived_session_id(config.identity.alias, p_cwd)
                         print(f"session ({pkey:<6}): {p_session} (derived for {p_cwd})")
@@ -365,13 +362,10 @@ async def _check(config: AgentConfig, live: bool = False) -> int:
             print("sandbox note    : the role guard (gh/git wrappers) does not run inside "
                   "the container")
     if command_line and config.adapter.type in _CLI_ADAPTER_TYPES:
-        from swarmly.telegram.config import default_project_cwd
+        from swarmly.telegram.config import project_cwd_for
         cwds_to_check = [(config.adapter.cwd, "adapter.cwd")]
         for pkey, proj in config.projects.items():
-            p_cwd = proj.cwd or default_project_cwd(
-                getattr(getattr(config, "workspace", None), "root", None),
-                pkey, config.identity.alias,
-            )
+            p_cwd = proj.cwd or project_cwd_for(config, pkey, proj.repo)
             if proj.cwd or (p_cwd and os.path.isdir(os.path.expanduser(str(p_cwd)))):
                 cwds_to_check.append((p_cwd, f"project {pkey}"))
         for cwd_path, cwd_label in cwds_to_check:
@@ -401,9 +395,9 @@ async def _check(config: AgentConfig, live: bool = False) -> int:
     if ws_root:
         print(f"workspace root  : {ws_root}")
     if config.projects:
-        from swarmly.telegram.config import default_project_cwd
+        from swarmly.telegram.config import project_cwd_for
         for pkey, proj in sorted(config.projects.items()):
-            p_cwd = proj.cwd or default_project_cwd(ws_root, pkey, config.identity.alias)
+            p_cwd = proj.cwd or project_cwd_for(config, pkey, proj.repo)
             print(f"project {pkey:<7} : {p_cwd or '(none)'} ({proj.repo})")
     print(f"peers           : {', '.join(config.peers) or '(none configured)'}")
     notes: list = []
