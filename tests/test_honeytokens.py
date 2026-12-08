@@ -895,6 +895,29 @@ class TestASecurityStopNeedsTheTypedAdmin(_Tmp):
         self.assertTrue(any("control note: bot.resume refused" in line
                             for line in caught.output), caught.output)
 
+    def test_the_pulse_carries_the_freeze_ref(self):
+        channel = self.frozen()
+        self.assertEqual(channel.own_pulse(1000.0).status.get("freeze_ref"), "honeytoken")
+
+    def test_a_page_resume_refuses_a_freeze_learned_from_a_pulse(self):
+        for status, expected in (
+                ({"state": "paused"}, "older peer"),
+                ({"state": "paused", "freeze_ref": "honeytoken"}, "honeytoken")):
+            with self.subTest(status=status):
+                channel = make_channel(self.config(), adapter=EchoAdapter("Hermes"))
+                channel._peers_frozen.clear()          # each subtest starts with no table
+                channel._freeze_from_pulse("Codex", NS(frozen=True, status=status))
+                self.assertEqual(channel._peers_frozen["Codex"]["ref"],
+                                 status.get("freeze_ref", "pause"))
+                channel._test_sender.sent.clear()
+                answer = run(channel.handle_control_press(
+                    cp.Press(user_id=ADMIN_ID, data="ctl:bot.resume:Codex", at=time.time())))
+                self.assertIn(expected, answer)
+                self.assertNotIn("done", answer.lower())
+                notes = [entry["text"] for entry in channel._test_sender.sent
+                         if "CONTROL bot.resume" in entry["text"]]
+                self.assertEqual(notes, [])
+
     def test_a_cross_bot_page_resume_does_not_claim_done(self):
         channel = make_channel(self.config(), adapter=EchoAdapter("Hermes"))
         channel._peers_frozen["Codex"] = {"ref": "honeytoken", "until": None}

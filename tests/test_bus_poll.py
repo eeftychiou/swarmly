@@ -1018,6 +1018,19 @@ class TestBusPollOnce(unittest.TestCase):
             self.assertNotIn("a1", outcome.delivered)
             self.assertIn("a1", outcome.deferred)
 
+    def test_a_persisted_honeytoken_freeze_survives_a_bus_resume(self):
+        """#564 review S1: the one-shot CLI restores the ref before the poll sees a RESUME."""
+        with TemporaryDirectory() as tmp:
+            msgs = [bus_message("ht-res", "codex", "hermes",
+                                "[A2A v1.1] STATUS to=hermes intent=RESUME id=ht-res")]
+            channel, cfg, root, _ = self._make(messages=msgs, bus_root=tmp)
+            freeze_file = Path(tmp) / "freeze.json"
+            freeze_file.write_text(json.dumps({"frozen": True, "ref": "honeytoken"}))
+            channel._freeze_state_path = lambda: freeze_file
+            asyncio.run(bus_poll_once(channel))
+            self.assertTrue(channel._frozen)
+            self.assertEqual(channel._freeze_ref, "honeytoken")
+
     def test_lock_ttl_derives_from_adapter_timeout(self):
         """Review B6: the lock TTL must outlive a legitimate (slow) injection."""
         with TemporaryDirectory() as tmp:

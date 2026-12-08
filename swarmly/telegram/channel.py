@@ -644,7 +644,7 @@ class ChannelEvent:
     self_task: bool = False                # a brief this agent gave itself (topic or membership)
     reassembled: bool = False              # #29: the split parts of one reply, joined already
     from_model: bool = False               # a peer's post behind MODEL_MARK: a model's words
-    real_ingress: bool = False             # set only by event_from_aiogram: a person's message
+    real_ingress: bool = False             # set by event_from_aiogram: a Telegram update
 
 
 class ControlRefused(Exception):
@@ -3842,8 +3842,16 @@ class AgentChannel:
         known = alias in self._peers_frozen
         if frozen and not known:
             status = pulse.status if isinstance(getattr(pulse, "status", None), dict) else {}
-            ref = "quota" if status.get("state") == "frozen" else "pause"
-            self._peers_frozen[alias] = {"ref": ref, "until": None}
+            ref = str(status.get("freeze_ref") or "").strip().lower()
+            known_ref = bool(ref)
+            if not ref:
+                # An older peer's pulse has no ref: keep the display value, but remember
+                # that pause and a security stop cannot be told apart (#564 review B1).
+                ref = "quota" if status.get("state") == "frozen" else "pause"
+            entry: Dict[str, Any] = {"ref": ref, "until": None}
+            if not known_ref:
+                entry["ref_known"] = False
+            self._peers_frozen[alias] = entry
         elif not frozen and known:
             self._peers_frozen.pop(alias, None)
             self._peer_back(alias)
@@ -3861,8 +3869,9 @@ class AgentChannel:
         """The peer-freeze entry for *target* when it is a security stop, else None."""
         wanted = str(target or "").strip().lstrip("@").lower()
         for alias, entry in self.frozen_peers().items():
-            if alias.strip().lower() == wanted and \
-                    str(entry.get("ref") or "").lower() in SECURITY_FREEZE_REFS:
+            if alias.strip().lower() == wanted and (
+                    str(entry.get("ref") or "").lower() in SECURITY_FREEZE_REFS
+                    or entry.get("ref_known") is False):
                 return entry
         return None
 
@@ -4484,6 +4493,11 @@ class AgentChannel:
         except Exception:                          # noqa: BLE001 - a pulse without a term
             term = 0
         status = self.status_snapshot(now).to_dict()
+        if self._frozen and self._freeze_ref:
+            # #564: a peer needs the ref to tell a security stop from a pause, so a
+            # cross-bot page Resume can refuse instead of answering done. Older peers
+            # ignore the field and then fail closed on a frozen peer with no ref.
+            status["freeze_ref"] = str(self._freeze_ref)
         web = self.web_settings()
         if web is not None and getattr(web, "enabled", False):
             status["web"] = {
@@ -5586,9 +5600,9 @@ class AgentChannel:
                 # admin typing: the stop stays until the typed /resume@bot does it (1.1).
                 # Refused, not done: a "done" note here would tell the swarm it resumed.
                 raise ControlRefused(
-                    f"refused: {self.config.identity.alias} is stopped on a "
-                    f"{self._freeze_ref} freeze; only the admin's typed "
-                    f"/resume@{self.config.identity.name} lifts it")
+                    f"{self.config.identity.alias} is stopped on a {self._freeze_ref} "
+                    f"freeze; only the admin's typed /resume@{self.config.identity.name} "
+                    "lifts it")
             if self._resume_self():
                 self._notice_soon(format_message(Envelope(
                     type=MessageType.STATUS, to="*", intent="RESUMED", ref="pause",
@@ -7000,9 +7014,15 @@ class AgentChannel:
                 stop = self._peer_security_stop(target)
                 if stop is not None:
                     # The peer would refuse it; do not answer "done" or post state=done.
+                    if stop.get("ref_known") is False:
+                        why = (f"cannot confirm {target} is only paused: its freeze came "
+                               "from an older peer without the ref")
+                    else:
+                        why = (f"{target} is stopped on a "
+                               f"{stop.get('ref') or 'security'} freeze")
                     raise ControlRefused(
-                        f"{target} is stopped on a {stop.get('ref') or 'security'} freeze; "
-                        f"only the admin's typed /resume@{target} in Telegram lifts it")
+                        f"{why}; only the admin's typed /resume@{target} in Telegram lifts "
+                        "a security stop")
             return
         if action == "bot.offline":
             # The admin's Stop (#437): this bot is the one being stopped -- a press that
@@ -11651,11 +11671,11 @@ class AgentChannel:
     def _resume_self(self, named: bool = True, *, admin_verified: bool = False) -> bool:
         """Lift a pause, a pending one or a quota freeze. Whether there was one to lift.
 
-        A security stop is lifted only by the admin's typed, named /resume@bot: only that
-        command passes *admin_verified*, so a CONTROL note, a page press, or a
-        transport-built event that happens to carry the admin's id cannot hand the stop back
-        to its host. A real Telegram message from the admin is the only verified ingress. A
-        bare /resume for the whole swarm must not wave it through either."""
+        A security stop is lifted only by the typed, named /resume@bot: only its handler
+        passes *admin_verified*, and it has already checked that the sender is the admin, so
+        a CONTROL note, a page press, or a transport-built event that happens to carry the
+        admin's id cannot hand the stop back to its host. Only a real Telegram update counts
+        as ingress. A bare /resume for the whole swarm must not wave it through either."""
         if self._is_security_stop() and not (named and admin_verified):
             logger.info("security stop: %s stays frozen on %s until the admin types "
                         "/resume@%s", self.config.identity.alias, self._freeze_ref,
