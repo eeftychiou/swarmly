@@ -221,17 +221,19 @@ class TestManager(unittest.TestCase):
 class TestSandboxRun(unittest.TestCase):
 
     def test_runs_as_the_agent_in_the_mapped_folder(self):
-        box = sb.DockerSandbox(sb.parse_settings({"backend": "docker"}, roots=["/work/repo"]),
-                               "Codex", windows=False)
+        root = tempfile.mkdtemp()
+        work = Path(root) / ".swarmly-worktrees" / "topic-1"
+        work.mkdir(parents=True)
+        box = sb.DockerSandbox(sb.parse_settings({"backend": "docker"}, roots=[root]), "Codex")
         seen = []
         with mock.patch.object(box, "ensure_sync"), mock.patch.object(
                 box, "_docker", lambda *a, **k: seen.append(a) or (0, "done", "")):
-            code, out = box.run("/work/repo/.swarmly-worktrees/topic-1",
-                                ["python3", "-m", "venv", ".venv"],
+            code, out = box.run(str(work), ["python3", "-m", "venv", ".venv"],
                                 env={"GH_TOKEN": "x", "SECRET": "y"})
         self.assertEqual((code, out), (0, "done"))
         args = seen[0]
-        self.assertEqual(args[:3], ("exec", "-w", "/work/repo/.swarmly-worktrees/topic-1"))
+        self.assertEqual(args[:3], ("exec", "-w", box.map_cwd(str(work))))
+        self.assertTrue(args[2].endswith("/.swarmly-worktrees/topic-1"))
         self.assertIn("GH_TOKEN", args)
         self.assertNotIn("SECRET", args)
         self.assertNotIn("-u", args)                                 # never root
@@ -239,9 +241,9 @@ class TestSandboxRun(unittest.TestCase):
         self.assertIn("/usr/bin/timeout", args)              # nothing outlives its budget
 
     def test_an_unmounted_folder_is_refused(self):
-        box = sb.DockerSandbox(sb.parse_settings({"backend": "docker"}, roots=["/work/repo"]),
-                               "Codex", windows=False)
-        code, out = box.run("/elsewhere", ["true"])
+        box = sb.DockerSandbox(sb.parse_settings({"backend": "docker"},
+                                                 roots=[tempfile.mkdtemp()]), "Codex")
+        code, out = box.run(tempfile.mkdtemp(), ["true"])
         self.assertEqual(code, 1)
         self.assertIn("not mounted", out)
 
