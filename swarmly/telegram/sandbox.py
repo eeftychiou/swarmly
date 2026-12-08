@@ -513,6 +513,27 @@ class DockerSandbox:
         rc, out, err = self._docker(*cmd, timeout=timeout, env=source)
         return rc, out or err
 
+    def run(self, path: str, argv: Sequence[str], *, timeout: float = DOCKER_TIMEOUT,
+            env: Optional[Mapping[str, str]] = None) -> Tuple[int, str]:
+        """Run ``argv`` in ``path`` inside the container as the agent (blocking): the dev
+        environment setup (devenv.py), which must install where the agent's turns look,
+        with the agent's reach and the image's own PATH."""
+        source = dict(env) if env is not None else \
+            {k: v for k, v in os.environ.items() if k != "GH_TOKEN"}
+        try:
+            cwd = self.map_cwd(path)
+            self.ensure_sync()
+        except SandboxError as exc:
+            return 1, str(exc)
+        cmd = ["exec", "-w", cwd]
+        for name in self.env_names(source):
+            cmd += ["-e", name]
+        # coreutils' timeout inside, a little before the client's: killing `docker exec` alone
+        # would leave a pip or npm running in the container, racing the turn and the retry.
+        inner = ["/usr/bin/timeout", "-k", "10", str(max(1, int(timeout) - 15)), *argv]
+        rc, out, err = self._docker(*cmd, self.name, *inner, timeout=timeout, env=source)
+        return rc, "\n".join(part for part in (out, err) if part)
+
     def write_home_file(self, folder: str, name: str, text: str) -> str:
         """Write ``text`` to ``<home>/<folder>/<name>`` from the host and return the path the
         container sees it at. The home is the agent's to change, so a link it planted where

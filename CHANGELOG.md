@@ -8,6 +8,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- **A working dev environment in every topic folder** (`devenv:`, [docs/SANDBOX.md](docs/SANDBOX.md)).
+  A topic's worktree used to be a bare checkout, and the sandbox's Python has only the
+  standard library, so a bot asked to QA a PR could not run one test (`ModuleNotFoundError:
+  yaml`). Before the first turn in a folder the transport now creates `.venv` with the project
+  installed editable with all its extras (or `uv sync`, or `npm ci`), inside the container
+  when there is one, and tells the turn how to run it. `devenv.setup` takes `auto` (default),
+  `off` or your own command; `projects.<key>.setup` overrides it per project.
 - **A GitHub account for the swarm** ([docs/PROJECTS.md](docs/PROJECTS.md) §6): why the bots
   share one machine account rather than the owner's login or one account each, and the setup
   steps: invite it as a collaborator, a classic token with minimal scopes, `.env` and
@@ -19,6 +26,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **No more "finished the turn without a reply" noise.** The notice was posted whenever a
+  silent turn's message named the bot, so every peer "Thanks, noted", "Merged: #563" or report
+  back drew one (25 in one round). A peer's message now owes an answer only when an `ASSIGN:`
+  line hands this bot work; the owed table already chases everything else. An admin's message
+  still never ends in silence. A reply made only of machine lines (`MEMORY:`, `WAIT`, ...) no
+  longer counts as silence either.
 - **dsh bots can use `gh` with the swarm's token.** DeepSeek Harness strips every variable
   named `*TOKEN*` from its shell, so `GH_TOKEN` never reached `gh`, which fell back to the
   machine's own login or to none. The dsh adapter now also passes it as `SWARMLY_GH_AUTH`,
