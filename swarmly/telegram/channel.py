@@ -3896,7 +3896,12 @@ class AgentChannel:
                 self._peers_frozen[alias] = {"ref": inferred, "until": None,
                                              "ref_known": False}
             else:
-                return
+                # A saved non-security entry is not proof either: the ref-less pulse may be
+                # an older peer hiding a honeytoken stop, so fail closed (#568).
+                if current_ref in SECURITY_FREEZE_REFS or current.get("ref_known") is False:
+                    return
+                current["ref_known"] = False
+                self._peers_frozen[alias] = current
         elif known:
             self._peers_frozen.pop(alias, None)
             self._peer_back(alias)

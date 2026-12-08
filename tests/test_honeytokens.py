@@ -946,6 +946,27 @@ class TestASecurityStopNeedsTheTypedAdmin(_Tmp):
                          if "CONTROL bot.resume" in entry["text"]]
                 self.assertEqual(notes, [])
 
+    def test_a_ref_less_pulse_fails_closed_on_a_saved_pause(self):
+        channel = make_channel(self.config(), adapter=EchoAdapter("Hermes"))
+        channel._peers_frozen["Codex"] = {"ref": "pause", "until": None}
+        channel._freeze_from_pulse("Codex", NS(frozen=True, status={"state": "paused"}))
+        channel._test_sender.sent.clear()
+        answer = run(channel.handle_control_press(
+            cp.Press(user_id=ADMIN_ID, data="ctl:bot.resume:Codex", at=time.time())))
+        self.assertIn("cannot confirm", answer)
+        notes = [entry["text"] for entry in channel._test_sender.sent
+                 if "CONTROL bot.resume" in entry["text"]]
+        self.assertEqual(notes, [])
+        self.assertEqual(channel._peers_frozen["Codex"]["ref"], "pause")
+        self.assertIs(channel._peers_frozen["Codex"].get("ref_known"), False)
+
+    def test_a_ref_less_pulse_leaves_a_saved_security_ref_alone(self):
+        channel = make_channel(self.config(), adapter=EchoAdapter("Hermes"))
+        channel._peers_frozen["Codex"] = {"ref": "honeytoken", "until": None}
+        channel._freeze_from_pulse("Codex", NS(frozen=True, status={"state": "paused"}))
+        self.assertEqual(channel._peers_frozen["Codex"]["ref"], "honeytoken")
+        self.assertNotIn("ref_known", channel._peers_frozen["Codex"])
+
     def test_a_weaker_pulse_does_not_downgrade_a_security_ref(self):
         channel = make_channel(self.config(), adapter=EchoAdapter("Hermes"))
         channel._peers_frozen["Codex"] = {"ref": "honeytoken", "until": None}
