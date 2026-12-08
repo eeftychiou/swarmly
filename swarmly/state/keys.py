@@ -33,6 +33,7 @@ _TOPIC_AGENT = re.compile(r"^topic/(-?\d+)/agent/([A-Za-z0-9_.-]+)$")
 _AGENT = re.compile(r"^agent/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
 _PROBE = re.compile(r"^probe/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
 _PROJECT = re.compile(r"^project/([A-Za-z0-9_.-]+)$")
+_QUARANTINE = re.compile(r"^quarantine/([A-Za-z0-9_.-]+)$")
 
 #: What ``owner`` returns for a key the lease holder writes.
 HOLDER = "@lease-holder"
@@ -68,6 +69,17 @@ def project(key: str) -> str:
     return f"project/{str(key or '').strip()}"
 
 
+def quarantine(alias: str) -> str:
+    """The swarm-wide quarantine record for *alias* (any bot may write it; evidence-bound)."""
+    return f"quarantine/{norm(alias)}"
+
+
+def quarantined_alias(key: str) -> Optional[str]:
+    """Alias for a ``quarantine/<alias>`` store key, else None."""
+    found = _QUARANTINE.match(str(key or ""))
+    return found.group(1) if found else None
+
+
 def project_of(key: str) -> Optional[str]:
     """Project key for a ``project/<key>`` store key, else None."""
     found = _PROJECT.match(str(key or ""))
@@ -76,7 +88,7 @@ def project_of(key: str) -> Optional[str]:
 
 def owner(key: str) -> str:
     """``HOLDER``, ``ANYONE`` or the (lower-case) alias that alone may write ``key``."""
-    if key in (LEASE, GOVERNANCE_APPROVALS) or _PROJECT.match(key):
+    if key in (LEASE, GOVERNANCE_APPROVALS) or _PROJECT.match(key) or _QUARANTINE.match(key):
         return ANYONE
     if key == OWED or _TOPIC.match(key):
         return HOLDER

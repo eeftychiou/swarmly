@@ -171,6 +171,9 @@ class StateLink:
         #: message is seen there again (a closed topic can be reopened).
         self._closed: Set[int] = set()
         self.store: Optional[TelegramStore] = None
+        #: The store's quarantine records: alias -> record (#559). A local overlay (a DM-borne
+        #: hit) lives on the channel, not here.
+        self.quarantine: Dict[str, Dict[str, Any]] = {}
         self.error = ""
         self._last_beat = float("-inf")
         #: When this bot last rebuilt itself from the pin because a peer disagreed (#477).
@@ -209,6 +212,7 @@ class StateLink:
             self.error = ""
             self.sync_approvals(self.store)
             self.sync_projects(self.store)
+            self.refresh_quarantine()
             logger.info("state: ready at position %s, hash %s", self.store.log.last_pos,
                         self.store.state_hash())
         except Exception as exc:                       # noqa: BLE001 - shadow: never fatal
@@ -229,9 +233,41 @@ class StateLink:
             async def read() -> bytes:
                 buffer = await bot.download(document.file_id, destination=io.BytesIO())
                 return buffer.getvalue()
-        return self.store.ingest(message_id=int(event.message_id or 0), date=_date(raw),
+        took = self.store.ingest(message_id=int(event.message_id or 0), date=_date(raw),
                                  author=self.channel._alias_for(event),
                                  text=event.text or "", read_file=read)
+        self.refresh_quarantine()
+        return took
+
+    def refresh_quarantine(self) -> None:
+        """Rebuild the quarantine view from the store's ``quarantine/<alias>`` keys (#559)."""
+        store = self.store
+        if store is None:
+            return
+        try:
+            records: Dict[str, Dict[str, Any]] = {}
+            for key in store.keys("quarantine/"):
+                alias = K.quarantined_alias(key)
+                value = store.read(key)
+                if alias and isinstance(value, dict):
+                    records[alias.lower()] = dict(value)
+            self.quarantine = records
+        except Exception:                              # noqa: BLE001 - never kill a beat
+            logger.warning("state: could not read the quarantine records", exc_info=True)
+
+    async def write_quarantine(self, alias: str, record: Dict[str, Any]) -> bool:
+        """Write ``quarantine/<alias>``. False when the store is off or the write lost."""
+        store = self.store
+        if store is None or not store.ready:
+            return False
+        try:
+            result = await store.write(K.quarantine(alias), record)
+        except Exception:                              # noqa: BLE001 - the caller falls back
+            logger.warning("state: quarantine write failed", exc_info=True)
+            return False
+        if result.applied:
+            self.quarantine[str(alias).lower()] = dict(record)
+        return bool(result.applied)
 
     # -- the beat --------------------------------------------------------------------------
     #: How often a diverged bot may rebuild from the pin (#477): a beat is a minute apart, and
@@ -251,6 +287,7 @@ class StateLink:
         done = []
         try:
             await store.refresh()
+            self.refresh_quarantine()
             if self.sync_approvals(store):
                 done.append("approvals")
             if self.sync_projects(store):
