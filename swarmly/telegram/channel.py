@@ -3840,19 +3840,28 @@ class AgentChannel:
         still routes work away, and a bot that is no longer frozen gets work again."""
         frozen = bool(getattr(pulse, "frozen", False))
         known = alias in self._peers_frozen
-        if frozen and not known:
+        if frozen:
             status = pulse.status if isinstance(getattr(pulse, "status", None), dict) else {}
             ref = str(status.get("freeze_ref") or "").strip().lower()
-            known_ref = bool(ref)
-            if not ref:
+            current = self._peers_frozen.get(alias) or {}
+            current_ref = str(current.get("ref") or "").lower()
+            if ref:
+                # A newer pulse may correct a saved pause that hid a honeytoken stop, but a
+                # weaker ref never replaces a security one (and the same ref keeps its TTL).
+                if current_ref in SECURITY_FREEZE_REFS and ref not in SECURITY_FREEZE_REFS:
+                    return
+                if known and current_ref == ref and current.get("ref_known") is not False:
+                    return
+                self._peers_frozen[alias] = {"ref": ref, "until": None}
+            elif not known:
                 # An older peer's pulse has no ref: keep the display value, but remember
                 # that pause and a security stop cannot be told apart (#564 review B1).
-                ref = "quota" if status.get("state") == "frozen" else "pause"
-            entry: Dict[str, Any] = {"ref": ref, "until": None}
-            if not known_ref:
-                entry["ref_known"] = False
-            self._peers_frozen[alias] = entry
-        elif not frozen and known:
+                inferred = "quota" if status.get("state") == "frozen" else "pause"
+                self._peers_frozen[alias] = {"ref": inferred, "until": None,
+                                             "ref_known": False}
+            else:
+                return
+        elif known:
             self._peers_frozen.pop(alias, None)
             self._peer_back(alias)
         else:

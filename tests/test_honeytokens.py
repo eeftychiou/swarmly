@@ -918,6 +918,32 @@ class TestASecurityStopNeedsTheTypedAdmin(_Tmp):
                          if "CONTROL bot.resume" in entry["text"]]
                 self.assertEqual(notes, [])
 
+    def test_a_pulse_ref_updates_a_saved_peer_entry(self):
+        for saved in ({"ref": "pause", "until": None},
+                      {"ref": "pause", "until": None, "ref_known": False}):
+            with self.subTest(saved=saved):
+                channel = make_channel(self.config(), adapter=EchoAdapter("Hermes"))
+                channel._peers_frozen["Codex"] = dict(saved)
+                channel._freeze_from_pulse("Codex", NS(frozen=True, status={
+                    "state": "paused", "freeze_ref": "honeytoken"}))
+                self.assertEqual(channel._peers_frozen["Codex"]["ref"], "honeytoken")
+                self.assertNotIn("ref_known", channel._peers_frozen["Codex"])
+                channel._test_sender.sent.clear()
+                answer = run(channel.handle_control_press(
+                    cp.Press(user_id=ADMIN_ID, data="ctl:bot.resume:Codex", at=time.time())))
+                self.assertIn("honeytoken", answer)
+                notes = [entry["text"] for entry in channel._test_sender.sent
+                         if "CONTROL bot.resume" in entry["text"]]
+                self.assertEqual(notes, [])
+
+    def test_a_weaker_pulse_does_not_downgrade_a_security_ref(self):
+        channel = make_channel(self.config(), adapter=EchoAdapter("Hermes"))
+        channel._peers_frozen["Codex"] = {"ref": "honeytoken", "until": None}
+        for status in ({"state": "paused", "freeze_ref": "pause"},
+                       {"state": "paused"}):
+            channel._freeze_from_pulse("Codex", NS(frozen=True, status=status))
+            self.assertEqual(channel._peers_frozen["Codex"]["ref"], "honeytoken")
+
     def test_a_cross_bot_page_resume_does_not_claim_done(self):
         channel = make_channel(self.config(), adapter=EchoAdapter("Hermes"))
         channel._peers_frozen["Codex"] = {"ref": "honeytoken", "until": None}
