@@ -44,6 +44,7 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
+from swarmly.telegram.governance import DEFAULT_PROTECTED_PATHS
 from swarmly.telegram.sandbox import UNSANDBOXABLE_TYPES, SandboxSettings
 from swarmly.telegram.sandbox import parse_settings as parse_sandbox
 
@@ -198,7 +199,7 @@ def _parse_float(where: str, value: Any, default: float) -> float:
 KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
     "": ("agent", "peers", "adapter", "limits", "fallback", "bus", "projects", "github",
          "control", "web", "public_redactions", "swarm", "state", "security", "sandbox",
-         "owed"),
+         "owed", "governance"),
     "agent": ("name", "alias", "bot_token", "bot_token_env", "home_channel_id",
               "admin_user_id", "maintainer_username", "allowed_users", "git_name",
               "git_email", "role"),
@@ -212,6 +213,7 @@ KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
     "fallback": ("gitbus_root", "gitbus_ref", "gitbus_poll_minutes"),
     "projects": ("repo", "cwd", "topics", "worktrees", "reply_chars", "enabled"),
     "owed": ("adopt_max_age_hours", "unreachable_checks", "max_age_days", "max_lifetime_wakes"),
+    "governance": ("protected_paths",),
     "security": ("honeytokens", "honeytokens_file"),
     "sandbox": ("backend", "image", "home", "mounts", "env", "docker", "network", "memory",
                 "cpus", "pids_limit", "ports", "user"),
@@ -246,7 +248,7 @@ def unknown_keys(data: Dict[str, Any]) -> List[str]:
 
     report("", data, KNOWN_KEYS[""])
     for section in ("agent", "adapter", "bus", "fallback", "github", "swarm", "security",
-                    "sandbox", "owed"):
+                    "sandbox", "owed", "governance"):
         raw = data.get(section)
         if isinstance(raw, dict):
             report(section, raw, KNOWN_KEYS[section])
@@ -1217,6 +1219,16 @@ class SecuritySettings:
 
 
 @dataclass
+class GovernanceSettings:
+    """Paths requiring explicit admin ``/approve`` on a PR or push to main/master.
+
+    Config-only (AGENTS.md §6): bots cannot widen or clear it from a chat.
+    """
+
+    protected_paths: List[str] = field(default_factory=lambda: list(DEFAULT_PROTECTED_PATHS))
+
+
+@dataclass
 class AgentConfig:
     """The whole per-agent configuration."""
 
@@ -1241,6 +1253,8 @@ class AgentConfig:
     #: Config-only, like ``security``: a boundary a chat could switch off is no boundary.
     sandbox: SandboxSettings = field(default_factory=SandboxSettings)
     owed: OwedSettings = field(default_factory=OwedSettings)
+    #: Paths whose edits require admin approval before merging or pushing to main/master.
+    governance: GovernanceSettings = field(default_factory=GovernanceSettings)
     #: Issue #22: literal -> replacement, applied to everything that leaves the host (bus
     #: payloads and GitHub-facing text). Empty by default: nothing is redacted until the
     #: operator names what is sensitive on this machine.
@@ -1705,6 +1719,23 @@ class AgentConfig:
                 owed_coerced[key] = int(val) if isinstance(default, int) else float(val)
         owed = OwedSettings(**owed_coerced)
 
+        governance_raw = data.get("governance")
+        governance = GovernanceSettings()
+        if isinstance(governance_raw, dict):
+            if "protected_paths" in governance_raw and governance_raw["protected_paths"] is not None:
+                raw_paths = governance_raw["protected_paths"]
+                if not isinstance(raw_paths, list) or not all(
+                    isinstance(p, str) and p.strip() for p in raw_paths
+                ):
+                    raise ConfigError(
+                        "governance.protected_paths must be a list of path patterns"
+                    )
+                governance = GovernanceSettings(
+                    protected_paths=[p.strip() for p in raw_paths]
+                )
+        elif governance_raw is not None:
+            raise ConfigError("'governance' must be a mapping")
+
         unknown = unknown_keys(data)
         # Review P1-8: only numeric user ids authorise a person.
         unknown += [f"agent.allowed_users: {name!r} is a handle, ignored: list the person's "
@@ -1717,7 +1748,7 @@ class AgentConfig:
         return cls(identity=identity, peers=peers, peer_roles=peer_roles, adapter=adapter, limits=limits,
                    fallback=fallback, bus=bus, projects=projects_dict, github=github,
                    control=control, web=web, state=state, security=security, sandbox=sandbox,
-                   owed=owed,
+                   owed=owed, governance=governance,
                    public_redactions=public_redactions, swarm=swarm, source_path=source_path,
                    _bus_poll_minutes_explicit=bool(bus_poll_explicit),
                    unknown_keys=unknown)

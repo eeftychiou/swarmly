@@ -56,6 +56,7 @@ MENU_COMMANDS: Tuple[Tuple[str, str], ...] = (
     ("release", "Admin: release a held swarm"),
     ("cli", "Admin: run a native CLI command, no tokens"),
     ("topic", "Admin: these issues or PRs live in this topic"),
+    ("approve", "Admin: approve or revoke a PR head touching protected files"),
     ("cleanup", "Admin: tidy finished topics"),
     ("admit", "Admin: admit a bot to the swarm"),
     ("remove", "Admin: remove a bot from the swarm"),
@@ -79,6 +80,11 @@ _COMMAND_REPLY = re.compile(r"^(?:@\w+[\s:,]*)*(?:\[[^\]\n]{1,40}\]\s*)?"
                             # A listing, by its first line (a topic or a count line), never a
                             # peer's "Topic registry: I pushed the phase 4 fix" (#435).
                             r"|Topic registry(?: \(shadow\))?:\n(?:[^\s]|\s{4})"
+                            r"|Approved [A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+ head [0-9a-f]+"
+                            r"|Revoked approval for [A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+"
+                            r"|No approval was recorded for [A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+"
+                            r"|No admin approvals recorded\."
+                            r"|Admin approvals \(\d+\):"
                             r")")
 # The /model, /reasoning and /parallel answers lead with the bot's alias ("Codex runs gpt-x here ...").
 _SETTING_REPLY = re.compile(

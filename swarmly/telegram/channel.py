@@ -989,6 +989,8 @@ class AgentChannel:
         self.store_probe = StoreProbe(self)      # /storetest: the Telegram store's facts
         from swarmly.telegram.state_link import StateLink
         self.state_link = StateLink(self)        # the shared state store (shadow, phase 1)
+        from swarmly.telegram.governance import load_approvals
+        self._approvals: Dict[str, Dict[str, Any]] = load_approvals(self._approvals_path())
         from swarmly.telegram.roster import Roster
         self.roster = Roster(config, clock=lambda: self._clock())   # bots admitted at runtime
         from swarmly.telegram.membership import Membership
@@ -10891,6 +10893,16 @@ class AgentChannel:
                                    chat_id=event.chat_id, thread_id=event.thread_id,
                                    allow_when_frozen=True)
 
+        # /approve owner/repo#N <head-sha>: admin approval for protected-path edits.
+        approve_reply = await self._handle_approve(event)
+        if approve_reply == "":
+            return None
+        if approve_reply is not None:
+            self.stats.handled += 1
+            return await self.send(approve_reply, reply_to_message_id=event.message_id,
+                                   chat_id=event.chat_id, thread_id=event.thread_id,
+                                   allow_when_frozen=True, address_peers=False)
+
         # /hold before /pause: a message is only ever one command, so the order is not a
         # precedence, just where the hold's own reply is decided.
         hold_reply = self._handle_hold(event)
@@ -12025,6 +12037,11 @@ class AgentChannel:
         self.__dict__["_turn_lease_term"] = 0            # never carry a last turn's term
         adapter.acting_coordinator = await self._acting_coordinator()
         adapter.drift_path = str(self.drift.path or "")          # the guard reports here
+        if self.state_link.store is not None and self.state_link.store.ready:
+            self.state_link.sync_approvals(self.state_link.store)
+        ap_path = self._approvals_path()
+        adapter.approvals_path = str(ap_path) if ap_path is not None else ""
+        adapter.protected_paths = list(self.config.governance.protected_paths)
         self._remember_work_place(event.chat_id, event.thread_id)  # where peer-back goes
         adapter.lease_term = self._turn_term()
         turn = asyncio.ensure_future(adapter.respond(incoming))
@@ -12612,6 +12629,186 @@ class AgentChannel:
         what = "notices" if self._transport_only_on() else "replies"
         return (f"📌 {', '.join(refs)} live in this topic now: {what} about them are "
                 "posted here.") if speaks else ""
+
+    def _approvals_path(self) -> Optional[Path]:
+        from swarmly.telegram.governance import approvals_file
+        try:
+            return approvals_file(self.config)
+        except Exception:                                  # noqa: BLE001 - optional
+            return None
+
+    def _mirror_approvals(self, approvals: Dict[str, Dict[str, Any]]) -> bool:
+        from swarmly.telegram.governance import load_approvals, save_approvals
+        normalized = {str(k).lower(): dict(v) for k, v in approvals.items()}
+        changed = (self._approvals != normalized)
+        self._approvals = normalized
+        path = self._approvals_path()
+        if path is not None:
+            existing = load_approvals(path)
+            if changed or not path.exists() or existing != normalized:
+                save_approvals(path, normalized)
+                return True
+        return changed
+
+    async def _handle_approve(self, event: ChannelEvent) -> Optional[str]:
+        """``/approve owner/repo#N <head-sha>``, ``/approve list``, ``/approve revoke owner/repo#N``.
+
+        Admin-only for mutations; any bot that sees the admin's command records it in
+        ``governance/approvals`` and mirrors it to ``<state.dir>/approvals.json``.
+        """
+        if not self._commands_enabled():
+            return None
+        parsed = parse_command(event.text or "")
+        if not parsed or parsed[0] != "approve":
+            return None
+        _command, target = parsed
+        me = self.config.identity.name.lstrip("@").lower()
+        mine = bool(target) and target.lstrip("@").lower() == me
+        if target and not mine:
+            return ""
+        if event.author_is_bot:
+            return ""
+        if not self.config.is_member(event.author_id, event.author_username, False) \
+                and getattr(self.config.limits, "strangers", "ignore") == "ignore":
+            return ""
+        speaks = mine if target else (
+            self._answers_for_swarm()
+            or self._direct_chat(event)
+            or (not self.config.peers and not self._peer_handles_named(event.text or ""))
+        )
+        args = command_args(event.text or "")
+        from swarmly.state import keys as K
+        from swarmly.state.records import now_iso
+        from swarmly.telegram import governance as gov
+
+        store = self.state_link.store
+        if args and args[0].lower() == "list":
+            if not speaks:
+                return ""
+            if store is not None and store.ready:
+                raw = store.read(K.GOVERNANCE_APPROVALS)
+                if isinstance(raw, dict):
+                    approvals = gov.normalize_approvals(raw)
+                    self._mirror_approvals(approvals)
+                else:
+                    approvals = dict(self._approvals)
+            else:
+                path = self._approvals_path()
+                approvals = gov.load_approvals(path) if path is not None and path.exists() \
+                    else dict(self._approvals)
+            if not approvals:
+                return "No admin approvals recorded."
+            lines = [f"Admin approvals ({len(approvals)}):"]
+            for key in sorted(approvals):
+                entry = approvals[key]
+                sha = str(entry.get("head") or "")[:12]
+                when = str(entry.get("approved_at") or "")
+                suffix = f" ({when})" if when else ""
+                lines.append(f"- {key} head {sha}{suffix}")
+            return "\n".join(lines)
+
+        if not self.config.is_admin(event.author_id):
+            return "⛔ only the admin can approve or revoke protected changes" if speaks else ""
+        if not args:
+            return ("Usage: /approve owner/repo#N <head-sha> | /approve list | "
+                    "/approve revoke owner/repo#N") if speaks else ""
+
+        action = args[0].lower()
+        if action == "revoke":
+            if len(args) != 2:
+                return "Usage: /approve revoke owner/repo#N" if speaks else ""
+            pr_ref = gov.parse_pr_ref(args[1])
+            if pr_ref is None:
+                return "Usage: /approve revoke owner/repo#N" if speaks else ""
+            repo, num = pr_ref
+            key = gov.pr_key(repo, num)
+
+            def do_revoke(current: Dict[str, Dict[str, Any]]) -> Tuple[bool, Dict[str, Dict[str, Any]]]:
+                if key not in current:
+                    return False, current
+                nxt = dict(current)
+                nxt.pop(key, None)
+                return True, nxt
+
+            existed = await self._write_approval_change(do_revoke)
+            if not speaks:
+                return ""
+            return (f"Revoked approval for {repo}#{num}." if existed
+                    else f"No approval was recorded for {repo}#{num}.")
+
+        if len(args) != 2:
+            return ("Usage: /approve owner/repo#N <head-sha> | /approve list | "
+                    "/approve revoke owner/repo#N") if speaks else ""
+        pr_ref = gov.parse_pr_ref(args[0])
+        if pr_ref is None:
+            return ("Usage: /approve owner/repo#N <head-sha> | /approve list | "
+                    "/approve revoke owner/repo#N") if speaks else ""
+        sha = args[1].strip().lower()
+        if not gov.is_valid_sha(sha):
+            return "Invalid head SHA: pass 7 to 40 hex characters." if speaks else ""
+        repo, num = pr_ref
+        key = gov.pr_key(repo, num)
+        entry: Dict[str, Any] = {
+            "repo": repo,
+            "number": num,
+            "head": sha,
+            "approved_by": int(event.author_id) if event.author_id is not None else 0,
+            "approved_at": now_iso(),
+            "recorded_by": self.config.identity.alias,
+        }
+
+        def do_approve(current: Dict[str, Dict[str, Any]]) -> Tuple[bool, Dict[str, Dict[str, Any]]]:
+            existing = current.get(key)
+            if isinstance(existing, dict) and str(existing.get("head") or "").lower() == sha:
+                return False, current
+            nxt = dict(current)
+            nxt[key] = entry
+            return True, nxt
+
+        await self._write_approval_change(do_approve)
+        return f"Approved {repo}#{num} head {sha[:7]}." if speaks else ""
+
+    async def _write_approval_change(
+        self,
+        mutator: Callable[[Dict[str, Dict[str, Any]]], Tuple[bool, Dict[str, Dict[str, Any]]]],
+    ) -> bool:
+        """Apply *mutator* to ``governance/approvals`` in the store and mirror to disk."""
+        from swarmly.state import keys as K
+        from swarmly.telegram import governance as gov
+
+        store = self.state_link.store
+        if store is not None and store.ready:
+            changed_any = False
+            for _ in range(3):
+                await store.refresh()
+                raw = store.read(K.GOVERNANCE_APPROVALS)
+                current = gov.normalize_approvals(raw) if isinstance(raw, dict) \
+                    else dict(self._approvals)
+                changed, updated = mutator(current)
+                changed_any = changed_any or changed
+                if not changed:
+                    self._mirror_approvals(updated)
+                    return changed_any
+                result = await store.write(K.GOVERNANCE_APPROVALS, {"approvals": updated})
+                if result.applied:
+                    self._mirror_approvals(updated)
+                    return True
+            # CAS raced 3 times; refresh once more to mirror truth.
+            await store.refresh()
+            raw = store.read(K.GOVERNANCE_APPROVALS)
+            if isinstance(raw, dict):
+                self._mirror_approvals(gov.normalize_approvals(raw))
+            else:
+                _, updated = mutator(dict(self._approvals))
+                self._mirror_approvals(updated)
+            return changed_any
+
+        path = self._approvals_path()
+        current = gov.load_approvals(path) if path is not None and path.exists() \
+            else dict(self._approvals)
+        changed, updated = mutator(current)
+        self._mirror_approvals(updated)
+        return changed
 
     def _pin_linked_item(self, event: ChannelEvent) -> List[str]:
         """The admin's ``/link #N`` (as work) says what ``/topic #N`` says: the item lives in

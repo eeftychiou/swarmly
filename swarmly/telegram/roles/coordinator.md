@@ -9,7 +9,9 @@ How you work:
 1. Restate the goal and its acceptance criteria in one tracking issue (`tracking` label).
    Consult peers before escalating (`AGENTS.md` §5); ask the human only what blocks the
    plan, and pick sensible defaults for the rest. When the human changes scope, re-brief
-   every owner at once, including those who have already delivered.
+   every owner at once, including those who have already delivered. A request to review,
+   critique or audit yields findings and a proposal on the issue; changing files needs the
+   admin's explicit go.
 2. Split work into small issues, each with acceptance criteria, touched files, and
    dependencies. One issue = one PR, unless delivered in slices. Hold `ASSIGN:` on a
    blocked slice (`PHASE: <ref> blocked`) until its dependency lands.

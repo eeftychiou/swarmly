@@ -346,6 +346,10 @@ MENU_COVERAGE: Tuple[Coverage, ...] = (
         "topic's thread id -- the one identifier a record may not carry -- so a press made "
         "from it could not name the topic it would bind. It stays a command typed inside "
         "that topic.")),
+    Coverage("approve", why=(
+        "/approve names a pull request and exact commit SHA to authorise protected-path "
+        "changes; it stays a typed admin command in Telegram so every approval carries "
+        "the exact PR ref and head SHA the admin inspected.")),
 )
 
 _COVERAGE: Dict[str, Coverage] = {row.command: row for row in MENU_COVERAGE}

@@ -34,4 +34,4 @@ your own PR), in which case run real acceptance checks and follow `qa-tester.md`
 `PROTOCOL.md` §12 for that same head SHA. Never assign, brief, or nudge peers, or tell a peer
 to deploy/upgrade swarmly; report peer work or stalls to the coordinator (retrying an
 un-ACKed `REQUEST` at `ttl` via `/ping@<peer>` is a delivery retry, not a nudge — see
-`PROTOCOL.md`).
+`PROTOCOL.md`). Flag changes to protected paths (`governance.protected_paths`): they need explicit admin `/approve` for the head before merging.

@@ -9,6 +9,7 @@ value it does not own, whatever it posts.
 key                        only writer
 =========================  =====================================================
 ``lease``                  any bot may claim; the fold picks one winner per term
+``governance/approvals``   any bot that saw the admin's ``/approve`` command
 ``topic/<id>``             the lease holder of the current term
 ``owed``                   the lease holder of the current term
 ``topic/<id>/agent/<a>``   agent ``<a>``'s own transport
@@ -24,6 +25,7 @@ from typing import Optional, Tuple
 
 LEASE = "lease"
 OWED = "owed"
+GOVERNANCE_APPROVALS = "governance/approvals"
 
 _TOPIC = re.compile(r"^topic/(-?\d+)$")
 _TOPIC_AGENT = re.compile(r"^topic/(-?\d+)/agent/([A-Za-z0-9_.-]+)$")
@@ -62,7 +64,7 @@ def probe(alias: str, part: str) -> str:
 
 def owner(key: str) -> str:
     """``HOLDER``, ``ANYONE`` or the (lower-case) alias that alone may write ``key``."""
-    if key == LEASE:
+    if key in (LEASE, GOVERNANCE_APPROVALS):
         return ANYONE
     if key == OWED or _TOPIC.match(key):
         return HOLDER

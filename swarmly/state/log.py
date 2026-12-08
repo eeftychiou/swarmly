@@ -233,6 +233,8 @@ class StateLog:
         if op.key == K.LEASE:
             return self._lease_refusal(op, lease)
         who = K.owner(op.key)
+        if who == K.ANYONE:
+            return None
         if who == K.HOLDER:
             holder = lease.held_by(op.at)
             if holder is None or K.norm(holder) != op.writer:

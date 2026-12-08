@@ -207,6 +207,7 @@ class StateLink:
         try:
             await self.store.start()
             self.error = ""
+            self.sync_approvals(self.store)
             logger.info("state: ready at position %s, hash %s", self.store.log.last_pos,
                         self.store.state_hash())
         except Exception as exc:                       # noqa: BLE001 - shadow: never fatal
@@ -249,6 +250,8 @@ class StateLink:
         done = []
         try:
             await store.refresh()
+            if self.sync_approvals(store):
+                done.append("approvals")
             holder_beat = False
             if self.lease_mode == "store" and store.holds_lease():
                 holder_beat = True                      # check_lease renews the lease itself
@@ -297,6 +300,7 @@ class StateLink:
                 healed = await self._resync_if_diverged(store, moment)
                 if healed:
                     done.append(healed)
+                    self.sync_approvals(store)
             # The table itself: published every heartbeat, as gitbus pushed each row at once
             # -- a debt must not wait out the state cadence to be seen.
             await self._owed_beat(store, moment, done)
@@ -876,6 +880,21 @@ class StateLink:
         if store is None or not store.ready:
             return
         await store.write(K.agent(store.alias, "dashboard"), {"message_id": int(message_id)})
+
+    # -- governance approvals (protected paths) ----------------------------------------
+    def sync_approvals(self, store: Any) -> bool:
+        """Mirror ``governance/approvals`` from the store to ``<state.dir>/approvals.json``."""
+        if store is None or not store.ready:
+            return False
+        raw = store.read(K.GOVERNANCE_APPROVALS)
+        if not isinstance(raw, dict):
+            return False
+        from swarmly.telegram.governance import normalize_approvals
+        cleaned = normalize_approvals(raw)
+        mirror = getattr(self.channel, "_mirror_approvals", None)
+        if callable(mirror):
+            return bool(mirror(cleaned))
+        return False
 
     # -- agent stats and drift (phase 8) -------------------------------------------------------
     def agent_stats(self) -> dict:
