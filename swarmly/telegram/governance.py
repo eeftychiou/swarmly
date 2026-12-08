@@ -140,14 +140,16 @@ def pr_key(repo: str, number: int) -> str:
 
 
 def approvals_file(config: Any) -> Optional[Path]:
-    """``<state_dir>/approvals.json`` when *config* has a configured state home, else None."""
+    """``<state_dir>/approvals-<alias>.json`` when *config* has a configured state home, else None."""
     explicit_dir = getattr(getattr(config, "state", None), "dir", None)
     bus_repo = getattr(getattr(config, "bus", None), "repo", None) \
         or getattr(getattr(config, "fallback", None), "gitbus_root", None)
     if getattr(config, "source_path", None) is None and not explicit_dir and not bus_repo:
         return None
     from swarmly.telegram.poll import state_dir
-    return state_dir(config) / "approvals.json"
+    raw_alias = str(getattr(getattr(config, "identity", None), "alias", "") or "")
+    alias = re.sub(r"[^a-z0-9_.-]+", "_", raw_alias.lower()).strip("._") or "agent"
+    return state_dir(config) / f"approvals-{alias}.json"
 
 
 def normalize_approvals(raw: Any) -> Dict[str, Dict[str, Any]]:

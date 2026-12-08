@@ -47,6 +47,9 @@ _DONE_OK = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 #: The signature line a verdict ends with: ``— Reasonix``, ``-- Codex (reviewer)``.
 _SIGNATURE = re.compile(r"(?m)^\s*(?:—|–|--)\s*([A-Za-z][\w.-]*)")
 
+#: gh options before the subcommand that take a separate value.
+_GH_GLOBAL_VALUE_OPTIONS = ("--hostname", "--config-dir", "-c")
+
 #: gh pr merge's options that take a separate value, so their value is not read as the PR.
 _VALUE_OPTIONS = ("--match-head-commit", "-t", "--subject", "-b", "--body", "-F",
                   "--body-file", "-A", "--author-email")
@@ -231,7 +234,7 @@ def pr_target(args: Sequence[str]) -> Optional[Dict[str, Any]]:
             repo_args = [word, args[i + 1]]
             i += 2
             continue
-        if word in _VALUE_OPTIONS and i + 1 < len(args):
+        if (word in _VALUE_OPTIONS or word in _GH_GLOBAL_VALUE_OPTIONS) and i + 1 < len(args):
             i += 2                                         # an option's value, not the PR
             continue
         if word.startswith("--repo="):

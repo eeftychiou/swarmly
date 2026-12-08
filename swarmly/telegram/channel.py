@@ -9075,6 +9075,7 @@ class AgentChannel:
         probe = getattr(client, "ref_state_or_404", None)
         raw = probe(repo, number) if callable(probe) else client.ref_state(repo, number)
         if raw == "404":
+            cache[(repo, number)] = (time.time(), "404")
             return "404"
         state = _ref_state(raw)
         if state is not None:
@@ -9457,14 +9458,20 @@ class AgentChannel:
             except Exception:                      # noqa: BLE001 - best effort
                 logger.warning("owed wake: could not save exhausted flags", exc_info=True)
         coordinator: Optional[bool] = None
+        adopted_by_id: Dict[str, bool] = {}
 
         def adopt(row: Any) -> bool:
             nonlocal coordinator
+            cached = adopted_by_id.get(row.id)
+            if cached is not None:
+                return cached
             if coordinator is None:
                 coordinator = bool(self.is_coordinator(now=moment))
-            return self._may_adopt_coordinator_row(
+            allowed = self._may_adopt_coordinator_row(
                 Wake(row=row.id, debtor=row.debtor, topic=row.topic, text=""),
                 now=moment, coordinator=coordinator, created_at=row.created_at, row=row)
+            adopted_by_id[row.id] = allowed
+            return allowed
 
         pending = set(getattr(self, "_adopt_pending", set()) or ())
         adopt_now = bool(pending)
@@ -9492,13 +9499,17 @@ class AgentChannel:
                     continue
                 escalated_wakes.append(wake)
                 continue
-            if (str(wake.debtor or "").strip().lower() != me and
-                  not self._may_adopt_coordinator_row(
-                      wake, now=moment, coordinator=coordinator,
-                      created_at=getattr(by_id.get(wake.row), "created_at", None),
-                      row=by_id.get(wake.row))):
-                done.append(f"{wake.row}: held: owed by {wake.debtor}, not me")
-                continue
+            if str(wake.debtor or "").strip().lower() != me:
+                allowed = adopted_by_id.get(wake.row)
+                if allowed is None:
+                    row_obj = by_id.get(wake.row)
+                    allowed = self._may_adopt_coordinator_row(
+                        wake, now=moment, coordinator=coordinator,
+                        created_at=getattr(row_obj, "created_at", None),
+                        row=row_obj)
+                if not allowed:
+                    done.append(f"{wake.row}: held: owed by {wake.debtor}, not me")
+                    continue
             if turned >= MAX_WAKES_PER_TICK:
                 if wake.adopted:
                     deferred.add(wake.row)
@@ -12836,6 +12847,8 @@ class AgentChannel:
             existed = await self._write_approval_change(do_revoke)
             if not speaks:
                 return ""
+            if existed is None:
+                return f"State store conflict revoking approval for {repo}#{num}; try again."
             return (f"Revoked approval for {repo}#{num}." if existed
                     else f"No approval was recorded for {repo}#{num}.")
 
@@ -12868,14 +12881,22 @@ class AgentChannel:
             nxt[key] = entry
             return True, nxt
 
-        await self._write_approval_change(do_approve)
-        return f"Approved {repo}#{num} head {sha[:7]}." if speaks else ""
+        ok = await self._write_approval_change(do_approve)
+        if not speaks:
+            return ""
+        if ok is None:
+            return f"State store conflict recording approval for {repo}#{num}; try again."
+        return f"Approved {repo}#{num} head {sha[:7]}."
 
     async def _write_approval_change(
         self,
         mutator: Callable[[Dict[str, Dict[str, Any]]], Tuple[bool, Dict[str, Dict[str, Any]]]],
-    ) -> bool:
-        """Apply *mutator* to ``governance/approvals`` in the store and mirror to disk."""
+    ) -> Optional[bool]:
+        """Apply *mutator* to ``governance/approvals`` in the store and mirror to disk.
+
+        Returns ``True`` if a change applied, ``False`` if nothing needed changing, or
+        ``None`` if all CAS attempts conflicted without applying.
+        """
         from swarmly.state import keys as K
         from swarmly.telegram import governance as gov
 
@@ -12891,20 +12912,14 @@ class AgentChannel:
                 changed_any = changed_any or changed
                 if not changed:
                     self._mirror_approvals(updated)
-                    return changed_any
+                    return True if changed_any else False
                 result = await store.write(K.GOVERNANCE_APPROVALS, {"approvals": updated})
                 if result.applied:
                     self._mirror_approvals(updated)
                     return True
-            # CAS raced 3 times; refresh once more to mirror truth.
+            # CAS raced 3 times; refresh store state without writing unpersisted changes locally.
             await store.refresh()
-            raw = store.read(K.GOVERNANCE_APPROVALS)
-            if isinstance(raw, dict):
-                self._mirror_approvals(gov.normalize_approvals(raw))
-            else:
-                _, updated = mutator(dict(self._approvals))
-                self._mirror_approvals(updated)
-            return changed_any
+            return None
 
         path = self._approvals_path()
         current = gov.load_approvals(path) if path is not None and path.exists() \

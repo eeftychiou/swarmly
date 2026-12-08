@@ -1067,6 +1067,66 @@ def default_project_cwd(root: Optional[str], key: str, alias: str) -> str:
     return str(Path(root).expanduser() / f"{key}-{slug}")
 
 
+_ORIGIN_REPO = re.compile(r"github\.com[:/]+([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$")
+
+
+def checkout_repo(path: Optional[str]) -> str:
+    """``owner/name`` of the GitHub ``origin`` of the checkout at *path*, or "" (lower case).
+
+    Reads ``.git/config`` directly (a worktree's ``.git`` file is followed to its common
+    dir), so it needs no git binary and never runs anything in the folder."""
+    if not path:
+        return ""
+    try:
+        git = Path(path).expanduser() / ".git"
+        if git.is_file():
+            text = git.read_text(encoding="utf-8", errors="replace").strip()
+            if not text.startswith("gitdir:"):
+                return ""
+            gitdir = Path(text.split(":", 1)[1].strip())
+            if not gitdir.is_absolute():
+                gitdir = (git.parent / gitdir).resolve()
+            common = gitdir / "commondir"
+            if common.is_file():
+                gitdir = (gitdir / common.read_text(encoding="utf-8").strip()).resolve()
+            git = gitdir
+        config_text = (git / "config").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    section = ""
+    for raw in config_text.splitlines():
+        line = raw.strip()
+        if line.startswith("["):
+            section = line.lower().replace(" ", "")
+            continue
+        if section == '[remote"origin"]' and line.lower().startswith("url"):
+            url = line.split("=", 1)[1].strip() if "=" in line else ""
+            found = _ORIGIN_REPO.search(url)
+            return found.group(1).lower() if found else ""
+    return ""
+
+
+def project_cwd_for(config: Any, key: str, repo: str) -> str:
+    """Where this bot keeps project *key* when config.yaml names no ``projects.<key>.cwd``.
+
+    The bot's own ``adapter.cwd`` when that checkout is already *repo* (no second clone of
+    the repo the bot works in); else ``<workspace.root>/<key>-<alias>``; and with no
+    ``workspace.root``, the folder that holds ``adapter.cwd`` stands in for it on a bot that
+    is not sandboxed, so a project added with ``/project add`` needs no config edit there
+    (admin, 8 Dec)."""
+    adapter_cwd = str(getattr(getattr(config, "adapter", None), "cwd", None) or "").strip()
+    alias = str(getattr(getattr(config, "identity", None), "alias", "") or "")
+    if adapter_cwd and repo and checkout_repo(adapter_cwd) == str(repo).strip().lower():
+        return adapter_cwd
+    root = getattr(getattr(config, "workspace", None), "root", None)
+    sandboxed = bool(getattr(getattr(config, "sandbox", None), "enabled", False))
+    if not root and adapter_cwd and not sandboxed:
+        # A container mounts only its configured roots, so a sandboxed bot never gets the
+        # parent folder (it holds the other bots' checkouts): it needs workspace.root.
+        root = str(Path(adapter_cwd).expanduser().parent)
+    return default_project_cwd(root, key, alias)
+
+
 @dataclass
 class ProjectSettings:
     key: str
@@ -1902,7 +1962,7 @@ class AgentConfig:
             elif not _REPO_RE.fullmatch(proj.repo):
                 problems.append(f"projects.{pkey}.repo must match 'owner/name' (got {proj.repo!r})")
             if not proj.cwd:
-                if not self.workspace.root:
+                if not project_cwd_for(self, pkey, proj.repo):
                     problems.append(f"projects.{pkey}.cwd is required")
             else:
                 p_cwd = Path(proj.cwd).expanduser()

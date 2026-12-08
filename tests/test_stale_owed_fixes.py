@@ -544,6 +544,65 @@ class TestOwedSettingsConfigAndControls(unittest.TestCase):
         self.assertEqual(snap.max_lifetime_wakes, 2)
 
 
+class TestOwedStatusCacheAndAdoptionCalls(unittest.TestCase):
+    """Finding 6: cache 404 in _ref_state_cache and do not call _may_adopt_coordinator_row twice."""
+
+    def test_owed_item_status_caches_404_in_ref_state_cache(self):
+        channel, _store = make_owed_channel(
+            projects={"showcase": {"repo": SHOWCASE, "cwd": ".", "topics": [5122]}},
+            github={"login": "efty-swarm-bot"},
+        )
+        self.addCleanup(channel._test_temps[0].cleanup)
+        self.addCleanup(channel._test_temps[1].cleanup)
+        client = mock.Mock()
+        client.ref_state_or_404.return_value = "404"
+        channel._github_client = lambda: client
+
+        self.assertEqual(channel._owed_item_status(SHOWCASE, "#10"), "404")
+        self.assertEqual(channel._owed_item_status(SHOWCASE, "#10"), "404")
+        self.assertFalse(channel._owed_item_is_open(SHOWCASE, "#10"))
+        self.assertEqual(client.ref_state_or_404.call_count, 1)
+
+    def test_owed_wake_tick_calls_may_adopt_at_most_once_per_row(self):
+        channel, store = make_owed_channel(
+            projects={"showcase": {"repo": SHOWCASE, "cwd": ".", "topics": [5122]}},
+            github={"login": "efty-swarm-bot"},
+            states={"#10": "open"},
+        )
+        self.addCleanup(channel._test_temps[0].cleanup)
+        self.addCleanup(channel._test_temps[1].cleanup)
+        channel._former_coordinator = "Codex"
+        channel._former_at = NOW
+        channel._adopt_pending = {"*"}
+        channel.owed_bots = lambda: ["Hermes", "Codex", "Reasonix"]
+        token = channel.topics.context(GROUP, 5122)
+
+        adoptable = ow.Row(
+            kind="merge", item="#10", head="9027efb", debtor="Codex",
+            owes="a merge of #10", topic=token,
+            created_at=NOW - 3600, updated_at=NOW - 3600,
+        )
+        other_bot = ow.Row(
+            kind="verdict", item="#11", head="abc1234", debtor="Reasonix",
+            owes="a verdict on #11", topic=token, observed="green", woken="",
+            created_at=NOW - 3600, updated_at=NOW - 3600,
+        )
+        store.save_all([adoptable, other_bot])
+
+        calls = []
+        orig = channel._may_adopt_coordinator_row
+
+        def spy(wake, **kwargs):
+            calls.append(wake.row)
+            return orig(wake, **kwargs)
+
+        channel._may_adopt_coordinator_row = spy
+        channel.owed_wake_tick(now=NOW)
+
+        self.assertEqual(calls.count(adoptable.id), 1, calls)
+        self.assertEqual(calls.count(other_bot.id), 1, calls)
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
 
