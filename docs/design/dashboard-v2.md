@@ -1,7 +1,8 @@
-# Dashboard v2: projects, turns and costs, desktop access (design, rev 2, 8 Dec)
+# Dashboard v2: projects, turns and costs, desktop access (design, rev 3, 8 Dec)
 
-Status: **draft for the admin's review**. Nothing here is built yet. Rev 2 folds in the admin's
-answers to rev 1's decisions D1 to D6 and splits the plan into phases with exit gates (§12).
+Status: **draft for the admin's review**. Nothing here is built yet. Rev 2 folded in the admin's
+answers to D1 to D6 and split the plan into phases (§12). Rev 3 answers Q1 to Q4: desk on CT100,
+same-host quarantine on, multi-role bots with any member able to coordinate, fees split by tokens.
 
 Builds on the Hydrogen design review of the v0.16 dashboard (lease coupling, Options A to D),
 the swarm-managed projects merged in #551/#552
@@ -88,9 +89,10 @@ depends on which bot happens to serve, because Telegram signs `initData` with on
   config), not by anything it writes (§4).
 - **Runs as a service** with automatic restart: a Windows scheduled task or NSSM service, a
   systemd unit on Linux. `swarmly-telegram desk install` writes the unit.
-- **Placement:** on the host with the fewest agents, **under its own OS user**, so an agent that
-  escapes its sandbox as the bots' user cannot read the desk's token. Tailscale Funnel points at
-  it wherever it runs.
+- **Placement (Q1, decided):** on **CT100**, the always-on Linux host, in **its own container**
+  (or at least its own OS user), so an agent that escapes its sandbox as a bot's user cannot read
+  the desk's token. Tailscale Funnel on CT100 points at it, so the public host moves from the
+  Windows PC to CT100. The Windows PC can then be off without the page going down.
 - **Health:** the desk posts its own pulse; workers show "desk: down since …" on the pinned card
   when it stops, so the admin learns it from Telegram.
 
@@ -153,9 +155,11 @@ host was compromised may not. So the stop becomes swarm-wide:
   CONTROL notes, its STATE writes, its lease claims, its ASSIGN lines and its PR verdicts. Its
   owed rows are reassigned by the coordinator.
 - The pinned card and the page show it in red, with the reason and the time.
-- **Same-host caution:** an agent that escaped on a host can read every bot token on that host.
-  `security.quarantine_host: true` (config-only) quarantines every bot whose pulse names the same
-  host. Off by default; recommended on.
+- **Same-host quarantine (Q2, decided: on).** An agent that escaped its sandbox on a machine can
+  read every bot token on that machine and post as any of those bots. So when one bot trips, every
+  bot on the **same machine** is quarantined too (each pulse carries a hashed host fingerprint).
+  `security.quarantine_host` (config-only) defaults to `true`; the cost is that one trip on the
+  Windows PC stops all four bots there until the admin releases them.
 
 ### 4.4 Lifting a quarantine
 
@@ -184,11 +188,11 @@ updated_at}` (#551). Extend it:
   "topics": [312, 315],
   "worktrees": false,
   "reply_chars": null,
-  "members": {
-    "Claudebot": {"role": "coordinator"},
-    "Codex":     {"role": "developer"},
-    "Hydrogen":  {"role": "reviewer"},
-    "Reasonix":  {"role": "developer", "backup_coordinator": true}
+  "members": {                            // order = coordinator succession (§6.2)
+    "Claudebot": {"roles": ["coordinator", "reviewer"]},
+    "Hydrogen":  {"roles": ["architect", "security-reviewer"]},
+    "Codex":     {"roles": ["developer"]},
+    "Reasonix":  {"roles": ["developer", "qa-tester"]}
   },
   "updated_by": "SwarmDesk", "updated_at": 1765200000
 }
@@ -197,8 +201,9 @@ updated_at}` (#551). Extend it:
 - **Compatibility.** A record with `enabled` but no `state` reads as active or paused. Writers
   write both for one release.
 - **Key.** From the repo name, lower-case `[a-z0-9-]`, unique; the admin may override it.
-- **Members:** alias → `{role, backup_coordinator?}`. A role is any role `config.role()` can load.
-  Exactly one member may be `coordinator`; at most one may be `backup_coordinator`.
+- **Members:** alias → `{roles: [...]}`, one or more roles per bot (§6.1). Exactly one member holds
+  `coordinator`. A combination the compatibility table forbids is refused when assigned. Member
+  order is the coordinator succession.
 
 ### 5.2 States
 
@@ -220,34 +225,84 @@ updated_at}` (#551). Extend it:
 
 Existing `/project list|add|bind|unbind|enable|disable|remove|import` stay. Added: `/project add
 <github-url|owner/repo> [key] [here]` (accepts `https://github.com/o/r`, `.git`, `git@github.com:o/r.git`,
-`o/r`), `/project pause|resume|archive <key>`, `/project assign <key> <bot> <role> [backup]`,
-`/project unassign <key> <bot>`. Admin only, any topic. Adding checks the swarm's GitHub token can
+`o/r`), `/project pause|resume|archive <key>`, `/project assign <key> <bot> <role>[,<role>...]`,
+`/project unassign <key> <bot>`, `/project order <key> <bot> <bot> ...` (succession). Admin only, any topic. Adding checks the swarm's GitHub token can
 read the repo (a 404 names the account that needs access) and that key and repo are new.
 
 ---
 
-## 6. Per-project coordination (D3, D5)
+## 6. Roles and per-project coordination (D3, D5, Q3)
 
-### 6.1 One coordinator per project, with its own context
+### 6.1 Roles: one bot, several compatible roles
+
+The role set follows Claude Code's own agent design: a read-only explorer (**Explore** →
+`researcher`), a read-only planner (**Plan** → `architect`), a builder with full tools
+(**general-purpose** → `developer`), and read-only checkers (the **code-reviewer** example and the
+`/code-review` and `/security-review` commands → `reviewer`, `security-reviewer`). Each role has one
+responsibility, a definition of done, and tool limits that match it (checkers never push).
+
+| Role | Exists? | What it does | Must not |
+|---|---|---|---|
+| `coordinator` | yes | dispatches, keeps status, merges when the gate passes | write product code |
+| `architect` | **new** | turns a goal into a design doc and a phased plan with slices, before any code (the process this document follows) | write product code; start a phase without the admin's go |
+| `developer` | yes | implements a slice as a tested PR | merge; review or QA its own PR |
+| `reviewer` | yes | correctness review, one pass, `Verdict:` | push to the PR branch |
+| `security-reviewer` | **new** | threat-models designs and reviews PRs for security (auth, secrets, sandbox, injection, supply chain), `Security: pass/block` | push to the PR branch; waive its own block |
+| `qa-tester` | yes | tests acceptance criteria end to end, `QA:` | fix product code under test |
+| `researcher` | yes | time-boxed answers from primary sources | change code |
+
+Considered and not added: a separate *debugger* (a developer's job on its own PR), a *docs writer*
+(each slice updates its docs), a *release manager* (the admin deploys, AGENTS.md §2).
+
+**Which roles one bot may hold together** (in one project):
+
+| | coordinator | architect | developer | reviewer | security-reviewer | qa-tester | researcher |
+|---|---|---|---|---|---|---|---|
+| **coordinator** | – | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ |
+| **architect** | ✓ | – | ✓ | ✓ | ✓ | ✓ | ✓ |
+| **developer** | ✗ | ✓ | – | ✓* | ✓* | ✓* | ✓ |
+| **reviewer** | ✓ | ✓ | ✓* | – | ✓ | ✓* | ✓ |
+| **security-reviewer** | ✓ | ✓ | ✓* | ✓ | – | ✓ | ✓ |
+
+(The table is symmetric: `qa-tester` and `researcher` rows mirror their columns.)
+
+✗ coordinator + developer: the coordinator merges, so it would merge its own code, and it would
+assign work to itself. ✓\* allowed as standing roles, but never on the same PR (below).
+
+**Per-PR separation, enforced by the merge gate, not by trust.** For every PR: the author, the
+reviewer who gives `Verdict: merge`, the QA who gives `QA: pass`, and the security reviewer who gives
+`Security: pass` (when one is required) must be **different bots**, and the merger must not be the
+author. `merge_gate.evaluate()` checks the signatures and refuses otherwise. A bot acting as
+coordinator after a failover inherits this rule, so a developer that becomes acting coordinator can
+never merge its own PR. (The swarm shares one GitHub account, so the gate reads the `— <alias>`
+signature and cross-checks it against the Telegram line that announced the verdict, whose sender id
+Telegram sets.)
+
+**When a security review is required:** a PR touching `governance.protected_paths`, auth, the
+guard, the sandbox, honeytokens, `webui.py`/`desk/`, or anything that handles tokens. The list is
+config (`security.review_paths`), with that default.
+
+### 6.2 One coordinator per project, with its own context
 
 - **Project lease.** `lease/<key>` in the store, same mechanics as today's swarm lease (term, TTL,
-  renew on beat), but only members may hold it: the `coordinator` member normally, the
-  `backup_coordinator` when the coordinator is down, paused, frozen or quarantined past the TTL.
-  With neither available the project's work waits, and the pinned card and page say "project X has
-  no coordinator". The swarm coordinator does **not** step into a project it is not a member of.
-- **The swarm lease stays** for swarm-wide duties only: the pinned card, General, store
-  compaction, cross-project notices. It no longer dispatches project work.
-- **Context.** The project coordinator's sessions are per topic, as today. In addition the
-  transport prepends a short **project brief** to its turns in the project's topics, built in code
-  from the store: repo, state, members and roles, open tracking issues and owed rows for the
-  project. Capped at 1,500 characters, refreshed only when it changes (session-cached), so it costs
-  a few hundred tokens once per session, not per turn. Project memory (`lessons`) is kept per
-  project, not per bot.
-- **Hand-over.** When the lease moves to the backup, the transport posts the brief plus the last
-  round state into the topic so the backup starts with the same context.
+  renew on beat), held only by members.
+- **Any member can coordinate (Q3).** Normally the member with the `coordinator` role holds it.
+  When that bot is down, paused, frozen or quarantined past the TTL, the **next member in the
+  project's order** that is up takes the lease as *acting coordinator*, whatever its other roles.
+  The per-PR rule (§6.1) keeps that safe. When the coordinator returns, the lease hands back at the
+  next round boundary (no mid-round swap).
+- **The swarm lease stays** for swarm-wide duties only: the pinned card, General, store compaction,
+  cross-project notices. It does not dispatch project work.
+- **Context.** The project coordinator's sessions are per topic, as today. The transport also
+  prepends a short **project brief** to coordinator turns in the project's topics, built in code from
+  the store: repo, state, members and roles, open tracking issues and owed rows. Capped at 1,500
+  characters and sent once per session (and again only when it changes), so it costs a few hundred
+  tokens per session, not per turn. Project memory (`lessons`) is kept per project.
+- **Hand-over.** When the lease moves, the transport posts the brief plus the last round state into
+  the topic, so the acting coordinator starts with the same context.
 - Routing's `Facts.coordinator` becomes the **project** lease holder for a project's topics.
 
-### 6.2 Non-members ignore a project, in the transport (D5, confirmed)
+### 6.3 Non-members ignore a project, in the transport (D5, confirmed)
 
 Checked in code: routing is already a pure transport decision taken before any adapter runs
 (`swarmly/telegram/routing.py`, `decide(facts, message)`), and the paused-project check already
@@ -339,8 +394,10 @@ prices:                         # per adapter + model; history kept, never overw
   prices) and shows a **diff for the admin to accept row by row**. Nothing changes automatically:
   a bad upstream entry (LiteLLM shipped one on 27 Jan 2026) must not silently rewrite costs.
   Vendor pages remain the authority; the diff links them.
-- **Allocation of plan fees:** per calendar month, each account's fee × (project's tokens on that
-  account ÷ all tokens on that account). Shown as "allocated", and recomputed live as the month goes.
+- **Splitting a plan fee across projects (Q4, decided: by tokens).** Example: Claudebot's plan
+  costs a fixed fee a month and Claudebot works on two projects. If 70% of its tokens this month
+  went to project A, project A is charged 70% of the fee and project B 30%. Shown as "allocated",
+  recomputed live as the month goes.
 
 ### 7.4 Getting every bot's turns to the desk
 
@@ -417,17 +474,21 @@ admin (the #551 owner rule). Per-bot actions go out as the desk's CONTROL notes 
 |---|---|---|---|
 | D1 | Keep the page inside the bots? | Yes, but solve "coordinator offline"; consider standalone | **Standalone desk** (§3.3) with a read-only fallback in the workers |
 | D2 | Per-bot notes from any peer? | No: bots are all group admins; a stopped bot must not be released by a peer | **Tiers by Telegram sender id; quarantine; release only by the admin on Telegram with a code** (§4) |
-| D3 | Project coordinator? | Yes, each with its own context | **Project lease, backup coordinator, project brief** (§6.1) |
+| D3 | Project coordinator? | Yes, each with its own context | **Project lease, succession by member order, project brief** (§6.2) |
 | D4 | Checkout path | Yes | as rev 1 (§5.3) |
-| D5 | Non-members ignore a project? | Yes, in the transport, no tokens | **`IGNORE` rule in `routing.decide`**, confirmed feasible (§6.2) |
+| D5 | Non-members ignore a project? | Yes, in the transport, no tokens | **`IGNORE` rule in `routing.decide`**, confirmed feasible (§6.3) |
 | D6 | Cost presentation | AGY, Claude, Codex on plans; DeepSeek and Reasonix metered; prices flexible | **Two billing modes, price book with history and windows, accepted diffs** (§7) |
 
-**Open for the admin (rev 2):**
-- **Q1.** Where should the desk run: the Windows PC under its own OS user, or the Linux host?
-- **Q2.** Turn on `security.quarantine_host` by default?
-- **Q3.** When a project has no coordinator available, should the work wait (proposed) or should the
-  swarm coordinator step in temporarily without the project's context?
-- **Q4.** Plan fees: allocate by tokens (proposed) or by turn time?
+**Rev 2 questions, answered (rev 3):**
+
+| # | Question | Answer |
+|---|---|---|
+| Q1 | Where does the desk run? | CT100, the always-on Linux host, in its own container (§3.3) |
+| Q2 | Quarantine every bot on a machine when one trips? | On by default (§4.3) |
+| Q3 | Who coordinates when the coordinator is away? | Any member, by project order; bots hold several compatible roles; per-PR separation keeps it safe (§6.1, §6.2) |
+| Q4 | How is a plan's monthly fee split across projects? | By each project's share of that bot's tokens (§7.3) |
+
+No questions are open.
 
 ---
 
@@ -444,7 +505,7 @@ admin (the #551 owner rule). Per-bot actions go out as the desk's CONTROL notes 
   say so and wait for `/approve`.
 
 ### Phase 0: design sign-off
-Admin reviews this document; Q1 to Q4 answered; this PR merged. **Gate:** merged.
+Admin reviews this document; this PR merged. **Gate:** merged.
 
 ### Phase 1: security baseline (§4)
 
@@ -490,7 +551,7 @@ desktop.
 | 4.1 | Record v2 (`state`, `members`), compatibility. | `projects.py`, `config.py` | S | Round-trips; old records read correctly. |
 | 4.2 | Add from URL, key, reachability check. | `projects.py`, `commands.py` | S | URL shapes, duplicates, 404 message. |
 | 4.3 | Pause, resume, archive and their effects. | `channel.py`, `projects.py` | M | Paused reply, poll skip, owed closed, archive hidden. |
-| 4.4 | Assign, unassign, change role (incl. backup coordinator). | `commands.py`, `channel.py` | S | Admin only; one coordinator, one backup max. |
+| 4.4 | Assign, unassign, change roles, set order. Compatibility table enforced. | `commands.py`, `channel.py`, new `swarmly/telegram/role_rules.py` | S | Admin only; exactly one coordinator; coordinator + developer refused; table-driven tests. |
 | 4.5 | Per-bot checkout on assignment (§5.3). | `config.py`, `projects.py`, `channel.py` | M | Unassigned never clones; path rule; override wins. |
 | 4.6 | Desk actions for projects. | `desk/actions.py` | S | Each project action from the page writes the store. |
 
@@ -501,14 +562,16 @@ desktop.
 | # | Slice | Files | Size | Done when |
 |---|---|---|---|---|
 | 5.1 | **Non-member IGNORE** in `routing.decide`; membership in owed/WAIT/poll. | `routing.py`, `channel.py` | M | Tests: peer, coordinator and ASSIGN to a non-member all ignored with zero adapter calls; admin gets the one line. |
-| 5.2 | **Role per project at turn time.** | `channel.py` (`_role`, `_role_brief`) | S | Turn carries the project role; General uses `agent.role`. |
-| 5.3 | **Project lease** with backup; swarm lease no longer dispatches projects. | `lease.py`, `store_lease.py`, `channel.py` | M | Failover to backup; "no coordinator" shown when neither is up. |
+| 5.2 | **Roles per project at turn time.** A turn's role brief combines the bot's roles in that project. | `channel.py` (`_role`, `_role_brief`), `config.py` | S | Turn carries every project role; General uses `agent.role`. |
+| 5.3 | **Project lease** with succession by member order; hand-back at round boundary; swarm lease no longer dispatches projects. | `lease.py`, `store_lease.py`, `channel.py` | M | Failover to the next member up; hand-back when the coordinator returns. |
 | 5.4 | **Project brief** prepended in code, session-cached, capped. | new `swarmly/telegram/project_brief.py`, `channel.py` | S | Brief built from store; sent once per session; under the cap. |
-| 5.5 | **Hand-over post** to the backup; per-project `lessons`. | `channel.py`, `topic_memory.py` | S | Backup's first turn sees the brief and round state. |
-| 5.6 | **Role text** for project coordinators. Protected: needs `/approve`. | `roles/coordinator.md` | S | Admin-approved. |
+| 5.5 | **Hand-over post** to the acting coordinator; per-project `lessons`. | `channel.py`, `topic_memory.py` | S | Acting coordinator's first turn sees the brief and round state. |
+| 5.6 | **Per-PR separation in the merge gate** (author, verdicts and merger all distinct; signature cross-checked with the Telegram sender). | `merge_gate.py`, `push_checks.py` | M | Tests: author's own verdict refused; same bot as reviewer and QA refused; acting coordinator cannot merge its own PR. |
+| 5.7 | **Security review required** for `security.review_paths`; `Security: pass/block` read by the gate. | `merge_gate.py`, `config.py` | S | PR touching a listed path cannot merge without a pass from a bot that is not the author. |
+| 5.8 | **New role files** `architect.md`, `security-reviewer.md`; coordinator text for project coordination and acting coordinators; docs/ROLES.md. Protected: needs `/approve`. | `roles/*.md`, `docs/ROLES.md` | M | Admin-approved. |
 
 **Gate:** two projects run at once with different coordinators; stopping one coordinator moves
-only its project to the backup; a non-member bot spends zero tokens on either.
+only its project to the next member; a non-member bot spends zero tokens on either; the gate refuses a PR whose author also gave its verdict.
 
 ### Phase 6: turns and costs (§7)
 
