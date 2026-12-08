@@ -115,8 +115,15 @@ def _unapproved_protected(
         return (hit, commit[:7])
     first_parent, merged_heads = parents[1], parents[2:]
     for head in merged_heads:
-        if not gov.has_approval(approvals, head):
-            return (hit, head[:7])
+        if gov.has_approval(approvals, head):
+            continue
+        # Only a merged head that itself changes protected files needs an approval: merging an
+        # ordinary PR on top of an earlier, approved governance merge must not be refused.
+        fork = git("merge-base", first_parent, head).strip()
+        own = gov.matching_protected_paths(
+            _changed_files(git, head, fork) if fork else hit, protected_paths)
+        if own:
+            return (own, head[:7])
     merge_edits = gov.matching_protected_paths(
         [
             line.strip()

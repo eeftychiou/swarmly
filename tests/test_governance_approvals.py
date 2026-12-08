@@ -792,6 +792,32 @@ class TestPushChecksProtectedPaths(unittest.TestCase):
             self.assertEqual(evil_res[0], "protected_path_unapproved")
             self.assertIn("AGENTS.md", evil_res[1])
 
+    def test_ordinary_merge_after_an_approved_governance_merge_is_allowed(self):
+        """Only a merged head that itself changes protected files needs approval."""
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "repo"
+            git, git_reader = self._init_repo(work)
+            base_sha = git("rev-parse", "HEAD")
+            git("checkout", "-b", "pr-11")
+            (work / "AGENTS.md").write_text("approved rule\n", encoding="utf-8")
+            git("add", "AGENTS.md")
+            git("commit", "-m", "governance change")
+            pr11_head = git("rev-parse", "HEAD")
+            git("checkout", "main")
+            git("merge", "--no-ff", "pr-11", "-m", "Merge PR #11")
+            git("checkout", "-b", "pr-12")
+            (work / "README.md").write_text("pr 12\n", encoding="utf-8")
+            git("add", "README.md")
+            git("commit", "-m", "readme only")
+            git("checkout", "main")
+            git("merge", "--no-ff", "pr-12", "-m", "Merge PR #12")
+            tip = git("rev-parse", "HEAD")
+            self.assertIsNone(pc.check(
+                self._line("main", local=tip, remote=base_sha),
+                "coordinator", "Claude", git_reader,
+                approvals={"owner/repo#11": {"head": pr11_head}},
+            ))
+
     def test_push_checks_catches_renamed_protected_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp) / "repo"
