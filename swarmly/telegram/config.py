@@ -211,7 +211,7 @@ def _project_setup(key: Any, value: Any) -> Optional[str]:
 #: against :class:`ChannelLimits`.
 KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
     "": ("agent", "peers", "adapter", "limits", "fallback", "bus", "projects", "workspace",
-         "github", "control", "web", "public_redactions", "swarm", "state", "security",
+         "github", "control", "desk", "web", "public_redactions", "swarm", "state", "security",
          "sandbox", "owed", "governance", "devenv"),
     "agent": ("name", "alias", "bot_token", "bot_token_env", "home_channel_id",
               "admin_user_id", "maintainer_username", "allowed_users", "git_name",
@@ -236,6 +236,8 @@ KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
                "backlog_hours"),
     # issue #117: where the pinned dashboard lives -- it rides the heartbeat, so no interval
     "control": ("chat_id", "topic_id"),
+    # dashboard v2 §3.3: the standalone desk's Telegram identity
+    "desk": ("user_id",),
     # issue #240: the local read-only web page, off unless the operator turns it on
     "web": ("enabled", "port", "public_host", "init_max_age", "read_max_age"),
     "swarm": ("succession",),
@@ -263,7 +265,7 @@ def unknown_keys(data: Dict[str, Any]) -> List[str]:
 
     report("", data, KNOWN_KEYS[""])
     for section in ("agent", "adapter", "bus", "fallback", "workspace", "github", "swarm",
-                    "security", "sandbox", "owed", "governance"):
+                    "security", "sandbox", "owed", "governance", "desk"):
         raw = data.get(section)
         if isinstance(raw, dict):
             report(section, raw, KNOWN_KEYS[section])
@@ -1245,6 +1247,17 @@ class ControlSettings:
 
 
 @dataclass
+class DeskSettings:
+    """The standalone desk's Telegram identity (dashboard v2 §3.3, #558).
+
+    ``desk.user_id`` is the desk bot's Telegram user id: a CONTROL note from it may carry
+    tiers 0 to 2, never a security release. Unset means no desk authority at all.
+    """
+
+    user_id: Optional[int] = None
+
+
+@dataclass
 class StateSettings:
     """The shared state store (``docs/design/topic-registry.md``). Off unless turned on."""
 
@@ -1338,6 +1351,8 @@ class AgentConfig:
     github: Optional[GitHubSettings] = None
     #: Issue #117: the pinned dashboard's home, when the operator wants one.
     control: Optional[ControlSettings] = None
+    #: Dashboard v2 §3.3: the standalone desk's Telegram identity, when one runs.
+    desk: DeskSettings = field(default_factory=DeskSettings)
     #: Issue #240: the local web page, when the operator wants one.
     web: Optional[WebSettings] = None
     #: The topic registry's shared state store (off by default).
@@ -1718,6 +1733,14 @@ class AgentConfig:
         elif control_raw is not None:
             raise ConfigError("'control' must be a mapping")
 
+        # Dashboard v2 §3.3: the standalone desk's identity. No section, no desk authority.
+        desk_raw = data.get("desk")
+        desk = DeskSettings()
+        if isinstance(desk_raw, dict):
+            desk = DeskSettings(user_id=_as_int(desk_raw.get("user_id")))
+        elif desk_raw is not None:
+            raise ConfigError("'desk' must be a mapping")
+
         # The topic registry's shared state store: off unless the operator turns it on.
         state_raw = data.get("state")
         state = StateSettings()
@@ -1870,6 +1893,7 @@ class AgentConfig:
                    fallback=fallback, bus=bus, projects=projects_dict, workspace=workspace,
                    github=github, control=control, web=web, state=state, security=security,
                    sandbox=sandbox, owed=owed, governance=governance, devenv=devenv,
+                   desk=desk,
                    public_redactions=public_redactions, swarm=swarm, source_path=source_path,
                    _bus_poll_minutes_explicit=bool(bus_poll_explicit),
                    unknown_keys=unknown)

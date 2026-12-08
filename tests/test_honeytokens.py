@@ -815,6 +815,14 @@ class TestASecurityStopNeedsTheTypedAdmin(_Tmp):
     tripped the decoy (or the page on its host) could release itself.
     """
 
+    #: The desk's Telegram id: #558 gives it tiers 0 to 2, so it can reach the freeze guard.
+    DESK_ID = 4242
+
+    def config(self, on=True):
+        cfg = super().config(on)
+        cfg.desk.user_id = self.DESK_ID
+        return cfg
+
     def frozen(self):
         store = self.planted()
         channel = make_channel(self.config(),
@@ -841,7 +849,8 @@ class TestASecurityStopNeedsTheTypedAdmin(_Tmp):
 
     def test_a_control_note_cannot_resume_it(self):
         channel = self.frozen()
-        said = channel.apply_control_note(self.note_line(), sender="Codex")
+        said = channel.apply_control_note(self.note_line(), sender="DeskBot",
+                                          author_id=self.DESK_ID)
         self.assertIn("honeytoken", said)
         self.assertTrue(channel._frozen)
         self.assertEqual(channel._freeze_ref, "honeytoken")
@@ -982,6 +991,7 @@ class TestASecurityStopNeedsTheTypedAdmin(_Tmp):
     def test_a_control_note_resume_still_lifts_a_quota_freeze(self):
         channel = make_channel(self.config(), adapter=EchoAdapter("Hermes"))
         channel._set_frozen(True, "quota", time.time() + 600)
-        said = channel.apply_control_note(self.note_line(), sender="Codex")
+        said = channel.apply_control_note(self.note_line(), sender="DeskBot",
+                                          author_id=self.DESK_ID)
         self.assertEqual(said, "applied: bot.resume")
         self.assertFalse(channel._frozen)

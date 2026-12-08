@@ -41,7 +41,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeou
 import time
 import dataclasses
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import (Any, Callable, Dict, Iterable, List, Mapping, MutableMapping,
                     NamedTuple, Optional, Sequence, Set, Tuple, Union)
@@ -74,6 +74,7 @@ from swarmly.telegram import topic_filter
 from swarmly.telegram.poll import bus_poll_once
 from swarmly.telegram.presence import Presence, Pulse, hold_action
 
+from swarmly.telegram import authority
 from swarmly.telegram import control as control_mod
 from swarmly.telegram.control_center import ControlCenter
 from swarmly.telegram.control_press import PressPolicy
@@ -1896,6 +1897,40 @@ class AgentChannel:
             or getattr(raw, "forward_origin", None) is not None
             or getattr(raw, "forward_date", None) is not None
             or getattr(raw, "via_bot", None) is not None)
+
+    @staticmethod
+    def _synthetic_event(event: ChannelEvent) -> bool:
+        """Whether this is a transport-built event, under either field name.
+
+        #563 named the flag ``synthetic``; the 1.1b follow-up (#565) renames it to
+        ``real_ingress``. Reading both keeps this slice mergeable whichever lands first.
+        """
+        real = getattr(event, "real_ingress", None)
+        if real is not None:
+            return not bool(real)
+        return bool(getattr(event, "synthetic", False))
+
+    def _is_admin_event(self, event: ChannelEvent) -> bool:
+        """The admin's own person, on a real message, not a post on someone's behalf.
+
+        Reuses ``_bot_account_post``: a bot account that wrote the post itself is not the
+        admin, and neither is a post carrying ``sender_chat`` (anonymous admin, group or
+        channel), a forward or ``via_bot``. A builder event with no raw message is still
+        the admin for the transport's own internal settings paths (#558).
+        """
+        raw = getattr(event, "raw", None)
+        author_is_bot = bool(getattr(event, "author_is_bot", False))
+        try:
+            bot_account_post = self._bot_account_post(event)
+        except AttributeError:                 # a duck-typed event from a test/command path
+            bot_account_post = False
+        return authority.admin_ingress(
+            author_id=getattr(event, "author_id", None),
+            admin_user_id=self.config.identity.admin_user_id,
+            author_is_bot=author_is_bot,
+            raw=raw,
+            bot_account_post=bot_account_post,
+        )
 
     def _alias_ref(self) -> Optional[str]:
         """This bot's alias for a ``ref=`` field: one header token, or left out."""
@@ -5457,20 +5492,23 @@ class AgentChannel:
             logger.warning("control centre: peer usage is not readable", exc_info=True)
         return usage
 
-    def apply_control_note(self, text: str, *, sender: str = "") -> str:
+    def apply_control_note(self, text: str, *, sender: str = "",
+                           author_id: Optional[int] = None,
+                           synthetic: bool = False,
+                           admin_ingress: bool = False) -> str:
         """Apply a ``CONTROL`` note addressed to this bot. Returns what it did, for a test.
 
-        Three checks, in this order, and none of them trusts the note's own words:
+        Four checks, in this order, and none of them trusts the note's own words:
 
-        1. **Who sent it.** A press lands on the transport that holds the dashboard, and that
-           is the coordinator: only its notes are obeyed while a lease is readable, and only
-           a known peer's when it is not. Without this, ``by=`` -- which is free text -- would
-           let any bot on the bus write an admin's id and stop the swarm. A note from this bot
-           itself, or from nobody, is never a peer's press.
+        1. **Who sent it**, resolved by carrier. A Telegram note has a ``from.id``: admin,
+           desk, coordinator or peer. A gitbus note has only an alias, which any bot can
+           write, so the table caps it at tier 0 plus the coordinator's temporary relay.
+           The note's ``by=`` is checked as a record but never grants anything.
         2. **Who it names.** This bot by its alias, or ``*`` for a swarm-wide control.
            ``self`` is the sender's own bot (the one the dashboard's buttons act on).
-        3. **Which admin pressed.** The id must be *this* bot's admin, so a peer repeats the
-           authorisation against its own config instead of trusting whoever passed it on.
+        3. **Which admin pressed.** The id must be *this* bot's admin, so a peer repeats
+           the authorisation against its own config instead of trusting whoever passed it on.
+        4. **Which tier the action is**, through :func:`swarmly.telegram.authority.may_command`.
 
         What is left is forgery at the bus identity level (a bot impersonating the
         coordinator), which is the transport's authentication problem, not this one's.
@@ -5478,16 +5516,45 @@ class AgentChannel:
         note = press_mod.parse_note(text)
         if note is None:
             return "not a control note"
-        if not self._note_sender_may_command(sender, note.action):
-            logger.warning("control note for %s refused: %r does not hold the dashboard",
-                           self.config.identity.alias, sender)
-            return f"refused: {sender or 'an unknown bot'} does not hold the dashboard"
+        who = str(sender or "").strip()
+        me = str(self.config.identity.alias or "").strip()
+        if not who or who.lower() == me.lower():
+            logger.warning("control note for %s refused: %r is not another bot",
+                           me, who or "nobody")
+            return f"refused: {who or 'an unknown bot'} may not command {me or 'this bot'}"
+        coordinator = str(self.current_coordinator() or "").strip()
+        handover = False
+        if note.action == "swarm.lease":
+            # #154: the giver yields *after* writing the note, so the live lease no longer
+            # names it. The recorded holder is the only bot allowed to give the role away.
+            self._forget_lease_cache()
+            try:
+                recorded = str(getattr(self.lease_state(), "holder", "") or "").strip()
+            except Exception:                      # noqa: BLE001 - unreadable is not permission
+                recorded = ""
+            if recorded and who.lower() == recorded.lower():
+                handover = True
+                logger.info("control note: %s posted the hand-over and then yielded; "
+                            "obeying it", sender)
+        if author_id is None:
+            principal = authority.gitbus_principal(
+                sender_alias=who, config=self.config, coordinator_alias=coordinator,
+                handover=handover)
+        else:
+            principal = authority.telegram_principal(
+                author_id=author_id, author_username=who, config=self.config,
+                coordinator_alias=coordinator, admin_ingress=admin_ingress,
+                synthetic=synthetic)
+            if handover:
+                principal = authority.Principal(
+                    authority.PrincipalKind.COORDINATOR, alias=principal.alias,
+                    user_id=principal.user_id, carrier="telegram")
         target = note.target.strip().lower()
         if target in ("", "self"):
             # The presser's bot wrote "self" about itself: it names the sender, never the bot
             # reading it (a dashboard Pause, pressed for the coordinator, froze every peer).
             target = str(sender or "").strip().lower()
-        if target not in ("*", self.config.identity.alias.lower()):
+        if target not in ("*", me.lower()):
             return f"for {note.target}: not mine"
         if not self._is_my_admin(note.by):
             logger.warning("control note for %s refused: by=%s is not the admin",
@@ -5501,6 +5568,13 @@ class AgentChannel:
             # setting -- a model or an effort pressed for this bot (#373) -- and is applied
             # below, under this bot's own rules.
             return f"refused: {note.action} is a report, not a control"
+        if not authority.may_command(principal, note.action):
+            tier = authority.tier_of(note.action)
+            logger.warning("control note for %s refused: %s (%s) may not %s (tier %s)",
+                           self.config.identity.alias, principal.kind.value, who,
+                           note.action, int(tier) if tier is not None else "unknown")
+            return (f"refused: {principal.kind.value} may not {note.action}"
+                    + (f" (tier {int(tier)})" if tier is not None else ""))
         try:
             # Synchronous on purpose: this runs inside the machine-note path, which must not
             # need an event loop of its own to hold a bot. A control that schedules its work
@@ -5516,57 +5590,12 @@ class AgentChannel:
         if isinstance(done, str):
             return done
         if not done:
-            # It passed every check and still could not be carried out: say so, loudly -- in
-            # the log, and to the caller. Never in the chat: a refused broadcast would
-            # otherwise put one "cannot do that here" line per peer in front of the admin,
-            # which is noise, not news. The presser's own answer already says what happened,
-            # and a peer that could not follow is a thing to read in the log, not to scroll
-            # past (#157).
             logger.warning("control note: %s arrived but this bot cannot carry it out",
                            note.action)
             return f"failed: {note.action} is not carried out here"
-        logger.info("control: %s applied from a peer note (by=%s)", note.action, note.by)
+        logger.info("control: %s applied from a %s note (by=%s)",
+                    note.action, principal.kind.value, note.by)
         return f"applied: {note.action}"
-
-    def _note_sender_may_command(self, sender: str, action: str = "") -> bool:
-        """Whether a bot that sent a CONTROL note may command this one.
-
-        The coordinator holds the dashboard, so its notes are the ones that count; while no
-        lease is readable, any *known* peer of this swarm is accepted, because a swarm that
-        cannot read its lease still has to be stoppable. A note from this bot itself, from an
-        empty sender, or from a stranger is refused either way.
-
-        **One exception, and only for the hand-over (#154).** The bot that gives the role away
-        writes the note *and then* yields, so by the time a peer reads it the giver is no
-        longer the live coordinator -- the note would always be refused, and the role would
-        never move. A ``swarm.lease`` note is therefore also obeyed from the bot the lease
-        still *records* as the holder at that term: that is exactly the bot allowed to give
-        the role away, and it is nobody else. Every other control keeps the strict rule, so a
-        lapsed holder still acts on nothing (#126).
-        """
-        who = str(sender or "").strip().lower()
-        me = str(self.config.identity.alias or "").strip().lower()
-        if not who or who == me:
-            return False
-        leader = str(self.current_coordinator() or "").strip().lower()
-        if leader:
-            if who == leader:
-                return True
-        if str(action or "") == "swarm.lease":
-            self._forget_lease_cache()         # judged on the lease as it is now, not 5 s ago
-            try:
-                recorded = str(getattr(self.lease_state(), "holder", "") or "").strip().lower()
-            except Exception:                  # noqa: BLE001 - unreadable is not permission
-                recorded = ""
-            if recorded and who == recorded:
-                logger.info("control note: %s posted the hand-over and then yielded; obeying it",
-                            sender)
-                return True
-        if leader:
-            return False
-        peers = {str(alias).strip().lower() for alias in
-                 (getattr(self.config, "peers", None) or {})}
-        return who in peers
 
     def _is_my_admin(self, user_id: Any) -> bool:
         """Whether a note's id is this bot's admin. A malformed id authorises nothing."""
@@ -7561,7 +7590,10 @@ class AgentChannel:
             # Issue #117: a control pressed on another bot's dashboard, for this one. The admin
             # check is repeated here: the note only ever carries the presser's Telegram id. The
             # envelope's own header is not part of the line, so the body is what is parsed.
-            self.apply_control_note(parse_message(event.text)[1], sender=alias)
+            self.apply_control_note(parse_message(event.text)[1], sender=alias,
+                                    author_id=event.author_id,
+                                    synthetic=self._synthetic_event(event),
+                                    admin_ingress=self._is_admin_event(event))
         if envelope.type == MessageType.NOTE and \
                 (envelope.intent or "").upper() in ("STATE", "SNAPSHOT"):
             # The shared state store (topic registry): a peer's write, machine traffic only.
@@ -10597,6 +10629,33 @@ class AgentChannel:
     # ----------------------------------------------------------------------------------
     # Inbound handling
     # ----------------------------------------------------------------------------------
+    def _unspoofed_event(self, event: ChannelEvent) -> ChannelEvent:
+        """Drop the admin's id from a post made on someone else's behalf (#558).
+
+        ``sender_chat`` (an anonymous admin, or a post as the group/channel), a forward and
+        ``via_bot`` never make the admin: the message may carry the admin's words, but it is
+        not the admin typing. Clearing the id here makes every command check fail closed,
+        without teaching twenty handlers the same rule. A builder event with no raw message
+        (the transport's own settings paths) keeps the id.
+        """
+        author_id = getattr(event, "author_id", None)
+        if author_id is None or not self.config.is_admin(author_id):
+            return event
+        try:
+            bot_account_post = self._bot_account_post(event)
+        except AttributeError:                 # a duck-typed event from a test/command path
+            bot_account_post = False
+        if authority.admin_ingress(
+                author_id=author_id,
+                admin_user_id=self.config.identity.admin_user_id,
+                author_is_bot=bool(getattr(event, "author_is_bot", False)),
+                raw=getattr(event, "raw", None),
+                bot_account_post=bot_account_post):
+            return event
+        logger.warning("admin id on a post on someone's behalf ignored (%s)",
+                       event.author_username or "unknown")
+        return replace(event, author_id=None)
+
     async def handle_event(self, event: ChannelEvent) -> Optional[str]:
         """
         Route one inbound message. Returns the reply text that was posted (or None).
@@ -10605,6 +10664,7 @@ class AgentChannel:
         A message accepted for a turn is kept in the inbox until this returns, so a restart
         that cuts a turn (or a queued message, or a reply not yet posted) runs it again.
         """
+        event = self._unspoofed_event(event)
         # A message in a topic shows it is there again (a closed topic can be reopened).
         self._dead_topics.discard((event.chat_id, event.thread_id))
         key = (event.chat_id, event.message_id)

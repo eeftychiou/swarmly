@@ -1,0 +1,110 @@
+"""Authority tiers on the CONTROL-note path (dashboard v2 §4.2, issue #558).
+
+These tests enter where production does: a machine NOTE from a bot, through
+``handle_event`` and ``_handle_machine_event``. They deliberately do not import
+``swarmly.telegram.authority`` so the same file can be run against the parent commit
+(the Red step); the pure table is covered in ``test_authority.py``.
+"""
+
+from __future__ import annotations
+
+import time
+import unittest
+from types import SimpleNamespace as NS
+
+from swarmly.telegram import control_press as cp
+from tests.test_telegram_channel import ADMIN_ID, event, make_channel, make_config, run
+
+GROUP = -1001234567890
+DESK_ID = 4242
+PEER_ID = 5555
+NOW = time.time()
+
+
+def note(action: str, target: str = "Hermes", by: int = ADMIN_ID, value: str = "") -> str:
+    body = cp.PressPolicy.log_line(action, target, str(by), NOW, done=True, value=value)
+    return f"[A2A v1.1] NOTE to=* intent=CONTROL ref=t\n\n{body}"
+
+
+def channel(*, desk=DESK_ID):
+    overrides = {"adapter": {"type": "echo", "cwd": "/tmp"}}
+    if desk is not None:
+        overrides["desk"] = {"user_id": desk}
+    cfg = make_config(**overrides)
+    return make_channel(cfg)
+
+
+def apply(channel, text, *, author_id, username="Codex", is_bot=True):
+    return run(channel.handle_event(event(text, author_id=author_id, username=username,
+                                          is_bot=is_bot, message_id=hash(text) % 10000 + 1)))
+
+
+class TestTheDeskCanCommandTiersZeroToTwo(unittest.TestCase):
+    def test_a_desk_note_lifts_a_pause(self):
+        channel_ = channel()
+        channel_._set_frozen(True, "pause")
+        apply(channel_, note("bot.resume"), author_id=DESK_ID, username="DeskBot")
+        self.assertFalse(channel_._frozen)                    # parent: unknown sender, stays
+
+    def test_a_desk_note_pauses_a_bot(self):
+        channel_ = channel()
+        apply(channel_, note("bot.pause"), author_id=DESK_ID, username="DeskBot")
+        self.assertTrue(channel_._frozen)
+        self.assertEqual(channel_._freeze_ref, "pause")
+
+    def test_desk_unset_grants_no_desk_authority(self):
+        channel_ = channel(desk=None)
+        channel_._set_frozen(True, "pause")
+        apply(channel_, note("bot.resume"), author_id=DESK_ID, username="DeskBot")
+        self.assertTrue(channel_._frozen)
+
+
+class TestAPeerCanOnlyStop(unittest.TestCase):
+    def test_a_peer_note_cannot_lift_a_pause(self):
+        channel_ = channel()
+        channel_._set_frozen(True, "pause")
+        apply(channel_, note("bot.resume"), author_id=PEER_ID)
+        self.assertTrue(channel_._frozen)                     # parent: known peer, lifts
+
+    def test_a_peer_note_cannot_lift_it_even_with_by_admin(self):
+        """``by=`` is a record, never a grant: the sender is the peer."""
+        channel_ = channel()
+        channel_._set_frozen(True, "pause")
+        apply(channel_, note("bot.resume", by=ADMIN_ID), author_id=PEER_ID)
+        self.assertTrue(channel_._frozen)                     # parent: by=admin lifted it
+
+    def test_a_peer_note_may_still_stop(self):
+        channel_ = channel()
+        apply(channel_, note("bot.pause"), author_id=PEER_ID)
+        self.assertTrue(channel_._frozen)                     # tier 0: stopping is safe
+
+
+class TestTheBusAliasIsCapped(unittest.TestCase):
+    def test_a_gitbus_note_cannot_lift_a_pause(self):
+        channel_ = channel()
+        channel_._set_frozen(True, "pause")
+        apply(channel_, note("bot.resume"), author_id=None)   # no Telegram from.id: gitbus
+        self.assertTrue(channel_._frozen)                     # parent: alias accepted
+
+    def test_a_gitbus_note_may_still_stop(self):
+        channel_ = channel()
+        apply(channel_, note("bot.pause"), author_id=None)
+        self.assertTrue(channel_._frozen)
+
+
+class TestSpoofedAdminMessages(unittest.TestCase):
+    def test_a_channel_post_is_not_the_admin(self):
+        channel_ = channel()
+        raw = NS(sender_chat=NS(id=GROUP))
+        run(channel_.handle_event(event("/pause@HermesBot", author_id=ADMIN_ID,
+                                       username="alice", is_bot=False, raw=raw,
+                                       message_id=11)))
+        self.assertFalse(channel_._frozen)                    # parent: admin by from.id only
+
+    def test_a_forwarded_message_is_not_the_admin(self):
+        channel_ = channel()
+        raw = NS(forward_origin=object())
+        run(channel_.handle_event(event("/pause@HermesBot", author_id=ADMIN_ID,
+                                       username="alice", is_bot=False, raw=raw,
+                                       message_id=12)))
+        self.assertFalse(channel_._frozen)                    # parent: forward still admin

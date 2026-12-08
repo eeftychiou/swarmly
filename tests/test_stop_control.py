@@ -221,12 +221,12 @@ class TestAPeersPress(unittest.TestCase):
         self.assertFalse(channel._going_offline, "a refused stop must not silence the ticks")
         self.assertEqual(len(lines(channel, "could not give the lease away")), 1)
 
-    def test_a_note_from_a_bot_without_the_dashboard_is_refused(self):
-        """Only the lease holder's notes are obeyed, so a Stop cannot arrive from a stranger."""
+    def test_a_peer_cannot_change_a_setting_but_may_stop(self):
+        """A stop is the safe direction (tier 0); a tune is not (tier 1, #558)."""
         channel = self.channel()
         said = channel.apply_control_note(cp.PressPolicy.log_line(
-            "bot.offline", "Hermes", str(ADMIN_ID), NOW, done=True), sender="Antigravity")
-        self.assertIn("does not hold the dashboard", said)
+            "swarm.sync", "Hermes", str(ADMIN_ID), NOW, done=True), sender="Antigravity")
+        self.assertIn("may not swarm.sync", said)
         self.assertFalse(channel.stop_requested)
 
 
