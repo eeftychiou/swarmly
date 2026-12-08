@@ -26,7 +26,7 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import MutableMapping, Optional
 
 from swarmly import __version__
 from swarmly.logsetup import configure as configure_logging
@@ -842,6 +842,29 @@ async def _sandbox_login(config: AgentConfig, shell: bool = False) -> int:
     return subprocess.call([program, *argv[1:]])
 
 
+def export_github_token(config: AgentConfig, environ: Optional[MutableMapping[str, str]] = None
+                        ) -> bool:
+    """Make ``github.token_env`` the transport's own ``GH_TOKEN`` (CT100, 8 Dec).
+
+    The agent's turns get the token as ``GH_TOKEN`` (``AgentAdapter.environment``) and the
+    GitHub client maps it per call, but the transport's own ``git`` -- the gitbus fetch and
+    push -- runs with the process environment. With the ``gh auth git-credential`` helper
+    that git finds no credentials when the token lives under another name
+    (``GH_TOKEN_SWARM``), and the bus fetch fails with "could not read Username". Exporting
+    it once at start covers every git the transport runs, with no second copy of the token.
+    Returns whether it was set."""
+    env = os.environ if environ is None else environ
+    github = getattr(config, "github", None)
+    name = str(getattr(github, "token_env", "") or "").strip()
+    if not name or name == "GH_TOKEN":
+        return False
+    token = str(env.get(name) or "").strip()
+    if not token:
+        return False
+    env["GH_TOKEN"] = token
+    return True
+
+
 async def _run(config: AgentConfig) -> int:
     """Start the long-poll transport under the single-instance lock (issue #77).
 
@@ -855,6 +878,9 @@ async def _run(config: AgentConfig) -> int:
     from swarmly.telegram.poll import (RUN_LOCK_EXIT_CODE, acquire_run_lock,
                                    release_run_lock, transport_state_root)
 
+    if export_github_token(config):
+        logging.getLogger("swarmly.telegram.cli").info("github: the transport's own git uses %s as GH_TOKEN",
+                    config.github.token_env if config.github else "")
     root = transport_state_root(config)
     lock = acquire_run_lock(root, config.identity.alias)
     if not lock.acquired:
