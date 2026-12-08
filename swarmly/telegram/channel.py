@@ -11857,22 +11857,43 @@ class AgentChannel:
         records.update(getattr(self, "_local_quarantine", None) or {})
         return records
 
+    def _desk_alias(self) -> str:
+        """The desk's peer alias when the config maps ``desk.user_id`` into ``peers``."""
+        desk_id = getattr(getattr(self.config, "desk", None), "user_id", None)
+        if desk_id is None:
+            return ""
+        try:
+            return str(self.config.peer_alias_for(None, desk_id) or "").strip().lower()
+        except Exception:                          # noqa: BLE001 - an unusable id grants nothing
+            return ""
+
     def _quarantine_verified(self, alias: str, record: Any) -> bool:
-        """A shared record counts only if it is self-written or our own copy backs it."""
+        """A shared record counts only if its store writer or our own copy backs it."""
         if not isinstance(record, dict):
             return False
         desk_id = getattr(getattr(self.config, "desk", None), "user_id", None)
+        desk_alias = self._desk_alias()
         target_id = record.get("target_id")
-        if desk_id is not None and target_id is not None \
-                and str(target_id) == str(desk_id):
+        sender_id = record.get("sender_id")
+        writer = str(record.get("_writer") or "").strip().lower()
+        if desk_id is not None and (
+                (target_id is not None and str(target_id) == str(desk_id))
+                or (sender_id is not None and str(sender_id) == str(desk_id))
+                or (desk_alias and str(alias).lower() == desk_alias)):
             return False                          # the desk is never quarantined
         if record.get("self") \
                 or str(record.get("seen_by") or "").lower() == str(alias).lower():
-            return True
+            # Only the bot the store says wrote the key may self-quarantine: a peer's
+            # value in quarantine/<alias> is not evidence that alias tripped (#570 B1).
+            return bool(writer) and writer == str(alias).lower()
         own = self._inbound_evidence.get((record.get("chat_id"), record.get("message_id")))
         if not own:
             return False
-        return str(own.get("sender_id")) == str(record.get("sender_id"))
+        if str(own.get("sender_id")) != str(sender_id):
+            return False
+        if desk_id is not None and str(own.get("sender_id")) == str(desk_id):
+            return False
+        return bool(set(record.get("evidence") or ()) & set(own.get("evidence") or ()))
 
     def _is_quarantined(self, alias: Any) -> bool:
         wanted = str(alias or "").strip().lower()
@@ -11885,8 +11906,13 @@ class AgentChannel:
         if not alias or self._is_quarantined(self.config.identity.alias):
             return False                          # a quarantined bot writes no quarantines
         desk_id = getattr(getattr(self.config, "desk", None), "user_id", None)
-        if desk_id is not None and record.get("target_id") is not None \
-                and str(record["target_id"]) == str(desk_id):
+        desk_alias = self._desk_alias()
+        if desk_id is not None and (
+                (record.get("target_id") is not None
+                 and str(record["target_id"]) == str(desk_id))
+                or (record.get("sender_id") is not None
+                    and str(record["sender_id"]) == str(desk_id))
+                or (desk_alias and alias.lower() == desk_alias)):
             logger.warning("quarantine: refusing to quarantine the desk")
             return False
         if not local:

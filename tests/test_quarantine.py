@@ -36,8 +36,10 @@ class FakeLink:
         self.quarantine = {}
         self.on_machine_calls = 0
 
+    writer = "hermes"
+
     async def write_quarantine(self, alias, record):
-        self.quarantine[str(alias).lower()] = dict(record)
+        self.quarantine[str(alias).lower()] = {**dict(record), "_writer": self.writer}
         return True
 
     def on_machine(self, envelope, event):
@@ -49,6 +51,7 @@ def channel(*, desk=None):
     overrides = {"adapter": {"type": "echo", "cwd": "/tmp"}}
     if desk is not None:
         overrides["desk"] = {"user_id": desk}
+        overrides["peers"] = {"Codex": "CodexBot", "DeskBot": str(desk)}
     ch = make_channel(make_config(**overrides))
     ch.state_link = FakeLink()
     ch.honeytokens = NS(burn=lambda hit: None)
@@ -70,6 +73,7 @@ class TestTheRecord(unittest.TestCase):
             chat_id=GROUP, message_id=1)))
         record = ch.state_link.quarantine["hermes"]
         self.assertTrue(record.get("self"))
+        self.assertEqual(record.get("_writer"), "hermes")
         self.assertEqual(record["seen_by"], "Hermes")
         self.assertIn("ht-1", record["evidence"])
 
@@ -77,6 +81,7 @@ class TestTheRecord(unittest.TestCase):
         ch = channel()
         inbound(ch)
         record = ch.state_link.quarantine["codex"]
+        self.assertEqual(record.get("_writer"), "hermes")
         self.assertEqual(record["seen_by"], "Hermes")
         self.assertEqual(record["message_id"], 1)
         self.assertEqual(record["chat_id"], GROUP)
@@ -92,25 +97,40 @@ class TestTheRecord(unittest.TestCase):
     def test_a_peer_record_needs_our_own_copy(self):
         ch = channel()
         ch.state_link.quarantine["codex"] = {
-            "seen_by": "Other", "message_id": 7, "chat_id": GROUP, "sender_id": PEER_ID}
+            "seen_by": "Other", "message_id": 7, "chat_id": GROUP, "sender_id": PEER_ID,
+            "evidence": ["ht-1"], "_writer": "other"}
         self.assertNotIn("codex", ch._quarantine_view())
-        ch._inbound_evidence[(GROUP, 7)] = {"sender_id": PEER_ID}
+        ch._inbound_evidence[(GROUP, 7)] = {"sender_id": PEER_ID, "evidence": ["ht-1"]}
         self.assertIn("codex", ch._quarantine_view())
-        ch._inbound_evidence[(GROUP, 7)] = {"sender_id": 9999}
+        ch._inbound_evidence[(GROUP, 7)] = {"sender_id": 9999, "evidence": ["ht-1"]}
         self.assertNotIn("codex", ch._quarantine_view())
 
     def test_a_self_written_record_needs_no_message(self):
         ch = channel()
-        ch.state_link.quarantine["codex"] = {"seen_by": "Codex", "self": True}
+        ch.state_link.quarantine["codex"] = {
+            "seen_by": "Codex", "self": True, "_writer": "codex"}
         self.assertIn("codex", ch._quarantine_view())
+
+    def test_a_peer_cannot_forge_a_self_quarantine(self):
+        ch = channel()
+        ch.state_link.quarantine["codex"] = {
+            "seen_by": "Codex", "self": True, "_writer": "other"}
+        self.assertNotIn("codex", ch._quarantine_view())
+        ch.state_link.quarantine["codex"] = {
+            "seen_by": "Codex", "self": True}
+        self.assertNotIn("codex", ch._quarantine_view())
 
     def test_the_desk_is_never_quarantined(self):
         ch = channel(desk=DESK_ID)
         ch.state_link.quarantine["deskbot"] = {
             "seen_by": "Other", "target_id": DESK_ID, "message_id": 3, "chat_id": GROUP,
-            "sender_id": DESK_ID}
+            "sender_id": DESK_ID, "_writer": "other"}
         self.assertNotIn("deskbot", ch._quarantine_view())
-        self.assertFalse(run(ch._write_quarantine("deskbot", {"target_id": DESK_ID})))
+        # The guard must hold when the record omits target_id/sender_id (#570 B2).
+        ch.state_link.quarantine["deskbot"] = {
+            "seen_by": "DeskBot", "self": True, "_writer": "other"}
+        self.assertNotIn("deskbot", ch._quarantine_view())
+        self.assertFalse(run(ch._write_quarantine("deskbot", {"self": True})))
         self.assertNotIn("deskbot", ch._quarantine_view())
 
     def test_a_quarantined_bot_cannot_write_quarantines(self):
@@ -205,9 +225,17 @@ class TestTheStateLink(unittest.TestCase):
             def read(self, key):
                 return self.values.get(key)
 
-        link.store = Store()
+            def get(self, key):
+                value = self.values.get(key)
+                return NS(value=value, writer="hermes") if value is not None else None
+
+        store = Store()
+        store.log = store
+        link.store = store
         self.assertTrue(run(link.write_quarantine("codex", record)))
         self.assertEqual(link.quarantine["codex"]["seen_by"], "Hermes")
+        self.assertEqual(link.quarantine["codex"]["_writer"], "hermes")
         link.quarantine = {}
         link.refresh_quarantine()
         self.assertEqual(link.quarantine["codex"]["self"], True)
+        self.assertEqual(link.quarantine["codex"]["_writer"], "hermes")

@@ -248,9 +248,11 @@ class StateLink:
             records: Dict[str, Dict[str, Any]] = {}
             for key in store.keys("quarantine/"):
                 alias = K.quarantined_alias(key)
-                value = store.read(key)
+                entry = store.log.get(key)
+                value = entry.value if entry is not None else None
                 if alias and isinstance(value, dict):
-                    records[alias.lower()] = dict(value)
+                    records[alias.lower()] = {**dict(value),
+                                              "_writer": str(entry.writer or "").lower()}
             self.quarantine = records
         except Exception:                              # noqa: BLE001 - never kill a beat
             logger.warning("state: could not read the quarantine records", exc_info=True)
@@ -266,7 +268,9 @@ class StateLink:
             logger.warning("state: quarantine write failed", exc_info=True)
             return False
         if result.applied:
-            self.quarantine[str(alias).lower()] = dict(record)
+            self.quarantine[str(alias).lower()] = {
+                **dict(record),
+                "_writer": str(getattr(self.channel.config.identity, "alias", "")).lower()}
         return bool(result.applied)
 
     # -- the beat --------------------------------------------------------------------------
