@@ -41,8 +41,8 @@ reachable whatever state the bots are in.
    decides whether the page is up.
 2. **Authority comes from who Telegram says sent a message, never from what the message says.**
    A `by=` field, a name in the text, or a claim of being the coordinator is data. The sender's
-   Telegram user id, which Telegram itself sets, is the only identity; a bus note's sender alias
-   carries at most tier 0 (§4.2).
+   Telegram user id, which Telegram itself sets, is the only identity. A note carried on gitbus has
+   no such id, so its sender alias carries at most tier 0 (plus the temporary relay row, §4.2).
 3. **A security stop is lifted by the human, on Telegram, and nowhere else.** Not by a bot, not by
    the page, not by anything that runs on a host an agent might have escaped to.
 4. **The store is the swarm's truth; the page only reads it.** Projects, assignments, roles,
@@ -152,11 +152,15 @@ path, whatever the caller. Phase 1 closes this first.
 - The coordinator keeps tier 0 only. It no longer relays the admin's presses: the desk does.
   **Until Phase 3 (3.2)** there is no desk, so the table carries a temporary row: the coordinator's
   relay of an admin press is accepted for tiers 1 and 2 (never tier 3). 3.2 deletes the row.
-- **Principals, not raw ids.** A CONTROL note has no Telegram `from.id`, so the check takes a
-  resolved principal (admin, desk, coordinator, peer, quarantined) built from a Telegram update *or*
-  a bus note's sender alias: `may_command(principal, action)`. The admin test reuses
-  `_bot_account_post` (`sender_chat`, forwards, `via_bot`). `desk.user_id` unset means no desk
-  authority.
+- **Principals, not raw ids, per carrier.** The check is `may_command(principal, action)`, with
+  the principal (admin, desk, coordinator, peer, quarantined) resolved by how the message arrived:
+  - **Telegram-carried** (a typed command, a press, or a CONTROL note posted in the group): from
+    `event.author_id`, which Telegram sets. `admin_user_id` → admin; `desk.user_id` → desk (tiers
+    0 to 2); a known peer's id → peer or coordinator. The admin test reuses `_bot_account_post`
+    (`sender_chat`, forwards, `via_bot`). `desk.user_id` unset means no desk authority.
+  - **Gitbus-carried** (a note read from `.agents/inbox/`): only a sender alias, which any bot can
+    write, so tier 0 plus the temporary relay row, never more. The desk's actions therefore always
+    go on Telegram.
 - `by=` stays in notes for the record, and is checked as well, but never grants anything by itself,
   and neither does a synthetic `author_id`.
 
@@ -169,12 +173,20 @@ host was compromised may not. So the stop becomes swarm-wide:
   refuses a message carrying one (`_honeytoken_inbound`) may quarantine **the sender only**, and
   only with the honeytoken id it saw in that message: `quarantine/<alias>` =
   `{since, reason, seen_by, evidence: <honeytoken id>, event}`. A record without evidence from the
-  writer's own inbound is ignored. A bot already quarantined cannot write quarantines; the desk
-  cannot be quarantined. Nobody but tier 3 may clear one. Same-host quarantine (below) is not a
+  writer's own inbound is ignored. The record names the offending Telegram `message_id` and its
+  sender id, and each peer checks it against its own copy of that message (every bot receives the
+  group's messages) before acting; a record that does not match is ignored. A bot already
+  quarantined cannot write quarantines. Nobody but tier 3 may clear one.
+- **The desk is never quarantined** by a record: it runs no agent and no model, as its own OS user,
+  so a decoy it reads cannot mean an agent read it. If the admin suspects the desk, the kill path is
+  to stop its service or remove `desk.user_id` from the workers' configs (then nothing it sends
+  carries desk authority); workers show "desk: no authority" on the pulse. Same-host quarantine (below) is not a
   second write: every peer **derives** the host group from the fingerprint of the bot named in the
   evidence-bearing record.
-- **Residual risk, accepted:** an escaped agent can still trip its own decoy on purpose, or make a
-  peer see one, and so stop bots on its host. Stopping is the safe direction; it cannot release.
+- **Residual risk, accepted:** an escaped agent can still trip its own decoy on purpose, or post a
+  decoy as a bot whose token it holds, and so stop bots on its host. It cannot name a bot on
+  another host without a real message from that bot. Stopping is the safe direction; it cannot
+  release.
 - Every transport, **in code before routing**, then ignores the quarantined bot: its messages, its
   CONTROL notes, its STATE writes, its lease claims, its ASSIGN lines and its PR verdicts. Its
   owed rows are reassigned by the coordinator. The merge gate runs offline (`guard.py`, `gh` JSON
@@ -192,17 +204,20 @@ host was compromised may not. So the stop becomes swarm-wide:
 
 ### 4.4 Lifting a quarantine
 
-1. A **non-quarantined** bot posts the release card: the desk when it runs, else (Phase 1) the
-   first bot in `peers:` order that is online and not quarantined, so exactly one card is posted;
-   the others recognise it and post none. Never the quarantined bot, which would know its
-   own code. **One card per quarantine event**: a same-host event gets one card listing every alias
-   it releases. The card has the reason, the time and a 6-digit one-time code, valid 10 minutes.
+1. **Who posts the release card.** The desk when it runs. Else (Phase 1) a deterministic
+   election: among the bots that have held the quarantine event for 30 seconds, the lowest in
+   `peers:` order that is **not** quarantined; if every bot is quarantined (a one-host swarm with
+   `security.quarantine_host` on), the lowest quarantined bot. Cards carry the event id and peers
+   keep only the first card per event, so a near-simultaneous second card is ignored. A quarantined
+   poster knowing its own code is harmless: the code grants nothing by itself. **One card per
+   quarantine event**: a same-host event gets one card listing every alias it releases. The card
+   has the reason, the time and a 6-digit one-time code, valid 10 minutes.
 2. The admin types `/unquarantine@<bot> <code>` in Telegram, from their own account (`/release` is
    taken: it lifts `/hold`). No button: a typed command with a code that only appeared in the chat
    proves a person read it. The code grants nothing by itself; `from.id == admin_user_id` is the
    gate.
-3. Every peer checks `from.id == admin_user_id` and the code against a card posted by a
-   non-quarantined bot, then clears every alias of that event in its own view. The code is
+3. Every peer checks `from.id == admin_user_id` and the code against the event's elected card,
+   then clears every alias of that event in its own view. The code is
    **single-use**: the clear is recorded against the event, and a replayed or older code is refused.
    The quarantined bot unfreezes only when it sees the same.
 4. The page shows "Release in Telegram" with a link to the card. It has no release button, and
@@ -236,7 +251,9 @@ updated_at}` (#551). Extend it:
 
 - **Compatibility.** A record with `enabled` but no `state` reads as active or paused. When both
   are present, `state` wins; config `enabled` applies only when the store record has no `state`.
-  `/project enable|disable` write `state`. Writers write both for one release.
+  `/project enable|disable` write `state`. Writers write both for one release. This retires the
+  config-file `enabled: false` kill switch for projects that have a store record: the admin pauses
+  them with `/project pause`, swarm-wide.
 - **Key.** From the repo name, lower-case `[a-z0-9-]`, unique; the admin may override it.
 - **Members:** alias → `{roles: [...]}`, one or more roles per bot (§6.1). Exactly one member holds
   `coordinator`. A combination the compatibility table forbids is refused when assigned. Member
@@ -486,9 +503,10 @@ prices:                         # per adapter + model; history kept, never overw
 ### 7.4 Getting every bot's turns to the desk
 
 Each bot keeps its own `usage.jsonl` as a durable **spool**. Each pulse carries the bot's spool
-cursor, today's per-project totals and up to 10 rows after the desk's last acknowledged cursor; the
-desk acks what it stored, and the bot sends the next rows on the next beat, so a burst is delayed,
-never lost. The desk de-duplicates by `turn_id`. Only then does it have the full history of every
+cursor, today's per-project totals and up to 10 rows after the desk's last acknowledged cursor. The
+desk acks in **its own pulse** (a per-alias cursor map), never by writing the store (§3.3); the bot
+sends the next rows on its next beat, so a burst is delayed, never lost. With no desk, bots keep
+their spool and the backlog is sent when it returns. The desk de-duplicates by `turn_id`. Only then does it have the full history of every
 bot on every host across restarts. The pulse stays under 1,500 characters.
 
 ### 7.5 What the page shows
@@ -585,6 +603,9 @@ admin (the #551 owner rule). Per-bot actions go out as the desk's CONTROL notes 
 | R5 | Who may write a quarantine | Evidence-bound: self, or a peer with the honeytoken id it saw; desk never (§4.3) |
 | R6 | Telegram identity cross-check in the merge gate | Dropped; signatures are attestation; optional later slice (§6.1) |
 
+Rev 4 re-review (Reasonix) found two contradictions, both fixed within these answers: the release
+card in a one-host swarm (§4.4) and principals per carrier (§4.2).
+
 No questions are open.
 
 ---
@@ -614,16 +635,17 @@ not its author.
 | # | Slice | Files | Size | Done when |
 |---|---|---|---|---|
 | 1.1 | **Close the honeytoken hole.** A security-ref freeze lifts only through the typed, admin-verified command path, for every caller of `_resume_self`: CONTROL note, the bot's own page or Mini App press, synthetic events. | `channel.py` (`_resume_self`, `_run_control_now`, `_run_control`) | S | Tests: a coordinator's `bot.resume` note, a local `/api/action` Resume, and a typed `/resume@bot` from a non-admin each leave a honeytoken stop in place; admin `/resume@bot` still lifts it until 1.4 replaces it; pause and quota resumes unchanged. |
-| 1.2 | **Authority tiers.** One table of action → tier; principal resolution from a Telegram update or a bus note; one check `may_command(principal, action)`; admin test reuses `_bot_account_post`; temporary coordinator-relay row for tiers 1–2 (never 3) until 3.2. | new `swarmly/telegram/authority.py`, `channel.py` (call sites), `config.py` (`desk.user_id`) | M | Table-driven tests for every tier × principal; `by=` and a synthetic `author_id` never grant; `sender_chat`/forward never the admin; today's dashboard Pause and settings still work through the coordinator; `desk.user_id` unset grants no desk authority; a bus-note principal never exceeds tier 0 plus the relay row. |
-| 1.3a | **Quarantine record and ingress drop.** Evidence-bound `quarantine/<alias>` (self on trip; a peer on an inbound hit, with the honeytoken id); a quarantined bot's messages, notes, STATE writes and lease claims dropped before any side effect. | `channel.py`, `state_link.py`, `routing.py` | M | Tests: each ingress kind from a quarantined bot ignored; a record without the writer's own evidence ignored; a quarantined bot cannot write quarantines; the desk cannot be quarantined. |
+| 1.2 | **Authority tiers.** One table of action → tier; principal resolution per carrier (Telegram `author_id`; gitbus alias); one check `may_command(principal, action)`; admin test reuses `_bot_account_post`; temporary coordinator-relay row for tiers 1–2 (never 3) until 3.2. | new `swarmly/telegram/authority.py`, `channel.py` (call sites), `config.py` (`desk.user_id`) | M | Table-driven tests for every tier × principal; `by=` and a synthetic `author_id` never grant; `sender_chat`/forward never the admin; today's dashboard Pause and settings still work through the coordinator; `desk.user_id` unset grants no desk authority; a Telegram note from `desk.user_id` gets tiers 0–2; a gitbus-carried note never exceeds tier 0 plus the relay row, whatever alias it claims. |
+| 1.3a | **Quarantine record and ingress drop.** Evidence-bound `quarantine/<alias>` (self on trip; a peer on an inbound hit, with the honeytoken id); a quarantined bot's messages, notes, STATE writes and lease claims dropped before any side effect. | `channel.py`, `state_link.py`, `routing.py` | M | Tests: each ingress kind from a quarantined bot ignored; a record without the writer's own evidence, or whose `message_id`/sender does not match the peer's copy, ignored; a quarantined bot cannot write quarantines; the desk cannot be quarantined. |
 | 1.3b | **Quarantine in the gate and owed rows.** Quarantined bots' ASSIGN lines and PR verdicts ignored; the transport writes the quarantine set to a local file the offline gate reads; owed rows reassigned by the coordinator. | `merge_gate.py`, `guard.py`, `channel.py`, `owed.py` | M | Tests: a verdict signed by a quarantined bot does not count; an ASSIGN from one is ignored; its owed rows move. |
-| 1.4 | **Unquarantine with a code.** One release card per quarantine event, from a non-quarantined bot; `/unquarantine@bot <code>`; single-use, replay-safe; peers verify sender id and code. | `channel.py`, `commands.py` | M | Tests: wrong, expired, replayed code; non-admin; anonymous admin; peer bot; a card posted by the quarantined bot: all refused. The admin with the code releases every alias of the event everywhere; `/release` still lifts `/hold`. |
+| 1.4 | **Unquarantine with a code.** One release card per quarantine event, by the §4.4 election (a quarantined bot only when no other is online); first card per event wins; `/unquarantine@bot <code>`; single-use, replay-safe; peers verify sender id and code. | `channel.py`, `commands.py` | M | Tests: wrong, expired, replayed code; non-admin; anonymous admin; peer bot: all refused; a quarantined bot's card is ignored while a non-quarantined bot is online, and used when none is; two peers posting at once leave one card in force. The admin with the code releases every alias of the event everywhere; `/release` still lifts `/hold`. |
 | 1.5 | **Same-host quarantine** (`security.quarantine_host`). Pulse carries an HMAC host fingerprint. | `channel.py`, `config.py` | S | Tests: one trip quarantines every bot with the same fingerprint when on, none when off; a fingerprint not made with the host secret does not match. |
 
 **Gate:** a drill on the real swarm: plant-and-trip a honeytoken on one bot; its host peers are
 quarantined and the others ignore them; a dashboard Resume (the coordinator's page **and** the frozen
 bot's own page) is refused; no bot and no page can release it; the admin's
-`/unquarantine@bot <code>` does, once.
+`/unquarantine@bot <code>` does, once. Then a **single-host** case: trip a bot with every online
+bot on that host (quarantine_host on), a card still appears, and the admin's code releases them.
 
 ### Phase 2: the desk, read-only (§3, §9)
 
@@ -688,9 +710,9 @@ only its project to the next member; a non-member bot spends zero tokens on eith
 | 6.1 | Ledger v2 fields (incl. `turn_id`, `cost_kind`); old rows load. | `usage.py` | S | Round-trip; `tokens_in` still the sum; a missing kind stays `None`. |
 | 6.2 | Adapters keep token kinds apart: rewrite `usage_tokens`, per-adapter capability table. | `adapters/*.py` | M | Per-adapter tests on recorded JSON; "not reported" (`None`) distinct from a reported `0`. |
 | 6.3 | Record project, role, adapter, account at turn time. | `channel.py` | S | A project turn records them. |
-| 6.4 | **Price book**: accounts, prices with `valid_from` and windows, matching, `/price`, `/account`. Shipped defaults each cite `source` and `as_of`. | new `swarmly/telegram/prices.py`, `prices.yaml`, `commands.py` | M | Matching (exact, glob, history, window) tests; a test fails any default row without a source. |
+| 6.4 | **Price book**: accounts, prices with `valid_from` and windows, matching, `/price`, `/account`. Shipped defaults each cite `source` and `as_of`. | new `swarmly/telegram/prices.py`, `prices.yaml`, `commands.py` | M | Matching (exact, glob, history, window) tests; a test fails any default row without a source, and a fixture test checks each shipped row against the page its `source`/`as_of` cites. |
 | 6.5 | Cost estimate per turn. | `usage.py`, `channel.py` | S | Arithmetic incl. off-peak; unknown → `None`; a Claude-on-plan turn never lands in Spend. |
-| 6.6 | Spool cursor in the pulse, desk ack and backfill; desk ledger de-duplicates by `turn_id`. | `channel.py`, `desk/ledger.py` | M | A burst of more than 10 turns arrives whole over later beats; restart-safe de-dup. |
+| 6.6 | Spool cursor in the pulse, desk ack in the desk's pulse (per-alias cursor map) and backfill; desk ledger de-duplicates by `turn_id`. | `channel.py`, `desk/ledger.py` | M | A burst of more than 10 turns arrives whole over later beats; restart-safe de-dup. |
 | 6.7 | Plan-fee allocation and plan use. | `desk/costs.py` | S | Month allocation tests; first month marked partial; quota shown where reported. |
 | 6.8 | "Check prices" diff from LiteLLM/OpenRouter, accepted row by row. | `desk/price_check.py` | M | Diff from a recorded fixture; nothing applied without acceptance; a malformed upstream is refused. |
 
