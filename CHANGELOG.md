@@ -6,19 +6,6 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### Changed
-
-- **The live web dashboard is decoupled from the coordinator lease.** Any transport with
-  `web.enabled` can serve the dashboard instead of gating on holding the lease; a bot that
-  is not the named coordinator waits `WEB_PRIMARY_GRACE_SECONDS` (30 s) while the primary is
-  up before trying to bind, and a running server stays up when the lease moves or the bot is
-  paused/frozen (stopping only when `web` is disabled). Pulses now advertise
-  `status["web"]["serving"]` so the Mini App button follows the serving bot, per-bot
-  lifecycle actions (`bot.*`) and `swarm.failback` are allowed from any bot's dashboard,
-  known peers' admin-signed per-bot lifecycle `CONTROL` notes are accepted regardless of
-  who holds the lease, and model/effort/setting forwarding allows `PAUSED`/`FROZEN` peers
-  to receive updates to apply when they resume.
-
 ### Added
 
 - **A GitHub account for the swarm** ([docs/PROJECTS.md](docs/PROJECTS.md) §6): why the bots

@@ -4466,14 +4466,12 @@ class AgentChannel:
         status = self.status_snapshot(now).to_dict()
         web = self.web_settings()
         if web is not None and getattr(web, "enabled", False):
-            server = getattr(self, "_web_server", None)
             status["web"] = {
                 "public_host": str(getattr(web, "public_host", "") or ""),
                 "bot_username": str(self.config.identity.username or "").lstrip("@"),
                 # #510: the loopback port this config names, so `check` can see two bots on
                 # one host pointed at the same number without reading either bot's config.
                 "port": int(getattr(web, "port", 0) or 0),
-                "serving": bool(server is not None and getattr(server, "running", False)),
             }
         usage = self._pulse_usage(now)
         if usage:
@@ -5024,7 +5022,7 @@ class AgentChannel:
                                      roles=self.control_roles(),
                                      limit=self.config.limits.max_message_chars)
         if self.web_settings() is not None and getattr(self.web_settings(), "enabled", False):
-            holder = self._serving_dashboard_bot()
+            holder = str(self.current_coordinator() or self.config.identity.alias)
             if not self._holder_public_host(holder):
                 text += f"\nDashboard: local only on {holder}"
         return text
@@ -5065,50 +5063,8 @@ class AgentChannel:
         return roles
 
     # -- the local web page (issue #240) ------------------------------------------------
-    #: How long a non-primary bot waits before binding while the named coordinator is up.
-    WEB_PRIMARY_GRACE_SECONDS = 30.0
     #: How long a port that could not be bound is left alone before it is tried again.
     WEB_RETRY_SECONDS = 60.0
-
-    def _serving_dashboard_bot(self) -> str:
-        """Bot serving the web dashboard: this bot, an advertising peer, or the lease holder."""
-        server = getattr(self, "_web_server", None)
-        if server is not None and getattr(server, "running", False):
-            return str(self.config.identity.alias or "")
-        try:
-            peers = self.presence().peers or {}
-        except Exception:                         # noqa: BLE001 - fall back to lease holder
-            peers = {}
-        serving_with_host: List[str] = []
-        serving_any: List[str] = []
-        for name, peer in peers.items():
-            data = (peer.snapshot or {}).get("web") if peer else None
-            if not isinstance(data, dict) or data.get("serving") is not True:
-                continue
-            alias = str(name).strip()
-            serving_any.append(alias)
-            if str(data.get("public_host") or "").strip():
-                serving_with_host.append(alias)
-        preferred = (self.named_coordinator(), self.current_coordinator())
-        if serving_with_host:
-            for want in preferred:
-                want_low = str(want or "").strip().lower()
-                if want_low:
-                    for candidate in serving_with_host:
-                        if candidate.lower() == want_low:
-                            return candidate
-            return sorted(serving_with_host, key=str.lower)[0]
-        if serving_any:
-            # A peer explicitly advertises local-only serving: prefer it over falling back
-            # to a lease holder that is not serving the dashboard.
-            for want in preferred:
-                want_low = str(want or "").strip().lower()
-                if want_low:
-                    for candidate in serving_any:
-                        if candidate.lower() == want_low:
-                            return candidate
-            return sorted(serving_any, key=str.lower)[0]
-        return str(self.current_coordinator() or self.config.identity.alias)
 
     def mini_app_url(self) -> str:
         """The address a Mini App opens, or ``""`` when there is nowhere to open (#240).
@@ -5125,14 +5081,14 @@ class AgentChannel:
         web = self.web_settings()
         if web is None or not getattr(web, "enabled", False):
             return ""
-        holder = self._serving_dashboard_bot()
+        holder = str(self.current_coordinator() or self.config.identity.alias)
         if not self._holder_public_host(holder):
             return ""
         username = self._holder_bot_username(holder)
         return f"https://t.me/{username}?startapp=dashboard" if username else ""
 
     def mini_app_link(self) -> str:
-        """The serving bot's public dashboard address, or empty when local-only."""
+        """The current lease holder's public dashboard address, or empty when local-only."""
         return self.mini_app_url()
 
     def _holder_public_host(self, holder: str) -> str:
@@ -5370,16 +5326,20 @@ class AgentChannel:
         return scores
 
     def _sync_web_dashboard(self, *, now: Optional[float] = None) -> str:
-        """Serve the web dashboard whenever enabled, preferring the named coordinator (#240).
+        """Serve the page while this bot holds the lease; stop when it does not (#240, #510).
 
-        Any transport with ``web.enabled`` tries to bind ``web.port``: the dashboard no
-        longer stops or gates on the coordinator lease, so per-bot controls stay reachable even
-        when the lease moves or this bot is paused/frozen. Two local transports on the same
-        ``web.port`` cannot bind at once (``_ExclusiveHTTPServer`` enforces single-bind, and a
-        failed bind retries after :attr:`WEB_RETRY_SECONDS`), so a bot that is not the named
-        coordinator waits :attr:`WEB_PRIMARY_GRACE_SECONDS` while the named coordinator is up
-        before trying to bind, letting the primary claim the port first on startup. Only
-        disabling ``web`` stops an already-running server.
+        The page belongs to the lease holder, for the same reason the pin does: one transport
+        answers for the swarm. Started on the first beat that finds this bot coordinating,
+        stopped on the first that finds it has been replaced -- so a failover moves the page
+        with the lease instead of leaving a stale one answering on an old host.
+
+        A bot that does not hold the lease **never binds** ``web.port`` (#510). It used to
+        serve a small lease pointer there, which is how four transports on one host came to
+        listen on ``127.0.0.1:8787`` at once and the tunnel reached a pointer page instead of
+        the dashboard. One number per host is enough because the tunnel follows the lease, so
+        the pointer went with the shared port it was squatting on; stopping the server on the
+        first beat that finds this bot replaced is what leaves the port free for the new
+        holder, which binds it on its next retry within :attr:`WEB_RETRY_SECONDS`.
         """
         from swarmly.telegram import webui
         moment = self.presence_clock() if now is None else float(now)
@@ -5391,20 +5351,16 @@ class AgentChannel:
                 self._web_server = None
                 return "stopped: web dashboard is off"
             return "off"
+        if not self.is_coordinator(now=moment):
+            if server is not None:
+                # Released here, on the first beat that finds this bot replaced: the port is
+                # the new holder's to bind, and holding it would take the page from it.
+                server.stop()
+                self._web_server = None
+                return "stopped: not the lease holder (the port belongs to it)"
+            return "off: not the lease holder (the port belongs to it)"
         if server is not None and server.running:
             return "serving " + server.url
-        named = str(self.named_coordinator() or "").strip()
-        me = str(self.config.identity.alias or "").strip()
-        is_primary = (named.lower() == me.lower()) if named else self.is_named_coordinator()
-        if named and not is_primary:
-            primary_state = self.peer_state(named)
-            if primary_state and primary_state != snapshot_mod.DOWN:
-                waited_from = getattr(self, "_web_primary_wait_since", None)
-                if waited_from is None:
-                    self._web_primary_wait_since = moment
-                    waited_from = moment
-                if moment - waited_from < self.WEB_PRIMARY_GRACE_SECONDS:
-                    return f"waiting: {named} is the primary coordinator ({primary_state})"
         # A port that cannot be bound is not worth a warning per heartbeat (review, #256):
         # one line, then a quiet retry interval -- the port may be a peer's for a moment
         # during a failover, and the operator needs the fact once, not sixty times an hour.
@@ -5457,41 +5413,16 @@ class AgentChannel:
             logger.warning("control centre: peer usage is not readable", exc_info=True)
         return usage
 
-    #: Actions the web dashboard may press on any bot regardless of lease holder.
-    DASHBOARD_ANYWHERE = (
-        "bot.resume",
-        "bot.pause",
-        "bot.settings",
-        "bot.restart",
-        "bot.offline",
-        "bot.model",
-        "bot.effort",
-        "swarm.failback",
-    )
-    #: Per-bot lifecycle actions accepted as CONTROL notes from any known peer when admin-signed.
-    PEER_LIFECYCLE_ACTIONS = (
-        "bot.resume",
-        "bot.pause",
-        "bot.settings",
-        "bot.restart",
-        "bot.offline",
-        "bot.model",
-        "bot.effort",
-    )
-
     def apply_control_note(self, text: str, *, sender: str = "") -> str:
         """Apply a ``CONTROL`` note addressed to this bot. Returns what it did, for a test.
 
         Three checks, in this order, and none of them trusts the note's own words:
 
-        1. **Who sent it.** Swarm-wide controls belong to the coordinator: only its notes
-           are obeyed while a lease is readable, and only a known peer's when it is not.
-           Per-bot lifecycle controls (:attr:`PEER_LIFECYCLE_ACTIONS`, not ``swarm.*``) are
-           also accepted from any known peer whose ``by=`` is this bot's admin, since the
-           web dashboard can run independently of the lease. Without this and the admin
-           check, ``by=`` -- which is free text -- would let any bot on the bus write an
-           admin's id and stop the swarm. A note from this bot itself, or from nobody, is
-           never a peer's press.
+        1. **Who sent it.** A press lands on the transport that holds the dashboard, and that
+           is the coordinator: only its notes are obeyed while a lease is readable, and only
+           a known peer's when it is not. Without this, ``by=`` -- which is free text -- would
+           let any bot on the bus write an admin's id and stop the swarm. A note from this bot
+           itself, or from nobody, is never a peer's press.
         2. **Who it names.** This bot by its alias, or ``*`` for a swarm-wide control.
            ``self`` is the sender's own bot (the one the dashboard's buttons act on).
         3. **Which admin pressed.** The id must be *this* bot's admin, so a peer repeats the
@@ -5503,7 +5434,7 @@ class AgentChannel:
         note = press_mod.parse_note(text)
         if note is None:
             return "not a control note"
-        if not self._note_sender_may_command(sender, note.action, by=note.by):
+        if not self._note_sender_may_command(sender, note.action):
             logger.warning("control note for %s refused: %r does not hold the dashboard",
                            self.config.identity.alias, sender)
             return f"refused: {sender or 'an unknown bot'} does not hold the dashboard"
@@ -5550,24 +5481,21 @@ class AgentChannel:
         logger.info("control: %s applied from a peer note (by=%s)", note.action, note.by)
         return f"applied: {note.action}"
 
-    def _note_sender_may_command(self, sender: str, action: str = "", *,
-                                 by: Any = None) -> bool:
+    def _note_sender_may_command(self, sender: str, action: str = "") -> bool:
         """Whether a bot that sent a CONTROL note may command this one.
 
-        The coordinator holds the swarm controls, so its notes are the ones that count;
-        while no lease is readable, any *known* peer of this swarm is accepted, because a
-        swarm that cannot read its lease still has to be stoppable. Per-bot lifecycle actions
-        (:attr:`PEER_LIFECYCLE_ACTIONS`) are also accepted from any known peer when ``by``
-        passes :meth:`_is_my_admin`, even when another live coordinator exists. A note from
-        this bot itself, from an empty sender, or from a stranger is refused either way.
+        The coordinator holds the dashboard, so its notes are the ones that count; while no
+        lease is readable, any *known* peer of this swarm is accepted, because a swarm that
+        cannot read its lease still has to be stoppable. A note from this bot itself, from an
+        empty sender, or from a stranger is refused either way.
 
         **One exception, and only for the hand-over (#154).** The bot that gives the role away
         writes the note *and then* yields, so by the time a peer reads it the giver is no
         longer the live coordinator -- the note would always be refused, and the role would
         never move. A ``swarm.lease`` note is therefore also obeyed from the bot the lease
         still *records* as the holder at that term: that is exactly the bot allowed to give
-        the role away, and it is nobody else. Every other swarm control keeps the strict rule,
-        so a lapsed holder still acts on nothing (#126).
+        the role away, and it is nobody else. Every other control keeps the strict rule, so a
+        lapsed holder still acts on nothing (#126).
         """
         who = str(sender or "").strip().lower()
         me = str(self.config.identity.alias or "").strip().lower()
@@ -5587,12 +5515,10 @@ class AgentChannel:
                 logger.info("control note: %s posted the hand-over and then yielded; obeying it",
                             sender)
                 return True
-        peers = {str(alias).strip().lower() for alias in
-                 (getattr(self.config, "peers", None) or {})}
-        if str(action or "") in self.PEER_LIFECYCLE_ACTIONS:
-            return who in peers and self._is_my_admin(by)
         if leader:
             return False
+        peers = {str(alias).strip().lower() for alias in
+                 (getattr(self.config, "peers", None) or {})}
         return who in peers
 
     def _is_my_admin(self, user_id: Any) -> bool:
@@ -6221,15 +6147,14 @@ class AgentChannel:
         forward is not a setting, and the card shows the new value only once that bot's own
         beat carries it.
 
-        A bot that has stopped beating (``down``) is refused here, in words, before anything
-        goes out; ``paused`` and ``frozen`` peers still receive the forward so it applies once
-        they resume.
+        A bot that cannot apply anything right now -- paused, frozen, or no longer beating --
+        is refused here, in words, before anything goes out.
         """
         alias = str(target or "").strip().lstrip("@")
         found = control_mod.control(action)
         label = str(found.label if found else action).lower()
         state = self.peer_state(alias)
-        if state == snapshot_mod.DOWN:
+        if state in (snapshot_mod.PAUSED, snapshot_mod.FROZEN, snapshot_mod.DOWN):
             raise ControlRefused(
                 f"{alias} is {state}: nothing was sent -- {label} for it can be set once it is "
                 f"back, and guessing it as done would only mislead the page")
@@ -6240,10 +6165,6 @@ class AgentChannel:
             raise ControlRefused(
                 f"{alias} is already set to {label} {already}: nothing was sent, and nothing "
                 f"changed")
-        if state in (snapshot_mod.PAUSED, snapshot_mod.FROZEN):
-            return (f"sent {label} {value} to {alias}: it is {state}, so this applies when it "
-                    f"resumes under its own rules, and its card shows the new value once its next "
-                    f"beat reports it")
         return (f"sent {label} {value} to {alias}: it applies that under its own rules, and its "
                 f"card shows the new value once its next beat reports it")
 
@@ -6604,8 +6525,7 @@ class AgentChannel:
                        reason=decision.reason)
                 self._control_answer = decision.text
                 return decision.text
-            allow_anywhere = (via == "dashboard" and decision.action in self.DASHBOARD_ANYWHERE)
-            stale = "" if allow_anywhere else self._control_elsewhere()
+            stale = self._control_elsewhere()
             if stale:
                 # A dashboard from an earlier coordinator can outlive its failover (Telegram
                 # will not let this bot unpin everything), and its buttons would otherwise

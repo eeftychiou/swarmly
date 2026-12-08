@@ -138,12 +138,7 @@ coordinator has the dashboard: pressing the button is quieter.
 
 The live page (#345) draws the same controls from the same table — a `bot.` button on that bot's
 card, an `item.` button on its round item, the `swarm.` ones in its Controls panel — and each press
-takes the same route and leaves the same `via=dashboard` line. Any bot serving the web dashboard
-can run per-bot controls (`bot.resume`, `bot.pause`, `bot.settings`, `bot.restart`, `bot.offline`,
-`bot.model`, `bot.effort`) and `swarm.failback` even if another bot holds the lease (and picks
-can be forwarded to paused or frozen peers to apply when they resume); other swarm-wide actions
-still require the live coordinator lease, and Telegram button presses on an old coordinator's
-pinned card still defer to the current coordinator.
+takes the same route and leaves the same `via=dashboard` line.
 
 ### The settings form, and what each adapter exposes (#451)
 

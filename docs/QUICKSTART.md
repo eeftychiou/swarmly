@@ -77,7 +77,7 @@ Useful commands (answered by the transport, not the model): `/status`, `/pause`,
 
 - **The pinned card** in 📡 Swarm pulse shows every agent: working or idle, its model, today's
   turns, tokens and cost, and buttons to pause, resume or restart them.
-- **The live dashboard** (optional): add to your coordinator's (or any bot's) `config.yaml`
+- **The live dashboard** (optional): add to the coordinator's `config.yaml`
 
   ```yaml
   web:
