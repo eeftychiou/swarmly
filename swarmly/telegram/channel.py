@@ -44,7 +44,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import (Any, Callable, Dict, Iterable, List, Mapping, MutableMapping,
-                    NamedTuple, Optional, Set, Tuple, Union)
+                    NamedTuple, Optional, Sequence, Set, Tuple, Union)
 
 from swarmly.telegram.acks import AckTracker, parse_ttl
 from swarmly.telegram.adapters import AgentAdapter, IncomingMessage, build_adapter
