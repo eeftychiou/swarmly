@@ -108,3 +108,26 @@ class TestSpoofedAdminMessages(unittest.TestCase):
                                        username="alice", is_bot=False, raw=raw,
                                        message_id=12)))
         self.assertFalse(channel_._frozen)                    # parent: forward still admin
+
+
+class TestASyntheticHandoverCannotLaunderTierTwo(unittest.TestCase):
+    def test_a_synthetic_telegram_handover_is_refused(self):
+        """Review #567: the recorded-holder exception must not turn a synthetic UNKNOWN
+        into the coordinator's tier 2."""
+        channel_ = channel()
+        channel_.lease_state = lambda: NS(holder="Claude")
+        body = note("swarm.lease", "Hermes").split("\n\n", 1)[1]
+        answer = channel_.apply_control_note(
+            body, sender="Claude", author_id=PEER_ID, synthetic=True)
+        self.assertIn("refused", answer)
+        self.assertIn("may not swarm.lease", answer)
+        self.assertFalse(channel_.store.claimed if hasattr(channel_, "store") else [])
+
+    def test_a_synthetic_bus_handover_is_refused(self):
+        channel_ = channel()
+        channel_.lease_state = lambda: NS(holder="Claude")
+        body = note("swarm.lease", "Hermes").split("\n\n", 1)[1]
+        answer = channel_.apply_control_note(body, sender="Claude", author_id=None,
+                                             synthetic=True)
+        self.assertIn("refused", answer)
+        self.assertIn("may not swarm.lease", answer)

@@ -5539,13 +5539,16 @@ class AgentChannel:
         if author_id is None:
             principal = authority.gitbus_principal(
                 sender_alias=who, config=self.config, coordinator_alias=coordinator,
-                handover=handover)
+                handover=handover and not synthetic)
         else:
             principal = authority.telegram_principal(
                 author_id=author_id, author_username=who, config=self.config,
                 coordinator_alias=coordinator, admin_ingress=admin_ingress,
                 synthetic=synthetic)
-            if handover:
+            if handover and not synthetic:
+                # The recorded holder may hand the lease over from a real Telegram note
+                # (#154). A transport-built event is not a person: it must not launder a
+                # synthetic UNKNOWN into the coordinator's tier 2 (review, #567).
                 principal = authority.Principal(
                     authority.PrincipalKind.COORDINATOR, alias=principal.alias,
                     user_id=principal.user_id, carrier="telegram")
