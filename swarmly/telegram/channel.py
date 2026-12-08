@@ -644,7 +644,7 @@ class ChannelEvent:
     self_task: bool = False                # a brief this agent gave itself (topic or membership)
     reassembled: bool = False              # #29: the split parts of one reply, joined already
     from_model: bool = False               # a peer's post behind MODEL_MARK: a model's words
-    synthetic: bool = False                # built by the transport (a page press), not a person
+    real_ingress: bool = False             # set only by event_from_aiogram: a person's message
 
 
 class ControlRefused(Exception):
@@ -3494,17 +3494,23 @@ class AgentChannel:
         if envelope.type != MessageType.STATUS or (envelope.intent or "").upper() not in {
                 "FREEZE", "RESUME"} or not self._freeze_status_for_me(envelope):
             return None
-        broadcast = (envelope.to or "*").strip().lstrip("@") in {"", "*"}   # "@*" too
-        # A honeytoken stop is lifted by a person's own /resume@<bot> and nothing else: a
-        # targeted RESUME from a peer (or a FREEZE that swaps its ref for one a bare /resume
-        # lifts) would hand the stop back to whatever tripped it.
-        honeytoken = self._frozen and self._freeze_ref == "honeytoken"
-        if (((broadcast and self.config.limits.require_admin_for_broadcast) or honeytoken)
-                and not self.config.is_admin(event.author_id)):
+        intent = (envelope.intent or "").upper()
+        # A machine STATUS never touches a security stop: only the admin's typed, named
+        # /resume@<bot> lifts one.  That refuses a targeted/broadcast RESUME (which is how a
+        # bus writer would otherwise self-release) and a weaker FREEZE ref that would replace
+        # the security ref and hand the next resume back to whatever tripped it (#564).
+        if self._is_security_stop():
+            logger.warning("machine %s for %s refused: %s is a security stop", intent,
+                           self.config.identity.alias, self._freeze_ref)
             return format_message(Envelope(
                 type=MessageType.BLOCKED, to=self._alias_for(event), intent="UNAUTHORIZED",
                 ref=envelope.ref, rev=self._running_revision))
-        intent = (envelope.intent or "").upper()
+        broadcast = (envelope.to or "*").strip().lstrip("@") in {"", "*"}   # "@*" too
+        if broadcast and self.config.limits.require_admin_for_broadcast \
+                and not self.config.is_admin(event.author_id):
+            return format_message(Envelope(
+                type=MessageType.BLOCKED, to=self._alias_for(event), intent="UNAUTHORIZED",
+                ref=envelope.ref, rev=self._running_revision))
         if intent == "FREEZE":
             self._set_frozen(True, envelope.ref)
             ack_intent = "FROZEN"
@@ -3850,6 +3856,15 @@ class AgentChannel:
         now = self._wall()
         return {alias: dict(entry) for alias, entry in self._peers_frozen.items()
                 if entry.get("until") is None or float(entry["until"]) > now}
+
+    def _peer_security_stop(self, target: str) -> Optional[Dict[str, Any]]:
+        """The peer-freeze entry for *target* when it is a security stop, else None."""
+        wanted = str(target or "").strip().lstrip("@").lower()
+        for alias, entry in self.frozen_peers().items():
+            if alias.strip().lower() == wanted and \
+                    str(entry.get("ref") or "").lower() in SECURITY_FREEZE_REFS:
+                return entry
+        return None
 
     def blocked_peers(self) -> Dict[str, str]:
         """Peers that cannot act now, and why: paused, out of quota, or DOWN (#246).
@@ -5469,6 +5484,7 @@ class AgentChannel:
             # so this path never reports "applied" for something still in flight (#154).
             done = self._run_control_now(note.action, note.value)
         except ControlRefused as exc:           # a security stop only the typed command lifts
+            logger.warning("control note: %s refused: %s", note.action, exc)
             return str(exc)
         except Exception:                      # noqa: BLE001 - a note must not break routing
             logger.warning("control note: %s failed", note.action, exc_info=True)
@@ -5547,6 +5563,9 @@ class AgentChannel:
         *pending*, when given, is the value of the press being carried out: a restart is
         recorded **there**, not in channel state, so two presses at once cannot cancel each
         other's restart (#442).
+
+        A security stop that only the typed command may lift raises :class:`ControlRefused`,
+        so the presser is told why and no ``state=done`` note is posted (#564).
         """
         if value and action == "bot.settings":
             # A form a peer forwarded for this bot (#451): each field goes through the typed
@@ -5644,7 +5663,7 @@ class AgentChannel:
                              chat_id=self.config.identity.home_channel_id or 0,
                              author_id=self.config.identity.admin_user_id,
                              author_username=self.config.identity.name,
-                             thread_id=self._pick_topic(), synthetic=True)
+                             thread_id=self._pick_topic())
         if action == "bot.model":
             key = self._model_key(event)
             before = self._models.get(key)
@@ -5842,7 +5861,7 @@ class AgentChannel:
                             chat_id=self.config.identity.home_channel_id or 0,
                             author_id=self.config.identity.admin_user_id,
                             author_username=self.config.identity.name,
-                            thread_id=self._pick_topic(), synthetic=True)
+                            thread_id=self._pick_topic())
 
     def control_choices(self, action: str, target: str = "") -> List[Tuple[str, str]]:
         """The live choices a picker offers, read in code and costing no turn (#153).
@@ -6977,6 +6996,13 @@ class AgentChannel:
                                                      self.config.identity.alias.lower()):
             # Another bot's control travels as the CONTROL note the press already posts; that
             # bot applies it to itself (#117). Nothing to do here, and nothing to double-apply.
+            if action == "bot.resume":
+                stop = self._peer_security_stop(target)
+                if stop is not None:
+                    # The peer would refuse it; do not answer "done" or post state=done.
+                    raise ControlRefused(
+                        f"{target} is stopped on a {stop.get('ref') or 'security'} freeze; "
+                        f"only the admin's typed /resume@{target} in Telegram lifts it")
             return
         if action == "bot.offline":
             # The admin's Stop (#437): this bot is the one being stopped -- a press that
@@ -11626,8 +11652,9 @@ class AgentChannel:
         """Lift a pause, a pending one or a quota freeze. Whether there was one to lift.
 
         A security stop is lifted only by the admin's typed, named /resume@bot: only that
-        command passes *admin_verified*, so a CONTROL note, a page press, or a synthetic
-        event that happens to carry the admin's id cannot hand the stop back to its host. A
+        command passes *admin_verified*, so a CONTROL note, a page press, or a
+        transport-built event that happens to carry the admin's id cannot hand the stop back
+        to its host. A real Telegram message from the admin is the only verified ingress. A
         bare /resume for the whole swarm must not wave it through either."""
         if self._is_security_stop() and not (named and admin_verified):
             logger.info("security stop: %s stays frozen on %s until the admin types "
@@ -11780,7 +11807,7 @@ class AgentChannel:
         if command == "resume":
             self._announce_resumed = self._freeze_ref == "quota"     # peers route around it
             lifted = "honeytoken" if self._freeze_ref == "honeytoken" else "pause"
-            if not self._resume_self(admin_verified=not event.synthetic):
+            if not self._resume_self(admin_verified=event.real_ingress):
                 return f"▶ {alias} was not paused."
             # A machine RESUMED line too: peers drop the freeze and route work here again.
             # Its ref says which freeze was lifted, so peers can tell a honeytoken stop is over.
@@ -15493,7 +15520,7 @@ class AgentChannel:
                 # model's header is read here as prose, never acted on as machine traffic.
                 text = defuse_model_text(text)
         return ChannelEvent(
-            text=text, from_model=from_model,
+            text=text, from_model=from_model, real_ingress=True,
             chat_id=int(getattr(getattr(message, "chat", None), "id", 0)),
             author_id=getattr(author, "id", None),
             author_username=getattr(author, "username", None),

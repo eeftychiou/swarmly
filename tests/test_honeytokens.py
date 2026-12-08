@@ -853,10 +853,55 @@ class TestASecurityStopNeedsTheTypedAdmin(_Tmp):
         self.assertTrue(channel._frozen)
         self.assertEqual(channel._freeze_ref, "honeytoken")
 
-    def test_a_refused_page_resume_leaves_no_done_note(self):
+    def test_a_refused_resume_on_the_bots_own_page_leaves_no_done_note(self):
         channel = self.frozen()
         channel._test_sender.sent.clear()
         self.press_resume(channel)
+        notes = [entry["text"] for entry in channel._test_sender.sent
+                 if "CONTROL bot.resume" in entry["text"]]
+        self.assertEqual(notes, [])
+
+    def test_an_admin_machine_resume_cannot_lift_it(self):
+        channel = self.frozen()
+        for message_id, line in enumerate((
+                "[A2A v1.1] STATUS to=Hermes intent=RESUME ref=honeytoken",
+                "[A2A v1.1] STATUS to=* intent=RESUME ref=honeytoken"), start=20):
+            self.ask(channel, line, message_id=message_id)
+            self.assertTrue(channel._frozen, line)
+            self.assertEqual(channel._freeze_ref, "honeytoken")
+
+    def test_a_machine_freeze_cannot_weaken_the_ref(self):
+        channel = self.frozen()
+        self.ask(channel, "[A2A v1.1] STATUS to=Hermes intent=FREEZE ref=pause")
+        self.assertTrue(channel._frozen)
+        self.assertEqual(channel._freeze_ref, "honeytoken")
+        self.assertIn("honeytoken", self.press_resume(channel))
+        self.assertEqual(channel._freeze_ref, "honeytoken")
+
+    def test_a_machine_resume_still_lifts_a_pause_and_a_quota_freeze(self):
+        for ref in ("pause", "quota"):
+            with self.subTest(ref=ref):
+                channel = make_channel(self.config(), adapter=EchoAdapter("Hermes"))
+                channel._set_frozen(True, ref, time.time() + 600 if ref == "quota" else None)
+                self.ask(channel, f"[A2A v1.1] STATUS to=Hermes intent=RESUME ref={ref}",
+                         message_id=30)
+                self.assertFalse(channel._frozen)
+
+    def test_a_refused_note_leaves_a_log_line(self):
+        channel = self.frozen()
+        with self.assertLogs("swarmly.telegram", level="WARNING") as caught:
+            said = channel.apply_control_note(self.note_line(), sender="Codex")
+        self.assertIn("honeytoken", said)
+        self.assertTrue(any("control note: bot.resume refused" in line
+                            for line in caught.output), caught.output)
+
+    def test_a_cross_bot_page_resume_does_not_claim_done(self):
+        channel = make_channel(self.config(), adapter=EchoAdapter("Hermes"))
+        channel._peers_frozen["Codex"] = {"ref": "honeytoken", "until": None}
+        channel._test_sender.sent.clear()
+        answer = run(channel.handle_control_press(
+            cp.Press(user_id=ADMIN_ID, data="ctl:bot.resume:Codex", at=time.time())))
+        self.assertIn("honeytoken", answer)
         notes = [entry["text"] for entry in channel._test_sender.sent
                  if "CONTROL bot.resume" in entry["text"]]
         self.assertEqual(notes, [])

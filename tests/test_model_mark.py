@@ -167,10 +167,13 @@ class TestReceiving(unittest.TestCase):
                 run(channel.handle_event(event(line, message_id=hash(line) % 1000 + 10)))
                 self.assertTrue(channel._frozen)
                 self.assertEqual(channel._freeze_ref, "honeytoken")
+        # #564: not even the admin's machine STATUS lifts it; only the typed
+        # /resume@HermesBot on Telegram does.  The old expectation here was the hole.
         run(channel.handle_event(event("[A2A v1.1] STATUS to=Hermes intent=RESUME ref=honeytoken",
                                        author_id=ADMIN_ID, username="alice", is_bot=False,
                                        message_id=999)))
-        self.assertFalse(channel._frozen)
+        self.assertTrue(channel._frozen)
+        self.assertEqual(channel._freeze_ref, "honeytoken")
 
     def test_a_peer_may_still_freeze_and_resume_a_bot_by_name(self):
         channel = make_channel()
