@@ -47,6 +47,9 @@ def channel_with_table(*, role=None):
     channel._run_own_task = lambda text, chat, thread, name: turns.append(
         (text, chat, thread, name))
     channel._test_turns = turns
+    notices = []
+    channel._post_notice = lambda text, chat, thread: notices.append((text, chat, thread))
+    channel._test_notices = notices
     return channel
 
 
@@ -197,8 +200,10 @@ class TestNoNewsNoTurnInTheTransport(unittest.TestCase):
         self.assertEqual(len(channel._test_turns), 2)
         self.assertEqual(channel._test_table[1].load()[0].wakes, 2)
         channel.owed_wake_tick(now=1000.0 + 2 * WAKE_GRACE + 2)  # still ignored: the admin
-        self.assertEqual(len(channel._test_turns), 3)
-        self.assertIn("Owed-row escalation", channel._test_turns[-1][0])
+        self.assertEqual(len(channel._test_turns), 2)          # escalation is a notice, not a turn
+        self.assertEqual(len(channel._test_notices), 1)
+        self.assertIn("owed row needs you", channel._test_notices[0][0])
+        self.assertIn("/owed close", channel._test_notices[0][0])
         self.assertTrue(channel._test_table[1].load()[0].escalated)
 
     def test_closed_rows_wake_nobody(self):
@@ -220,6 +225,9 @@ class TestTakingOverAFrozenOrFormerCoordinatorsRows(unittest.TestCase):
     def channel(self, *, pending=True):
         channel = channel_with_table(role="coordinator")
         self.addCleanup(channel._test_table[0].cleanup)
+        from swarmly.telegram.config import ProjectSettings
+        channel.config.projects = {"p": ProjectSettings(key="p", repo="owner/repo", cwd=".", topics=[])}
+        channel.owed_item_reader = lambda _repo, _label: "open"
         channel.is_coordinator = lambda **_kwargs: True
         channel._former_coordinator = "Codex"
         channel._former_at = 1000.0
@@ -428,12 +436,15 @@ class TestAnEscalationWakesTheAdminOnce(unittest.TestCase):
         row = bot_row(topic=token, observed="green", woken="green", wakes=2)
         channel._test_table[1].save_all([row])
         channel.owed_wake_tick(now=1000.0)
-        self.assertEqual(len(channel._test_turns), 1)
-        text, chat_id, thread_id, _name = channel._test_turns[0]
-        self.assertIn("Owed-row escalation", text)
-        self.assertIn("admin", text)
+        self.assertEqual(channel._test_turns, [])
+        self.assertEqual(len(channel._test_notices), 1)
+        text, chat_id, thread_id = channel._test_notices[0]
+        self.assertIn("owed row needs you", text)
+        self.assertIn("/owed close", text)
+        self.assertIn("/project disable", text)
         # The admin is spoken to in General, not in the discussion the debt lives in.
         self.assertEqual((chat_id, thread_id), (GROUP, None))
         # Marked, so it never comes back.
         self.assertEqual(channel.owed_wake_tick(now=1060.0), [])
+        self.assertEqual(len(channel._test_notices), 1)
         self.assertTrue(channel._test_table[1].load()[0].escalated)

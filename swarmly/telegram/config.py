@@ -197,7 +197,8 @@ def _parse_float(where: str, value: Any, default: float) -> float:
 #: against :class:`ChannelLimits`.
 KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
     "": ("agent", "peers", "adapter", "limits", "fallback", "bus", "projects", "github",
-         "control", "web", "public_redactions", "swarm", "state", "security", "sandbox"),
+         "control", "web", "public_redactions", "swarm", "state", "security", "sandbox",
+         "owed"),
     "agent": ("name", "alias", "bot_token", "bot_token_env", "home_channel_id",
               "admin_user_id", "maintainer_username", "allowed_users", "git_name",
               "git_email", "role"),
@@ -209,7 +210,8 @@ KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
             "folder", "gdrive", "swarm", "swarm_agent", "allow_unsigned", "senders",
             "mirror_handoffs"),
     "fallback": ("gitbus_root", "gitbus_ref", "gitbus_poll_minutes"),
-    "projects": ("repo", "cwd", "topics", "worktrees", "reply_chars"),
+    "projects": ("repo", "cwd", "topics", "worktrees", "reply_chars", "enabled"),
+    "owed": ("adopt_max_age_hours", "unreachable_checks", "max_age_days", "max_lifetime_wakes"),
     "security": ("honeytokens", "honeytokens_file"),
     "sandbox": ("backend", "image", "home", "mounts", "env", "docker", "network", "memory",
                 "cpus", "pids_limit", "ports", "user"),
@@ -244,7 +246,7 @@ def unknown_keys(data: Dict[str, Any]) -> List[str]:
 
     report("", data, KNOWN_KEYS[""])
     for section in ("agent", "adapter", "bus", "fallback", "github", "swarm", "security",
-                    "sandbox"):
+                    "sandbox", "owed"):
         raw = data.get(section)
         if isinstance(raw, dict):
             report(section, raw, KNOWN_KEYS[section])
@@ -1057,6 +1059,59 @@ class ProjectSettings:
     #: Issue #31: this project's topics get this reply budget instead of ``limits.reply_chars``.
     #: None (the default) keeps the global one, so a config without it behaves as before.
     reply_chars: Optional[int] = None
+    enabled: bool = True
+
+
+OWED_SETTING_KEYS: Tuple[str, ...] = (
+    "adopt_max_age_hours", "unreachable_checks", "max_age_days", "max_lifetime_wakes",
+)
+
+
+def owed_setting_problem(key: str, value: Any) -> Optional[str]:
+    """Why *value* cannot be used as ``owed.<key>``, or None when it is valid."""
+    if key not in OWED_SETTING_KEYS:
+        return f"unknown owed setting {key!r}"
+    if isinstance(value, bool):
+        kind = "a whole number" if key in ("unreachable_checks", "max_lifetime_wakes") else "a number"
+        return f"owed.{key} must be {kind} (got {value!r})"
+    if key in ("unreachable_checks", "max_lifetime_wakes"):
+        try:
+            text = str(value).strip()
+            if not text or (isinstance(value, float) and not value.is_integer()):
+                raise ValueError(key)
+            val = int(value) if isinstance(value, int) else int(text)
+        except (TypeError, ValueError):
+            return f"owed.{key} must be a whole number (got {value!r})"
+        if val < 1:
+            return f"owed.{key} must be at least 1 (got {val!r})"
+        return None
+    try:
+        val_f = float(value)
+    except (TypeError, ValueError):
+        return f"owed.{key} must be a number (got {value!r})"
+    if not math.isfinite(val_f) or val_f < 0:
+        return f"owed.{key} must be a non-negative number (got {value!r})"
+    return None
+
+
+@dataclass
+class OwedSettings:
+    """Bounds on owed-row adoption, unreachable parking, expiry, and lifetime wakes."""
+
+    adopt_max_age_hours: float = 24.0
+    unreachable_checks: int = 3
+    max_age_days: float = 7.0
+    max_lifetime_wakes: int = 3
+
+    def __post_init__(self) -> None:
+        for key in OWED_SETTING_KEYS:
+            problem = owed_setting_problem(key, getattr(self, key))
+            if problem:
+                raise ConfigError(problem)
+        self.adopt_max_age_hours = float(self.adopt_max_age_hours)
+        self.unreachable_checks = int(self.unreachable_checks)
+        self.max_age_days = float(self.max_age_days)
+        self.max_lifetime_wakes = int(self.max_lifetime_wakes)
 
 
 @dataclass
@@ -1185,6 +1240,7 @@ class AgentConfig:
     #: Run the agent's CLI in a container (``sandbox.backend: docker``; off by default).
     #: Config-only, like ``security``: a boundary a chat could switch off is no boundary.
     sandbox: SandboxSettings = field(default_factory=SandboxSettings)
+    owed: OwedSettings = field(default_factory=OwedSettings)
     #: Issue #22: literal -> replacement, applied to everything that leaves the host (bus
     #: payloads and GitHub-facing text). Empty by default: nothing is redacted until the
     #: operator names what is sensitive on this machine.
@@ -1450,6 +1506,7 @@ class AgentConfig:
                 cwd_raw = pval.get("cwd")
                 cwd = str(cwd_raw).strip() if cwd_raw is not None else ""
                 worktrees = _parse_bool(f"projects.{pkey}.worktrees", pval.get("worktrees", False))
+                enabled = _parse_bool(f"projects.{pkey}.enabled", pval.get("enabled", True))
                 reply_chars = None
                 if pval.get("reply_chars") is not None and pval.get("reply_chars") != "":
                     reply_chars = _parse_int(f"projects.{pkey}.reply_chars",
@@ -1491,6 +1548,7 @@ class AgentConfig:
                     topics=parsed_topics,  # type: ignore[arg-type]
                     worktrees=bool(worktrees),
                     reply_chars=reply_chars,
+                    enabled=bool(enabled),
                 )
 
         github_raw = data.get("github")
@@ -1630,6 +1688,23 @@ class AgentConfig:
                 "desktop app's live session, not a CLI; use "
                 f"{adapter.type.replace('_thread', '')} instead")
 
+        owed_raw = data.get("owed")
+        owed_coerced: Dict[str, Any] = {}
+        if owed_raw is not None:
+            if not isinstance(owed_raw, dict):
+                raise ConfigError("'owed' must be a mapping")
+            _owed_defaults = OwedSettings()
+            for key in OWED_SETTING_KEYS:
+                if key not in owed_raw:
+                    continue
+                val = owed_raw[key]
+                problem = owed_setting_problem(key, val)
+                if problem:
+                    raise ConfigError(problem)
+                default = getattr(_owed_defaults, key)
+                owed_coerced[key] = int(val) if isinstance(default, int) else float(val)
+        owed = OwedSettings(**owed_coerced)
+
         unknown = unknown_keys(data)
         # Review P1-8: only numeric user ids authorise a person.
         unknown += [f"agent.allowed_users: {name!r} is a handle, ignored: list the person's "
@@ -1642,6 +1717,7 @@ class AgentConfig:
         return cls(identity=identity, peers=peers, peer_roles=peer_roles, adapter=adapter, limits=limits,
                    fallback=fallback, bus=bus, projects=projects_dict, github=github,
                    control=control, web=web, state=state, security=security, sandbox=sandbox,
+                   owed=owed,
                    public_redactions=public_redactions, swarm=swarm, source_path=source_path,
                    _bus_poll_minutes_explicit=bool(bus_poll_explicit),
                    unknown_keys=unknown)

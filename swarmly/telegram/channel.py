@@ -63,9 +63,10 @@ from swarmly.telegram.commands import (
     status_reply,
     where_reply,
 )
-from swarmly.telegram.config import (EFFORT_LEVELS, MAX_PARALLEL_TURNS, MAX_REPLY_PARTS, AgentConfig,
-                                     MODEL_NAME, MODEL_TYPES, effort_problem,
-                                     model_problem, parallel_problem)
+from swarmly.telegram.config import (EFFORT_LEVELS, MAX_PARALLEL_TURNS, MAX_REPLY_PARTS,
+                                     OWED_SETTING_KEYS, AgentConfig, MODEL_NAME, MODEL_TYPES,
+                                     OwedSettings, effort_problem, model_problem,
+                                     owed_setting_problem, parallel_problem)
 from swarmly.telegram import native as native_cli
 from swarmly.telegram import topic_filter
 from swarmly.telegram.poll import bus_poll_once
@@ -845,7 +846,24 @@ class AgentChannel:
         #: When each ``(repo, "#N")`` was last asked about on GitHub, and the ones it showed
         #: merged -- final, so they are never asked about again and the sweep counts them done.
         self._owed_item_checked: Dict[Tuple[str, str], float] = {}
+        self._owed_unresolved_checked: Dict[str, float] = {}
         self._owed_merged: Optional[Set[Tuple[str, str]]] = None     # read on first use
+        self._owed_closed: Optional[Set[Tuple[str, str]]] = None
+        self._owed_unreachable_path = _state_file(config, "owed-unreachable")
+        _raw_unreachable = load_state(self._owed_unreachable_path, "owed unreachable counts")
+        self._owed_unreachable_counts: Dict[str, int] = {
+            str(k): int(v) for k, v in _raw_unreachable.items()
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and int(v) > 0
+        }
+        self._owed_settings_path = _state_file(config, "owed-settings")
+        _raw_owed_cfg = load_state(self._owed_settings_path, "owed settings")
+        self._owed_overrides: Dict[str, Any] = {}
+        for _okey, _oval in _raw_owed_cfg.items():
+            if _okey in OWED_SETTING_KEYS and owed_setting_problem(_okey, _oval) is None:
+                self._owed_overrides[_okey] = (
+                    int(_oval) if _okey in ("unreachable_checks", "max_lifetime_wakes")
+                    else float(_oval)
+                )
         #: The round items the last sweep saw: ``(repo, "#item") -> "#pr"`` (the PR that
         #: carries it, or the item itself), so a row written under an issue asks about its PR.
         self._owed_round_prs: Dict[Tuple[str, str], str] = {}
@@ -1952,6 +1970,10 @@ class AgentChannel:
         parallel = self.max_parallel_turns()
         source = "(override)" if self._parallel_override is not None else ""
         result += f" parallel={parallel}{source}"
+        if self._owed_overrides:
+            parts = [f"{k}={self._format_owed_setting(k, v)}"
+                     for k, v in sorted(self._owed_overrides.items())]
+            result += " owed_overrides=" + ",".join(parts)
         if event is not None:
             proj = self.router.project_for(event.chat_id, event.thread_id)
             if proj:
@@ -2273,7 +2295,8 @@ class AgentChannel:
         command, target = parsed
         if command == "effort":
             command = "reasoning"
-        if command not in (*DIAG_COMMANDS, "model", "reasoning", "parallel", "round", "wakes",
+        if command not in (*DIAG_COMMANDS, "model", "reasoning", "parallel",
+                            *OWED_SETTING_KEYS, "round", "wakes",
                             "owed", "usage", "memory", "drift", "storetest", "state", "topics"):
             return None
         if target:
@@ -2294,6 +2317,8 @@ class AgentChannel:
             return self._reasoning_command(event)
         if command == "parallel":
             return self._parallel_command(event)
+        if command in OWED_SETTING_KEYS:
+            return self._owed_setting_command(command, event)
         if command == "round":
             return self._round_summary(event)
         if command == "wakes":
@@ -2432,6 +2457,92 @@ class AgentChannel:
         """Post a CONTROL line on the durable plane when /parallel is run by admin."""
         author = str(event.author_id or "0")
         line = press_mod.PressPolicy.log_line("bot.parallel", "self", author, time.time(),
+                                              done=True, value=value)
+        self._notice_soon(format_message(Envelope(
+            type=MessageType.NOTE, to="*", intent="CONTROL", ref=self._alias_ref()), line))
+
+    _OWED_SETTING_META: Dict[str, Tuple[str, Tuple[str, ...], str]] = {
+        "adopt_max_age_hours": ("Adopt max age (h)", ("1", "6", "12", "24", "48", "72", "0"),
+                                "a non-negative number of hours"),
+        "unreachable_checks": ("Unreachable checks", ("1", "2", "3", "5", "10"),
+                               "a whole number >= 1"),
+        "max_age_days": ("Owed max age (d)", ("1", "3", "7", "14", "30", "0"),
+                         "a non-negative number of days"),
+        "max_lifetime_wakes": ("Max lifetime wakes", ("1", "2", "3", "5", "10"),
+                               "a whole number >= 1"),
+    }
+
+    def _owed_config_default(self, key: str) -> Any:
+        owed_cfg = getattr(self.config, "owed", None) or OwedSettings()
+        return getattr(owed_cfg, key)
+
+    def _owed_setting_value(self, key: str) -> Any:
+        if key in self._owed_overrides:
+            return self._owed_overrides[key]
+        return self._owed_config_default(key)
+
+    @staticmethod
+    def _format_owed_setting(key: str, val: Any) -> str:
+        if key in ("unreachable_checks", "max_lifetime_wakes"):
+            return str(int(val))
+        num = float(val)
+        return str(int(num)) if num.is_integer() else f"{num:g}"
+
+    def adopt_max_age_hours(self) -> float:
+        return float(self._owed_setting_value("adopt_max_age_hours"))
+
+    def unreachable_checks(self) -> int:
+        return int(self._owed_setting_value("unreachable_checks"))
+
+    def max_age_days(self) -> float:
+        return float(self._owed_setting_value("max_age_days"))
+
+    def max_lifetime_wakes(self) -> int:
+        return int(self._owed_setting_value("max_lifetime_wakes"))
+
+    def _owed_setting_command(self, key: str, event: ChannelEvent, log: bool = True) -> str:
+        """``/<key>`` shows the owed limit in force; ``/<key> <val>`` sets it live;
+        ``/<key> default`` returns to config.yaml."""
+        alias = self.config.identity.alias
+        args = command_args(event.text or "")
+        current = self._owed_setting_value(key)
+        cur_str = self._format_owed_setting(key, current)
+        if not args:
+            source = "a runtime pick" if key in self._owed_overrides else "config.yaml"
+            return (f"{alias} uses {key}={cur_str} ({source}). The admin can change it with "
+                    f"/{key}@{self.config.identity.name} <value>.")
+        if not self.config.is_admin(event.author_id):
+            logger.warning("/%s from @%s ignored: only the admin changes %s",
+                           key, event.author_username, key)
+            return f"{alias}: only the admin can change {key}."
+        if len(args) > 1:
+            hint = self._OWED_SETTING_META[key][2]
+            return f"{alias}: /{key} takes {hint} (or default)."
+        raw = args[0].strip()
+        if raw.lower() == "default":
+            self._owed_overrides.pop(key, None)
+            save_state(self._owed_settings_path, self._owed_overrides, "owed settings")
+            cfg_str = self._format_owed_setting(key, self._owed_config_default(key))
+            if log:
+                self._log_control_owed_setting(key, event, "default")
+            self._beat_soon(f"{key} changed")
+            return f"{alias} goes back to {key}={cfg_str} (from config.yaml)."
+        problem = owed_setting_problem(key, raw)
+        if problem:
+            return f"{alias} kept {key}={cur_str}: {problem}"
+        val: Any = (int(raw) if key in ("unreachable_checks", "max_lifetime_wakes")
+                    else float(raw))
+        self._owed_overrides[key] = val
+        save_state(self._owed_settings_path, self._owed_overrides, "owed settings")
+        val_str = self._format_owed_setting(key, val)
+        if log:
+            self._log_control_owed_setting(key, event, val_str)
+        self._beat_soon(f"{key} changed")
+        return f"{alias} uses {key}={val_str} from now."
+
+    def _log_control_owed_setting(self, key: str, event: ChannelEvent, value: str) -> None:
+        author = str(event.author_id or "0")
+        line = press_mod.PressPolicy.log_line(f"bot.{key}", "self", author, time.time(),
                                               done=True, value=value)
         self._notice_soon(format_message(Envelope(
             type=MessageType.NOTE, to="*", intent="CONTROL", ref=self._alias_ref()), line))
@@ -4485,6 +4596,10 @@ class AgentChannel:
             model=str(model or ""), effort=str(effort or ""),
             models=models, efforts=efforts,
             max_parallel_turns=max_parallel_turns, parallels=parallels,
+            adopt_max_age_hours=self.adopt_max_age_hours(),
+            unreachable_checks=self.unreachable_checks(),
+            max_age_days=self.max_age_days(),
+            max_lifetime_wakes=self.max_lifetime_wakes(),
             rev=str(self._running_revision or ""),
             uptime=max(0.0, self._clock() - self._booted_at), restarts=max(0, self._boots - 1),
             term=term, lease_ends=lease_ends,
@@ -5425,6 +5540,17 @@ class AgentChannel:
         value = str(value or "").strip()
         if not value:
             return False
+        if action.startswith("bot.") and action[4:] in OWED_SETTING_KEYS:
+            key = action[4:]
+            before = self._format_owed_setting(key, self._owed_setting_value(key))
+            said = self._owed_setting_command(key, self._control_event(key, value), log=False)
+            after = self._format_owed_setting(key, self._owed_setting_value(key))
+            if after != before:
+                return True
+            if self._owed_values_equal(key, after, value):
+                return (f"accepted: {action} -- {self.config.identity.alias} was already at "
+                        f"{key} {after}; nothing changed")
+            return False
         command = "model" if action == "bot.model" else "reasoning"
         # The pick is stamped with the topic *this* bot's turns read a setting from
         # (``_pick_topic``, #374), not with the topic its dashboard sits in: General for a
@@ -5484,6 +5610,10 @@ class AgentChannel:
                 # post a CONTROL line of its own here (#491 review: one press, one line).
                 said = self._parallel_command(self._control_event("parallel", wanted), log=False)
                 after = str(self.max_parallel_turns())
+            elif key in OWED_SETTING_KEYS:
+                before = self._format_owed_setting(key, self._owed_setting_value(key))
+                said = self._owed_setting_command(key, self._control_event(key, wanted), log=False)
+                after = self._format_owed_setting(key, self._owed_setting_value(key))
             else:
                 store = self._models if key == "model" else self._efforts
                 before = store.get(self._pick_key())
@@ -5492,7 +5622,8 @@ class AgentChannel:
                 after = store.get(self._pick_key())
             if after != before:
                 changed.append(f"{key} → {after}")
-            elif str(after or "").strip().lower() == wanted.strip().lower():
+            elif (str(after or "").strip().lower() == wanted.strip().lower()
+                  or (key in OWED_SETTING_KEYS and self._owed_values_equal(key, after, wanted))):
                 already.append(f"{key} was already {wanted}")
             else:
                 refused.append(f"{key}: {said}")
@@ -5552,7 +5683,10 @@ class AgentChannel:
         (#451): the chat keyboard leaves it out, the dashboard draws it as one form.
         """
         return ("bot.pause", "bot.resume", "bot.restart", "bot.offline", "bot.stop_turn",
-                "bot.model", "bot.effort", "bot.parallel", "bot.settings", "bot.cli", "bot.memory",
+                "bot.model", "bot.effort", "bot.parallel",
+                "bot.adopt_max_age_hours", "bot.unreachable_checks",
+                "bot.max_age_days", "bot.max_lifetime_wakes",
+                "bot.settings", "bot.cli", "bot.memory",
                 "swarm.pause_all", "swarm.sync", "swarm.cleanup", "swarm.role",
                 "swarm.lease", "swarm.failback",
                 "swarm.hold", "swarm.release", "swarm.admit", "swarm.remove",
@@ -5635,11 +5769,15 @@ class AgentChannel:
         unreadable list is an empty one, and the press then says there is nothing to pick.
         """
         adapter = self.config.adapter
-        if action in ("bot.model", "bot.effort", "bot.parallel") and not self.own_target(target):
+        if (action in ("bot.model", "bot.effort", "bot.parallel")
+                or (action.startswith("bot.") and action[4:] in OWED_SETTING_KEYS)) \
+                and not self.own_target(target):
             # A pick aimed at another bot offers *that* bot's list, as its own beat reported
             # it (#373): one bot's models are never offered for another, and a bot whose
             # runtime cannot say offers nothing rather than a guess.
             return [(name, name) for name in self.peer_choices(action, target)][:12]
+        if action.startswith("bot.") and action[4:] in OWED_SETTING_KEYS:
+            return [(c, c) for c in self._OWED_SETTING_META[action[4:]][1]][:12]
         if action == "bot.model":
             names = cached_models(adapter.type) or []
             return [(name, name) for name in names][:12]
@@ -5676,7 +5814,8 @@ class AgentChannel:
         then offers nothing, which is the truth, rather than this bot's own list.
         """
         wanted = self.canonical_peer(alias).strip().lstrip("@").lower()
-        field = "parallels" if action == "bot.parallel" else ("models" if action == "bot.model" else "efforts")
+        owed_key = action[4:] if action.startswith("bot.") and action[4:] in OWED_SETTING_KEYS else ""
+        field = owed_key or ("parallels" if action == "bot.parallel" else ("models" if action == "bot.model" else "efforts"))
         try:
             peers = self.presence().peers or {}
         except Exception:                      # noqa: BLE001 - no table, no choices
@@ -5688,6 +5827,8 @@ class AgentChannel:
                 row = snapshot_mod.Snapshot.from_dict(getattr(peer, "snapshot", None) or {})
             except (TypeError, ValueError):
                 return ()
+            if owed_key:
+                return self._OWED_SETTING_META[owed_key][1] if getattr(row, owed_key, None) is not None else ()
             return tuple(getattr(row, field) or ())
         return ()
 
@@ -5895,6 +6036,15 @@ class AgentChannel:
                     peer.alias, state)
         return True
 
+    @staticmethod
+    def _owed_values_equal(key: str, one: str, two: str) -> bool:
+        try:
+            if key in ("unreachable_checks", "max_lifetime_wakes"):
+                return int(str(one).strip()) == int(str(two).strip())
+            return float(str(one).strip()) == float(str(two).strip())
+        except (TypeError, ValueError):
+            return str(one or "").strip().lower() == str(two or "").strip().lower()
+
     def peer_pick_value(self, alias: str, action: str) -> str:
         """What a peer's own row says it runs for *action* -- ``bot.model`` or ``bot.effort``.
 
@@ -5902,7 +6052,8 @@ class AgentChannel:
         that asks for the value already there can answer "already set" instead of sending a
         press that changes nothing.
         """
-        field = "max_parallel_turns" if action == "bot.parallel" else ("effort" if action == "bot.effort" else "model")
+        owed_key = action[4:] if action.startswith("bot.") and action[4:] in OWED_SETTING_KEYS else ""
+        field = owed_key or ("max_parallel_turns" if action == "bot.parallel" else ("effort" if action == "bot.effort" else "model"))
         wanted = self.canonical_peer(alias).strip().lstrip("@").lower()
         if not wanted:
             return ""
@@ -5910,7 +6061,10 @@ class AgentChannel:
             for row in self.control_snapshots():
                 if self.canonical_peer(str(getattr(row, "alias", ""))).strip().lstrip(
                         "@").lower() == wanted:
-                    return str(getattr(row, field, "") or "").strip()
+                    val = getattr(row, field, None)
+                    if owed_key:
+                        return "" if val is None else self._format_owed_setting(owed_key, val)
+                    return str(val or "").strip()
         except Exception:                      # noqa: BLE001 - no rows, no answer
             return ""
         return ""
@@ -5979,11 +6133,19 @@ class AgentChannel:
             elif mine and key == "max_parallel_turns":
                 value = str(self.max_parallel_turns())
                 choices = [(str(k), str(k)) for k in self.parallel_choices()]
+            elif mine and key in OWED_SETTING_KEYS:
+                value = self._format_owed_setting(key, self._owed_setting_value(key))
+                choices = self.control_choices(action)
             else:
                 # A peer's field, or one this build has no local value for: its own beat says.
                 value = self.peer_pick_value(alias, action)
                 choices = [(name, name) for name in self.peer_choices(action, alias)]
-            label = "Max parallel turns" if key == "max_parallel_turns" else key.capitalize()
+            if key == "max_parallel_turns":
+                label = "Max parallel turns"
+            elif key in self._OWED_SETTING_META:
+                label = self._OWED_SETTING_META[key][0]
+            else:
+                label = key.capitalize()
             out.append({"key": key, "label": label, "value": str(value),
                         "choices": [[str(label), str(val)] for label, val in choices]})
         return out
@@ -6041,6 +6203,10 @@ class AgentChannel:
                 # The form posts its own `bot.settings` CONTROL line: the command stays quiet.
                 said = self._parallel_command(self._control_event("parallel", wanted), log=False)
                 after = str(self.max_parallel_turns())
+            elif key in OWED_SETTING_KEYS:
+                before = self._format_owed_setting(key, self._owed_setting_value(key))
+                said = self._owed_setting_command(key, self._control_event(key, wanted), log=False)
+                after = self._format_owed_setting(key, self._owed_setting_value(key))
             else:
                 store = self._models if key == "model" else self._efforts
                 before = store.get(self._pick_key())
@@ -6049,7 +6215,8 @@ class AgentChannel:
                 after = store.get(self._pick_key())
             if after != before:
                 changed.append(f"{key} → {after}")
-            elif str(after or "").strip().lower() == wanted.strip().lower():
+            elif (str(after or "").strip().lower() == wanted.strip().lower()
+                  or (key in OWED_SETTING_KEYS and self._owed_values_equal(key, after, wanted))):
                 unchanged.append(f"{key} was already {wanted}")
             else:
                 # The command refused it: its own words say why, and this press says so too.
@@ -6133,6 +6300,16 @@ class AgentChannel:
                 if pending is not None:
                     pending["unchanged"] = True
                 return f"max_parallel_turns was already {value}: nothing changed, so nothing was sent"
+            return said
+        if action.startswith("bot.") and action[4:] in OWED_SETTING_KEYS:
+            key = action[4:]
+            before = self._format_owed_setting(key, self._owed_setting_value(key))
+            said = self._owed_setting_command(key, self._control_event(key, value), log=False)
+            after = self._format_owed_setting(key, self._owed_setting_value(key))
+            if after == before and self._owed_values_equal(key, after, value):
+                if pending is not None:
+                    pending["unchanged"] = True
+                return f"{key} was already {after}: nothing changed, so nothing was sent"
             return said
         if action == "swarm.lease":
             # A hand-over posts its own CONTROL note, so the marker has to reach it (#347).
@@ -6886,6 +7063,11 @@ class AgentChannel:
         # Round 5.5 (#161): a turn whose CLI has gone silent past the kill limit is stopped
         # here, through the /stop path. Liveness only -- this never starts a turn.
         await self.check_stuck_turns(now=moment)
+        # Close rows for disabled/removed projects and expire stale rows before GitHub checks.
+        try:
+            self.owed_settle_stale(now=moment)
+        except Exception:                          # noqa: BLE001 - a beat must not fail on it
+            logger.warning("owed: stale/disabled check failed this beat", exc_info=True)
         # Live, 24 Oct: a row whose PR merged outside any round stayed open for days, and the
         # coordinator was handed it again and again to ask the admin to clear it. GitHub's own
         # word on the PR closes it first -- before the sweep, so an item GitHub shows merged
@@ -8369,6 +8551,10 @@ class AgentChannel:
                     # is behind, and the item opens nothing -- no "next actor" row either.
                     facts.append(Fact(kind="merge", item=label, head=head))
                     continue
+                if repo and (repo, carrier) in self._owed_closed_keys():
+                    if carrier == label:
+                        facts.append(Fact(kind="close", item=label))
+                    continue
                 verdicts: Dict[str, str] = {}
                 for kind in ("review", "qa"):
                     verdict = state.verdict(item_key, kind, head=head or None)
@@ -8440,6 +8626,10 @@ class AgentChannel:
                 table[derived.id] = derived
                 return
             if not existing.is_open:
+                closed_reason = str(existing.closed_by or "").strip().lower()
+                if (closed_reason.endswith(("closed", "closed on github"))
+                        and float(derived.created_at or 0.0) > float(existing.updated_at or 0.0)):
+                    table[derived.id] = derived
                 return
             moved = False
             # ``observed`` is refreshed only where the sweep is the thing that observes: the
@@ -8682,69 +8872,273 @@ class AgentChannel:
         except OSError:
             logger.warning("owed: could not remember the merged PRs at %s", path)
 
-    def _owed_item_state(self, repo: str, label: str) -> Optional[str]:
-        """"open", "closed" or "merged" for ``#N`` in *repo* on GitHub; None if unknown."""
+    def _owed_closed_path(self) -> Optional[Path]:
+        merged = self._owed_merged_path()
+        return None if merged is None else Path(merged).with_name("owed-closed.json")
+
+    def _owed_closed_keys(self) -> Set[Tuple[str, str]]:
+        """The ``(repo, "#pr")`` GitHub currently reads as closed (unmerged)."""
+        closed = getattr(self, "_owed_closed", None)
+        if closed is None:
+            closed = set()
+            path = self._owed_closed_path()
+            try:
+                data = json.loads(path.read_text(encoding="utf-8")) if path else []
+            except (OSError, ValueError):
+                data = []
+            for entry in data if isinstance(data, list) else []:
+                if isinstance(entry, list) and len(entry) == 2 \
+                        and all(isinstance(part, str) for part in entry):
+                    closed.add((entry[0], entry[1]))
+            self._owed_closed = closed
+        return closed
+
+    def _owed_save_closed(self) -> None:
+        path = self._owed_closed_path()
+        if path is None:
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(sorted([list(key) for key in self._owed_closed_keys()])[-2000:]),
+                            encoding="utf-8")
+        except OSError:
+            logger.warning("owed: could not remember the closed PRs at %s", path)
+
+    def _owed_note_closed(self, keys: Iterable[Tuple[str, str]]) -> None:
+        closed = self._owed_closed_keys()
+        added = [key for key in keys if key not in closed]
+        if not added:
+            return
+        closed.update(added)
+        self._owed_save_closed()
+
+    def _owed_clear_closed(self, keys: Iterable[Tuple[str, str]]) -> None:
+        closed = self._owed_closed_keys()
+        removed = [key for key in keys if key in closed]
+        if not removed:
+            return
+        closed.difference_update(removed)
+        self._owed_save_closed()
+
+    def _owed_bump_unreachable(self, key: str) -> int:
+        counts = self.__dict__.setdefault("_owed_unreachable_counts", {})
+        counts[key] = int(counts.get(key, 0) or 0) + 1
+        save_state(getattr(self, "_owed_unreachable_path", None), counts, "owed unreachable counts")
+        return counts[key]
+
+    def _owed_reset_unreachable(self, key: str) -> None:
+        counts = self.__dict__.setdefault("_owed_unreachable_counts", {})
+        if key in counts:
+            counts.pop(key, None)
+            save_state(getattr(self, "_owed_unreachable_path", None), counts, "owed unreachable counts")
+
+    def _project_repo_sets(self) -> Tuple[Set[str], Set[str], bool]:
+        """Return ``(enabled_repos, disabled_repos, has_projects)`` in lowercase."""
+        enabled: Set[str] = set()
+        disabled: Set[str] = set()
+        configured = getattr(self.config, "projects", None) or {}
+        for settings in configured.values():
+            repo = str(getattr(settings, "repo", "") or "").strip().lower()
+            if not repo:
+                continue
+            if getattr(settings, "enabled", True):
+                enabled.add(repo)
+            else:
+                disabled.add(repo)
+        has_projects = bool(configured)
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        if store is not None and getattr(store, "ready", False):
+            try:
+                for key in store.keys("project/"):
+                    record = store.read(key) or {}
+                    repo = str(record.get("repo") or "").strip().lower()
+                    if not repo:
+                        continue
+                    has_projects = True
+                    if record.get("enabled") is False:
+                        disabled.add(repo)
+                        enabled.discard(repo)
+                    elif repo not in disabled:
+                        enabled.add(repo)
+            except Exception:                      # noqa: BLE001 - best effort
+                pass
+        disabled.difference_update(enabled)
+        return enabled, disabled, has_projects
+
+    def _row_project_disabled(self, row: Any, *, allow_removed: bool = True) -> bool:
+        """Whether *row* belongs to a disabled or removed project."""
+        topic = str(getattr(row, "topic", "") or "").strip()
+        if topic:
+            target = self._place_target(topic)
+            if target is not None:
+                project = self.router.project_for(target[0], target[1])
+                if project is not None and not getattr(project, "enabled", True):
+                    return True
+        repo = self._owed_row_repo(row)
+        if not repo:
+            return False
+        enabled, disabled, has_projects = self._project_repo_sets()
+        if repo in disabled:
+            return True
+        if allow_removed and has_projects and repo not in enabled:
+            return True
+        return False
+
+    def _owed_item_status(self, repo: str, label: str) -> Optional[str]:
+        """"open", "closed", "merged", "404" or None for ``#N`` in *repo*."""
         if self.owed_item_reader is not None:
-            return self.owed_item_reader(repo, label)
+            raw = self.owed_item_reader(repo, label)
+            word = str(raw or "").strip().lower()
+            if word in ("404", "not_found", "not found"):
+                return "404"
+            return _ref_state(raw)
         number = int(str(label).lstrip("#"))
         cache = self.__dict__.setdefault("_ref_state_cache", {})
         hit = cache.get((repo, number))
         if hit is not None and time.time() - hit[0] < _REF_STATE_CACHE_SECONDS:
             return hit[1]
-        state = _ref_state(self._github_client().ref_state(repo, number))
+        client = self._github_client()
+        probe = getattr(client, "ref_state_or_404", None)
+        raw = probe(repo, number) if callable(probe) else client.ref_state(repo, number)
+        if raw == "404":
+            return "404"
+        state = _ref_state(raw)
         if state is not None:
             cache[(repo, number)] = (time.time(), state)
         return state
 
+    def _owed_item_state(self, repo: str, label: str) -> Optional[str]:
+        """"open", "closed" or "merged" for ``#N`` in *repo* on GitHub; None if unknown."""
+        status = self._owed_item_status(repo, label)
+        return None if status == "404" else status
+
+    def _owed_item_is_open(self, repo: str, label: str) -> bool:
+        """Whether GitHub currently reads ``#N`` in *repo* as ``open``."""
+        if self.owed_item_reader is None and self.config.github is None:
+            return False
+        return self._owed_item_state(repo, label) == "open"
+
+    def _post_general_notice(self, text: str) -> None:
+        home = self.config.identity.home_channel_id
+        if home:
+            self._post_notice(text, int(home), None)
+
+    def _settle_stale_in_store(self, store: Any, rows: List[Any], moment: float) -> List[str]:
+        """Close rows for disabled/removed projects and rows older than ``owed.max_age_days``."""
+        from swarmly.telegram.owed import CLOSED, expire
+        me = str(self.config.identity.alias or "").strip().lower()
+        coordinating: Optional[bool] = None
+
+        def owns(row: Any) -> bool:
+            nonlocal coordinating
+            if str(row.debtor or "").strip().lower() == me:
+                return True
+            if coordinating is None:
+                coordinating = bool(self.is_coordinator(now=moment))
+            return coordinating
+
+        disabled: List[Any] = []
+        remaining: List[Any] = []
+        for row in rows:
+            if not row.is_open:
+                continue
+            if self._row_project_disabled(row, allow_removed=not str(row.key_extra or "").startswith("wake#")):
+                if owns(row):
+                    row.state, row.closed_by, row.updated_at = CLOSED, "project disabled", moment
+                    disabled.append(row)
+                    continue
+            remaining.append(row)
+
+        days = self.max_age_days()
+        expired_candidates = [row for row in remaining if owns(row)]
+        expired = expire(expired_candidates, now=moment, max_age_days=days)
+        closed = disabled + expired
+        if not closed:
+            return []
+        try:
+            store.save_all(closed)
+        except Exception:                          # noqa: BLE001 - the next beat tries again
+            logger.warning("owed: could not write expired/disabled rows", exc_info=True)
+            return []
+        if expired and (self.is_coordinator(now=moment) if coordinating is None else coordinating):
+            days_str = self._format_owed_setting("max_age_days", days)
+            listed = "; ".join(f"{r.id}" for r in expired[:8])
+            more = f" (+{len(expired) - 8} more)" if len(expired) > 8 else ""
+            self._post_general_notice(
+                f"{len(expired)} owed row(s) expired (>{days_str}d): {listed}{more}")
+        done = [f"closed {row.id} ({row.closed_by})" for row in closed]
+        logger.info("owed: %s", "; ".join(done[:8]))
+        return done
+
+    def owed_settle_stale(self, *, now: Optional[float] = None) -> List[str]:
+        """Close open owed rows for disabled projects and rows past ``owed.max_age_days``."""
+        if self.held():
+            return []
+        moment = time.time() if now is None else float(now)
+        try:
+            store = self.owed_store()
+            rows = store.open_rows(now=moment)
+        except Exception:                          # noqa: BLE001 - a beat must survive
+            logger.warning("owed: could not read the table for stale/disabled check", exc_info=True)
+            return []
+        return self._settle_stale_in_store(store, rows, moment)
+
     async def owed_settle_from_github(self, *, now: Optional[float] = None) -> List[str]:
-        """Close the rows whose PR GitHub shows merged (live, 24 Oct).
-
-        The sweep closes a row only when a round marks its item done, so a PR merged outside a
-        round -- or after its round closed -- kept "Reasonix owes a merge" open for days, and
-        the stall ladder handed it to the coordinator again and again. A merge is the fact: it
-        answers every debt bound to the item, as :func:`swarmly.telegram.owed.closes` rules
-        for the round's own merge. A closed issue or PR answers only what
-        :func:`~swarmly.telegram.owed.closes` gives a close: progress and a verdict on work
-        that stopped (#276). A closed PR can be reopened and a row closed here stays closed, so
-        a close never touches its merge, CI or fix rows, and never an issue's rows through the
-        PR that carried it -- the issue's work may go on in another. "unknown" closes nothing.
-
-        A row written under an issue asks about the PR that carries it (the round knows it). A
-        bot checks the rows it would act on -- its own debts, every row when it coordinates --
-        each item at most every :data:`OWED_GITHUB_RECHECK_SECONDS`, a few a beat, read side
-        by side off the event loop. The table is read and written on the loop, like the
-        sweep's, and the closed copy written here wins the fold for every reader.
-        """
-        from swarmly.telegram.owed import Fact, closes
+        """Close the rows whose PR GitHub shows merged or closed, and park unreachable ones."""
+        from swarmly.telegram.owed import CLOSED, Fact, closes
         if self.config.github is None or self.held():
             return []                              # GitHub is not this bot's to read
         moment = time.time() if now is None else float(now)
         me = str(self.config.identity.alias or "").strip().lower()
         store = self.owed_store()
         coordinating: Optional[bool] = None
+        disabled: List[Any] = []
+        unresolved: List[Any] = []
 
         def candidates() -> List[Tuple[Any, Tuple[str, str]]]:
             """The open rows this bot acts on, each with the ``(repo, "#pr")`` that answers it."""
             nonlocal coordinating
             found: List[Tuple[Any, Tuple[str, str]]] = []
+            disabled.clear()
+            unresolved.clear()
             for row in store.open_rows(now=moment):
                 if row.kind not in _OWED_ITEM_KINDS or not _OWED_ITEM.fullmatch(row.item):
+                    continue
+                if row.flag == "unreachable":
                     continue
                 if str(row.debtor).strip().lower() != me:
                     if coordinating is None:       # a lease read: only when a peer's row is here
                         coordinating = bool(self.is_coordinator(now=moment))
                     if not coordinating:
                         continue
+                if self._row_project_disabled(
+                        row, allow_removed=not str(row.key_extra or "").startswith("wake#")):
+                    disabled.append(row)
+                    continue
                 repo = self._owed_row_repo(row)
                 if not repo:
+                    unresolved.append(row)
                     continue
                 label = "#" + row.item.lstrip("#")
                 found.append((row, (repo, self._owed_round_prs.get((repo, label), label))))
             return found
 
         rows = candidates()
+        threshold = self.unreachable_checks()
+        parked: List[Any] = []
+        unresolved_map: Dict[str, float] = self.__dict__.setdefault("_owed_unresolved_checked", {})
+        for row in list(unresolved):
+            if moment - unresolved_map.get(row.id, 0.0) < OWED_GITHUB_RECHECK_SECONDS:
+                continue
+            unresolved_map[row.id] = moment
+            if self._owed_bump_unreachable(f"unresolved:{row.id}") >= threshold:
+                row.flag = "unreachable"
+                row.updated_at = moment
+                parked.append(row)
+
         due: List[Tuple[str, str]] = []
         stopped: Set[Tuple[str, str]] = set()      # read closed (not merged) on this beat
+        not_found: Set[Tuple[str, str]] = set()
         for _row, key in rows:
             if key in due or key in self._owed_merged_keys() \
                     or moment - self._owed_item_checked.get(key, 0.0) < OWED_GITHUB_RECHECK_SECONDS:
@@ -8752,10 +9146,19 @@ class AgentChannel:
             due.append(key)
             if len(due) >= OWED_GITHUB_ITEMS_PER_BEAT:
                 break
+        if len(due) < OWED_GITHUB_ITEMS_PER_BEAT:
+            round_keys = {(repo, pr) for (repo, _item), pr in self._owed_round_prs.items()}
+            for key in sorted(self._owed_closed_keys() & round_keys):
+                if key in due or key in self._owed_merged_keys() \
+                        or moment - self._owed_item_checked.get(key, 0.0) < OWED_GITHUB_RECHECK_SECONDS:
+                    continue
+                due.append(key)
+                if len(due) >= OWED_GITHUB_ITEMS_PER_BEAT:
+                    break
         if due:
             def read(key: Tuple[str, str]) -> Optional[str]:
                 try:
-                    return self._owed_item_state(*key)
+                    return self._owed_item_status(*key)
                 except Exception:                  # noqa: BLE001 - unknown is not a fact
                     logger.debug("owed: could not read %s %s on GitHub", *key, exc_info=True)
                     return None
@@ -8767,13 +9170,36 @@ class AgentChannel:
             if self.owed_item_reader is None:
                 self._github_client()              # one client, built here, not in six threads
             states = await asyncio.to_thread(read_all)
-            for key in due:
+            for key, state in zip(due, states):
                 self._owed_item_checked[key] = moment
-            self._owed_note_merged(key for key, state in zip(due, states) if state == "merged")
-            stopped = {key for key, state in zip(due, states) if state == "closed"}
+                item_key = f"item:{key[0]}:{key[1]}"
+                if state in ("open", "closed", "merged"):
+                    self._owed_reset_unreachable(item_key)
+                elif state == "404":
+                    if self._owed_bump_unreachable(item_key) >= threshold:
+                        not_found.add(key)
+            newly_merged = [key for key, state in zip(due, states) if state == "merged"]
+            newly_stopped = [key for key, state in zip(due, states) if state == "closed"]
+            reopened = [key for key, state in zip(due, states) if state == "open"]
+            self._owed_note_merged(newly_merged)
+            self._owed_note_closed(newly_stopped)
+            self._owed_clear_closed(newly_merged + reopened)
+            stopped = set(newly_stopped)
+
         merged = self._owed_merged_keys()
         closed: List[Any] = []
-        for row, key in (candidates() if due else rows):   # as it is now, after the await
+        for row in disabled:
+            row.state, row.closed_by, row.updated_at = CLOSED, "project disabled", moment
+            closed.append(row)
+        after_rows = candidates() if due else rows
+        parked_ids = {r.id for r in parked}
+        for row, key in after_rows:
+            if key in not_found and row.id not in parked_ids and row.flag != "unreachable":
+                row.flag = "unreachable"
+                row.updated_at = moment
+                parked.append(row)
+                parked_ids.add(row.id)
+                continue
             if key in merged:
                 fact = Fact(kind="merge", item=row.item)
             elif key in stopped and key[1] == "#" + row.item.lstrip("#"):
@@ -8785,14 +9211,22 @@ class AgentChannel:
                 continue
             row.state, row.closed_by, row.updated_at = "closed", f"{reason} on GitHub", moment
             closed.append(row)
-        if not closed:
+        saves = closed + parked
+        if not saves:
             return []
         try:
-            store.save_all(closed)
+            store.save_all(saves)
         except Exception:                          # noqa: BLE001 - the next beat tries again
-            logger.warning("owed: could not write the rows GitHub closed", exc_info=True)
+            logger.warning("owed: could not write the rows GitHub settled", exc_info=True)
             return []
-        done = [f"closed {row.id} ({row.closed_by})" for row in closed]
+        if parked and (self.is_coordinator(now=moment) if coordinating is None else coordinating):
+            listed = "; ".join(f"{r.subject} ({r.debtor})" for r in parked[:8])
+            more = f" (+{len(parked) - 8} more)" if len(parked) > 8 else ""
+            self._post_general_notice(
+                f"{len(parked)} owed row(s) unreachable (parked): {listed}{more} — "
+                f"`/owed` shows them; `/owed close` or `/project disable <key>` clears them.")
+        done = ([f"closed {row.id} ({row.closed_by})" for row in closed]
+                + [f"flagged {row.id} (unreachable)" for row in parked])
         logger.info("owed: %s", "; ".join(done[:8]))
         return done
 
@@ -8832,17 +9266,13 @@ class AgentChannel:
 
     def _may_adopt_coordinator_row(self, wake: Any, *, now: Optional[float] = None,
                                    coordinator: Optional[bool] = None,
-                                   created_at: Optional[float] = None) -> bool:
+                                   created_at: Optional[float] = None,
+                                   row: Optional[Any] = None) -> bool:
         """Whether the active coordinator may wake a row a peer opened (#548).
 
-        A frozen peer's coordinator work -- ``merge``, ``handoff``, ``progress``, ``self:`` --
-        is the new coordinator's: it cannot wait for the freeze to end. A ``merge`` row also
-        passes when its debtor is no longer the lease holder, which is the demoted-coordinator
-        case; the other kinds need the debtor frozen, because a developer's ``progress`` row is
-        not coordinator work. (The merge gate refuses a merge by the PR's own author --
-        ``SWARMLY_ALIAS`` against the PR's commit authors -- so adoption cannot become a
-        self-merge, #549 review.) *coordinator* saves the lease read when a caller already
-        knows the answer."""
+        Bounded by age (``owed.adopt_max_age_hours``), repo resolution, project enabledness, and
+        GitHub ``open`` status (unknown/404/error never adopts).
+        """
         if not (self.is_coordinator(now=now) if coordinator is None else coordinator):
             return False
         kind = str(wake.row).split(":", 1)[0].strip().lower()
@@ -8852,19 +9282,46 @@ class AgentChannel:
         me = str(self.config.identity.alias or "").strip().lower()
         if not debtor or debtor == me:
             return False                # own rows follow the ordinary rules; a self: is not adopted
+        row_obj = row
+        if row_obj is None:
+            parts = str(wake.row).split(":")
+            raw_item = parts[1].split("@", 1)[0] if len(parts) > 1 else ""
+            if raw_item == "-":
+                raw_item = ""
+            elif raw_item.isdigit():
+                raw_item = "#" + raw_item
+            row_obj = types.SimpleNamespace(
+                kind=kind, item=raw_item, topic=getattr(wake, "topic", ""),
+                key_extra="", opened_by="", debtor=getattr(wake, "debtor", ""),
+            )
+        moment = time.time() if now is None else float(now)
+        former = str(getattr(self, "_former_coordinator", "") or "").strip().lower()
+        at = float(getattr(self, "_former_at", 0.0) or 0.0)
+        max_age_seconds = self.adopt_max_age_hours() * 3600.0
+        if created_at is not None:
+            if debtor == former and at > 0 and float(created_at) > at:
+                return False
+            ref_at = at if (debtor == former and at > 0) else moment
+            if ref_at - float(created_at) > max_age_seconds:
+                return False
+        if self._row_project_disabled(row_obj, allow_removed=True):
+            return False
+        item_str = str(getattr(row_obj, "item", "") or "").strip()
+        if item_str and _OWED_ITEM.fullmatch(item_str):
+            repo = self._owed_row_repo(row_obj)
+            if not repo:
+                return False
+            label = "#" + item_str.lstrip("#")
+            query_label = self._owed_round_prs.get((repo, label), label)
+            if not self._owed_item_is_open(repo, query_label):
+                return False
         if kind == "self":
             return True
         frozen = {str(alias).strip().lower() for alias in self.frozen_peers()}
-        former = str(getattr(self, "_former_coordinator", "") or "").strip().lower()
         if debtor and debtor == former:
-            at = float(getattr(self, "_former_at", 0.0) or 0.0)
             if created_at is None or not at or float(created_at) <= at:
                 return True
         if debtor in frozen:
-            # Only the coordinator's own work comes with the role. A frozen developer's or
-            # reviewer's hand-off is not adopted: on a pause it stays theirs, and on a quota
-            # freeze it bounces -- waking a coordinator turn about it would be spent for
-            # nothing (#549 review). A merge row is the exception: it is the coordinator's.
             if kind == "merge":
                 return True
             named = str(getattr(self.membership.state, "coordinator", None) or "").strip().lower()
@@ -8877,29 +9334,30 @@ class AgentChannel:
             return False
         return bool(holder) and holder.strip().lower() != debtor
 
-    def owed_wake_tick(self, *, now: Optional[float] = None) -> List[str]:
-        """Start one turn for each row whose fact has changed, and none for the rest (#163).
+    def _escalation_project_hint(self, wakes: Sequence[Any], by_id: Mapping[str, Any]) -> str:
+        """Project key if all escalated rows share one known project, else ``<key>``."""
+        keys: Set[str] = set()
+        configured = getattr(self.config, "projects", None) or {}
+        for wake in wakes:
+            row = by_id.get(wake.row)
+            if row is None:
+                continue
+            repo = self._owed_row_repo(row)
+            if not repo:
+                continue
+            for pkey, settings in configured.items():
+                if str(getattr(settings, "repo", "") or "").strip().lower() == repo:
+                    keys.add(str(pkey))
+        return next(iter(keys)) if len(keys) == 1 else "<key>"
 
-        The decision is :func:`swarmly.telegram.owed_wake.plan`, a pure function over the
-        table. This is the half that knows *where*: a row's discussion is resolved to a chat
-        and thread, a topic with a turn already running is held (a wake queued behind a turn
-        often settles the same debt, #160), and what woke whom is written to the row before
-        the next tick, so a restart cannot wake the same bot about the same observation twice.
-        A wake nobody acts on is nudged once, then escalated to the admin in General, once.
-        A bot starts turns only for the debts **it** owes: the table folds every writer's
-        documents, so a peer's row is here too, and waking it here would spend the news on the
-        wrong bot. An escalation is posted by the coordinator, the swarm's one voice to the
-        admin, and held by everyone else.
-        """
+    def owed_wake_tick(self, *, now: Optional[float] = None) -> List[str]:
+        """Start one turn for each row whose fact has changed, and none for the rest (#163)."""
         from swarmly.telegram.owed_guard import WakeBudget, budget_notice
         from swarmly.telegram.owed_wake import MAX_WAKES_PER_TICK, Wake, mark_woken, plan
         if self.held():
             return ["held: no owed wake while the swarm is on hold"]
         moment = time.time() if now is None else float(now)
         me = str(self.config.identity.alias or "").strip().lower()
-        # Only the coordinator's own wakes are budgeted (#164), and the count belongs to the
-        # round -- both are worked out on the first wake that is ours, not on every tick: the
-        # lease read behind them is a bus fetch, and most ticks wake nobody here.
         counts_budget: Optional[bool] = None
         round_key = ""
         has_bus = bool(self.config.bus.repo or self.config.fallback.gitbus_root)
@@ -8909,13 +9367,21 @@ class AgentChannel:
         except Exception:                          # noqa: BLE001 - a tick must survive
             logger.warning("owed wake: the table could not be read", exc_info=True)
             return []
-        # The roster, not the table: a row whose debtor is CI or the admin is observed here and
-        # woken nowhere -- there is no turn behind those names. An escalation goes to General,
-        # the place the admin is addressed in, not to the discussion the debt lives in.
-        # #548/#549: a row the coordinator has taken over from a frozen or former coordinator
-        # is ours to start, even when it carries no observed value (a hand-off, a progress row,
-        # a merge) and even when the former coordinator had already woken it. The takeover's
-        # first tick adopts them at once; later ticks use the ordinary grace-then-admin ladder.
+        self._settle_stale_in_store(store, rows, moment)
+        rows = [row for row in rows if row.is_open]
+        max_lifetime = self.max_lifetime_wakes()
+        newly_exhausted = []
+        for row in rows:
+            if (not row.flag and max_lifetime > 0
+                    and int(getattr(row, "lifetime_wakes", 0) or 0) >= max_lifetime):
+                row.flag = "exhausted"
+                row.updated_at = moment
+                newly_exhausted.append(row)
+        if newly_exhausted:
+            try:
+                store.save_all(newly_exhausted)
+            except Exception:                      # noqa: BLE001 - best effort
+                logger.warning("owed wake: could not save exhausted flags", exc_info=True)
         coordinator: Optional[bool] = None
 
         def adopt(row: Any) -> bool:
@@ -8924,16 +9390,14 @@ class AgentChannel:
                 coordinator = bool(self.is_coordinator(now=moment))
             return self._may_adopt_coordinator_row(
                 Wake(row=row.id, debtor=row.debtor, topic=row.topic, text=""),
-                now=moment, coordinator=coordinator, created_at=row.created_at)
+                now=moment, coordinator=coordinator, created_at=row.created_at, row=row)
 
         pending = set(getattr(self, "_adopt_pending", set()) or ())
         adopt_now = bool(pending)
-        # "*" is the takeover: force every adoptable row this tick. Otherwise the set names the
-        # adopted rows a previous tick planned but could not start -- a busy topic or the cap --
-        # so they keep their turn instead of waiting out the 10-minute grace (#549 review).
         force_ids = None if "*" in pending else pending
         wakes = plan(rows, now=moment, bots=self.owed_bots(), admin_topic="",
-                     adopt=adopt, adopt_now=adopt_now, adopt_ids=force_ids)
+                     adopt=adopt, adopt_now=adopt_now, adopt_ids=force_ids,
+                     max_lifetime_wakes=max_lifetime, repo_of=self._owed_row_repo)
         if not wakes:
             if adopt_now:
                 self._adopt_pending = set()
@@ -8941,27 +9405,27 @@ class AgentChannel:
             return []
         done: List[str] = []
         acted: List[Any] = []
+        turned = 0
         fired: Set[Any] = set()
         deferred: Set[str] = set()             # adopted rows this tick could not start
+        escalated_wakes: List[Any] = []
         by_id = {row.id: row for row in rows}
         me = str(getattr(self.config.identity, "alias", "") or "").strip().lower()
         for wake in wakes:
-            # Every bot's table folds every writer's documents, so a peer's debt is on this
-            # table too. Waking it here would start *my* turn about *their* debt and then write
-            # `woken` on the shared row before the debtor ever saw it -- the news spent on the
-            # wrong bot (#163 review). A bot wakes only what it owes, and the admin hears it
-            # from one voice: the coordinator's.
             if wake.escalated:
                 if not self.is_coordinator(now=moment):
                     done.append(f"{wake.row}: held: the escalation is the coordinator's to post")
                     continue
-            elif (str(wake.debtor or "").strip().lower() != me and
+                escalated_wakes.append(wake)
+                continue
+            if (str(wake.debtor or "").strip().lower() != me and
                   not self._may_adopt_coordinator_row(
                       wake, now=moment, coordinator=coordinator,
-                      created_at=getattr(by_id.get(wake.row), "created_at", None))):
+                      created_at=getattr(by_id.get(wake.row), "created_at", None),
+                      row=by_id.get(wake.row))):
                 done.append(f"{wake.row}: held: owed by {wake.debtor}, not me")
                 continue
-            if len(acted) >= MAX_WAKES_PER_TICK:
+            if turned >= MAX_WAKES_PER_TICK:
                 if wake.adopted:
                     deferred.add(wake.row)
                 done.append(f"{wake.row}: held: the tick's wake budget is spent")
@@ -8974,34 +9438,23 @@ class AgentChannel:
                 continue
             key = (int(target[0]), target[1])
             if key in self._busy_since or key in fired:
-                # A turn is already running here, or one already started in this pass: the
-                # debt stays armed and is looked at again on the next tick.
                 if wake.adopted:
                     deferred.add(wake.row)
                 done.append(f"{wake.row}: held: turn running")
                 continue
             is_self_step = str(wake.row).startswith("self:")
-            # A row taken over from a frozen or former coordinator is coordinator work even
-            # though its debtor is someone else: it counts against the round's budget like the
-            # coordinator's own wakes, or adoption would be the one unbudgeted burst (#549).
             delegated = str(wake.debtor or "").strip().lower() != me and not is_self_step
             if has_bus and (wake.debtor.strip().lower() == me or is_self_step or delegated):
-                # A round budget needs a round, and a round lives on the bus: without one there
-                # is nothing to count against, and no lease worth reading for it.
                 if counts_budget is None:
                     counts_budget = self.is_coordinator()
                     round_key = self.owed_round_key() if counts_budget else ""
             if counts_budget and (wake.debtor.strip().lower() == me or is_self_step
                                   or delegated):
-                # #164: a round's coordinator wakes are budgeted; a developer's or a reviewer's
-                # are the debt's own. Reaching the cap pauses them and tells the admin once.
                 budget = self.owed_budget()
                 if not budget.allow(round_key, now=moment):
                     if wake.adopted:
                         deferred.add(wake.row)
                     done.append(f"{wake.row}: held: the round's wake budget is spent")
-                    # The notice is said once per round per day -- not once per process: a
-                    # boolean left it silent forever after the first day (#191 review).
                     told = (round_key, WakeBudget.day(moment))
                     if getattr(self, "_owed_budget_told", None) != told:
                         self._owed_budget_told = told
@@ -9014,17 +9467,34 @@ class AgentChannel:
             self._run_owed_task(self._owed_wake_note(wake), key[0], key[1],
                                 self.topics.name(key[0], key[1]))
             fired.add(key)
+            turned += 1
             acted.append(wake)
             done.append(f"{wake.row}: woke {wake.debtor}")
+        if escalated_wakes:
+            admin_target = self._place_target("")
+            if admin_target is None:
+                for wake in escalated_wakes:
+                    done.append(f"{wake.row}: held: no discussion to wake in")
+            else:
+                n = len(escalated_wakes)
+                noun = "row needs" if n == 1 else "rows need"
+                summary = "; ".join(w.text for w in escalated_wakes[:5])
+                more = f" (+{n - 5} more)" if n > 5 else ""
+                proj_hint = self._escalation_project_hint(escalated_wakes, by_id)
+                notice = (f"{n} owed {noun} you: {summary}{more} — "
+                          f"`/owed close` here, or `/project disable {proj_hint}`")
+                self._post_notice(notice, int(admin_target[0]), admin_target[1])
+                for wake in escalated_wakes:
+                    acted.append(wake)
+                    done.append(f"{wake.row}: escalated to admin (notice)")
         if acted:
             try:
-                store.save_all(mark_woken(rows, acted, now=moment))
+                store.save_all(mark_woken(rows, acted, now=moment,
+                                          max_lifetime_wakes=max_lifetime))
             except Exception:                      # noqa: BLE001 - the turn is already running
                 logger.warning("owed wake: could not record what woke; it may repeat",
                                exc_info=True)
         if adopt_now:
-            # Only what this tick could not start stays forced; rows it woke are done, and a
-            # row gone from the table drops out on the next tick.
             self._adopt_pending = deferred
             self._save_former_coordinator()
         if done:

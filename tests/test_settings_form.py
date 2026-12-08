@@ -44,7 +44,9 @@ class TestTheSettingsTable(unittest.TestCase):
     """What a form may offer, per adapter -- and why the rest is not there."""
 
     def test_the_form_offers_the_settings_a_turn_takes_a_flag_for(self):
-        self.assertEqual(ct.SETTING_KEYS, ("model", "effort", "max_parallel_turns"))
+        self.assertEqual(ct.SETTING_KEYS, ("model", "effort", "max_parallel_turns",
+                                           "adopt_max_age_hours", "unreachable_checks",
+                                           "max_age_days", "max_lifetime_wakes"))
         for key, action in ct.SETTING_ACTIONS:
             self.assertEqual(ct.control(action).action, action)
             self.assertEqual(ct.setting_action(key), action)
@@ -378,7 +380,10 @@ class TestTheSettingsViewOnThePage(unittest.TestCase):
         self.assertTrue(row["settings"])
         self.assertIn("DeepSeek", row["settings"])
         fields = {field["key"]: field for field in row["settings"]["DeepSeek"]}
-        self.assertEqual(sorted(fields), ["effort", "max_parallel_turns", "model"])
+        self.assertEqual(sorted(fields), [
+            "adopt_max_age_hours", "effort", "max_age_days", "max_lifetime_wakes",
+            "max_parallel_turns", "model", "unreachable_checks",
+        ])
         self.assertIn("choices", fields["model"])
 
 
