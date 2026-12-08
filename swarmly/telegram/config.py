@@ -229,7 +229,7 @@ KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
     "workspace": ("root",),
     "owed": ("adopt_max_age_hours", "unreachable_checks", "max_age_days", "max_lifetime_wakes"),
     "governance": ("protected_paths",),
-    "security": ("honeytokens", "honeytokens_file"),
+    "security": ("honeytokens", "honeytokens_file", "quarantine_host", "host_secret"),
     "sandbox": ("backend", "image", "home", "mounts", "env", "docker", "network", "memory",
                 "cpus", "pids_limit", "ports", "user"),
     "github": ("login", "token_env", "poll_minutes", "mark_read", "tracking_label",
@@ -1323,6 +1323,14 @@ class SecuritySettings:
     honeytokens: bool = False
     #: Where the token store is (default ``~/.swarmly/honeytokens.json``).
     honeytokens_file: Optional[str] = None
+    #: Same-host quarantine (design v2 §4.3): a trip also stops every bot whose pulse carries
+    #: the same host fingerprint. Config-only, on by default.
+    quarantine_host: bool = True
+    #: The secret every bot on one host shares, used to HMAC the hostname. One secret per
+    #: host, never global: a shared global secret lets a bot on one host claim another
+    #: host's fingerprint. Without it no fingerprint is published and same-host grouping is
+    #: unavailable (never guessed). Never logged; must match on every bot of a host.
+    host_secret: Optional[str] = field(default=None, repr=False)
 
 
 @dataclass
@@ -1821,10 +1829,17 @@ class AgentConfig:
         security = SecuritySettings()
         if isinstance(security_raw, dict):
             file_raw = str(security_raw.get("honeytokens_file") or "").strip()
+            secret_raw = security_raw.get("host_secret")
+            if secret_raw is not None and not isinstance(secret_raw, str):
+                raise ConfigError("security.host_secret must be a string")
             security = SecuritySettings(
                 honeytokens=_parse_bool("security.honeytokens",
                                         security_raw.get("honeytokens", False)),
-                honeytokens_file=file_raw or None)
+                honeytokens_file=file_raw or None,
+                quarantine_host=_parse_bool(
+                    "security.quarantine_host",
+                    security_raw.get("quarantine_host", True)),
+                host_secret=(str(secret_raw).strip() or None) if secret_raw else None)
         elif security_raw is not None:
             raise ConfigError("'security' must be a mapping")
 
