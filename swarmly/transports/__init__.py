@@ -35,7 +35,8 @@ def build_transport(kind: Optional[str], *, repo: Path, ref: Optional[str] = Non
                     folder: Optional[str] = None,
                     gdrive: Optional[Mapping[str, Any]] = None,
                     state_dir: Optional[Path] = None,
-                    identity: Optional[Tuple[str, str]] = None) -> BusTransport:
+                    identity: Optional[Tuple[str, str]] = None,
+                    token_env: str = "GH_TOKEN") -> BusTransport:
     """Construct the transport named by *kind* (``None`` means ``git``).
 
     *repo* is the git checkout for the ``git`` transport; *state_dir* is where a
@@ -43,7 +44,7 @@ def build_transport(kind: Optional[str], *, repo: Path, ref: Optional[str] = Non
     """
     name = (kind or "git").strip().lower()
     if name == "git":
-        return GitTransport(Path(repo), ref=ref, identity=identity)
+        return GitTransport(Path(repo), ref=ref, identity=identity, token_env=token_env)
     if name == "folder":
         if not folder:
             raise TransportError("bus.folder is required for the folder transport")

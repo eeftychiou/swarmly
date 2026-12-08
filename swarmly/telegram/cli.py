@@ -1167,9 +1167,11 @@ def _describe_bus(config: AgentConfig, problems: list, notes: Optional[list] = N
                          "checkout, or bus.enabled: false if that is intended)")
         return f"{bus.transport} (NOT POLLED: no bus.repo; set it, or bus.enabled: false)"
     try:
+        github = getattr(config, "github", None)
+        token_env = (getattr(github, "token_env", None) or "GH_TOKEN") if github else "GH_TOKEN"
         transport = build_transport(bus.transport, repo=Path(bus.repo or "."),
                                     ref=config.fallback.gitbus_ref, folder=bus.folder,
-                                    gdrive=bus.gdrive)
+                                    gdrive=bus.gdrive, token_env=token_env)
     except TransportError as exc:
         return f"{bus.transport} (INVALID: {exc})"
     _check_signing_key(config, transport, problems)

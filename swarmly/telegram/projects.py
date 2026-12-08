@@ -363,6 +363,7 @@ def ensure_project_checkout(
     create: bool = True,
     git: Optional[GitRunner] = None,
     env: Optional[Mapping[str, str]] = None,
+    token_env: Optional[str] = None,
 ) -> Optional[Path]:
     """Ensure ``project.cwd`` exists, cloning ``https://github.com/<repo>`` on first use.
 
@@ -391,6 +392,10 @@ def ensure_project_checkout(
             else:
                 run_env = dict(env if env is not None else os.environ)
                 run_env["GIT_TERMINAL_PROMPT"] = "0"
+                if token_env and not run_env.get("GH_TOKEN"):
+                    token = run_env.get(token_env) or os.environ.get(token_env)
+                    if token:
+                        run_env["GH_TOKEN"] = token
                 real_git = run_env.get("SWARMLY_REAL_GIT")
                 guard_path = Path(__file__).resolve().with_name("guard.py")
                 if real_git and Path(real_git).exists() and guard_path.is_file():

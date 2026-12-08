@@ -63,12 +63,23 @@ class GitTransport:
     kind = "git"
 
     def __init__(self, root: Path, ref: Optional[str] = None, remote: str = "origin",
-                 identity: Optional[Tuple[str, str]] = None):
+                 identity: Optional[Tuple[str, str]] = None,
+                 token_env: str = "GH_TOKEN"):
         self.identity = identity        # (name, email) bus commits are made as
         self.root = Path(root)
         self.ref = ref
         self.remote = remote
+        self.token_env = (token_env or "GH_TOKEN").strip() or "GH_TOKEN"
         self.inbox_dir = self.root / ".agents" / "inbox"
+
+    def _env_with_token(self, base: Optional[dict] = None) -> dict:
+        """Pass ``github.token_env`` as ``GH_TOKEN`` when set and ``GH_TOKEN`` is unset."""
+        env = dict(os.environ if base is None else base)
+        if self.token_env and not env.get("GH_TOKEN"):
+            token = os.environ.get(self.token_env)
+            if token:
+                env["GH_TOKEN"] = token
+        return env
 
     def describe(self) -> str:
         where = f"ref {self.ref}" if self.ref else "working tree"
@@ -89,10 +100,11 @@ class GitTransport:
             # business, and fetching them races other agents sharing this checkout.
             branch = self.ref[len(prefix):]
             argv.append(f"+refs/heads/{branch}:refs/remotes/{self.remote}/{branch}")
+        env = self._env_with_token()
         try:
             for attempt in range(2):
                 result = subprocess.run(argv, capture_output=True, text=True, timeout=60,
-                                        check=False)
+                                        check=False, env=env)
                 if result.returncode == 0:
                     return True
                 # Two agents fetching one checkout at once: one loses the ref lock. A
@@ -238,6 +250,7 @@ class GitTransport:
             name, email = self.identity
             env.update(GIT_AUTHOR_NAME=name, GIT_AUTHOR_EMAIL=email,
                        GIT_COMMITTER_NAME=name, GIT_COMMITTER_EMAIL=email)
+        env = self._env_with_token(env)
         started = time.monotonic()
         try:
             return subprocess.run(["git", "-C", str(self.root), *args], check=False,

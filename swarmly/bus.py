@@ -133,9 +133,11 @@ class DurableBus:
     """
 
     def __init__(self, root_dir: Optional[Path] = None, config_path: Optional[Path] = None,
-                 transport: Optional[BusTransport] = None, create_dirs: bool = True):
+                 transport: Optional[BusTransport] = None, create_dirs: bool = True,
+                 token_env: str = "GH_TOKEN"):
         self.root = root_dir or Path.cwd()
-        self.transport: BusTransport = transport or GitTransport(self.root)
+        self.token_env = token_env or "GH_TOKEN"
+        self.transport: BusTransport = transport or GitTransport(self.root, token_env=self.token_env)
         self.agents_dir = self.root / ".agents"
         self.inbox_dir = self.agents_dir / "inbox"
         self.outbox_dir = self.agents_dir / "outbox"
@@ -421,4 +423,4 @@ class DurableBus:
         """Commit and push ``.agents`` (gitbus only); kept for existing callers."""
         if isinstance(self.transport, GitTransport):
             return self.transport.commit_and_push(commit_msg)
-        return GitTransport(self.root).commit_and_push(commit_msg)
+        return GitTransport(self.root, token_env=self.token_env).commit_and_push(commit_msg)

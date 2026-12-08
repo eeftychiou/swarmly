@@ -338,14 +338,14 @@ _SWEEP_BACKOFF_MAX = 1800.0
 _GITBUS_SEEN_MAX = 5000
 
 
-def _default_gitbus_pull(root: Path) -> None:
+def _default_gitbus_pull(root: Path, token_env: str = "GH_TOKEN") -> None:
     """Best-effort ref refresh for the checkout whose durable bus is polled (never raises).
 
     Fetches only — the working tree is never touched, so a dirty or diverged checkout cannot
     block the fallback (the reader prefers the fetched ref anyway).
     """
     from swarmly.transports import GitTransport
-    GitTransport(Path(root)).refresh()
+    GitTransport(Path(root), token_env=token_env).refresh()
 
 
 def read_transport_messages(transport: Any, keys: Any = None) -> List[Any]:
@@ -380,11 +380,12 @@ def bus_keys(root: Path, transport: Any) -> Any:
     return DurableBus(root_dir=Path(root), transport=transport)
 
 
-def _default_gitbus_read(root: Path, ref: Optional[str] = None) -> List[Any]:
+def _default_gitbus_read(root: Path, ref: Optional[str] = None,
+                         token_env: str = "GH_TOKEN") -> List[Any]:
     """Read the durable gitbus inbox: freshest view from *ref* when possible, local files
     otherwise (see :class:`~swarmly.transports.git.GitTransport`)."""
     from swarmly.transports import GitTransport
-    transport = GitTransport(Path(root), ref=ref)
+    transport = GitTransport(Path(root), ref=ref, token_env=token_env)
     return read_transport_messages(transport, bus_keys(root, transport))
 
 
@@ -1119,6 +1120,12 @@ class AgentChannel:
         env_fn = getattr(self.adapter, "environment", None)
         base = dict(env_fn()) if callable(env_fn) else dict(os.environ)
         base["GIT_TERMINAL_PROMPT"] = "0"
+        github = getattr(self.config, "github", None)
+        token_env = getattr(github, "token_env", None) if github is not None else None
+        if token_env and not base.get("GH_TOKEN"):
+            token = os.environ.get(token_env)
+            if token:
+                base["GH_TOKEN"] = token
         return base
 
     def effective_projects(self) -> Dict[str, ProjectSettings]:
@@ -7699,11 +7706,14 @@ class AgentChannel:
             # helpers that still read files (the round store) get the plain local checkout,
             # exactly as with no bus section at all (live, 25 Oct: the sweep raised).
             kind = None if bus.transport == "telegram" else bus.transport
+            github = getattr(self.config, "github", None)
+            token_env = (getattr(github, "token_env", None) or "GH_TOKEN") if github else "GH_TOKEN"
             cache[key] = build_transport(
                 kind, repo=Path(root), ref=self.config.fallback.gitbus_ref,
                 folder=bus.folder, gdrive=bus.gdrive,
                 state_dir=Path(root) / ".agents" / "state",
-                identity=tuple(self.config.identity.git_identity))
+                identity=tuple(self.config.identity.git_identity),
+                token_env=token_env)
         return cache[key]
 
     # -- durable round state (issue #86) ------------------------------------------------

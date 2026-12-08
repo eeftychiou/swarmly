@@ -1330,7 +1330,9 @@ def _post_bus_envelope(repo: Path, sender: str, recipient: str,
     from swarmly.bus import DurableBus
     from swarmly.models import (A2AMessage, MessageIntent, MessagePriority,
                             RecipientInfo, SenderInfo)
-    bus = DurableBus(root_dir=repo, transport=None if is_git else transport)
+    token_env = getattr(transport, "token_env", None) or "GH_TOKEN"
+    bus = DurableBus(root_dir=repo, transport=None if is_git else transport,
+                     token_env=token_env)
     key, key_type = bus.signing_key(sender.lower())    # MissingKeyError: never unsigned
     message = A2AMessage(
         protocol="a2a/v1.0",
