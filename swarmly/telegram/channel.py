@@ -644,6 +644,7 @@ class ChannelEvent:
     self_task: bool = False                # a brief this agent gave itself (topic or membership)
     reassembled: bool = False              # #29: the split parts of one reply, joined already
     from_model: bool = False               # a peer's post behind MODEL_MARK: a model's words
+    synthetic: bool = False                # built by the transport (a page press), not a person
 
 
 class ControlRefused(Exception):
@@ -667,6 +668,10 @@ class ChannelStats:
 
 #: How long after a /release every turn is told that no hold is on (#358).
 HOLD_RELEASE_NOTE_SECONDS = 24 * 3600
+
+#: Freeze refs that mark a *security* stop: only the admin's typed, named /resume@bot lifts
+#: one. Quarantine (1.3) and guard violations join this set when they name their ref.
+SECURITY_FREEZE_REFS = frozenset({"honeytoken"})
 
 
 class AgentChannel:
@@ -5463,6 +5468,8 @@ class AgentChannel:
             # (a hand-over's claim is git work) answers with its own words instead of True,
             # so this path never reports "applied" for something still in flight (#154).
             done = self._run_control_now(note.action, note.value)
+        except ControlRefused as exc:           # a security stop only the typed command lifts
+            return str(exc)
         except Exception:                      # noqa: BLE001 - a note must not break routing
             logger.warning("control note: %s failed", note.action, exc_info=True)
             return f"failed: {note.action}"
@@ -5555,6 +5562,14 @@ class AgentChannel:
             if self._pause_self(None) == "paused":
                 self._notice_soon(self._paused_notice())
         elif action == "bot.resume":
+            if self._is_security_stop():
+                # A CONTROL note or a page press may carry the admin's id, but it is not the
+                # admin typing: the stop stays until the typed /resume@bot does it (1.1).
+                # Refused, not done: a "done" note here would tell the swarm it resumed.
+                raise ControlRefused(
+                    f"refused: {self.config.identity.alias} is stopped on a "
+                    f"{self._freeze_ref} freeze; only the admin's typed "
+                    f"/resume@{self.config.identity.name} lifts it")
             if self._resume_self():
                 self._notice_soon(format_message(Envelope(
                     type=MessageType.STATUS, to="*", intent="RESUMED", ref="pause",
@@ -5629,7 +5644,7 @@ class AgentChannel:
                              chat_id=self.config.identity.home_channel_id or 0,
                              author_id=self.config.identity.admin_user_id,
                              author_username=self.config.identity.name,
-                             thread_id=self._pick_topic())
+                             thread_id=self._pick_topic(), synthetic=True)
         if action == "bot.model":
             key = self._model_key(event)
             before = self._models.get(key)
@@ -5827,7 +5842,7 @@ class AgentChannel:
                             chat_id=self.config.identity.home_channel_id or 0,
                             author_id=self.config.identity.admin_user_id,
                             author_username=self.config.identity.name,
-                            thread_id=self._pick_topic())
+                            thread_id=self._pick_topic(), synthetic=True)
 
     def control_choices(self, action: str, target: str = "") -> List[Tuple[str, str]]:
         """The live choices a picker offers, read in code and costing no turn (#153).
@@ -11603,14 +11618,21 @@ class AgentChannel:
             chat_id=event.chat_id, thread_id=event.thread_id, allow_when_frozen=True,
             address_peers=False)
 
-    def _resume_self(self, named: bool = True) -> bool:
+    def _is_security_stop(self) -> bool:
+        """Whether the freeze in force is a security stop (a honeytoken today)."""
+        return bool(self._frozen and self._freeze_ref in SECURITY_FREEZE_REFS)
+
+    def _resume_self(self, named: bool = True, *, admin_verified: bool = False) -> bool:
         """Lift a pause, a pending one or a quota freeze. Whether there was one to lift.
 
-        A honeytoken freeze is lifted only by a resume that names this bot: a bare /resume
-        for the whole swarm must not wave it through."""
-        if not named and self._frozen and self._freeze_ref == "honeytoken":
-            logger.info("bare /resume: %s stays frozen on a honeytoken until "
-                        "/resume@%s", self.config.identity.alias, self.config.identity.name)
+        A security stop is lifted only by the admin's typed, named /resume@bot: only that
+        command passes *admin_verified*, so a CONTROL note, a page press, or a synthetic
+        event that happens to carry the admin's id cannot hand the stop back to its host. A
+        bare /resume for the whole swarm must not wave it through either."""
+        if self._is_security_stop() and not (named and admin_verified):
+            logger.info("security stop: %s stays frozen on %s until the admin types "
+                        "/resume@%s", self.config.identity.alias, self._freeze_ref,
+                        self.config.identity.name)
             return False
         was = self._frozen or self._pause_pending
         self._pause_pending = False
@@ -11758,7 +11780,7 @@ class AgentChannel:
         if command == "resume":
             self._announce_resumed = self._freeze_ref == "quota"     # peers route around it
             lifted = "honeytoken" if self._freeze_ref == "honeytoken" else "pause"
-            if not self._resume_self():
+            if not self._resume_self(admin_verified=not event.synthetic):
                 return f"▶ {alias} was not paused."
             # A machine RESUMED line too: peers drop the freeze and route work here again.
             # Its ref says which freeze was lifted, so peers can tell a honeytoken stop is over.
