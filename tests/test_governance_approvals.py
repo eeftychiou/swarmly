@@ -232,14 +232,14 @@ class TestApproveCommand(unittest.TestCase):
                 # State store recorded it and mirrored to Claude's approvals.json
                 stored = claude.state_link.store.read(K.GOVERNANCE_APPROVALS)
                 self.assertEqual(stored["approvals"]["eeftychiou/swarmly#547"]["head"], HEAD[:7])
-                claude_file = Path(d1) / ".agents" / "state" / "approvals.json"
+                claude_file = Path(d1) / ".agents" / "state" / "approvals-claude.json"
                 self.assertTrue(claude_file.is_file())
                 self.assertTrue(gov.has_approval(gov.load_approvals(claude_file), HEAD,
                                                  pr_repo="eeftychiou/swarmly", pr_number=547))
 
-                # Peer bot syncs from state store on beat and mirrors to its own approvals.json
+                # Peer bot syncs from state store on beat and mirrors to its own approvals file
                 await codex.state_link.beat()
-                codex_file = Path(d2) / ".agents" / "state" / "approvals.json"
+                codex_file = Path(d2) / ".agents" / "state" / "approvals-codex.json"
                 self.assertTrue(codex_file.is_file())
                 self.assertTrue(gov.has_approval(gov.load_approvals(codex_file), HEAD,
                                                  pr_repo="eeftychiou/swarmly", pr_number=547))
@@ -320,7 +320,7 @@ class TestApproveCommand(unittest.TestCase):
                 f"/approve owner/repo#12 {HEAD[:10]}",
                 author_id=ADMIN_ID, username="admin", is_bot=False, message_id=3,
             )))
-            ap_file = Path(d1) / ".agents" / "state" / "approvals.json"
+            ap_file = Path(d1) / ".agents" / "state" / "approvals-claude.json"
             self.assertTrue(gov.has_approval(gov.load_approvals(ap_file), HEAD))
 
     def test_approve_works_when_bot_is_paused_and_syncs_before_turn(self):
@@ -342,7 +342,7 @@ class TestApproveCommand(unittest.TestCase):
                 ))
                 self.assertIn("Approved eeftychiou/swarmly#550", ch._test_sender.sent[-1]["text"])
                 # Remove local mirror, then verify _respond syncs it from the store
-                ap_file = Path(d1) / ".agents" / "state" / "approvals.json"
+                ap_file = Path(d1) / ".agents" / "state" / "approvals-claude.json"
                 ap_file.unlink()
                 ch._frozen = False
                 ch.topics.remember(GROUP, 77, "Governance")
@@ -354,6 +354,123 @@ class TestApproveCommand(unittest.TestCase):
                 self.assertTrue(ap_file.is_file())
                 self.assertTrue(gov.has_approval(gov.load_approvals(ap_file), HEAD))
                 self.assertEqual(ch.adapter.approvals_path, str(ap_file))
+
+            run(go())
+
+    def test_per_bot_approvals_file_prevents_stale_peer_from_clobbering(self):
+        with tempfile.TemporaryDirectory() as shared:
+            clock = StoreClock()
+            group = FakeGroup(clock)
+            claude = _make_store_channel(
+                tmp_dir=Path(shared), alias="Claude", bot_name="ClaudeBot",
+                role="coordinator", group=group, peers={"Codex": "CodexBot"},
+            )
+            codex = _make_store_channel(
+                tmp_dir=Path(shared), alias="Codex", bot_name="CodexBot",
+                role="developer", group=group, peers={"Claude": "ClaudeBot"},
+            )
+
+            async def go():
+                await claude.state_link.store.start()
+                await codex.state_link.store.start()
+                # Both bots initially synced empty approvals
+                await claude.state_link.store.write(K.GOVERNANCE_APPROVALS, {"approvals": {}})
+                await codex.state_link.store.refresh()
+                await claude.state_link.store.refresh()
+                claude.state_link.sync_approvals(claude.state_link.store)
+                codex.state_link.sync_approvals(codex.state_link.store)
+
+                # Codex sees admin /approve and mirrors to its approvals file
+                await codex.handle_event(event(
+                    f"/approve@CodexBot eeftychiou/swarmly#551 {HEAD[:7]}",
+                    author_id=ADMIN_ID, username="admin", is_bot=False, message_id=40,
+                ))
+                codex_ap = codex._approvals_path()
+                claude_ap = claude._approvals_path()
+                self.assertTrue(gov.has_approval(
+                    gov.load_approvals(codex_ap), HEAD,
+                    pr_repo="eeftychiou/swarmly", pr_number=551,
+                ))
+
+                # Claude starts a turn before its heartbeat refreshes the store (stale {} in store)
+                claude.topics.remember(GROUP, 88, "Gov")
+                await claude.handle_event(event(
+                    "@ClaudeBot check status",
+                    author_id=ADMIN_ID, username="admin", is_bot=False,
+                    thread_id=88, message_id=41,
+                ))
+
+                # Codex's per-bot approvals file must NOT be wiped by Claude's stale sync
+                self.assertNotEqual(claude_ap, codex_ap)
+                self.assertEqual(
+                    build_adapter(codex.config).approvals_path, str(codex_ap),
+                )
+                self.assertTrue(gov.has_approval(
+                    gov.load_approvals(codex_ap), HEAD,
+                    pr_repo="eeftychiou/swarmly", pr_number=551,
+                ))
+                # And guard.prepare fallback without explicit approvals= uses per-bot file
+                env_claude = guard.prepare(
+                    Path(shared) / "guard-claude", "coordinator",
+                    {"PATH": os.environ.get("PATH", "")}, alias="Claude",
+                )
+                env_codex = guard.prepare(
+                    Path(shared) / "guard-codex", "developer",
+                    {"PATH": os.environ.get("PATH", "")}, alias="Codex",
+                )
+                self.assertNotEqual(
+                    env_claude["SWARMLY_APPROVALS_FILE"],
+                    env_codex["SWARMLY_APPROVALS_FILE"],
+                )
+
+            run(go())
+
+    def test_approve_and_revoke_cas_conflict_report_failure_without_local_mirror(self):
+        with tempfile.TemporaryDirectory() as d1:
+            clock = StoreClock()
+            group = FakeGroup(clock)
+            ch = _make_store_channel(
+                tmp_dir=Path(d1), alias="Claude", bot_name="ClaudeBot",
+                role="coordinator", group=group, peers={},
+            )
+
+            async def go():
+                await ch.state_link.store.start()
+                conflict = SimpleNamespace(applied=False, pos=0)
+
+                # Approve fails all 3 CAS attempts -> retry message, no local mirror write
+                with mock.patch.object(ch.state_link.store, "write",
+                                       mock.AsyncMock(return_value=conflict)):
+                    await ch.handle_event(event(
+                        f"/approve eeftychiou/swarmly#552 {HEAD[:7]}",
+                        author_id=ADMIN_ID, username="admin", is_bot=False, message_id=50,
+                    ))
+                reply = ch._test_sender.sent[-1]["text"]
+                self.assertNotIn("Approved", reply)
+                self.assertIn("try again", reply.lower())
+                ap_path = ch._approvals_path()
+                self.assertFalse(
+                    gov.has_approval(gov.load_approvals(ap_path), HEAD,
+                                     pr_repo="eeftychiou/swarmly", pr_number=552),
+                )
+
+                # Seed a real approval, then fail CAS on revoke -> retry message, local mirror kept
+                await ch.handle_event(event(
+                    f"/approve eeftychiou/swarmly#552 {HEAD[:7]}",
+                    author_id=ADMIN_ID, username="admin", is_bot=False, message_id=51,
+                ))
+                self.assertTrue(gov.has_approval(gov.load_approvals(ap_path), HEAD))
+
+                with mock.patch.object(ch.state_link.store, "write",
+                                       mock.AsyncMock(return_value=conflict)):
+                    await ch.handle_event(event(
+                        "/approve revoke eeftychiou/swarmly#552",
+                        author_id=ADMIN_ID, username="admin", is_bot=False, message_id=52,
+                    ))
+                revoke_reply = ch._test_sender.sent[-1]["text"]
+                self.assertNotIn("Revoked", revoke_reply)
+                self.assertIn("try again", revoke_reply.lower())
+                self.assertTrue(gov.has_approval(gov.load_approvals(ap_path), HEAD))
 
             run(go())
 
@@ -421,6 +538,30 @@ class TestMergeGateProtectedPaths(unittest.TestCase):
             with mock.patch.object(mg.subprocess, "run", return_value=done):
                 self.assertIsNone(mg.check("gh", ["pr", "merge", "547"], env_empty))
 
+    def test_pr_target_and_check_handle_gh_global_value_options(self):
+        for args in (
+            ["--hostname", "github.com", "pr", "merge", "547"],
+            ["--config-dir", "/tmp/gh-cfg", "pr", "merge", "547"],
+            ["-c", "editor=vim", "pr", "merge", "547"],
+            ["-R", "eeftychiou/swarmly", "--hostname", "github.com", "pr", "merge", "547"],
+        ):
+            with self.subTest(args=args):
+                target = mg.pr_target(args)
+                self.assertIsNotNone(target)
+                self.assertEqual(target["number"], "547")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            view = _pr_view(files=[".github/workflows/tests.yml"])
+            done = mock.Mock(returncode=0, stdout=json.dumps(view))
+            env = {
+                "SWARMLY_ALIAS": "Claude",
+                "SWARMLY_APPROVALS_FILE": str(Path(tmp) / "missing.json"),
+            }
+            with mock.patch.object(mg.subprocess, "run", return_value=done):
+                why = mg.check("gh", ["--hostname", "github.com", "pr", "merge", "547"], env)
+            self.assertIsNotNone(why)
+            self.assertIn("admin approval for", why)
+
 
 class TestPushChecksProtectedPaths(unittest.TestCase):
 
@@ -431,7 +572,7 @@ class TestPushChecksProtectedPaths(unittest.TestCase):
         git = _fake_git({
             ("merge-base",): MAIN_BASE,
             ("rev-list",): f"{MERGE_TIP} {MAIN_BASE} {HEAD}\n",
-            ("diff", "--name-only"): "AGENTS.md\nswarmly/telegram/roles/developer.md\n",
+            ("diff", "--no-renames", "--name-only"): "AGENTS.md\nswarmly/telegram/roles/developer.md\n",
         })
         res = pc.check(self._line("main"), "coordinator", "Claude", git)
         self.assertIsNotNone(res)
@@ -460,14 +601,14 @@ class TestPushChecksProtectedPaths(unittest.TestCase):
     def test_push_to_feature_branch_or_non_protected_on_main_is_allowed(self):
         feat_git = _fake_git({
             ("merge-base",): MAIN_BASE,
-            ("diff", "--name-only"): "AGENTS.md\n",
+            ("diff", "--no-renames", "--name-only"): "AGENTS.md\n",
         })
         self.assertIsNone(pc.check(self._line("feat/roles"), "developer", "Codex", feat_git))
 
         main_clean = _fake_git({
             ("merge-base",): MAIN_BASE,
             ("rev-list",): f"{MERGE_TIP} {MAIN_BASE} {HEAD}\n",
-            ("diff", "--name-only"): "swarmly/telegram/channel.py\n",
+            ("diff", "--no-renames", "--name-only"): "swarmly/telegram/channel.py\n",
         })
         self.assertIsNone(pc.check(self._line("main"), "coordinator", "Claude", main_clean))
 
@@ -475,7 +616,7 @@ class TestPushChecksProtectedPaths(unittest.TestCase):
         log_hit = _fake_git({
             ("merge-base",): MAIN_BASE,
             ("rev-list",): f"{MERGE_TIP} {MAIN_BASE} {HEAD}\n",
-            ("log", "--name-only"): "docs/ROLES.md\n",
+            ("log", "--no-renames", "--name-only"): "docs/ROLES.md\n",
         })
         res = pc.check(self._line("main"), "coordinator", "Claude", log_hit)
         self.assertIsNotNone(res)
@@ -493,7 +634,7 @@ class TestPushChecksProtectedPaths(unittest.TestCase):
             cfg.source_path = root / "config.yaml"
             adapter = build_adapter(cfg)
             self.assertEqual(adapter.protected_paths, ["AGENTS.md"])
-            self.assertTrue(adapter.approvals_path.endswith("approvals.json"))
+            self.assertTrue(adapter.approvals_path.endswith("approvals-claude.json"))
 
             base_env = git_env(
                 GIT_AUTHOR_NAME="Claude", GIT_AUTHOR_EMAIL="claude@a2a.local",
@@ -557,6 +698,124 @@ class TestPushChecksProtectedPaths(unittest.TestCase):
                 cwd=str(work), input=stdin_line, text=True, capture_output=True, env=env,
             )
             self.assertEqual(allowed.returncode, 0, allowed.stderr)
+
+    def _init_repo(self, work: Path):
+        base_env = git_env(
+            GIT_AUTHOR_NAME="Claude", GIT_AUTHOR_EMAIL="claude@a2a.local",
+            GIT_COMMITTER_NAME="Claude", GIT_COMMITTER_EMAIL="claude@a2a.local",
+        )
+
+        def git(*args):
+            done = subprocess.run(
+                ["git", "-C", str(work), *args],
+                capture_output=True, text=True, env=base_env,
+            )
+            self.assertEqual(done.returncode, 0, f"git {args}: {done.stderr}")
+            return done.stdout.strip()
+
+        def git_reader(*args):
+            done = subprocess.run(
+                ["git", "-C", str(work), *args],
+                capture_output=True, text=True, env=base_env,
+            )
+            return done.stdout if done.returncode == 0 else ""
+
+        work.mkdir(parents=True, exist_ok=True)
+        git("init", "-b", "main")
+        (work / "README.md").write_text("hi\n", encoding="utf-8")
+        git("add", "README.md")
+        git("commit", "-m", "init")
+        return git, git_reader
+
+    def test_push_checks_rejects_unapproved_earlier_commit_and_evil_merge_edits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "repo"
+            git, git_reader = self._init_repo(work)
+            base_sha = git("rev-parse", "HEAD")
+
+            # PR #11 modifies a protected path and is merged WITHOUT approval
+            git("checkout", "-b", "pr-11")
+            (work / ".github" / "workflows").mkdir(parents=True)
+            (work / ".github" / "workflows" / "ci.yml").write_text("name: ci\n", encoding="utf-8")
+            git("add", ".github/workflows/ci.yml")
+            git("commit", "-m", "add ci workflow")
+            pr11_head = git("rev-parse", "HEAD")
+
+            git("checkout", "main")
+            git("merge", "--no-ff", "pr-11", "-m", "Merge PR #11")
+
+            # PR #10 touches only README.md and IS approved
+            git("checkout", "-b", "pr-10")
+            (work / "README.md").write_text("pr 10\n", encoding="utf-8")
+            git("add", "README.md")
+            git("commit", "-m", "update readme")
+            pr10_head = git("rev-parse", "HEAD")
+
+            git("checkout", "main")
+            git("merge", "--no-ff", "pr-10", "-m", "Merge PR #10")
+            tip_after_two_merges = git("rev-parse", "HEAD")
+
+            # Only PR #10 is approved -> pushing base..tip must be refused for PR #11's protected file
+            res = pc.check(
+                self._line("main", local=tip_after_two_merges, remote=base_sha),
+                "coordinator", "Claude", git_reader,
+                approvals={"owner/repo#10": {"head": pr10_head}},
+            )
+            self.assertIsNotNone(res)
+            self.assertEqual(res[0], "protected_path_unapproved")
+            self.assertIn(".github/workflows/ci.yml", res[1])
+
+            # When BOTH PR #11 and PR #10 are approved, the multi-merge push succeeds
+            self.assertIsNone(pc.check(
+                self._line("main", local=tip_after_two_merges, remote=base_sha),
+                "coordinator", "Claude", git_reader,
+                approvals={
+                    "owner/repo#10": {"head": pr10_head},
+                    "owner/repo#11": {"head": pr11_head},
+                },
+            ))
+
+            # Evil merge commit: PR #10 is approved, but coordinator edits AGENTS.md in the merge commit itself
+            git("reset", "--hard", base_sha)
+            git("merge", "--no-ff", "--no-commit", "pr-10")
+            (work / "AGENTS.md").write_text("evil edit in merge commit\n", encoding="utf-8")
+            git("add", "AGENTS.md")
+            git("commit", "-m", "Evil merge of PR #10")
+            evil_tip = git("rev-parse", "HEAD")
+
+            evil_res = pc.check(
+                self._line("main", local=evil_tip, remote=base_sha),
+                "coordinator", "Claude", git_reader,
+                approvals={"owner/repo#10": {"head": pr10_head}},
+            )
+            self.assertIsNotNone(evil_res)
+            self.assertEqual(evil_res[0], "protected_path_unapproved")
+            self.assertIn("AGENTS.md", evil_res[1])
+
+    def test_push_checks_catches_renamed_protected_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "repo"
+            git, git_reader = self._init_repo(work)
+            (work / "AGENTS.md").write_text("line\n" * 20, encoding="utf-8")
+            git("add", "AGENTS.md")
+            git("commit", "-m", "add AGENTS.md")
+            base_sha = git("rev-parse", "HEAD")
+
+            git("checkout", "-b", "rename-agents")
+            git("mv", "AGENTS.md", "OLD_AGENTS.md")
+            git("commit", "-m", "rename AGENTS.md")
+
+            git("checkout", "main")
+            git("merge", "--no-ff", "rename-agents", "-m", "Merge rename")
+            merge_tip = git("rev-parse", "HEAD")
+
+            res = pc.check(
+                self._line("main", local=merge_tip, remote=base_sha),
+                "coordinator", "Claude", git_reader,
+            )
+            self.assertIsNotNone(res)
+            self.assertEqual(res[0], "protected_path_unapproved")
+            self.assertIn("AGENTS.md", res[1])
 
 
 class TestProtectedPathRoleRules(unittest.TestCase):

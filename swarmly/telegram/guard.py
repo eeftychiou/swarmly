@@ -481,7 +481,12 @@ def prepare(folder: Path, role: str, env: Dict[str, str], *, alias: str = "",
     if approvals:
         out["SWARMLY_APPROVALS_FILE"] = approvals
     elif "SWARMLY_APPROVALS_FILE" not in out:
-        out["SWARMLY_APPROVALS_FILE"] = str(folder.parent / "approvals.json")
+        safe_alias = re.sub(r"[^a-z0-9_.-]+", "_", str(alias or "").lower()).strip("._")
+        out["SWARMLY_APPROVALS_FILE"] = str(
+            (folder.parent / f"approvals-{safe_alias}.json")
+            if safe_alias
+            else (folder / "approvals.json")
+        )
     if protected_paths is not None:
         out["SWARMLY_PROTECTED_PATHS"] = json.dumps(list(protected_paths))
     # #228: who the guard speaks for, so a merge it runs can say so on the PR. Written even
