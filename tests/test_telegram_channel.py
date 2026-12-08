@@ -137,7 +137,8 @@ def event(text: str, author_id=202, username="CodexBot", is_bot=True, chat_id=GR
           raw=None) -> ChannelEvent:
     return ChannelEvent(text=text, chat_id=chat_id, author_id=author_id, author_username=username,
                         author_is_bot=is_bot, replies_to_bot=replies_to_bot, message_id=message_id,
-                        thread_id=thread_id, attachments=list(attachments or []), raw=raw)
+                        thread_id=thread_id, attachments=list(attachments or []), raw=raw,
+                        real_ingress=True)
 
 
 def _token(line: str, name: str) -> int:

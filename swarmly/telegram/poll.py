@@ -1591,6 +1591,16 @@ async def bus_poll_once(channel: Any, *,
                     outcome.machine_events.append(message_id)
                     seen[message_id] = None
                     continue
+                # A security stop lifts only through the admin's typed, named /resume@bot
+                # on Telegram (#564).  No bus writer may RESUME it or swap its ref for a
+                # weaker FREEZE that a later resume would lift.
+                if getattr(channel, "_is_security_stop", lambda: False)():
+                    logger.warning("poll: %s is a %s for %s, a security stop; ignored",
+                                   message_id, (envelope.intent or "").upper(),
+                                   getattr(getattr(cfg, "identity", None), "alias", "this bot"))
+                    outcome.machine_events.append(message_id)
+                    seen[message_id] = None
+                    continue
                 payload_to = (envelope.to or "").strip().lstrip("@")   # @* is * too
                 if (payload_to in {"", "*"} or recipient == "*") and \
                         cfg.limits.require_admin_for_broadcast and \

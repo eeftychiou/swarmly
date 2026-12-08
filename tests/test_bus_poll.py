@@ -434,6 +434,43 @@ class TestBusPollOnce(unittest.TestCase):
             self.assertIn("fr-1", outcome.delivered)
             self.assertIn("fr-2", outcome.delivered)
 
+    def test_a_bus_resume_cannot_lift_a_honeytoken_stop(self):
+        """#564: a bus STATUS RESUME to=<bot> must not release a security stop."""
+        with TemporaryDirectory() as tmp:
+            msgs = [bus_message("ht-res", "codex", "hermes",
+                                "[A2A v1.1] STATUS to=hermes intent=RESUME id=ht-res")]
+            channel, cfg, root, _ = self._make(messages=msgs, bus_root=tmp)
+            channel._frozen = True
+            channel._freeze_ref = "honeytoken"
+            outcome = asyncio.run(bus_poll_once(channel))
+            self.assertTrue(channel._frozen)
+            self.assertEqual(channel._freeze_ref, "honeytoken")
+            self.assertIn("ht-res", outcome.machine_events)
+
+    def test_a_bus_freeze_cannot_weaken_a_honeytoken_ref(self):
+        """#564: a FREEZE ref=pause must not replace the security ref a resume could lift."""
+        with TemporaryDirectory() as tmp:
+            msgs = [bus_message("ht-fr", "codex", "hermes",
+                                "[A2A v1.1] STATUS to=hermes intent=FREEZE ref=pause id=ht-fr")]
+            channel, cfg, root, _ = self._make(messages=msgs, bus_root=tmp)
+            channel._frozen = True
+            channel._freeze_ref = "honeytoken"
+            asyncio.run(bus_poll_once(channel))
+            self.assertTrue(channel._frozen)
+            self.assertEqual(channel._freeze_ref, "honeytoken")
+
+    def test_a_bus_resume_still_lifts_a_pause(self):
+        """#564: only security stops changed; a pause still resumes on the bus."""
+        with TemporaryDirectory() as tmp:
+            msgs = [bus_message("p-res", "codex", "hermes",
+                                "[A2A v1.1] STATUS to=hermes intent=RESUME ref=pause id=p-res")]
+            channel, cfg, root, _ = self._make(messages=msgs, bus_root=tmp)
+            channel._frozen = True
+            channel._freeze_ref = "pause"
+            asyncio.run(bus_poll_once(channel))
+            self.assertFalse(channel._frozen)
+            self.assertIsNone(channel._freeze_ref)
+
     def test_freeze_defers_actionable_but_not_admin(self):
         """Frozen agent keeps FREEZE/RESUME flowing; defers actionable body messages."""
         with TemporaryDirectory() as tmp:
@@ -980,6 +1017,19 @@ class TestBusPollOnce(unittest.TestCase):
             outcome = asyncio.run(bus_poll_once(channel))
             self.assertNotIn("a1", outcome.delivered)
             self.assertIn("a1", outcome.deferred)
+
+    def test_a_persisted_honeytoken_freeze_survives_a_bus_resume(self):
+        """#564 review S1: the one-shot CLI restores the ref before the poll sees a RESUME."""
+        with TemporaryDirectory() as tmp:
+            msgs = [bus_message("ht-res", "codex", "hermes",
+                                "[A2A v1.1] STATUS to=hermes intent=RESUME id=ht-res")]
+            channel, cfg, root, _ = self._make(messages=msgs, bus_root=tmp)
+            freeze_file = Path(tmp) / "freeze.json"
+            freeze_file.write_text(json.dumps({"frozen": True, "ref": "honeytoken"}))
+            channel._freeze_state_path = lambda: freeze_file
+            asyncio.run(bus_poll_once(channel))
+            self.assertTrue(channel._frozen)
+            self.assertEqual(channel._freeze_ref, "honeytoken")
 
     def test_lock_ttl_derives_from_adapter_timeout(self):
         """Review B6: the lock TTL must outlive a legitimate (slow) injection."""
