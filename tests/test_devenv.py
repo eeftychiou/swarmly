@@ -1,0 +1,276 @@
+"""Every folder a turn runs in gets a working dev environment (devenv.py).
+
+Live, 8 Dec: Antigravity could not QA #565 in its topic's worktree: a fresh
+``.swarmly-worktrees/topic-<id>`` has no ``.venv``, and the sandbox's Python has only the
+standard library (``ModuleNotFoundError: yaml``), so not one test could run.
+"""
+
+import asyncio
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from swarmly.telegram import devenv as dv
+from swarmly.telegram import sandbox as sb
+from swarmly.telegram.adapters.base import IncomingMessage
+from swarmly.telegram.config import AgentConfig, ConfigError
+from tests.test_telegram_channel import make_channel, make_config
+
+PYPROJECT = """[project]
+name = "demo"
+version = "0.1"
+
+[project.optional-dependencies]
+telegram = ["aiogram"]
+test = ["pytest"]
+"""
+
+
+def folder(**files):
+    root = Path(tempfile.mkdtemp())
+    for name, text in files.items():
+        path = root / name.replace("__", "/")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    return root
+
+
+class FakeRunner:
+    def __init__(self, fail_at=None):
+        self.calls = []
+        self.fail_at = fail_at
+
+    def __call__(self, where, argv, timeout):
+        self.calls.append((where, list(argv)))
+        if self.fail_at is not None and self.fail_at in " ".join(argv):
+            return 1, "Collecting aiogram\nERROR: No matching distribution found for aiogram"
+        if argv[:1] == ["uv"]:
+            return 127, "uv: not found"
+        return 0, ""
+
+
+class TestSettings(unittest.TestCase):
+
+    def test_auto_by_default(self):
+        self.assertEqual(make_config().devenv.setup, "auto")
+        self.assertTrue(make_config().devenv.enabled)
+
+    def test_off_and_a_command(self):
+        self.assertFalse(make_config(devenv={"setup": "off"}).devenv.enabled)
+        self.assertFalse(make_config(devenv={"setup": False}).devenv.enabled)
+        config = make_config(devenv={"setup": "make dev", "timeout": 60})
+        self.assertEqual((config.devenv.setup, config.devenv.timeout), ("make dev", 60.0))
+
+    def test_bad_values_name_the_key(self):
+        for raw in ({"timeout": "soon"}, {"timeout": 0}, {"setup": 3}):
+            with self.assertRaises(ConfigError) as caught:
+                make_config(devenv=raw)
+            self.assertIn("devenv.", str(caught.exception))
+
+    def test_a_projects_own_setup(self):
+        config = AgentConfig.from_dict({
+            "agent": {"alias": "Codex", "name": "CodexBot"}, "adapter": {"type": "echo"},
+            "projects": {"web": {"repo": "o/web", "cwd": "/tmp/web", "setup": "npm ci"}}})
+        self.assertEqual(config.projects["web"].setup, "npm ci")
+        self.assertFalse([line for line in config.unknown_keys if "setup" in line])
+
+
+class TestAutoPlan(unittest.TestCase):
+
+    def test_a_python_project_gets_a_venv_with_every_extra(self):
+        root = folder(**{"pyproject.toml": PYPROJECT, "requirements-dev.txt": "ruff\n"})
+        plan = dv.auto_plan(root, posix=True, python="python3", has_uv=False)
+        self.assertEqual(plan.steps[0], ["python3", "-m", "venv", ".venv"])
+        self.assertIn(dv.STARTED, plan.steps[1][-1])
+        self.assertIn(".[telegram,test]", plan.steps[2])
+        self.assertEqual(plan.steps[3][-2:], ["-r", "requirements-dev.txt"])
+        self.assertIn(dv.MARKER, plan.steps[-1][-1])
+        self.assertIn(".venv/bin/python -m pytest", plan.ready)
+
+    def test_windows_runs_the_venvs_scripts_python(self):
+        plan = dv.auto_plan(folder(**{"setup.py": ""}), posix=False, python="py",
+                            has_uv=False)
+        self.assertTrue(plan.steps[2][0].endswith("python.exe"))
+        self.assertEqual(plan.steps[2][-1], ".")                  # no pyproject: no extras
+
+    def test_uv_lock_with_uv_syncs(self):
+        root = folder(**{"pyproject.toml": PYPROJECT, "uv.lock": ""})
+        plan = dv.auto_plan(root, posix=True, python="python3", has_uv=True)
+        self.assertEqual(plan.steps[0][:3], ["uv", "sync", "--all-extras"])
+
+    def test_a_finished_setup_is_not_run_again(self):
+        root = folder(**{"pyproject.toml": PYPROJECT, f".venv__{dv.MARKER}": "ok"})
+        plan = dv.auto_plan(root, posix=True, python="python3", has_uv=False)
+        self.assertEqual(plan.steps, [])
+        self.assertTrue(plan.ready)                    # the turn is still told where it is
+
+    def test_someone_elses_venv_is_left_alone(self):
+        root = folder(**{"pyproject.toml": PYPROJECT, ".venv__pyvenv.cfg": "home = /usr"})
+        plan = dv.auto_plan(root, posix=True, python="python3", has_uv=False)
+        self.assertEqual(plan.steps, [])
+        self.assertIn("its own .venv", plan.ready)
+
+    def test_the_transports_own_venv_is_left_alone(self):
+        root = folder(**{"pyproject.toml": PYPROJECT})
+        (root / ".venv").symlink_to(sys.prefix, target_is_directory=True)
+        self.assertEqual(dv.auto_plan(root, posix=True, python="python3",
+                                      has_uv=False).steps, [])
+
+    def test_a_setup_cut_short_is_finished_without_a_new_venv(self):
+        root = folder(**{"pyproject.toml": PYPROJECT, ".venv__pyvenv.cfg": "home = /usr",
+                         f".venv__{dv.STARTED}": ""})
+        plan = dv.auto_plan(root, posix=True, python="python3", has_uv=False)
+        self.assertNotIn(["python3", "-m", "venv", ".venv"], plan.steps)
+        self.assertTrue(any("pip" in step for step in plan.steps))
+
+    def test_node(self):
+        plan = dv.auto_plan(folder(**{"package.json": "{}", "package-lock.json": "{}"}),
+                            posix=True, python="python3", has_uv=False)
+        self.assertEqual(plan.steps, [["npm", "ci", "--no-audit", "--no-fund"]])
+        plan = dv.auto_plan(folder(**{"package.json": "{}", "node_modules__x": ""}),
+                            posix=True, python="python3", has_uv=False)
+        self.assertEqual(plan.steps, [])
+
+    def test_nothing_to_set_up(self):
+        self.assertIsNone(dv.auto_plan(folder(**{"README.md": "hi"}), posix=True,
+                                       python="python3", has_uv=False))
+
+
+class TestManager(unittest.TestCase):
+
+    def manager(self, runner, setup="auto", project_setup=None, clock=None):
+        return dv.DevenvManager(dv.DevenvSettings(setup=setup), runner, posix=True,
+                                python="python3", project_setup=project_setup,
+                                clock=clock or (lambda: 0.0))
+
+    def test_sets_up_once_and_says_where(self):
+        runner, root = FakeRunner(), folder(**{"pyproject.toml": PYPROJECT})
+        manager = self.manager(runner)
+        line = manager.ensure(str(root))
+        self.assertIn("Dev environment: ready", line)
+        installs = [argv for _, argv in runner.calls if "pip" in argv]
+        self.assertEqual(len(installs), 1)
+        self.assertEqual(manager.ensure(str(root)), line)
+        self.assertEqual([argv for _, argv in runner.calls if "pip" in argv], installs)
+
+    def test_a_failure_is_said_and_retried_later(self):
+        now = {"t": 0.0}
+        runner, root = FakeRunner(fail_at="pip"), folder(**{"pyproject.toml": PYPROJECT})
+        manager = self.manager(runner, clock=lambda: now["t"])
+        line = manager.ensure(str(root))
+        self.assertIn("setup failed", line)
+        self.assertIn("No matching distribution", line)
+        count = len(runner.calls)
+        manager.ensure(str(root))
+        self.assertEqual(len(runner.calls), count)                  # not on every turn
+        now["t"] = dv.RETRY_SECONDS + 1
+        manager.ensure(str(root))
+        self.assertGreater(len(runner.calls), count)
+
+    def test_a_command_and_a_projects_override(self):
+        runner, root = FakeRunner(), folder()
+        line = self.manager(runner, setup="make dev").ensure(str(root))
+        self.assertEqual(runner.calls[-1][1], ["/bin/sh", "-c", "make dev"])
+        self.assertNotIn("make dev", line)          # a command may hold a secret: not shown
+        self.assertIn("ready", line)
+        runner = FakeRunner()
+        self.manager(runner, project_setup=lambda f: "off").ensure(
+            str(folder(**{"pyproject.toml": PYPROJECT})))
+        self.assertEqual(runner.calls, [])
+
+    def test_one_budget_for_every_step(self):
+        now = {"t": 0.0}
+        seen = []
+
+        def slow(where, argv, timeout):
+            seen.append(timeout)
+            now["t"] += 600
+            return 0, ""
+        manager = dv.DevenvManager(dv.DevenvSettings(timeout=900), slow, posix=True,
+                                   python="python3", clock=lambda: now["t"])
+        line = manager.ensure(str(folder(**{"pyproject.toml": PYPROJECT})))
+        self.assertEqual(seen, [900, 300])
+        self.assertIn("budget", line)
+
+    def test_a_folder_the_sandbox_cannot_see_is_skipped(self):
+        runner = FakeRunner()
+        manager = dv.DevenvManager(dv.DevenvSettings(), runner, posix=True,
+                                   python="python3", can_run=lambda f: False)
+        self.assertEqual(manager.ensure(str(folder(**{"pyproject.toml": PYPROJECT}))), "")
+        self.assertEqual(runner.calls, [])
+
+    def test_off_does_nothing(self):
+        runner = FakeRunner()
+        self.assertEqual(self.manager(runner, setup="off").ensure(
+            str(folder(**{"pyproject.toml": PYPROJECT}))), "")
+        self.assertEqual(runner.calls, [])
+
+    def test_a_real_host_run(self):
+        root = folder(**{"requirements.txt": "# nothing to install\n"})
+        manager = dv.DevenvManager(dv.DevenvSettings(timeout=300), dv.host_runner(),
+                                   posix=os.name != "nt", python=sys.executable)
+        line = manager.ensure(str(root))
+        self.assertIn("ready", line, line)
+        self.assertTrue((root / ".venv" / dv.MARKER).is_file())
+        self.assertEqual((root / ".venv" / ".gitignore").read_text().strip()[-1:], "*")
+
+
+class TestSandboxRun(unittest.TestCase):
+
+    def test_runs_as_the_agent_in_the_mapped_folder(self):
+        box = sb.DockerSandbox(sb.parse_settings({"backend": "docker"}, roots=["/work/repo"]),
+                               "Codex", windows=False)
+        seen = []
+        with mock.patch.object(box, "ensure_sync"), mock.patch.object(
+                box, "_docker", lambda *a, **k: seen.append(a) or (0, "done", "")):
+            code, out = box.run("/work/repo/.swarmly-worktrees/topic-1",
+                                ["python3", "-m", "venv", ".venv"],
+                                env={"GH_TOKEN": "x", "SECRET": "y"})
+        self.assertEqual((code, out), (0, "done"))
+        args = seen[0]
+        self.assertEqual(args[:3], ("exec", "-w", "/work/repo/.swarmly-worktrees/topic-1"))
+        self.assertIn("GH_TOKEN", args)
+        self.assertNotIn("SECRET", args)
+        self.assertNotIn("-u", args)                                 # never root
+        self.assertEqual(args[-4:], ("python3", "-m", "venv", ".venv"))
+        self.assertIn("/usr/bin/timeout", args)              # nothing outlives its budget
+
+    def test_an_unmounted_folder_is_refused(self):
+        box = sb.DockerSandbox(sb.parse_settings({"backend": "docker"}, roots=["/work/repo"]),
+                               "Codex", windows=False)
+        code, out = box.run("/elsewhere", ["true"])
+        self.assertEqual(code, 1)
+        self.assertIn("not mounted", out)
+
+
+class TestTheTurnIsTold(unittest.TestCase):
+
+    def test_the_line_reaches_the_prompt(self):
+        channel = make_channel()
+        fake = mock.Mock()
+        fake.ensure.return_value = "Dev environment: ready (x)."
+        channel.__dict__["_devenv"] = fake
+        incoming = IncomingMessage(text="hello", author_alias="admin")
+        out = asyncio.run(channel._with_dev_env(incoming, "/some/folder"))
+        self.assertTrue(out.text.endswith("Dev environment: ready (x)."))
+        fake.ensure.assert_called_once_with("/some/folder")
+
+    def test_auto_makes_a_manager_and_the_env_switch_turns_it_off(self):
+        with mock.patch.dict(os.environ, {"SWARMLY_DEVENV": ""}):
+            manager = make_channel()._devenv_manager()
+        self.assertIsInstance(manager, dv.DevenvManager)
+        self.assertEqual(manager.settings.setup, "auto")
+        with mock.patch.dict(os.environ, {"SWARMLY_DEVENV": "off"}):
+            self.assertIsNone(make_channel()._devenv_manager())
+
+    def test_off_leaves_the_prompt_alone(self):
+        channel = make_channel(make_config(devenv={"setup": "off"}))
+        incoming = IncomingMessage(text="hello", author_alias="admin")
+        self.assertIs(asyncio.run(channel._with_dev_env(incoming, "/x")), incoming)
+
+
+if __name__ == "__main__":
+    unittest.main()

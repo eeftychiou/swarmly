@@ -48,8 +48,9 @@ from typing import (Any, Callable, Dict, Iterable, List, Mapping, MutableMapping
 
 from swarmly.telegram.acks import AckTracker, parse_ttl
 from swarmly.telegram.adapters import AgentAdapter, IncomingMessage, build_adapter
-from swarmly.telegram.adapters.base import (AdapterReply, drop_stray_silence, is_silent_reply,
-                                            load_state, save_state, topic_mode)
+from swarmly.telegram.adapters.base import (NO_REPLY, AdapterReply, drop_stray_silence,
+                                            is_silent_reply, load_state, save_state,
+                                            topic_mode)
 from swarmly.telegram.children import reap_orphans
 from swarmly.telegram.owed_wake import PARKED_FLAGS
 from swarmly.telegram.cleanup import (Cleanup, DeleteUnavailable, GeneralLedger, TopicInfo,
@@ -11414,6 +11415,8 @@ class AgentChannel:
                 return await self._paused(event)
             incoming = await self._with_git_state(
                 incoming, str(workdir) if workdir is not None else None)
+            incoming = await self._with_dev_env(
+                incoming, str(workdir) if workdir is not None else None)
             return await self._run_turn(event, envelope, incoming, ticket)
         finally:
             if held:
@@ -11438,6 +11441,93 @@ class AgentChannel:
             line = await asyncio.to_thread(sync_checkout, path, git)
         except Exception:                                  # noqa: BLE001 - the turn goes on
             logger.warning("git sync in %s failed", path, exc_info=True)
+            return incoming
+        if not line:
+            return incoming
+        return dataclasses.replace(incoming, text=f"{incoming.text}\n\n{line}")
+
+    def _devenv_manager(self) -> Optional[Any]:
+        """The dev environment manager (devenv.py), made on first use; None when off."""
+        manager = self.__dict__.get("_devenv")
+        if manager is not None:
+            return manager
+        from swarmly.telegram.devenv import (DevenvManager, DevenvSettings, default_python,
+                                             host_runner)
+        settings = getattr(self.config, "devenv", None) or DevenvSettings()
+        # SWARMLY_DEVENV=off turns it off for this process whatever the config says (the test
+        # suite sets it: a test channel must never install into the checkout it runs from).
+        override = os.environ.get("SWARMLY_DEVENV", "").strip()
+        if override:
+            settings = dataclasses.replace(settings, setup=override)
+            if not settings.enabled:
+                return None
+        projects = [(Path(p.cwd).expanduser(), p.setup)
+                    for p in (getattr(self.config, "projects", None) or {}).values()
+                    if getattr(p, "setup", None) and p.cwd]
+        if not settings.enabled and not projects:
+            return None
+
+        def project_setup(folder: str) -> Optional[str]:
+            best: Optional[Tuple[int, str]] = None
+            here = Path(folder)
+            for cwd, setup in projects:
+                try:
+                    root = cwd.resolve()
+                except OSError:
+                    continue
+                if here == root or root in here.parents:
+                    if best is None or len(str(root)) > best[0]:
+                        best = (len(str(root)), str(setup))
+            return best[1] if best else None
+
+        sandbox = getattr(self.adapter, "sandbox", None)
+
+        def agent_env() -> Optional[Dict[str, str]]:
+            # Built per setup, not once: a role change swaps the guard wrappers and token.
+            environment = getattr(self.adapter, "environment", None)
+            return environment() if callable(environment) else None
+
+        can_run: Optional[Callable[[str], bool]] = None
+        if sandbox is not None:
+            from swarmly.telegram.sandbox import SandboxError
+
+            def runner(folder: str, argv: Sequence[str], timeout: float) -> Tuple[int, str]:
+                client = {k: v for k, v in os.environ.items() if k != "GH_TOKEN"}
+                return sandbox.run(folder, argv, timeout=timeout,
+                                   env={**client, **(agent_env() or {})})
+
+            def can_run(folder: str) -> bool:
+                try:
+                    sandbox.map_cwd(folder)
+                except SandboxError:
+                    return False                  # not mounted: nothing the agent can use
+                return True
+            posix = True
+        else:
+            def runner(folder: str, argv: Sequence[str], timeout: float) -> Tuple[int, str]:
+                return host_runner(agent_env())(folder, argv, timeout)
+            posix = os.name != "nt"
+        manager = DevenvManager(settings, runner, posix=posix,
+                                python=default_python(sandbox is not None),
+                                project_setup=project_setup if projects else None,
+                                can_run=can_run)
+        self.__dict__["_devenv"] = manager
+        return manager
+
+    async def _with_dev_env(self, incoming: IncomingMessage,
+                            workdir: Optional[str]) -> IncomingMessage:
+        """Make sure the turn's folder has its dependencies installed (once per folder), and
+        tell the turn where they are (devenv.py). A failure is said, never fatal."""
+        manager = self._devenv_manager()
+        if manager is None:
+            return incoming
+        path = workdir or self.config.adapter.cwd
+        if not path:
+            return incoming
+        try:
+            line = await asyncio.to_thread(manager.ensure, str(path))
+        except Exception:                                  # noqa: BLE001 - the turn goes on
+            logger.warning("dev environment setup in %s failed", path, exc_info=True)
             return incoming
         if not line:
             return incoming
@@ -12495,6 +12585,15 @@ class AgentChannel:
         # Issue #86: a coordinator's reply carries its round state as one machine block. It
         # is taken out here -- on the adapter's raw text, before the reply is clamped or
         # split, so the block is never counted against limits.reply_chars and never posted.
+        # A reply made only of machine lines (WAIT, PHASE, LINK, ASSIGN, ROLE, MEMORY) is
+        # taken out below and leaves no body, but the turn did answer: it recorded what it
+        # did. Live, 8 Dec: the coordinator's "WAIT ci #563" turns each drew the silent-end
+        # notice. Only a reply that was silence from the start ends in silence.
+        # A person is still owed a line (#497): this applies to a peer's message only, and
+        # never to a reply that also said NO_REPLY.
+        raw_reply = drop_stray_silence(reply.text or "").strip()
+        acted = event.author_is_bot and bool(raw_reply) and not is_silent_reply(raw_reply) \
+            and NO_REPLY not in (reply.text or "").upper()
         body = self.apply_wake_lines(reply.text or "", event)
         body = self.apply_next_step_lines(body, event)
         # Round 5.5 (#165): a WAIT line is a row, taken out of the reply the same way.
@@ -12518,7 +12617,8 @@ class AgentChannel:
                 logger.info("turn for message %s chose to stay silent", event.message_id)
             self.stats.ignored += 1
             self._ask_for_report(event)
-            await self._silence_fallback(event)
+            if not acted:
+                await self._silence_fallback(event)
             return None
 
         if await self.membership.on_reply(body, event):
@@ -14148,12 +14248,38 @@ class AgentChannel:
         goes quiet with nothing to read, and the sender cannot tell it from a dead transport
         without asking (#497). Unaddressed peer traffic and acknowledgements keep their
         silence: that is what the sentinel is for, and the drop paths above answer them.
+
+        A peer's message owes an answer only when its ``ASSIGN:`` line hands this bot work:
+        a peer's question without one may go unanswered without a notice, since the owed
+        table (WAIT rows, reminders) is what chases a peer's debts.
         """
         if event.self_task:
             return False                       # a brief this transport wrote itself
         if not event.author_is_bot and self.config.is_admin(event.author_id):
             return True
+        if event.author_is_bot:
+            # Live, 8 Dec: every peer line that named this bot -- "Thanks, noted", "Merged:
+            # #563", a report back to the coordinator -- drew "finished the turn without a
+            # reply" when the turn rightly chose silence: 25 of them in one round, each one
+            # noise. A peer's message owes an answer only when it hands this bot work (an
+            # ASSIGN: line naming it); everything else a peer is owed is chased by the owed
+            # table (⏳ recorded ...), not by this notice.
+            return self._assigns_me(event.text or "")
         return self.mentions_me(self._routing_text(event.text or ""))
+
+    def _assigns_me(self, text: str) -> bool:
+        """An ``ASSIGN:`` line in *text* names this bot, by alias or by Telegram username."""
+        from swarmly.state import keys as K
+        from swarmly.state.links import AssignLine, parse_lines
+        names = {K.norm(str(name).lstrip("@")) for name in
+                 (self.config.identity.alias, self.config.identity.name) if name}
+        names.discard("")
+        try:
+            lines = parse_lines(text)
+        except Exception:                      # noqa: BLE001 - no ASSIGN line, no debt
+            return False
+        return any(isinstance(line, AssignLine) and K.norm(line.agent.lstrip("@")) in names
+                   for line in lines)
 
     async def _silence_fallback(self, event: ChannelEvent) -> None:
         """Say a turn ended without the line it owed, instead of leaving the topic silent.

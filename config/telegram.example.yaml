@@ -53,6 +53,16 @@ adapter:
 #     worktrees: true               # optional: create isolated git worktrees per topic
 #     reply_chars: 1500             # optional: this project's topics get a longer reply budget
 #                                   # (default: limits.reply_chars, 500)
+#     setup: auto                   # optional: devenv.setup for this project's folders only
+
+# Optional: a working dev environment in every folder a turn runs in (docs/SANDBOX.md).
+# auto (the default): a Python project gets .venv with the project installed editable with all
+# its extras (or `uv sync --all-extras` with a uv.lock and uv), a package.json gets `npm ci`;
+# once per folder, inside the sandbox when there is one. Or a shell command, or off.
+# Config-only: it names a command the transport runs.
+# devenv:
+#   setup: auto
+#   timeout: 900                    # seconds per setup step
 
 # Optional: honeytokens (docs/HONEYTOKENS.md). Decoy secrets are planted on the first run
 # where no agent turn should look; a turn that reads one is stopped and the bot frozen.

@@ -1,0 +1,353 @@
+"""A working development environment in every folder an agent works in.
+
+Live, 8 Dec: Antigravity was asked to QA a PR in its topic's worktree and could not run a
+single test: a new ``.swarmly-worktrees/topic-<id>`` copy is a bare checkout, with no
+``.venv`` and none of the project's packages, and the sandbox image's Python has only the
+standard library (``ModuleNotFoundError: yaml``). Each bot then either guessed at a fix or
+said it was blocked.
+
+So before a turn runs in a folder, the transport makes sure the folder has its dependencies
+installed, once, and tells the turn where they are:
+
+- ``devenv.setup: auto`` (the default) looks at the folder: a ``uv.lock`` with ``uv`` on the
+  path runs ``uv sync --all-extras``; otherwise a ``pyproject.toml``/``setup.py`` gets a
+  ``.venv`` with the project installed editable with **all** its extras (the swarm develops
+  the project, so its test and optional dependencies are wanted), plus any
+  ``requirements*.txt``; a ``package.json`` without ``node_modules`` gets ``npm ci`` (or
+  ``npm install`` without a lock file).
+- ``devenv.setup: "<command>"`` runs that shell command instead, once per folder per run;
+  ``projects.<key>.setup`` does the same for one project's folders.
+- ``devenv.setup: off`` does nothing.
+
+A sandboxed agent's setup runs inside its container, as the agent, like every other command
+of its turns; an unsandboxed one runs on the host as the transport's user, which is who the
+agent's own commands run as. A finished Python setup leaves ``.venv/.swarmly-devenv-ok``, so
+a restart does not reinstall; a failed one is retried after :data:`RETRY_SECONDS`. A failed
+or slow setup never stops the turn: the turn is told what failed and can finish it itself.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+logger = logging.getLogger("swarmly.telegram.devenv")
+
+#: Written into ``.venv`` when a Python setup finished, so it is not run again.
+MARKER = ".swarmly-devenv-ok"
+#: Written into ``.venv`` as soon as the transport made it: a ``.venv`` without it is someone
+#: else's (the operator's, or the one the transport itself runs from) and is never touched.
+STARTED = ".swarmly-devenv-started"
+#: The default limit for a folder's whole setup (an editable install with all extras, or
+#: ``uv sync``). It holds the topic's turn, so it is one budget for all steps, not per step.
+DEFAULT_TIMEOUT = 900.0
+#: How long a failed setup waits before the next turn in that folder tries again.
+RETRY_SECONDS = 1800.0
+#: The requirement files a Python setup installs when they are present.
+REQUIREMENT_FILES = ("requirements.txt", "requirements-dev.txt", "requirements-test.txt",
+                     "dev-requirements.txt", "test-requirements.txt")
+
+#: Runs one command in a folder: ``run(folder, argv, timeout) -> (returncode, output)``.
+#: ``argv`` with a single string and ``shell=True`` semantics is never used: a custom setup
+#: command is passed as ``["/bin/sh", "-c", cmd]`` (or the host shell) by the caller.
+Runner = Callable[[str, Sequence[str], float], Tuple[int, str]]
+
+
+@dataclass
+class DevenvSettings:
+    """``devenv:`` in config.yaml."""
+
+    #: ``auto`` (default), ``off``, or a shell command to run in each folder.
+    setup: str = "auto"
+    timeout: float = DEFAULT_TIMEOUT
+
+    @property
+    def enabled(self) -> bool:
+        return self.setup.strip().lower() not in ("off", "none", "false", "no", "")
+
+
+def parse_settings(raw: object) -> DevenvSettings:
+    """``devenv:`` from config.yaml; ValueError names the offending key."""
+    if raw is None:
+        return DevenvSettings()
+    if isinstance(raw, bool):
+        return DevenvSettings(setup="auto" if raw else "off")
+    if isinstance(raw, str):
+        return DevenvSettings(setup=raw.strip() or "off")
+    if not isinstance(raw, dict):
+        raise ValueError("'devenv' must be a mapping (setup, timeout)")
+    setup = raw.get("setup", "auto")
+    if isinstance(setup, bool):
+        setup = "auto" if setup else "off"
+    if setup is None:
+        setup = "auto"
+    if not isinstance(setup, str):
+        raise ValueError("devenv.setup must be auto, off or a shell command")
+    timeout = raw.get("timeout", DEFAULT_TIMEOUT)
+    if isinstance(timeout, bool):
+        raise ValueError(f"devenv.timeout must be a number of seconds (got {timeout!r})")
+    try:
+        seconds = float(timeout)
+    except (TypeError, ValueError):
+        raise ValueError(f"devenv.timeout must be a number of seconds (got {timeout!r})") \
+            from None
+    if seconds <= 0:
+        raise ValueError("devenv.timeout must be positive")
+    return DevenvSettings(setup=setup.strip() or "off", timeout=seconds)
+
+
+@dataclass
+class Plan:
+    """What a folder needs: the steps to run and how to tell the turn about the result."""
+
+    steps: List[List[str]] = field(default_factory=list)
+    #: What the turn is told on success, e.g. "run Python as .venv/bin/python".
+    ready: str = ""
+    #: True when a marker records a finished setup (Python), so a restart skips it.
+    marked: bool = False
+
+
+def _venv_python(posix: bool) -> str:
+    return ".venv/bin/python" if posix else str(Path(".venv") / "Scripts" / "python.exe")
+
+
+def _extras(folder: Path) -> List[str]:
+    """Every optional-dependency group ``pyproject.toml`` names, in file order."""
+    path = folder / "pyproject.toml"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    try:
+        if sys.version_info >= (3, 11):
+            import tomllib
+        else:                                       # pragma: no cover - py3.10 only
+            import tomli as tomllib  # type: ignore[no-redef]
+        data = tomllib.loads(text)
+        groups = (data.get("project") or {}).get("optional-dependencies") or {}
+        return [str(name) for name in groups if re.fullmatch(r"[A-Za-z0-9._-]+", str(name))]
+    except Exception:                               # noqa: BLE001 - no extras, still a setup
+        return []
+
+
+def _foreign_venv(folder: Path) -> bool:
+    """A ``.venv`` the transport did not make: the operator's own, or the one this very
+    process runs from. Its packages are its owner's business, so auto setup leaves it be."""
+    venv = folder / ".venv"
+    if not (venv / "pyvenv.cfg").is_file() and not venv.is_symlink():
+        return False
+    try:
+        if venv.resolve() == Path(sys.prefix).resolve():
+            return True
+    except OSError:
+        return True
+    return not (venv / STARTED).is_file() and not (venv / MARKER).is_file()
+
+
+def auto_plan(folder: Path, *, posix: bool, python: str, has_uv: bool) -> Optional[Plan]:
+    """The steps ``devenv.setup: auto`` takes in *folder*, or None when it needs nothing (or
+    has nothing it knows how to set up)."""
+    plan = Plan()
+    notes: List[str] = []
+    venv_py = _venv_python(posix)
+    pyproject = (folder / "pyproject.toml").is_file()
+    setup_py = (folder / "setup.py").is_file()
+    requirements = [name for name in REQUIREMENT_FILES if (folder / name).is_file()]
+    python_project = pyproject or setup_py or bool(requirements)
+    foreign = python_project and _foreign_venv(folder)
+    if python_project and not foreign and not (folder / ".venv" / MARKER).is_file():
+        if has_uv and (folder / "uv.lock").is_file():
+            plan.steps.append(["uv", "sync", "--all-extras", "--quiet"])
+        else:
+            if not (folder / ".venv" / "pyvenv.cfg").is_file():
+                plan.steps.append([python, "-m", "venv", ".venv"])
+            # Claimed at once, so a setup cut short is finished next time, not taken for
+            # the operator's own venv.
+            plan.steps.append([venv_py, "-c",
+                               f"import pathlib; (pathlib.Path('.venv') / '{STARTED}')"
+                               ".write_text('')"])
+            if pyproject or setup_py:
+                extras = _extras(folder)
+                target = f".[{','.join(extras)}]" if extras else "."
+                plan.steps.append([venv_py, "-m", "pip", "install", "--quiet",
+                                   "--disable-pip-version-check", "-e", target])
+            for name in requirements:
+                plan.steps.append([venv_py, "-m", "pip", "install", "--quiet",
+                                   "--disable-pip-version-check", "-r", name])
+        # The marker, and a .gitignore so the venv never shows in `git status` (Python 3.13's
+        # venv writes one itself; older ones do not). Written by the venv's own Python, in
+        # the same place the steps ran, so a sandboxed setup writes nothing from the host.
+        plan.steps.append([venv_py, "-c",
+                           "import pathlib; d = pathlib.Path('.venv'); "
+                           "g = d / '.gitignore'; g.exists() or g.write_text('*\\n'); "
+                           f"(d / '{MARKER}').write_text('ok\\n')"])
+        plan.marked = True
+    if foreign:
+        notes.append(f"this folder has its own .venv (not set up by the transport): run "
+                     f"{venv_py} -m pytest, and install into it what is missing")
+    elif python_project:
+        notes.append(f"Python deps are installed in .venv: run {venv_py} -m pytest "
+                     f"(or {venv_py} -m <tool>), not the system python")
+    if (folder / "package.json").is_file():
+        if not (folder / "node_modules").is_dir():
+            lock = (folder / "package-lock.json").is_file() or \
+                (folder / "npm-shrinkwrap.json").is_file()
+            plan.steps.append(["npm", "ci" if lock else "install", "--no-audit", "--no-fund"])
+        notes.append("node_modules is installed (npm)")
+    if not notes:
+        return None
+    plan.ready = "; ".join(notes)
+    return plan
+
+
+def custom_plan(command: str, *, posix: bool) -> Plan:
+    shell = ["/bin/sh", "-c", command] if posix else \
+        [os.environ.get("COMSPEC") or "cmd.exe", "/d", "/s", "/c", command]
+    return Plan(steps=[shell], ready="the project's configured setup command ran")
+
+
+def host_runner(env: Optional[Mapping[str, str]] = None) -> Runner:
+    """Run each step on this machine, in the folder."""
+
+    def run(folder: str, argv: Sequence[str], timeout: float) -> Tuple[int, str]:
+        args = list(argv)
+        # Windows resolves a relative program against the parent's folder, not cwd=, and
+        # finds npm.cmd or uv.exe only through PATHEXT: name the program by its full path.
+        if os.sep in args[0] or (os.altsep and os.altsep in args[0]):
+            if not os.path.isabs(args[0]):
+                args[0] = os.path.join(folder, args[0])
+        else:
+            found = shutil.which(args[0], path=(env or os.environ).get("PATH"))
+            if found:
+                args[0] = found
+        try:
+            done = subprocess.run(args, cwd=folder, capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace", timeout=timeout,
+                                  stdin=subprocess.DEVNULL,
+                                  env=dict(env) if env is not None else None)
+        except subprocess.TimeoutExpired:
+            return 124, f"timed out after {timeout:.0f}s"
+        except OSError as exc:
+            return 127, str(exc)
+        return done.returncode, ((done.stdout or "") + (done.stderr or "")).strip()
+    return run
+
+
+def _last_line(text: str) -> str:
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    return (lines[-1] if lines else "")[:300]
+
+
+class DevenvManager:
+    """Sets up each folder once and remembers the line its turns are told."""
+
+    def __init__(self, settings: DevenvSettings, runner: Runner, *, posix: bool,
+                 python: str, project_setup: Optional[Callable[[str], Optional[str]]] = None,
+                 can_run: Optional[Callable[[str], bool]] = None,
+                 clock: Callable[[], float] = time.monotonic) -> None:
+        self.settings = settings
+        self.runner = runner
+        self.posix = posix
+        self.python = python
+        self.project_setup = project_setup
+        #: Whether a folder is somewhere setup can run (a sandbox runs only in its mounts).
+        self.can_run = can_run
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._folder_locks: Dict[str, threading.Lock] = {}
+        #: folder -> (line for the turn, ok, when)
+        self._done: Dict[str, Tuple[str, bool, float]] = {}
+        self._has_uv: Optional[bool] = None
+
+    def _folder_lock(self, key: str) -> threading.Lock:
+        with self._lock:
+            return self._folder_locks.setdefault(key, threading.Lock())
+
+    def _uv(self, folder: str) -> bool:
+        if self._has_uv is None:
+            code, _ = self.runner(folder, ["uv", "--version"], 30)
+            self._has_uv = code == 0
+        return self._has_uv
+
+    def plan(self, folder: Path) -> Optional[Plan]:
+        command = self.project_setup(str(folder)) if self.project_setup else None
+        setup = (command or self.settings.setup or "").strip()
+        if setup.lower() in ("off", "none", "false", "no", ""):
+            return None
+        if setup.lower() != "auto":
+            return custom_plan(setup, posix=self.posix)
+        needs_uv = (folder / "uv.lock").is_file() and not (folder / ".venv" / MARKER).is_file()
+        return auto_plan(folder, posix=self.posix, python=self.python,
+                         has_uv=needs_uv and self._uv(str(folder)))
+
+    def ensure(self, folder: str) -> str:
+        """Set *folder* up if it needs it (blocking: worker threads only) and return the line
+        for the turn's prompt, or "" when there is nothing to say."""
+        if not self.settings.enabled and not self.project_setup:
+            return ""
+        path = Path(folder).expanduser()
+        try:
+            key = str(path.resolve())
+        except OSError:
+            key = str(path)
+        with self._folder_lock(key):
+            cached = self._done.get(key)
+            if cached is not None:
+                line, ok, when = cached
+                if ok or self._clock() - when < RETRY_SECONDS:
+                    return line
+            if not path.is_dir() or (self.can_run is not None and not self.can_run(key)):
+                self._done[key] = ("", True, self._clock())
+                return ""
+            plan = self.plan(Path(key))
+            if plan is None:
+                self._done[key] = ("", True, self._clock())
+                return ""
+            if not plan.steps:
+                line = f"Dev environment: ready ({plan.ready})."
+                self._done[key] = (line, True, self._clock())
+                return line
+            started = self._clock()
+            logger.info("setting up the dev environment in %s (%d step(s))", key,
+                        len(plan.steps))
+            deadline = started + self.settings.timeout
+            for argv in plan.steps:
+                left = deadline - self._clock()
+                code, out = self.runner(key, argv, left) if left > 0 else \
+                    (124, f"the setup ran out of its {self.settings.timeout:.0f}s budget")
+                if code != 0:
+                    shown = " ".join(argv)
+                    reason = _last_line(out) or f"exit {code}"
+                    logger.warning("dev environment setup in %s failed at `%s`: %s", key,
+                                   shown, reason)
+                    line = (f"Dev environment: the transport's setup failed at `{shown}` "
+                            f"({reason}). Finish it yourself before running tests, e.g. "
+                            "create .venv and install the project with its test extras.")
+                    self._done[key] = (line, False, self._clock())
+                    return line
+            logger.info("dev environment in %s is ready (%.0fs)", key,
+                        self._clock() - started)
+            line = f"Dev environment: ready ({plan.ready})."
+            self._done[key] = (line, True, self._clock())
+            return line
+
+
+def default_python(sandboxed: bool) -> str:
+    """The interpreter that creates a venv: the container's ``python3``, or on the host the
+    first ``python3``/``python`` on PATH, falling back to the transport's own."""
+    if sandboxed:
+        return "python3"
+    for name in ("python3", "python"):
+        found = shutil.which(name)
+        if found and "WindowsApps" not in found:     # the Microsoft Store stub opens a shop
+            return found
+    return sys.executable

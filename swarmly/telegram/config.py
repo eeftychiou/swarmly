@@ -44,6 +44,8 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
+from swarmly.telegram.devenv import DevenvSettings
+from swarmly.telegram.devenv import parse_settings as parse_devenv
 from swarmly.telegram.governance import DEFAULT_PROTECTED_PATHS
 from swarmly.telegram.sandbox import UNSANDBOXABLE_TYPES, SandboxSettings
 from swarmly.telegram.sandbox import parse_settings as parse_sandbox
@@ -192,6 +194,17 @@ def _parse_float(where: str, value: Any, default: float) -> float:
         raise ConfigError(f"{where} must be a number (got {value!r})") from None
 
 
+def _project_setup(key: Any, value: Any) -> Optional[str]:
+    """``projects.<key>.setup``: auto, off or a shell command; None when unset."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return "auto" if value else "off"
+    if not isinstance(value, str):
+        raise ConfigError(f"projects.{key}.setup must be auto, off or a shell command")
+    return value.strip() or "off"
+
+
 #: Review P1-7: the keys each section of the transport config is read for. Anything else
 #: is reported by :func:`unknown_keys` (and ``swarmly-telegram check``) instead of being
 #: ignored without a word. ``peers`` maps free-form aliases and ``limits`` is checked
@@ -199,7 +212,7 @@ def _parse_float(where: str, value: Any, default: float) -> float:
 KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
     "": ("agent", "peers", "adapter", "limits", "fallback", "bus", "projects", "workspace",
          "github", "control", "web", "public_redactions", "swarm", "state", "security",
-         "sandbox", "owed", "governance"),
+         "sandbox", "owed", "governance", "devenv"),
     "agent": ("name", "alias", "bot_token", "bot_token_env", "home_channel_id",
               "admin_user_id", "maintainer_username", "allowed_users", "git_name",
               "git_email", "role"),
@@ -211,7 +224,8 @@ KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
             "folder", "gdrive", "swarm", "swarm_agent", "allow_unsigned", "senders",
             "mirror_handoffs"),
     "fallback": ("gitbus_root", "gitbus_ref", "gitbus_poll_minutes"),
-    "projects": ("repo", "cwd", "topics", "worktrees", "reply_chars", "enabled"),
+    "projects": ("repo", "cwd", "topics", "worktrees", "reply_chars", "enabled", "setup"),
+    "devenv": ("setup", "timeout"),
     "workspace": ("root",),
     "owed": ("adopt_max_age_hours", "unreachable_checks", "max_age_days", "max_lifetime_wakes"),
     "governance": ("protected_paths",),
@@ -1138,6 +1152,9 @@ class ProjectSettings:
     #: None (the default) keeps the global one, so a config without it behaves as before.
     reply_chars: Optional[int] = None
     enabled: bool = True
+    #: ``devenv.setup`` for this project's folders only (auto, off or a shell command);
+    #: None keeps the global one. Config-only, like ``devenv``.
+    setup: Optional[str] = None
     _worktrees_explicit: Optional[bool] = field(default=None, repr=False, compare=False)
 
 
@@ -1333,6 +1350,9 @@ class AgentConfig:
     owed: OwedSettings = field(default_factory=OwedSettings)
     #: Paths whose edits require admin approval before merging or pushing to main/master.
     governance: GovernanceSettings = field(default_factory=GovernanceSettings)
+    #: A working dev environment in every folder a turn runs in (``devenv:``; auto by default).
+    #: Config-only, like ``sandbox``: it names a command the transport runs.
+    devenv: DevenvSettings = field(default_factory=DevenvSettings)
     #: Issue #22: literal -> replacement, applied to everything that leaves the host (bus
     #: payloads and GitHub-facing text). Empty by default: nothing is redacted until the
     #: operator names what is sensitive on this machine.
@@ -1645,6 +1665,7 @@ class AgentConfig:
                     worktrees=bool(worktrees),
                     reply_chars=reply_chars,
                     enabled=bool(enabled),
+                    setup=_project_setup(pkey, pval.get("setup")),
                     _worktrees_explicit=worktrees_explicit,
                 )
 
@@ -1831,6 +1852,11 @@ class AgentConfig:
         elif governance_raw is not None:
             raise ConfigError("'governance' must be a mapping")
 
+        try:
+            devenv = parse_devenv(data.get("devenv"))
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from None
+
         unknown = unknown_keys(data)
         # Review P1-8: only numeric user ids authorise a person.
         unknown += [f"agent.allowed_users: {name!r} is a handle, ignored: list the person's "
@@ -1843,7 +1869,7 @@ class AgentConfig:
         return cls(identity=identity, peers=peers, peer_roles=peer_roles, adapter=adapter, limits=limits,
                    fallback=fallback, bus=bus, projects=projects_dict, workspace=workspace,
                    github=github, control=control, web=web, state=state, security=security,
-                   sandbox=sandbox, owed=owed, governance=governance,
+                   sandbox=sandbox, owed=owed, governance=governance, devenv=devenv,
                    public_redactions=public_redactions, swarm=swarm, source_path=source_path,
                    _bus_poll_minutes_explicit=bool(bus_poll_explicit),
                    unknown_keys=unknown)
