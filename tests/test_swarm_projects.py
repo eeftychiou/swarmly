@@ -148,7 +148,10 @@ class TestProjectStoreKeyAndConfig(unittest.TestCase):
             self.assertEqual(with_root.workspace.root, tmp)
             self.assertEqual(with_root.unknown_keys, [])
             self.assertEqual(with_root.validate(), [])
-            self.assertIn(tmp, with_root.sandbox.roots)
+            # Compare resolved paths: on Windows the temp dir can come back in its 8.3 short
+            # form (RUNNER~1) while the sandbox root is the resolved long form.
+            self.assertIn(str(Path(tmp).resolve()),
+                          [str(Path(root).resolve()) for root in with_root.sandbox.roots])
 
             # File as workspace.root fails validation
             bad_file = Path(tmp) / "not-a-dir"
