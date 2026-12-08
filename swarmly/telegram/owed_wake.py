@@ -48,6 +48,10 @@ from swarmly.telegram.owed import ADMIN, CI, Row
 #: "a wake needs news", and after this many wakes the news is owed by someone else.
 MAX_WAKES = 2
 
+#: Flags that park a row: it stays open and listed in ``/owed`` but never wakes anyone. Other
+#: flags (the #164 "no next actor" note) are information for a reader and still wake.
+PARKED_FLAGS = ("exhausted", "unreachable")
+
 #: Hard wake cap across a row's entire lifetime (never reset by adoption or news).
 MAX_LIFETIME_WAKES = 3
 
@@ -196,7 +200,7 @@ def plan(rows: Iterable[Row], *, now: Optional[float] = None,
             newest_head[group] = (stamp, head)
     wakes: List[Wake] = []
     for row in row_list:
-        if not row.is_open or row.flag:
+        if not row.is_open or row.flag in PARKED_FLAGS:
             continue
         if max_lifetime_wakes > 0 and int(getattr(row, "lifetime_wakes", 0) or 0) >= max_lifetime_wakes:
             continue
@@ -264,7 +268,7 @@ def mark_woken(rows: Sequence[Row], wakes: Sequence[Wake], *, now: Optional[floa
             row.wakes = int(row.wakes) + 1
             row.lifetime_wakes = int(getattr(row, "lifetime_wakes", 0) or 0) + 1
             if (max_lifetime_wakes > 0 and row.lifetime_wakes >= max_lifetime_wakes
-                    and not row.flag):
+                    and row.flag not in PARKED_FLAGS):
                 row.flag = "exhausted"
             row.woken_at = moment
         row.updated_at = moment

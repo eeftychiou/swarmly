@@ -546,3 +546,17 @@ class TestOwedSettingsConfigAndControls(unittest.TestCase):
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
+
+
+def test_no_next_actor_flag_still_wakes_but_parked_flags_do_not():
+    """Only exhausted/unreachable park a row; the #164 note still wakes the coordinator."""
+    from swarmly.telegram.owed import Row
+    from swarmly.telegram.owed_wake import plan
+    noted = Row(kind="progress", item="#5", debtor="Claude", owes="a next step on #5",
+                observed="gap-1", flag="no next actor: no role in the roster holds the next step",
+                created_at=1000.0)
+    parked = Row(kind="progress", item="#6", debtor="Claude", owes="a next step on #6",
+                 observed="gap-1", flag="unreachable", created_at=1000.0)
+    woke = {wake.row for wake in plan([noted, parked], now=2000.0, bots=["Claude"])}
+    assert noted.id in woke
+    assert parked.id not in woke

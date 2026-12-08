@@ -51,6 +51,7 @@ from swarmly.telegram.adapters import AgentAdapter, IncomingMessage, build_adapt
 from swarmly.telegram.adapters.base import (AdapterReply, drop_stray_silence, is_silent_reply,
                                             load_state, save_state, topic_mode)
 from swarmly.telegram.children import reap_orphans
+from swarmly.telegram.owed_wake import PARKED_FLAGS
 from swarmly.telegram.cleanup import (Cleanup, DeleteUnavailable, GeneralLedger, TopicInfo,
                                      delete_message_ids)
 from swarmly.telegram.commands import (
@@ -8714,7 +8715,9 @@ class AgentChannel:
             if derived.observed and (derived.kind == "progress" or not existing.observed):
                 moved = existing.observed != derived.observed
                 existing.observed = derived.observed
-            if existing.flag != derived.flag:
+            # A parked row (exhausted / unreachable) keeps its flag: the sweep's derived flag
+            # would clear it every beat and let the row wake again.
+            if existing.flag != derived.flag and existing.flag not in PARKED_FLAGS:
                 moved = True
                 existing.flag = derived.flag
             existing.opened_by = derived.opened_by or existing.opened_by
@@ -9443,7 +9446,7 @@ class AgentChannel:
         max_lifetime = self.max_lifetime_wakes()
         newly_exhausted = []
         for row in rows:
-            if (not row.flag and max_lifetime > 0
+            if (row.flag not in PARKED_FLAGS and max_lifetime > 0
                     and int(getattr(row, "lifetime_wakes", 0) or 0) >= max_lifetime):
                 row.flag = "exhausted"
                 row.updated_at = moment
