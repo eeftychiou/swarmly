@@ -74,6 +74,7 @@ from swarmly.telegram import topic_filter
 from swarmly.telegram.poll import bus_poll_once
 from swarmly.telegram.presence import Presence, Pulse, hold_action
 
+from swarmly.telegram import authority
 from swarmly.telegram import control as control_mod
 from swarmly.telegram.control_center import ControlCenter
 from swarmly.telegram.control_press import PressPolicy
@@ -1797,7 +1798,7 @@ class AgentChannel:
         message = Message(
             author=K.norm(author) if author else None,
             author_is_bot=event.author_is_bot,
-            author_is_admin=bool(self.config.is_admin(event.author_id)),
+            author_is_admin=bool(self._is_admin_event(event)),
             names_me=self.mentions_me(text),
             replies_to_me=event.replies_to_bot,
             handed_to_me=event.handoff or self._assigned_to_me(text),
@@ -1897,6 +1898,40 @@ class AgentChannel:
             or getattr(raw, "forward_date", None) is not None
             or getattr(raw, "via_bot", None) is not None)
 
+    @staticmethod
+    def _synthetic_event(event: ChannelEvent) -> bool:
+        """Whether this is a transport-built event, under either field name.
+
+        #563 named the flag ``synthetic``; the 1.1b follow-up (#565) renames it to
+        ``real_ingress``. Reading both keeps this slice mergeable whichever lands first.
+        """
+        real = getattr(event, "real_ingress", None)
+        if real is not None:
+            return not bool(real)
+        return bool(getattr(event, "synthetic", False))
+
+    def _is_admin_event(self, event: ChannelEvent) -> bool:
+        """The admin's own person, on a real message, not a post on someone's behalf.
+
+        Reuses ``_bot_account_post``: a bot account that wrote the post itself is not the
+        admin, and neither is a post carrying ``sender_chat`` (anonymous admin, group or
+        channel), a forward or ``via_bot``. A builder event with no raw message is still
+        the admin for the transport's own internal settings paths (#558).
+        """
+        raw = getattr(event, "raw", None)
+        author_is_bot = bool(getattr(event, "author_is_bot", False))
+        try:
+            bot_account_post = self._bot_account_post(event)
+        except AttributeError:                 # a duck-typed event from a test/command path
+            bot_account_post = False
+        return authority.admin_ingress(
+            author_id=getattr(event, "author_id", None),
+            admin_user_id=self.config.identity.admin_user_id,
+            author_is_bot=author_is_bot,
+            raw=raw,
+            bot_account_post=bot_account_post,
+        )
+
     def _alias_ref(self) -> Optional[str]:
         """This bot's alias for a ``ref=`` field: one header token, or left out."""
         from swarmly.telegram.roster import ALIAS_RE
@@ -1933,7 +1968,7 @@ class AgentChannel:
         command, target = parsed
         if target and target.lstrip("@").lower() != self.config.identity.name.lstrip("@").lower():
             return True                   # aimed at another bot
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             logger.warning("/%s from @%s ignored: only the admin changes the swarm",
                            command, event.author_username)
             member = getattr(self.config.limits, "strangers", "ignore") != "ignore" or \
@@ -2181,7 +2216,7 @@ class AgentChannel:
                     f"<{'|'.join(EFFORT_LEVELS)}>.")
         if len(args) > 1:
             return f"{alias}: /reasoning takes one level (or default)."
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             logger.warning("/reasoning from @%s ignored: only the admin sets it",
                            event.author_username)
             return f"{alias}: only the admin can set my reasoning effort."
@@ -2207,7 +2242,7 @@ class AgentChannel:
         future turn.
         """
         alias = self.config.identity.alias
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             logger.warning("/memory from @%s ignored: only the admin reads it",
                            event.author_username)
             return f"{alias}: only the admin can read or clear my memory."
@@ -2241,7 +2276,7 @@ class AgentChannel:
                     f"{self._model_choices()}{frozen}")
         if len(args) > 1:
             return f"{alias}: /model takes one model name (or default)."
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             logger.warning("/model from @%s ignored: only the admin switches models",
                            event.author_username)
             return f"{alias}: only the admin can switch my model."
@@ -2454,7 +2489,7 @@ class AgentChannel:
             return (f"{alias} runs up to {current} parallel turn{'s' if current > 1 else ''} "
                     f"({source}). The admin can change it with "
                     f"/parallel@{self.config.identity.name} <n>.")
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             logger.warning("/parallel from @%s ignored: only the admin changes parallel turns",
                            event.author_username)
             return f"{alias}: only the admin can change parallel turns."
@@ -2582,7 +2617,7 @@ class AgentChannel:
             source = "a runtime pick" if key in self._owed_overrides else "config.yaml"
             return (f"{alias} uses {key}={cur_str} ({source}). The admin can change it with "
                     f"/{key}@{self.config.identity.name} <value>.")
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             logger.warning("/%s from @%s ignored: only the admin changes %s",
                            key, event.author_username, key)
             return f"{alias}: only the admin can change {key}."
@@ -2621,7 +2656,7 @@ class AgentChannel:
     def _storetest_command(self, event: ChannelEvent) -> str:
         """/storetest@bot [-Alias ...]: this bot leads one run of the Telegram store check
         (topic registry, phase 0); ``-Alias`` leaves a bot out of it."""
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             return "Only the admin can start a store test."
         skip = tuple(word[1:] for word in (event.text or "").split()[1:]
                      if word.startswith("-") and len(word) > 1)
@@ -2655,7 +2690,7 @@ class AgentChannel:
             return None
         return await self.cleanup.handle_args(
             command_args(event.text or ""),
-            is_admin=self.config.is_admin(event.author_id), chat_id=event.chat_id,
+            is_admin=self._is_admin_event(event), chat_id=event.chat_id,
             thread_id=event.thread_id, author_id=event.author_id)
 
     def _answers_for_swarm(self) -> bool:
@@ -2692,7 +2727,7 @@ class AgentChannel:
         elif not (self.mentions_me(event.text or "") or event.replies_to_bot
                   or self._direct_chat(event)):
             return None                                # not addressed to this bot
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             return "⛔ /rotate is the admin's: it retires this topic's session."
         if event.thread_id is None:
             return ("❌ /rotate works inside a topic: the session it retires is that topic's. "
@@ -2739,7 +2774,7 @@ class AgentChannel:
                   or self._direct_chat(event)):
             return False, None
         confirmed, command = request
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             self.stats.ignored += 1
             return True, await self.send(
                 "⛔ `/cli` is the admin's: a native command runs as this bot, unsandboxed.",
@@ -3508,7 +3543,7 @@ class AgentChannel:
                 ref=envelope.ref, rev=self._running_revision))
         broadcast = (envelope.to or "*").strip().lstrip("@") in {"", "*"}   # "@*" too
         if broadcast and self.config.limits.require_admin_for_broadcast \
-                and not self.config.is_admin(event.author_id):
+                and not self._is_admin_event(event):
             return format_message(Envelope(
                 type=MessageType.BLOCKED, to=self._alias_for(event), intent="UNAUTHORIZED",
                 ref=envelope.ref, rev=self._running_revision))
@@ -5457,20 +5492,23 @@ class AgentChannel:
             logger.warning("control centre: peer usage is not readable", exc_info=True)
         return usage
 
-    def apply_control_note(self, text: str, *, sender: str = "") -> str:
+    def apply_control_note(self, text: str, *, sender: str = "",
+                           author_id: Optional[int] = None,
+                           synthetic: bool = False,
+                           admin_ingress: bool = False) -> str:
         """Apply a ``CONTROL`` note addressed to this bot. Returns what it did, for a test.
 
-        Three checks, in this order, and none of them trusts the note's own words:
+        Four checks, in this order, and none of them trusts the note's own words:
 
-        1. **Who sent it.** A press lands on the transport that holds the dashboard, and that
-           is the coordinator: only its notes are obeyed while a lease is readable, and only
-           a known peer's when it is not. Without this, ``by=`` -- which is free text -- would
-           let any bot on the bus write an admin's id and stop the swarm. A note from this bot
-           itself, or from nobody, is never a peer's press.
+        1. **Who sent it**, resolved by carrier. A Telegram note has a ``from.id``: admin,
+           desk, coordinator or peer. A gitbus note has only an alias, which any bot can
+           write, so the table caps it at tier 0 plus the coordinator's temporary relay.
+           The note's ``by=`` is checked as a record but never grants anything.
         2. **Who it names.** This bot by its alias, or ``*`` for a swarm-wide control.
            ``self`` is the sender's own bot (the one the dashboard's buttons act on).
-        3. **Which admin pressed.** The id must be *this* bot's admin, so a peer repeats the
-           authorisation against its own config instead of trusting whoever passed it on.
+        3. **Which admin pressed.** The id must be *this* bot's admin, so a peer repeats
+           the authorisation against its own config instead of trusting whoever passed it on.
+        4. **Which tier the action is**, through :func:`swarmly.telegram.authority.may_command`.
 
         What is left is forgery at the bus identity level (a bot impersonating the
         coordinator), which is the transport's authentication problem, not this one's.
@@ -5478,16 +5516,49 @@ class AgentChannel:
         note = press_mod.parse_note(text)
         if note is None:
             return "not a control note"
-        if not self._note_sender_may_command(sender, note.action):
-            logger.warning("control note for %s refused: %r does not hold the dashboard",
-                           self.config.identity.alias, sender)
-            return f"refused: {sender or 'an unknown bot'} does not hold the dashboard"
+        who = str(sender or "").strip()
+        me = str(self.config.identity.alias or "").strip()
+        if not who or who.lower() == me.lower():
+            logger.warning("control note for %s refused: %r is not another bot",
+                           me, who or "nobody")
+            return f"refused: {who or 'an unknown bot'} may not command {me or 'this bot'}"
+        coordinator = str(self.current_coordinator()
+                          or self.named_coordinator() or "").strip()
+        handover = False
+        if note.action == "swarm.lease":
+            # #154: the giver yields *after* writing the note, so the live lease no longer
+            # names it. The recorded holder is the only bot allowed to give the role away.
+            self._forget_lease_cache()
+            try:
+                recorded = str(getattr(self.lease_state(), "holder", "") or "").strip()
+            except Exception:                      # noqa: BLE001 - unreadable is not permission
+                recorded = ""
+            if recorded and who.lower() == recorded.lower():
+                handover = True
+                logger.info("control note: %s posted the hand-over and then yielded; "
+                            "obeying it", sender)
+        if author_id is None:
+            principal = authority.gitbus_principal(
+                sender_alias=who, config=self.config, coordinator_alias=coordinator,
+                handover=handover and not synthetic)
+        else:
+            principal = authority.telegram_principal(
+                author_id=author_id, author_username=who, config=self.config,
+                coordinator_alias=coordinator, admin_ingress=admin_ingress,
+                synthetic=synthetic)
+            if handover and not synthetic:
+                # The recorded holder may hand the lease over from a real Telegram note
+                # (#154). A transport-built event is not a person: it must not launder a
+                # synthetic UNKNOWN into the coordinator's tier 2 (review, #567).
+                principal = authority.Principal(
+                    authority.PrincipalKind.COORDINATOR, alias=principal.alias,
+                    user_id=principal.user_id, carrier="telegram")
         target = note.target.strip().lower()
         if target in ("", "self"):
             # The presser's bot wrote "self" about itself: it names the sender, never the bot
             # reading it (a dashboard Pause, pressed for the coordinator, froze every peer).
             target = str(sender or "").strip().lower()
-        if target not in ("*", self.config.identity.alias.lower()):
+        if target not in ("*", me.lower()):
             return f"for {note.target}: not mine"
         if not self._is_my_admin(note.by):
             logger.warning("control note for %s refused: by=%s is not the admin",
@@ -5501,6 +5572,13 @@ class AgentChannel:
             # setting -- a model or an effort pressed for this bot (#373) -- and is applied
             # below, under this bot's own rules.
             return f"refused: {note.action} is a report, not a control"
+        if not authority.may_command(principal, note.action):
+            tier = authority.tier_of(note.action)
+            logger.warning("control note for %s refused: %s (%s) may not %s (tier %s)",
+                           self.config.identity.alias, principal.kind.value, who,
+                           note.action, int(tier) if tier is not None else "unknown")
+            return (f"refused: {principal.kind.value} may not {note.action}"
+                    + (f" (tier {int(tier)})" if tier is not None else ""))
         try:
             # Synchronous on purpose: this runs inside the machine-note path, which must not
             # need an event loop of its own to hold a bot. A control that schedules its work
@@ -5516,57 +5594,12 @@ class AgentChannel:
         if isinstance(done, str):
             return done
         if not done:
-            # It passed every check and still could not be carried out: say so, loudly -- in
-            # the log, and to the caller. Never in the chat: a refused broadcast would
-            # otherwise put one "cannot do that here" line per peer in front of the admin,
-            # which is noise, not news. The presser's own answer already says what happened,
-            # and a peer that could not follow is a thing to read in the log, not to scroll
-            # past (#157).
             logger.warning("control note: %s arrived but this bot cannot carry it out",
                            note.action)
             return f"failed: {note.action} is not carried out here"
-        logger.info("control: %s applied from a peer note (by=%s)", note.action, note.by)
+        logger.info("control: %s applied from a %s note (by=%s)",
+                    note.action, principal.kind.value, note.by)
         return f"applied: {note.action}"
-
-    def _note_sender_may_command(self, sender: str, action: str = "") -> bool:
-        """Whether a bot that sent a CONTROL note may command this one.
-
-        The coordinator holds the dashboard, so its notes are the ones that count; while no
-        lease is readable, any *known* peer of this swarm is accepted, because a swarm that
-        cannot read its lease still has to be stoppable. A note from this bot itself, from an
-        empty sender, or from a stranger is refused either way.
-
-        **One exception, and only for the hand-over (#154).** The bot that gives the role away
-        writes the note *and then* yields, so by the time a peer reads it the giver is no
-        longer the live coordinator -- the note would always be refused, and the role would
-        never move. A ``swarm.lease`` note is therefore also obeyed from the bot the lease
-        still *records* as the holder at that term: that is exactly the bot allowed to give
-        the role away, and it is nobody else. Every other control keeps the strict rule, so a
-        lapsed holder still acts on nothing (#126).
-        """
-        who = str(sender or "").strip().lower()
-        me = str(self.config.identity.alias or "").strip().lower()
-        if not who or who == me:
-            return False
-        leader = str(self.current_coordinator() or "").strip().lower()
-        if leader:
-            if who == leader:
-                return True
-        if str(action or "") == "swarm.lease":
-            self._forget_lease_cache()         # judged on the lease as it is now, not 5 s ago
-            try:
-                recorded = str(getattr(self.lease_state(), "holder", "") or "").strip().lower()
-            except Exception:                  # noqa: BLE001 - unreadable is not permission
-                recorded = ""
-            if recorded and who == recorded:
-                logger.info("control note: %s posted the hand-over and then yielded; obeying it",
-                            sender)
-                return True
-        if leader:
-            return False
-        peers = {str(alias).strip().lower() for alias in
-                 (getattr(self.config, "peers", None) or {})}
-        return who in peers
 
     def _is_my_admin(self, user_id: Any) -> bool:
         """Whether a note's id is this bot's admin. A malformed id authorises nothing."""
@@ -6744,7 +6777,7 @@ class AgentChannel:
             # A control is one token. A sentence that merely *starts* with the prefix is
             # somebody talking about the controls, and it must not be read as one.
             return None
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             self.stats.ignored += 1
             return None
         try:
@@ -7561,7 +7594,10 @@ class AgentChannel:
             # Issue #117: a control pressed on another bot's dashboard, for this one. The admin
             # check is repeated here: the note only ever carries the presser's Telegram id. The
             # envelope's own header is not part of the line, so the body is what is parsed.
-            self.apply_control_note(parse_message(event.text)[1], sender=alias)
+            self.apply_control_note(parse_message(event.text)[1], sender=alias,
+                                    author_id=event.author_id,
+                                    synthetic=self._synthetic_event(event),
+                                    admin_ingress=self._is_admin_event(event))
         if envelope.type == MessageType.NOTE and \
                 (envelope.intent or "").upper() in ("STATE", "SNAPSHOT"):
             # The shared state store (topic registry): a peer's write, machine traffic only.
@@ -8437,7 +8473,7 @@ class AgentChannel:
         given; a debt on an item, not a place, is closed by GitHub and the round.
         """
         from swarmly.telegram.owed import Fact, settle
-        if event.author_is_bot or not self.config.is_admin(event.author_id):
+        if event.author_is_bot or not self._is_admin_event(event):
             return "⛔ only the admin can close owed rows"
         who = args[0].lstrip("@") if args else ""
         if who:
@@ -11161,7 +11197,7 @@ class AgentChannel:
         # records it; a no-op elsewhere and with routing: legacy).
         if (not event.author_is_bot and event.thread_id is not None and event.text
                 and parse_command(event.text) is None
-                and self.config.is_admin(event.author_id)):
+                and self._is_admin_event(event)):
             self.state_link.note_admin_mentions(event.chat_id, event.thread_id,
                                                 self._peer_handles_named(event.text),
                                                 event.author_id)
@@ -11389,7 +11425,7 @@ class AgentChannel:
             # Keep every mention and paragraph, especially in multi-recipient messages.
             text=text, author_alias=author_alias, author_id=event.author_id,
             author_username=author_username, peer_username=peer_username,
-            is_admin=self.config.is_admin(event.author_id), message_id=event.message_id,
+            is_admin=self._is_admin_event(event), message_id=event.message_id,
             raw=event.raw, response_instructions=instructions,
             mentions=dict(self.config.peers),
             maintainer_username=self.config.identity.maintainer_username,
@@ -11878,7 +11914,7 @@ class AgentChannel:
         # and /hold@bot only chooses who answers. Holding one bot is what /pause@bot is for.
         mine = bool(target) and target.lstrip("@").lower() == self.config.identity.name.lstrip(
             "@").lower()
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             named = mine or (not target and self.mentions_me(event.text or ""))
             return ("⛔ only the admin can hold or release the swarm"
                     if named and not event.author_is_bot else "")
@@ -11917,7 +11953,7 @@ class AgentChannel:
             named = bool(self._dropped_handles(text)) or self._direct_chat(event)
             if not named and self._mentions_other_peer(text):
                 return ""                      # /pause @Codex is for Codex
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             return "⛔ only the admin can pause or resume the bots" \
                 if named and not event.author_is_bot else ""
         if not named:
@@ -12254,7 +12290,7 @@ class AgentChannel:
         """
         if self._command_for_me(event) != "stop":
             return None
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             if event.author_is_bot:
                 logger.warning("ignored /stop from peer bot @%s", event.author_username)
                 self.stats.ignored += 1
@@ -12906,7 +12942,7 @@ class AgentChannel:
         mine = target is not None and target.lstrip("@").lower() == \
             self.config.identity.name.lstrip("@").lower()
         speaks = mine or (target is None and self.is_coordinator())
-        if event.author_is_bot or not self.config.is_admin(event.author_id):
+        if event.author_is_bot or not self._is_admin_event(event):
             return "⛔ only the admin can move items between topics" \
                 if speaks and not event.author_is_bot else ""
         refs = issue_refs(" ".join(command_args(event.text or "")))
@@ -12999,7 +13035,7 @@ class AgentChannel:
                 lines.append(f"- {key} head {sha}{suffix}")
             return "\n".join(lines)
 
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             return "⛔ only the admin can approve or revoke protected changes" if speaks else ""
         if not args:
             return ("Usage: /approve owner/repo#N <head-sha> | /approve list | "
@@ -13134,7 +13170,7 @@ class AgentChannel:
         )
         if not speaks:
             return ""
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             return "⛔ only the admin can manage projects"
         args = command_args(event.text or "")
         usage = ("Usage: /project list | /project add <key> <owner/repo> [here] | "
@@ -13410,7 +13446,7 @@ class AgentChannel:
         this topic. The pin goes to the registry, as ``/topic``'s does (#472); who answers is
         the lease holder's business. Returns the items pinned."""
         args = command_args(event.text or "")
-        if event.author_is_bot or not self.config.is_admin(event.author_id) \
+        if event.author_is_bot or not self._is_admin_event(event) \
                 or event.thread_id is None or not args:
             return []
         from swarmly.state.links import LinkLine, parse_lines
@@ -14380,7 +14416,7 @@ class AgentChannel:
         return pattern.sub("", body, count=1)
 
     def _alias_for(self, event: ChannelEvent) -> str:
-        if self.config.is_admin(event.author_id):
+        if self._is_admin_event(event):
             return "admin"
         alias = self.config.peer_alias_for(event.author_username, event.author_id)
         return alias or (event.author_username or f"user:{event.author_id}")
