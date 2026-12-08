@@ -15,7 +15,9 @@ Carriers differ:
   can write. It therefore gets tier 0 plus the temporary coordinator relay, never more.
 
 The relay row is temporary: until the desk lands (slice 3.2) the coordinator still carries
-the admin's presses for tiers 1 and 2. 3.2 deletes it; nothing else changes.
+the admin's presses for tiers 1 and 2. 3.2 deletes it; nothing else changes. A gitbus sender
+alias is forgeable, so a note claiming the coordinator alias gets that relay too; this is a
+known gap until 3.2 removes the relay.
 """
 
 from __future__ import annotations

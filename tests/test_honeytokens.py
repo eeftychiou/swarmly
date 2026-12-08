@@ -899,7 +899,8 @@ class TestASecurityStopNeedsTheTypedAdmin(_Tmp):
     def test_a_refused_note_leaves_a_log_line(self):
         channel = self.frozen()
         with self.assertLogs("swarmly.telegram", level="WARNING") as caught:
-            said = channel.apply_control_note(self.note_line(), sender="Codex")
+            said = channel.apply_control_note(self.note_line(), sender="DeskBot",
+                                              author_id=self.DESK_ID)
         self.assertIn("honeytoken", said)
         self.assertTrue(any("control note: bot.resume refused" in line
                             for line in caught.output), caught.output)

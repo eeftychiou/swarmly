@@ -131,3 +131,50 @@ class TestASyntheticHandoverCannotLaunderTierTwo(unittest.TestCase):
                                              synthetic=True)
         self.assertIn("refused", answer)
         self.assertIn("may not swarm.lease", answer)
+
+
+class TestTheRelayFallsBackToTheNamedCoordinator(unittest.TestCase):
+    def test_a_relayed_resume_works_with_no_live_lease(self):
+        """The live lease is absent; the named coordinator still holds the dashboard."""
+        channel_ = channel()
+        channel_.current_coordinator = lambda now=None: None
+        channel_.named_coordinator = lambda: "Codex"
+        channel_._set_frozen(True, "pause")
+        apply(channel_, note("bot.resume"), author_id=PEER_ID, username="Codex")
+        self.assertFalse(channel_._frozen)
+
+
+class TestAForwardedAdminIsStillAMember(unittest.TestCase):
+    """§4.2: a forwarded/via_bot post never grants admin authority, but it is not dropped."""
+
+    def test_a_forwarded_admin_message_still_starts_a_turn(self):
+        channel_ = channel()
+        raw = NS(forward_origin=object())
+        run(channel_.handle_event(event("@HermesBot hello", author_id=ADMIN_ID,
+                                       username="alice", is_bot=False, raw=raw,
+                                       message_id=31)))
+        self.assertTrue(channel_._test_sender.sent, "the forwarded admin message was dropped")
+
+    def test_a_via_bot_admin_message_still_starts_a_turn(self):
+        channel_ = channel()
+        raw = NS(via_bot=object())
+        run(channel_.handle_event(event("@HermesBot hello", author_id=ADMIN_ID,
+                                       username="alice", is_bot=False, raw=raw,
+                                       message_id=32)))
+        self.assertTrue(channel_._test_sender.sent)
+
+    def test_a_sender_chat_admin_message_still_starts_a_turn(self):
+        channel_ = channel()
+        raw = NS(sender_chat=NS(id=GROUP))
+        run(channel_.handle_event(event("@HermesBot hello", author_id=ADMIN_ID,
+                                       username="alice", is_bot=False, raw=raw,
+                                       message_id=33)))
+        self.assertTrue(channel_._test_sender.sent)
+
+    def test_an_unaddressed_forwarded_admin_message_still_starts_a_turn(self):
+        channel_ = channel()
+        raw = NS(forward_origin=object())
+        run(channel_.handle_event(event("hello", author_id=ADMIN_ID, username="alice",
+                                       is_bot=False, raw=raw, chat_id=ADMIN_ID,
+                                       message_id=34)))
+        self.assertTrue(channel_._test_sender.sent, "the forwarded admin message was dropped")

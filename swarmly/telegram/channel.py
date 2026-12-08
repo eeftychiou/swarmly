@@ -41,7 +41,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeou
 import time
 import dataclasses
 from collections import deque
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import (Any, Callable, Dict, Iterable, List, Mapping, MutableMapping,
                     NamedTuple, Optional, Sequence, Set, Tuple, Union)
@@ -1798,7 +1798,7 @@ class AgentChannel:
         message = Message(
             author=K.norm(author) if author else None,
             author_is_bot=event.author_is_bot,
-            author_is_admin=bool(self.config.is_admin(event.author_id)),
+            author_is_admin=bool(self._is_admin_event(event)),
             names_me=self.mentions_me(text),
             replies_to_me=event.replies_to_bot,
             handed_to_me=event.handoff or self._assigned_to_me(text),
@@ -1968,7 +1968,7 @@ class AgentChannel:
         command, target = parsed
         if target and target.lstrip("@").lower() != self.config.identity.name.lstrip("@").lower():
             return True                   # aimed at another bot
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             logger.warning("/%s from @%s ignored: only the admin changes the swarm",
                            command, event.author_username)
             member = getattr(self.config.limits, "strangers", "ignore") != "ignore" or \
@@ -2216,7 +2216,7 @@ class AgentChannel:
                     f"<{'|'.join(EFFORT_LEVELS)}>.")
         if len(args) > 1:
             return f"{alias}: /reasoning takes one level (or default)."
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             logger.warning("/reasoning from @%s ignored: only the admin sets it",
                            event.author_username)
             return f"{alias}: only the admin can set my reasoning effort."
@@ -2242,7 +2242,7 @@ class AgentChannel:
         future turn.
         """
         alias = self.config.identity.alias
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             logger.warning("/memory from @%s ignored: only the admin reads it",
                            event.author_username)
             return f"{alias}: only the admin can read or clear my memory."
@@ -2276,7 +2276,7 @@ class AgentChannel:
                     f"{self._model_choices()}{frozen}")
         if len(args) > 1:
             return f"{alias}: /model takes one model name (or default)."
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             logger.warning("/model from @%s ignored: only the admin switches models",
                            event.author_username)
             return f"{alias}: only the admin can switch my model."
@@ -2489,7 +2489,7 @@ class AgentChannel:
             return (f"{alias} runs up to {current} parallel turn{'s' if current > 1 else ''} "
                     f"({source}). The admin can change it with "
                     f"/parallel@{self.config.identity.name} <n>.")
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             logger.warning("/parallel from @%s ignored: only the admin changes parallel turns",
                            event.author_username)
             return f"{alias}: only the admin can change parallel turns."
@@ -2617,7 +2617,7 @@ class AgentChannel:
             source = "a runtime pick" if key in self._owed_overrides else "config.yaml"
             return (f"{alias} uses {key}={cur_str} ({source}). The admin can change it with "
                     f"/{key}@{self.config.identity.name} <value>.")
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             logger.warning("/%s from @%s ignored: only the admin changes %s",
                            key, event.author_username, key)
             return f"{alias}: only the admin can change {key}."
@@ -2656,7 +2656,7 @@ class AgentChannel:
     def _storetest_command(self, event: ChannelEvent) -> str:
         """/storetest@bot [-Alias ...]: this bot leads one run of the Telegram store check
         (topic registry, phase 0); ``-Alias`` leaves a bot out of it."""
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             return "Only the admin can start a store test."
         skip = tuple(word[1:] for word in (event.text or "").split()[1:]
                      if word.startswith("-") and len(word) > 1)
@@ -2690,7 +2690,7 @@ class AgentChannel:
             return None
         return await self.cleanup.handle_args(
             command_args(event.text or ""),
-            is_admin=self.config.is_admin(event.author_id), chat_id=event.chat_id,
+            is_admin=self._is_admin_event(event), chat_id=event.chat_id,
             thread_id=event.thread_id, author_id=event.author_id)
 
     def _answers_for_swarm(self) -> bool:
@@ -2727,7 +2727,7 @@ class AgentChannel:
         elif not (self.mentions_me(event.text or "") or event.replies_to_bot
                   or self._direct_chat(event)):
             return None                                # not addressed to this bot
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             return "⛔ /rotate is the admin's: it retires this topic's session."
         if event.thread_id is None:
             return ("❌ /rotate works inside a topic: the session it retires is that topic's. "
@@ -2774,7 +2774,7 @@ class AgentChannel:
                   or self._direct_chat(event)):
             return False, None
         confirmed, command = request
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             self.stats.ignored += 1
             return True, await self.send(
                 "⛔ `/cli` is the admin's: a native command runs as this bot, unsandboxed.",
@@ -3543,7 +3543,7 @@ class AgentChannel:
                 ref=envelope.ref, rev=self._running_revision))
         broadcast = (envelope.to or "*").strip().lstrip("@") in {"", "*"}   # "@*" too
         if broadcast and self.config.limits.require_admin_for_broadcast \
-                and not self.config.is_admin(event.author_id):
+                and not self._is_admin_event(event):
             return format_message(Envelope(
                 type=MessageType.BLOCKED, to=self._alias_for(event), intent="UNAUTHORIZED",
                 ref=envelope.ref, rev=self._running_revision))
@@ -5522,7 +5522,8 @@ class AgentChannel:
             logger.warning("control note for %s refused: %r is not another bot",
                            me, who or "nobody")
             return f"refused: {who or 'an unknown bot'} may not command {me or 'this bot'}"
-        coordinator = str(self.current_coordinator() or "").strip()
+        coordinator = str(self.current_coordinator()
+                          or self.named_coordinator() or "").strip()
         handover = False
         if note.action == "swarm.lease":
             # #154: the giver yields *after* writing the note, so the live lease no longer
@@ -6776,7 +6777,7 @@ class AgentChannel:
             # A control is one token. A sentence that merely *starts* with the prefix is
             # somebody talking about the controls, and it must not be read as one.
             return None
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             self.stats.ignored += 1
             return None
         try:
@@ -8472,7 +8473,7 @@ class AgentChannel:
         given; a debt on an item, not a place, is closed by GitHub and the round.
         """
         from swarmly.telegram.owed import Fact, settle
-        if event.author_is_bot or not self.config.is_admin(event.author_id):
+        if event.author_is_bot or not self._is_admin_event(event):
             return "⛔ only the admin can close owed rows"
         who = args[0].lstrip("@") if args else ""
         if who:
@@ -10632,33 +10633,6 @@ class AgentChannel:
     # ----------------------------------------------------------------------------------
     # Inbound handling
     # ----------------------------------------------------------------------------------
-    def _unspoofed_event(self, event: ChannelEvent) -> ChannelEvent:
-        """Drop the admin's id from a post made on someone else's behalf (#558).
-
-        ``sender_chat`` (an anonymous admin, or a post as the group/channel), a forward and
-        ``via_bot`` never make the admin: the message may carry the admin's words, but it is
-        not the admin typing. Clearing the id here makes every command check fail closed,
-        without teaching twenty handlers the same rule. A builder event with no raw message
-        (the transport's own settings paths) keeps the id.
-        """
-        author_id = getattr(event, "author_id", None)
-        if author_id is None or not self.config.is_admin(author_id):
-            return event
-        try:
-            bot_account_post = self._bot_account_post(event)
-        except AttributeError:                 # a duck-typed event from a test/command path
-            bot_account_post = False
-        if authority.admin_ingress(
-                author_id=author_id,
-                admin_user_id=self.config.identity.admin_user_id,
-                author_is_bot=bool(getattr(event, "author_is_bot", False)),
-                raw=getattr(event, "raw", None),
-                bot_account_post=bot_account_post):
-            return event
-        logger.warning("admin id on a post on someone's behalf ignored (%s)",
-                       event.author_username or "unknown")
-        return replace(event, author_id=None)
-
     async def handle_event(self, event: ChannelEvent) -> Optional[str]:
         """
         Route one inbound message. Returns the reply text that was posted (or None).
@@ -10667,7 +10641,6 @@ class AgentChannel:
         A message accepted for a turn is kept in the inbox until this returns, so a restart
         that cuts a turn (or a queued message, or a reply not yet posted) runs it again.
         """
-        event = self._unspoofed_event(event)
         # A message in a topic shows it is there again (a closed topic can be reopened).
         self._dead_topics.discard((event.chat_id, event.thread_id))
         key = (event.chat_id, event.message_id)
@@ -11224,7 +11197,7 @@ class AgentChannel:
         # records it; a no-op elsewhere and with routing: legacy).
         if (not event.author_is_bot and event.thread_id is not None and event.text
                 and parse_command(event.text) is None
-                and self.config.is_admin(event.author_id)):
+                and self._is_admin_event(event)):
             self.state_link.note_admin_mentions(event.chat_id, event.thread_id,
                                                 self._peer_handles_named(event.text),
                                                 event.author_id)
@@ -11452,7 +11425,7 @@ class AgentChannel:
             # Keep every mention and paragraph, especially in multi-recipient messages.
             text=text, author_alias=author_alias, author_id=event.author_id,
             author_username=author_username, peer_username=peer_username,
-            is_admin=self.config.is_admin(event.author_id), message_id=event.message_id,
+            is_admin=self._is_admin_event(event), message_id=event.message_id,
             raw=event.raw, response_instructions=instructions,
             mentions=dict(self.config.peers),
             maintainer_username=self.config.identity.maintainer_username,
@@ -11941,7 +11914,7 @@ class AgentChannel:
         # and /hold@bot only chooses who answers. Holding one bot is what /pause@bot is for.
         mine = bool(target) and target.lstrip("@").lower() == self.config.identity.name.lstrip(
             "@").lower()
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             named = mine or (not target and self.mentions_me(event.text or ""))
             return ("⛔ only the admin can hold or release the swarm"
                     if named and not event.author_is_bot else "")
@@ -11980,7 +11953,7 @@ class AgentChannel:
             named = bool(self._dropped_handles(text)) or self._direct_chat(event)
             if not named and self._mentions_other_peer(text):
                 return ""                      # /pause @Codex is for Codex
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             return "⛔ only the admin can pause or resume the bots" \
                 if named and not event.author_is_bot else ""
         if not named:
@@ -12317,7 +12290,7 @@ class AgentChannel:
         """
         if self._command_for_me(event) != "stop":
             return None
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             if event.author_is_bot:
                 logger.warning("ignored /stop from peer bot @%s", event.author_username)
                 self.stats.ignored += 1
@@ -12969,7 +12942,7 @@ class AgentChannel:
         mine = target is not None and target.lstrip("@").lower() == \
             self.config.identity.name.lstrip("@").lower()
         speaks = mine or (target is None and self.is_coordinator())
-        if event.author_is_bot or not self.config.is_admin(event.author_id):
+        if event.author_is_bot or not self._is_admin_event(event):
             return "⛔ only the admin can move items between topics" \
                 if speaks and not event.author_is_bot else ""
         refs = issue_refs(" ".join(command_args(event.text or "")))
@@ -13062,7 +13035,7 @@ class AgentChannel:
                 lines.append(f"- {key} head {sha}{suffix}")
             return "\n".join(lines)
 
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             return "⛔ only the admin can approve or revoke protected changes" if speaks else ""
         if not args:
             return ("Usage: /approve owner/repo#N <head-sha> | /approve list | "
@@ -13197,7 +13170,7 @@ class AgentChannel:
         )
         if not speaks:
             return ""
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             return "⛔ only the admin can manage projects"
         args = command_args(event.text or "")
         usage = ("Usage: /project list | /project add <key> <owner/repo> [here] | "
@@ -13473,7 +13446,7 @@ class AgentChannel:
         this topic. The pin goes to the registry, as ``/topic``'s does (#472); who answers is
         the lease holder's business. Returns the items pinned."""
         args = command_args(event.text or "")
-        if event.author_is_bot or not self.config.is_admin(event.author_id) \
+        if event.author_is_bot or not self._is_admin_event(event) \
                 or event.thread_id is None or not args:
             return []
         from swarmly.state.links import LinkLine, parse_lines
@@ -14443,7 +14416,7 @@ class AgentChannel:
         return pattern.sub("", body, count=1)
 
     def _alias_for(self, event: ChannelEvent) -> str:
-        if self.config.is_admin(event.author_id):
+        if self._is_admin_event(event):
             return "admin"
         alias = self.config.peer_alias_for(event.author_username, event.author_id)
         return alias or (event.author_username or f"user:{event.author_id}")
