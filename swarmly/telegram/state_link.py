@@ -208,6 +208,7 @@ class StateLink:
             await self.store.start()
             self.error = ""
             self.sync_approvals(self.store)
+            self.sync_projects(self.store)
             logger.info("state: ready at position %s, hash %s", self.store.log.last_pos,
                         self.store.state_hash())
         except Exception as exc:                       # noqa: BLE001 - shadow: never fatal
@@ -252,6 +253,8 @@ class StateLink:
             await store.refresh()
             if self.sync_approvals(store):
                 done.append("approvals")
+            if self.sync_projects(store):
+                done.append("projects")
             holder_beat = False
             if self.lease_mode == "store" and store.holds_lease():
                 holder_beat = True                      # check_lease renews the lease itself
@@ -301,6 +304,7 @@ class StateLink:
                 if healed:
                     done.append(healed)
                     self.sync_approvals(store)
+                    self.sync_projects(store)
             # The table itself: published every heartbeat, as gitbus pushed each row at once
             # -- a debt must not wait out the state cadence to be seen.
             await self._owed_beat(store, moment, done)
@@ -894,6 +898,16 @@ class StateLink:
         mirror = getattr(self.channel, "_mirror_approvals", None)
         if callable(mirror):
             return bool(mirror(cleaned))
+        return False
+
+    # -- swarm-managed projects ----------------------------------------------------------
+    def sync_projects(self, store: Any) -> bool:
+        """Rebuild the channel's ProjectRouter when store ``project/<key>`` records change."""
+        if store is None or not store.ready:
+            return False
+        rebuild = getattr(self.channel, "_rebuild_router", None)
+        if callable(rebuild):
+            return bool(rebuild())
         return False
 
     # -- agent stats and drift (phase 8) -------------------------------------------------------

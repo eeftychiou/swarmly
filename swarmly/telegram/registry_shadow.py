@@ -117,7 +117,11 @@ class RegistryShadow:
             if repo:
                 return str(repo)
         repos: Dict[str, str] = {}
-        for project in (getattr(self.channel.config, "projects", None) or {}).values():
+        eff = getattr(self.channel, "effective_projects", None)
+        projects = eff() if callable(eff) else (getattr(self.channel.config, "projects", None) or {})
+        for project in projects.values():
+            if not getattr(project, "enabled", True):
+                continue
             repo = getattr(project, "repo", None)
             if repo:
                 repos.setdefault(str(repo).lower(), str(repo))

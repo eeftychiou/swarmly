@@ -65,8 +65,8 @@ from swarmly.telegram.commands import (
 )
 from swarmly.telegram.config import (EFFORT_LEVELS, MAX_PARALLEL_TURNS, MAX_REPLY_PARTS,
                                      OWED_SETTING_KEYS, AgentConfig, MODEL_NAME, MODEL_TYPES,
-                                     OwedSettings, effort_problem, model_problem,
-                                     owed_setting_problem, parallel_problem)
+                                     OwedSettings, ProjectSettings, effort_problem,
+                                     model_problem, owed_setting_problem, parallel_problem)
 from swarmly.telegram import native as native_cli
 from swarmly.telegram import topic_filter
 from swarmly.telegram.poll import bus_poll_once
@@ -82,7 +82,13 @@ from swarmly.telegram import usage as usage_mod
 from swarmly.telegram.pulsebus import PulseBus, notes_from
 from swarmly.telegram.projects import (
     ProjectRouter,
+    ensure_project_checkout,
     ensure_topic_worktree,
+    format_store_topics,
+    merge_projects,
+    parse_store_topics,
+    project_to_record,
+    read_store_projects,
     topic_worktree_path,
 )
 from swarmly.telegram.quota import describe_until, quota_resets_at, ttl_for
@@ -1060,9 +1066,10 @@ class AgentChannel:
             self.replies = ReplyStore(reply_state_path(config),
                                       reply_chars=config.limits.reply_chars)
 
-        git = self._sandbox_git()
-        self.router = ProjectRouter(list(config.projects.values()), config.identity.home_channel_id,
-                                    **({"git": git} if git is not None else {}))
+        self._disabled_project_told: Set[Tuple[int, Optional[int], str]] = set()
+        self._effective_projects: Dict[str, ProjectSettings] = {}
+        self.router: ProjectRouter
+        self._rebuild_router()
         self._project_adapters: Dict[str, AgentAdapter] = {}
         # Issue #63: /cleanup. The ledger is the only record of the General message ids this
         # transport could still delete (the Bot API cannot list a chat's history), and the
@@ -1106,6 +1113,43 @@ class AgentChannel:
                 return True
         return False
 
+    def _clone_env(self) -> Dict[str, str]:
+        """Environment for transport-level git clone (guard + agent GH_TOKEN/identity)."""
+        env_fn = getattr(self.adapter, "environment", None)
+        base = dict(env_fn()) if callable(env_fn) else dict(os.environ)
+        base["GIT_TERMINAL_PROMPT"] = "0"
+        return base
+
+    def effective_projects(self) -> Dict[str, ProjectSettings]:
+        """Merged project map: store ``project/<key>`` records overlaid with local overrides."""
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        records = read_store_projects(store) if (
+            self.state_link.enabled and store is not None and getattr(store, "ready", False)
+        ) else None
+        return merge_projects(self.config, records)
+
+    def _rebuild_router(self) -> bool:
+        """Rebuild ``self.router`` from ``effective_projects()``; True when projects changed."""
+        merged = self.effective_projects()
+        previous = getattr(self, "_effective_projects", None)
+        changed = (previous != merged)
+        self._effective_projects = merged
+        for key, proj in merged.items():
+            if getattr(proj, "enabled", True):
+                self._disabled_project_told = {
+                    entry for entry in self._disabled_project_told if entry[2] != key
+                }
+        if not changed and getattr(self, "router", None) is not None:
+            return False
+        git = self._sandbox_git()
+        self.router = ProjectRouter(
+            list(merged.values()),
+            self.config.identity.home_channel_id,
+            clone_env=self._clone_env,
+            **({"git": git} if git is not None else {}),
+        )
+        return True
+
     def _shared_cwd(self) -> Path:
         """The folder a turn outside any per-topic copy runs in (``adapter.cwd``)."""
         return Path(self.config.adapter.cwd or ".").expanduser().resolve()
@@ -1113,8 +1157,8 @@ class AgentChannel:
     def _topic_base(self, chat_id: int, thread_id: int) -> Path:
         """The checkout a topic's copy is made from: its project's, or ``adapter.cwd``."""
         project = self.router.project_for(chat_id, thread_id)
-        return (Path(project.cwd).expanduser().resolve() if project is not None
-                else self._shared_cwd())
+        return (Path(project.cwd).expanduser().resolve()
+                if project is not None and project.cwd else self._shared_cwd())
 
     def _in_home_chat(self, chat_id: int) -> bool:
         """Whether *chat_id* is this bot's home chat (whose state files keep their old names)."""
@@ -1162,6 +1206,10 @@ class AgentChannel:
         """Make (or confirm) a topic's copy, once per topic. **Worker threads only**: ``git
         fetch`` and ``git worktree add`` block for up to 30 s each and must not hold the loop.
         """
+        project = self.router.project_for(chat_id, thread_id)
+        if project is not None and project.cwd:
+            ensure_project_checkout(project, create=True, git=self._sandbox_git(),
+                                    env=self._clone_env())
         base = self._topic_base(chat_id, thread_id)
         name = self._worktree_name(int(chat_id), int(thread_id))
         key = (str(base), name)
@@ -1179,7 +1227,17 @@ class AgentChannel:
         they would stall every other topic, and the heartbeats, for a minute. Resolved once
         per topic; every later call is a dictionary lookup.
         """
-        if self._parallel_turns <= 1 or thread_id is None:
+        if thread_id is None:
+            return
+        if self.router.disabled_project_for(chat_id, thread_id) is not None:
+            return
+        project = self.router.project_for(chat_id, thread_id)
+        if self._parallel_turns <= 1:
+            if project is not None and project.cwd and not Path(project.cwd).expanduser().exists():
+                await asyncio.to_thread(
+                    ensure_project_checkout, project, create=True,
+                    git=self._sandbox_git(), env=self._clone_env(),
+                )
             return
         key = (str(self._topic_base(chat_id, thread_id)),
                self._worktree_name(int(chat_id), int(thread_id)))
@@ -1194,7 +1252,7 @@ class AgentChannel:
         if isolated is not None:
             return isolated
         project = self.router.project_for(chat_id, thread_id)
-        if project is not None and thread_id is not None:
+        if project is not None and project.cwd and thread_id is not None:
             if self._parallel_turns > 1:      # the copy was asked for above and is not there
                 return self._topic_base(chat_id, thread_id)
             return self.router.workdir_for(project, thread_id, create=create)
@@ -1622,7 +1680,12 @@ class AgentChannel:
         # A stateful adapter explicitly opts in to delivery of every message that
         # contains its Telegram username. This bypasses status/ack and cooldown filtering:
         # the addressed message belongs in the active conversation.
-        adapter = self._adapter_for(event.chat_id, event.thread_id)
+        command = parse_command(event.text)
+        if command is not None or self.router.disabled_project_for(event.chat_id, event.thread_id) is not None:
+            known_dir = str(self._workdir_for(event.chat_id, event.thread_id, create=False))
+            adapter = self._project_adapters.get(known_dir, self.adapter)
+        else:
+            adapter = self._adapter_for(event.chat_id, event.thread_id)
         explicit_username_delivery = (
             self.mentions_me(text)
             and adapter.accepts_explicit_username_delivery()
@@ -1640,7 +1703,6 @@ class AgentChannel:
         # turn cooldown. Explicit username delivery intentionally bypasses these two filters,
         # and so do commands (/ping, /status, ...): they are answered by the transport, not a
         # turn, and a dropped /ping reads as a dead bot.
-        command = parse_command(event.text)
         is_control = command is not None and command[0] in ("stop", "model", "reasoning",
                                                              "effort", *DIAG_COMMANDS)
         if is_control and command is not None and command[1] and command[1].lstrip(
@@ -3366,6 +3428,9 @@ class AgentChannel:
         self._report_asked.discard(key)
         self._gone_topics.discard(key)
         self._dead_topics.discard(key)
+        self._disabled_project_told = {
+            entry for entry in self._disabled_project_told if entry[:2] != key
+        }
         if context:
             for adapter in [self.adapter, *self._project_adapters.values()]:
                 forget = getattr(adapter, "forget_session", None)
@@ -8167,12 +8232,19 @@ class AgentChannel:
         """
         from swarmly.telegram.wait_line import ack, extract_waits
         cannot_act: List[Tuple[str, str]] = []
+        disabled_proj = self.router.disabled_project_for(event.chat_id, event.thread_id)
+        topic_repo = (
+            str(disabled_proj.repo).strip()
+            if disabled_proj is not None and disabled_proj.repo
+            else self._topic_repo(event.chat_id, event.thread_id)
+        )
         body, rows, reasons = extract_waits(
             text or "", topic=self._topic_token(event.chat_id, event.thread_id),
             place=self._place_key(event.chat_id, event.thread_id),
             unable=self.blocked_peers(), cannot_act=cannot_act,
-            repo=self._topic_repo(event.chat_id, event.thread_id),
-            repos=self._configured_repos())
+            repo=topic_repo,
+            repos=self._configured_repos(),
+            disabled_repos=self._disabled_repos())
         if not rows and not reasons:
             return text
         # A WAIT on a peer that cannot act is refused by the parser (#248). The refusal is
@@ -8746,11 +8818,25 @@ class AgentChannel:
         return closed
 
     def _configured_repos(self) -> List[str]:
-        """Every repo this bot's projects name, once each (first spelling kept)."""
+        """Every enabled repo this bot's projects name, once each (first spelling kept)."""
         seen: Dict[str, str] = {}
-        for settings in (self.config.projects or {}).values():
+        for settings in self.effective_projects().values():
+            if not getattr(settings, "enabled", True):
+                continue
             repo = str(getattr(settings, "repo", "") or "").strip()
             if repo:
+                seen.setdefault(repo.lower(), repo)
+        return list(seen.values())
+
+    def _disabled_repos(self) -> List[str]:
+        """Repos belonging only to disabled projects (not also enabled by another project)."""
+        enabled_lower = {r.lower() for r in self._configured_repos()}
+        seen: Dict[str, str] = {}
+        for settings in self.effective_projects().values():
+            if getattr(settings, "enabled", True):
+                continue
+            repo = str(getattr(settings, "repo", "") or "").strip()
+            if repo and repo.lower() not in enabled_lower:
                 seen.setdefault(repo.lower(), repo)
         return list(seen.values())
 
@@ -8797,7 +8883,7 @@ class AgentChannel:
     def _owed_only_repo(self) -> str:
         """The repo every configured project shares, or "" when there are several (or none):
         a row that names no place is read there only when no other repo could be meant."""
-        repos = {str(settings.repo).strip().lower() for settings in self.config.projects.values()
+        repos = {str(settings.repo).strip().lower() for settings in self.effective_projects().values()
                  if getattr(settings, "repo", None)}
         return repos.pop() if len(repos) == 1 else ""
 
@@ -8938,8 +9024,8 @@ class AgentChannel:
         """Return ``(enabled_repos, disabled_repos, has_projects)`` in lowercase."""
         enabled: Set[str] = set()
         disabled: Set[str] = set()
-        configured = getattr(self.config, "projects", None) or {}
-        for settings in configured.values():
+        projects = self.effective_projects()
+        for settings in projects.values():
             repo = str(getattr(settings, "repo", "") or "").strip().lower()
             if not repo:
                 continue
@@ -8947,25 +9033,8 @@ class AgentChannel:
                 enabled.add(repo)
             else:
                 disabled.add(repo)
-        has_projects = bool(configured)
-        store = getattr(getattr(self, "state_link", None), "store", None)
-        if store is not None and getattr(store, "ready", False):
-            try:
-                for key in store.keys("project/"):
-                    record = store.read(key) or {}
-                    repo = str(record.get("repo") or "").strip().lower()
-                    if not repo:
-                        continue
-                    has_projects = True
-                    if record.get("enabled") is False:
-                        disabled.add(repo)
-                        enabled.discard(repo)
-                    elif repo not in disabled:
-                        enabled.add(repo)
-            except Exception:                      # noqa: BLE001 - best effort
-                pass
         disabled.difference_update(enabled)
-        return enabled, disabled, has_projects
+        return enabled, disabled, bool(projects)
 
     def _row_project_disabled(self, row: Any, *, allow_removed: bool = True) -> bool:
         """Whether *row* belongs to a disabled or removed project."""
@@ -8973,7 +9042,7 @@ class AgentChannel:
         if topic:
             target = self._place_target(topic)
             if target is not None:
-                project = self.router.project_for(target[0], target[1])
+                project = self.router.project_for(target[0], target[1], include_disabled=True)
                 if project is not None and not getattr(project, "enabled", True):
                     return True
         repo = self._owed_row_repo(row)
@@ -9339,7 +9408,7 @@ class AgentChannel:
     def _escalation_project_hint(self, wakes: Sequence[Any], by_id: Mapping[str, Any]) -> str:
         """Project key if all escalated rows share one known project, else ``<key>``."""
         keys: Set[str] = set()
-        configured = getattr(self.config, "projects", None) or {}
+        configured = self.effective_projects()
         for wake in wakes:
             row = by_id.get(wake.row)
             if row is None:
@@ -9948,8 +10017,8 @@ class AgentChannel:
         wanted = str(item or "").strip().lstrip("#")
         if not wanted:
             return False
-        repos = {str(settings.repo).strip().lower() for settings in self.config.projects.values()
-                 if getattr(settings, "repo", None)}
+        repos = {str(settings.repo).strip().lower() for settings in self.effective_projects().values()
+                 if getattr(settings, "repo", None) and getattr(settings, "enabled", True)}
         for key in store.keys("topic/"):
             if K.topic_of(key) is None:
                 continue
@@ -10467,7 +10536,12 @@ class AgentChannel:
         try:
             # #486: a topic's own working copy is made here, off the event loop, before the
             # message is judged (the acceptance check asks its adapter) or queued behind a lock.
-            await self.resolve_topic_folder(event.chat_id, event.thread_id)
+            _cmd = parse_command(event.text or "")
+            if _cmd is None or _cmd[0] not in (
+                "project", "status", "where", "diag", "ping", "approve",
+                "stop", "pause", "resume", "hold", "release", "topic", "link", "unlink", "phase",
+            ):
+                await self.resolve_topic_folder(event.chat_id, event.thread_id)
             return await self._route_event(event)
         except asyncio.CancelledError:
             keep = self._shutting_down        # a stopping transport: the next start replays it
@@ -10903,6 +10977,16 @@ class AgentChannel:
                                    chat_id=event.chat_id, thread_id=event.thread_id,
                                    allow_when_frozen=True, address_peers=False)
 
+        # /project list|add|bind|unbind|disable|enable|remove|import: swarm-managed projects.
+        project_reply = await self._handle_project(event)
+        if project_reply == "":
+            return None
+        if project_reply is not None:
+            self.stats.handled += 1
+            return await self.send(project_reply, reply_to_message_id=event.message_id,
+                                   chat_id=event.chat_id, thread_id=event.thread_id,
+                                   allow_when_frozen=True, address_peers=False)
+
         # /hold before /pause: a message is only ever one command, so the order is not a
         # precedence, just where the hold's own reply is decided.
         hold_reply = self._handle_hold(event)
@@ -11036,6 +11120,22 @@ class AgentChannel:
         # §5, Rule 5: an addressed REQUEST from a peer is acknowledged going in.
         if self.replies is None:
             await self._ack_inbound_request(envelope, event)
+
+        # §3: a topic bound to a disabled project is not routed to it and never runs a turn.
+        disabled_proj = self.router.disabled_project_for(event.chat_id, event.thread_id)
+        if disabled_proj is not None:
+            told_key = (int(event.chat_id), event.thread_id, disabled_proj.key)
+            if told_key not in self._disabled_project_told:
+                self._disabled_project_told.add(told_key)
+                await self.send(
+                    f"⚠️ project {disabled_proj.key} is disabled",
+                    reply_to_message_id=event.message_id,
+                    chat_id=event.chat_id,
+                    thread_id=event.thread_id,
+                    notice=True,
+                )
+            self.stats.ignored += 1
+            return None
 
         # Topic registry, phase 4: with limits.general_turns "never", no model turn runs in
         # General or Swarm pulse (an own brief is moved to a work topic, a person's work gets
@@ -12809,6 +12909,305 @@ class AgentChannel:
         changed, updated = mutator(current)
         self._mirror_approvals(updated)
         return changed
+
+    async def _handle_project(self, event: ChannelEvent) -> Optional[str]:
+        """``/project list|add|bind|unbind|disable|enable|remove|import``.
+
+        Admin-only, any topic. Writes ``project/<key>`` to the shared state store and
+        rebuilds the router immediately.
+        """
+        if not self._commands_enabled():
+            return None
+        parsed = parse_command(event.text or "")
+        if not parsed or parsed[0] != "project":
+            return None
+        _command, target = parsed
+        me = self.config.identity.name.lstrip("@").lower()
+        mine = bool(target) and target.lstrip("@").lower() == me
+        if target and not mine:
+            return ""
+        if event.author_is_bot:
+            return ""
+        if not self.config.is_member(event.author_id, event.author_username, False) \
+                and getattr(self.config.limits, "strangers", "ignore") == "ignore":
+            return ""
+        speaks = mine if target else (
+            self._answers_for_swarm()
+            or self._direct_chat(event)
+            or (not self.config.peers and not self._peer_handles_named(event.text or ""))
+        )
+        if not speaks:
+            return ""
+        if not self.config.is_admin(event.author_id):
+            return "⛔ only the admin can manage projects"
+        args = command_args(event.text or "")
+        usage = ("Usage: /project list | /project add <key> <owner/repo> [here] | "
+                 "/project bind <key> | /project unbind <key> | /project disable <key> | "
+                 "/project enable <key> | /project remove <key> | /project import")
+        if not args:
+            return usage
+        action = args[0].lower()
+        if action == "list":
+            if len(args) != 1:
+                return "Usage: /project list"
+            projects = self.effective_projects()
+            if not projects:
+                return "No projects configured."
+            lines = [f"Projects ({len(projects)}):"]
+            for pkey in sorted(projects):
+                proj = projects[pkey]
+                state = "enabled" if getattr(proj, "enabled", True) else "disabled"
+                topic_strs = [
+                    str(tid) if (cid is None or cid == self.config.identity.home_channel_id)
+                    else f"{cid}/{tid}"
+                    for cid, tid in proj.topics
+                ]
+                topics_text = ",".join(topic_strs) if topic_strs else "none"
+                cwd_text = proj.cwd or "(none)"
+                lines.append(
+                    f"- {pkey}: repo={proj.repo} {state} topics=[{topics_text}] cwd={cwd_text}"
+                )
+            return "\n".join(lines)
+
+        if not self.state_link.enabled:
+            return "State store is off (state.backend is not telegram); /project changes require the state store."
+        store = self.state_link.store
+        if store is None or not store.ready:
+            return "State store is not ready yet; try again in a moment."
+
+        from swarmly.state import keys as K
+        from swarmly.state.records import now_iso
+        _KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+        _REPO_RE = re.compile(r"^[\w.-]+/[\w.-]+$")
+        home = self.config.identity.home_channel_id
+
+        def _topic_entry_for_event() -> Union[int, str]:
+            assert event.thread_id is not None
+            if home is None or int(event.chat_id) == int(home):
+                return int(event.thread_id)
+            return f"{int(event.chat_id)}/{int(event.thread_id)}"
+
+        def _topic_matches_event(topics_raw: Any) -> bool:
+            target_pair = (
+                None if (home is None or int(event.chat_id) == int(home)) else int(event.chat_id),
+                int(event.thread_id) if event.thread_id is not None else -1,
+            )
+            for cid, tid in parse_store_topics(topics_raw):
+                norm_cid = (
+                    None if (cid is None or (home is not None and int(cid) == int(home)))
+                    else int(cid)
+                )
+                if (norm_cid, int(tid)) == target_pair:
+                    return True
+            return False
+
+        async def _cas_write(pkey: str, build_next: Any) -> Tuple[bool, str]:
+            store_key = K.project(pkey)
+            for _ in range(3):
+                await store.refresh()
+                self._rebuild_router()
+                current = store.read(store_key)
+                ok, payload, msg = build_next(current)
+                if not ok:
+                    return False, msg
+                res = await store.write(store_key, payload)
+                if res.applied:
+                    self._rebuild_router()
+                    return True, msg
+            await store.refresh()
+            self._rebuild_router()
+            return False, f"State store conflict for project '{pkey}'; try again."
+
+        if action == "add":
+            if len(args) not in (3, 4) or (len(args) == 4 and args[3].lower() != "here"):
+                return "Usage: /project add <key> <owner/repo> [here]"
+            pkey, repo = args[1].strip(), args[2].strip()
+            if not _KEY_RE.fullmatch(pkey):
+                return f"Invalid project key {pkey!r}: use letters, digits, '.', '-' or '_'."
+            if not _REPO_RE.fullmatch(repo):
+                return f"Invalid repo {repo!r}: expected 'owner/name'."
+            bind_here = len(args) == 4
+            if bind_here and event.thread_id is None:
+                return "Usage: /project add <key> <owner/repo> [here] ('here' must be run inside a topic)."
+            topics_list = [_topic_entry_for_event()] if bind_here else []
+
+            def build_add(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+                if current is not None:
+                    return False, None, (
+                        f"Project '{pkey}' already exists (repo {current.get('repo')}); "
+                        "use /project bind, enable, or remove."
+                    )
+                if bind_here:
+                    other = self.router.project_for(
+                        event.chat_id, event.thread_id, include_disabled=True
+                    )
+                    if other is not None and other.key != pkey:
+                        return False, None, (
+                            f"Topic {event.thread_id} is already bound to project '{other.key}'."
+                        )
+                payload = {
+                    "repo": repo,
+                    "topics": topics_list,
+                    "enabled": True,
+                    "worktrees": False,
+                    "reply_chars": None,
+                    "updated_by": self.config.identity.alias,
+                    "updated_at": now_iso(),
+                }
+                suffix = f", bound topic {event.thread_id}" if bind_here else ""
+                return True, payload, f"Project '{pkey}' added (repo={repo}, enabled=true{suffix})."
+
+            _ok, reply = await _cas_write(pkey, build_add)
+            return reply
+
+        if action in ("bind", "unbind"):
+            if len(args) != 2:
+                return f"Usage: /project {action} <key>"
+            if event.thread_id is None:
+                return f"Run /project {action} <key> inside a topic."
+            pkey = args[1].strip()
+            if not _KEY_RE.fullmatch(pkey):
+                return f"Unknown project '{pkey}'."
+
+            def build_bind(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+                if action == "bind":
+                    other = self.router.project_for(
+                        event.chat_id, event.thread_id, include_disabled=True
+                    )
+                    if other is not None and other.key != pkey:
+                        return False, None, (
+                            f"Topic {event.thread_id} is already bound to project '{other.key}'."
+                        )
+                base = current
+                if base is None:
+                    local = self.config.projects.get(pkey)
+                    if local is None:
+                        return False, None, f"Unknown project '{pkey}'."
+                    base = project_to_record(
+                        local, updated_by=self.config.identity.alias,
+                        updated_at=now_iso(), home_chat_id=home,
+                    )
+                else:
+                    base = dict(base)
+                parsed_topics = parse_store_topics(base.get("topics"))
+                entry_pair = (
+                    None if (home is None or int(event.chat_id) == int(home))
+                    else int(event.chat_id),
+                    int(event.thread_id),
+                )
+                already = _topic_matches_event(base.get("topics"))
+                if action == "bind":
+                    if already and current is not None:
+                        return False, None, f"Topic {event.thread_id} is already bound to project '{pkey}'."
+                    if not already:
+                        parsed_topics.append(entry_pair)
+                    msg = f"Bound topic {event.thread_id} to project '{pkey}'."
+                else:
+                    if not already:
+                        return False, None, f"Topic {event.thread_id} was not bound to project '{pkey}'."
+                    parsed_topics = [
+                        (cid, tid) for cid, tid in parsed_topics
+                        if not (
+                            (None if (cid is None or (home is not None and int(cid) == int(home)))
+                             else int(cid)) == entry_pair[0]
+                            and int(tid) == entry_pair[1]
+                        )
+                    ]
+                    msg = f"Unbound topic {event.thread_id} from project '{pkey}'."
+                base["topics"] = format_store_topics(parsed_topics, home)
+                base["updated_by"] = self.config.identity.alias
+                base["updated_at"] = now_iso()
+                return True, base, msg
+
+            _ok, reply = await _cas_write(pkey, build_bind)
+            return reply
+
+        if action in ("disable", "enable"):
+            if len(args) != 2:
+                return f"Usage: /project {action} <key>"
+            pkey = args[1].strip()
+            if not _KEY_RE.fullmatch(pkey):
+                return f"Unknown project '{pkey}'."
+            want_enabled = (action == "enable")
+
+            def build_toggle(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+                base = current
+                if base is None:
+                    local = self.config.projects.get(pkey)
+                    if local is None:
+                        return False, None, f"Unknown project '{pkey}'."
+                    base = project_to_record(
+                        local, updated_by=self.config.identity.alias,
+                        updated_at=now_iso(), home_chat_id=home,
+                    )
+                else:
+                    base = dict(base)
+                base["enabled"] = want_enabled
+                base["updated_by"] = self.config.identity.alias
+                base["updated_at"] = now_iso()
+                word = "enabled" if want_enabled else "disabled"
+                return True, base, f"Project '{pkey}' {word}."
+
+            _ok, reply = await _cas_write(pkey, build_toggle)
+            return reply
+
+        if action == "remove":
+            if len(args) != 2:
+                return "Usage: /project remove <key>"
+            pkey = args[1].strip()
+            if not _KEY_RE.fullmatch(pkey):
+                return f"Unknown project '{pkey}'."
+
+            def build_remove(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+                if current is None:
+                    return False, None, f"No store record for project '{pkey}'."
+                note = " (still present in config.yaml)" if pkey in self.config.projects else ""
+                return True, None, f"Removed project '{pkey}' (checkout left on disk{note})."
+
+            _ok, reply = await _cas_write(pkey, build_remove)
+            return reply
+
+        if action == "import":
+            if len(args) != 1:
+                return "Usage: /project import"
+            if not self.config.projects:
+                return "No projects in config.yaml to import."
+            await store.refresh()
+            to_write: List[Tuple[str, Dict[str, Any]]] = []
+            skipped: List[str] = []
+            for pkey, proj in sorted(self.config.projects.items()):
+                store_key = K.project(pkey)
+                if store.read(store_key) is not None:
+                    skipped.append(pkey)
+                    continue
+                to_write.append((
+                    store_key,
+                    project_to_record(
+                        proj,
+                        updated_by=self.config.identity.alias,
+                        updated_at=now_iso(),
+                        home_chat_id=home,
+                    ),
+                ))
+            if not to_write:
+                return (
+                    f"All {len(skipped)} config.yaml project(s) already exist in the store: "
+                    f"{', '.join(skipped)}."
+                )
+            results = await store.write_many(to_write)
+            imported = [K.project_of(r.key) or r.key for r in results if r.applied]
+            failed = [K.project_of(r.key) or r.key for r in results if not r.applied]
+            self._rebuild_router()
+            parts = [
+                f"Imported {len(imported)} project(s) from config.yaml: {', '.join(imported) or 'none'}"
+            ]
+            if skipped:
+                parts.append(f"skipped {len(skipped)} already in store ({', '.join(skipped)})")
+            if failed:
+                parts.append(f"conflicted on {', '.join(failed)}")
+            return "; ".join(parts) + "."
+
+        return usage
 
     def _pin_linked_item(self, event: ChannelEvent) -> List[str]:
         """The admin's ``/link #N`` (as work) says what ``/topic #N`` says: the item lives in

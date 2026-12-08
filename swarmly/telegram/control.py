@@ -350,6 +350,10 @@ MENU_COVERAGE: Tuple[Coverage, ...] = (
         "/approve names a pull request and exact commit SHA to authorise protected-path "
         "changes; it stays a typed admin command in Telegram so every approval carries "
         "the exact PR ref and head SHA the admin inspected.")),
+    Coverage("project", why=(
+        "/project add/bind/unbind act on the Telegram topic they are typed in (a dashboard "
+        "page never carries raw topic thread ids), and add/remove/import manage swarm-wide "
+        "project records in the state store.")),
 )
 
 _COVERAGE: Dict[str, Coverage] = {row.command: row for row in MENU_COVERAGE}

@@ -39,12 +39,16 @@ adapter:
   # command: 'codex exec --sandbox workspace-write {prompt}'   # override the default template
   # extra_env: { HERMES_PROFILE: coding }
 
+# Optional: per-bot root folder for swarm-managed project checkouts (<root>/<key>-<alias>).
+# workspace:
+#   root: /home/user/swarm
+
 # Optional: route Telegram forum topics to project repos and checkouts.
 # Each topic (numeric thread id) is bound to a project and its working directory.
 # projects:
 #   my-project:
 #     repo: your-org/your-project
-#     cwd: /home/user/your-project
+#     cwd: /home/user/your-project   # optional when workspace.root is set
 #     topics: [12, 15]
 #     worktrees: true               # optional: create isolated git worktrees per topic
 #     reply_chars: 1500             # optional: this project's topics get a longer reply budget

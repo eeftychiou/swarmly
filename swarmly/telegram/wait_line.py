@@ -148,7 +148,8 @@ def _question_key(owes: str) -> str:
 def parse_line(line: str, *, topic: str = "", place: str = "",
                at: Optional[float] = None,
                unable: Optional[Mapping[str, str]] = None,
-               repo: str = "", repos: Sequence[str] = ()) -> Row:
+               repo: str = "", repos: Sequence[str] = (),
+               disabled_repos: Sequence[str] = ()) -> Row:
     """One ``WAIT`` line as a row. Raises :class:`WaitError` with the reason it cannot be one.
 
     *unable* maps a bot's alias (lower case) to why it cannot act -- paused, frozen, out of
@@ -189,6 +190,11 @@ def parse_line(line: str, *, topic: str = "", place: str = "",
     if debtor and cannot:
         raise DebtorCannotAct(debtor.lstrip("@"), cannot)
     named = _item_repo(words)
+    disabled_lower = {str(r).lower() for r in disabled_repos}
+    if named and named.lower() in disabled_lower:
+        raise WaitError(f"{named} is not a repo this swarm works in (project is disabled)")
+    if item and not named and repo and repo.lower() in disabled_lower:
+        raise WaitError(f"{repo} is not a repo this swarm works in (project is disabled)")
     if named and repos and named.lower() not in {str(r).lower() for r in repos}:
         raise WaitError(f"{named} is not a repo this swarm works in: "
                         f"use one of {', '.join(sorted(repos))}")
@@ -261,6 +267,7 @@ def extract_waits(text: str, *, topic: str = "", place: str = "",
                   unable: Optional[Mapping[str, str]] = None,
                   cannot_act: Optional[List[Tuple[str, str]]] = None,
                   repo: str = "", repos: Sequence[str] = (),
+                  disabled_repos: Sequence[str] = (),
                   ) -> Tuple[str, List[Row], List[str]]:
     """``(text, rows, reasons)``: every ``WAIT`` line turned into a row and removed.
 
@@ -282,7 +289,7 @@ def extract_waits(text: str, *, topic: str = "", place: str = "",
             continue
         try:
             rows.append(parse_line(line, topic=topic, place=place, at=at, unable=unable,
-                                   repo=repo, repos=repos))
+                                   repo=repo, repos=repos, disabled_repos=disabled_repos))
         except WaitError as exc:
             reasons.append(str(exc))
             if isinstance(exc, DebtorCannotAct) and cannot_act is not None:

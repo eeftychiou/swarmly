@@ -56,6 +56,7 @@ MENU_COMMANDS: Tuple[Tuple[str, str], ...] = (
     ("release", "Admin: release a held swarm"),
     ("cli", "Admin: run a native CLI command, no tokens"),
     ("topic", "Admin: these issues or PRs live in this topic"),
+    ("project", "Admin: list, add, bind, enable/disable, or import projects"),
     ("approve", "Admin: approve or revoke a PR head touching protected files"),
     ("cleanup", "Admin: tidy finished topics"),
     ("admit", "Admin: admit a bot to the swarm"),
@@ -85,6 +86,21 @@ _COMMAND_REPLY = re.compile(r"^(?:@\w+[\s:,]*)*(?:\[[^\]\n]{1,40}\]\s*)?"
                             r"|No approval was recorded for [A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+"
                             r"|No admin approvals recorded\."
                             r"|Admin approvals \(\d+\):"
+                            r"|Projects \(\d+\):"
+                            r"|No projects configured\."
+                            r"|No projects in config\.yaml to import\."
+                            r"|Project '[A-Za-z0-9_.-]+' (?:added|enabled|disabled|already exists)"
+                            r"|(?:Bound|Unbound) topic -?\d+ (?:to|from) project "
+                            r"|Topic -?\d+ (?:is already|was not) bound to project "
+                            r"|Removed project '[A-Za-z0-9_.-]+'"
+                            r"|No store record for project '[A-Za-z0-9_.-]+'"
+                            r"|Unknown project '[A-Za-z0-9_.-]+'"
+                            r"|Imported \d+ project"
+                            r"|All \d+ config\.yaml project"
+                            r"|Usage: /project "
+                            r"|⛔ only the admin can manage projects"
+                            r"|State store is (?:off|not ready)"
+                            r"|Run /project (?:bind|unbind) "
                             r")")
 # The /model, /reasoning and /parallel answers lead with the bot's alias ("Codex runs gpt-x here ...").
 _SETTING_REPLY = re.compile(

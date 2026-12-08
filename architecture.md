@@ -11,6 +11,7 @@ This document describes the component relationships, data flow, and architectura
 - **Topic-to-Project Binding**:
   - Discussions in Telegram forum topics map directly to individual project repositories.
   - Topics are bound strictly by **numeric topic ID** (`int` for home channel or `chat_id/thread_id` for external groups), never by display name.
+  - Swarm-wide project records live in the state store under `project/<key>` (managed by admin `/project` commands) and merge with per-bot `workspace.root` (defaulting local checkouts to `<root>/<key>-<alias>` and cloning on first use under the guard) plus optional `projects.<key>.cwd` and `projects.<key>.worktrees` overrides. Changes apply on the next heartbeat by rebuilding `ProjectRouter`.
 - **Workspace Isolation**:
   - Each bound project has a dedicated working directory (`cwd`).
   - When `worktrees: true` is enabled, topics create isolated git worktrees (`.swarmly-worktrees/topic-<thread_id>`) to avoid race conditions and cross-topic workspace pollution.
@@ -141,10 +142,13 @@ agent:
   alias: Antigravity
   home_channel_id: -1001234567890
 
+workspace:
+  root: ~/swarm
+
 projects:
   webapp:
     repo: example-org/webapp
-    cwd: ~/projects/webapp
+    cwd: ~/projects/webapp         # optional override (default: <workspace.root>/webapp-<alias>)
     topics: [12, 15]
     worktrees: true
   shop:

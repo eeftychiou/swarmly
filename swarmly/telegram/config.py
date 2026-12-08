@@ -197,9 +197,9 @@ def _parse_float(where: str, value: Any, default: float) -> float:
 #: ignored without a word. ``peers`` maps free-form aliases and ``limits`` is checked
 #: against :class:`ChannelLimits`.
 KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
-    "": ("agent", "peers", "adapter", "limits", "fallback", "bus", "projects", "github",
-         "control", "web", "public_redactions", "swarm", "state", "security", "sandbox",
-         "owed", "governance"),
+    "": ("agent", "peers", "adapter", "limits", "fallback", "bus", "projects", "workspace",
+         "github", "control", "web", "public_redactions", "swarm", "state", "security",
+         "sandbox", "owed", "governance"),
     "agent": ("name", "alias", "bot_token", "bot_token_env", "home_channel_id",
               "admin_user_id", "maintainer_username", "allowed_users", "git_name",
               "git_email", "role"),
@@ -212,6 +212,7 @@ KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
             "mirror_handoffs"),
     "fallback": ("gitbus_root", "gitbus_ref", "gitbus_poll_minutes"),
     "projects": ("repo", "cwd", "topics", "worktrees", "reply_chars", "enabled"),
+    "workspace": ("root",),
     "owed": ("adopt_max_age_hours", "unreachable_checks", "max_age_days", "max_lifetime_wakes"),
     "governance": ("protected_paths",),
     "security": ("honeytokens", "honeytokens_file"),
@@ -247,8 +248,8 @@ def unknown_keys(data: Dict[str, Any]) -> List[str]:
             found.append(f"{where}: unknown key, ignored{hint}")
 
     report("", data, KNOWN_KEYS[""])
-    for section in ("agent", "adapter", "bus", "fallback", "github", "swarm", "security",
-                    "sandbox", "owed", "governance"):
+    for section in ("agent", "adapter", "bus", "fallback", "workspace", "github", "swarm",
+                    "security", "sandbox", "owed", "governance"):
         raw = data.get(section)
         if isinstance(raw, dict):
             report(section, raw, KNOWN_KEYS[section])
@@ -1052,6 +1053,21 @@ class BusSettings:
 
 
 @dataclass
+class WorkspaceSettings:
+    """Per-bot local workspace defaults for swarm-managed projects."""
+
+    root: Optional[str] = None
+
+
+def default_project_cwd(root: Optional[str], key: str, alias: str) -> str:
+    """Default local checkout path for project *key* on this bot: ``<root>/<key>-<alias>``."""
+    if not root:
+        return ""
+    slug = re.sub(r"[^a-z0-9_.-]+", "-", str(alias or "").strip().lower()).strip("-._") or "agent"
+    return str(Path(root).expanduser() / f"{key}-{slug}")
+
+
+@dataclass
 class ProjectSettings:
     key: str
     repo: str                       # "owner/name"
@@ -1062,6 +1078,7 @@ class ProjectSettings:
     #: None (the default) keeps the global one, so a config without it behaves as before.
     reply_chars: Optional[int] = None
     enabled: bool = True
+    _worktrees_explicit: Optional[bool] = field(default=None, repr=False, compare=False)
 
 
 OWED_SETTING_KEYS: Tuple[str, ...] = (
@@ -1240,6 +1257,7 @@ class AgentConfig:
     fallback: FallbackSettings = field(default_factory=FallbackSettings)
     bus: BusSettings = field(default_factory=BusSettings)
     projects: Dict[str, ProjectSettings] = field(default_factory=dict)
+    workspace: WorkspaceSettings = field(default_factory=WorkspaceSettings)
     github: Optional[GitHubSettings] = None
     #: Issue #117: the pinned dashboard's home, when the operator wants one.
     control: Optional[ControlSettings] = None
@@ -1519,7 +1537,11 @@ class AgentConfig:
                 repo = str(pval.get("repo") or "").strip()
                 cwd_raw = pval.get("cwd")
                 cwd = str(cwd_raw).strip() if cwd_raw is not None else ""
-                worktrees = _parse_bool(f"projects.{pkey}.worktrees", pval.get("worktrees", False))
+                worktrees_explicit = (
+                    _parse_bool(f"projects.{pkey}.worktrees", pval["worktrees"])
+                    if "worktrees" in pval and pval["worktrees"] is not None else None
+                )
+                worktrees = bool(worktrees_explicit) if worktrees_explicit is not None else False
                 enabled = _parse_bool(f"projects.{pkey}.enabled", pval.get("enabled", True))
                 reply_chars = None
                 if pval.get("reply_chars") is not None and pval.get("reply_chars") != "":
@@ -1563,7 +1585,19 @@ class AgentConfig:
                     worktrees=bool(worktrees),
                     reply_chars=reply_chars,
                     enabled=bool(enabled),
+                    _worktrees_explicit=worktrees_explicit,
                 )
+
+        workspace_raw = data.get("workspace")
+        workspace = WorkspaceSettings()
+        if isinstance(workspace_raw, dict):
+            root_val = workspace_raw.get("root")
+            if root_val is not None and not isinstance(root_val, str):
+                raise ConfigError("workspace.root must be a string path")
+            root_str = str(root_val).strip() if root_val is not None else ""
+            workspace = WorkspaceSettings(root=root_str or None)
+        elif workspace_raw is not None:
+            raise ConfigError("'workspace' must be a mapping")
 
         github_raw = data.get("github")
         github: Optional[GitHubSettings] = None
@@ -1693,7 +1727,8 @@ class AgentConfig:
         try:
             sandbox = parse_sandbox(
                 data.get("sandbox"),
-                roots=[adapter.cwd, *(p.cwd for p in projects_dict.values())])
+                roots=[adapter.cwd, *(p.cwd for p in projects_dict.values()),
+                       *([workspace.root] if workspace.root else [])])
         except ValueError as exc:
             raise ConfigError(str(exc)) from None
         if sandbox.enabled and adapter.type in UNSANDBOXABLE_TYPES:
@@ -1746,9 +1781,9 @@ class AgentConfig:
         swarm_raw = data.get("swarm") or {}
         swarm = dict(swarm_raw) if isinstance(swarm_raw, dict) else {}
         return cls(identity=identity, peers=peers, peer_roles=peer_roles, adapter=adapter, limits=limits,
-                   fallback=fallback, bus=bus, projects=projects_dict, github=github,
-                   control=control, web=web, state=state, security=security, sandbox=sandbox,
-                   owed=owed, governance=governance,
+                   fallback=fallback, bus=bus, projects=projects_dict, workspace=workspace,
+                   github=github, control=control, web=web, state=state, security=security,
+                   sandbox=sandbox, owed=owed, governance=governance,
                    public_redactions=public_redactions, swarm=swarm, source_path=source_path,
                    _bus_poll_minutes_explicit=bool(bus_poll_explicit),
                    unknown_keys=unknown)
@@ -1850,6 +1885,11 @@ class AgentConfig:
         elif self.bus.transport == "gdrive" and not (self.bus.gdrive or {}).get("folder_id"):
             problems.append("bus.gdrive.folder_id is required when bus.transport is 'gdrive'")
 
+        if self.workspace.root:
+            w_root = Path(self.workspace.root).expanduser()
+            if w_root.exists() and not w_root.is_dir():
+                problems.append(f"workspace.root is not a directory: {self.workspace.root}")
+
         _REPO_RE = re.compile(r"^[\w.-]+/[\w.-]+$")
         seen_topics: Dict[Tuple[Optional[int], int], str] = {}
         for pkey, proj in self.projects.items():
@@ -1862,7 +1902,8 @@ class AgentConfig:
             elif not _REPO_RE.fullmatch(proj.repo):
                 problems.append(f"projects.{pkey}.repo must match 'owner/name' (got {proj.repo!r})")
             if not proj.cwd:
-                problems.append(f"projects.{pkey}.cwd is required")
+                if not self.workspace.root:
+                    problems.append(f"projects.{pkey}.cwd is required")
             else:
                 p_cwd = Path(proj.cwd).expanduser()
                 if not p_cwd.exists():
