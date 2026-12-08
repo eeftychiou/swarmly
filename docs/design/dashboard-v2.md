@@ -173,23 +173,28 @@ host was compromised may not. So the stop becomes swarm-wide:
   refuses a message carrying one (`_honeytoken_inbound`) may quarantine **the sender only**, and
   only with the honeytoken id it saw in that message: `quarantine/<alias>` =
   `{since, reason, seen_by, evidence: <honeytoken id>, event}`. A record without evidence from the
-  writer's own inbound is ignored. The record names the offending Telegram `message_id` and its
-  sender id, and each peer checks it against its own copy of that message (every bot receives the
-  group's messages) before acting; a record that does not match is ignored. A bot already
-  quarantined cannot write quarantines. Nobody but tier 3 may clear one.
+  writer's own inbound is ignored. A peer-written record names the offending Telegram `message_id`
+  and its sender id, and each peer checks it against its own copy of that message (every bot
+  receives the group's messages) before acting; a record that does not match is ignored. A
+  self-written record (a bot quarantining itself) needs no message. A hit in a **DM** has no copy on
+  other peers: the observer quarantines the sender in its own view only, and the record becomes
+  swarm-wide when a second writer or the desk corroborates it. A bot already quarantined cannot
+  write quarantines. Nobody but tier 3 may clear one. Same-host quarantine (below) is not a second
+  write: every peer **derives** the host group from the fingerprint of the bot named in the
+  evidence-bearing record.
 - **The desk is never quarantined** by a record: it runs no agent and no model, as its own OS user,
   so a decoy it reads cannot mean an agent read it. If the admin suspects the desk, the kill path is
   to stop its service or remove `desk.user_id` from the workers' configs (then nothing it sends
-  carries desk authority); workers show "desk: no authority" on the pulse. Same-host quarantine (below) is not a
-  second write: every peer **derives** the host group from the fingerprint of the bot named in the
-  evidence-bearing record.
+  carries desk authority); workers show "desk: no authority" on the pulse.
 - **Residual risk, accepted:** an escaped agent can still trip its own decoy on purpose, or post a
   decoy as a bot whose token it holds, and so stop bots on its host. It cannot name a bot on
   another host without a real message from that bot. Stopping is the safe direction; it cannot
   release.
 - Every transport, **in code before routing**, then ignores the quarantined bot: its messages, its
-  CONTROL notes, its STATE writes, its lease claims, its ASSIGN lines and its PR verdicts. Its
-  owed rows are reassigned by the coordinator. The merge gate runs offline (`guard.py`, `gh` JSON
+  CONTROL notes, its STATE writes, its lease claims, its ASSIGN lines and its PR verdicts. **One
+  exception:** the release card of the bot elected under §4.4 when no non-quarantined bot is
+  online. Peers parse only its event id and code, never route it or hand it to an agent, and ignore
+  any other card from a quarantined bot. Its owed rows are reassigned by the coordinator. The merge gate runs offline (`guard.py`, `gh` JSON
   only), so the transport also writes the quarantine set to a local file the gate reads, the way
   `SWARMLY_APPROVALS_FILE` works.
 - The pinned card and the page show it in red, with the reason and the time.
@@ -636,9 +641,9 @@ not its author.
 |---|---|---|---|---|
 | 1.1 | **Close the honeytoken hole.** A security-ref freeze lifts only through the typed, admin-verified command path, for every caller of `_resume_self`: CONTROL note, the bot's own page or Mini App press, synthetic events. | `channel.py` (`_resume_self`, `_run_control_now`, `_run_control`) | S | Tests: a coordinator's `bot.resume` note, a local `/api/action` Resume, and a typed `/resume@bot` from a non-admin each leave a honeytoken stop in place; admin `/resume@bot` still lifts it until 1.4 replaces it; pause and quota resumes unchanged. |
 | 1.2 | **Authority tiers.** One table of action → tier; principal resolution per carrier (Telegram `author_id`; gitbus alias); one check `may_command(principal, action)`; admin test reuses `_bot_account_post`; temporary coordinator-relay row for tiers 1–2 (never 3) until 3.2. | new `swarmly/telegram/authority.py`, `channel.py` (call sites), `config.py` (`desk.user_id`) | M | Table-driven tests for every tier × principal; `by=` and a synthetic `author_id` never grant; `sender_chat`/forward never the admin; today's dashboard Pause and settings still work through the coordinator; `desk.user_id` unset grants no desk authority; a Telegram note from `desk.user_id` gets tiers 0–2; a gitbus-carried note never exceeds tier 0 plus the relay row, whatever alias it claims. |
-| 1.3a | **Quarantine record and ingress drop.** Evidence-bound `quarantine/<alias>` (self on trip; a peer on an inbound hit, with the honeytoken id); a quarantined bot's messages, notes, STATE writes and lease claims dropped before any side effect. | `channel.py`, `state_link.py`, `routing.py` | M | Tests: each ingress kind from a quarantined bot ignored; a record without the writer's own evidence, or whose `message_id`/sender does not match the peer's copy, ignored; a quarantined bot cannot write quarantines; the desk cannot be quarantined. |
+| 1.3a | **Quarantine record and ingress drop.** Evidence-bound `quarantine/<alias>` (self on trip; a peer on an inbound hit, with the honeytoken id); a quarantined bot's messages, notes, STATE writes and lease claims dropped before any side effect. | `channel.py`, `state_link.py`, `routing.py` | M | Tests: each ingress kind from a quarantined bot ignored; a record without the writer's own evidence, or whose `message_id`/sender does not match the peer's copy, ignored; a self-written record is accepted without a message; a DM-borne hit stays local until corroborated; the elected release card of a quarantined bot is the only message parsed (event id and code only, no route, no agent), any other card from it ignored; a quarantined bot cannot write quarantines; the desk cannot be quarantined. |
 | 1.3b | **Quarantine in the gate and owed rows.** Quarantined bots' ASSIGN lines and PR verdicts ignored; the transport writes the quarantine set to a local file the offline gate reads; owed rows reassigned by the coordinator. | `merge_gate.py`, `guard.py`, `channel.py`, `owed.py` | M | Tests: a verdict signed by a quarantined bot does not count; an ASSIGN from one is ignored; its owed rows move. |
-| 1.4 | **Unquarantine with a code.** One release card per quarantine event, by the §4.4 election (a quarantined bot only when no other is online); first card per event wins; `/unquarantine@bot <code>`; single-use, replay-safe; peers verify sender id and code. | `channel.py`, `commands.py` | M | Tests: wrong, expired, replayed code; non-admin; anonymous admin; peer bot: all refused; a quarantined bot's card is ignored while a non-quarantined bot is online, and used when none is; two peers posting at once leave one card in force. The admin with the code releases every alias of the event everywhere; `/release` still lifts `/hold`. |
+| 1.4 | **Unquarantine with a code.** One release card per quarantine event, by the §4.4 election (a quarantined bot only when no other is online); first card per event wins; `/unquarantine@bot <code>`; single-use, replay-safe; peers verify sender id and code. | `channel.py`, `commands.py` | M | Tests: wrong, expired, replayed code; non-admin; anonymous admin; peer bot: all refused; a quarantined bot's card is ignored while a non-quarantined bot is online, and used when none is; two peers posting at once leave one card in force; end to end on a one-host swarm (every bot quarantined), the elected quarantined bot's card is verified by its peers and the admin's code clears them all. The admin with the code releases every alias of the event everywhere; `/release` still lifts `/hold`. |
 | 1.5 | **Same-host quarantine** (`security.quarantine_host`). Pulse carries an HMAC host fingerprint. | `channel.py`, `config.py` | S | Tests: one trip quarantines every bot with the same fingerprint when on, none when off; a fingerprint not made with the host secret does not match. |
 
 **Gate:** a drill on the real swarm: plant-and-trip a honeytoken on one bot; its host peers are
