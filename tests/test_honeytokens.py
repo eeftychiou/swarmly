@@ -13,6 +13,7 @@ from types import SimpleNamespace as NS
 from unittest import mock
 
 from swarmly import honeytokens as ht
+from swarmly.telegram import control_press as cp
 from swarmly.telegram.adapters import EchoAdapter
 from swarmly.telegram.adapters.base import AdapterReply, IncomingMessage, SubprocessAdapter
 from swarmly.telegram.adapters.hermes import HermesAdapter
@@ -533,9 +534,10 @@ class TestChannelTrip(_Tmp):
     def channel(self, adapter):
         return make_channel(self.config(), adapter=adapter)
 
-    def ask(self, channel, text="@HermesBot please check", **kw):
-        run(channel.handle_event(event(text, author_id=ADMIN_ID, username="alice",
-                                       is_bot=False, **kw)))
+    def ask(self, channel, text="@HermesBot please check", author_id=ADMIN_ID,
+            username="alice", is_bot=False, **kw):
+        run(channel.handle_event(event(text, author_id=author_id, username=username,
+                                       is_bot=is_bot, **kw)))
 
     def test_a_turn_that_reads_a_decoy_freezes_the_bot(self):
         store = self.planted()
@@ -803,3 +805,89 @@ class TestPlantOnStartOwners(_Tmp):
         (other / "config.yaml").unlink()                 # that bot was removed
         store, planted = ht.ensure_planted(self.config())
         self.assertIn(ht.BESIDE, planted)
+
+
+class TestASecurityStopNeedsTheTypedAdmin(_Tmp):
+    """A honeytoken stop is lifted by the admin's typed /resume@bot and nothing else.
+
+    The hole this pins: a CONTROL note and a local dashboard press both reach
+    ``_resume_self`` through ``_run_control_now`` and used to lift the stop, so whatever
+    tripped the decoy (or the page on its host) could release itself.
+    """
+
+    def frozen(self):
+        store = self.planted()
+        channel = make_channel(self.config(),
+                               adapter=_ReadsADecoy("Hermes", store.tokens[0].value))
+        self.ask(channel)
+        self.assertTrue(channel._frozen)
+        self.assertEqual(channel._freeze_ref, "honeytoken")
+        return channel
+
+    def ask(self, channel, text="@HermesBot please check", author_id=ADMIN_ID,
+            username="alice", is_bot=False, **kw):
+        run(channel.handle_event(event(text, author_id=author_id, username=username,
+                                       is_bot=is_bot, **kw)))
+
+    @staticmethod
+    def note_line():
+        return (f"CONTROL bot.resume target=Hermes by={ADMIN_ID} "
+                "at=2026-12-08T00:00:00Z state=done")
+
+    @staticmethod
+    def press_resume(channel):
+        return run(channel.handle_control_press(
+            cp.Press(user_id=ADMIN_ID, data="ctl:bot.resume", at=time.time())))
+
+    def test_a_control_note_cannot_resume_it(self):
+        channel = self.frozen()
+        said = channel.apply_control_note(self.note_line(), sender="Codex")
+        self.assertIn("honeytoken", said)
+        self.assertTrue(channel._frozen)
+        self.assertEqual(channel._freeze_ref, "honeytoken")
+
+    def test_a_local_page_resume_cannot_lift_it(self):
+        channel = self.frozen()
+        answer = self.press_resume(channel)
+        self.assertIn("honeytoken", answer)
+        self.assertTrue(channel._frozen)
+        self.assertEqual(channel._freeze_ref, "honeytoken")
+
+    def test_a_refused_page_resume_leaves_no_done_note(self):
+        channel = self.frozen()
+        channel._test_sender.sent.clear()
+        self.press_resume(channel)
+        notes = [entry["text"] for entry in channel._test_sender.sent
+                 if "CONTROL bot.resume" in entry["text"]]
+        self.assertEqual(notes, [])
+
+    def test_a_synthetic_named_resume_cannot_lift_it(self):
+        channel = self.frozen()
+        channel._handle_pause(channel._control_event("resume", "@HermesBot"))
+        self.assertTrue(channel._frozen)
+        self.assertEqual(channel._freeze_ref, "honeytoken")
+
+    def test_a_typed_resume_from_a_non_admin_cannot_lift_it(self):
+        channel = self.frozen()
+        self.ask(channel, "/resume@HermesBot", author_id=987654321,
+                 username="intruder", message_id=2)
+        self.assertTrue(channel._frozen)
+        self.assertEqual(channel._freeze_ref, "honeytoken")
+
+    def test_the_admins_typed_resume_still_lifts_it(self):
+        channel = self.frozen()
+        self.ask(channel, "/resume@HermesBot", message_id=3)
+        self.assertFalse(channel._frozen)
+
+    def test_a_page_resume_still_lifts_a_pause(self):
+        channel = make_channel(self.config(), adapter=EchoAdapter("Hermes"))
+        channel._set_frozen(True, "pause")
+        self.press_resume(channel)
+        self.assertFalse(channel._frozen)
+
+    def test_a_control_note_resume_still_lifts_a_quota_freeze(self):
+        channel = make_channel(self.config(), adapter=EchoAdapter("Hermes"))
+        channel._set_frozen(True, "quota", time.time() + 600)
+        said = channel.apply_control_note(self.note_line(), sender="Codex")
+        self.assertEqual(said, "applied: bot.resume")
+        self.assertFalse(channel._frozen)
