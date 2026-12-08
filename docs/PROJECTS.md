@@ -384,7 +384,11 @@ would each have to be paid and would buy nothing the swarm uses.
 `KEY`, `PASSWORD`, `SECRET` or `TOKEN`, so `GH_TOKEN` never reaches the commands it runs. The
 dsh adapter therefore also passes the token as `SWARMLY_GH_AUTH` and puts a small `gh` wrapper
 first on that shell's PATH (`~/.local/bin/gh` in the sandbox, `~/.dsh/swarmly/bin/gh` on a
-Linux or macOS host) that sets `GH_TOKEN` from it. Pushes go through `gh` as well. A dsh bot
+Linux or macOS host) that sets `GH_TOKEN` from it. Pushes go through `gh` as well. The
+same filter drops the role guard's `GIT_CONFIG_KEY_0`, so on a host the adapter also moves the
+guard's git settings to `SWARMLY_GIT_CFG_*` and a `git` wrapper beside the `gh` one restores
+them. On a host, point git's credential helper at `gh` by name (`!gh auth git-credential`),
+not by full path, or git skips the wrapper. A dsh bot
 on a Windows host without the sandbox gets no wrapper yet.
 
 **A host whose own `gh` is signed in.** Wherever the token does not reach a command, `gh`
