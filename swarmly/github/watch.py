@@ -864,14 +864,44 @@ class GitHubWatcher:
             for key in list(self.state.round_reports)[:-250]:
                 self.state.round_reports.pop(key, None)
 
+    def _effective_projects(self) -> Dict[str, Any]:
+        from collections.abc import Mapping
+        if self.channel is not None and hasattr(self.channel, "effective_projects"):
+            eff = self.channel.effective_projects()
+            if isinstance(eff, Mapping):
+                return dict(eff)
+        from swarmly.telegram.projects import merge_projects
+        records = None
+        if str(getattr(getattr(self.config, "state", None), "backend", "off") or "off").lower() == "telegram":
+            try:
+                from swarmly.state import keys as K
+                from swarmly.state.log import StateLog
+                from swarmly.telegram.channel import _state_file
+                cache_path = _state_file(self.config, "state")
+                if cache_path is not None and cache_path.is_file():
+                    log = StateLog.load(json.loads(cache_path.read_text(encoding="utf-8")))
+                    records = {}
+                    for sk in log.keys("project/"):
+                        pk = K.project_of(sk)
+                        val = log.value(sk)
+                        if pk and isinstance(val, dict):
+                            records[pk] = val
+            except Exception:                      # noqa: BLE001 - best effort cache read
+                records = None
+        return merge_projects(self.config, records)
+
     async def poll_once(self) -> GitHubPollOutcome:
-        """Execute one polling pass across all configured projects."""
+        """Execute one polling pass across all enabled projects."""
         outcome = GitHubPollOutcome()
         if not self.config.github or self.config.github.poll_minutes == 0:
             logger.debug("github watcher disabled or poll_minutes=0")
             return outcome
-        if not self.config.projects:
-            logger.debug("no projects configured; github watcher has no repos to poll")
+        projects = self._effective_projects()
+        active_projects = {
+            pkey: proj for pkey, proj in projects.items() if getattr(proj, "enabled", True)
+        }
+        if not active_projects:
+            logger.debug("no enabled projects configured; github watcher has no repos to poll")
             return outcome
 
         if not self._may_poll():
@@ -886,10 +916,10 @@ class GitHubWatcher:
         router = (
             self.channel.router
             if self.channel is not None and isinstance(getattr(self.channel, "router", None), ProjectRouter)
-            else ProjectRouter(list(self.config.projects.values()), self.config.identity.home_channel_id)
+            else ProjectRouter(list(projects.values()), self.config.identity.home_channel_id)
         )
 
-        for pkey, project in self.config.projects.items():
+        for pkey, project in active_projects.items():
             repo = project.repo
             outcome.polled_repos.append(repo)
             # CI on the repo itself, before and apart from the notifications: a failed
@@ -1463,9 +1493,14 @@ class GitHubWatcher:
                      "already on this head.")
         if checks.url:
             text += f"\n{checks.url}"
+        projects = self._effective_projects()
         project = None
         if watch.get("project"):
-            project = self.config.projects.get(str(watch["project"]))
+            project = projects.get(str(watch["project"]))
+        if project is not None and not getattr(project, "enabled", True):
+            logger.info("skipping CI wake for %s#%s: project %s is disabled",
+                        watch["repo"], checks.number, project.key)
+            return
         if project is None and router is not None:
             project = router.project_for(chat_id, thread_id)
         try:

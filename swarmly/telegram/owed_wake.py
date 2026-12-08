@@ -40,13 +40,20 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import Callable, Iterable, List, Optional, Sequence
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from swarmly.telegram.owed import ADMIN, CI, Row
 
 #: How many times a row may wake its debtor before a repeat goes to the admin. The rule is
 #: "a wake needs news", and after this many wakes the news is owed by someone else.
 MAX_WAKES = 2
+
+#: Flags that park a row: it stays open and listed in ``/owed`` but never wakes anyone. Other
+#: flags (the #164 "no next actor" note) are information for a reader and still wake.
+PARKED_FLAGS = ("exhausted", "unreachable")
+
+#: Hard wake cap across a row's entire lifetime (never reset by adoption or news).
+MAX_LIFETIME_WAKES = 3
 
 #: How long a wake is given before the same observation counts as ignored: ten minutes, five
 #: beats at the default heartbeat, which is longer than the turn it started usually takes.
@@ -153,7 +160,9 @@ def plan(rows: Iterable[Row], *, now: Optional[float] = None,
          bots: Optional[Iterable[str]] = None, admin_topic: str = "",
          adopt: Optional[Callable[[Row], bool]] = None,
          adopt_now: bool = False,
-         adopt_ids: Optional[Iterable[str]] = None) -> List[Wake]:
+         adopt_ids: Optional[Iterable[str]] = None,
+         max_lifetime_wakes: int = MAX_LIFETIME_WAKES,
+         repo_of: Optional[Callable[[Row], str]] = None) -> List[Wake]:
     """The wakes this table earns right now -- none when nothing changed.
 
     A row wakes its debtor when the value observed for it differs from the value that last
@@ -174,12 +183,36 @@ def plan(rows: Iterable[Row], *, now: Optional[float] = None,
     """
     moment = time.time() if now is None else float(now)
     forced_ids = set(adopt_ids) if adopt_ids is not None else None
-    wakes: List[Wake] = []
-    for row in sorted(rows, key=lambda item: item.id):
+    row_list = sorted(rows, key=lambda item: item.id)
+    newest_head: Dict[Tuple[str, str, str], Tuple[Tuple[float, float, int], str]] = {}
+    for idx, row in enumerate(row_list):
         if not row.is_open:
+            continue
+        item_key = str(row.item or "").strip().lstrip("#").lower()
+        head = str(row.head or "").strip().lower()
+        if not item_key or not head:
+            continue
+        repo = str(repo_of(row) if repo_of is not None else "").strip().lower()
+        group = (repo, item_key, row.kind)
+        stamp = (float(row.created_at or 0.0), float(row.updated_at or 0.0), idx)
+        prev = newest_head.get(group)
+        if prev is None or stamp > prev[0]:
+            newest_head[group] = (stamp, head)
+    wakes: List[Wake] = []
+    for row in row_list:
+        if not row.is_open or row.flag in PARKED_FLAGS:
+            continue
+        if max_lifetime_wakes > 0 and int(getattr(row, "lifetime_wakes", 0) or 0) >= max_lifetime_wakes:
             continue
         if not _addressable(row.debtor, bots):
             continue                       # CI, the admin, or nobody this swarm can wake
+        item_key = str(row.item or "").strip().lstrip("#").lower()
+        head = str(row.head or "").strip().lower()
+        if item_key and head:
+            repo = str(repo_of(row) if repo_of is not None else "").strip().lower()
+            best = newest_head.get((repo, item_key, row.kind))
+            if best is not None and not same_head(head, best[1]):
+                continue
         observed = str(row.observed or "").strip()
         woken = str(row.woken or "").strip()
         if row.kind == "self" and observed == woken:
@@ -205,8 +238,8 @@ def plan(rows: Iterable[Row], *, now: Optional[float] = None,
     return wakes
 
 
-def mark_woken(rows: Sequence[Row], wakes: Sequence[Wake], *, now: Optional[float] = None
-               ) -> List[Row]:
+def mark_woken(rows: Sequence[Row], wakes: Sequence[Wake], *, now: Optional[float] = None,
+               max_lifetime_wakes: int = MAX_LIFETIME_WAKES) -> List[Row]:
     """The rows a wake changed, ready to save: its ``woken`` value, count, and time.
 
     The transport saves what this returns, so a restart cannot wake the same bot about the
@@ -233,6 +266,10 @@ def mark_woken(rows: Sequence[Row], wakes: Sequence[Wake], *, now: Optional[floa
                 row.escalated = False
             row.woken = observed
             row.wakes = int(row.wakes) + 1
+            row.lifetime_wakes = int(getattr(row, "lifetime_wakes", 0) or 0) + 1
+            if (max_lifetime_wakes > 0 and row.lifetime_wakes >= max_lifetime_wakes
+                    and row.flag not in PARKED_FLAGS):
+                row.flag = "exhausted"
             row.woken_at = moment
         row.updated_at = moment
         if row.kind == "self" and not wake.escalated:

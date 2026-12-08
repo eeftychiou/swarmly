@@ -115,6 +115,10 @@ CONTROLS: Tuple[Control, ...] = (
     Control("bot.model", "Model", report=True),
     Control("bot.effort", "Effort", report=True),
     Control("bot.parallel", "Parallel turns", report=True),
+    Control("bot.adopt_max_age_hours", "Adopt max age", report=True),
+    Control("bot.unreachable_checks", "Unreachable checks", report=True),
+    Control("bot.max_age_days", "Owed max age", report=True),
+    Control("bot.max_lifetime_wakes", "Max lifetime wakes", report=True),
     # #451: the whole settings form as one press. Only the fields that changed are in the
     # value, so one Apply is one line -- and no second tap: setting a model or an effort
     # starts nothing, and the admin's complaint was that it took two presses.
@@ -173,7 +177,11 @@ def typed(action: str) -> str:
 #: takes effect -- see docs/telegram/COMMANDS.md.
 SETTING_ACTIONS: Tuple[Tuple[str, str], ...] = (("model", "bot.model"),
                                                 ("effort", "bot.effort"),
-                                                ("max_parallel_turns", "bot.parallel"))
+                                                ("max_parallel_turns", "bot.parallel"),
+                                                ("adopt_max_age_hours", "bot.adopt_max_age_hours"),
+                                                ("unreachable_checks", "bot.unreachable_checks"),
+                                                ("max_age_days", "bot.max_age_days"),
+                                                ("max_lifetime_wakes", "bot.max_lifetime_wakes"))
 
 SETTING_KEYS: Tuple[str, ...] = tuple(key for key, _ in SETTING_ACTIONS)
 
@@ -255,7 +263,10 @@ def peer_self_only(action: str, target: str, alias: str) -> str:
 #: ``/reasoning`` rules (its adapter's allowed list, its own per-topic scope). So the answer
 #: says *sent*, and the bot's card shows the new value only once its own beat reports it: a
 #: forward is not a setting, and a page that claimed otherwise would be guessing.
-REMOTE_PICKS: Tuple[str, ...] = ("bot.model", "bot.effort", "bot.parallel", "bot.settings")
+REMOTE_PICKS: Tuple[str, ...] = ("bot.model", "bot.effort", "bot.parallel",
+                                    "bot.adopt_max_age_hours", "bot.unreachable_checks",
+                                    "bot.max_age_days", "bot.max_lifetime_wakes",
+                                    "bot.settings")
 
 
 def remote_pick(action: str) -> bool:
@@ -313,6 +324,10 @@ MENU_COVERAGE: Tuple[Coverage, ...] = (
     Coverage("model", actions=("bot.model",)),
     Coverage("reasoning", actions=("bot.effort",)),
     Coverage("parallel", actions=("bot.parallel",)),
+    Coverage("adopt_max_age_hours", actions=("bot.adopt_max_age_hours",)),
+    Coverage("unreachable_checks", actions=("bot.unreachable_checks",)),
+    Coverage("max_age_days", actions=("bot.max_age_days",)),
+    Coverage("max_lifetime_wakes", actions=("bot.max_lifetime_wakes",)),
     Coverage("memory", actions=("bot.memory",)),
     Coverage("role", actions=("swarm.role",)),
     Coverage("stop", actions=("bot.stop_turn",)),
@@ -331,6 +346,14 @@ MENU_COVERAGE: Tuple[Coverage, ...] = (
         "topic's thread id -- the one identifier a record may not carry -- so a press made "
         "from it could not name the topic it would bind. It stays a command typed inside "
         "that topic.")),
+    Coverage("approve", why=(
+        "/approve names a pull request and exact commit SHA to authorise protected-path "
+        "changes; it stays a typed admin command in Telegram so every approval carries "
+        "the exact PR ref and head SHA the admin inspected.")),
+    Coverage("project", why=(
+        "/project add/bind/unbind act on the Telegram topic they are typed in (a dashboard "
+        "page never carries raw topic thread ids), and add/remove/import manage swarm-wide "
+        "project records in the state store.")),
 )
 
 _COVERAGE: Dict[str, Coverage] = {row.command: row for row in MENU_COVERAGE}
@@ -406,8 +429,10 @@ def keyboard(actions: Iterable[str]) -> List[List[Dict[str, str]]]:
 #: The controls that take a **picked value**: pressing one with no value offers the choices,
 #: pressing one with a value sets it after the second tap (#153). The list is short on purpose
 #: -- a control joins it when its choices can actually be read in code, with no model turn.
-PICKERS: Tuple[str, ...] = ("bot.model", "bot.effort", "bot.parallel", "swarm.role",
-                           "swarm.lease")
+PICKERS: Tuple[str, ...] = ("bot.model", "bot.effort", "bot.parallel",
+                           "bot.adopt_max_age_hours", "bot.unreachable_checks",
+                           "bot.max_age_days", "bot.max_lifetime_wakes",
+                           "swarm.role", "swarm.lease")
 
 
 def is_picker(action: str) -> bool:

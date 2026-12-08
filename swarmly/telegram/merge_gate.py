@@ -27,7 +27,14 @@ from __future__ import annotations
 import json
 import re
 import subprocess
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+try:
+    from . import governance as gov
+except ImportError:
+    import governance as gov
+
+_PR_URL_RE = re.compile(r"https?://[^/]+/([^/]+/[^/]+)/pull/(\d+)")
 
 _REVIEW_MERGE = re.compile(
     r"(?i)\b(?:verdict|review)\b\W{0,6}(?:\*\*)?\s*merge\b(?!\s+(?:it\s+)?(?:once|when|after))")
@@ -95,7 +102,63 @@ def _authored_by(view: Dict[str, Any], alias: str) -> bool:
     return bool(who) and who in _authors(view)
 
 
-def evaluate(view: Dict[str, Any], *, alias: str = "") -> List[str]:
+def _pr_files(view: Dict[str, Any]) -> List[str]:
+    files: List[str] = []
+    for item in view.get("files") or []:
+        if isinstance(item, str):
+            path = item.strip()
+        elif isinstance(item, dict):
+            path = str(item.get("path") or "").strip()
+        else:
+            path = ""
+        if path:
+            files.append(path)
+    return files
+
+
+def _pr_identity(
+    view: Dict[str, Any], pr_repo: str = "", pr_number: Optional[int] = None,
+) -> Tuple[str, Optional[int]]:
+    repo = str(pr_repo or "").strip()
+    number = pr_number
+    url = str(view.get("url") or "").strip()
+    match = _PR_URL_RE.match(url)
+    if match:
+        if not repo:
+            repo = match.group(1)
+        if number is None:
+            number = int(match.group(2))
+    if not repo:
+        base_repo = view.get("baseRepository")
+        if isinstance(base_repo, dict):
+            repo = str(base_repo.get("nameWithOwner") or "").strip()
+    if number is None and view.get("number") is not None:
+        try:
+            number = int(view["number"])
+        except (TypeError, ValueError):
+            pass
+    return repo, number
+
+
+def _repo_from_args(repo_args: Sequence[str]) -> str:
+    args = list(repo_args)
+    for idx, arg in enumerate(args):
+        if arg in ("-R", "--repo") and idx + 1 < len(args):
+            return str(args[idx + 1]).strip()
+        if arg.startswith("--repo="):
+            return arg.split("=", 1)[1].strip()
+    return ""
+
+
+def evaluate(
+    view: Dict[str, Any],
+    *,
+    alias: str = "",
+    approvals: Any = None,
+    protected_paths: Optional[Sequence[str]] = None,
+    pr_repo: str = "",
+    pr_number: Optional[int] = None,
+) -> List[str]:
     """What the PR still lacks on its head; empty when the gate is met.
 
     *alias* is the bot the guard speaks for (``SWARMLY_ALIAS``): it may not merge a PR it
@@ -138,6 +201,15 @@ def evaluate(view: Dict[str, Any], *, alias: str = "") -> List[str]:
         missing.append("a QA pass" + (" (the latest says fail)" if qa == "fail" else ""))
     if _authored_by(view, alias):
         missing.append(f"a coordinator other than the PR's author ({str(alias).strip()})")
+    hit = gov.matching_protected_paths(_pr_files(view), protected_paths)
+    if hit:
+        repo, num = _pr_identity(view, pr_repo=pr_repo, pr_number=pr_number)
+        if not gov.has_approval(approvals, head, pr_repo=repo, pr_number=num):
+            head_short = head[:7] if head else "unknown"
+            shown = ", ".join(hit[:5]) + (f" (+{len(hit) - 5} more)" if len(hit) > 5 else "")
+            missing.append(
+                f"admin approval for {head_short} (PR changes protected files: {shown})"
+            )
     if missing and unsigned:
         missing.append("(an unsigned verdict on this head was not counted: sign it `— <alias>`)")
     if missing and own:
@@ -194,7 +266,7 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str]) -> Optional[st
     try:
         done = subprocess.run(
             [real_gh, "pr", "view", *([number] if number else []), *target["repo_args"],
-             "--json", "headRefOid,statusCheckRollup,comments,commits"],
+             "--json", "headRefOid,statusCheckRollup,comments,commits,files,url,number"],
             capture_output=True, text=True, timeout=60, env=env)
         view = json.loads(done.stdout) if done.returncode == 0 else None
     except (OSError, subprocess.SubprocessError, ValueError):
@@ -204,7 +276,18 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str]) -> Optional[st
             return None            # gh reports an unreadable PR itself when the merge runs
         return ("the merge gate cannot tell which pull request this merges; "
                 "run `gh pr merge <number>`")
-    missing = evaluate(view, alias=str(env.get("SWARMLY_ALIAS") or ""))
+    approvals = gov.load_approvals(env.get("SWARMLY_APPROVALS_FILE"))
+    protected_paths = gov.parse_protected_paths_env(env.get("SWARMLY_PROTECTED_PATHS"))
+    repo_arg = _repo_from_args(target["repo_args"])
+    pr_num = int(number) if number and number.isdigit() else None
+    missing = evaluate(
+        view,
+        alias=str(env.get("SWARMLY_ALIAS") or ""),
+        approvals=approvals,
+        protected_paths=protected_paths,
+        pr_repo=repo_arg,
+        pr_number=pr_num,
+    )
     if not missing:
         return None
     head = str(view.get("headRefOid") or "")[:7]

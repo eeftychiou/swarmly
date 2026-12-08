@@ -11,6 +11,7 @@ This document describes the component relationships, data flow, and architectura
 - **Topic-to-Project Binding**:
   - Discussions in Telegram forum topics map directly to individual project repositories.
   - Topics are bound strictly by **numeric topic ID** (`int` for home channel or `chat_id/thread_id` for external groups), never by display name.
+  - Swarm-wide project records live in the state store under `project/<key>` (managed by admin `/project` commands) and merge with per-bot `workspace.root` (defaulting local checkouts to `<root>/<key>-<alias>` and cloning on first use under the guard) plus optional `projects.<key>.cwd` and `projects.<key>.worktrees` overrides. Changes apply on the next heartbeat by rebuilding `ProjectRouter`.
 - **Workspace Isolation**:
   - Each bound project has a dedicated working directory (`cwd`).
   - When `worktrees: true` is enabled, topics create isolated git worktrees (`.swarmly-worktrees/topic-<thread_id>`) to avoid race conditions and cross-topic workspace pollution.
@@ -28,6 +29,9 @@ This document describes the component relationships, data flow, and architectura
   - Durable round state writes require coordinator authority and term fencing (`Authority(alias, source="lease", term)`), preventing split-brain updates and stale overwrites.
 - **Human-in-the-Loop & Override**:
   - A human operator has visibility and control over all agent turns and can intervene in Telegram at any time.
+- **Protected-Path Governance Gate**:
+  - `governance.protected_paths` (config-only, defaulting to `swarmly/telegram/roles/**`, `AGENTS.md`, `docs/ROLES.md`, `CONTRIBUTING.md`, `SECURITY.md`, `.github/**`) gates PR merges (`merge_gate`) and pushes to `main`/`master` (`push_checks`) on an explicit admin `/approve owner/repo#N <head-sha>`.
+  - Approvals are recorded under `governance/approvals` in the shared state store (writable by any bot seeing the admin's command) and mirrored to `<state.dir>/approvals.json` for `guard.py`.
 - **Runtime-Settable Settings (admin directive, 2026-11-01)**:
   - Operational settings such as `limits.max_parallel_turns`, timeouts, model, effort and role can be changed per bot at runtime, from the dashboard and from `/` commands, without editing `config.yaml` or restarting. `config.yaml` is the default, and an override is persisted in `.agents/state/`, shown in `/status` and on the dashboard, admin-only, written as a `CONTROL` line, and validated like `check`. Secrets and identity stay config-only. See [AGENTS.md §6](AGENTS.md#6-settings-are-changed-live-per-bot-admin-directive-2026-11-01).
 - **Status Snapshots, Pulse & Usage Accounting (#166)**:
@@ -138,10 +142,13 @@ agent:
   alias: Antigravity
   home_channel_id: -1001234567890
 
+workspace:
+  root: ~/swarm
+
 projects:
   webapp:
     repo: example-org/webapp
-    cwd: ~/projects/webapp
+    cwd: ~/projects/webapp         # optional override (default: <workspace.root>/webapp-<alias>)
     topics: [12, 15]
     worktrees: true
   shop:

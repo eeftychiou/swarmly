@@ -427,9 +427,12 @@ class TestLeaseSuccession(unittest.IsolatedAsyncioTestCase):
             agent={"alias": alias, "role": role},
             bus={"transport": "folder", "folder": str(root), "repo": str(root)},
             limits={"takeover_minutes": 10.0, "lease_renew_seconds": 60.0},
+            projects={"p": {"repo": "owner/repo", "cwd": str(root)}},
         )
         config.peer_roles = peer_roles
-        return make_channel(config, clock=lambda: clock_state["t"])
+        ch = make_channel(config, clock=lambda: clock_state["t"])
+        ch.owed_item_reader = lambda _repo, _label: "open"
+        return ch
 
     async def test_renewal_moves_the_expiry(self):
         with TemporaryDirectory() as tmp:
@@ -1634,6 +1637,9 @@ class TestConfiguredCoordinatorTakesItsRoleBack(TestSuccessionOnExpiry):
             role="coordinator", alias="Claude",
             peers={"Codex": {"username": "codex_bot", "role": "reviewer"}},
             settle=0.0)
+        from swarmly.telegram.config import ProjectSettings
+        channel.config.projects = {"p": ProjectSettings(key="p", repo="owner/repo", cwd=str(bus), topics=[])}
+        channel.owed_item_reader = lambda _repo, _label: "open"
         channel.config.limits.coordinator_reclaim_idle_seconds = 180.0
         now = channel._clock()
         # Codex took over term 1 with an hour-long live lease
@@ -1680,6 +1686,9 @@ class TestConfiguredCoordinatorTakesItsRoleBack(TestSuccessionOnExpiry):
             role="coordinator", alias="Claude",
             peers={"Codex": {"username": "codex_bot", "role": "reviewer"}},
             settle=0.0)
+        from swarmly.telegram.config import ProjectSettings
+        channel.config.projects = {"p": ProjectSettings(key="p", repo="owner/repo", cwd=str(bus), topics=[])}
+        channel.owed_item_reader = lambda _repo, _label: "open"
         channel.config.limits.coordinator_reclaim_idle_seconds = 180.0
         now = channel._clock()
         holder = ls.LeaseStore("Codex", transport=channel.lease_store().transport, root=bus,
@@ -1706,6 +1715,9 @@ class TestConfiguredCoordinatorTakesItsRoleBack(TestSuccessionOnExpiry):
             role="coordinator", alias="Claude",
             peers={"Codex": {"username": "codex_bot", "role": "reviewer"}},
             settle=0.0)
+        from swarmly.telegram.config import ProjectSettings
+        channel.config.projects = {"p": ProjectSettings(key="p", repo="owner/repo", cwd=str(bus), topics=[])}
+        channel.owed_item_reader = lambda _repo, _label: "open"
         channel.config.limits.coordinator_reclaim_idle_seconds = 180.0
         now = channel._clock()
         holder = ls.LeaseStore("Codex", transport=channel.lease_store().transport, root=bus,

@@ -69,6 +69,10 @@ Any member may use these.
 | `/model@bot` (admin to set) | Show the model this bot runs in this topic; `/model@bot <name>` switches it from the next turn (`default` goes back). |
 | `/reasoning@bot` (admin to set) | The same for reasoning effort (`low` … `max`, `default`). `/effort@bot` is the same command. |
 | `/parallel@bot` (admin to set) | Show max parallel turns (`config` or `runtime pick`); `/parallel@bot <n>` switches it live (`default` returns to config.yaml). |
+| `/adopt_max_age_hours@bot` (admin to set) | Show or set `owed.adopt_max_age_hours` (max row age in hours at failover; `default` returns to config.yaml). |
+| `/unreachable_checks@bot` (admin to set) | Show or set `owed.unreachable_checks` (consecutive 404 or unresolved checks before parking; `default` returns to config.yaml). |
+| `/max_age_days@bot` (admin to set) | Show or set `owed.max_age_days` (days before an unchanged open owed row expires; `default` returns to config.yaml). |
+| `/max_lifetime_wakes@bot` (admin to set) | Show or set `owed.max_lifetime_wakes` (hard wake cap per owed row; `default` returns to config.yaml). |
 | `/role@bot` | Show a bot's role and the team's. The admin sets one with `/role@bot <role>` (or `/role @bot <role>`); every bot applies it, and the bot named (or, for `/role @bot`, the coordinator) confirms it. `/role @bot coordinator` names a new coordinator, which announces itself, and the old one becomes a developer. |
 | `/rotate@bot` (admin) | Retires this topic's CLI session now: the old one writes its handover, and the next turn starts a **new** session from the rulebook, the registry's facts and that handover — the retired id is never resumed, and `/topics` shows the new one. Answered by the transport, no model turn. |
 
@@ -94,6 +98,8 @@ same things with lines in its replies: `LINK: …`, `ASSIGN: @bot <ref|L1> as <r
 | `/remove @bot` | yes | Removes a bot from the swarm until you `/admit` it again. A bot listed under `peers:` in a config stays. |
 | `/sync` | yes | Every bot re-introduces itself, so their peer lists match again. |
 | `/bus <location>` | yes | Sets the bus of a bot that has none yet; `/bus@bot <location>` moves that bot to another bus. Bots set up by hand keep their configured bus. |
+| `/project list` (`add <key> <owner/repo> [here]`, `bind <key>`, `unbind <key>`, `disable <key>`, `enable <key>`, `remove <key>`, `import`) | yes | Manage swarm-wide projects in the state store (`project/<key>`). Local checkouts default to `<workspace.root>/<key>-<alias>` and clone on first use; disabling stops routing, WAIT repos, GitHub polling, and owed wakes on the next heartbeat. |
+| `/approve owner/repo#N <head-sha>` | yes | Approves a PR head that changes files matching `governance.protected_paths` (`list` shows approvals, `revoke owner/repo#N` removes one). Recorded in `governance/approvals` and mirrored to `<state.dir>/approvals.json`. |
 | `/cleanup` | yes | Deletes every finished topic at once and lists what it deleted and what it kept. Finished means: not Swarm pulse or a `limits.cleanup_keep` topic, no open work (an open registry work item, an open owed row, a turn running) and no activity in the last hour. The coordinator answers a bare `/cleanup`. Also `preview` (deletes nothing), `topic <id>`, `general` (General messages under 48h). |
 | `/memory@bot` (`clear`) | yes | Shows (or empties) the bot's `memory.md` of lessons. |
 | `/cli@bot <command>` | yes | Runs a native CLI command with no model turn: e.g. `/cli@bot --version`, `/cli@bot /cost`, `/cli@bot /context`. Commands that change something need `/cli!@bot`. |
@@ -117,6 +123,7 @@ coordinator has the dashboard: pressing the button is quieter.
 | Restart | Restarts the coordinator now; a turn it cuts off is replayed when it starts again. The `swarmly --cli` launcher starts it again; `swarmly-telegram run` just exits. |
 | Stop | Stops the bot for good, after a second tap: it yields the coordinator lease (so a peer takes over at once, not after `limits.takeover_minutes`), posts its OFFLINE line, and exits **0**. A pause is not this — a paused bot stays online and keeps the lease. Starting it again is the admin's job on the host: a unit with `Restart=always` brings it back after `RestartSec`, one with `Restart=on-failure` leaves it down ([`SETUP-ADMIN.md`](SETUP-ADMIN.md#stopping-a-bot-from-the-dashboard)). Its card then goes DOWN, because the bot's pulse has stopped. |
 | Model, Effort, Parallel turns | Picks the coordinator's model, effort or max parallel turns, for the dashboard's own topic only. A parallel value is refused in `/parallel`'s own words when this bot's adapter, its pinned conversation or its `cwd` cannot carry it, and lowering below the turns running now lets those finish. |
+| Adopt max age, Unreachable checks, Owed max age, Max lifetime wakes | Sets `owed.adopt_max_age_hours`, `owed.unreachable_checks`, `owed.max_age_days` or `owed.max_lifetime_wakes` live (`default` goes back to `config.yaml`). |
 | Apply | The live page's one settings form (#451): a dropdown per setting, prefilled with what the card's bot runs now, and one **Apply** for all of them. Only the fields you changed are sent, so one Apply is one `CONTROL` line and no second tap. Not on the chat keyboard, because a keypad cannot carry a form. |
 | CLI | Lists the `/cli` commands the coordinator may run; it runs nothing. |
 | Memory | `clear`: empties the coordinator's own `memory.md`, after a second tap. It is that bot's own file, so a press aimed at another bot's card is refused. |

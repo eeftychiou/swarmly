@@ -79,13 +79,12 @@ class TestAMergedPrClosesItsRows(unittest.TestCase):
         run(channel.owed_settle_from_github(now=NOW))
         self.assertEqual(channel.owed_guard_tick(now=NOW + 7 * 86400), [])
 
-    def test_a_close_never_closes_a_merge_and_unknown_closes_nothing(self):
-        # A closed PR can be reopened, and a row closed here stays closed: only a merge settles
-        # the merge itself.
+    def test_a_closed_pr_closes_its_merge_and_unknown_closes_nothing(self):
         channel, store = channel_with([merge("#260"), merge("#261"), progress("#262")],
                                       {"#260": "closed", "#261": None, "#262": "open"})
-        self.assertEqual(run(channel.owed_settle_from_github(now=NOW)), [])
-        self.assertEqual(len(open_ids(store)), 3)
+        done = run(channel.owed_settle_from_github(now=NOW))
+        self.assertEqual(len(done), 1, done)
+        self.assertEqual(open_ids(store), sorted([merge("#261").id, progress("#262").id]))
 
     def test_a_row_under_an_issue_asks_about_the_pr_that_carries_it(self):
         channel, store = channel_with([merge("#227")], {"#227": "closed", "#230": "merged"})
@@ -106,17 +105,18 @@ class TestAMergedPrClosesItsRows(unittest.TestCase):
 class TestAClosedItemClosesItsProgressAndVerdict(unittest.TestCase):
     """#276, folded in: nobody owes progress or a verdict on an issue or PR that was closed."""
 
-    def test_a_closed_issue_closes_its_progress_and_verdict_rows_only(self):
+    def test_a_closed_item_closes_its_progress_verdict_and_merge_rows(self):
         verdict = ow.Row(kind="verdict", item="#167", head="34a288f", debtor="Antigravity",
                          owes="a review verdict", created_at=NOW - 86400,
                          updated_at=NOW - 86400)
         channel, store = channel_with([progress("#167"), verdict, merge("#167")],
                                       {"#167": "closed"})
         done = run(channel.owed_settle_from_github(now=NOW))
-        self.assertEqual(len(done), 2, done)
-        self.assertEqual(open_ids(store), [merge("#167").id])
+        self.assertEqual(len(done), 3, done)
+        self.assertEqual(open_ids(store), [])
         closed = {row.id: row for row in store.load() if not row.is_open}
         self.assertEqual(closed[progress("#167").id].closed_by, "#167 closed on GitHub")
+        self.assertEqual(closed[merge("#167").id].closed_by, "#167 closed on GitHub")
 
     def test_a_closed_pr_that_carried_an_issue_closes_none_of_the_issues_rows(self):
         # The issue's work may go on in another PR.
@@ -169,10 +169,10 @@ class TestTheSweepCountsAMergedPrDone(unittest.TestCase):
 
     def test_two_rounds_that_disagree_on_the_pr_name_none(self):
         channel, store = channel_with([merge("#227", debtor="Claudebot")],
-                                      {"#227": "closed", "#230": "merged", "#240": "open"})
+                                      {"#227": "open", "#230": "merged", "#240": "open"})
         channel.owed_roles = lambda: {"coordinator": "Claudebot", "developer": "Codex"}
         old = {"227": {"pr": 230, "head": "474778a", "owner": "Codex", "ci": "pending"}}
-        new = {"227": {"pr": 240, "head": "5b90b50", "owner": "Codex", "ci": "pending"}}
+        new = {"227": {"pr": 240, "head": "474778a", "owner": "Codex", "ci": "pending"}}
         channel.round_store = lambda: FakeRounds({"repo#1": round_state(old),
                                                   "repo#2": round_state(new)})
         channel.owed_sweep(now=NOW)

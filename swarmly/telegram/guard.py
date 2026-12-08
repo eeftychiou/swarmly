@@ -22,6 +22,7 @@ guard.py``) and stay fast.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -269,10 +270,14 @@ def _pre_push(args: Sequence[str]) -> int:
         # agent's branch, and a coordinator pushes merges only.
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         try:
+            from governance import load_approvals, parse_protected_paths_env
             from push_checks import check as push_check, default_git
+            approvals = load_approvals(os.environ.get("SWARMLY_APPROVALS_FILE"))
+            protected = parse_protected_paths_env(os.environ.get("SWARMLY_PROTECTED_PATHS"))
             found = push_check(lines, os.environ.get("SWARMLY_ROLE", ""),
                                os.environ.get("GIT_AUTHOR_NAME", ""),
-                               default_git(os.environ.get("SWARMLY_REAL_GIT") or "git"))
+                               default_git(os.environ.get("SWARMLY_REAL_GIT") or "git"),
+                               approvals=approvals, protected_paths=protected)
         except Exception:                              # noqa: BLE001 - a partial install
             found = None                               # must not block every push
             print("swarmly guard: the push checks could not run", file=sys.stderr)
@@ -428,7 +433,8 @@ def _gh_wrapper_cmd(run: str, alias: str, term: int) -> str:
 
 
 def prepare(folder: Path, role: str, env: Dict[str, str], *, alias: str = "",
-            term: int = 0, drift: str = "") -> Dict[str, str]:
+            term: int = 0, drift: str = "", approvals: str = "",
+            protected_paths: Optional[Sequence[str]] = None) -> Dict[str, str]:
     """Write the gh wrapper and the git hooks into ``folder`` and return ``env`` with them in
     force, or ``env`` unchanged when they cannot be written.
 
@@ -472,6 +478,12 @@ def prepare(folder: Path, role: str, env: Dict[str, str], *, alias: str = "",
     out["SWARMLY_ROLE"] = role
     if drift:
         out["SWARMLY_DRIFT_FILE"] = drift
+    if approvals:
+        out["SWARMLY_APPROVALS_FILE"] = approvals
+    elif "SWARMLY_APPROVALS_FILE" not in out:
+        out["SWARMLY_APPROVALS_FILE"] = str(folder.parent / "approvals.json")
+    if protected_paths is not None:
+        out["SWARMLY_PROTECTED_PATHS"] = json.dumps(list(protected_paths))
     # #228: who the guard speaks for, so a merge it runs can say so on the PR. Written even
     # when empty: an empty alias is what keeps an unguarded merge from being attributed.
     # #232: and written into the wrapper too (`_gh_wrapper`), because this half is only the

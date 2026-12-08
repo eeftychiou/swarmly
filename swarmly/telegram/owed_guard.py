@@ -265,7 +265,7 @@ def stalls(rows: Iterable[Row], *, now: Optional[float] = None, minutes: float,
              for alias, why in (unable or {}).items() if str(alias or "").strip()}
     out: List[Stall] = []
     for row in sorted(rows, key=lambda item: item.id):
-        if not row.is_open:
+        if not row.is_open or row.flag:
             continue
         rung = int(row.stalls or 0)
         if rung >= len(STALL_STEPS):

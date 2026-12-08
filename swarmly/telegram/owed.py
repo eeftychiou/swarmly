@@ -172,6 +172,8 @@ class Row:
     #: the row carries what it already told someone, and how often it has.
     woken: str = ""
     wakes: int = 0
+    #: Total wakes across the row's entire lifetime: never reset by adoption or news.
+    lifetime_wakes: int = 0
     #: When the last wake went out, so a wake that nobody acted on can be told from one whose
     #: turn is still running (#163 review: an ignored wake never escalated).
     woken_at: float = 0.0
@@ -211,6 +213,7 @@ class Row:
             raise OwedError(f"a {self.kind} row must name the head it is bound to")
         self.woken = str(self.woken or "").strip()
         self.wakes = int(self.wakes or 0)
+        self.lifetime_wakes = int(self.lifetime_wakes or 0)
         try:
             self.woken_at = float(self.woken_at or 0.0)
         except (TypeError, ValueError) as exc:
@@ -285,6 +288,7 @@ class Row:
             "opened_by": self.opened_by, "observed": self.observed, "head": self.head,
             "topic": self.topic, "key_extra": self.key_extra, "flag": self.flag,
             "woken": self.woken, "wakes": int(self.wakes),
+            "lifetime_wakes": int(self.lifetime_wakes),
             "woken_at": float(self.woken_at), "escalated": bool(self.escalated),
             "stalls": int(self.stalls),
             "deadline": self.deadline, "state": self.state,
@@ -310,6 +314,7 @@ class Row:
             topic=str(data.get("topic") or ""), key_extra=str(data.get("key_extra") or ""),
             flag=str(data.get("flag") or ""),
             woken=str(data.get("woken") or ""), wakes=int(data.get("wakes") or 0),
+            lifetime_wakes=int(data.get("lifetime_wakes") or 0),
             woken_at=data.get("woken_at") or 0.0,
             escalated=bool(data.get("escalated")), stalls=int(data.get("stalls") or 0),
             deadline=data.get("deadline") or 0.0,
@@ -521,6 +526,18 @@ class Fact:
             raise OwedError(f"unknown fact {self.kind!r}")
 
 
+def _same_head(one: object, two: object) -> bool:
+    left = str(one or "").strip().lower()
+    right = str(two or "").strip().lower()
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    if len(left) >= 7 and right.startswith(left):
+        return True
+    return len(right) >= 7 and left.startswith(right)
+
+
 def closes(row: Row, fact: Fact) -> Optional[str]:
     """The reason *fact* closes *row*, or ``None`` when it does not answer it."""
     if not row.is_open:
@@ -550,11 +567,14 @@ def closes(row: Row, fact: Fact) -> Optional[str]:
         # A new head answers the debts bound to the head it *replaced* -- and only those. The
         # new head opens new rows and closes none of them: a fix row for this head is still
         # owed while the head is this one (#175 review: the sweep's own head fact closed the
-        # fix-first row it had just opened).
-        if not (same_item and head and row.head and row.head != head):
+        # fix-first row it had just opened). Superseded merge and ci rows also close so old
+        # heads do not linger beside the new one.
+        if not (same_item and head and row.head and not _same_head(row.head, head)):
             return None
         if row.kind in ("verdict", "fix"):
             return f"new head {head}"
+        if row.kind in ("merge", "ci"):
+            return f"superseded by {head}"
         return None
     if fact.kind == "verdict":
         if not same_item or row.kind != "verdict" or not head:
@@ -585,7 +605,7 @@ def closes(row: Row, fact: Fact) -> Optional[str]:
             return "the admin answered"
         return None
     if fact.kind == "close":
-        if same_item and row.kind in ("progress", "verdict", "handoff"):
+        if same_item and row.kind in ("progress", "verdict", "handoff", "merge", "ci", "fix"):
             return f"{item} closed"
         return None
     here = (item or "").lower()
@@ -618,6 +638,24 @@ def settle(rows: Sequence[Row], fact: Fact, *, now: Optional[float] = None) -> L
             continue
         row.state, row.closed_by, row.updated_at = CLOSED, reason, moment
         closed.append(row)
+    return closed
+
+
+def expire(rows: Sequence[Row], *, now: Optional[float] = None,
+           max_age_days: float = 7.0) -> List[Row]:
+    """Close open rows whose ``updated_at`` is older than *max_age_days*."""
+    if max_age_days <= 0:
+        return []
+    moment = time.time() if now is None else float(now)
+    cutoff = float(max_age_days) * 86400.0
+    closed: List[Row] = []
+    for row in rows:
+        if not row.is_open:
+            continue
+        stamp = float(row.updated_at or row.created_at or 0.0)
+        if stamp and moment - stamp > cutoff:
+            row.state, row.closed_by, row.updated_at = CLOSED, "expired", moment
+            closed.append(row)
     return closed
 
 

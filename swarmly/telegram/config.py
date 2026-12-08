@@ -44,6 +44,7 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
+from swarmly.telegram.governance import DEFAULT_PROTECTED_PATHS
 from swarmly.telegram.sandbox import UNSANDBOXABLE_TYPES, SandboxSettings
 from swarmly.telegram.sandbox import parse_settings as parse_sandbox
 
@@ -196,8 +197,9 @@ def _parse_float(where: str, value: Any, default: float) -> float:
 #: ignored without a word. ``peers`` maps free-form aliases and ``limits`` is checked
 #: against :class:`ChannelLimits`.
 KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
-    "": ("agent", "peers", "adapter", "limits", "fallback", "bus", "projects", "github",
-         "control", "web", "public_redactions", "swarm", "state", "security", "sandbox"),
+    "": ("agent", "peers", "adapter", "limits", "fallback", "bus", "projects", "workspace",
+         "github", "control", "web", "public_redactions", "swarm", "state", "security",
+         "sandbox", "owed", "governance"),
     "agent": ("name", "alias", "bot_token", "bot_token_env", "home_channel_id",
               "admin_user_id", "maintainer_username", "allowed_users", "git_name",
               "git_email", "role"),
@@ -209,7 +211,10 @@ KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
             "folder", "gdrive", "swarm", "swarm_agent", "allow_unsigned", "senders",
             "mirror_handoffs"),
     "fallback": ("gitbus_root", "gitbus_ref", "gitbus_poll_minutes"),
-    "projects": ("repo", "cwd", "topics", "worktrees", "reply_chars"),
+    "projects": ("repo", "cwd", "topics", "worktrees", "reply_chars", "enabled"),
+    "workspace": ("root",),
+    "owed": ("adopt_max_age_hours", "unreachable_checks", "max_age_days", "max_lifetime_wakes"),
+    "governance": ("protected_paths",),
     "security": ("honeytokens", "honeytokens_file"),
     "sandbox": ("backend", "image", "home", "mounts", "env", "docker", "network", "memory",
                 "cpus", "pids_limit", "ports", "user"),
@@ -243,8 +248,8 @@ def unknown_keys(data: Dict[str, Any]) -> List[str]:
             found.append(f"{where}: unknown key, ignored{hint}")
 
     report("", data, KNOWN_KEYS[""])
-    for section in ("agent", "adapter", "bus", "fallback", "github", "swarm", "security",
-                    "sandbox"):
+    for section in ("agent", "adapter", "bus", "fallback", "workspace", "github", "swarm",
+                    "security", "sandbox", "owed", "governance"):
         raw = data.get(section)
         if isinstance(raw, dict):
             report(section, raw, KNOWN_KEYS[section])
@@ -1048,6 +1053,21 @@ class BusSettings:
 
 
 @dataclass
+class WorkspaceSettings:
+    """Per-bot local workspace defaults for swarm-managed projects."""
+
+    root: Optional[str] = None
+
+
+def default_project_cwd(root: Optional[str], key: str, alias: str) -> str:
+    """Default local checkout path for project *key* on this bot: ``<root>/<key>-<alias>``."""
+    if not root:
+        return ""
+    slug = re.sub(r"[^a-z0-9_.-]+", "-", str(alias or "").strip().lower()).strip("-._") or "agent"
+    return str(Path(root).expanduser() / f"{key}-{slug}")
+
+
+@dataclass
 class ProjectSettings:
     key: str
     repo: str                       # "owner/name"
@@ -1057,6 +1077,60 @@ class ProjectSettings:
     #: Issue #31: this project's topics get this reply budget instead of ``limits.reply_chars``.
     #: None (the default) keeps the global one, so a config without it behaves as before.
     reply_chars: Optional[int] = None
+    enabled: bool = True
+    _worktrees_explicit: Optional[bool] = field(default=None, repr=False, compare=False)
+
+
+OWED_SETTING_KEYS: Tuple[str, ...] = (
+    "adopt_max_age_hours", "unreachable_checks", "max_age_days", "max_lifetime_wakes",
+)
+
+
+def owed_setting_problem(key: str, value: Any) -> Optional[str]:
+    """Why *value* cannot be used as ``owed.<key>``, or None when it is valid."""
+    if key not in OWED_SETTING_KEYS:
+        return f"unknown owed setting {key!r}"
+    if isinstance(value, bool):
+        kind = "a whole number" if key in ("unreachable_checks", "max_lifetime_wakes") else "a number"
+        return f"owed.{key} must be {kind} (got {value!r})"
+    if key in ("unreachable_checks", "max_lifetime_wakes"):
+        try:
+            text = str(value).strip()
+            if not text or (isinstance(value, float) and not value.is_integer()):
+                raise ValueError(key)
+            val = int(value) if isinstance(value, int) else int(text)
+        except (TypeError, ValueError):
+            return f"owed.{key} must be a whole number (got {value!r})"
+        if val < 1:
+            return f"owed.{key} must be at least 1 (got {val!r})"
+        return None
+    try:
+        val_f = float(value)
+    except (TypeError, ValueError):
+        return f"owed.{key} must be a number (got {value!r})"
+    if not math.isfinite(val_f) or val_f < 0:
+        return f"owed.{key} must be a non-negative number (got {value!r})"
+    return None
+
+
+@dataclass
+class OwedSettings:
+    """Bounds on owed-row adoption, unreachable parking, expiry, and lifetime wakes."""
+
+    adopt_max_age_hours: float = 24.0
+    unreachable_checks: int = 3
+    max_age_days: float = 7.0
+    max_lifetime_wakes: int = 3
+
+    def __post_init__(self) -> None:
+        for key in OWED_SETTING_KEYS:
+            problem = owed_setting_problem(key, getattr(self, key))
+            if problem:
+                raise ConfigError(problem)
+        self.adopt_max_age_hours = float(self.adopt_max_age_hours)
+        self.unreachable_checks = int(self.unreachable_checks)
+        self.max_age_days = float(self.max_age_days)
+        self.max_lifetime_wakes = int(self.max_lifetime_wakes)
 
 
 @dataclass
@@ -1162,6 +1236,16 @@ class SecuritySettings:
 
 
 @dataclass
+class GovernanceSettings:
+    """Paths requiring explicit admin ``/approve`` on a PR or push to main/master.
+
+    Config-only (AGENTS.md §6): bots cannot widen or clear it from a chat.
+    """
+
+    protected_paths: List[str] = field(default_factory=lambda: list(DEFAULT_PROTECTED_PATHS))
+
+
+@dataclass
 class AgentConfig:
     """The whole per-agent configuration."""
 
@@ -1173,6 +1257,7 @@ class AgentConfig:
     fallback: FallbackSettings = field(default_factory=FallbackSettings)
     bus: BusSettings = field(default_factory=BusSettings)
     projects: Dict[str, ProjectSettings] = field(default_factory=dict)
+    workspace: WorkspaceSettings = field(default_factory=WorkspaceSettings)
     github: Optional[GitHubSettings] = None
     #: Issue #117: the pinned dashboard's home, when the operator wants one.
     control: Optional[ControlSettings] = None
@@ -1185,6 +1270,9 @@ class AgentConfig:
     #: Run the agent's CLI in a container (``sandbox.backend: docker``; off by default).
     #: Config-only, like ``security``: a boundary a chat could switch off is no boundary.
     sandbox: SandboxSettings = field(default_factory=SandboxSettings)
+    owed: OwedSettings = field(default_factory=OwedSettings)
+    #: Paths whose edits require admin approval before merging or pushing to main/master.
+    governance: GovernanceSettings = field(default_factory=GovernanceSettings)
     #: Issue #22: literal -> replacement, applied to everything that leaves the host (bus
     #: payloads and GitHub-facing text). Empty by default: nothing is redacted until the
     #: operator names what is sensitive on this machine.
@@ -1449,7 +1537,12 @@ class AgentConfig:
                 repo = str(pval.get("repo") or "").strip()
                 cwd_raw = pval.get("cwd")
                 cwd = str(cwd_raw).strip() if cwd_raw is not None else ""
-                worktrees = _parse_bool(f"projects.{pkey}.worktrees", pval.get("worktrees", False))
+                worktrees_explicit = (
+                    _parse_bool(f"projects.{pkey}.worktrees", pval["worktrees"])
+                    if "worktrees" in pval and pval["worktrees"] is not None else None
+                )
+                worktrees = bool(worktrees_explicit) if worktrees_explicit is not None else False
+                enabled = _parse_bool(f"projects.{pkey}.enabled", pval.get("enabled", True))
                 reply_chars = None
                 if pval.get("reply_chars") is not None and pval.get("reply_chars") != "":
                     reply_chars = _parse_int(f"projects.{pkey}.reply_chars",
@@ -1491,7 +1584,20 @@ class AgentConfig:
                     topics=parsed_topics,  # type: ignore[arg-type]
                     worktrees=bool(worktrees),
                     reply_chars=reply_chars,
+                    enabled=bool(enabled),
+                    _worktrees_explicit=worktrees_explicit,
                 )
+
+        workspace_raw = data.get("workspace")
+        workspace = WorkspaceSettings()
+        if isinstance(workspace_raw, dict):
+            root_val = workspace_raw.get("root")
+            if root_val is not None and not isinstance(root_val, str):
+                raise ConfigError("workspace.root must be a string path")
+            root_str = str(root_val).strip() if root_val is not None else ""
+            workspace = WorkspaceSettings(root=root_str or None)
+        elif workspace_raw is not None:
+            raise ConfigError("'workspace' must be a mapping")
 
         github_raw = data.get("github")
         github: Optional[GitHubSettings] = None
@@ -1621,7 +1727,8 @@ class AgentConfig:
         try:
             sandbox = parse_sandbox(
                 data.get("sandbox"),
-                roots=[adapter.cwd, *(p.cwd for p in projects_dict.values())])
+                roots=[adapter.cwd, *(p.cwd for p in projects_dict.values()),
+                       *([workspace.root] if workspace.root else [])])
         except ValueError as exc:
             raise ConfigError(str(exc)) from None
         if sandbox.enabled and adapter.type in UNSANDBOXABLE_TYPES:
@@ -1629,6 +1736,40 @@ class AgentConfig:
                 f"sandbox.backend: docker cannot run adapter.type {adapter.type}: it drives a "
                 "desktop app's live session, not a CLI; use "
                 f"{adapter.type.replace('_thread', '')} instead")
+
+        owed_raw = data.get("owed")
+        owed_coerced: Dict[str, Any] = {}
+        if owed_raw is not None:
+            if not isinstance(owed_raw, dict):
+                raise ConfigError("'owed' must be a mapping")
+            _owed_defaults = OwedSettings()
+            for key in OWED_SETTING_KEYS:
+                if key not in owed_raw:
+                    continue
+                val = owed_raw[key]
+                problem = owed_setting_problem(key, val)
+                if problem:
+                    raise ConfigError(problem)
+                default = getattr(_owed_defaults, key)
+                owed_coerced[key] = int(val) if isinstance(default, int) else float(val)
+        owed = OwedSettings(**owed_coerced)
+
+        governance_raw = data.get("governance")
+        governance = GovernanceSettings()
+        if isinstance(governance_raw, dict):
+            if "protected_paths" in governance_raw and governance_raw["protected_paths"] is not None:
+                raw_paths = governance_raw["protected_paths"]
+                if not isinstance(raw_paths, list) or not all(
+                    isinstance(p, str) and p.strip() for p in raw_paths
+                ):
+                    raise ConfigError(
+                        "governance.protected_paths must be a list of path patterns"
+                    )
+                governance = GovernanceSettings(
+                    protected_paths=[p.strip() for p in raw_paths]
+                )
+        elif governance_raw is not None:
+            raise ConfigError("'governance' must be a mapping")
 
         unknown = unknown_keys(data)
         # Review P1-8: only numeric user ids authorise a person.
@@ -1640,8 +1781,9 @@ class AgentConfig:
         swarm_raw = data.get("swarm") or {}
         swarm = dict(swarm_raw) if isinstance(swarm_raw, dict) else {}
         return cls(identity=identity, peers=peers, peer_roles=peer_roles, adapter=adapter, limits=limits,
-                   fallback=fallback, bus=bus, projects=projects_dict, github=github,
-                   control=control, web=web, state=state, security=security, sandbox=sandbox,
+                   fallback=fallback, bus=bus, projects=projects_dict, workspace=workspace,
+                   github=github, control=control, web=web, state=state, security=security,
+                   sandbox=sandbox, owed=owed, governance=governance,
                    public_redactions=public_redactions, swarm=swarm, source_path=source_path,
                    _bus_poll_minutes_explicit=bool(bus_poll_explicit),
                    unknown_keys=unknown)
@@ -1743,6 +1885,11 @@ class AgentConfig:
         elif self.bus.transport == "gdrive" and not (self.bus.gdrive or {}).get("folder_id"):
             problems.append("bus.gdrive.folder_id is required when bus.transport is 'gdrive'")
 
+        if self.workspace.root:
+            w_root = Path(self.workspace.root).expanduser()
+            if w_root.exists() and not w_root.is_dir():
+                problems.append(f"workspace.root is not a directory: {self.workspace.root}")
+
         _REPO_RE = re.compile(r"^[\w.-]+/[\w.-]+$")
         seen_topics: Dict[Tuple[Optional[int], int], str] = {}
         for pkey, proj in self.projects.items():
@@ -1755,7 +1902,8 @@ class AgentConfig:
             elif not _REPO_RE.fullmatch(proj.repo):
                 problems.append(f"projects.{pkey}.repo must match 'owner/name' (got {proj.repo!r})")
             if not proj.cwd:
-                problems.append(f"projects.{pkey}.cwd is required")
+                if not self.workspace.root:
+                    problems.append(f"projects.{pkey}.cwd is required")
             else:
                 p_cwd = Path(proj.cwd).expanduser()
                 if not p_cwd.exists():

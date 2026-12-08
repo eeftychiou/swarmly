@@ -583,6 +583,8 @@ class AgentAdapter(ABC):
         self.role_name: str = ""                    # agent.role, for the role guard
         self.acting_coordinator: bool = False       # holds the lease: guarded as coordinator
         self.drift_path: str = ""                   # the drift ledger the guard reports to
+        self.approvals_path: str = ""               # <state.dir>/approvals.json for the guard
+        self.protected_paths: Optional[List[str]] = None  # governance.protected_paths
         self.lease_term: int = 0                    # the term that lease is at (#228)
         self.guard_dir: Optional[Path] = None       # where guard.py's wrappers go
         # security.honeytokens: the channel hands its scanner over; a run that prints a
@@ -633,7 +635,8 @@ class AgentAdapter(ABC):
             from swarmly.telegram.guard import prepare
             role = "coordinator" if self.acting_coordinator else self.role_name
             env = prepare(self.guard_dir, role, env, alias=self.alias, term=self.lease_term,
-                          drift=self.drift_path)
+                          drift=self.drift_path, approvals=self.approvals_path,
+                          protected_paths=self.protected_paths)
         return env
 
     def transcript_roots(self) -> List[Path]:

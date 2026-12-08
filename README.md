@@ -180,7 +180,9 @@ adapter:
   type: dsh
   cwd: /home/user/your-project
 
-# Optional: route Telegram forum topics to separate project repos & checkouts
+# Optional: per-bot workspace root for swarm-managed projects (<root>/<key>-<alias>, or override cwd below)
+# workspace:
+#   root: /home/user/swarm
 # projects:
 #   webapp:
 #     repo: example-org/webapp

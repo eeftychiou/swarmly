@@ -36,3 +36,4 @@ succeed); do not widen scope without coordinator agreement; never commit secrets
 tests to get green. Never assign, brief, or nudge peers, or tell a peer to deploy/upgrade
 swarmly; report peer work or stalls to the coordinator (retrying an un-ACKed `REQUEST` at
 `ttl` via `/ping@<peer>` is a delivery retry, not a nudge — see `PROTOCOL.md`).
+Protected paths (`governance.protected_paths`) need explicit admin `/approve` for the head before merging.

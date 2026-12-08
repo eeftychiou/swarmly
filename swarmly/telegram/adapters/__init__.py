@@ -129,12 +129,26 @@ def apply_role(adapter: AgentAdapter, config: AgentConfig) -> None:
     if role is not None:
         adapter.role_text = role.prompt(getattr(config, "peer_roles", None))
         adapter.role_name = role.name
-        if getattr(config, "source_path", None) is not None:
+        has_state_home = (
+            getattr(config, "source_path", None) is not None
+            or bool(getattr(getattr(config, "state", None), "dir", None))
+        )
+        if has_state_home:
             try:
                 from swarmly.telegram.poll import state_dir
                 adapter.guard_dir = state_dir(config) / f"guard-{adapter.alias.lower()}"
             except Exception:                               # noqa: BLE001 - runs unguarded
                 log.warning("role guard disabled: no state folder", exc_info=True)
+    gov_cfg = getattr(config, "governance", None)
+    if gov_cfg is not None and hasattr(gov_cfg, "protected_paths"):
+        adapter.protected_paths = list(gov_cfg.protected_paths)
+    try:
+        from swarmly.telegram.governance import approvals_file
+        ap = approvals_file(config)
+        if ap is not None:
+            adapter.approvals_path = str(ap)
+    except Exception:                                   # noqa: BLE001 - optional
+        pass
     runtime = _RUNTIME_NAMES.get(kind)
     if runtime and not settings.command:
         # Seen live: a DeepSeek agent called itself "Claude-based" when asked its model.

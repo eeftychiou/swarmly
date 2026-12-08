@@ -9,6 +9,8 @@ value it does not own, whatever it posts.
 key                        only writer
 =========================  =====================================================
 ``lease``                  any bot may claim; the fold picks one winner per term
+``governance/approvals``   any bot that saw the admin's ``/approve`` command
+``project/<key>``          any bot that executes an admin ``/project`` command
 ``topic/<id>``             the lease holder of the current term
 ``owed``                   the lease holder of the current term
 ``topic/<id>/agent/<a>``   agent ``<a>``'s own transport
@@ -24,11 +26,13 @@ from typing import Optional, Tuple
 
 LEASE = "lease"
 OWED = "owed"
+GOVERNANCE_APPROVALS = "governance/approvals"
 
 _TOPIC = re.compile(r"^topic/(-?\d+)$")
 _TOPIC_AGENT = re.compile(r"^topic/(-?\d+)/agent/([A-Za-z0-9_.-]+)$")
 _AGENT = re.compile(r"^agent/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
 _PROBE = re.compile(r"^probe/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
+_PROJECT = re.compile(r"^project/([A-Za-z0-9_.-]+)$")
 
 #: What ``owner`` returns for a key the lease holder writes.
 HOLDER = "@lease-holder"
@@ -60,9 +64,19 @@ def probe(alias: str, part: str) -> str:
     return f"probe/{norm(alias)}/{part}"
 
 
+def project(key: str) -> str:
+    return f"project/{str(key or '').strip()}"
+
+
+def project_of(key: str) -> Optional[str]:
+    """Project key for a ``project/<key>`` store key, else None."""
+    found = _PROJECT.match(str(key or ""))
+    return found.group(1) if found else None
+
+
 def owner(key: str) -> str:
     """``HOLDER``, ``ANYONE`` or the (lower-case) alias that alone may write ``key``."""
-    if key == LEASE:
+    if key in (LEASE, GOVERNANCE_APPROVALS) or _PROJECT.match(key):
         return ANYONE
     if key == OWED or _TOPIC.match(key):
         return HOLDER

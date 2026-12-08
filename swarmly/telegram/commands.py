@@ -42,6 +42,10 @@ MENU_COMMANDS: Tuple[Tuple[str, str], ...] = (
     ("model", "Show or set the model for this topic"),
     ("reasoning", "Show or set the reasoning effort for this topic"),
     ("parallel", "Admin: show or set max parallel turns"),
+    ("adopt_max_age_hours", "Admin: show or set owed adoption max age in hours"),
+    ("unreachable_checks", "Admin: show or set consecutive 404/unresolved checks to park"),
+    ("max_age_days", "Admin: show or set owed row expiry in days"),
+    ("max_lifetime_wakes", "Admin: show or set hard wake cap per owed row"),
     ("memory", "Admin: show this bot's memory.md, or clear it"),
     ("role", "Show or set a bot's role"),
     ("ping", "Check that the bot answers"),
@@ -52,6 +56,8 @@ MENU_COMMANDS: Tuple[Tuple[str, str], ...] = (
     ("release", "Admin: release a held swarm"),
     ("cli", "Admin: run a native CLI command, no tokens"),
     ("topic", "Admin: these issues or PRs live in this topic"),
+    ("project", "Admin: list, add, bind, enable/disable, or import projects"),
+    ("approve", "Admin: approve or revoke a PR head touching protected files"),
     ("cleanup", "Admin: tidy finished topics"),
     ("admit", "Admin: admit a bot to the swarm"),
     ("remove", "Admin: remove a bot from the swarm"),
@@ -75,14 +81,35 @@ _COMMAND_REPLY = re.compile(r"^(?:@\w+[\s:,]*)*(?:\[[^\]\n]{1,40}\]\s*)?"
                             # A listing, by its first line (a topic or a count line), never a
                             # peer's "Topic registry: I pushed the phase 4 fix" (#435).
                             r"|Topic registry(?: \(shadow\))?:\n(?:[^\s]|\s{4})"
+                            r"|Approved [A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+ head [0-9a-f]+"
+                            r"|Revoked approval for [A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+"
+                            r"|No approval was recorded for [A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+"
+                            r"|No admin approvals recorded\."
+                            r"|Admin approvals \(\d+\):"
+                            r"|Projects \(\d+\):"
+                            r"|No projects configured\."
+                            r"|No projects in config\.yaml to import\."
+                            r"|Project '[A-Za-z0-9_.-]+' (?:added|enabled|disabled|already exists)"
+                            r"|(?:Bound|Unbound) topic -?\d+ (?:to|from) project "
+                            r"|Topic -?\d+ (?:is already|was not) bound to project "
+                            r"|Removed project '[A-Za-z0-9_.-]+'"
+                            r"|No store record for project '[A-Za-z0-9_.-]+'"
+                            r"|Unknown project '[A-Za-z0-9_.-]+'"
+                            r"|Imported \d+ project"
+                            r"|All \d+ config\.yaml project"
+                            r"|Usage: /project "
+                            r"|⛔ only the admin can manage projects"
+                            r"|State store is (?:off|not ready)"
+                            r"|Run /project (?:bind|unbind) "
                             r")")
 # The /model, /reasoning and /parallel answers lead with the bot's alias ("Codex runs gpt-x here ...").
 _SETTING_REPLY = re.compile(
     r"^(?:@\w+[\s:,]*)*(?:\[[^\]\n]{1,40}\])?[\w .-]{0,40}?"
     r"(?: (?:runs|reasons at|goes back to) [^\n]{1,60}? (?:here (?:\(|from the next turn)|parallel turn)"
+    r"| (?:uses|goes back to) (?:adopt_max_age_hours|unreachable_checks|max_age_days|max_lifetime_wakes)="
     r"| kept [^\n]{1,60}?: | cannot (?:switch models|set reasoning effort):"
-    r"|: only the admin can (?:switch my model|set my reasoning effort|change parallel turns)"
-    r"|: /(?:model|reasoning|parallel) takes)")
+    r"|: only the admin can (?:switch my model|set my reasoning effort|change (?:parallel turns|adopt_max_age_hours|unreachable_checks|max_age_days|max_lifetime_wakes))"
+    r"|: /(?:model|reasoning|parallel|adopt_max_age_hours|unreachable_checks|max_age_days|max_lifetime_wakes) takes)")
 
 
 def is_command_reply(text: str) -> bool:

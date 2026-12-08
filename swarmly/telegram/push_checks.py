@@ -17,7 +17,12 @@ from __future__ import annotations
 
 import re
 import subprocess
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, List, Optional, Sequence, Tuple
+
+try:
+    from . import governance as gov
+except ImportError:
+    import governance as gov
 
 ZERO = "0" * 40
 PROTECTED = ("main", "master")
@@ -64,7 +69,36 @@ def _added_lines(git: Git, local: str, remote: str) -> str:
                      if line.startswith("+") and not line.startswith("+++"))
 
 
-def check(lines: Sequence[str], role: str, me: str, git: Git) -> Optional[Tuple[str, str]]:
+def _changed_files(git: Git, local: str, remote: str) -> List[str]:
+    """Files touched by the new commits in ``remote..local`` (or merge-base when creating)."""
+    base = remote if remote != ZERO else (
+        git("merge-base", local, "origin/main").strip()
+        or git("merge-base", local, "origin/master").strip()
+    )
+    if not base:
+        return []
+    span = f"{base}..{local}"
+    files = set()
+    for cmd in (
+        ("diff", "--name-only", base, local),
+        ("log", "--name-only", "--format=", span),
+    ):
+        for line in git(*cmd).splitlines():
+            path = line.strip()
+            if path:
+                files.add(path)
+    return sorted(files)
+
+
+def check(
+    lines: Sequence[str],
+    role: str,
+    me: str,
+    git: Git,
+    *,
+    approvals: Any = None,
+    protected_paths: Optional[Sequence[str]] = None,
+) -> Optional[Tuple[str, str]]:
     """``(drift kind, why)`` for the first rule these pre-push lines break, or None.
 
     ``lines`` are git's ``<local ref> <local sha> <remote ref> <remote sha>``; ``me`` is the
@@ -99,6 +133,23 @@ def check(lines: Sequence[str], role: str, me: str, git: Git) -> Optional[Tuple[
             if remote != ZERO and len(parents) < 3:
                 return ("coordinator_code_push", f"the coordinator pushes merges only; the tip "
                         f"of this push to {branch} is not a merge commit")
+        if branch in PROTECTED:
+            hit = gov.matching_protected_paths(
+                _changed_files(git, local, remote), protected_paths
+            )
+            if hit:
+                parents = git("rev-list", "--parents", "-n", "1", local).split()
+                candidates = [parents[2], local] if len(parents) >= 3 else [local]
+                if not any(gov.has_approval(approvals, sha) for sha in candidates):
+                    shown = ", ".join(hit[:5]) + (
+                        f" (+{len(hit) - 5} more)" if len(hit) > 5 else ""
+                    )
+                    head_hint = (parents[2] if len(parents) >= 3 else local)[:7]
+                    return (
+                        "protected_path_unapproved",
+                        f"the push to {branch} changes protected file(s) ({shown}) without "
+                        f"an admin approval for {head_hint}; ask the admin for `/approve`",
+                    )
     return None
 
 
