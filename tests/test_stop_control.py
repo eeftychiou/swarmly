@@ -221,13 +221,27 @@ class TestAPeersPress(unittest.TestCase):
         self.assertFalse(channel._going_offline, "a refused stop must not silence the ticks")
         self.assertEqual(len(lines(channel, "could not give the lease away")), 1)
 
-    def test_a_note_from_a_bot_without_the_dashboard_is_refused(self):
-        """Only the lease holder's notes are obeyed, so a Stop cannot arrive from a stranger."""
+    def test_a_lifecycle_note_from_a_known_peer_is_accepted_with_admin_by(self):
+        """Phase 1 (c): known peer's per-bot lifecycle note with admin by= is accepted."""
         channel = self.channel()
         said = channel.apply_control_note(cp.PressPolicy.log_line(
             "bot.offline", "Hermes", str(ADMIN_ID), NOW, done=True), sender="Antigravity")
-        self.assertIn("does not hold the dashboard", said)
+        self.assertIn("accepted: bot.offline", said)
+        self.assertEqual(channel.store.yielded, [("offline (dashboard Stop)", 15)])
+        self.assertTrue(channel.stop_requested)
+
+    def test_a_known_peer_note_with_non_admin_by_or_swarm_action_is_refused(self):
+        """Phase 1 (c): known peer requires admin by=, and swarm.* stays coordinator-only."""
+        channel = self.channel()
+        bad_by = channel.apply_control_note(cp.PressPolicy.log_line(
+            "bot.offline", "Hermes", "42", NOW, done=True), sender="Antigravity")
+        self.assertTrue(bad_by.startswith("refused"), bad_by)
         self.assertFalse(channel.stop_requested)
+
+        swarm = channel.apply_control_note(cp.PressPolicy.log_line(
+            "swarm.pause_all", "*", str(ADMIN_ID), NOW, done=True), sender="Antigravity")
+        self.assertIn("does not hold the dashboard", swarm)
+        self.assertFalse(channel._frozen)
 
 
 class TestOnlyTheAdmin(unittest.TestCase):

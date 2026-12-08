@@ -521,29 +521,22 @@ class TestTheLeaseHoldersTransportServesIt(unittest.TestCase):
             self.assertEqual(channel._sync_web_dashboard(), "off")
             self.assertIsNone(getattr(channel, "_web_server", None))
 
-    def test_a_non_holder_never_binds_the_shared_port(self):
-        """#510: the port used to carry a lease pointer on every non-holder. It does not."""
+    def test_a_non_holder_binds_when_named_coordinator_is_absent_or_down(self):
+        """A non-holder with web.enabled binds immediately when no primary is up."""
         channel = self.channel()
         channel.is_coordinator = lambda now=None: False
         channel.current_coordinator = lambda now=None: "Reasonix"
-        started: list = []
-
-        def record(self: Any) -> str:
-            started.append(self.requested_port)
-            return "http://127.0.0.1:1/"
-
-        original = webui.DashboardServer.start
-        webui.DashboardServer.start = record
+        said = channel._sync_web_dashboard()
         try:
-            said = channel._sync_web_dashboard()
+            self.assertTrue(said.startswith("serving http://127.0.0.1:"), said)
+            self.assertIsNotNone(channel._web_server)
+            self.assertTrue(channel._web_server.running)
         finally:
-            webui.DashboardServer.start = original
-        self.assertEqual(said, "off: not the lease holder (the port belongs to it)")
-        self.assertEqual(started, [])                    # nothing was bound, not even port 0
-        self.assertIsNone(getattr(channel, "_web_server", None))
+            if getattr(channel, "_web_server", None) is not None:
+                channel._web_server.stop()
 
-    def test_a_holder_that_loses_the_lease_releases_the_port_for_the_next_one(self):
-        """#510: after a failover on one host, the new holder binds the same number."""
+    def test_a_running_server_stays_up_when_the_lease_moves_and_frees_only_when_disabled(self):
+        """Losing the lease does not stop the page; disabling web frees the port for a peer."""
         probe = socket.socket()
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -554,8 +547,13 @@ class TestTheLeaseHoldersTransportServesIt(unittest.TestCase):
         self.assertEqual(old._web_server.port, port)
         try:
             old.is_coordinator = lambda now=None: False
-            self.assertIn("stopped: not the lease holder", old._sync_web_dashboard())
-            self.assertIsNone(old._web_server)           # closed on the first beat that says so
+            still = old._sync_web_dashboard()
+            self.assertTrue(still.startswith("serving http://127.0.0.1:"), still)
+            self.assertIsNotNone(old._web_server)
+            self.assertTrue(old._web_server.running)
+            old.web_settings = lambda: None
+            self.assertEqual(old._sync_web_dashboard(), "stopped: web dashboard is off")
+            self.assertIsNone(old._web_server)
             new = self.channel(port=port)
             new.is_coordinator = lambda now=None: True
             said = new._sync_web_dashboard()
@@ -568,17 +566,18 @@ class TestTheLeaseHoldersTransportServesIt(unittest.TestCase):
             if getattr(old, "_web_server", None) is not None:
                 old._web_server.stop()
 
-    def test_the_lease_holder_serves_the_page_and_losing_the_lease_closes_it(self):
+    def test_the_server_stays_running_on_repeat_beats_and_only_stops_when_disabled(self):
         channel = self.channel()
         channel.is_coordinator = lambda now=None: True
         said = channel._sync_web_dashboard()
         try:
             self.assertTrue(said.startswith("serving http://127.0.0.1:"), said)
             self.assertTrue(channel._web_server.running)
+            channel.is_coordinator = lambda now=None: False
             self.assertTrue(channel._sync_web_dashboard().startswith("serving"))
         finally:
-            channel.is_coordinator = lambda now=None: False
-            self.assertIn("stopped: not the lease holder", channel._sync_web_dashboard())
+            channel.web_settings = lambda: None
+            self.assertEqual(channel._sync_web_dashboard(), "stopped: web dashboard is off")
         self.assertIsNone(channel._web_server)
 
     def test_a_port_it_cannot_bind_is_retried_quietly(self):
@@ -990,7 +989,14 @@ class TestThePinnedCardsButton(unittest.TestCase):
         channel = self.channel(public_host="swarm.example.ts.net")
         web = channel.own_pulse(NOW).status["web"]
         self.assertEqual(web, {"public_host": "swarm.example.ts.net",
-                               "bot_username": "HermesBot", "port": 0})
+                               "bot_username": "HermesBot", "port": 0, "serving": False})
+        said = channel._sync_web_dashboard()
+        try:
+            self.assertTrue(said.startswith("serving"), said)
+            self.assertTrue(channel.own_pulse(NOW).status["web"]["serving"])
+        finally:
+            if getattr(channel, "_web_server", None) is not None:
+                channel._web_server.stop()
 
     def test_a_disabled_section_draws_no_button_even_with_a_public_host(self):
         """A button that opens nothing is worse than no button (review, #258)."""
@@ -2134,6 +2140,126 @@ class TestAnOpenDropdownSurvivesTheRefresh(unittest.TestCase):
         # The mark is added only past that guard.
         self.assertLess(stamp.index('text.indexOf("refreshed ")'),
                         stamp.index('" · held while you pick"'))
+
+
+class TestDecoupledDashboardServing(unittest.TestCase):
+    """Phase 1: web dashboard serving is decoupled from the coordinator lease."""
+
+    def channel(self, *, alias: str = "Hermes", role: str = "developer",
+                peers: Optional[Dict[str, str]] = None, **web: Any) -> Any:
+        from tests.test_telegram_channel import make_channel, make_config
+        return make_channel(make_config(
+            agent={"alias": alias, "name": f"{alias}Bot", "role": role},
+            peers=peers or {"Claudebot": "ClaudebotBot", "Codex": "CodexBot"},
+            web=dict({"enabled": True, "port": 0}, **web),
+        ))
+
+    def test_non_coordinator_binds_when_named_coordinator_is_down(self):
+        from swarmly.telegram.presence import Pulse
+        channel = self.channel()
+        channel.presence_clock = lambda: NOW
+        channel.named_coordinator = lambda: "Claudebot"
+        channel.current_coordinator = lambda now=None: "Claudebot"
+        # Claudebot stopped beating (stale snapshot -> peer_state == "down").
+        channel.presence().note(Pulse(
+            alias="Claudebot", at=NOW - 1000.0,
+            status=Snapshot(alias="Claudebot", state=IDLE, at=NOW - 1000.0, every=60.0).to_dict(),
+        ), seen_at=NOW - 1000.0)
+        said = channel._sync_web_dashboard(now=NOW)
+        try:
+            self.assertTrue(said.startswith("serving http://127.0.0.1:"), said)
+            self.assertTrue(channel._web_server.running)
+        finally:
+            if getattr(channel, "_web_server", None) is not None:
+                channel._web_server.stop()
+
+    def test_non_primary_waits_grace_while_named_coordinator_is_up_then_binds(self):
+        from swarmly.telegram.presence import Pulse
+        channel = self.channel()
+        channel.presence_clock = lambda: NOW
+        channel.named_coordinator = lambda: "Claudebot"
+        channel.current_coordinator = lambda now=None: "Claudebot"
+        channel.presence().note(Pulse(
+            alias="Claudebot", at=NOW,
+            status=Snapshot(alias="Claudebot", state=IDLE, at=NOW, every=60.0).to_dict(),
+        ), seen_at=NOW)
+        starts: list = []
+        original_start = webui.DashboardServer.start
+
+        def track_start(srv: Any) -> str:
+            starts.append(srv.requested_port)
+            return original_start(srv)
+
+        webui.DashboardServer.start = track_start
+        try:
+            early = channel._sync_web_dashboard(now=NOW)
+            self.assertTrue(early.startswith("waiting:"), early)
+            self.assertEqual(starts, [])
+            still_early = channel._sync_web_dashboard(
+                now=NOW + channel.WEB_PRIMARY_GRACE_SECONDS - 1.0)
+            self.assertTrue(still_early.startswith("waiting:"), still_early)
+            self.assertEqual(starts, [])
+            after = channel._sync_web_dashboard(now=NOW + channel.WEB_PRIMARY_GRACE_SECONDS)
+            self.assertTrue(after.startswith("serving http://127.0.0.1:"), after)
+            self.assertEqual(len(starts), 1)
+            self.assertTrue(channel._web_server.running)
+        finally:
+            webui.DashboardServer.start = original_start
+            if getattr(channel, "_web_server", None) is not None:
+                channel._web_server.stop()
+
+    def test_running_server_is_not_stopped_by_lease_move_or_pause_or_freeze(self):
+        channel = self.channel(role="coordinator")
+        channel.is_coordinator = lambda now=None: True
+        said = channel._sync_web_dashboard(now=NOW)
+        try:
+            self.assertTrue(said.startswith("serving http://127.0.0.1:"), said)
+            server = channel._web_server
+            channel.is_coordinator = lambda now=None: False
+            channel.current_coordinator = lambda now=None: "Codex"
+            self.assertTrue(channel._sync_web_dashboard(now=NOW).startswith("serving"))
+            channel._set_frozen(True, "pause")
+            self.assertTrue(channel._sync_web_dashboard(now=NOW).startswith("serving"))
+            self.assertIs(channel._web_server, server)
+            self.assertTrue(server.running)
+        finally:
+            if getattr(channel, "_web_server", None) is not None:
+                channel._web_server.stop()
+
+    def test_mini_app_url_follows_serving_peer_and_falls_back_to_lease_holder(self):
+        from swarmly.telegram.presence import Pulse
+        channel = self.channel(public_host="old.example.ts.net")
+        channel.named_coordinator = lambda: "Claudebot"
+        channel.current_coordinator = lambda now=None: "Claudebot"
+        # Claudebot holds the lease, Codex is the one advertising serving=True + public_host.
+        channel.presence().note(Pulse(alias="Claudebot", at=NOW, status={
+            "at": NOW,
+            "web": {"public_host": "claude.example.ts.net",
+                    "bot_username": "ClaudebotBot", "serving": False},
+        }), seen_at=NOW)
+        channel.presence().note(Pulse(alias="Codex", at=NOW, status={
+            "at": NOW,
+            "web": {"public_host": "codex.example.ts.net",
+                    "bot_username": "CodexBot", "serving": True},
+        }), seen_at=NOW)
+        self.assertEqual(channel.mini_app_url(), "https://t.me/CodexBot?startapp=dashboard")
+
+        # When both Claudebot (named coordinator) and Codex serve, prefer named coordinator.
+        channel.presence().note(Pulse(alias="Claudebot", at=NOW, status={
+            "at": NOW,
+            "web": {"public_host": "claude.example.ts.net",
+                    "bot_username": "ClaudebotBot", "serving": True},
+        }), seen_at=NOW)
+        self.assertEqual(channel.mini_app_url(), "https://t.me/ClaudebotBot?startapp=dashboard")
+
+        # If this bot itself starts serving, its own Mini App address wins.
+        said = channel._sync_web_dashboard(now=NOW)
+        try:
+            self.assertTrue(said.startswith("serving"), said)
+            self.assertEqual(channel.mini_app_url(), "https://t.me/HermesBot?startapp=dashboard")
+        finally:
+            if getattr(channel, "_web_server", None) is not None:
+                channel._web_server.stop()
 
 
 if __name__ == "__main__":  # pragma: no cover

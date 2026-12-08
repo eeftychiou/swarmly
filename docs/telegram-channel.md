@@ -1393,15 +1393,15 @@ the `/stop all` form, because the dashboard speaks for the whole bot rather than
   changed and not which one is not a record.
 
 **The live page — a local web dashboard (#240, slice 1).** The pinned card is one message;
-a page has room for the detail it drops. Turn it on in `config.yaml` and the transport that
-holds the lease serves it on the loopback:
+a page has room for the detail it drops. Turn it on in `config.yaml` (`web.enabled: true`)
+and that transport serves it on the loopback — independent of the coordinator lease:
 
 ```yaml
 web:
   enabled: true
   port: 8787          # optional, default 8787; 0 asks the OS for a free one.
-                      # One number per host, the one your tunnel forwards to: only the bot
-                      # holding the lease binds it (#510).
+                      # When bots share a host and port, the non-primary waits 30 s while
+                      # the named coordinator is up before trying to bind.
 ```
 
 `http://127.0.0.1:8787/` is one page; `/state.json` is the state it polls. Both are rendered
@@ -1531,11 +1531,11 @@ carries `admin: true` only when *this request* presented the admin's verified `i
 member's valid login (a real Telegram user, not the admin) draws the same disabled state as a
 page opened locally — the two look identical because, for the buttons, they are.
 
-The page follows the lease like the pin: the first heartbeat that finds this bot coordinating
-starts the server, and the first that finds another bot coordinating stops it — so a failover
-moves the page with the role instead of leaving a stale one answering on an old host. The
-server is one daemon thread; `stop()` closes the port, so a restart never leaves two answers
-on one port.
+The page stays up independently of the lease: any transport with `web.enabled` binds `web.port`
+(a bot that is not the named coordinator waits 30 s while the primary is up so the primary binds
+first on a shared host), and a running server keeps serving when the lease moves or the bot is
+paused or frozen — only disabling `web` stops it. The server is one daemon thread; `stop()`
+closes the port, so a restart never leaves two answers on one port.
 
 **The Topics panel (#332).** Under the debts the page shows the topic registry: one card per
 **open** topic, most recently active first — its name, each of its links with the ref, status,
@@ -1616,30 +1616,31 @@ Three things change when `public_host` is set, and only then.
   puts it in `public_host` itself (`swarm.example.ts.net:9443`), which is why that key takes a
   host and optional port.
 
-- **The lease dashboard link.** The card follows the current lease holder. Each enabled bot advertises its
-  public host and Telegram bot username in its pulse; if the username is missing, the
-  coordinator uses that bot's handle from the roster. The link is
-  `https://t.me/<holder-bot>?startapp=dashboard`. Every bot that can hold the lease needs its
-  own Mini App configured in BotFather, since Telegram resolves `startapp` against the bot in
-  the link. Without it, Telegram cannot launch the dashboard and the button may lead
+- **The serving dashboard link.** The card follows the serving bot. Each enabled bot advertises
+  its public host, Telegram bot username, and whether its server is running (`serving`) in its
+  pulse; if the username is missing, the transport uses that bot's handle from the roster.
+  `mini_app_url()` picks this bot if it is serving, otherwise a peer advertising
+  `web.serving` and `public_host` (preferring the named coordinator, then the lease holder,
+  then any), falling back to the lease holder only when nobody advertises `serving`. The link
+  is `https://t.me/<serving-bot>?startapp=dashboard`. Every bot that can serve the dashboard
+  needs its own Mini App configured in BotFather, since Telegram resolves `startapp` against
+  the bot in the link. Without it, Telegram cannot launch the dashboard and the button may lead
   to the bot chat instead. Telegram launches the configured Mini App with its signed login
-  intact. A holder with no public host or known handle gets a `Dashboard: local only on <bot>`
+  intact. A serving bot with no public host or known handle gets a `Dashboard: local only on <bot>`
   note and no dead link. `web.port` is the loopback port the tunnel forwards to; it is not part
   of the Telegram link.
 
-One port, one bot, one page (#510). `web.port` is a **host-wide** address, not a per-bot one:
-only the bot holding the lease binds it, and a bot that is not the holder binds nothing at all —
-it used to serve a small lease pointer there, which is how four transports on one host came to
-listen on `127.0.0.1:8787` at once, with the tunnel reaching a pointer page instead of the
-dashboard. So **every bot on a host names the same `web.port`**, the one the tunnel forwards to
-(`tailscale funnel 8787`), and no config change is needed when the lease moves: the old holder
-closes the port on the first beat that finds it replaced, and the new holder binds the same
-number on its next retry, within a minute. The bind is exclusive — `SO_EXCLUSIVEADDRUSE` on
-Windows, no `SO_REUSEADDR` — so a second bind fails with `OSError` instead of quietly sharing
-the port, and that failure is retried on the same quiet interval. `swarmly-telegram check`
-prints the port in force and notes it when a peer's pulse names the same one, read from the
-presence table this bot already keeps; a peer on an older rev names no port and is no note. A
-distinct `web.port` is only for a bot with a tunnel of its own.
+Exclusive port binding (#510) with primary grace. `web.port` is bound exclusively —
+`SO_EXCLUSIVEADDRUSE` on Windows, no `SO_REUSEADDR` — so two transports on the same host
+never share a port silently; a failed bind retries every 60 seconds (`WEB_RETRY_SECONDS`).
+When multiple bots on one host share the same `web.port` under a single tunnel, a bot that is
+not the named coordinator waits `WEB_PRIMARY_GRACE_SECONDS` (30 s) while the named
+coordinator is up so the primary claims the port first; if the named coordinator is down (or
+the host has its own port per bot), another enabled bot binds without waiting for a lease
+change, and a running server stays up across lease moves and pauses/freezes.
+`swarmly-telegram check` prints the port in force and notes it when a peer's pulse names the
+same one, read from the presence table this bot already keeps; a peer on an older rev names
+no port and is no note. A distinct `web.port` lets a bot serve alongside peers on the same host.
 
 Exposing the port is the admin's job, not the transport's: the tunnel terminates TLS and
 forwards to `127.0.0.1:8787`, so the bind stays local and nothing on the LAN can reach it
@@ -1661,12 +1662,15 @@ A swarm-wide control — pause everything — holds the bot that owns the messag
 `target=*`, so every peer applies it: one press stops the swarm, and each bot keeps its own
 `CONTROL` record of the press that stopped it.
 
-That note is also how a control reaches **another** bot: the transport that holds the message
+That note is also how a control reaches **another** bot: the transport that holds the dashboard
 carries out a press for itself, and for any other bot the same `CONTROL` line *is* the
 dispatch. Three checks decide it, and none of them trusts the note's own words: **who sent
-it** (only the bot holding the dashboard — the coordinator — commands the others, or any known
-peer while no lease is readable; `by=` is free text, so without this any bot could write an
-admin's id and stop the swarm), **who it names** (the target, or `*` for a swarm-wide
+it** (for swarm-wide actions, only the coordinator — or any known peer while no lease is
+readable; per-bot lifecycle controls `bot.resume`, `bot.pause`, `bot.settings`, `bot.restart`,
+`bot.offline`, `bot.model`, and `bot.effort` are also accepted from any known peer when `by=`
+is this bot's admin, so any bot serving the web dashboard can manage individual peers even
+without holding the lease; `by=` is free text, so without these checks any bot could write
+an admin's id and stop the swarm), **who it names** (the target, or `*` for a swarm-wide
 control), and **which admin pressed** (the id must be *this* bot's admin, so a peer repeats the
 authorisation against its own config). A note that fails any of them is refused and only
 logged — and a note this bot cannot actually carry out answers `failed:`, never `applied:`.

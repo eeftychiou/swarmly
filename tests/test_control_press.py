@@ -329,14 +329,15 @@ class TestAnotherBotsControl(unittest.TestCase):
 
     def test_a_note_from_a_stranger_is_refused(self):
         channel = self.channel()
-        self.assertIn("not the admin",
-                      apply(channel, self.note("bot.pause", "Hermes", by=42)))
+        said = apply(channel, self.note("bot.pause", "Hermes", by=42))
+        self.assertTrue(said.startswith("refused"), said)
         self.assertFalse(channel._frozen)
 
     def test_a_note_with_a_malformed_id_authorises_nothing(self):
         channel = self.channel()
         line = "CONTROL bot.pause target=Hermes by=nobody at=2027-01-15T08:00:00Z state=done"
-        self.assertIn("not the admin", apply(channel, line))
+        said = apply(channel, line)
+        self.assertTrue(said.startswith("refused"), said)
         self.assertFalse(channel._frozen)
 
     def test_a_note_for_a_control_this_build_lacks_is_refused(self):
@@ -503,7 +504,8 @@ class TestSwarmWideAndNudge(unittest.TestCase):
     def test_a_broadcast_from_a_stranger_still_authorises_nothing(self):
         channel = self.channel()
         line = "CONTROL bot.pause target=* by=42 at=2027-01-15T08:00:00Z state=done"
-        self.assertIn("not the admin", apply(channel, line))
+        said = apply(channel, line)
+        self.assertTrue(said.startswith("refused"), said)
         self.assertFalse(channel._frozen)
 
     def test_a_nudge_names_the_owner_and_the_item(self):
@@ -1638,20 +1640,29 @@ class TestTheDashboardWritePath(unittest.TestCase):
         self.assertNotIn("confirm", pause)
         self.assertTrue(channel._frozen)
 
-    def test_a_stale_coordinator_is_told_that_nothing_ran(self):
-        """Review #347: a press refused for a stale lease answered ok:true and a dead code."""
+    def test_a_stale_coordinator_is_refused_for_swarm_and_telegram_presses(self):
+        """Review #347 + Phase 1: swarm-wide dashboard controls and non-dashboard presses keep
+        NOT_COORDINATOR on a stale coordinator, while per-bot dashboard controls run."""
         channel = self.channel()
         channel.current_coordinator = lambda now=None: "Claudebot"
-        answer = self.ask(channel, action="bot.pause")
-        self.assertFalse(answer["ok"])
-        self.assertEqual(answer["verdict"], cp.REFUSED)
-        self.assertEqual(answer["refused"], cp.NOT_COORDINATOR)
-        self.assertFalse(channel._frozen)
-        asked = self.ask(channel, action="bot.restart")
-        self.assertFalse(asked["ok"])
-        self.assertNotIn("confirm", asked)               # never offer a code that was dropped
-        self.assertEqual(asked["refused"], cp.NOT_COORDINATOR)
+        # Swarm-wide control on dashboard still refuses NOT_COORDINATOR and drops any code.
+        asked_swarm = self.ask(channel, action="swarm.pause_all")
+        self.assertFalse(asked_swarm["ok"])
+        self.assertNotIn("confirm", asked_swarm)
+        self.assertEqual(asked_swarm["refused"], cp.NOT_COORDINATOR)
         self.assertEqual(channel.control_policy().pending(), [])
+        # Telegram button press (no via="dashboard") on a non-coordinator is still refused.
+        tg_answer = run(channel.handle_control_press(press("ctl:bot.pause")))
+        self.assertIn("Claudebot coordinates now", tg_answer)
+        self.assertFalse(channel._frozen)
+        # Per-bot dashboard controls work on any bot regardless of lease holder.
+        answer = self.ask(channel, action="bot.pause")
+        self.assertTrue(answer["ok"], answer)
+        self.assertEqual(answer["verdict"], cp.RUN)
+        self.assertTrue(channel._frozen)
+        asked_restart = self.ask(channel, action="bot.restart")
+        self.assertEqual(asked_restart["verdict"], cp.CONFIRM)
+        self.assertTrue(asked_restart["confirm"])
 
     def test_a_swarm_wide_control_carries_the_marker_on_its_own_note(self):
         """Review #347: the three broadcast controls post one note -- it must say via."""
@@ -1688,7 +1699,7 @@ class TestTheDashboardWritePath(unittest.TestCase):
             self.assertIsNotNone(wired)
             self.assertIs(wired.__self__, channel)             # this transport's own dispatch
         finally:
-            channel.is_coordinator = lambda now=None: False
+            channel.web_settings = lambda: None
             channel._sync_web_dashboard()
 
 
@@ -1900,19 +1911,22 @@ class TestAPickForAnotherBot(unittest.TestCase):
                          "failed: bot.effort is not carried out here")
         self.assertEqual(hermes._efforts, {})
 
-    def test_a_frozen_target_is_refused_with_no_forward(self):
+    def test_a_frozen_target_is_forwarded_to_apply_when_resumed(self):
         channel = named_bot("Claudebot", peers={"Hermes": "HermesBot"})
-        live(channel, "Hermes", state="frozen")
+        live(channel, "Hermes", state="frozen", effort="low")
         done = self.forward(channel, action="bot.effort", target="Hermes", value="high")
-        self.assertFalse(done["ok"])
-        self.assertEqual(done["refused"], cp.ACTION_REFUSED)
+        self.assertTrue(done["ok"], done)
         self.assertIn("frozen", done["text"])
-        self.assertEqual([entry for entry in channel._test_sender.sent
-                          if "CONTROL bot.effort" in entry["text"]], [])
+        self.assertIn("resumes", done["text"])
+        notes = [entry["text"] for entry in channel._test_sender.sent
+                 if "CONTROL bot.effort" in entry["text"]]
+        self.assertEqual(len(notes), 1, notes)
+        self.assertIn("target=Hermes", notes[0])
+        self.assertIn("value=high", notes[0])
         self.assertEqual(channel._efforts, {})
 
-    def test_a_frozen_beat_refuses_even_before_its_snapshot_says_so(self):
-        """The freeze rides the pulse (#51); the snapshot it carried may still read idle."""
+    def test_a_frozen_beat_is_forwarded_even_before_its_snapshot_says_so(self):
+        """The freeze rides the pulse (#51); forwarding still sends for apply on resume."""
         from swarmly.telegram.presence import Pulse
         from swarmly.telegram.snapshot import Snapshot
         channel = named_bot("Claudebot", peers={"Hermes": "HermesBot"})
@@ -1920,8 +1934,9 @@ class TestAPickForAnotherBot(unittest.TestCase):
         channel.presence().note(Pulse(alias="Hermes", at=now, frozen=True, status=Snapshot(
             alias="Hermes", state="idle", at=now, every=60.0).to_dict()), seen_at=now)
         done = self.forward(channel, action="bot.effort", target="Hermes", value="high")
-        self.assertFalse(done["ok"])
+        self.assertTrue(done["ok"], done)
         self.assertIn("frozen", done["text"])
+        self.assertIn("resumes", done["text"])
         self.assertEqual(channel._efforts, {})
 
     def test_a_bot_that_stopped_beating_is_refused_as_down(self):
@@ -1989,12 +2004,13 @@ class TestAPickForAnotherBot(unittest.TestCase):
                          ["low", "high"])
         self.assertNotIn("HermesBot", rows["bot.effort"]["per_bot"])   # one bot, one key
 
-    def test_a_handle_keeps_its_own_state_for_the_forward_gate_too(self):
+    def test_a_handle_keeps_its_own_state_for_the_forward_message_too(self):
         channel = named_bot("Claudebot", peers={"Hermes": "HermesBot"})
-        live(channel, "HermesBot", state="frozen")
+        live(channel, "HermesBot", state="frozen", effort="low")
         done = self.forward(channel, action="bot.effort", target="Hermes", value="high")
-        self.assertFalse(done["ok"])
+        self.assertTrue(done["ok"], done)
         self.assertIn("frozen", done["text"])
+        self.assertIn("resumes", done["text"])
 
     def test_cli_and_memory_are_still_this_bots_own(self):
         channel = named_bot("Claudebot", peers={"Hermes": "HermesBot"})
@@ -2127,3 +2143,120 @@ class TestTheButtonPostsAreSwept(unittest.TestCase):
         run(channel.handle_control_press(press("ctl:swarm.role")))
         self.assertEqual(self.posted_into_the_pulse(channel), [])
         self.assertEqual(self.ledger.notices(GROUP), [])
+
+
+class TestPhase1DashboardControlsAndPeerLifecycle(unittest.TestCase):
+    """Phase 1: dashboard controls anywhere, peer lifecycle notes, paused/frozen forwarding."""
+
+    def channel(self):
+        channel = make_channel(make_config(control={"chat_id": GROUP, "topic_id": 307}))
+        channel.control_round = lambda: None
+        return channel
+
+    def ask(self, channel, **request):
+        return run(channel.dashboard_action(request))
+
+    def test_dashboard_allows_bot_controls_and_failback_on_non_coordinator(self):
+        channel = self.channel()
+        channel.current_coordinator = lambda now=None: "Codex"
+        channel.named_coordinator = lambda: "Hermes"
+        channel._set_frozen(True, "pause")
+        resumed = self.ask(channel, action="bot.resume")
+        self.assertTrue(resumed["ok"], resumed)
+        self.assertFalse(channel._frozen)
+
+        # swarm.failback via dashboard is allowed on a non-coordinator (confirm -> run).
+        channel.fail_back_lease = mock.AsyncMock(return_value="Hermes took back the coordinator role")
+        asked_fb = self.ask(channel, action="swarm.failback")
+        self.assertEqual(asked_fb["verdict"], cp.CONFIRM, asked_fb)
+        ran_fb = self.ask(channel, code=asked_fb["confirm"])
+        self.assertTrue(ran_fb["ok"], ran_fb)
+        channel.fail_back_lease.assert_awaited_once()
+
+        # Swarm-wide control on dashboard and Telegram button press both refuse NOT_COORDINATOR.
+        swarm = self.ask(channel, action="swarm.pause_all")
+        self.assertFalse(swarm["ok"])
+        self.assertEqual(swarm["refused"], cp.NOT_COORDINATOR)
+        tg = run(channel.handle_control_press(press("ctl:bot.pause")))
+        self.assertIn("Codex coordinates now", tg)
+
+    def test_peer_lifecycle_notes_from_known_peer_are_obeyed_only_with_admin_by(self):
+        channel = self.channel()
+        channel.current_coordinator = lambda now=None: "Codex"
+        channel._set_frozen(True, "pause")
+
+        # Known non-coordinator peer (Antigravity) with admin by= resumes frozen Hermes.
+        resume_note = (f"CONTROL bot.resume target=Hermes by={ADMIN_ID} "
+                       "at=2026-12-08T00:00:00Z via=dashboard state=done")
+        self.assertEqual(channel.apply_control_note(resume_note, sender="Antigravity"),
+                         "applied: bot.resume")
+        self.assertFalse(channel._frozen)
+
+        # Same known peer, non-admin by= -> refused before applying.
+        channel._set_frozen(True, "pause")
+        bad_admin = ("CONTROL bot.resume target=Hermes by=42 "
+                     "at=2026-12-08T00:00:00Z via=dashboard state=done")
+        self.assertIn("refused:", channel.apply_control_note(bad_admin, sender="Antigravity"))
+        self.assertTrue(channel._frozen)
+
+        # Swarm-wide control from non-coordinator known peer stays refused even with admin by=.
+        swarm_note = (f"CONTROL swarm.pause_all target=* by={ADMIN_ID} "
+                      "at=2026-12-08T00:00:00Z via=dashboard state=done")
+        self.assertIn("refused:", channel.apply_control_note(swarm_note, sender="Antigravity"))
+        failback_note = (f"CONTROL swarm.failback target=Hermes by={ADMIN_ID} "
+                         "at=2026-12-08T00:00:00Z via=dashboard state=done")
+        self.assertIn("refused:", channel.apply_control_note(failback_note, sender="Antigravity"))
+
+        # Unknown sender stays refused even with admin by=.
+        stranger_note = (f"CONTROL bot.resume target=Hermes by={ADMIN_ID} "
+                         "at=2026-12-08T00:00:00Z via=dashboard state=done")
+        self.assertIn("refused:", channel.apply_control_note(stranger_note, sender="Stranger"))
+        self.assertTrue(channel._frozen)
+
+    def test_forward_pick_to_paused_peer_succeeds_while_down_peer_refuses(self):
+        channel = named_bot("Claudebot", peers={"Hermes": "HermesBot", "Codex": "CodexBot"})
+        live(channel, "Hermes", state="paused", model="opus")
+        live(channel, "Codex", age=9000, model="gpt-5")
+        asked = self.ask(channel, action="bot.model", target="Hermes", value="sonnet")
+        self.assertEqual(asked["verdict"], cp.CONFIRM, asked)
+        done = self.ask(channel, code=asked["confirm"])
+        self.assertTrue(done["ok"], done)
+        self.assertIn("paused", done["text"])
+        self.assertIn("resumes", done["text"])
+        notes = [entry["text"] for entry in channel._test_sender.sent
+                 if "CONTROL bot.model" in entry["text"]]
+        self.assertEqual(len(notes), 1, notes)
+        self.assertIn("target=Hermes", notes[0])
+        self.assertIn("value=sonnet", notes[0])
+
+        # Already set on a paused peer is still refused.
+        dup = self.ask(channel, action="bot.model", target="Hermes", value="opus")
+        self.assertEqual(dup["verdict"], cp.CONFIRM, dup)
+        dup_done = self.ask(channel, code=dup["confirm"])
+        self.assertFalse(dup_done["ok"])
+        self.assertIn("already set", dup_done["text"])
+
+        # DOWN peer is still refused.
+        asked_down = self.ask(channel, action="bot.model", target="Codex", value="sonnet")
+        self.assertEqual(asked_down["verdict"], cp.CONFIRM, asked_down)
+        down_done = self.ask(channel, code=asked_down["confirm"])
+        self.assertFalse(down_done["ok"])
+        self.assertIn("down", down_done["text"])
+
+    def test_frozen_bot_handles_inbound_control_resume_note_end_to_end(self):
+        from swarmly.telegram.wire import Envelope, MessageType, format_message
+        channel = self.channel()
+        channel.presence_clock = lambda: NOW
+        channel.current_coordinator = lambda now=None: "Codex"
+        channel._pause_self(None)
+        self.assertTrue(channel._frozen)
+        self.assertEqual(channel._freeze_ref, "pause")
+        payload = format_message(
+            Envelope(type=MessageType.NOTE, to="*", intent="CONTROL", ref="HERMES"),
+            cp.PressPolicy.log_line("bot.resume", "Hermes", str(ADMIN_ID), NOW, done=True),
+        )
+        run(channel.handle_event(event(
+            payload, author_id=304, username="AntigravityBot", is_bot=True, thread_id=307)))
+        self.assertFalse(channel._frozen)
+        self.assertFalse(channel._pause_pending)
+        self.assertIsNone(channel._freeze_ref)
