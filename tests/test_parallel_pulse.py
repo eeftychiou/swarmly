@@ -101,7 +101,7 @@ class TestTheDashboardDrawsARowPerTurn(unittest.TestCase):
 
     def test_the_card_draws_one_line_per_running_turn(self):
         """The page's own script reads `running`, and a busy bot is told by its badge."""
-        page = webui._PAGE
+        page = webui.APP_JS
         self.assertIn("bot.running", page)
         self.assertIn('bot.badge === "working"', page)
 

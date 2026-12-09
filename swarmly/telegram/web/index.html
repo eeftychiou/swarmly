@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>__TITLE__</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body data-state="__STATE_PATH__" data-memory="__MEMORY_PATH__" data-action="__ACTION_PATH__" data-every="__EVERY_MS__">
+<div class="wrap">
+<header class="top">
+  <div class="title">
+    <h1>Swarm</h1>
+    <span class="sub" id="stamp">loading&hellip;</span>
+  </div>
+  <nav class="tabs" id="tabs">
+    <a href="#swarm">Swarm</a>
+    <a href="#round">Round &amp; owed</a>
+    <a href="#topics">Topics</a>
+    <a href="#usage">Usage</a>
+    <a href="#settings">Settings</a>
+    <a href="#drift">Drift</a>
+    <a href="#state">State</a>
+    <a href="#memory">Memory</a>
+    <a href="#controls">Controls</a>
+  </nav>
+  <div class="health" id="health"></div>
+</header>
+
+<div id="expired" role="alert" hidden></div>
+
+<main>
+  <section class="panel" id="swarm">
+    <h2>Swarm</h2>
+    <div id="bots"></div>
+  </section>
+
+  <section class="panel" id="round">
+    <h2>Round &amp; owed</h2>
+    <div class="health" id="round-strip"></div>
+    <div id="owed-rows"></div>
+  </section>
+
+  <section class="panel" id="topics">
+    <h2>Topics</h2>
+    <div class="filters" id="topic-filters"></div>
+    <div id="topic-cards"></div>
+  </section>
+
+  <section class="panel" id="usage">
+    <h2>Usage</h2>
+    <div id="usage-rows"></div>
+  </section>
+
+  <section class="panel" id="settings">
+    <h2>Settings</h2>
+    <div id="settings-rows"></div>
+  </section>
+
+  <section class="panel" id="drift">
+    <h2>Drift</h2>
+    <div id="drift-table"></div>
+  </section>
+
+  <section class="panel" id="state">
+    <h2>State</h2>
+    <div id="state-rows"></div>
+  </section>
+
+  <section class="panel" id="memory">
+    <h2>Memory</h2>
+    <div id="memory-rows"></div>
+  </section>
+
+  <section class="panel" id="controls">
+    <h2>Controls</h2>
+    <p class="note" id="controls-note">Every press needs the admin's verified Mini App login,
+      and one that stops or changes something asks again before it runs. A press writes the
+      same CONTROL line a Telegram button does, so who pressed what is on the record.</p>
+    <p class="note" id="controls-reason" hidden></p>
+    <div id="controls-rows"></div>
+    <p class="note" id="controls-where"></p>
+  </section>
+</main>
+
+<footer>refreshes every <span id="every"></span>s &middot; the controls need the admin's
+  login</footer>
+</div>
+
+<div class="veil" id="veil" hidden>
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="veil-title">
+    <h3 id="veil-title">Confirm</h3>
+    <p id="veil-text"></p>
+    <div class="row">
+      <button type="button" id="veil-cancel">Cancel</button>
+      <button type="button" id="veil-go">Confirm</button>
+    </div>
+  </div>
+</div>
+<div id="toast" role="status" hidden></div>
+<script src="/app.js"></script>
+</body>
+</html>
