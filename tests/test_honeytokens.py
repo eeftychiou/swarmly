@@ -553,7 +553,7 @@ class TestChannelTrip(_Tmp):
         posted = "\n".join(m["text"] for m in channel._test_sender.sent)
         self.assertNotIn(token.value, posted)           # the reply was dropped
         self.assertIn(token.id, posted)                 # the admin is told which decoy
-        self.assertIn("/resume@HermesBot", posted)
+        self.assertIn("/unquarantine@HermesBot", posted)
         self.assertIn("intent=FROZEN ref=honeytoken", posted)
         self.assertIsNotNone(ht.TokenStore.load(self.store_path).by_id()[token.id].burned)
 
@@ -568,16 +568,17 @@ class TestChannelTrip(_Tmp):
         self.assertEqual(channel._freeze_ref, "honeytoken")
         self.assertIn("transcript", "\n".join(m["text"] for m in channel._test_sender.sent))
 
-    def test_only_a_named_resume_lifts_it(self):
+    def test_no_resume_lifts_a_security_stop(self):
+        # 1.4 (#573): a security stop is released with the card code, not /resume.
         store = self.planted()
         channel = self.channel(_ReadsADecoy("Hermes", store.tokens[0].value))
         self.ask(channel)
         self.ask(channel, "/resume", message_id=2)
         self.assertTrue(channel._frozen)
         self.ask(channel, "/resume@HermesBot", message_id=3)
-        self.assertFalse(channel._frozen)
+        self.assertTrue(channel._frozen)
         posted = "\n".join(m["text"] for m in channel._test_sender.sent)
-        self.assertIn("intent=RESUMED ref=honeytoken", posted)   # peers see what was lifted
+        self.assertIn("/unquarantine@HermesBot", posted)
 
     def test_a_bare_resume_names_the_bots_still_frozen_on_a_honeytoken(self):
         store = self.planted()
@@ -974,11 +975,12 @@ class TestSameHostQuarantine(_Tmp):
 
 
 class TestASecurityStopNeedsTheTypedAdmin(_Tmp):
-    """A honeytoken stop is lifted by the admin's typed /resume@bot and nothing else.
+    """A honeytoken stop is never lifted by a resume: only the release code is.
 
     The hole this pins: a CONTROL note and a local dashboard press both reach
     ``_resume_self`` through ``_run_control_now`` and used to lift the stop, so whatever
-    tripped the decoy (or the page on its host) could release itself.
+    tripped the decoy (or the page on its host) could release itself. 1.4 also refuses the
+    admin's typed /resume and points at /unquarantine with the card's code.
     """
 
     #: The desk's Telegram id: #558 gives it tiers 0 to 2, so it can reach the freeze guard.
@@ -1165,10 +1167,12 @@ class TestASecurityStopNeedsTheTypedAdmin(_Tmp):
         self.assertTrue(channel._frozen)
         self.assertEqual(channel._freeze_ref, "honeytoken")
 
-    def test_the_admins_typed_resume_still_lifts_it(self):
+    def test_the_admins_typed_resume_is_refused_until_unquarantine(self):
         channel = self.frozen()
         self.ask(channel, "/resume@HermesBot", message_id=3)
-        self.assertFalse(channel._frozen)
+        self.assertTrue(channel._frozen)
+        posted = "\n".join(m["text"] for m in channel._test_sender.sent)
+        self.assertIn("/unquarantine@HermesBot", posted)
 
     def test_a_page_resume_still_lifts_a_pause(self):
         channel = make_channel(self.config(), adapter=EchoAdapter("Hermes"))

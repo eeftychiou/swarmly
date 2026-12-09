@@ -274,7 +274,8 @@ class TestTheIngressDrop(unittest.TestCase):
             run(ch.handle_event(event("RELEASE event=e1 code=123456", author_id=PEER_ID,
                                       username="Codex", is_bot=True, chat_id=GROUP,
                                       message_id=3)))
-        self.assertIn("release card parsed", "\n".join(caught.output))
+        # 1.4: the card is kept or ignored, never routed, and never becomes a turn.
+        self.assertIn("release card", "\n".join(caught.output).lower())
         self.assertEqual(ch._test_sender.sent, [])
 
     def test_a_quarantined_bots_control_note_is_dropped(self):
