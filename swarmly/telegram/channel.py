@@ -8198,11 +8198,18 @@ class AgentChannel:
         return False
 
     def is_named_coordinator(self) -> bool:
-        """Whether this bot is the coordinator configured or named by the admin."""
+        """Whether this bot is the coordinator configured or named by the admin.
+
+        The coordinator the swarm records (``membership.state.coordinator``, set by ``/role``)
+        wins over this bot's own ``role``: only when none is recorded does a ``coordinator``
+        role make it the named one. Before, a bot whose role still read ``coordinator`` after
+        the admin named another one counted as named too, and the two took the lease from
+        each other every reclaim window (live, 9 Dec: Claudebot and Antigravity, term 256 to
+        261 in minutes, the dashboard moving with each hand-over)."""
         alias = self.config.identity.alias.strip().lower()
         coord = str(getattr(self.membership.state, "coordinator", None) or "").strip().lower()
-        if coord and coord == alias:
-            return True
+        if coord:
+            return coord == alias
         role = str(self.config.identity.role or "").strip().lower()
         return role == "coordinator"
 

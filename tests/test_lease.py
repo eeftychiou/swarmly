@@ -1676,6 +1676,27 @@ class TestConfiguredCoordinatorTakesItsRoleBack(TestSuccessionOnExpiry):
                             if "reclaimed the coordinator role" in t]
         self.assertEqual(len(reclaim_notices2), 1)
 
+    def test_a_coordinator_role_does_not_reclaim_from_the_coordinator_the_swarm_named(self):
+        """9 Dec: Claudebot's role still read coordinator after the admin named Antigravity,
+        so both counted as the configured coordinator and swapped the lease every few
+        minutes. The recorded coordinator wins; the role only counts when none is recorded."""
+        import asyncio
+        channel, bus, _noted = self.channel(
+            role="coordinator", alias="Claude",
+            peers={"Codex": {"username": "codex_bot", "role": "reviewer"}},
+            settle=0.0)
+        channel.config.limits.coordinator_reclaim_idle_seconds = 180.0
+        channel.membership.state.coordinator = "Codex"
+        self.assertFalse(channel.is_named_coordinator())
+        now = channel._clock()
+        holder = ls.LeaseStore("Codex", transport=channel.lease_store().transport, root=bus,
+                               clock=lambda: now, ttl_seconds=3600.0, rank=0)
+        holder.claim(term=1)
+        self.assertIsNone(asyncio.run(channel.check_lease(now=now + 600)))
+        self.assertEqual(channel.current_coordinator(now=now + 600), "Codex")
+        channel.membership.state.coordinator = None          # none recorded: the role counts
+        self.assertTrue(channel.is_named_coordinator())
+
     def test_reclaiming_wakes_the_former_coordinators_owed_rows(self):
         """Codex review of #549: the reclaim path recorded the former holder but never woke
         the owed rows. The row here is real (``OwedStore``), not a monkeypatched tick: an
