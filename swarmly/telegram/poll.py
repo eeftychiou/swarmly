@@ -1079,6 +1079,23 @@ def _is_machine_event(envelope: Envelope) -> bool:
     return MachineEventClassifier().classify(envelope) is not None
 
 
+def _quarantine_drops(channel: Any, alias: str) -> bool:
+    """Whether *alias* is quarantined, so its bus traffic must be dropped (#560).
+
+    The channel holds the view; a view we cannot read fails closed -- a quarantined bot's
+    messages are the unsafe way to be wrong.
+    """
+    check = getattr(channel, "_is_quarantined", None)
+    if not callable(check) or not alias:
+        return False
+    try:
+        return bool(check(alias))
+    except Exception:                              # noqa: BLE001 - never run a bad view
+        logger.warning("poll: the quarantine view could not be read; dropping the message",
+                       exc_info=True)
+        return True
+
+
 def _is_freeze_control(envelope: Envelope) -> bool:
     """Whether this envelope is a STATUS FREEZE/RESUME that must apply even while frozen."""
     kind = (envelope.type or "").upper()
@@ -1549,6 +1566,17 @@ async def bus_poll_once(channel: Any, *,
             if message_id in seen or _older_than(message, since):
                 continue
 
+            # 1.3b: a quarantined bot's bus traffic is dropped before any side effect --
+            # an actionable body, a STATE note, or a FREEZE/RESUME -- the same rule the
+            # Telegram ingress applies in handle_event (#560). Before the compat skip, so
+            # both bus modes drop it.
+            if _quarantine_drops(channel, sender):
+                logger.warning("poll: %s is from quarantined %s; ignored",
+                               message_id, sender)
+                outcome.machine_events.append(message_id)
+                seen[message_id] = None
+                continue
+
             # Transport-compat mode preserves the legacy ``check_gitbus`` rules:
             # bus broadcasts (``*``/empty recipient) and this agent's own posts
             # were silently skipped. Machine-class envelopes were NOT special on
@@ -1772,6 +1800,14 @@ async def bus_poll_once(channel: Any, *,
                     sender = str(getattr(getattr(target, "sender", None), "agent_id", "")
                                  or "").strip().lower()
                 envelope, _body = parse_message(text)
+                # 1.3b: a sender quarantined while this entry waited is dropped now, not
+                # run on the drain (#572).
+                if _quarantine_drops(channel, sender):
+                    logger.warning("poll: deferred %s is from quarantined %s; dropped",
+                                   message_id, sender)
+                    outcome.machine_events.append(message_id)
+                    seen[message_id] = None
+                    continue
                 if _is_machine_event(envelope):
                     seen[message_id] = None
                     outcome.machine_events.append(message_id)
@@ -1967,6 +2003,18 @@ async def _swarm_lane_step(channel: Any, cfg: AgentConfig, repo: Path,
     last_failure = "see the agent's poll log"
     for env, text, sender in prompts:
         env_id = env.id if env is not None else f"{agent}:catch-up"
+        if env is not None and _quarantine_drops(channel, str(sender or "")):
+            # A2A/2 lane mail from a quarantined bot is dropped before the adapter; mark it
+            # delivered so the lane cursor moves past it (#572).
+            logger.warning("poll: lane item %s is from quarantined %s; dropped",
+                           env_id, sender)
+            outcome.lane_quarantined.append(
+                {"id": env_id, "lane": env.lane,
+                 "errors": ["sender is quarantined"]})
+            mark_delivered(cursor, env, batch.bad)
+            if not save():
+                return
+            continue
         if env is not None and env.lane in blocked:
             outcome.lane_deferred.append(env_id)
             continue                     # keep each lane in order: retry from here next time

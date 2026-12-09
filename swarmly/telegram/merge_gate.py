@@ -61,6 +61,33 @@ def signer(body: str) -> Optional[str]:
     return found[-1] if found else None
 
 
+def load_quarantine_aliases(path: Any) -> set:
+    """The aliases a transport wrote as quarantined (``SWARMLY_QUARANTINE_FILE``).
+
+    The file is ``{"quarantined": ["codex", ...], "signatures": ["codex", "codexbot"]}``,
+    written by the running transport (the signature names matter because a comment is
+    matched by its ``— Name`` line, not by the alias); a
+    missing or malformed file means "none", so a gate on a host with no transport still
+    checks the rest. A quarantined bot's verdict is not counted (#560).
+    """
+    if not path:
+        return set()
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(data, dict):
+        return set()
+    names: set = set()
+    for field in ("quarantined", "signatures"):
+        values = data.get(field)
+        if isinstance(values, list):
+            names |= {str(value).strip().lower() for value in values
+                      if isinstance(value, str)}
+    return names
+
+
 def _authors(view: Dict[str, Any]) -> set:
     names = set()
     for commit in view.get("commits") or []:
@@ -158,6 +185,7 @@ def evaluate(
     *,
     alias: str = "",
     approvals: Any = None,
+    quarantined: Any = None,
     protected_paths: Optional[Sequence[str]] = None,
     pr_repo: str = "",
     pr_number: Optional[int] = None,
@@ -174,8 +202,9 @@ def evaluate(
     if ci != "green":
         missing.append(f"green CI (it is {ci})")
     authors = _authors(view)
+    blocked = {str(name).strip().lower() for name in (quarantined or ())}
     review = qa = None
-    unsigned = own = False
+    unsigned = own = quarantined_hit = False
     for comment in view.get("comments") or []:
         body = str((comment or {}).get("body") or "")
         if not _names_head(body, head):
@@ -185,6 +214,9 @@ def evaluate(
         who = signer(body)
         if who is None:
             unsigned = True
+            continue
+        if who.lower() in blocked:
+            quarantined_hit = True
             continue
         if who.lower() in authors:
             own = True
@@ -217,6 +249,8 @@ def evaluate(
         missing.append("(an unsigned verdict on this head was not counted: sign it `— <alias>`)")
     if missing and own:
         missing.append("(a verdict signed by one of the PR's own authors was not counted)")
+    if missing and quarantined_hit:
+        missing.append("(a verdict signed by a quarantined bot was not counted)")
     return missing
 
 
@@ -280,6 +314,7 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str]) -> Optional[st
         return ("the merge gate cannot tell which pull request this merges; "
                 "run `gh pr merge <number>`")
     approvals = gov.load_approvals(env.get("SWARMLY_APPROVALS_FILE"))
+    quarantined = load_quarantine_aliases(env.get("SWARMLY_QUARANTINE_FILE"))
     protected_paths = gov.parse_protected_paths_env(env.get("SWARMLY_PROTECTED_PATHS"))
     repo_arg = _repo_from_args(target["repo_args"])
     pr_num = int(number) if number and number.isdigit() else None
@@ -287,6 +322,7 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str]) -> Optional[st
         view,
         alias=str(env.get("SWARMLY_ALIAS") or ""),
         approvals=approvals,
+        quarantined=quarantined,
         protected_paths=protected_paths,
         pr_repo=repo_arg,
         pr_number=pr_num,

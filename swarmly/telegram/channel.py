@@ -939,6 +939,8 @@ class AgentChannel:
         #: Both of the above survive a restart (#570 review): DM records have no peer copy, and
         #: evidence is what lets a peer's record still verify on this bot after it restarts.
         self._quarantine_path = _state_file(config, "quarantine")
+        #: The offline merge gate reads this file (#560): the aliases this bot drops on.
+        self._quarantine_gate_path = _state_file(config, "quarantine-gate")
         self._load_quarantine()
         # 1.5: the first host fingerprint seen per alias is pinned, so a bot cannot later
         # move itself (or a host) by editing its own pulse. Kept on disk across restarts.
@@ -949,6 +951,8 @@ class AgentChannel:
             if isinstance(alias, str) and _valid_host_fingerprint(fp)}
         self._host_mismatch_warned: Set[str] = set()
         self._host_invalid_warned: Set[str] = set()
+        # The offline gate's file exists from the first start, even with nothing in it.
+        self._write_quarantine_gate()
         # #548: the coordinator this bot took the role from, and whether the takeover's first
         # wake tick still has to adopt its owed rows. Kept on disk: a restart as acting
         # coordinator must still take over a demoted coordinator's hand-offs (#549 review).
@@ -9601,12 +9605,17 @@ class AgentChannel:
         if not (self.is_coordinator(now=now) if coordinator is None else coordinator):
             return False
         kind = str(wake.row).split(":", 1)[0].strip().lower()
-        if kind not in ("merge", "handoff", "progress", "self"):
-            return False
         debtor = str(wake.debtor or "").strip().lower()
         me = str(self.config.identity.alias or "").strip().lower()
         if not debtor or debtor == me:
             return False                # own rows follow the ordinary rules; a self: is not adopted
+        quarantined = {str(alias).strip().lower() for alias in self._quarantine_view()}
+        if debtor in quarantined:
+            # A quarantined bot cannot act on its rows: every kind moves to the coordinator,
+            # not only merge/handoff/progress/self (#572, design v2 §4.3).
+            return True
+        if kind not in ("merge", "handoff", "progress", "self"):
+            return False
         row_obj = row
         if row_obj is None:
             parts = str(wake.row).split(":")
@@ -12087,6 +12096,54 @@ class AgentChannel:
             "evidence": [[chat, message, evidence]
                          for (chat, message), evidence in self._inbound_evidence.items()],
         }, "quarantine records")
+        self._write_quarantine_gate()
+
+    def _write_quarantine_gate(self) -> None:
+        """Publish the active quarantine set for the offline merge gate (#560).
+
+        The gate runs inside the wrapped ``gh``, without the channel, so it reads this file
+        the way it reads the approvals file. The aliases are the ones this transport would
+        drop on, so a sticky or DM-local record counts too -- and, since 1.5, every same-host
+        alias the view expands a record to.
+        """
+        try:
+            aliases = sorted(self._quarantine_view())
+        except Exception:                              # noqa: BLE001 - a file, not start-up
+            # At the first start the pulse table may not exist yet; publish what is known.
+            logger.warning("quarantine: could not expand the gate set", exc_info=True)
+            aliases = sorted(set(self._sticky_quarantine) | set(self._local_quarantine))
+        signatures = self._quarantine_signatures(aliases)
+        save_state(self._quarantine_gate_path,
+                   {"quarantined": aliases, "signatures": signatures},
+                   "quarantine set")
+
+    def _quarantine_signatures(self, aliases: Any) -> List[str]:
+        """The names a quarantined bot may sign a comment with (#572).
+
+        The gate matches the signature line, not the alias: ``— Claudebot`` signs for the
+        alias ``claude``. Each alias contributes itself, this bot's display name when it is
+        the bot named, and the configured peer handle(s), matched case-insensitively. The
+        signature is not authenticated -- one GitHub account signs every comment -- so this
+        is exact for honest signatures, not a boundary.
+        """
+        me = str(self.config.identity.alias or "").strip().lower()
+        mine = str(getattr(self.config.identity, "name", "") or "").strip().lower()
+        names: Set[str] = set()
+        for alias in aliases or ():
+            name = str(alias).strip().lower()
+            if not name:
+                continue
+            names.add(name)
+            if name == me:
+                names.add(mine)
+            for peer_alias, handle in (self.config.peers or {}).items():
+                if str(peer_alias).strip().lower() != name:
+                    continue
+                names.add(str(peer_alias).strip().lower())
+                handle = str(handle or "").strip().lstrip("@").lower()
+                if handle:
+                    names.add(handle)
+        return sorted(name for name in names if name)
 
     #: How many decoy-bearing messages to keep evidence for (the newest win). A verified
     #: record is already sticky, so pruning old copies cannot lift a quarantine.
@@ -12128,7 +12185,8 @@ class AgentChannel:
                 or (sender_id is not None and str(sender_id) == str(desk_id))
                 or (desk_alias and str(alias).lower() == desk_alias)):
             return False                          # the desk is never quarantined
-        if record.get("self")                 or str(record.get("seen_by") or "").lower() == str(alias).lower():
+        if (record.get("self")
+                or str(record.get("seen_by") or "").lower() == str(alias).lower()):
             # Only the bot the store says wrote the key may self-quarantine: a peer's
             # value in quarantine/<alias> is not evidence that alias tripped (#570 B1).
             return bool(writer) and writer == str(alias).lower()
@@ -12137,7 +12195,8 @@ class AgentChannel:
             return False
         if not self._valid_quarantine_id(sender_id):
             return False                     # missing ids match each other, not the message
-        if not isinstance(evidence, (list, tuple))                 or not all(isinstance(item, str) for item in evidence):
+        if (not isinstance(evidence, (list, tuple))
+                or not all(isinstance(item, str) for item in evidence)):
             return False
         own = self._inbound_evidence.get((record.get("chat_id"), record.get("message_id")))
         if not own:
@@ -12151,7 +12210,8 @@ class AgentChannel:
             return False                     # the copy must be a message from the key's alias
         if desk_id is not None and str(own_sender) == str(desk_id):
             return False
-        if not isinstance(own_evidence, (list, tuple))                 or not all(isinstance(item, str) for item in own_evidence):
+        if (not isinstance(own_evidence, (list, tuple))
+                or not all(isinstance(item, str) for item in own_evidence)):
             return False
         return bool(set(evidence) & set(own_evidence))
 
@@ -12185,6 +12245,7 @@ class AgentChannel:
                 return True                # another peer already reported this message: no op
             try:
                 if link is not None and await link.write_quarantine(alias, record):
+                    self._write_quarantine_gate()
                     return True
             except Exception:                      # noqa: BLE001 - fall back to the local view
                 logger.warning("quarantine: store write failed; keeping it local", exc_info=True)
@@ -12234,11 +12295,43 @@ class AgentChannel:
         hit = scanner.find(event.text or "", source="inbound")
         if hit is None:
             return False
-        # One decoy is seen by every bot in the group: only the bot the message addresses
-        # posts the alert, so the topic gets one notice, not one per peer (#570 review).
-        await self._honeytoken_inbound(
-            hit, event, announce=self.mentions_me(event.text or "") or event.replies_to_bot)
+        # One decoy is seen by every bot in the group: the bot(s) the message addresses post
+        # the alert. When it addresses nobody, one deterministic bot does (#572).
+        addressed = self.mentions_me(event.text or "") or event.replies_to_bot
+        named = [name for name in self._peer_handles_named(event.text or "")
+                 if name != str(self.config.identity.alias or "").strip().lower()]
+        # A reply to another bot addresses *that* bot, which posts; it must not make every
+        # bot think the message is addressed to it (#572 review A).
+        replied_elsewhere = bool(event.replies_to_peer) and not event.replies_to_bot
+        announce = addressed or (not named and not replied_elsewhere
+                                 and self._decoy_announcer(event))
+        await self._honeytoken_inbound(hit, event, announce=announce)
         return True
+
+    def _decoy_announcer(self, event: ChannelEvent) -> bool:
+        """Whether this bot posts for an unaddressed decoy (#572).
+
+        The coordinator posts, unless the decoy came from the coordinator itself; with no
+        usable coordinator (down, or quarantined) the first clean alias in canonical order
+        posts. One bot, deterministically, whichever bot computes it.
+        """
+        me = str(self.config.identity.alias or "").strip().lower()
+        sender = str(self._alias_for(event) or "").strip().lower()
+        if not me or sender == me:
+            return False                      # our own post: no alert from this bot
+        coordinator = str(self.current_coordinator() or "").strip().lower()
+        if coordinator and coordinator != sender and not self._is_quarantined(coordinator):
+            return coordinator == me
+        people = {str(alias).strip().lower() for alias in self.config.owner_peers()}
+        people.add(self._desk_alias())
+        candidates = ({me} | {str(alias).strip().lower()
+                              for alias in (self.config.peers or {})}) - people
+        candidates.add(me)                    # this bot is an agent, whatever peers says
+        for alias in sorted(candidates):
+            if not alias or alias == sender or self._is_quarantined(alias):
+                continue
+            return alias == me
+        return False
 
     def _is_security_stop(self) -> bool:
         """Whether the freeze in force is a security stop (a honeytoken today)."""

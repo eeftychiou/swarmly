@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import tempfile
 import time
 import unittest
@@ -12,6 +13,7 @@ from types import SimpleNamespace as NS
 from swarmly.state import keys as K
 from swarmly.telegram import control_press as cp
 from swarmly.telegram import routing
+from swarmly.telegram.presence import Pulse
 from swarmly.telegram.state_link import StateLink
 from swarmly.telegram.wire import Envelope, MessageType
 from tests.test_telegram_channel import ADMIN_ID, event, make_channel, make_config, run
@@ -33,6 +35,7 @@ class FakeLink:
     """The channel's view of the shared store, without a real Telegram store."""
 
     lease_mode = "off"
+    enabled = False
 
     def __init__(self) -> None:
         self.quarantine = {}
@@ -81,6 +84,7 @@ def channel(*, desk=None, config=None):
     ch.state_link = FakeLink()
     ch.honeytokens = NS(burn=lambda hit: None, refresh=lambda: None,
                         find=lambda text, source="": None)
+    ch.is_coordinator = lambda **kwargs: False
     return ch
 
 
@@ -246,6 +250,15 @@ class TestTheRecord(unittest.TestCase):
 
 
 class TestTheIngressDrop(unittest.TestCase):
+    def test_a_quarantined_bots_assign_is_not_acted_on_over_telegram(self):
+        ch = channel()
+        ch._local_quarantine["codex"] = {"seen_by": "Hermes", "message_id": 1}
+        run(ch.handle_event(event("ASSIGN: @Hermes #559 take this", author_id=PEER_ID,
+                                  username="Codex", is_bot=True, chat_id=GROUP,
+                                  message_id=40, raw=NS(chat=NS(type="group")))))
+        self.assertEqual(ch._test_sender.sent, [])
+        self.assertGreaterEqual(ch.stats.ignored, 1)
+
     def test_a_quarantined_bots_message_is_dropped(self):
         ch = channel()
         ch._local_quarantine["codex"] = {"seen_by": "Hermes", "message_id": 1}
@@ -380,6 +393,142 @@ class TestTheStickyHistory(unittest.TestCase):
         link.refresh_quarantine()
         self.assertIn("codex", ch._sticky_quarantine)
         self.assertIn("codex", ch._quarantine_view())
+
+
+def _bot(alias, name, peers):
+    from tests.test_telegram_channel import make_channel as _make
+    ch = _make(make_config(agent={"alias": alias, "name": name}, peers=peers,
+                           adapter={"type": "echo", "cwd": "/tmp"}))
+    ch.state_link = FakeLink()
+    ch.honeytokens = FakeScanner(FakeHit())
+    ch.is_coordinator = lambda **kwargs: False
+    return ch
+
+
+class TestTheAlertFallback(unittest.TestCase):
+    def _group(self, text, *, message_id=30, alias="Codex", author=PEER_ID):
+        return event(text, author_id=author, username=alias, is_bot=True, chat_id=GROUP,
+                     message_id=message_id, raw=NS(chat=NS(type="group")))
+
+    def test_an_unaddressed_decoy_gets_one_alert_from_the_coordinator(self):
+        ch = channel()
+        ch.honeytokens = FakeScanner(FakeHit())
+        ch.current_coordinator = lambda **kwargs: "Hermes"
+        run(ch.handle_event(self._group("hello ht-1")))
+        self.assertEqual(len(ch._test_sender.sent), 1)
+        self.assertIn("refused a message", ch._test_sender.sent[0]["text"])
+
+    def test_the_coordinator_stays_silent_when_another_bot_is_addressed(self):
+        ch = channel()
+        ch.honeytokens = FakeScanner(FakeHit())
+        ch.current_coordinator = lambda **kwargs: "Hermes"
+        run(ch.handle_event(self._group("@CodexBot hello ht-1")))
+        self.assertEqual(ch._test_sender.sent, [])
+
+    def test_a_reply_to_another_bot_gets_one_alert_from_that_bot(self):
+        coordinator = channel()                 # Hermes, the coordinator
+        coordinator.honeytokens = FakeScanner(FakeHit())
+        coordinator.current_coordinator = lambda **kwargs: "Hermes"
+        replied = self._group("hello ht-1", alias="Antigravity", author=7777)
+        replied.replies_to_peer = "codexbot"
+        run(coordinator.handle_event(replied))
+        self.assertEqual(coordinator._test_sender.sent, [])
+        target = _bot("Codex", "CodexBot",
+                      {"Hermes": "HermesBot", "Antigravity": "AntigravityBot"})
+        to_me = self._group("hello ht-1", alias="Antigravity", author=7777)
+        to_me.replies_to_bot = True
+        run(target.handle_event(to_me))
+        self.assertEqual(len(target._test_sender.sent), 1)
+
+    def test_a_human_peer_first_in_the_order_still_gets_one_alert(self):
+        # "alice" sorts first but is a person, not a bot; Antigravity is the first clean bot.
+        ch = _bot("Antigravity", "AntigravityBot",
+                  {"alice": "alice", "Codex": "CodexBot", "Hermes": "HermesBot"})
+        ch.current_coordinator = lambda **kwargs: None
+        self.assertTrue(ch._decoy_announcer(self._group("hello ht-1")))
+
+    def test_a_decoy_from_the_coordinator_falls_to_the_first_clean_alias(self):
+        peers = {"Hermes": "HermesBot", "Codex": "CodexBot"}
+        coordinator = _bot("Hermes", "HermesBot", peers)
+        coordinator.current_coordinator = lambda **kwargs: "Hermes"
+        decoy = self._group("hello ht-1", alias="Hermes", author=9999)
+        self.assertFalse(coordinator._decoy_announcer(decoy))
+        first = _bot("Antigravity", "AntigravityBot", peers)
+        first.current_coordinator = lambda **kwargs: "Hermes"
+        self.assertTrue(first._decoy_announcer(decoy))
+
+    def test_a_quarantined_coordinator_falls_to_the_first_clean_alias(self):
+        peers = {"Hermes": "HermesBot", "Codex": "CodexBot"}
+        first = _bot("Antigravity", "AntigravityBot", peers)
+        first._local_quarantine["hermes"] = {"seen_by": "Antigravity", "message_id": 1}
+        first.current_coordinator = lambda **kwargs: None   # a quarantined holder yields None
+        self.assertTrue(first._decoy_announcer(self._group("hello ht-1")))
+
+    def test_a_quarantined_bot_gets_no_alert_that_it_cannot_read(self):
+        ch = channel()
+        ch.honeytokens = FakeScanner(FakeHit())
+        ch._local_quarantine["codex"] = {"seen_by": "Hermes", "message_id": 1}
+        run(ch.handle_event(self._group("hello ht-1", message_id=31)))
+        self.assertEqual(ch._test_sender.sent, [])
+
+
+class TestTheOwedRows(unittest.TestCase):
+    def _wake(self, kind="progress"):
+        return NS(row=f"{kind}:-:codex", debtor="codex", topic="tg-1", text="",
+                  escalated=False)
+
+    def test_a_quarantined_debtors_row_is_taken_over_by_the_coordinator(self):
+        ch = channel()
+        ch._local_quarantine["codex"] = {"seen_by": "Hermes", "message_id": 1}
+        self.assertTrue(ch._may_adopt_coordinator_row(
+            self._wake(), coordinator=True, now=1000.0))
+
+    def test_a_quarantined_debtors_verdict_and_fix_rows_move_too(self):
+        ch = channel()
+        ch._local_quarantine["codex"] = {"seen_by": "Hermes", "message_id": 1}
+        for kind in ("verdict", "fix"):
+            self.assertTrue(ch._may_adopt_coordinator_row(
+                self._wake(kind), coordinator=True, now=1000.0), kind)
+
+    def test_a_clean_debtors_progress_row_is_not_taken_over(self):
+        ch = channel()
+        self.assertFalse(ch._may_adopt_coordinator_row(
+            self._wake(), coordinator=True, now=1000.0))
+
+
+class TestTheGateFile(unittest.TestCase):
+    def test_the_active_quarantines_are_written_for_the_offline_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(state={"dir": tmp})
+            cfg.source_path = Path(tmp) / "config.yaml"
+            ch = channel(config=cfg)
+            inbound(ch)                                  # a group hit quarantines codex
+            gate = Path(tmp) / ".agents" / "state" / "quarantine-gate-hermes.json"
+            self.assertTrue(gate.is_file())
+            written = json.loads(gate.read_text(encoding="utf-8"))
+            self.assertEqual(written["quarantined"], ["codex"])
+            self.assertEqual(written["signatures"], ["codex", "codexbot"])
+            ch._local_quarantine["antigravity"] = {"seen_by": "Hermes", "message_id": 2}
+            ch._save_quarantine()
+            self.assertEqual(json.loads(gate.read_text(encoding="utf-8"))["quarantined"],
+                             ["antigravity", "codex"])
+
+
+    def test_the_gate_file_lists_the_same_host_aliases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(state={"dir": tmp},
+                              security={"host_secret": "host-secret"})
+            cfg.source_path = Path(tmp) / "config.yaml"
+            ch = channel(config=cfg)
+            fingerprint = ch.host_fingerprint()
+            ch.presence().note(Pulse(alias="Codex", at=1000.0,
+                                     status={"host": fingerprint}))
+            ch._local_quarantine["codex"] = {"seen_by": "Hermes", "message_id": 1}
+            ch._save_quarantine()
+            gate = json.loads((Path(tmp) / ".agents" / "state"
+                               / "quarantine-gate-hermes.json").read_text(encoding="utf-8"))
+            self.assertEqual(gate["quarantined"], ["codex", "hermes"])
+            self.assertIn("codexbot", gate["signatures"])
 
 
 class TestTheRestart(unittest.TestCase):

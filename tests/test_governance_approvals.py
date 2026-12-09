@@ -538,6 +538,53 @@ class TestMergeGateProtectedPaths(unittest.TestCase):
             with mock.patch.object(mg.subprocess, "run", return_value=done):
                 self.assertIsNone(mg.check("gh", ["pr", "merge", "547"], env_empty))
 
+    def test_a_quarantined_bot_verdict_does_not_count(self):
+        view = _pr_view()
+        self.assertEqual(mg.evaluate(view, quarantined={"codex"}), [])
+        self.assertEqual(
+            mg.evaluate(view, quarantined={"reasonix"}),
+            ["a reviewer's merge verdict", "a QA pass",
+             "(a verdict signed by a quarantined bot was not counted)"])
+
+    def test_merge_gate_check_reads_the_quarantine_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            q_path = Path(tmp) / "quarantine-gate-claude.json"
+            q_path.write_text(json.dumps({"quarantined": ["Reasonix"]}), encoding="utf-8")
+            done = mock.Mock(returncode=0, stdout=json.dumps(_pr_view()))
+            env = {"SWARMLY_ALIAS": "Claude", "SWARMLY_QUARANTINE_FILE": str(q_path)}
+            with mock.patch.object(mg.subprocess, "run", return_value=done):
+                why = mg.check("gh", ["pr", "merge", "547"], env)
+            self.assertIn("a reviewer's merge verdict", why)
+            self.assertIn("a verdict signed by a quarantined bot was not counted", why)
+            q_path.write_text(json.dumps({"quarantined": []}), encoding="utf-8")
+            with mock.patch.object(mg.subprocess, "run", return_value=done):
+                self.assertIsNone(mg.check("gh", ["pr", "merge", "547"], env))
+
+    def test_a_quarantined_bot_is_blocked_by_its_signature_name(self):
+        view = _pr_view()
+        view["comments"] = [{"body": f"Head {HEAD[:7]}: Verdict: merge. QA: pass.\n— Claudebot"}]
+        self.assertEqual(mg.evaluate(view, quarantined={"claude"}), [])       # alias only
+        self.assertEqual(mg.evaluate(view, quarantined={"claude", "claudebot"}),
+                         ["a reviewer's merge verdict", "a QA pass",
+                          "(a verdict signed by a quarantined bot was not counted)"])
+
+    def test_the_quarantine_file_carries_aliases_and_signatures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            q_path = Path(tmp) / "quarantine-gate-claude.json"
+            q_path.write_text(json.dumps({"quarantined": ["claude"],
+                                          "signatures": ["claude", "claudebot"]}),
+                              encoding="utf-8")
+            self.assertEqual(mg.load_quarantine_aliases(q_path), {"claude", "claudebot"})
+            self.assertEqual(mg.load_quarantine_aliases(Path(tmp) / "missing.json"), set())
+
+    def test_guard_prepare_exports_the_quarantine_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = guard.prepare(root / "guard-hermes", "developer",
+                                {"PATH": os.environ.get("PATH", "")}, alias="Hermes")
+            self.assertEqual(env["SWARMLY_QUARANTINE_FILE"],
+                             str(root / "quarantine-gate-hermes.json"))
+
     def test_pr_target_and_check_handle_gh_global_value_options(self):
         for args in (
             ["--hostname", "github.com", "pr", "merge", "547"],
