@@ -688,6 +688,15 @@ and only that: a PR opened from an item moves it to `review`, a merge — or an 
 phase. Green checks plus an approval promoting an item to `qa` is **not** implemented yet; that
 stays the coordinator's `PHASE:` line.
 
+**`PHASE: #N done` settles the item's owed rows (#603).** An authorized `PHASE: #N done` — the
+coordinator's line, applied by the lease holder, or the admin's `/phase #N done` — closes that
+item's `progress` and `hand-off` rows at once, without waiting for unrelated items in the same
+discussion. The admin can also close rows by hand: `/owed close` closes only the discussion's
+own rows (never an item's), `/owed close #N` closes that item's rows (optionally one debtor's,
+`/owed close #N @bot`), and `/owed close --all` closes the whole discussion — the rows that
+carry its place plus those of the work items its registry links. Each reply names what it
+closed.
+
 ### 11.4 General and Swarm pulse are transport-only
 
 With `limits.general_turns: never` **no model turn ever runs in General or 📡 Swarm pulse**.

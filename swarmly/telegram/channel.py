@@ -8762,7 +8762,8 @@ class AgentChannel:
         """``/owed[@bot]``: the rows this bot holds open -- facts, not a model's word (#162).
 
         Read-only, like ``/round``: it reports, it changes nothing, and it costs no turn --
-        except ``/owed close [alias]``, the admin's answer to the stall ladder's last rung.
+        except ``/owed close [<ref>|--all] [alias]``, the admin's answer to the stall
+        ladder's last rung.
         """
         # The ``@`` in ``/owed close @Codex`` names the *debtor*, so it is kept (bug #382),
         # and the word is compared in any case: ``/owed CLOSE`` is the same command.
@@ -8776,41 +8777,133 @@ class AgentChannel:
             return "owed: cannot read the table (the log has the reason); this is not 'nothing is owed'"
 
     def _owed_close_command(self, event: Any, args: List[str]) -> str:
-        """``/owed close [alias]``, from the admin in a discussion: close the rows owed there.
+        """``/owed close [<ref>] [--all] [alias]``, from the admin: close rows, scoped (#603).
 
         The table closes rows on facts and never on a bot's word, so a debt nobody can answer
         any more -- a hand-off about work that ended elsewhere -- climbed to "the admin should
         decide" with nothing the admin could do (live, 27 Oct). The admin's word is that fact.
-        Only rows placed in this discussion close, and only the named debtor's when one is
-        given; a debt on an item, not a place, is closed by GitHub and the round.
+
+        Three forms, because one broad close wiped live rows (live, 9 Dec):
+
+        * bare: only the discussion's **own** rows -- a debt tied to no item. A live ``ci`` or
+          ``progress`` row for an item survives; the reply says how many it kept.
+        * ``<ref>`` (``#N``): that item's rows, whatever their kind, optionally one debtor's.
+        * ``--all``: the whole discussion -- the rows that carry its place plus those of the
+          work items its registry links (an item row carries the item, not the place).
         """
+        from swarmly.telegram import owed as owed_mod
         from swarmly.telegram.owed import Fact, settle
         if event.author_is_bot or not self._is_admin_event(event):
             return "⛔ only the admin can close owed rows"
-        who = args[0].lstrip("@") if args else ""
+        all_flag = any(arg.lower() == "--all" for arg in args)
+        rest = [arg for arg in args if arg.lower() != "--all"]
+        ref = owed_mod.item_of(rest[0]) if rest else ""
+        if all_flag and ref:
+            return ("Usage: /owed close [<ref>] [alias], or /owed close --all [alias] "
+                    "(one item or the whole discussion, not both)")
+        if ref:
+            rest = rest[1:]
+        who = rest[0].lstrip("@") if rest else ""
         if who:
             who = self.config.peer_alias_for(who) or who
         # ``/owed close @A @B`` scopes to the first name only, so the reply says what it did
         # with the rest instead of dropping them silently (#384).
-        ignored = args[1:]
+        ignored = rest[1:]
         note = (f" (only the first name is used; ignored: {', '.join(ignored)})"
                 if ignored else "")
+        place = self._place_key(event.chat_id, event.thread_id)
+        facts: List[Any] = []
+        if all_flag:
+            facts.append(Fact(kind="dismiss_all", item=place, who=who))
+            facts.extend(Fact(kind="dismiss_item", item=item, who=who)
+                         for item in self._owed_discussion_items(event.thread_id))
+        elif ref:
+            facts.append(Fact(kind="dismiss_item", item=ref, who=who))
+        else:
+            facts.append(Fact(kind="dismiss", item=place, who=who))
         try:
             store = self.owed_store()
-            closed = settle(store.load(), Fact(kind="dismiss",
-                                               item=self._place_key(event.chat_id,
-                                                                    event.thread_id),
-                                               who=who))
+            rows = store.load()
+            closed: List[Any] = []
+            for fact in facts:
+                closed.extend(settle(rows, fact))
             if closed:
                 store.save_all(closed)
         except Exception:                          # noqa: BLE001 - the command must answer
             logger.warning("owed: /owed close failed", exc_info=True)
             return "owed: could not close the rows here (the log has the reason)"
+        where = f"on {ref}" if ref else "here"
         if not closed:
-            return f"Nothing{' ' + who if who else ''} owes anything here." + note
+            return f"Nothing{' ' + who if who else ''} owes anything {where}." + note
+        kept = ""
+        if not ref and not all_flag:
+            # The safe default is only useful if the admin can see what it left, and how to
+            # close it (each kept row names an item, so the ref form always has an answer).
+            try:
+                kept_rows = [row for row in store.load()
+                             if row.is_open and row.item
+                             and self._owed_row_in_place(row, place)]
+            except Exception:                      # noqa: BLE001 - the close already landed
+                kept_rows = []
+            if kept_rows:
+                kept = (f"\n(kept {len(kept_rows)} item row(s); "
+                        "/owed close #<ref> or /owed close --all)")
         lines = [f"- {row.debtor} owed {row.owes}" for row in closed[:10]]
         more = f"\n- and {len(closed) - 10} more" if len(closed) > 10 else ""
-        return f"Closed {len(closed)} owed row(s) here{note}:\n" + "\n".join(lines) + more
+        return (f"Closed {len(closed)} owed row(s) {where}{note}:\n"
+                + "\n".join(lines) + more + kept)
+
+    def _owed_row_in_place(self, row: Any, place: str) -> bool:
+        """Whether an owed row is placed in a discussion (its topic or place digest)."""
+        here = str(place or "").lower()
+        return bool(here) and here in (str(getattr(row, "topic", "") or "").lower(),
+                                       str(getattr(row, "key_extra", "") or "").lower())
+
+    def _owed_discussion_items(self, thread_id: Optional[int]) -> List[str]:
+        """The work items a discussion links (``#N``), for ``/owed close --all`` (#603).
+
+        Item rows carry the item, not the place, so "the whole discussion" has to ask the
+        topic registry which items are its own. With no readable registry, only rows that do
+        carry the place close; no item is ever guessed.
+        """
+        if thread_id is None:
+            return []
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        if store is None or not getattr(store, "ready", False):
+            return []
+        try:
+            from swarmly.state import keys as K
+            from swarmly.telegram.owed import item_of
+            record = store.read(K.topic(int(thread_id))) or {}
+        except Exception:                          # noqa: BLE001 - a close must still answer
+            logger.warning("owed: the discussion's links could not be read", exc_info=True)
+            return []
+        if not isinstance(record, dict):
+            return []
+        found: List[str] = []
+        for link in record.get("links") or []:
+            if not isinstance(link, dict) or str(link.get("role") or "") != "work":
+                continue
+            label = item_of(link.get("title")) or item_of(link.get("ref"))
+            if label and label not in found:
+                found.append(label)
+        return found
+
+    def owed_settle_item_done(self, item: Any, *, now: Optional[float] = None) -> List[str]:
+        """A ``PHASE: #N done`` ended #N's work: close its progress and hand-off rows (#603).
+
+        The fact is the item, not the discussion: a topic may still be working on another
+        item, and its rows must survive. Returns one line per row this call closed.
+        """
+        from swarmly.telegram.owed import Fact, item_of, settle
+        label = item_of(item)
+        if not label:
+            return []
+        store = self.owed_store()
+        closed = settle(store.load(), Fact(kind="item_done", item=label), now=now)
+        if closed:
+            store.save_all(closed)
+        return [f"{row.debtor} owed {row.owes} ({row.closed_by})" for row in closed]
 
     def owed_settle_topics_done(self, *, now: Optional[float] = None) -> List[str]:
         """Close the hand-offs made in a topic whose work has all finished since (live, 27 Oct).

@@ -104,6 +104,28 @@ _ROLE_WORDS = {
 
 _SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 
+#: An item as a person writes it in a command or a link title (``#601``, ``601``), and as a
+#: link's URL carries it (``/pull/601``): both name the row's ``#601`` (#603).
+_ITEM_TEXT = re.compile(r"^#?0*(\d+)$")
+_ITEM_URL = re.compile(r"/(?:issues|pull|merge_requests)/(\d+)(?:\D|$)", re.I)
+
+
+def item_of(value: Any) -> str:
+    """The item a ref, a link title or a link URL names, as rows compare it: ``#N`` or ``""``.
+
+    ``#601``, ``601`` and ``https://github.com/o/r/pull/601`` all name one item (#603). A
+    value that names no item (a bot's name, a folder link, prose) returns ``""``, so a caller
+    never guesses one.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    found = _ITEM_TEXT.match(text)
+    if found:
+        return f"#{int(found.group(1))}"
+    found = _ITEM_URL.search(text)
+    return f"#{int(found.group(1))}" if found else ""
+
 
 def normalize_verdict(value: Any, kind: str = "") -> str:
     """A verdict, in the one vocabulary the rows are written in ("" when it is not one).
@@ -504,12 +526,14 @@ class Fact:
     """Something that happened, which may answer one or more rows. Never prose.
 
     ``kind`` is one of ``ci``, ``merge``, ``head``, ``verdict``, ``reply``, ``close``,
-    ``finished``, ``dismiss``; a fact about an item carries its ``item``, and the facts bound to
-    one carry the ``head`` they are about. ``finished`` and ``dismiss`` are about a discussion:
-    their ``item`` is its place (the topic token, or the digest of an untokened one), and a
-    ``finished`` carries ``at``, when the discussion's work finished. A row is closed by the fact
-    that answers *it* -- which is why the same fact closes a CI row and leaves a progress row
-    alone.
+    ``finished``, ``item_done``, ``dismiss``, ``dismiss_item``, ``dismiss_all``; a fact about
+    an item carries its ``item``, and the facts bound to one carry the ``head`` they are about.
+    ``finished``, ``dismiss`` and ``dismiss_all`` are about a discussion: their ``item`` is its
+    place (the topic token, or the digest of an untokened one), and a ``finished`` carries
+    ``at``, when the discussion's work finished. ``item_done`` and ``dismiss_item`` name one
+    item (``#N``): the first settles the work it owes, the second the admin closing it. A row
+    is closed by the fact that answers *it* -- which is why the same fact closes a CI row and
+    leaves a progress row alone.
     """
 
     kind: str
@@ -522,7 +546,8 @@ class Fact:
 
     def __post_init__(self) -> None:
         if self.kind not in ("ci", "merge", "head", "verdict", "reply", "close",
-                             "finished", "dismiss"):
+                             "finished", "item_done", "dismiss", "dismiss_item",
+                             "dismiss_all"):
             raise OwedError(f"unknown fact {self.kind!r}")
 
 
@@ -550,6 +575,17 @@ def closes(row: Row, fact: Fact) -> Optional[str]:
     except OwedError:
         return None                  # not a sha: it cannot be the head a debt is bound to
     same_head = (not head or not row.head or head == row.head)
+    if fact.kind == "item_done":
+        # #603: an authorized PHASE: #N done ends that item's own work -- the progress it owed
+        # and any hand-off made about it -- and nothing else in the discussion.
+        if same_item and row.kind in ("progress", "handoff"):
+            return f"{item} done"
+        return None
+    if fact.kind == "dismiss_item":
+        # #603: /owed close #N -- the admin closes one item's rows, whatever their kind.
+        if same_item and (not who or who.lower() == row.debtor.lower()):
+            return "dismissed by the admin"
+        return None
     if fact.kind == "ci":
         # CI's own result on this head answers the CI row for it, and nothing else: a result
         # is not a review verdict, and a result on older code is not a result on this head.
@@ -620,8 +656,15 @@ def closes(row: Row, fact: Fact) -> Optional[str]:
             return "the topic's work is done"
         return None
     if fact.kind == "dismiss":
-        # The admin's word: the decision the stall ladder's last rung asks for. Any open row
-        # placed in the discussion it was given in, or only the named debtor's.
+        # The admin's word, scoped (#603): a *bare* /owed close closes the discussion's own
+        # rows -- a debt not tied to an item -- and never an item's, so one command cannot
+        # wipe a live CI or progress row.
+        if in_place and not row.item and (not who or who.lower() == row.debtor.lower()):
+            return "dismissed by the admin"
+        return None
+    if fact.kind == "dismiss_all":
+        # #603: /owed close --all -- the whole discussion. Rows whose item it links are settled
+        # by a dismiss_item fact per item, so this one covers what carries the place itself.
         if in_place and (not who or who.lower() == row.debtor.lower()):
             return "dismissed by the admin"
         return None
