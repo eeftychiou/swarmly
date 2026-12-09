@@ -58,12 +58,25 @@ def _note_pulse(channel: Any, chat: int, message_id: int, topic: Any) -> None:
         note(chat, message_id, topic)
 
 
+class ReadOnlyStoreError(RuntimeError):
+    """A read-only reader (the desk) tried to write the store."""
+
+
 class ChannelIO(TelegramIO):
     """Swarm pulse, reached through the transport's bot. Store lines are sent directly, not
-    through the paced reply path: they are small, rare, and their message date is needed."""
+    through the paced reply path: they are small, rare, and their message date is needed.
 
-    def __init__(self, channel: "AgentChannel") -> None:
+    ``read_only`` is the desk's mode: reads (the pin) work, every write refuses loudly rather
+    than half-writing the swarm's record.
+    """
+
+    def __init__(self, channel: "AgentChannel", *, read_only: bool = False) -> None:
         self.channel = channel
+        self.read_only = read_only
+
+    def _write_guard(self) -> None:
+        if self.read_only:
+            raise ReadOnlyStoreError("this reader is read-only: the desk never writes the store")
 
     async def _place(self) -> Any:
         chat = int(self.channel.config.identity.home_channel_id or 0)
@@ -101,6 +114,7 @@ class ChannelIO(TelegramIO):
             raise
 
     async def post_line(self, text: str) -> Posted:
+        self._write_guard()
         chat, topic = await self._pulse_place()
         sent = await self._post(self.channel.bot.send_message, chat, topic, text=text,
                                 disable_notification=True, disable_web_page_preview=True,
@@ -109,6 +123,7 @@ class ChannelIO(TelegramIO):
         return Posted(int(sent.message_id), _date(sent))
 
     async def post_file(self, name: str, data: bytes, caption: str) -> Posted:
+        self._write_guard()
         from aiogram.types import BufferedInputFile
         chat, topic = await self._pulse_place()
         sent = await self._post(self.channel.bot.send_document, chat, topic,
@@ -119,11 +134,13 @@ class ChannelIO(TelegramIO):
         return Posted(int(sent.message_id), _date(sent))
 
     async def pin(self, message_id: int) -> None:
+        self._write_guard()
         chat, _ = await self._place()
         await self.channel.bot.pin_chat_message(chat_id=chat, message_id=message_id,
                                                 disable_notification=True)
 
     async def unpin(self, message_id: int) -> None:
+        self._write_guard()
         chat, _ = await self._place()
         await self.channel.bot.unpin_chat_message(chat_id=chat, message_id=message_id)
 
@@ -146,11 +163,14 @@ class ChannelIO(TelegramIO):
 
 
 class StateLink:
-    """One bot's store, in shadow."""
+    """One bot's store, or -- with ``read_only`` -- the desk's read of the same store."""
 
-    def __init__(self, channel: "AgentChannel", *, clock: Any = time.time) -> None:
+    def __init__(self, channel: "AgentChannel", *, clock: Any = time.time,
+                 read_only: bool = False) -> None:
         self.channel = channel
         self.clock = clock
+        #: The desk's mode: the store is read, never written (no beat, no pin, no snapshot).
+        self.read_only = read_only
         settings = getattr(channel.config, "state", None)
         self.backend = str(getattr(settings, "backend", "off") or "off").lower()
         self.mode = str(getattr(settings, "mode", "shadow") or "shadow").lower()
@@ -200,10 +220,17 @@ class StateLink:
         if not self.enabled or self.store is not None:
             return
         from swarmly.telegram.channel import _state_file
-        self.store = TelegramStore(self.channel.config.identity.alias, ChannelIO(self.channel),
+        self.store = TelegramStore(self.channel.config.identity.alias,
+                                   ChannelIO(self.channel, read_only=self.read_only),
                                    clock=self.clock, cache=_state_file(self.channel.config,
                                                                        "state"))
         self._starting = asyncio.get_running_loop().create_task(self._start())
+
+    async def wait_started(self) -> None:
+        """Wait for the background ``start()`` read; a no-op for an injected store."""
+        task = self._starting
+        if task is not None:
+            await task
 
     async def _start(self) -> None:
         assert self.store is not None
@@ -312,6 +339,8 @@ class StateLink:
 
     async def beat(self, *, now: Optional[float] = None) -> str:
         """Called from the heartbeat. Returns what it did, for the log and a test."""
+        if self.read_only:
+            return "read-only"
         store = self.store
         if store is None:
             return "off"

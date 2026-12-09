@@ -1,0 +1,195 @@
+"""The desk's store and pulse view (dashboard v2 §3.3, slice 2.3, #578).
+
+The acceptance is the issue's: with the same recorded updates, the desk's view equals a
+worker's -- the same store hash, keys, lease and pulse table -- and it is rebuilt from the pin.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import unittest
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+
+from swarmly.state.telegram_store import TelegramStore
+from swarmly.telegram.desk.config import DeskConfig
+from swarmly.telegram.desk.state import DeskState
+from swarmly.telegram.presence import Pulse
+from swarmly.telegram.state_link import ChannelIO, ReadOnlyStoreError
+from swarmly.telegram.wire import Envelope, MessageType, format_message, parse_message
+from tests.test_state_link import link_for
+from tests.test_state_store import Clock, FakeGroup, FakeIO
+from tests.test_telegram_channel import GROUP, event, make_channel, make_config
+
+PEER_ID = 7777
+
+
+def desk_config(tmp, **overrides):
+    desk = {"name": "SwarmDeskBot", "bot_token": "1:x", "home_channel_id": GROUP,
+            "admin_user_id": 42, "state_dir": tmp}
+    desk.update(overrides)
+    return DeskConfig.from_dict({"desk": desk})
+
+
+class RecordingIO(FakeIO):
+    def __init__(self, group, alias):
+        super().__init__(group, alias)
+        self.lines = []
+
+    async def post_line(self, text):
+        posted = await super().post_line(text)
+        self.lines.append((posted.message_id, text))
+        return posted
+
+
+class TestTheStoreView(unittest.TestCase):
+    def test_the_desk_sees_what_a_worker_sees(self):
+        clock = Clock()
+        group = FakeGroup(clock)
+        with TemporaryDirectory() as tmp:
+            worker = link_for(group, "Claudebot", clock)
+            desk = DeskState(desk_config(tmp), clock=clock,
+                             store=TelegramStore("desk", FakeIO(group, "desk"), clock=clock))
+            group.stores["desk"] = desk.link.store
+
+            async def go():
+                await worker.store.start()
+                await desk.start()
+                writer = TelegramStore("writer", FakeIO(group, "writer"), clock=clock)
+                group.stores["writer"] = writer
+                await writer.start()
+                await writer.claim_lease(600)
+                await writer.write("agent/DeepSeek/profile", {"model": "flash"})
+                await writer.write("topic/7", {"title": "round"})
+                await worker.store.refresh()
+                await desk.link.store.refresh()
+                desk.link.refresh_quarantine()
+            asyncio.run(go())
+
+            view = desk.snapshot()
+            self.assertTrue(view["ready"])
+            self.assertEqual(view["hash"], worker.store.state_hash())
+            self.assertEqual(sorted(view["values"]), worker.store.keys())
+            for key in worker.store.keys():
+                self.assertEqual(view["values"][key], worker.store.read(key), key)
+            self.assertEqual(view["lease"]["holder"], "writer")
+            self.assertEqual(view["lease"]["term"], worker.store.lease().term)
+
+    def test_a_state_line_arrives_through_the_desk_handler(self):
+        clock = Clock()
+        group = FakeGroup(clock)
+        with TemporaryDirectory() as tmp:
+            io = RecordingIO(group, "Claudebot")
+            writer = TelegramStore("Claudebot", io, clock=clock)
+            group.stores["Claudebot"] = writer
+            desk = DeskState(desk_config(tmp), clock=clock,
+                             store=TelegramStore("desk", FakeIO(group, "desk"), clock=clock))
+
+            async def go():
+                await writer.start()
+                await desk.start()
+                await writer.claim_lease(600)
+                await writer.write("topic/7", {"title": "from-line"})
+                # Every line is what the desk would receive from Telegram, in order (the
+                # lease first: the write names its term).
+                for message_id, line in io.lines:
+                    ev = event(line, author_id=PEER_ID, username="Claudebot", is_bot=True,
+                               chat_id=GROUP, message_id=message_id,
+                               raw=SimpleNamespace(chat=SimpleNamespace(type="group"),
+                                                   date=clock()))
+                    self.assertTrue(desk.on_message(ev))
+            asyncio.run(go())
+            self.assertEqual(desk.snapshot()["values"].get("topic/7"),
+                             {"title": "from-line"})
+
+    def test_a_fresh_desk_is_rebuilt_from_the_pin(self):
+        clock = Clock()
+        group = FakeGroup(clock)
+        with TemporaryDirectory() as tmp:
+            async def go():
+                writer = TelegramStore("writer", FakeIO(group, "writer"), clock=clock)
+                group.stores["writer"] = writer
+                await writer.start()
+                await writer.claim_lease(600)
+                await writer.write("topic/7", {"title": "pinned"})
+                clock.t += 120
+                self.assertTrue(await writer.publish_snapshot())
+                desk = DeskState(desk_config(tmp), clock=clock,
+                                 store=TelegramStore("desk", FakeIO(group, "desk"),
+                                                     clock=clock))
+                await desk.start()
+                return desk.snapshot()
+            view = asyncio.run(go())
+            self.assertTrue(view["ready"])
+            self.assertEqual(view["values"].get("topic/7"), {"title": "pinned"})
+            self.assertEqual(view["lease"]["holder"], "writer")
+
+    def test_a_configured_state_topic_is_used_for_the_pin(self):
+        with TemporaryDirectory() as tmp:
+            desk = DeskState(desk_config(tmp, state_topic_id=1234))
+        self.assertEqual(asyncio.run(desk.channel._ensure_pulse_topic()), 1234)
+
+    def test_a_store_that_is_not_started_says_so(self):
+        with TemporaryDirectory() as tmp:
+            desk = DeskState(desk_config(tmp))
+        self.assertFalse(desk.snapshot()["ready"])
+        self.assertEqual(desk.snapshot()["values"], {})
+
+
+class TestPulses(unittest.TestCase):
+    def _pulse_event(self):
+        pulse = Pulse(alias="Codex", at=1000.0, rev="abc123", role="reviewer", term=3,
+                      busy_since=990.0, frozen=False,
+                      status={"at": 1000.0, "works": ["t-1"]})
+        line = format_message(Envelope(type=MessageType.STATUS, to="*", intent="PULSE",
+                                       ref="@Codex"),
+                              json.dumps(pulse.to_dict(), sort_keys=True))
+        ev = event(line, author_id=PEER_ID, username="Codex", is_bot=True, chat_id=GROUP,
+                   message_id=5, raw=SimpleNamespace(chat=SimpleNamespace(type="group")))
+        envelope, _body = parse_message(line)
+        return envelope, ev
+
+    def test_a_telegram_pulse_matches_a_workers_table(self):
+        worker = make_channel(make_config())
+        worker.presence_clock = lambda: 1000.0
+        with TemporaryDirectory() as tmp:
+            desk = DeskState(desk_config(tmp), clock=worker.presence_clock)
+            envelope, ev = self._pulse_event()
+            worker._note_peer_liveness(envelope, ev)
+            self.assertTrue(desk.on_message(ev))
+            theirs = worker.presence().peers["Codex"]
+            ours = desk.presence.peers["Codex"]
+            for field in ("last_seen", "busy_since", "frozen", "term", "rev", "role",
+                          "snapshot"):
+                self.assertEqual(getattr(ours, field), getattr(theirs, field), field)
+            self.assertEqual(desk.snapshot()["pulses"]["Codex"]["status"], "busy")
+
+    def test_pulses_from_the_refs_feed_the_same_table(self):
+        clock = Clock()
+        with TemporaryDirectory() as tmp:
+            desk = DeskState(desk_config(tmp), clock=clock)
+        pulses = {"DeepSeek": Pulse(alias="DeepSeek", at=clock.t, rev="r1").to_dict()}
+        self.assertEqual(desk.note_pulses(pulses), 1)
+        self.assertEqual(desk.pulse_view()["DeepSeek"]["rev"], "r1")
+        self.assertEqual(desk.pulse_view()["DeepSeek"]["status"], "up")
+
+
+class TestReadOnly(unittest.TestCase):
+    def test_the_desk_never_beats_the_store(self):
+        clock = Clock()
+        with TemporaryDirectory() as tmp:
+            desk = DeskState(desk_config(tmp), clock=clock)
+        self.assertTrue(desk.link.read_only)
+        self.assertEqual(asyncio.run(desk.link.beat()), "read-only")
+
+    def test_a_read_only_channel_io_refuses_every_write(self):
+        io = ChannelIO(SimpleNamespace(bot=None), read_only=True)
+        for write in (lambda: io.post_line("x"), lambda: io.post_file("x", b"", "x"),
+                      lambda: io.pin(1), lambda: io.unpin(1)):
+            with self.assertRaises(ReadOnlyStoreError):
+                asyncio.run(write())
+
+
+if __name__ == "__main__":
+    unittest.main()

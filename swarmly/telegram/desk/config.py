@@ -9,6 +9,7 @@ The desk is not a worker: it runs no agent and no model, so it does not read the
       home_channel_id: -1001234567890
       admin_user_id: 1234567890     # the human the desk acts for
       state_dir: ~/.swarmly         # optional: the desk's own ledger (2.3)
+      state_topic_id: 1234          # optional: the Swarm pulse topic the store is pinned in
 
 ``bot_token_env`` names an environment variable (a ``.env`` beside the file is read too); with
 neither, ``A2A_DESK_BOT_TOKEN`` is tried. Nothing here is a secret beyond the token, which is
@@ -36,7 +37,7 @@ except ImportError:                        # pragma: no cover - the telegram ext
 
 #: The keys ``desk.yaml`` reads. Anything else is a typo until this list grows.
 KNOWN_KEYS = ("name", "bot_token", "bot_token_env", "home_channel_id", "admin_user_id",
-              "state_dir")
+              "state_dir", "state_topic_id")
 
 #: A private group's message link, ``https://t.me/c/<id>/<topic>/<message>``.
 _CHAT_LINK = re.compile(r"(?:https?://)?t\.me/c/(\d+)(?:/\d+)*/?")
@@ -97,6 +98,9 @@ class DeskConfig:
     home_channel_id: Optional[int] = None
     admin_user_id: Optional[int] = None
     state_dir: Path = field(default_factory=default_state_dir)
+    #: The Swarm pulse topic the store's snapshot is pinned in. Unset: the desk learns it from
+    #: the topic names in its updates (and a pin read at start needs it named).
+    state_topic_id: Optional[int] = None
     source_path: Optional[Path] = None
     #: Keys in the raw file that nothing reads (reported by ``check``, never fatal).
     unknown_keys: List[str] = field(default_factory=list, repr=False, compare=False)
@@ -135,6 +139,7 @@ class DeskConfig:
             home_channel_id=_chat_id(raw.get("home_channel_id")),
             admin_user_id=_as_int("admin_user_id", raw.get("admin_user_id")),
             state_dir=state_dir,
+            state_topic_id=_as_int("state_topic_id", raw.get("state_topic_id")),
             source_path=source_path,
             unknown_keys=_unknown_keys(data, raw),
         )

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
 from swarmly.telegram.desk.config import DeskConfig
@@ -30,10 +31,13 @@ class DeskApp:
     message handler registered; with no bot, aiogram's :class:`Bot` is built from the token.
     """
 
-    def __init__(self, config: DeskConfig, *, bot: Any = None, dispatcher: Any = None) -> None:
+    def __init__(self, config: DeskConfig, *, bot: Any = None, dispatcher: Any = None,
+                 state: Any = None) -> None:
         self.config = config
         self.bot = bot
         self.dispatcher = dispatcher
+        #: The store/pulse reader (2.3); built on ``start`` unless injected.
+        self.state = state
         self.me: Any = None
         self.messages_seen = 0
         self.last_seen: Optional[Dict[str, Any]] = None
@@ -60,6 +64,10 @@ class DeskApp:
         if self.dispatcher is None:
             self.dispatcher = self._build_dispatcher()
         await self._connect()
+        if self.state is None:
+            from swarmly.telegram.desk.state import DeskState
+            self.state = DeskState(self.config, bot=self.bot)
+        await self.state.start()
         logger.info("desk: polling as %s in %s", self.config.username,
                     self.config.home_channel_id)
         await self.dispatcher.start_polling(self.bot)
@@ -116,6 +124,12 @@ class DeskApp:
         logger.info("desk: update chat=%s message=%s from=%s chars=%d",
                     self.last_seen["chat_id"], self.last_seen["message_id"],
                     self.last_seen["from_id"], self.last_seen["text_length"])
+        if self.state is not None:
+            try:
+                self.state.on_message(_event_from(message))
+            except Exception:                      # noqa: BLE001 - one update, not the desk
+                logger.warning("desk: could not read update %s",
+                               self.last_seen.get("message_id"), exc_info=True)
 
 
 async def check_telegram(config: DeskConfig, problems: List[str], notes: List[str]) -> str:
@@ -175,3 +189,25 @@ async def check_telegram(config: DeskConfig, problems: List[str], notes: List[st
         close = getattr(session, "close", None)
         if close is not None:
             await close()
+
+
+def _event_from(message: Any) -> Any:
+    """The fields :class:`DeskState` reads, from an aiogram message (no agent, no routing)."""
+    from swarmly.telegram.topics import name_from_message
+    author = getattr(message, "from_user", None)
+    chat = getattr(message, "chat", None)
+    topic_name, _current = name_from_message(message)
+    text = getattr(message, "text", None) or getattr(message, "caption", None) or ""
+    return SimpleNamespace(
+        text=str(text),
+        chat_id=getattr(chat, "id", None),
+        author_id=getattr(author, "id", None),
+        author_username=getattr(author, "username", None),
+        author_is_bot=bool(getattr(author, "is_bot", False)),
+        message_id=getattr(message, "message_id", None),
+        thread_id=(getattr(message, "message_thread_id", None)
+                   if getattr(message, "is_topic_message", False) else None),
+        topic_name=topic_name,
+        raw=message,
+        real_ingress=True,
+    )
