@@ -100,6 +100,13 @@ class TestDeskYaml(unittest.TestCase):
         self.assertIn("desk.home_channel_id", problems)
         self.assertIn("desk.admin_user_id", problems)
 
+    def test_a_state_topic_is_optional(self):
+        from swarmly.telegram.desk.config import DeskConfig
+        with TemporaryDirectory() as tmp:
+            config = DeskConfig.load(desk_yaml(tmp, GOOD + "  state_topic_id: 1234\n"))
+        self.assertEqual(config.state_topic_id, 1234)
+        self.assertEqual(config.validate(), [])
+
     def test_a_typo_is_named_with_the_closest_key(self):
         from swarmly.telegram.desk.config import DeskConfig
         with TemporaryDirectory() as tmp:
@@ -231,6 +238,34 @@ class TestDeskStart(unittest.TestCase):
         logged = "\n".join(captured.output)
         self.assertIn("chars=", logged)                     # the log did fire
         self.assertNotIn("SECRET", logged)
+
+    def test_starting_the_desk_attaches_the_store_reader(self):
+        app = self._app(bot=FakeBot(), dispatcher=FakeDispatcher())
+        asyncio.run(app.start())
+        # 2.3: the desk reads the store and the pulses from the updates it already polls.
+        self.assertIsNotNone(getattr(app, "state", None))
+
+    def test_a_home_update_reaches_the_state_reader(self):
+        class RecordingState:
+            def __init__(self):
+                self.events = []
+
+            async def start(self):
+                pass
+
+            def on_message(self, event):
+                self.events.append(event)
+
+        state = RecordingState()
+        app = self._app(bot=FakeBot(), dispatcher=FakeDispatcher(), state=state)
+        asyncio.run(app.start())
+        asyncio.run(app.on_message(SimpleNamespace(
+            message_id=11, chat=SimpleNamespace(id=HOME),
+            from_user=SimpleNamespace(id=5, username="Codex", is_bot=True),
+            text="[Codex] STATUS PULSE")))
+        self.assertEqual(len(state.events), 1)
+        self.assertEqual(state.events[0].chat_id, HOME)
+        self.assertTrue(state.events[0].author_is_bot)
 
     def test_an_update_from_another_chat_is_ignored(self):
         app = self._app(bot=FakeBot(), dispatcher=FakeDispatcher())
