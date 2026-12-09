@@ -256,6 +256,38 @@ class StateLink:
             self.quarantine = records
         except Exception:                              # noqa: BLE001 - never kill a beat
             logger.warning("state: could not read the quarantine records", exc_info=True)
+            return
+        # A record that another bot wrote and then deleted before the next view would never
+        # become sticky on this bot: hand the channel every value the log held, oldest first
+        # (#570 review).
+        remember = getattr(self.channel, "_remember_quarantine_history", None)
+        if callable(remember):
+            try:
+                remember(self.quarantine_history())
+            except Exception:                          # noqa: BLE001 - never kill a beat
+                logger.warning("state: could not hand over the quarantine history",
+                               exc_info=True)
+
+    def quarantine_history(self) -> List[Tuple[str, Dict[str, Any], str]]:
+        """Every ``quarantine/<alias>`` value this log has held, oldest first (#570 review)."""
+        store = self.store
+        log = getattr(store, "log", None) if store is not None else None
+        if log is None:
+            return []
+        history: List[Tuple[str, Dict[str, Any], str]] = []
+        try:
+            for key, entry in (getattr(log, "base", None) or {}).items():
+                alias = K.quarantined_alias(key)
+                if alias and isinstance(entry.value, dict):
+                    history.append((alias, entry.value, str(entry.writer or "")))
+            for op in getattr(log, "ops", None) or ():
+                alias = K.quarantined_alias(op.key)
+                if alias and isinstance(op.value, dict):
+                    history.append((alias, op.value, str(op.writer or "")))
+        except Exception:                              # noqa: BLE001 - a log is not the beat
+            logger.warning("state: could not read the quarantine history", exc_info=True)
+            return []
+        return history
 
     async def write_quarantine(self, alias: str, record: Dict[str, Any]) -> bool:
         """Write ``quarantine/<alias>``. False when the store is off or the write lost."""

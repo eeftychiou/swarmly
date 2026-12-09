@@ -37,10 +37,12 @@ class FakeLink:
     def __init__(self) -> None:
         self.quarantine = {}
         self.on_machine_calls = 0
+        self.writes = 0
 
     writer = "hermes"
 
     async def write_quarantine(self, alias, record):
+        self.writes += 1
         self.quarantine[str(alias).lower()] = {**dict(record), "_writer": self.writer}
         return True
 
@@ -198,6 +200,41 @@ class TestTheRecord(unittest.TestCase):
             "evidence": ["ht-1"], "_writer": "other"}
         self.assertNotIn("antigravity", ch._quarantine_view())
 
+    def test_a_malformed_record_cannot_stop_the_view(self):
+        ch = channel()
+        ch.state_link.quarantine["codex"] = {
+            "chat_id": [], "message_id": 1, "seen_by": "Other", "_writer": "other"}
+        ch.state_link.quarantine["antigravity"] = {
+            "chat_id": GROUP, "message_id": 2, "sender_id": PEER_ID,
+            "evidence": {"ht-1": 1}, "seen_by": "Other", "_writer": "other"}
+        view = ch._quarantine_view()
+        self.assertNotIn("codex", view)
+        self.assertNotIn("antigravity", view)
+        ch.state_link.quarantine["deskbot"] = {
+            "self": True, "seen_by": "DeskBot", "_writer": "deskbot"}
+        self.assertIn("deskbot", ch._quarantine_view())   # a good record still works
+
+    def test_a_malformed_record_cannot_stop_routing(self):
+        ch = channel()
+        ch.state_link.quarantine["codex"] = {
+            "chat_id": [], "message_id": 1, "seen_by": "Other", "_writer": "other"}
+        ch.honeytokens = FakeScanner(FakeHit())
+        run(ch.handle_event(event("hi ht-1", author_id=PEER_ID, username="Codex",
+                                  is_bot=True, chat_id=GROUP, message_id=9,
+                                  raw=NS(chat=NS(type="group")))))
+        self.assertIn((GROUP, 9), ch._inbound_evidence)
+
+    def test_a_second_peer_does_not_rewrite_the_same_report(self):
+        ch = channel()
+        ch._inbound_evidence[(GROUP, 1)] = {
+            "sender_id": PEER_ID, "sender": "codex", "evidence": ["ht-1"], "at": 1}
+        record = {"seen_by": "Other", "message_id": 1, "chat_id": GROUP,
+                  "sender_id": PEER_ID, "evidence": ["ht-1"]}
+        ch.state_link.quarantine["codex"] = {**record, "_writer": "other"}
+        self.assertTrue(run(ch._write_quarantine("codex", {**record, "seen_by": "Third"})))
+        self.assertEqual(ch.state_link.writes, 0)
+        self.assertEqual(ch.state_link.quarantine["codex"]["seen_by"], "Other")
+
     def test_the_evidence_keeps_the_newest_entries(self):
         ch = channel()
         for n in range(ch._EVIDENCE_MAX + 5):
@@ -284,6 +321,65 @@ class TestTheUnaddressedScan(unittest.TestCase):
                                   is_bot=True, chat_id=GROUP, message_id=10,
                                   raw=NS(chat=NS(type="group")))))
         self.assertEqual(ch._inbound_evidence, {})
+
+
+class TestTheAlertSweep(unittest.TestCase):
+    def test_only_the_addressed_bot_posts_the_alert(self):
+        ch = channel()
+        ch.honeytokens = FakeScanner(FakeHit())
+        run(ch.handle_event(event("hello ht-1", author_id=PEER_ID, username="Codex",
+                                  is_bot=True, chat_id=GROUP, message_id=20,
+                                  raw=NS(chat=NS(type="group")))))
+        self.assertEqual(ch._test_sender.sent, [])
+        run(ch.handle_event(event("@HermesBot hello ht-1", author_id=7777,
+                                  username="Antigravity", is_bot=True, chat_id=GROUP,
+                                  message_id=21, raw=NS(chat=NS(type="group")))))
+        self.assertEqual(len(ch._test_sender.sent), 1)
+        self.assertIn("refused a message", ch._test_sender.sent[0]["text"])
+
+    def test_a_replayed_decoy_is_announced_once(self):
+        ch = channel()
+        ch.honeytokens = FakeScanner(FakeHit())
+        for _ in range(2):
+            run(ch._honeytoken_inbound(FakeHit(), event(
+                "@HermesBot ht-1", author_id=PEER_ID, username="Codex", is_bot=True,
+                chat_id=GROUP, message_id=22, raw=NS(chat=NS(type="group")))))
+        self.assertEqual(len(ch._test_sender.sent), 1)
+
+
+class TestTheStickyHistory(unittest.TestCase):
+    def test_a_record_deleted_between_views_is_still_sticky(self):
+        ch = channel()
+        ch._inbound_evidence[(GROUP, 7)] = {
+            "sender_id": PEER_ID, "sender": "codex", "evidence": ["ht-1"], "at": 1}
+        link = StateLink(ch)
+        record = {"seen_by": "Other", "message_id": 7, "chat_id": GROUP,
+                  "sender_id": PEER_ID, "evidence": ["ht-1"]}
+
+        class Store:
+            ready = True
+            base = {}
+
+            def keys(self, prefix=""):
+                return []                 # the write and its delete happened between views
+
+            def get(self, key):
+                return None
+
+            def read(self, key):
+                return None
+
+            def ingest(self, **kwargs):
+                return True
+
+        store = Store()
+        store.ops = [NS(key="quarantine/codex", value=record, writer="other"),
+                     NS(key="quarantine/codex", value=None, writer="other")]
+        store.log = store
+        link.store = store
+        link.refresh_quarantine()
+        self.assertIn("codex", ch._sticky_quarantine)
+        self.assertIn("codex", ch._quarantine_view())
 
 
 class TestTheRestart(unittest.TestCase):

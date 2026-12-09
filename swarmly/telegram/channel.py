@@ -11829,16 +11829,22 @@ class AgentChannel:
             address_peers=False)
         await self.send(self._frozen_notice(), allow_when_frozen=True, notice=True)
 
-    async def _honeytoken_inbound(self, hit: Any, event: ChannelEvent) -> None:
+    async def _honeytoken_inbound(self, hit: Any, event: ChannelEvent, *,
+                                  announce: bool = True) -> None:
         """A message that carries a decoy is never handed to the agent. The sender read it;
-        this bot did not, so it is not frozen. Record the sender's quarantine (#559)."""
+        this bot did not, so it is not frozen. Record the sender's quarantine (#559).
+
+        *announce* is False for a message the group's scan saw but that was not addressed to
+        this bot: every peer records the evidence, only the addressed one posts (#570)."""
         sender = event.author_username or event.author_id
+        key = (event.chat_id, event.message_id)
+        repeat = key in self._inbound_evidence        # a replay of a message already recorded
         logger.error("honeytoken %s in a message from %s: not handed to the agent",
                      hit.describe(), sender)
         self.honeytokens.burn(hit)
         if event.author_is_bot:
             alias = self._alias_for(event)
-            self._inbound_evidence[(event.chat_id, event.message_id)] = {
+            self._inbound_evidence[key] = {
                 "sender_id": event.author_id, "sender": str(alias).lower(),
                 "evidence": list(getattr(hit, "ids", ())), "at": time.time()}
             self._prune_evidence()
@@ -11852,6 +11858,8 @@ class AgentChannel:
                 "sender_id": event.author_id, "target_id": event.author_id,
                 "event": f"{event.chat_id}:{event.message_id}",
             }, local=private)
+        if not (announce and not repeat):
+            return
         await self.send(
             f"🍯 {self.config.identity.alias} refused a message from {sender}: it carries "
             f"honeytoken {hit.describe()}, a decoy no agent should have read. Admin: check "
@@ -11866,25 +11874,61 @@ class AgentChannel:
     def _writer_of(self, record: Any) -> str:
         return str((record or {}).get("_writer") or "").strip().lower()
 
+    @staticmethod
+    def _valid_quarantine_id(value: Any) -> bool:
+        """A Telegram id: an int or a string, never a list/dict/bool (#570 blocker)."""
+        return isinstance(value, (int, str)) and not isinstance(value, bool)
+
+    def _remember_verified(self, alias: Any, record: Any) -> bool:
+        """Keep a record that verifies as sticky; True when the sticky map changed."""
+        try:
+            verified = self._quarantine_verified(alias, record)
+        except Exception:                              # noqa: BLE001 - one record, not routing
+            logger.warning("quarantine: ignoring a malformed record for %r", alias)
+            return False
+        if not verified:
+            return False
+        key = str(alias).lower()
+        record = {**dict(record), "_writer": self._writer_of(record)}
+        kept = self._sticky_quarantine.get(key)
+        if kept is not None and self._writer_of(kept) != self._writer_of(record):
+            return False                # only the writer that verified it may update it
+        if record == kept:
+            return False
+        self._sticky_quarantine[key] = record
+        return True
+
+    def _remember_quarantine_history(self, history: Any) -> None:
+        """Make a record sticky from the log, not only when a view happens to see it (#570)."""
+        changed = False
+        for item in history or ():
+            try:
+                alias, value, writer = item
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(value, dict):
+                continue
+            record = {**value, "_writer": str(writer or "")}
+            changed = self._remember_verified(alias, record) or changed
+        if changed:
+            self._save_quarantine()
+
     def _quarantine_view(self) -> Dict[str, Dict[str, Any]]:
         """The active quarantine records: verified shared ones, the sticky ones (#570), and
-        this bot's DM-local ones."""
+        this bot's DM-local ones. A malformed record is ignored, never raised: any bot may
+        write a ``quarantine/*`` value (#570 blocker)."""
         records: Dict[str, Dict[str, Any]] = {}
-        link = getattr(self, "state_link", None)
-        shared = getattr(link, "quarantine", None) or {}
         changed = False
-        for alias, record in shared.items():
-            if not self._quarantine_verified(alias, record):
-                continue                    # an unverifiable overwrite cannot lift the sticky one
-            key = str(alias).lower()
-            kept = self._sticky_quarantine.get(key)
-            if kept is not None and self._writer_of(kept) != self._writer_of(record):
-                continue                    # only the writer that verified it may update it
-            record = {**dict(record), "_writer": self._writer_of(record)}
-            records[key] = record
-            if record != kept:
-                self._sticky_quarantine[key] = record
-                changed = True
+        try:
+            link = getattr(self, "state_link", None)
+            shared = getattr(link, "quarantine", None) or {}
+            for alias, record in shared.items():
+                changed = self._remember_verified(alias, record) or changed
+                kept = self._sticky_quarantine.get(str(alias).lower())
+                if kept is not None:
+                    records[str(alias).lower()] = kept
+        except Exception:                              # noqa: BLE001 - never stop routing
+            logger.warning("quarantine: the shared view could not be read", exc_info=True)
         # A verified record stays until 1.4's release path, even if the store's copy is gone
         # (a delete) or was replaced by someone else's write (#570 review, item 2).
         for alias, record in self._sticky_quarantine.items():
@@ -11897,18 +11941,28 @@ class AgentChannel:
     def _load_quarantine(self) -> None:
         """Restore the DM records, the sticky records and the decoy evidence (#570 review)."""
         saved = load_state(self._quarantine_path, "quarantine records")
+        if not isinstance(saved, dict):
+            return
         for name, target in (("local", self._local_quarantine),
                              ("sticky", self._sticky_quarantine)):
-            for alias, record in (saved.get(name) or {}).items():
+            entries = saved.get(name)
+            if not isinstance(entries, dict):
+                continue
+            for alias, record in entries.items():
                 if isinstance(record, dict):
                     target[str(alias).lower()] = dict(record)
-        for entry in saved.get("evidence") or ():
-            try:
-                chat_id, message_id, evidence = entry
-            except (TypeError, ValueError):
+        evidence = saved.get("evidence")
+        if not isinstance(evidence, list):
+            return
+        for entry in evidence:
+            if not isinstance(entry, (list, tuple)) or len(entry) != 3:
                 continue
-            if isinstance(evidence, dict):
-                self._inbound_evidence[(chat_id, message_id)] = dict(evidence)
+            chat, message, copy = entry
+            if not (self._valid_quarantine_id(chat)
+                    and self._valid_quarantine_id(message)):
+                continue
+            if isinstance(copy, dict):
+                self._inbound_evidence[(chat, message)] = dict(copy)
 
     def _save_quarantine(self) -> None:
         save_state(self._quarantine_path, {
@@ -11949,29 +12003,41 @@ class AgentChannel:
         desk_alias = self._desk_alias()
         target_id = record.get("target_id")
         sender_id = record.get("sender_id")
+        evidence = record.get("evidence")
         writer = str(record.get("_writer") or "").strip().lower()
+        if target_id is not None and not self._valid_quarantine_id(target_id):
+            return False                     # a malformed value is not evidence
         if desk_id is not None and (
                 (target_id is not None and str(target_id) == str(desk_id))
                 or (sender_id is not None and str(sender_id) == str(desk_id))
                 or (desk_alias and str(alias).lower() == desk_alias)):
             return False                          # the desk is never quarantined
-        if record.get("self") \
-                or str(record.get("seen_by") or "").lower() == str(alias).lower():
+        if record.get("self")                 or str(record.get("seen_by") or "").lower() == str(alias).lower():
             # Only the bot the store says wrote the key may self-quarantine: a peer's
             # value in quarantine/<alias> is not evidence that alias tripped (#570 B1).
             return bool(writer) and writer == str(alias).lower()
+        if not (self._valid_quarantine_id(record.get("chat_id"))
+                and self._valid_quarantine_id(record.get("message_id"))):
+            return False
+        if not self._valid_quarantine_id(sender_id):
+            return False                     # missing ids match each other, not the message
+        if not isinstance(evidence, (list, tuple))                 or not all(isinstance(item, str) for item in evidence):
+            return False
         own = self._inbound_evidence.get((record.get("chat_id"), record.get("message_id")))
         if not own:
             return False
-        if sender_id is None or own.get("sender_id") is None:
-            return False                     # missing ids match each other, not the message
-        if str(own.get("sender_id")) != str(sender_id):
+        own_sender, own_evidence = own.get("sender_id"), own.get("evidence")
+        if not self._valid_quarantine_id(own_sender):
+            return False
+        if str(own_sender) != str(sender_id):
             return False
         if str(own.get("sender") or "").lower() != str(alias).lower():
             return False                     # the copy must be a message from the key's alias
-        if desk_id is not None and str(own.get("sender_id")) == str(desk_id):
+        if desk_id is not None and str(own_sender) == str(desk_id):
             return False
-        return bool(set(record.get("evidence") or ()) & set(own.get("evidence") or ()))
+        if not isinstance(own_evidence, (list, tuple))                 or not all(isinstance(item, str) for item in own_evidence):
+            return False
+        return bool(set(evidence) & set(own_evidence))
 
     def _is_quarantined(self, alias: Any) -> bool:
         wanted = str(alias or "").strip().lower()
@@ -11995,6 +12061,12 @@ class AgentChannel:
             return False
         if not local:
             link = getattr(self, "state_link", None)
+            existing = (getattr(link, "quarantine", None) or {}).get(alias.lower())
+            if isinstance(existing, dict) \
+                    and str(existing.get("chat_id")) == str(record.get("chat_id")) \
+                    and str(existing.get("message_id")) == str(record.get("message_id")) \
+                    and self._quarantine_verified(alias, existing):
+                return True                # another peer already reported this message: no op
             try:
                 if link is not None and await link.write_quarantine(alias, record):
                     return True
@@ -12046,7 +12118,10 @@ class AgentChannel:
         hit = scanner.find(event.text or "", source="inbound")
         if hit is None:
             return False
-        await self._honeytoken_inbound(hit, event)
+        # One decoy is seen by every bot in the group: only the bot the message addresses
+        # posts the alert, so the topic gets one notice, not one per peer (#570 review).
+        await self._honeytoken_inbound(
+            hit, event, announce=self.mentions_me(event.text or "") or event.replies_to_bot)
         return True
 
     def _is_security_stop(self) -> bool:
