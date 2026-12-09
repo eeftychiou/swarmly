@@ -1,0 +1,194 @@
+"""The desk's loopback token (dashboard v2 §9, slice 2.5, #580).
+
+The page is the admin's, but the desktop has no Telegram login: the desk writes a 32-byte
+secret to ``<state_dir>/dashboard.token`` (mode 0600), ``desk url`` prints
+``http://127.0.0.1:8787/#t=<token>``, and the page sends it back as
+``Authorization: Bearer <token>``.
+
+One function decides every local request, :func:`authorize`:
+
+* the **peer** must be loopback (``client_address``, never the ``Host`` header);
+* the **Host** must be a loopback name, so a name that resolves to ``127.0.0.1`` cannot be
+  made same-origin with the page (the DNS-rebinding rule of #256);
+* the **Bearer token** must match, compared with :func:`hmac.compare_digest`;
+* a **write** needs a loopback or absent ``Origin`` (CSRF: no cookies, and a cross-origin
+  page cannot set ``Authorization`` without a preflight).
+
+A pass returns a :class:`~swarmly.telegram.authority.Principal` of kind ``DESK``: the table in
+:mod:`swarmly.telegram.authority` gives it tiers 0 to 2 and never tier 3, as §9 says.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hmac
+import ipaddress
+import os
+import secrets
+import tempfile
+from pathlib import Path
+from typing import Optional, Tuple
+from urllib.parse import urlsplit
+
+from swarmly.telegram.authority import Principal, PrincipalKind
+
+#: The token's file name inside the desk's ``state_dir`` (``~/.swarmly`` by default).
+TOKEN_FILE = "dashboard.token"
+#: 32 random bytes, URL-safe: 43 characters of ``[A-Za-z0-9_-]``.
+TOKEN_BYTES = 32
+#: Where the desk serves the page on the loopback (§9), until 2.4 makes it configurable.
+DEFAULT_PORT = 8787
+
+#: Names a ``Host`` header may carry. A name that merely resolves to 127.0.0.1 is not one:
+#: it would be same-origin with the page and could read its responses.
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+class TokenError(RuntimeError):
+    """The token file could not be created, read or replaced."""
+
+
+def token_path(state_dir: str | Path) -> Path:
+    """``<state_dir>/dashboard.token``."""
+    return Path(state_dir).expanduser() / TOKEN_FILE
+
+
+def read_token(path: str | Path) -> Optional[str]:
+    """The token in *path*, or None when the file is absent or empty."""
+    try:
+        text = Path(path).read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise TokenError(f"cannot read {path}: {exc}") from exc
+    return text or None
+
+
+def ensure_token(path: str | Path) -> str:
+    """Read the token, creating it with mode 0600 when it does not exist yet."""
+    path = Path(path)
+    existing = read_token(path)
+    if existing:
+        _private(path)
+        return existing
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        token = secrets.token_urlsafe(TOKEN_BYTES)
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        # Another process won the race: its token is the one in force.
+        raced = read_token(path)
+        if raced:
+            return raced
+        raise TokenError(f"{path} exists but holds no token; rotate it") from None
+    except OSError as exc:
+        raise TokenError(f"cannot create {path}: {exc}") from exc
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(token + "\n")
+    except OSError as exc:
+        with contextlib.suppress(OSError):
+            path.unlink()
+        raise TokenError(f"cannot write {path}: {exc}") from exc
+    return token
+
+
+def _private(path: Path) -> None:
+    """A token file readable by the group or the world is tightened to 0600, or refused."""
+    try:
+        mode = path.stat().st_mode
+    except OSError as exc:
+        raise TokenError(f"cannot read {path}: {exc}") from exc
+    if mode & 0o077:
+        try:
+            os.chmod(path, 0o600)
+        except OSError as exc:
+            raise TokenError(f"{path} is readable by others and cannot be restricted "
+                             f"to 0600: {exc}") from exc
+
+
+def rotate_token(path: str | Path) -> str:
+    """Replace the token atomically, mode 0600. A running desk reads the new one next call."""
+    path = Path(path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        descriptor, temporary = tempfile.mkstemp(prefix=".dashboard.token-",
+                                                 dir=str(path.parent))
+    except OSError as exc:
+        raise TokenError(f"cannot rotate {path}: {exc}") from exc
+    token = secrets.token_urlsafe(TOKEN_BYTES)
+    try:
+        os.chmod(temporary, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(token + "\n")
+        os.replace(temporary, path)
+    except OSError as exc:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise TokenError(f"cannot rotate {path}: {exc}") from exc
+    return token
+
+
+def _bearer(header: str) -> Optional[str]:
+    """The token in ``Authorization: Bearer <token>``, or None for any other shape."""
+    parts = str(header or "").strip().split()
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1]:
+        return None
+    return parts[1]
+
+
+def _loopback_host(host: str) -> bool:
+    """Whether a ``Host`` header names the loopback, port included or not."""
+    text = str(host or "").strip().lower()
+    if not text or any(mark in text for mark in "@/\\"):
+        return False
+    if text in ("::1", "[::1]"):
+        return True
+    try:
+        name = urlsplit("//" + text).hostname
+    except ValueError:                     # an unbracketed IPv6 literal, or junk
+        return False
+    return bool(name) and name.lower() in LOOPBACK_HOSTS
+
+
+def _loopback_origin(origin: str) -> bool:
+    """Whether an ``Origin`` is absent or a loopback page (a write's CSRF check)."""
+    text = str(origin or "").strip()
+    if not text:
+        return True
+    try:
+        parsed = urlsplit(text)
+    except ValueError:
+        return False
+    return (parsed.scheme in ("http", "https")
+            and bool(parsed.hostname)
+            and parsed.hostname.lower() in LOOPBACK_HOSTS)
+
+
+def _loopback_peer(peer: str) -> bool:
+    try:
+        return ipaddress.ip_address(str(peer or "").strip().strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def authorize(*, token: Optional[str], peer: str, host: str, origin: str = "",
+              authorization: str = "", write: bool = False
+              ) -> Tuple[Optional[Principal], str]:
+    """``(principal, why not)`` for one local request: DESK authority, or None and a reason."""
+    if not token:
+        return None, "no local token has been created yet (run: swarmly-telegram desk url)"
+    if not _loopback_peer(peer):
+        return None, "the local token is accepted only from the loopback"
+    if not _loopback_host(host):
+        return None, f"Host {str(host or '')!r} is not a loopback name"
+    presented = _bearer(authorization)
+    if presented is None:
+        return None, "the request carries no Bearer token"
+    # Bytes, not str: a non-ASCII header must be refused, not raise in compare_digest.
+    if not hmac.compare_digest(presented.encode("utf-8", "surrogateescape"),
+                               str(token).encode("utf-8", "surrogateescape")):
+        return None, "the Bearer token is not this desk's"
+    if write and not _loopback_origin(origin):
+        return None, f"a write needs a loopback or absent Origin, not {str(origin)!r}"
+    return Principal(kind=PrincipalKind.DESK, alias="desk", carrier="loopback"), ""

@@ -109,6 +109,15 @@ def build_parser() -> argparse.ArgumentParser:
                               help="interpreter to run (default: the one running this command)")
     desk_install.add_argument("--config", dest="desk_config", default=argparse.SUPPRESS,
                               help="path to this desk's desk.yaml (default: ./desk.yaml)")
+    desk_url = desk_sub.add_parser("url", help="print the loopback URL for the page, with its "
+                                                "local token")
+    desk_url.add_argument("--config", dest="desk_config", default=argparse.SUPPRESS,
+                          help="path to this desk's desk.yaml (default: ./desk.yaml)")
+    desk_token = desk_sub.add_parser("token", help="show or rotate the local token")
+    desk_token.add_argument("--rotate", action="store_true",
+                            help="replace the token (a running desk picks it up)")
+    desk_token.add_argument("--config", dest="desk_config", default=argparse.SUPPRESS,
+                            help="path to this desk's desk.yaml (default: ./desk.yaml)")
 
     sub.add_parser("whoami", help="verify the bot token with getMe")
     sub.add_parser("discover", help="list the chats this bot can see, to find the home channel id")
@@ -1298,6 +1307,10 @@ def _desk(args: argparse.Namespace) -> int:
             return asyncio.run(_desk_check(config, live=not args.offline))
         if args.desk_command == "install":
             return _desk_install(config, args)
+        if args.desk_command == "url":
+            return _desk_url(config)
+        if args.desk_command == "token":
+            return _desk_token(config, rotate=args.rotate)
         return asyncio.run(_desk_run(config))
     except KeyboardInterrupt:
         logger.info("desk stopped by keyboard interrupt")
@@ -1385,6 +1398,38 @@ def _desk_install(config: Any, args: Any) -> int:
         print(text)
         print(f"# save it as {path}")
     print(install.install_steps(target, args.name, path))
+    return 0
+
+
+def _desk_url(config: Any) -> int:
+    """Print the loopback URL with its local token (§9): the one line the token appears on."""
+    from swarmly.telegram.localtoken import DEFAULT_PORT, TokenError, ensure_token, token_path
+    path = token_path(config.state_dir)
+    try:
+        token = ensure_token(path)
+    except TokenError as exc:
+        print(f"desk: {exc}", file=sys.stderr)
+        return 2
+    print(f"http://127.0.0.1:{DEFAULT_PORT}/#t={token}")
+    return 0
+
+
+def _desk_token(config: Any, *, rotate: bool) -> int:
+    """Show the token file, or rotate it. The value is never printed: ``desk url`` prints it."""
+    from swarmly.telegram.localtoken import TokenError, read_token, rotate_token, token_path
+    path = token_path(config.state_dir)
+    if rotate:
+        try:
+            rotate_token(path)
+        except TokenError as exc:
+            print(f"desk: {exc}", file=sys.stderr)
+            return 2
+        print(f"rotated {path}")
+        return 0
+    current = read_token(path)
+    print(f"token file: {path} ({'present' if current else 'MISSING'})")
+    if not current:
+        print("create it with: swarmly-telegram desk url")
     return 0
 
 
