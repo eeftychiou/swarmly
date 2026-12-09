@@ -63,12 +63,17 @@ class DeskPageCase(unittest.TestCase):
                        dispatcher=FakeDispatcher(), state=real_state(self.tmp.name),
                        serve_page=True)
 
-    def get(self, url, path="", *, host="", init="", data=None, method="GET"):
+    def get(self, url, path="", *, host="", init="", bearer="", origin="", data=None,
+            method="GET"):
         headers = {}
         if host:
             headers["Host"] = host
         if init:
             headers[webui.INIT_HEADER] = init
+        if bearer:
+            headers["Authorization"] = "Bearer " + bearer
+        if origin:
+            headers["Origin"] = origin
         if data is not None:
             headers["Content-Type"] = "application/json"
         request = urllib.request.Request(url.rstrip("/") + path, headers=headers,
@@ -89,7 +94,8 @@ class TestThePageRenders(DeskPageCase):
             status, body = self.get(app.server.url)
             self.assertEqual(status, 200)
             self.assertIn(b"Swarm desk", body)
-            status, body = self.get(app.server.url, webui.STATE_PATH)
+            status, body = self.get(app.server.url, webui.STATE_PATH,
+                                    bearer=app.ensure_local_token())
             self.assertEqual(status, 200)
             payload = json.loads(body)
             self.assertEqual([bot["alias"] for bot in payload["bots"]], ["Claudebot"])
@@ -146,6 +152,84 @@ class TestTheMiniAppLogin(DeskPageCase):
         finally:
             asyncio.run(app.stop())
 
+
+
+
+class TestTheLocalToken(DeskPageCase):
+    """§9 (2.5): the desktop page is the admin's, with the token ``desk url`` prints."""
+
+    def test_a_loopback_read_with_the_desk_token_is_the_admin(self):
+        app = self.app()
+        asyncio.run(app.start())
+        try:
+            token = app.ensure_local_token()
+            # The page loads before the token; what is locked is the data behind it.
+            self.assertEqual(self.get(app.server.url)[0], 200)
+            self.assertEqual(self.get(app.server.url, webui.STATE_PATH)[0], 403)
+            status, body = self.get(app.server.url, webui.STATE_PATH, bearer=token)
+            self.assertEqual(status, 200, body)
+            self.assertTrue(json.loads(body)["admin"])
+            # Another token is not this desk's, loopback or not.
+            self.assertEqual(self.get(app.server.url, webui.STATE_PATH,
+                                      bearer=token + "x")[0], 403)
+        finally:
+            asyncio.run(app.stop())
+
+    def test_a_rewritten_host_is_refused_even_with_the_token(self):
+        app = self.app(public_host="desk.example.ts.net")
+        asyncio.run(app.start())
+        try:
+            token = app.ensure_local_token()
+            status, body = self.get(app.server.url, webui.STATE_PATH,
+                                    host="desk.example.ts.net", bearer=token)
+            self.assertEqual(status, 403, body)
+            self.assertIn("loopback", json.loads(body).get("text", ""))
+            # The same token still answers on the loopback Host.
+            self.assertEqual(self.get(app.server.url, webui.STATE_PATH,
+                                      bearer=token)[0], 200)
+        finally:
+            asyncio.run(app.stop())
+
+    def test_the_served_page_takes_the_token_from_the_url_hash(self):
+        """The other half of the door: `desk url` puts the token in the hash, and the page
+        keeps it for the tab and sends it as a Bearer on every read."""
+        app = self.app()
+        asyncio.run(app.start())
+        try:
+            status, body = self.get(app.server.url, webui.SCRIPT_PATH)
+            self.assertEqual(status, 200)
+            script = body.decode("utf-8")
+            self.assertIn("location.hash.match(/(?:^|[#&])t=([^&]*)/)", script)
+            self.assertIn('sessionStorage.setItem("dashboard-token"', script)
+            self.assertIn('headers["Authorization"] = "Bearer " + LOCAL', script)
+        finally:
+            asyncio.run(app.stop())
+
+    def test_a_cross_origin_write_is_refused(self):
+        app = self.app(public_host="desk.example.ts.net")
+        asyncio.run(app.start())
+        try:
+            token = app.ensure_local_token()
+            asked = []
+            # 2.6 wires the write path; the desk is read-only today, so this test installs
+            # one to prove the local token guards writes, not only reads (§9's CSRF rule).
+            app.server.action = lambda body: asked.append(body) or {"ok": True, "text": "ran"}
+            status, body = self.get(
+                app.server.url, webui.ACTION_PATH,
+                data=json.dumps({"action": "x"}).encode(), method="POST",
+                bearer=token, origin="https://desk.example.ts.net")
+            self.assertEqual(status, 403, body)
+            self.assertIn("Origin", json.loads(body).get("text", ""))
+            self.assertEqual(asked, [])              # nothing ran
+            # The loopback page's own origin writes, with the same token.
+            status, body = self.get(
+                app.server.url, webui.ACTION_PATH,
+                data=json.dumps({"action": "x"}).encode(), method="POST", bearer=token,
+                origin="http://127.0.0.1:%d" % app.server.port)
+            self.assertEqual(status, 200, body)
+            self.assertEqual(asked, [{"action": "x"}])
+        finally:
+            asyncio.run(app.stop())
 
 
 if __name__ == "__main__":

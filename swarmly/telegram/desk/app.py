@@ -91,7 +91,8 @@ class DeskApp:
         server = webui.DashboardServer(
             self.web_state, port=int(self.config.web_port or 0),
             public_host=self.config.public_host, title="Swarm desk",
-            bot_token=self.config.bot_token, admin_id=self.config.admin_user_id)
+            bot_token=self.config.bot_token, admin_id=self.config.admin_user_id,
+            authorize=self.authorize_local)          # §9: the loopback page's own token
         try:
             server.start()
         except OSError as exc:
@@ -114,8 +115,8 @@ class DeskApp:
             now=now, snapshots=state.snapshots(now), usage=state.usage(),
             roles=state.roles(), lease=state.lease(), owed=state.owed(),
             registry=state.registry(now),
-            store=webui.state_view(backend="telegram", mode="shadow", enabled=True,
-                                   ready=state.store_ready()))
+            store=webui.state_view(backend=state.link.backend, mode=state.link.mode,
+                                   enabled=True, ready=state.store_ready()))
 
     async def _connect(self) -> None:
         """Verify the token and the configured name *before* changing anything on Telegram.

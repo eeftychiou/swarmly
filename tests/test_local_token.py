@@ -63,6 +63,15 @@ class TestTheTokenFile(unittest.TestCase):
         if os.name != "nt":           # Windows reports synthetic mode bits for every file
             self.assertEqual(stat.S_IMODE(self.token_file().stat().st_mode), 0o600)
 
+    def test_desk_url_uses_the_configured_page_port(self):
+        """2.4 made the port configurable; the link must point at the page that is served."""
+        self.config.write_text(GOOD % (HOME, self.root / "state") + "  web_port: 9100\n",
+                               encoding="utf-8")
+        code, out, err = cli_run(["desk", "url", "--config", str(self.config)])
+        self.assertEqual(code, 0, err)
+        url = out.strip().splitlines()[-1]
+        self.assertTrue(url.startswith("http://127.0.0.1:9100/#t="), url)
+
     def test_desk_url_keeps_the_same_token_on_the_second_run(self):
         first = cli_run(["desk", "url", "--config", str(self.config)])
         second = cli_run(["desk", "url", "--config", str(self.config)])

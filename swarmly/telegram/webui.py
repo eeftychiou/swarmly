@@ -18,8 +18,9 @@ a LAN with no route out, and nothing in it can call home.
 
 **One write, and only while this bot holds the lease.** The server answers ``GET``/``HEAD``
 for the page and its state, and one ``POST`` -- ``/api/action``, the control centre's write
-path (#342) -- which is refused unless it carries a verified admin Mini App ``initData``, the
-loopback included. Everything else is a ``404`` or a ``405``. It binds ``127.0.0.1``, so
+path (#342) -- which is refused unless it carries a verified admin Mini App ``initData``, or,
+when the desk wires its own ``authorize`` hook, that desk's loopback token (§9). Everything
+else is a ``404`` or a ``405``. It binds ``127.0.0.1``, so
 nothing off the host can reach it; slice 2 (a Telegram Mini App over HTTPS) is where an
 address becomes a decision, and that decision is the admin's.
 
@@ -1098,6 +1099,11 @@ class DashboardServer:
     ``action`` is the one write path (#342). It is a plain callable -- the transport hands the
     request to its own dispatch -- so this module stays free of asyncio, and a server without
     one is read-only exactly as before.
+
+    ``authorize`` is the desk's loopback token (§9, 2.5): ``(peer, host, origin,
+    authorization, write) -> (principal, why not)``. With one wired, the loopback page is the
+    admin's and a request without the token is a 403; a public name still needs the Mini App's
+    ``initData``. ``None`` keeps the plain dashboard exactly as it was.
     """
 
     def __init__(self, provider: Callable[[], Mapping[str, Any]], *, port: int = 0,
@@ -1106,7 +1112,9 @@ class DashboardServer:
                  init_max_age: float = INIT_MAX_AGE,
                  read_max_age: float = READ_MAX_AGE,
                  action: Optional[Callable[[Mapping[str, Any]], Mapping[str, Any]]] = None,
-                 memory: Optional[Callable[[], Optional[str]]] = None) -> None:
+                 memory: Optional[Callable[[], Optional[str]]] = None,
+                 authorize: Optional[Callable[..., Tuple[Optional[Any], str]]] = None
+                 ) -> None:
         self.provider = provider
         #: Whether the provider takes this request's topic filters (#438). A provider that
         #: does is called with them; one that does not (a test's ``lambda: {...}``) is called
@@ -1133,6 +1141,11 @@ class DashboardServer:
         #: ``/memory``'s text (#344), served only to a verified admin login. ``None`` means this
         #: page has no memory to show, and that path stays a 404.
         self.memory = memory
+        #: The loopback page's own door (§9, 2.5): the desk's ``authorize_local``, which reads
+        #: ``<state_dir>/dashboard.token`` on each call (so a rotation applies without a
+        #: restart). ``None`` means no local token is wired and the loopback is open, as on a
+        #: transport's own dashboard.
+        self.authorize = authorize
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
 
@@ -1306,14 +1319,53 @@ class DashboardServer:
                     logger.info("web dashboard: refused %s (%s)", what, why)
                 return ok
 
-            def _init_ok(self, query: str) -> Tuple[bool, str]:
-                """``(ok, why not)`` for a read's Mini App ``initData``.
+            def _local(self, *, write: bool) -> Tuple[bool, str, Optional[Any]]:
+                """``(ok, why not, principal)`` for the loopback page's own token (§9, 2.5).
 
-                Reads use ``read_max_age`` (#445): Telegram stamps the payload once, when the
-                Mini App opens, and the page polls with it for as long as it stays open.
+                With no ``authorize`` hook this is the plain dashboard: a loopback request is
+                the operator's, exactly as before. With the desk's hook, the token is the door,
+                and the hook itself refuses a remote peer or a rewritten ``Host`` (and, for a
+                write, a cross-origin ``Origin``) -- so the token is never the only check.
+                """
+                if server.authorize is None:
+                    return True, "ok", None
+                peer = str(self.client_address[0]) if self.client_address else ""
+                try:
+                    principal, why = server.authorize(
+                        peer=peer, host=str(self.headers.get("Host", "") or ""),
+                        origin=str(self.headers.get("Origin", "") or ""),
+                        authorization=str(self.headers.get("Authorization", "") or ""),
+                        write=write)
+                except Exception:                       # noqa: BLE001 - never on the wire
+                    logger.warning("web dashboard: the local token check failed",
+                                   exc_info=True)
+                    return False, "the local token could not be checked", None
+                return principal is not None, why, principal
+
+            def _init_ok(self, query: str) -> Tuple[bool, str, Optional[Any], bool]:
+                """``(ok, why not, local principal, local door)`` for a read.
+
+                The loopback page is answered by the desk's own token when one is wired (§9);
+                a public name still needs the Mini App's ``initData`` -- and a local token
+                *presented* there is refused, never silently ignored, so a proxy that rewrote
+                ``Host`` cannot fall back to an open loopback read. Reads use ``read_max_age``
+                (#445): Telegram stamps the payload once, when the Mini App opens, and the page
+                polls with it for as long as it stays open.
                 """
                 if not server.needs_init(self.headers.get("Host", "")):
-                    return True, "ok"
+                    ok, why, principal = self._local(write=False)
+                    if not ok:
+                        logger.info("web dashboard: refused a local read (%s)", why)
+                    return ok, why, principal, True
+                if server.authorize is not None and self.headers.get("Authorization"):
+                    # §9: the token is accepted only when the TCP peer is loopback *and* Host
+                    # is a loopback name. Let the hook answer, so the refusal says which rule
+                    # failed instead of the token being quietly dropped for an initData check.
+                    _ok, why, _principal = self._local(write=False)
+                    if not _ok:
+                        logger.info("web dashboard: refused a local token under Host %s (%s)",
+                                    self.headers.get("Host", "?"), why)
+                        return False, why, None, True
                 raw = str(self.headers.get(INIT_HEADER, "") or "")
                 if not raw:
                     for key, value in parse_qsl(query, keep_blank_values=True):
@@ -1325,7 +1377,7 @@ class DashboardServer:
                 if not ok:
                     logger.info("web dashboard: refused a request from %s (%s)",
                                 self.headers.get("Host", "?"), why)
-                return ok, why
+                return ok, why, None, False
 
             def do_GET(self) -> None:                       # noqa: N802 - http.server's name
                 path, _, query = self.path.partition("?")
@@ -1368,13 +1420,17 @@ class DashboardServer:
                     self._send(200, body.encode("utf-8"), "application/json")
                     return
                 if path == STATE_PATH:
-                    ok, why = self._init_ok(query)
+                    ok, why, local, local_door = self._init_ok(query)
                     if not ok:
                         refused: Dict[str, Any] = {"error": "not the admin"}
                         if why.startswith("the payload is older than"):
                             # The page can still read; it only lost its login (#445). Say so,
                             # so the page shows the expired banner instead of freezing.
                             refused.update(refused="expired", text=EXPIRED_TEXT)
+                        elif local_door:
+                            # The local token's own words: they say whether it is missing, or
+                            # the request is not from the loopback page (§9).
+                            refused.update(refused="auth", text=why)
                         self._send(403, json.dumps(refused).encode("utf-8"),
                                    "application/json")
                         return
@@ -1386,8 +1442,10 @@ class DashboardServer:
                         # Whether this very request carries the admin's verified login: the
                         # page draws its controls enabled from *this*, never from the mere
                         # presence of some initData in its URL -- a member's login is valid
-                        # and still not the admin's (review, #345).
-                        payload["admin"] = self._admin_ok("a state read")
+                        # and still not the admin's (review, #345). The desk's local token
+                        # (§9) is the admin on this host, so it answers the same question.
+                        payload["admin"] = local is not None or self._admin_ok(
+                            "a state read")
                     except Exception:                       # noqa: BLE001 - never on the wire
                         self._send(503, b'{"error":"unavailable"}', "application/json")
                         return
@@ -1438,21 +1496,23 @@ class DashboardServer:
                     self._write(403, {"ok": False, "refused": "origin",
                                       "text": "that origin may not write here"})
                     return
-                # Every write needs a verified admin Mini App login -- the loopback included
-                # (#342). The plain local page stays read-only, and a write is never weaker
-                # than the state read the same page already has to pass.
-                if server.init_max_age <= 0:
+                # A write needs the admin's login -- the loopback included (#342). Where the
+                # desk wired its local token (§9, 2.5) the loopback page answers with that
+                # token (and the hook refuses a cross-origin Origin); a public name still
+                # needs the Mini App's initData, and a write is never weaker than the state
+                # read the same page already has to pass.
+                if server.authorize is not None \
+                        and not server.needs_init(self.headers.get("Host", "")):
+                    ok, why, _ = self._local(write=True)
+                elif server.init_max_age <= 0:
                     # A write fails closed: the age check is what makes a captured payload
                     # useless, and config refuses a window of 0 anyway (review, #347).
-                    logger.info("web dashboard: refused a write (no init_max_age window)")
-                    self._drain()
-                    self._write(403, {"ok": False, "refused": "auth",
-                                      "text": "this page has no initData window to check"})
-                    return
-                ok, why = verify_init_data(str(self.headers.get(INIT_HEADER, "") or ""),
-                                          bot_token=server.bot_token,
-                                          admin_id=server.admin_id,
-                                          now=time.time(), max_age=server.init_max_age)
+                    ok, why = False, "this page has no initData window to check"
+                else:
+                    ok, why = verify_init_data(str(self.headers.get(INIT_HEADER, "") or ""),
+                                               bot_token=server.bot_token,
+                                               admin_id=server.admin_id,
+                                               now=time.time(), max_age=server.init_max_age)
                 if not ok:
                     logger.info("web dashboard: refused a write (%s)", why)
                     self._drain()

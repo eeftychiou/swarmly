@@ -150,6 +150,15 @@ class TestDeskCheck(unittest.TestCase):
         self.assertIn("SwarmDeskBot", out)
         self.assertIn("OK", out)
 
+    def test_check_says_an_ephemeral_page_port_is_chosen_at_start(self):
+        with TemporaryDirectory() as tmp:
+            path = desk_yaml(tmp, GOOD + "  web_port: 0\n")
+            code, out, err = cli_run(["--log-dir", "off", "desk", "check",
+                                      "--config", str(path), "--offline"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("127.0.0.1 (ephemeral)", out)
+        self.assertNotIn("127.0.0.1:0", out)
+
     def test_check_reports_what_is_missing(self):
         with TemporaryDirectory() as tmp:
             path = desk_yaml(tmp, GOOD.replace('  bot_token: "123:token"\n', ""))

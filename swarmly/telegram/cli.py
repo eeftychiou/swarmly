@@ -1327,7 +1327,9 @@ async def _desk_check(config: Any, live: bool = True) -> int:
     print(f"admin user id   : {config.admin_user_id}")
     print(f"state dir       : {config.state_dir}")
     print(f"state topic     : {config.state_topic_id or '(learned from updates)'}")
-    print(f"page            : 127.0.0.1:{config.web_port} "
+    # 0 is an ephemeral bind (tests): the port is chosen at start, so do not print one.
+    page = f"127.0.0.1:{config.web_port}" if config.web_port else "127.0.0.1 (ephemeral)"
+    print(f"page            : {page} "
           f"({'Mini App ' + config.public_host if config.public_host else 'loopback only'})")
     print(f"token           : {'present' if config.token_is_present() else 'MISSING'}")
     notes: list = []
@@ -1412,7 +1414,8 @@ def _desk_url(config: Any) -> int:
     except TokenError as exc:
         print(f"desk: {exc}", file=sys.stderr)
         return 2
-    print(f"http://127.0.0.1:{DEFAULT_PORT}/#t={token}")
+    # The port the desk actually serves (§9, 2.4): DEFAULT_PORT is only the default.
+    print(f"http://127.0.0.1:{config.web_port or DEFAULT_PORT}/#t={token}")
     return 0
 
 

@@ -730,8 +730,7 @@ function toast(text, cls) {
 // presser reads for the same control.
 async function post(body) {
   try {
-    const headers = {"Content-Type": "application/json"};
-    if (INIT) headers["X-Telegram-Init-Data"] = INIT;
+    const headers = Object.assign({"Content-Type": "application/json"}, authHeaders());
     const response = await fetch(ACTION, {method: "POST", cache: "no-store", headers,
                                           body: JSON.stringify(body)});
     const answer = await response.json().catch(() => ({}));
@@ -869,6 +868,30 @@ const INIT = (() => {
   return match ? decodeURIComponent(match[1]) : "";
 })();
 
+// The desk's local token (§9) arrives in the URL hash too: `desk url` prints the loopback
+// page with `#t=<token>`. It is kept for this tab only (never localStorage), the hash is
+// dropped from the address bar, and every request carries it as a Bearer. A browser that
+// refuses sessionStorage still works for the visit the link was opened in.
+const LOCAL = (() => {
+  const match = location.hash.match(/(?:^|[#&])t=([^&]*)/);
+  let token = match ? decodeURIComponent(match[1]) : "";
+  try {
+    if (token) sessionStorage.setItem("dashboard-token", token);
+    else token = sessionStorage.getItem("dashboard-token") || "";
+  } catch (err) {
+    return token;
+  }
+  if (token && match) history.replaceState(null, "", location.pathname + location.search);
+  return token;
+})();
+
+const authHeaders = () => {
+  const headers = {};
+  if (INIT) headers["X-Telegram-Init-Data"] = INIT;
+  if (LOCAL) headers["Authorization"] = "Bearer " + LOCAL;
+  return headers;
+};
+
 // The write path, and whether this page has the admin's verified login to use it. That is
 // the server's answer (`state.admin`), not the mere presence of some initData in the URL: a
 // member's login is a valid one and still not the admin's. A page opened locally has none
@@ -982,12 +1005,13 @@ function filterBar(registry) {
 
 async function tick() {
   try {
-    const headers = INIT ? {"X-Telegram-Init-Data": INIT} : {};
+    const headers = authHeaders();
     const response = await fetch(STATE + filterQuery(), {cache: "no-store", headers});
     if (!response.ok) {
       const answer = await response.json().catch(() => ({}));
       if (answer.refused === "expired") { expiredBanner(answer.text); return; }
-      throw new Error("status " + response.status);
+      // The server's own words when it has them: a local page without its token says why.
+      throw new Error(answer.text || ("status " + response.status));
     }
     render(await response.json());
   } catch (err) {
