@@ -1327,6 +1327,8 @@ async def _desk_check(config: Any, live: bool = True) -> int:
     print(f"admin user id   : {config.admin_user_id}")
     print(f"state dir       : {config.state_dir}")
     print(f"state topic     : {config.state_topic_id or '(learned from updates)'}")
+    print(f"page            : 127.0.0.1:{config.web_port} "
+          f"({'Mini App ' + config.public_host if config.public_host else 'loopback only'})")
     print(f"token           : {'present' if config.token_is_present() else 'MISSING'}")
     notes: list = []
     if live:

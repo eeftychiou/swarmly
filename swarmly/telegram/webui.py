@@ -892,6 +892,23 @@ def watch_state(*, now: float, snapshots: Sequence[Snapshot] = (),
     }
 
 
+def desk_state(*, now: float, snapshots: Sequence[Snapshot] = (),
+               usage: Optional[Mapping[str, Mapping[str, Any]]] = None,
+               roles: Optional[Mapping[str, str]] = None, lease: Optional[Any] = None,
+               owed: Sequence[Any] = (), registry: Optional[Mapping[str, Any]] = None,
+               store: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    """The desk's page JSON (2.4): the same board, with no round, drift or controls.
+
+    Every input comes from the desk's read-only view (2.3): the peers' pulse snapshots, the
+    store's lease/owed/registry. The desk runs no agent, so there is nothing to press: the
+    page is read-only by construction, and ``action=None`` keeps ``POST`` a 405.
+    """
+    return watch_state(now=now, snapshots=snapshots, usage=usage, roles=roles,
+                       coordinator=str(getattr(lease, "holder", "") or ""),
+                       lease=lease, owed=owed, registry=registry, store=store,
+                       controls=None)
+
+
 def _round_items(round_state: Optional[Any]) -> List[Dict[str, Any]]:
     """The round's items, by name: the checklist progress is all the strip needs (#240)."""
     items = getattr(round_state, "items", None)

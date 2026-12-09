@@ -10,6 +10,8 @@ The desk is not a worker: it runs no agent and no model, so it does not read the
       admin_user_id: 1234567890     # the human the desk acts for
       state_dir: ~/.swarmly         # optional: the desk's own ledger (2.3)
       state_topic_id: 1234          # optional: the Swarm pulse topic the store is pinned in
+      web_port: 8787                # optional: the loopback port the page is served on
+      public_host: desk.example.ts.net  # optional: the name the Mini App is opened under
 
 ``bot_token_env`` names an environment variable (a ``.env`` beside the file is read too); with
 neither, ``A2A_DESK_BOT_TOKEN`` is tried. Nothing here is a secret beyond the token, which is
@@ -37,7 +39,7 @@ except ImportError:                        # pragma: no cover - the telegram ext
 
 #: The keys ``desk.yaml`` reads. Anything else is a typo until this list grows.
 KNOWN_KEYS = ("name", "bot_token", "bot_token_env", "home_channel_id", "admin_user_id",
-              "state_dir", "state_topic_id")
+              "state_dir", "state_topic_id", "web_port", "public_host")
 
 #: A private group's message link, ``https://t.me/c/<id>/<topic>/<message>``.
 _CHAT_LINK = re.compile(r"(?:https?://)?t\.me/c/(\d+)(?:/\d+)*/?")
@@ -101,6 +103,11 @@ class DeskConfig:
     #: The Swarm pulse topic the store's snapshot is pinned in. Unset: the desk learns it from
     #: the topic names in its updates (and a pin read at start needs it named).
     state_topic_id: Optional[int] = None
+    #: The loopback port the read-only page is served on (design v2 §9: 8787).
+    web_port: int = 8787
+    #: The name the Mini App is opened under (Tailscale Funnel). Empty: a loopback page only,
+    #: which needs no ``initData``; with a name, every state read needs the desk's own login.
+    public_host: str = ""
     source_path: Optional[Path] = None
     #: Keys in the raw file that nothing reads (reported by ``check``, never fatal).
     unknown_keys: List[str] = field(default_factory=list, repr=False, compare=False)
@@ -133,6 +140,9 @@ class DeskConfig:
         state = raw.get("state_dir")
         state_dir = Path(str(state)).expanduser() if state else default_state_dir()
 
+        port_raw = raw.get("web_port")
+        web_port = 8787 if port_raw is None or str(port_raw).strip() == "" else \
+            _as_int("web_port", port_raw)
         return cls(
             name=str(raw.get("name") or "").strip().lstrip("@"),
             bot_token=token,
@@ -140,6 +150,8 @@ class DeskConfig:
             admin_user_id=_as_int("admin_user_id", raw.get("admin_user_id")),
             state_dir=state_dir,
             state_topic_id=_as_int("state_topic_id", raw.get("state_topic_id")),
+            web_port=int(web_port if web_port is not None else 8787),
+            public_host=str(raw.get("public_host") or "").strip().lower(),
             source_path=source_path,
             unknown_keys=_unknown_keys(data, raw),
         )
@@ -197,5 +209,10 @@ class DeskConfig:
         if require_token and not self.token_is_present():
             problems.append("no desk bot token: set desk.bot_token, desk.bot_token_env, or "
                             f"{TOKEN_ENV} in the environment")
+        if not 0 <= int(self.web_port or 0) <= 65535:
+            problems.append(f"desk.web_port must be 0-65535 (got {self.web_port})")
+        if "://" in self.public_host or "/" in self.public_host:
+            problems.append("desk.public_host must be a host name, not a URL "
+                            "(e.g. desk.example.ts.net)")
         problems.extend(self.unknown_keys)
         return problems

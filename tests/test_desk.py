@@ -100,6 +100,25 @@ class TestDeskYaml(unittest.TestCase):
         self.assertIn("desk.home_channel_id", problems)
         self.assertIn("desk.admin_user_id", problems)
 
+    def test_the_page_port_and_public_host_are_optional(self):
+        from swarmly.telegram.desk.config import DeskConfig
+        with TemporaryDirectory() as tmp:
+            config = DeskConfig.load(desk_yaml(tmp))
+        self.assertEqual(config.web_port, 8787)
+        self.assertEqual(config.public_host, "")
+        with TemporaryDirectory() as tmp:
+            extra = GOOD + "  web_port: 0\n  public_host: desk.example.ts.net\n"
+            config = DeskConfig.load(desk_yaml(tmp, extra))
+        self.assertEqual(config.web_port, 0)
+        self.assertEqual(config.public_host, "desk.example.ts.net")
+        self.assertEqual(config.validate(), [])
+
+    def test_a_public_host_must_be_a_host_not_a_url(self):
+        from swarmly.telegram.desk.config import DeskConfig
+        with TemporaryDirectory() as tmp:
+            config = DeskConfig.load(desk_yaml(tmp, GOOD + "  public_host: https://x/y\n"))
+        self.assertTrue(any("public_host" in problem for problem in config.validate()))
+
     def test_a_state_topic_is_optional(self):
         from swarmly.telegram.desk.config import DeskConfig
         with TemporaryDirectory() as tmp:
@@ -214,6 +233,7 @@ class TestDeskStart(unittest.TestCase):
         from swarmly.telegram.desk.app import DeskApp
         from swarmly.telegram.desk.config import DeskConfig
         name = kwargs.pop("name", "SwarmDeskBot")
+        kwargs.setdefault("serve_page", False)      # 2.4's page has its own tests
         return DeskApp(DeskConfig.from_dict({"desk": {
             "name": name, "bot_token": "1:x",
             "home_channel_id": HOME, "admin_user_id": 42,
@@ -244,6 +264,20 @@ class TestDeskStart(unittest.TestCase):
         logged = "\n".join(captured.output)
         self.assertIn("chars=", logged)                     # the log did fire
         self.assertNotIn("SECRET", logged)
+
+    def test_starting_the_desk_serves_the_page(self):
+        from swarmly.telegram.desk.app import DeskApp
+        from swarmly.telegram.desk.config import DeskConfig
+        config = DeskConfig.from_dict({"desk": {
+            "name": "SwarmDeskBot", "bot_token": "1:x",
+            "home_channel_id": HOME, "admin_user_id": 42, "web_port": 0}})
+        app = DeskApp(config, bot=FakeBot(), dispatcher=FakeDispatcher())
+        asyncio.run(app.start())
+        try:
+            # 2.4: start() opens the read-only page too (port 0 here: ephemeral).
+            self.assertIsNotNone(getattr(app, "server", None))
+        finally:
+            asyncio.run(app.stop())
 
     def test_starting_the_desk_attaches_the_store_reader(self):
         app = self._app(bot=FakeBot(), dispatcher=FakeDispatcher())

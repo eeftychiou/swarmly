@@ -1,14 +1,15 @@
-"""The desk process: its own Telegram bot, no agent and no model (dashboard v2 §3.3, #577).
+"""The desk process: its own Telegram bot, no agent and no model (dashboard v2 §3.3).
 
-Slice 2.2 is the skeleton: connect with the desk's token, clear any webhook that would fight
-long polling, and read updates. It does not touch the store yet (2.3) or serve the page (2.4),
-so every update is logged and counted, never answered: there is no model here to prompt.
+The skeleton (2.2) connects with the desk's token and reads updates; 2.3 gives it the store
+and pulse view; 2.4 serves the read-only page from that view. Every update is read and
+counted, never answered: there is no model here to prompt.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
@@ -34,12 +35,15 @@ class DeskApp:
     """
 
     def __init__(self, config: DeskConfig, *, bot: Any = None, dispatcher: Any = None,
-                 state: Any = None) -> None:
+                 state: Any = None, serve_page: bool = True) -> None:
         self.config = config
         self.bot = bot
         self.dispatcher = dispatcher
         #: The store/pulse reader (2.3); built on ``start`` unless injected.
         self.state = state
+        self.serve_page = serve_page
+        #: The read-only page server (2.4), once started.
+        self.server: Any = None
         self.me: Any = None
         self.messages_seen = 0
         self.last_seen: Optional[Dict[str, Any]] = None
@@ -74,9 +78,44 @@ class DeskApp:
             from swarmly.telegram.desk.state import DeskState
             self.state = DeskState(self.config, bot=self.bot)
         await self.state.start()
+        self._start_page()
         logger.info("desk: polling as %s in %s", self.config.username,
                     self.config.home_channel_id)
         await self.dispatcher.start_polling(self.bot)
+
+    def _start_page(self) -> None:
+        """Serve the read-only page on the loopback; a busy port is a log line, not a crash."""
+        if not self.serve_page:
+            return
+        from swarmly.telegram import webui
+        server = webui.DashboardServer(
+            self.web_state, port=int(self.config.web_port or 0),
+            public_host=self.config.public_host, title="Swarm desk",
+            bot_token=self.config.bot_token, admin_id=self.config.admin_user_id)
+        try:
+            server.start()
+        except OSError as exc:
+            logger.warning("desk: the page port %s is not free (%s); not serving",
+                           self.config.web_port, exc)
+            return
+        self.server = server
+        logger.info("desk: serving the read-only page at %s (%s)", server.url,
+                    f"Mini App for {server.public_host}" if server.requires_init
+                    else "loopback")
+
+    def web_state(self) -> Dict[str, Any]:
+        """The page's JSON, from the desk's read-only view (2.4)."""
+        from swarmly.telegram import webui
+        state = self.state
+        now = time.time()
+        if state is None:
+            return {"bots": [], "owed": [], "registry": {"ready": False, "topics": []}}
+        return webui.desk_state(
+            now=now, snapshots=state.snapshots(now), usage=state.usage(),
+            roles=state.roles(), lease=state.lease(), owed=state.owed(),
+            registry=state.registry(now),
+            store=webui.state_view(backend="telegram", mode="shadow", enabled=True,
+                                   ready=state.store_ready()))
 
     async def _connect(self) -> None:
         """Verify the token and the configured name *before* changing anything on Telegram.
@@ -99,7 +138,12 @@ class DeskApp:
             await delete(drop_pending_updates=False)
 
     async def stop(self) -> None:
-        """Close the bot session; safe when nothing was started."""
+        """Close the page and the bot session; safe when nothing was started."""
+        if self.server is not None:
+            try:
+                self.server.stop()
+            finally:
+                self.server = None
         session = getattr(self.bot, "session", None)
         close = getattr(session, "close", None)
         if close is not None:

@@ -237,8 +237,11 @@ class StateLink:
         try:
             await self.store.start()
             self.error = ""
-            self.sync_approvals(self.store)
-            self.sync_projects(self.store)
+            if not self.read_only:
+                # These two put the store's record into this bot's local files/router; a
+                # reader (the desk) has neither and must not write either (#588 review).
+                self.sync_approvals(self.store)
+                self.sync_projects(self.store)
             self.refresh_quarantine()
             logger.info("state: ready at position %s, hash %s", self.store.log.last_pos,
                         self.store.state_hash())
