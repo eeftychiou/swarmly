@@ -12291,11 +12291,14 @@ class AgentChannel:
             return False
         # One decoy is seen by every bot in the group: the bot(s) the message addresses post
         # the alert. When it addresses nobody, one deterministic bot does (#572).
-        addressed = (self.mentions_me(event.text or "") or event.replies_to_bot
-                     or bool(event.replies_to_peer))
+        addressed = self.mentions_me(event.text or "") or event.replies_to_bot
         named = [name for name in self._peer_handles_named(event.text or "")
                  if name != str(self.config.identity.alias or "").strip().lower()]
-        announce = addressed or (not named and self._decoy_announcer(event))
+        # A reply to another bot addresses *that* bot, which posts; it must not make every
+        # bot think the message is addressed to it (#572 review A).
+        replied_elsewhere = bool(event.replies_to_peer) and not event.replies_to_bot
+        announce = addressed or (not named and not replied_elsewhere
+                                 and self._decoy_announcer(event))
         await self._honeytoken_inbound(hit, event, announce=announce)
         return True
 
@@ -12313,9 +12316,12 @@ class AgentChannel:
         coordinator = str(self.current_coordinator() or "").strip().lower()
         if coordinator and coordinator != sender and not self._is_quarantined(coordinator):
             return coordinator == me
-        order = sorted({me} | {str(alias).strip().lower()
-                               for alias in (self.config.peers or {})})
-        for alias in order:
+        people = {str(alias).strip().lower() for alias in self.config.owner_peers()}
+        people.add(self._desk_alias())
+        candidates = ({me} | {str(alias).strip().lower()
+                              for alias in (self.config.peers or {})}) - people
+        candidates.add(me)                    # this bot is an agent, whatever peers says
+        for alias in sorted(candidates):
             if not alias or alias == sender or self._is_quarantined(alias):
                 continue
             return alias == me

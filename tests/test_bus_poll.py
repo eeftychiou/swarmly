@@ -1762,4 +1762,6 @@ class TestSwarmLaneQuarantineDrop(unittest.TestCase):
                 asyncio.run(_swarm_lane_step(
                     channel, cfg, Path(tmp), outcome, frozen=False, verify=verify))
             self.assertEqual(outcome.lane_delivered, [])
-            self.assertIn("env1", outcome.lane_quarantined)
+            self.assertEqual(outcome.lane_quarantined,
+                             [{"id": "env1", "lane": "main",
+                               "errors": ["sender is quarantined"]}])

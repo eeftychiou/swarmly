@@ -424,6 +424,28 @@ class TestTheAlertFallback(unittest.TestCase):
         run(ch.handle_event(self._group("@CodexBot hello ht-1")))
         self.assertEqual(ch._test_sender.sent, [])
 
+    def test_a_reply_to_another_bot_gets_one_alert_from_that_bot(self):
+        coordinator = channel()                 # Hermes, the coordinator
+        coordinator.honeytokens = FakeScanner(FakeHit())
+        coordinator.current_coordinator = lambda **kwargs: "Hermes"
+        replied = self._group("hello ht-1", alias="Antigravity", author=7777)
+        replied.replies_to_peer = "codexbot"
+        run(coordinator.handle_event(replied))
+        self.assertEqual(coordinator._test_sender.sent, [])
+        target = _bot("Codex", "CodexBot",
+                      {"Hermes": "HermesBot", "Antigravity": "AntigravityBot"})
+        to_me = self._group("hello ht-1", alias="Antigravity", author=7777)
+        to_me.replies_to_bot = True
+        run(target.handle_event(to_me))
+        self.assertEqual(len(target._test_sender.sent), 1)
+
+    def test_a_human_peer_first_in_the_order_still_gets_one_alert(self):
+        # "alice" sorts first but is a person, not a bot; Antigravity is the first clean bot.
+        ch = _bot("Antigravity", "AntigravityBot",
+                  {"alice": "alice", "Codex": "CodexBot", "Hermes": "HermesBot"})
+        ch.current_coordinator = lambda **kwargs: None
+        self.assertTrue(ch._decoy_announcer(self._group("hello ht-1")))
+
     def test_a_decoy_from_the_coordinator_falls_to_the_first_clean_alias(self):
         peers = {"Hermes": "HermesBot", "Codex": "CodexBot"}
         coordinator = _bot("Hermes", "HermesBot", peers)

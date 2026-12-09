@@ -2008,7 +2008,9 @@ async def _swarm_lane_step(channel: Any, cfg: AgentConfig, repo: Path,
             # delivered so the lane cursor moves past it (#572).
             logger.warning("poll: lane item %s is from quarantined %s; dropped",
                            env_id, sender)
-            outcome.lane_quarantined.append(env_id)
+            outcome.lane_quarantined.append(
+                {"id": env_id, "lane": env.lane,
+                 "errors": ["sender is quarantined"]})
             mark_delivered(cursor, env, batch.bad)
             if not save():
                 return
