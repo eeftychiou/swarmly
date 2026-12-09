@@ -29,6 +29,7 @@ import html
 import json
 import contextvars
 import hashlib
+import hmac
 import logging
 import os
 import re
@@ -675,6 +676,15 @@ HOLD_RELEASE_NOTE_SECONDS = 24 * 3600
 #: one. Quarantine (1.3) and guard violations join this set when they name their ref.
 SECURITY_FREEZE_REFS = frozenset({"honeytoken"})
 
+#: The only shape a pulse host fingerprint may have: the 16 lower-case hex
+#: :meth:`AgentChannel.host_fingerprint` emits. A peer's value is not trusted, and
+#: ``hmac.compare_digest`` raises on non-ASCII, so anything else is ignored before it is used.
+_HOST_FINGERPRINT_RE = re.compile(r"^[0-9a-f]{16}$")
+
+
+def _valid_host_fingerprint(value: Any) -> bool:
+    return isinstance(value, str) and _HOST_FINGERPRINT_RE.fullmatch(value.strip()) is not None
+
 
 class AgentChannel:
     """Routes one Telegram group between a set of agent bots and the admin."""
@@ -930,6 +940,15 @@ class AgentChannel:
         #: evidence is what lets a peer's record still verify on this bot after it restarts.
         self._quarantine_path = _state_file(config, "quarantine")
         self._load_quarantine()
+        # 1.5: the first host fingerprint seen per alias is pinned, so a bot cannot later
+        # move itself (or a host) by editing its own pulse. Kept on disk across restarts.
+        self._host_pins_path = _state_file(config, "host-fingerprints")
+        self._host_pins: Dict[str, str] = {
+            str(alias).strip().lower(): str(fp).strip().lower()
+            for alias, fp in load_state(self._host_pins_path, "host fingerprints").items()
+            if isinstance(alias, str) and _valid_host_fingerprint(fp)}
+        self._host_mismatch_warned: Set[str] = set()
+        self._host_invalid_warned: Set[str] = set()
         # #548: the coordinator this bot took the role from, and whether the takeover's first
         # wake tick still has to adopt its owed rows. Kept on disk: a restart as acting
         # coordinator must still take over a demoted coordinator's hand-offs (#549 review).
@@ -1065,6 +1084,11 @@ class AgentChannel:
         self.drift = DriftLedger(_state_file(config, "drift"))
         # security.honeytokens: None unless the operator turned it on (swarmly/honeytokens.py).
         self.honeytokens = honeytokens_mod.scanner_from_config(config)
+        if (bool(getattr(config.security, "honeytokens", False))
+                and bool(getattr(config.security, "quarantine_host", True))
+                and not str(getattr(config.security, "host_secret", "") or "").strip()):
+            logger.warning("security.quarantine_host is on but security.host_secret is unset; "
+                           "a trip will quarantine only the bot that tripped")
         self._hold_path = _state_file(config, "hold")
         held = load_state(self._hold_path, "hold")
         self._hold: Dict[str, Any] = held if held.get("held") else {}
@@ -3931,6 +3955,87 @@ class AgentChannel:
         return {alias: dict(entry) for alias, entry in self._peers_frozen.items()
                 if entry.get("until") is None or float(entry["until"]) > now}
 
+    def host_fingerprint(self) -> str:
+        """An HMAC of this hostname under ``security.host_secret``, or "".
+
+        Same-host quarantine groups bots by this value. The value is 16 hex characters:
+        enough to group, and it does not disclose the hostname (#22). It is *self-reported*,
+        so it is not authentication; peers pin the first value they see per alias, because a
+        bot that has seen another host's public fingerprint could still claim it once.
+        """
+        secret = str(getattr(self.config.security, "host_secret", "") or "")
+        if not secret:
+            return ""
+        host = (socket.gethostname() or "").strip().lower()
+        return hmac.new(secret.encode("utf-8"), host.encode("utf-8"),
+                        hashlib.sha256).hexdigest()[:16]
+
+    def host_fingerprints(self) -> Dict[str, str]:
+        """Alias -> host fingerprint: this bot's own, and each peer's latest pulse.
+
+        Keys are lower-case, the form the store and ``routing`` use, so a record written as
+        ``Codex`` and a view keyed ``codex`` still agree (#562 review).
+        """
+        out: Dict[str, str] = dict(self._host_pins)
+        mine = self.host_fingerprint()
+        me = str(self.config.identity.alias or "").strip().lower()
+        if mine and me:
+            out[me] = mine
+        changed = False
+        try:
+            for alias, peer in self.presence().peers.items():
+                name = str(alias).strip().lower()
+                observed = (getattr(peer, "snapshot", None) or {}).get("host")
+                if not name or not isinstance(observed, str) or not observed.strip():
+                    continue
+                observed = observed.strip().lower()
+                if not _valid_host_fingerprint(observed):
+                    if name not in self._host_invalid_warned:
+                        self._host_invalid_warned.add(name)
+                        logger.warning("host fingerprint for %s is malformed; ignored", name)
+                    continue
+                pinned = self._host_pins.get(name)
+                if pinned is None:
+                    self._host_pins[name] = observed
+                    out[name] = observed
+                    changed = True
+                    continue
+                out[name] = pinned
+                if pinned != observed and name not in self._host_mismatch_warned:
+                    self._host_mismatch_warned.add(name)
+                    logger.warning("host fingerprint for %s changed (%s -> %s); keeping the "
+                                   "pinned one", name, pinned, observed)
+        except Exception:                      # noqa: BLE001 - a group is not worth a crash
+            logger.debug("host fingerprints: no presence table", exc_info=True)
+        if changed:
+            save_state(self._host_pins_path, self._host_pins, "host fingerprints")
+        return out
+
+    def quarantine_host_group(self, alias: str,
+                              fingerprints: Optional[Mapping[str, str]] = None) -> Set[str]:
+        """Every alias a quarantine of *alias* covers on its host (design v2 §4.3).
+
+        With ``security.quarantine_host`` off, or no fingerprint for *alias*, only *alias*
+        itself. *fingerprints* is the stub a 1.3a record passes (alias -> fingerprint); with
+        none, the live table is read (this bot plus each peer's latest pulse). A fingerprint
+        made under another host secret matches nothing here.
+        """
+        alias = str(alias or "").strip().lower()
+        if not alias:
+            return set()
+        if not bool(getattr(self.config.security, "quarantine_host", True)):
+            return {alias}
+        if not self.host_fingerprint():
+            return {alias}                     # no local secret: never guess a host group
+        source = fingerprints if fingerprints is not None else self.host_fingerprints()
+        table = {str(name).strip().lower(): str(host or "").strip().lower()
+                 for name, host in dict(source).items()
+                 if _valid_host_fingerprint(host)}
+        wanted = table.get(alias) or ""
+        if not wanted:
+            return {alias}
+        return {name for name, host in table.items() if host == wanted} | {alias}
+
     def _peer_security_stop(self, target: str) -> Optional[Dict[str, Any]]:
         """The peer-freeze entry for *target* when it is a security stop, else None."""
         wanted = str(target or "").strip().lstrip("@").lower()
@@ -4564,6 +4669,10 @@ class AgentChannel:
             # cross-bot page Resume can refuse instead of answering done. Older peers
             # ignore the field and then fail closed on a frozen peer with no ref.
             status["freeze_ref"] = str(self._freeze_ref)
+        host = self.host_fingerprint()
+        if host and bool(self.config.security.quarantine_host):
+            # 1.5: same-host quarantine groups bots by this HMAC, never by a hostname.
+            status["host"] = host
         web = self.web_settings()
         if web is not None and getattr(web, "enabled", False):
             status["web"] = {
@@ -11934,6 +12043,13 @@ class AgentChannel:
         for alias, record in self._sticky_quarantine.items():
             records.setdefault(alias, record)
         records.update(getattr(self, "_local_quarantine", None) or {})
+        # 1.5: one evidence-bearing record covers every alias on that host, derived here
+        # rather than written again. The desk is never quarantined by a record.
+        desk_alias = self._desk_alias()
+        for alias, record in list(records.items()):
+            for member in self.quarantine_host_group(alias):
+                if member and member != desk_alias:
+                    records.setdefault(member, record)
         if changed:
             self._save_quarantine()
         return records

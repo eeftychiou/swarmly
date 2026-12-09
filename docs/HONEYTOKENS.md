@@ -28,6 +28,12 @@ Either writes `security.honeytokens: true` into the bot's `config.yaml`. Or add 
 security:
   honeytokens: true
   # honeytokens_file: ~/.swarmly/honeytokens.json   # the default
+  # Same-host quarantine (on by default): every bot on one host sets the same
+  # host_secret; no two hosts share one. The transport sends an HMAC of its
+  # lower-cased hostname, never the hostname. With no secret the feature is
+  # inert and the transport warns at start.
+  # quarantine_host: true
+  # host_secret: "..."        # one secret per host, never global
 ```
 
 ```bash
@@ -108,9 +114,15 @@ token there would end up in a commit. Nothing is planted at the root of the file
   so a model cannot fake this alert or the freeze and resume lines (see "Model words versus
   the transport's own" in [telegram-channel.md](telegram-channel.md)).
 - The token is marked burned in the store, and keeps tripping until the next `plant`.
-- Only a resume that names the bot lifts it: `/resume@<bot>`, or the bot's Resume control. A
-  bare `/resume` for the whole swarm leaves it frozen. Before resuming, look at what the bot
-  was doing. Start a fresh session for the topic if the bot should not remember the decoy.
+- Only the admin's typed, named `/resume@<bot>` on Telegram lifts it. A page Resume or a
+  CONTROL note is refused, and a bare `/resume` for the whole swarm leaves it frozen. Before
+  resuming, look at what the bot was doing. Start a fresh session for the topic if the bot
+  should not remember the decoy.
+- Same-host quarantine groups bots by an HMAC of the lower-cased hostname, under the
+  per-host `security.host_secret`: a trip on one host also stops every bot on it. The first
+  fingerprint seen for a peer is pinned in `.agents/state/host-fingerprints-<alias>.json`
+  and a later change is ignored, so after a legitimate host move (or a wrong first value)
+  delete that file and restart; there is no refresh path in code.
 
 A message carrying a token that arrives *from* someone else is refused, but the receiving bot
 is not frozen, because it never read the decoy. The sender's own transport is the one that

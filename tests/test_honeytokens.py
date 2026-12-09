@@ -2,8 +2,11 @@
 stopped (swarmly/honeytokens.py, the security.honeytokens wiring in the channel)."""
 
 import asyncio
+import hashlib
+import hmac
 import io
 import os
+import socket
 import tempfile
 import time
 import unittest
@@ -14,6 +17,7 @@ from unittest import mock
 
 from swarmly import honeytokens as ht
 from swarmly.telegram import control_press as cp
+from swarmly.telegram.presence import Pulse
 from swarmly.telegram.adapters import EchoAdapter
 from swarmly.telegram.adapters.base import AdapterReply, IncomingMessage, SubprocessAdapter
 from swarmly.telegram.adapters.hermes import HermesAdapter
@@ -805,6 +809,168 @@ class TestPlantOnStartOwners(_Tmp):
         (other / "config.yaml").unlink()                 # that bot was removed
         store, planted = ht.ensure_planted(self.config())
         self.assertIn(ht.BESIDE, planted)
+
+
+class TestSameHostQuarantine(_Tmp):
+    """1.5: same-host quarantine groups by an HMAC host fingerprint, never a hostname."""
+
+    def channel(self, **security):
+        values = {"honeytokens": True, "honeytokens_file": str(self.store_path),
+                  "host_secret": "host-secret"}
+        values.update(security)
+        cfg = make_config(adapter={"type": "echo", "cwd": str(self.workdir)},
+                          security=values)
+        cfg.source_path = self.agent_dir / "config.yaml"
+        return make_channel(cfg, adapter=EchoAdapter("Hermes"))
+
+    def test_the_pulse_carries_an_hmac_not_the_hostname(self):
+        channel = self.channel()
+        hostname = (socket.gethostname() or "").strip().lower()
+        expected = hmac.new(b"host-secret", hostname.encode("utf-8"),
+                            hashlib.sha256).hexdigest()[:16]
+        self.assertEqual(channel.own_pulse(1000.0).status.get("host"), expected)
+        host = channel.host_fingerprint()
+        self.assertEqual(len(host), 16)
+        self.assertNotIn(socket.gethostname(), host)
+        self.assertNotEqual(self.channel(host_secret="another").host_fingerprint(), host)
+        self.assertNotIn("host-secret", repr(channel.config.security))
+        unsigned = self.channel(host_secret="")
+        self.assertEqual(unsigned.host_fingerprint(), "")
+        self.assertNotIn("host", unsigned.own_pulse(1000.0).status)
+
+    def test_one_trip_covers_every_bot_with_the_same_fingerprint(self):
+        channel = self.channel()
+        host = channel.host_fingerprint()
+        stub = {"Codex": host, "Hermes": host, "Antigravity": "f" * 16, "Claude": host}
+        self.assertEqual(channel.quarantine_host_group("Codex", stub),
+                         {"codex", "hermes", "claude"})
+        self.assertEqual(channel.quarantine_host_group("Unknown", stub), {"unknown"})
+
+    def test_quarantine_host_off_covers_only_the_named_bot(self):
+        channel = self.channel(quarantine_host=False)
+        host = channel.host_fingerprint()
+        self.assertEqual(channel.quarantine_host_group(
+            "Codex", {"Codex": host, "Hermes": host}), {"codex"})
+        self.assertNotIn("host", channel.own_pulse(1000.0).status)
+
+    def test_mixed_case_aliases_normalise(self):
+        channel = self.channel()
+        host = channel.host_fingerprint()
+        stub = {"CoDeX": host, "hErMeS": host, "Antigravity": "f" * 16}
+        self.assertEqual(channel.quarantine_host_group("codex", stub),
+                         {"codex", "hermes"})
+        self.assertEqual(channel.quarantine_host_group("CoDeX", stub),
+                         {"codex", "hermes"})
+        channel.presence().note(Pulse(alias="CoDeX", at=1000.0, status={"host": host}))
+        self.assertIn("codex", channel.host_fingerprints())
+
+    def test_a_trip_quarantines_a_same_host_peer(self):
+        channel = self.channel()
+        channel.honeytokens = NS(burn=lambda hit: None)
+        host = channel.host_fingerprint()
+        other = self.channel(host_secret="other-host").host_fingerprint()
+        channel.presence().note(Pulse(alias="Codex", at=1000.0, status={"host": host}))
+        channel.presence().note(Pulse(alias="Antigravity", at=1000.0,
+                                      status={"host": other}))
+        run(channel._honeytoken_tripped(
+            ht.Hit(("ht-1",), "reply"),
+            event("hello", author_id=ADMIN_ID, username="alice", is_bot=False,
+                  message_id=1)))
+        self.assertTrue(channel._is_quarantined("codex"))
+        self.assertFalse(channel._is_quarantined("antigravity"))
+        self.assertTrue(channel._is_quarantined("hermes"))
+
+    def test_a_trip_quarantines_no_peer_when_host_quarantine_is_off(self):
+        channel = self.channel(quarantine_host=False)
+        channel.honeytokens = NS(burn=lambda hit: None)
+        channel.presence().note(Pulse(alias="Codex", at=1000.0,
+                                      status={"host": channel.host_fingerprint()}))
+        run(channel._honeytoken_tripped(
+            ht.Hit(("ht-1",), "reply"),
+            event("hello", author_id=ADMIN_ID, username="alice", is_bot=False,
+                  message_id=1)))
+        self.assertTrue(channel._is_quarantined("hermes"))
+        self.assertFalse(channel._is_quarantined("codex"))
+
+    def test_a_malformed_peer_fingerprint_is_ignored(self):
+        channel = self.channel()
+        host = channel.host_fingerprint()
+        channel.presence().note(Pulse(alias="Codex", at=1000.0, status={"host": host}))
+        channel.presence().note(Pulse(alias="Antigravity", at=1000.0,
+                                      status={"host": "héllo"}))
+        channel.presence().note(Pulse(alias="Claude", at=1000.0, status={"host": "abc"}))
+        with self.assertLogs("swarmly.telegram", level="WARNING") as caught:
+            self.assertEqual(channel.quarantine_host_group("codex"),
+                             {"codex", "hermes"})
+        self.assertEqual(channel.quarantine_host_group("antigravity"), {"antigravity"})
+        # A caller-supplied map is validated too, so a bad value cannot reach the compare.
+        self.assertEqual(channel.quarantine_host_group("claude", {"Claude": "héllo"}),
+                         {"claude"})
+        self.assertNotIn("antigravity", channel.host_fingerprints())
+        self.assertNotIn("claude", channel.host_fingerprints())
+        self.assertTrue(any("malformed" in line for line in caught.output), caught.output)
+
+    def test_the_hostname_is_lowercased_before_hashing(self):
+        with mock.patch("swarmly.telegram.channel.socket.gethostname",
+                        return_value="MyHost"):
+            channel = self.channel()
+            expected = hmac.new(b"host-secret", b"myhost",
+                                hashlib.sha256).hexdigest()[:16]
+            self.assertEqual(channel.host_fingerprint(), expected)
+
+    def test_a_changed_peer_fingerprint_keeps_the_pinned_value(self):
+        channel = self.channel()
+        host = channel.host_fingerprint()
+        other = self.channel(host_secret="other-host").host_fingerprint()
+        channel.presence().note(Pulse(alias="Codex", at=1000.0, status={"host": host}))
+        self.assertEqual(channel.host_fingerprints()["codex"], host)
+        channel.presence().note(Pulse(alias="Codex", at=1001.0, status={"host": other}))
+        with self.assertLogs("swarmly.telegram", level="WARNING") as caught:
+            self.assertEqual(channel.host_fingerprints()["codex"], host)
+        self.assertTrue(any("changed" in line and "codex" in line
+                            for line in caught.output), caught.output)
+        self.assertEqual(channel.quarantine_host_group("codex"), {"codex", "hermes"})
+
+    def test_a_pinned_fingerprint_survives_a_restart(self):
+        first = self.channel()
+        host = first.host_fingerprint()
+        first.presence().note(Pulse(alias="Codex", at=1000.0, status={"host": host}))
+        first.host_fingerprints()
+        second = self.channel(host_secret="other-host")
+        second.presence().note(Pulse(alias="Codex", at=1001.0,
+                                     status={"host": second.host_fingerprint()}))
+        self.assertEqual(second.host_fingerprints()["codex"], host)
+
+    def test_quarantine_host_without_a_secret_warns(self):
+        with self.assertLogs("swarmly.telegram", level="WARNING") as caught:
+            channel = self.channel(host_secret="")
+        self.assertTrue(any("host_secret is unset" in line for line in caught.output),
+                        caught.output)
+        self.assertEqual(channel.host_fingerprint(), "")
+
+    def test_two_hosts_with_different_secrets_do_not_group(self):
+        first = self.channel(host_secret="host-a")
+        second = self.channel(host_secret="host-b")
+        a, b = first.host_fingerprint(), second.host_fingerprint()
+        self.assertNotEqual(a, b)
+        self.assertEqual(first.quarantine_host_group(
+            "Codex", {"Codex": a, "Hermes": a, "Claude": b}), {"codex", "hermes"})
+        self.assertEqual(second.quarantine_host_group(
+            "Codex", {"Codex": b, "Hermes": a}), {"codex"})
+
+    def test_a_fingerprint_from_another_secret_does_not_match(self):
+        channel = self.channel()
+        stub = {"Codex": "a" * 16, "Hermes": channel.host_fingerprint(), "Claude": "b" * 16}
+        self.assertEqual(channel.quarantine_host_group("Codex", stub), {"codex"})
+
+    def test_the_group_comes_from_live_pulses_when_no_stub_is_given(self):
+        channel = self.channel()
+        host = channel.host_fingerprint()
+        channel.presence().note(Pulse(alias="Codex", at=1000.0, status={"host": host}))
+        channel.presence().note(Pulse(alias="Antigravity", at=1000.0,
+                                      status={"host": "c" * 16}))
+        channel.presence().note(Pulse(alias="Claude", at=1000.0, status={}))
+        self.assertEqual(channel.quarantine_host_group("Codex"), {"codex", "hermes"})
 
 
 class TestASecurityStopNeedsTheTypedAdmin(_Tmp):
