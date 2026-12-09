@@ -1,8 +1,9 @@
 """The desk serves the read-only page (dashboard v2 §3.3/§9, slice 2.4, #579).
 
 The page must render from the desk with every worker stopped, and the Mini App's ``initData``
-is checked against the desk's own bot token -- not a worker's. The desk wires no action, so
-every write stays a 405.
+is checked against the desk's own bot token -- not a worker's. Since 3.1 the desk carries the
+admin's presses as its own CONTROL notes, so a write needs the token or the login; the press
+path itself is ``test_desk_actions.py``.
 """
 
 from __future__ import annotations
@@ -101,18 +102,23 @@ class TestThePageRenders(DeskPageCase):
             self.assertEqual([bot["alias"] for bot in payload["bots"]], ["Claudebot"])
             self.assertEqual(payload["bots"][0]["role"], "coordinator")
             self.assertEqual(payload["bots"][0]["turns"], 2)
-            self.assertIsNone(payload["controls"])       # nothing to press on a desk
+            # 3.1: the desk's page offers the admin's presses as the desk's own notes.
+            actions = {row["action"] for row in payload["controls"]["controls"]}
+            self.assertIn("bot.pause", actions)
+            self.assertNotIn("bot.unquarantine", actions)   # tier 3 never leaves Telegram
         finally:
             asyncio.run(app.stop())
 
-    def test_the_desk_has_no_write_path(self):
+    def test_the_desk_page_refuses_a_write_without_its_token(self):
         app = self.app()
         asyncio.run(app.start())
         try:
             status, body = self.get(app.server.url, webui.ACTION_PATH, data=b"{}",
                                     method="POST")
-            self.assertEqual(status, 405)
-            self.assertEqual(json.loads(body)["error"], "read-only")
+            self.assertEqual(status, 403)
+            self.assertEqual(json.loads(body)["refused"], "auth")
+            self.assertEqual(
+                [sent for sent in app.bot.sent if "intent=CONTROL" in sent["text"]], [])
         finally:
             asyncio.run(app.stop())
 
