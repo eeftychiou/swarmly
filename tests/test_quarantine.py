@@ -13,6 +13,7 @@ from types import SimpleNamespace as NS
 from swarmly.state import keys as K
 from swarmly.telegram import control_press as cp
 from swarmly.telegram import routing
+from swarmly.telegram.presence import Pulse
 from swarmly.telegram.state_link import StateLink
 from swarmly.telegram.wire import Envelope, MessageType
 from tests.test_telegram_channel import ADMIN_ID, event, make_channel, make_config, run
@@ -511,6 +512,23 @@ class TestTheGateFile(unittest.TestCase):
             ch._save_quarantine()
             self.assertEqual(json.loads(gate.read_text(encoding="utf-8"))["quarantined"],
                              ["antigravity", "codex"])
+
+
+    def test_the_gate_file_lists_the_same_host_aliases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(state={"dir": tmp},
+                              security={"host_secret": "host-secret"})
+            cfg.source_path = Path(tmp) / "config.yaml"
+            ch = channel(config=cfg)
+            fingerprint = ch.host_fingerprint()
+            ch.presence().note(Pulse(alias="Codex", at=1000.0,
+                                     status={"host": fingerprint}))
+            ch._local_quarantine["codex"] = {"seen_by": "Hermes", "message_id": 1}
+            ch._save_quarantine()
+            gate = json.loads((Path(tmp) / ".agents" / "state"
+                               / "quarantine-gate-hermes.json").read_text(encoding="utf-8"))
+            self.assertEqual(gate["quarantined"], ["codex", "hermes"])
+            self.assertIn("codexbot", gate["signatures"])
 
 
 class TestTheRestart(unittest.TestCase):

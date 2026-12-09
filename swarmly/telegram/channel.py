@@ -12103,9 +12103,15 @@ class AgentChannel:
 
         The gate runs inside the wrapped ``gh``, without the channel, so it reads this file
         the way it reads the approvals file. The aliases are the ones this transport would
-        drop on, so a sticky or DM-local record counts too.
+        drop on, so a sticky or DM-local record counts too -- and, since 1.5, every same-host
+        alias the view expands a record to.
         """
-        aliases = sorted(self._quarantine_view())
+        try:
+            aliases = sorted(self._quarantine_view())
+        except Exception:                              # noqa: BLE001 - a file, not start-up
+            # At the first start the pulse table may not exist yet; publish what is known.
+            logger.warning("quarantine: could not expand the gate set", exc_info=True)
+            aliases = sorted(set(self._sticky_quarantine) | set(self._local_quarantine))
         signatures = self._quarantine_signatures(aliases)
         save_state(self._quarantine_gate_path,
                    {"quarantined": aliases, "signatures": signatures},
