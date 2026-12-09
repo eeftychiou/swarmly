@@ -2,3 +2,5 @@
 prune tests
 prune build
 prune a2a
+# The page's own files (#576): the wheel gets them from package-data, the sdist from here.
+recursive-include swarmly/telegram/web *.html *.css *.js

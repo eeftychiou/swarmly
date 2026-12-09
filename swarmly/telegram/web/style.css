@@ -1,0 +1,156 @@
+/* The design system (#343). Every colour is a token here, and the dark block defines every
+   one of those names again, so no part of the page is left unstyled in either scheme. Spacing
+   and type are tokens too, but they never change with the scheme. Contrast is WCAG AA or
+   better against the surface each token is used on. */
+:root {
+  --bg: #f4f6f9; --card: #ffffff; --ink: #10151c; --dim: #4b5563; --line: #d7dde6;
+  --accent: #1f5fd1; --ok: #14683f; --warn: #7a4f00; --bad: #b3261e; --frozen: #4c3aa8;
+  --shadow: 0 1px 2px rgba(16, 21, 28, .07);
+  --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px; --space-5: 24px;
+  --radius: 12px; --pill: 999px; --wrap: 1180px;
+  --font: 15px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-small: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-tiny: 12px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-title: 600 19px/1.2 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-head: 600 13px/1.3 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+/* Two palettes, and three ways to be in one of them: the phone's own preference, what the
+   Mini App's chat says (the data-theme attribute), and the chat's own colours (#347 review).
+   An attribute is a *whole* palette, not a hint: an explicit one wins over the system's, so
+   no token is ever left over from the other scheme. */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0d1117; --card: #161b22; --ink: #eef2f7; --dim: #a7b2c0; --line: #29313c;
+    --accent: #8fbaff; --ok: #5ad597; --warn: #f0b429; --bad: #ff9a94; --frozen: #b8a9ff;
+    --shadow: 0 1px 2px rgba(0, 0, 0, .5);
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0d1117; --card: #161b22; --ink: #eef2f7; --dim: #a7b2c0; --line: #29313c;
+  --accent: #8fbaff; --ok: #5ad597; --warn: #f0b429; --bad: #ff9a94; --frozen: #b8a9ff;
+  --shadow: 0 1px 2px rgba(0, 0, 0, .5);
+}
+:root[data-theme="light"] {
+  --bg: #f4f6f9; --card: #ffffff; --ink: #10151c; --dim: #4b5563; --line: #d7dde6;
+  --accent: #1f5fd1; --ok: #14683f; --warn: #7a4f00; --bad: #b3261e; --frozen: #4c3aa8;
+  --shadow: 0 1px 2px rgba(16, 21, 28, .07);
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body { margin: 0; padding: var(--space-3); background: var(--bg); color: var(--ink);
+  font: var(--font); overflow-wrap: anywhere; }
+.wrap { max-width: var(--wrap); margin: 0 auto; }
+
+/* The header: the round, who coordinates, the lease, how the bots stand, what it costs. */
+header.top { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+  box-shadow: var(--shadow); padding: var(--space-3); margin-bottom: var(--space-3); }
+.title { display: flex; align-items: baseline; gap: var(--space-2); flex-wrap: wrap; }
+h1 { font: var(--font-title); margin: 0; }
+.sub { color: var(--dim); font: var(--font-small); }
+nav.tabs { display: flex; flex-wrap: wrap; gap: var(--space-1); margin-top: var(--space-3); }
+nav.tabs a { text-decoration: none; color: var(--ink); border: 1px solid var(--line);
+  border-radius: var(--pill); padding: 3px 10px; font: var(--font-small); }
+nav.tabs a:hover, nav.tabs a:focus-visible { border-color: var(--accent); color: var(--accent); }
+.health { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-2);
+  margin-top: var(--space-3); }
+.pill { font: var(--font-small); color: var(--dim); border: 1px solid var(--line);
+  border-radius: var(--pill); padding: 2px 9px; }
+.pill b { color: var(--ink); font-weight: 600; }
+.pill.bad { color: var(--bad); border-color: currentColor; }
+
+main { display: grid; gap: var(--space-3); }
+section.panel { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+  box-shadow: var(--shadow); padding: var(--space-3); scroll-margin-top: var(--space-3); }
+h2 { font: var(--font-head); text-transform: uppercase; letter-spacing: .05em; color: var(--dim);
+  margin: 0 0 var(--space-2); }
+.note { font: var(--font-small); color: var(--dim); margin: 0; }
+/* The Topics panel's filters (#438): chips that toggle, and one "reset" that clears them.
+   A selected chip is the accent, so a filtered view is never mistaken for the whole registry. */
+.filters { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 10px; }
+.chip { font: var(--font-small); color: var(--dim); background: transparent; cursor: pointer;
+  border: 1px solid var(--line); border-radius: var(--pill); padding: 2px 10px; }
+.chip.on { color: var(--accent); border-color: var(--accent); font-weight: 600; }
+.card { border: 1px solid var(--line); border-radius: var(--radius); padding: var(--space-2)
+  var(--space-3); margin-bottom: var(--space-2); }
+.card:last-child { margin-bottom: 0; }
+.card .top { display: flex; align-items: baseline; gap: var(--space-2); flex-wrap: wrap; }
+.alias { font-weight: 600; }
+.badge { font: var(--font-tiny); font-weight: 600; padding: 1px 8px; border-radius: var(--pill);
+  border: 1px solid currentColor; }
+.badge.working { color: var(--accent); } .badge.idle { color: var(--ok); }
+.badge.paused { color: var(--dim); } .badge.frozen { color: var(--frozen); }
+.badge.stuck, .badge.due { color: var(--warn); } .badge.down { color: var(--bad); }
+.card .doing { margin-top: var(--space-1); font: var(--font); }
+.card .meta, .line, .binding { margin-top: var(--space-1); color: var(--dim);
+  font: var(--font-small); display: flex; flex-wrap: wrap; gap: 2px var(--space-2); }
+.line { margin-top: 0; padding: var(--space-1) 0; border-top: 1px solid var(--line); }
+.line:first-of-type { border-top: 0; }
+.ref { font-weight: 600; color: var(--ink); }
+table { width: 100%; border-collapse: collapse; font: var(--font-small); }
+th, td { text-align: right; padding: 5px 4px; border-top: 1px solid var(--line); }
+th:first-child, td:first-child { text-align: left; }
+thead th { border-top: 0; color: var(--dim); font: var(--font-tiny); text-transform: uppercase;
+  letter-spacing: .04em; }
+tfoot td { font-weight: 600; color: var(--ink); }
+pre.memory { margin: var(--space-1) 0; padding: var(--space-2); background: var(--bg);
+  border: 1px solid var(--line); border-radius: var(--radius); font: var(--font-small);
+  white-space: pre-wrap; overflow-wrap: anywhere; }
+footer { color: var(--dim); font: var(--font-tiny); text-align: center;
+  padding: var(--space-4) 0 var(--space-2); }
+
+/* The control centre (#345): one control per admin command, where the thing it changes is.
+   The buttons are the page's only write path, so their disabled state is drawn, not implied. */
+.controls { display: flex; flex-wrap: wrap; gap: var(--space-1); margin-top: var(--space-2); }
+.control { display: inline-flex; align-items: center; gap: var(--space-1); flex-wrap: wrap; }
+.controls button, .controls select, .controls input { font: var(--font-small);
+  color: var(--ink); background: var(--card); border: 1px solid var(--line);
+  border-radius: var(--pill); padding: 3px 10px; max-width: 15rem; }
+.controls button { cursor: pointer; }
+.controls button:hover:enabled, .controls button:focus-visible:enabled {
+  border-color: var(--accent); color: var(--accent); }
+.controls button.danger:enabled { color: var(--bad); border-color: currentColor; }
+.controls button:disabled, .controls select:disabled, .controls input:disabled {
+  opacity: .55; cursor: not-allowed; }
+/* Without the admin's verified login nothing is pressable: the whole row is drawn disabled,
+   and the panel says why, rather than a button that looks live and answers 403. */
+body[data-admin="0"] .controls button, body[data-admin="0"] .controls select,
+body[data-admin="0"] .controls input { opacity: .55; cursor: not-allowed; }
+/* The second tap: exactly what will happen, and the two answers to it. */
+.veil { position: fixed; inset: 0; background: rgba(16, 21, 28, .45); display: flex;
+  align-items: center; justify-content: center; padding: var(--space-3); z-index: 20; }
+.veil[hidden] { display: none; }
+.sheet { background: var(--card); color: var(--ink); border: 1px solid var(--line);
+  border-radius: var(--radius); box-shadow: var(--shadow); padding: var(--space-3);
+  max-width: 26rem; }
+.sheet h3 { font: var(--font-head); margin: 0 0 var(--space-2); }
+.sheet p { margin: 0 0 var(--space-3); font: var(--font-small); }
+.sheet .row { display: flex; gap: var(--space-2); justify-content: flex-end; }
+.sheet button { font: var(--font-small); color: var(--ink); background: var(--card);
+  border: 1px solid var(--line); border-radius: var(--pill); padding: 3px 12px;
+  cursor: pointer; }
+.sheet button#veil-go { color: var(--bad); border-color: currentColor; }
+/* What a press answered, until the next press. */
+#toast { position: fixed; left: 50%; bottom: var(--space-4); transform: translateX(-50%);
+  max-width: min(92vw, 32rem); background: var(--card); color: var(--ink);
+  border: 1px solid var(--line); border-left: 4px solid var(--accent);
+  border-radius: var(--radius); box-shadow: var(--shadow);
+  padding: var(--space-2) var(--space-3); font: var(--font-small); z-index: 30; }
+#toast[hidden] { display: none; }
+#toast.ok { border-left-color: var(--ok); }
+#toast.bad { border-left-color: var(--bad); }
+/* #445: the login the poll carries has expired. A banner, not a frozen page: it says what
+   happened and what to do, and the poll stops until the dashboard is reopened. */
+#expired { margin: 0 0 var(--space-3); padding: var(--space-2) var(--space-3);
+  background: var(--card); color: var(--ink); border: 1px solid var(--bad);
+  border-left: 4px solid var(--bad); border-radius: var(--radius);
+  font: var(--font-small); }
+#expired[hidden] { display: none; }
+@media (min-width: 760px) {
+  body { padding: var(--space-5); }
+  /* Two columns from tablet up: the swarm beside everything else. */
+  main { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; }
+  #swarm { grid-row: span 2; }
+  #bots { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: var(--space-2); }
+  #bots .card { margin-bottom: 0; }
+}

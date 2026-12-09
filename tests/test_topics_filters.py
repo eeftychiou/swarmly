@@ -14,6 +14,7 @@ import unittest
 from swarmly.state import keys as K
 from swarmly.telegram import topic_filter as tf
 from swarmly.telegram import webui
+from tests.webpage import page_source
 from swarmly.telegram.registry_shadow import RegistryShadow
 from tests.test_registry_shadow import HOME, Clock, channel_for
 
@@ -162,7 +163,7 @@ class TestThePanelFilters(unittest.TestCase):
         self.assertEqual(view["selected"], {})
         self.assertTrue(view["default"], "no query at all is the open view")
         self.assertFalse(webui.filters_view(tf.parse(["state=closed"]))["default"])
-        page = webui.page_html(title="Swarm", every=3.0)
+        page = page_source(title="Swarm", every=3.0)
         self.assertIn('view.default', page)
         self.assertIn('key === "state" && word === "open"', page)
 
@@ -198,7 +199,7 @@ class TestThePanelFilters(unittest.TestCase):
         cards = self.cards(record(13, "gone", [DONE_LINK], status="closed"),
                            filters=tf.parse(["state=closed"]))
         self.assertEqual([card["status"] for card in cards], ["closed"])
-        page = webui.page_html(title="Swarm", every=3.0)
+        page = page_source(title="Swarm", every=3.0)
         self.assertIn('topic.status === "closed"', page)
         self.assertIn('closed ? "closed"', page)
 
@@ -279,7 +280,7 @@ class TestThePageQuery(unittest.TestCase):
 
     def test_the_page_keeps_the_filters_in_its_own_url(self):
         """The chips write the query, and the poll carries it: no server round trip to set one."""
-        page = webui.page_html(title="Swarm", every=3.0)
+        page = page_source(title="Swarm", every=3.0)
         self.assertIn("function filterQuery()", page)
         self.assertIn("function filterSet(key, value)", page)
         self.assertIn('fetch(STATE + filterQuery()', page)

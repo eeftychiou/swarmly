@@ -22,6 +22,7 @@ from swarmly.telegram import config as config_mod
 from swarmly.telegram import control as ct
 from swarmly.telegram import control_press as cp
 from swarmly.telegram import webui
+from tests.webpage import page_source
 from tests.aio import run
 from tests.test_control_press import live, named_bot
 from tests.test_telegram_channel import make_channel, make_config
@@ -98,7 +99,7 @@ class TestTheFormOnThePage(unittest.TestCase):
     """Acceptance: one form per card, prefilled, one Apply, and only what changed is sent."""
 
     def page(self) -> str:
-        return webui.page_html()
+        return page_source()
 
     def test_the_view_carries_each_bots_fields_and_choices(self):
         view = webui.controls_view({"ready": True, "self": "DeepSeek", "controls": [
@@ -330,7 +331,7 @@ class TestTheNitsFromTheReviewOf458(unittest.TestCase):
         self.assertIn("already", again)
 
     def test_a_field_a_peer_has_not_reported_gets_no_dropdown(self):
-        page = webui.page_html()
+        page = page_source()
         self.assertIn("if (!(field.choices || []).length) {", page)
         self.assertIn('box.append(el("span", "note", "not reported yet"));', page)
         # What the bot *runs* is still shown: the missing thing is the list of choices, not
