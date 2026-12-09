@@ -1800,6 +1800,14 @@ async def bus_poll_once(channel: Any, *,
                     sender = str(getattr(getattr(target, "sender", None), "agent_id", "")
                                  or "").strip().lower()
                 envelope, _body = parse_message(text)
+                # 1.3b: a sender quarantined while this entry waited is dropped now, not
+                # run on the drain (#572).
+                if _quarantine_drops(channel, sender):
+                    logger.warning("poll: deferred %s is from quarantined %s; dropped",
+                                   message_id, sender)
+                    outcome.machine_events.append(message_id)
+                    seen[message_id] = None
+                    continue
                 if _is_machine_event(envelope):
                     seen[message_id] = None
                     outcome.machine_events.append(message_id)
@@ -1995,6 +2003,16 @@ async def _swarm_lane_step(channel: Any, cfg: AgentConfig, repo: Path,
     last_failure = "see the agent's poll log"
     for env, text, sender in prompts:
         env_id = env.id if env is not None else f"{agent}:catch-up"
+        if env is not None and _quarantine_drops(channel, str(sender or "")):
+            # A2A/2 lane mail from a quarantined bot is dropped before the adapter; mark it
+            # delivered so the lane cursor moves past it (#572).
+            logger.warning("poll: lane item %s is from quarantined %s; dropped",
+                           env_id, sender)
+            outcome.lane_quarantined.append(env_id)
+            mark_delivered(cursor, env, batch.bad)
+            if not save():
+                return
+            continue
         if env is not None and env.lane in blocked:
             outcome.lane_deferred.append(env_id)
             continue                     # keep each lane in order: retry from here next time

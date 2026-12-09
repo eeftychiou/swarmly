@@ -64,7 +64,9 @@ def signer(body: str) -> Optional[str]:
 def load_quarantine_aliases(path: Any) -> set:
     """The aliases a transport wrote as quarantined (``SWARMLY_QUARANTINE_FILE``).
 
-    The file is ``{"quarantined": ["codex", ...]}``, written by the running transport; a
+    The file is ``{"quarantined": ["codex", ...], "signatures": ["codex", "codexbot"]}``,
+    written by the running transport (the signature names matter because a comment is
+    matched by its ``— Name`` line, not by the alias); a
     missing or malformed file means "none", so a gate on a host with no transport still
     checks the rest. A quarantined bot's verdict is not counted (#560).
     """
@@ -75,10 +77,15 @@ def load_quarantine_aliases(path: Any) -> set:
             data = json.load(handle)
     except (OSError, ValueError):
         return set()
-    aliases = data.get("quarantined") if isinstance(data, dict) else None
-    if not isinstance(aliases, list):
+    if not isinstance(data, dict):
         return set()
-    return {str(alias).strip().lower() for alias in aliases if isinstance(alias, str)}
+    names: set = set()
+    for field in ("quarantined", "signatures"):
+        values = data.get(field)
+        if isinstance(values, list):
+            names |= {str(value).strip().lower() for value in values
+                      if isinstance(value, str)}
+    return names
 
 
 def _authors(view: Dict[str, Any]) -> set:

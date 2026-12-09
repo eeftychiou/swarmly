@@ -249,6 +249,15 @@ class TestTheRecord(unittest.TestCase):
 
 
 class TestTheIngressDrop(unittest.TestCase):
+    def test_a_quarantined_bots_assign_is_not_acted_on_over_telegram(self):
+        ch = channel()
+        ch._local_quarantine["codex"] = {"seen_by": "Hermes", "message_id": 1}
+        run(ch.handle_event(event("ASSIGN: @Hermes #559 take this", author_id=PEER_ID,
+                                  username="Codex", is_bot=True, chat_id=GROUP,
+                                  message_id=40, raw=NS(chat=NS(type="group")))))
+        self.assertEqual(ch._test_sender.sent, [])
+        self.assertGreaterEqual(ch.stats.ignored, 1)
+
     def test_a_quarantined_bots_message_is_dropped(self):
         ch = channel()
         ch._local_quarantine["codex"] = {"seen_by": "Hermes", "message_id": 1}
@@ -385,37 +394,78 @@ class TestTheStickyHistory(unittest.TestCase):
         self.assertIn("codex", ch._quarantine_view())
 
 
+def _bot(alias, name, peers):
+    from tests.test_telegram_channel import make_channel as _make
+    ch = _make(make_config(agent={"alias": alias, "name": name}, peers=peers,
+                           adapter={"type": "echo", "cwd": "/tmp"}))
+    ch.state_link = FakeLink()
+    ch.honeytokens = FakeScanner(FakeHit())
+    ch.is_coordinator = lambda **kwargs: False
+    return ch
+
+
 class TestTheAlertFallback(unittest.TestCase):
+    def _group(self, text, *, message_id=30, alias="Codex", author=PEER_ID):
+        return event(text, author_id=author, username=alias, is_bot=True, chat_id=GROUP,
+                     message_id=message_id, raw=NS(chat=NS(type="group")))
+
     def test_an_unaddressed_decoy_gets_one_alert_from_the_coordinator(self):
         ch = channel()
         ch.honeytokens = FakeScanner(FakeHit())
-        ch.is_coordinator = lambda **kwargs: True
-        run(ch.handle_event(event("hello ht-1", author_id=PEER_ID, username="Codex",
-                                  is_bot=True, chat_id=GROUP, message_id=30,
-                                  raw=NS(chat=NS(type="group")))))
+        ch.current_coordinator = lambda **kwargs: "Hermes"
+        run(ch.handle_event(self._group("hello ht-1")))
         self.assertEqual(len(ch._test_sender.sent), 1)
         self.assertIn("refused a message", ch._test_sender.sent[0]["text"])
+
+    def test_the_coordinator_stays_silent_when_another_bot_is_addressed(self):
+        ch = channel()
+        ch.honeytokens = FakeScanner(FakeHit())
+        ch.current_coordinator = lambda **kwargs: "Hermes"
+        run(ch.handle_event(self._group("@CodexBot hello ht-1")))
+        self.assertEqual(ch._test_sender.sent, [])
+
+    def test_a_decoy_from_the_coordinator_falls_to_the_first_clean_alias(self):
+        peers = {"Hermes": "HermesBot", "Codex": "CodexBot"}
+        coordinator = _bot("Hermes", "HermesBot", peers)
+        coordinator.current_coordinator = lambda **kwargs: "Hermes"
+        decoy = self._group("hello ht-1", alias="Hermes", author=9999)
+        self.assertFalse(coordinator._decoy_announcer(decoy))
+        first = _bot("Antigravity", "AntigravityBot", peers)
+        first.current_coordinator = lambda **kwargs: "Hermes"
+        self.assertTrue(first._decoy_announcer(decoy))
+
+    def test_a_quarantined_coordinator_falls_to_the_first_clean_alias(self):
+        peers = {"Hermes": "HermesBot", "Codex": "CodexBot"}
+        first = _bot("Antigravity", "AntigravityBot", peers)
+        first._local_quarantine["hermes"] = {"seen_by": "Antigravity", "message_id": 1}
+        first.current_coordinator = lambda **kwargs: None   # a quarantined holder yields None
+        self.assertTrue(first._decoy_announcer(self._group("hello ht-1")))
 
     def test_a_quarantined_bot_gets_no_alert_that_it_cannot_read(self):
         ch = channel()
         ch.honeytokens = FakeScanner(FakeHit())
-        ch.is_coordinator = lambda **kwargs: True
         ch._local_quarantine["codex"] = {"seen_by": "Hermes", "message_id": 1}
-        run(ch.handle_event(event("hello ht-1", author_id=PEER_ID, username="Codex",
-                                  is_bot=True, chat_id=GROUP, message_id=31,
-                                  raw=NS(chat=NS(type="group")))))
+        run(ch.handle_event(self._group("hello ht-1", message_id=31)))
         self.assertEqual(ch._test_sender.sent, [])
 
 
 class TestTheOwedRows(unittest.TestCase):
-    def _wake(self):
-        return NS(row="progress:-:codex", debtor="codex", topic="tg-1", text="", escalated=False)
+    def _wake(self, kind="progress"):
+        return NS(row=f"{kind}:-:codex", debtor="codex", topic="tg-1", text="",
+                  escalated=False)
 
     def test_a_quarantined_debtors_row_is_taken_over_by_the_coordinator(self):
         ch = channel()
         ch._local_quarantine["codex"] = {"seen_by": "Hermes", "message_id": 1}
         self.assertTrue(ch._may_adopt_coordinator_row(
             self._wake(), coordinator=True, now=1000.0))
+
+    def test_a_quarantined_debtors_verdict_and_fix_rows_move_too(self):
+        ch = channel()
+        ch._local_quarantine["codex"] = {"seen_by": "Hermes", "message_id": 1}
+        for kind in ("verdict", "fix"):
+            self.assertTrue(ch._may_adopt_coordinator_row(
+                self._wake(kind), coordinator=True, now=1000.0), kind)
 
     def test_a_clean_debtors_progress_row_is_not_taken_over(self):
         ch = channel()
@@ -432,8 +482,9 @@ class TestTheGateFile(unittest.TestCase):
             inbound(ch)                                  # a group hit quarantines codex
             gate = Path(tmp) / ".agents" / "state" / "quarantine-gate-hermes.json"
             self.assertTrue(gate.is_file())
-            self.assertEqual(json.loads(gate.read_text(encoding="utf-8"))["quarantined"],
-                             ["codex"])
+            written = json.loads(gate.read_text(encoding="utf-8"))
+            self.assertEqual(written["quarantined"], ["codex"])
+            self.assertEqual(written["signatures"], ["codex", "codexbot"])
             ch._local_quarantine["antigravity"] = {"seen_by": "Hermes", "message_id": 2}
             ch._save_quarantine()
             self.assertEqual(json.loads(gate.read_text(encoding="utf-8"))["quarantined"],

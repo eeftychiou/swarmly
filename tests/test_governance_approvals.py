@@ -560,6 +560,23 @@ class TestMergeGateProtectedPaths(unittest.TestCase):
             with mock.patch.object(mg.subprocess, "run", return_value=done):
                 self.assertIsNone(mg.check("gh", ["pr", "merge", "547"], env))
 
+    def test_a_quarantined_bot_is_blocked_by_its_signature_name(self):
+        view = _pr_view()
+        view["comments"] = [{"body": f"Head {HEAD[:7]}: Verdict: merge. QA: pass.\n— Claudebot"}]
+        self.assertEqual(mg.evaluate(view, quarantined={"claude"}), [])       # alias only
+        self.assertEqual(mg.evaluate(view, quarantined={"claude", "claudebot"}),
+                         ["a reviewer's merge verdict", "a QA pass",
+                          "(a verdict signed by a quarantined bot was not counted)"])
+
+    def test_the_quarantine_file_carries_aliases_and_signatures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            q_path = Path(tmp) / "quarantine-gate-claude.json"
+            q_path.write_text(json.dumps({"quarantined": ["claude"],
+                                          "signatures": ["claude", "claudebot"]}),
+                              encoding="utf-8")
+            self.assertEqual(mg.load_quarantine_aliases(q_path), {"claude", "claudebot"})
+            self.assertEqual(mg.load_quarantine_aliases(Path(tmp) / "missing.json"), set())
+
     def test_guard_prepare_exports_the_quarantine_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

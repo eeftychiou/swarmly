@@ -1704,6 +1704,20 @@ class TestBusQuarantineDrop(unittest.TestCase):
             self.assertEqual(outcome.adapter_replies, [])
             self.assertIn("qa", outcome.machine_events)
 
+    def test_a_deferred_message_from_a_now_quarantined_bot_is_dropped(self):
+        with TemporaryDirectory() as tmp:
+            channel = self._make(messages=[], bus_root=tmp)
+            channel._local_quarantine["codex"] = {"seen_by": "Hermes", "message_id": 1}
+            deferred_path = Path(tmp) / ".agents" / "state" / "deferred-hermes.json"
+            deferred_path.parent.mkdir(parents=True, exist_ok=True)
+            deferred_path.write_text(json.dumps({"deferred": [
+                {"id": "gone-2", "text": "quarantined since", "sender": "codex",
+                 "accepted": True}]}), encoding="utf-8")
+            outcome = asyncio.run(bus_poll_once(channel))
+            self.assertNotIn("gone-2", outcome.delivered)
+            self.assertIn("gone-2", outcome.machine_events)
+            self.assertFalse(deferred_path.exists())
+
     def test_a_quarantined_bots_freeze_and_resume_do_nothing(self):
         with TemporaryDirectory() as tmp:
             msgs = [bus_message("qfr", "codex", "hermes",
@@ -1721,3 +1735,31 @@ class TestBusQuarantineDrop(unittest.TestCase):
             channel = self._make(messages=msgs, bus_root=tmp)
             asyncio.run(bus_poll_once(channel))
             self.assertTrue(channel._frozen)
+
+
+class TestSwarmLaneQuarantineDrop(unittest.TestCase):
+    """1.3b: a2a/2 lane mail from a quarantined bot never reaches the adapter (#572)."""
+
+    def test_a_lane_envelope_from_a_quarantined_bot_is_dropped(self):
+        from types import SimpleNamespace as NS
+        from swarmly.telegram.poll import _swarm_lane_step
+        with TemporaryDirectory() as tmp:
+            cfg = make_config(bus={"poll_minutes": 10, "repo": tmp,
+                                   "swarm": str(Path(tmp) / "swarm.json")})
+            channel = AgentChannel(cfg, adapter=EchoAdapter("Hermes"), sender=FakeSender())
+            channel._local_quarantine["codex"] = {"seen_by": "Hermes", "message_id": 1}
+            envelope = NS(id="env1", lane="main", seq=1, sender="codex", intent="TASK",
+                          task_id=None, to_dict=lambda: {}, digest=lambda: "d1")
+            batch = NS(deliver=[envelope], quarantined=[], bad={}, next_info={})
+            cursor = NS(catch_up_pending=False, failures={}, unpaged=[], delivered={},
+                        held={}, digests={}, save=lambda: True, path=Path(tmp) / "c.json")
+            outcome = PollOutcome()
+            async def verify(*args, **kwargs):
+                return True
+            with patch("swarmly.swarm.inbox.read_lanes", return_value=batch), \
+                    patch("swarmly.swarm.inbox.LaneCursor.load", return_value=cursor), \
+                    patch("swarmly.swarm.inbox.render_prompt", return_value="brief"):
+                asyncio.run(_swarm_lane_step(
+                    channel, cfg, Path(tmp), outcome, frozen=False, verify=verify))
+            self.assertEqual(outcome.lane_delivered, [])
+            self.assertIn("env1", outcome.lane_quarantined)
