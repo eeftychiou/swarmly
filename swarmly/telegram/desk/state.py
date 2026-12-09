@@ -16,7 +16,7 @@ import json
 import logging
 import time
 from types import SimpleNamespace
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from swarmly.telegram.config import StateSettings
 from swarmly.telegram.presence import Presence, Pulse
@@ -207,6 +207,58 @@ class DeskState:
                            (self.link.quarantine or {}).items()},
             "pulses": self.pulse_view(),
         }
+
+    # -- the page's inputs (2.4) -------------------------------------------------------
+    def store_ready(self) -> bool:
+        store = self.link.store
+        return bool(store is not None and getattr(store, "ready", False))
+
+    def snapshots(self, now: Optional[float] = None) -> List[Any]:
+        """Every peer's pulse snapshot, as the page's bot cards read them."""
+        from swarmly.telegram.snapshot import Snapshot
+        moment = self.clock() if now is None else now
+        rows: List[Any] = []
+        for alias, peer in sorted(self.presence.peers.items()):
+            if peer.snapshot:
+                try:
+                    rows.append(Snapshot.from_dict(peer.snapshot))
+                    continue
+                except (ValueError, TypeError):
+                    logger.warning("desk: unreadable snapshot from %s", alias)
+            rows.append(Snapshot(alias=alias, state=self.presence.status(alias, moment),
+                                 at=peer.last_seen, term=peer.term, rev=peer.rev))
+        return rows
+
+    def usage(self) -> Dict[str, Dict[str, Any]]:
+        """What each peer last reported spending: the same record a worker's page reads."""
+        found: Dict[str, Dict[str, Any]] = {}
+        for alias, peer in self.presence.peers.items():
+            record = (peer.snapshot or {}).get("usage") or {}
+            today = record.get("today")
+            if today:
+                found[alias] = dict(today, quota_left=record.get("quota_left"),
+                                    quota_resets_at=record.get("quota_resets_at"))
+        return found
+
+    def roles(self) -> Dict[str, str]:
+        return {alias: peer.role for alias, peer in self.presence.peers.items() if peer.role}
+
+    def lease(self) -> Any:
+        store = self.link.store
+        return store.lease() if store is not None and getattr(store, "ready", False) else None
+
+    def owed(self) -> List[Any]:
+        try:
+            return list(self.link.owed_from_store())
+        except Exception:                              # noqa: BLE001 - a page, not /owed
+            logger.warning("desk: the owed table is not readable", exc_info=True)
+            return []
+
+    def registry(self, now: Optional[float] = None) -> Dict[str, Any]:
+        from swarmly.telegram import webui
+        moment = self.clock() if now is None else now
+        return webui.registry_panel(now=moment, store=self.link.store,
+                                    stall_seconds=float("inf"))
 
     def pulse_view(self) -> Dict[str, Dict[str, Any]]:
         now = self.clock()

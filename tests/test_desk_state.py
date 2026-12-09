@@ -176,6 +176,40 @@ class TestPulses(unittest.TestCase):
 
 
 class TestReadOnly(unittest.TestCase):
+    class FakeStore:
+        ready = True
+
+        async def start(self):
+            return None
+
+        def keys(self, prefix=""):
+            return []
+
+        def read(self, key):
+            return None
+
+    def test_start_skips_the_local_sync_hooks(self):
+        clock = Clock()
+        with TemporaryDirectory() as tmp:
+            desk = DeskState(desk_config(tmp), clock=clock)
+        calls = []
+        desk.link.store = self.FakeStore()
+        desk.link.sync_approvals = lambda store: calls.append("approvals")
+        desk.link.sync_projects = lambda store: calls.append("projects")
+        asyncio.run(desk.link._start())
+        self.assertEqual(calls, [])
+
+    def test_a_permitted_write_is_refused_by_the_store(self):
+        from swarmly.state import keys as K
+        from swarmly.state.telegram_store import StoreError
+        clock = Clock()
+        with TemporaryDirectory() as tmp:
+            desk = DeskState(desk_config(tmp), clock=clock)
+        store = TelegramStore("desk", ChannelIO(desk.channel, read_only=True), clock=clock)
+        with self.assertRaises(StoreError):
+            asyncio.run(store.write(K.probe("desk", "beat"), {"at": 1.0}))
+        self.assertEqual(store.log.last_pos, 0)
+
     def test_the_desk_never_beats_the_store(self):
         clock = Clock()
         with TemporaryDirectory() as tmp:
