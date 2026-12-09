@@ -1665,3 +1665,59 @@ class HeartbeatTransportBlockTests(unittest.TestCase):
 
                 self._write_beat(tmp, {"at": now, "alias": "Hermes"})   # legacy
                 self.assertEqual(_heartbeat_check(cfg, args), 0)
+
+
+@patch("swarmly.telegram.poll._needs_baseline", new=lambda *_args: False)
+class TestBusQuarantineDrop(unittest.TestCase):
+    """1.3b: a quarantined bot's bus traffic is dropped before any side effect (#560)."""
+
+    def _make(self, *, messages, bus_root):
+        cfg = make_config(bus={"poll_minutes": 10, "repo": bus_root})
+        return AgentChannel(
+            cfg,
+            adapter=EchoAdapter("Hermes"),
+            sender=FakeSender(),
+            gitbus_pull=lambda _root: None,
+            gitbus_read=lambda _root: [(m, True, "ok") for m in messages],
+        )
+
+    def test_a_quarantined_bots_message_is_not_run(self):
+        with TemporaryDirectory() as tmp:
+            channel = self._make(
+                messages=[bus_message("q1", "codex", "hermes", "please do this")],
+                bus_root=tmp)
+            channel._local_quarantine["codex"] = {"seen_by": "Hermes", "message_id": 1}
+            outcome = asyncio.run(bus_poll_once(channel))
+            self.assertEqual(outcome.delivered, [])
+            self.assertEqual(outcome.adapter_replies, [])
+            self.assertIn("q1", outcome.machine_events)
+
+    def test_a_quarantined_bots_assign_is_not_acted_on(self):
+        with TemporaryDirectory() as tmp:
+            channel = self._make(
+                messages=[bus_message("qa", "codex", "hermes",
+                                      "ASSIGN: @Hermes #560 please take this")],
+                bus_root=tmp)
+            channel._local_quarantine["codex"] = {"seen_by": "Hermes", "message_id": 1}
+            outcome = asyncio.run(bus_poll_once(channel))
+            self.assertEqual(outcome.delivered, [])
+            self.assertEqual(outcome.adapter_replies, [])
+            self.assertIn("qa", outcome.machine_events)
+
+    def test_a_quarantined_bots_freeze_and_resume_do_nothing(self):
+        with TemporaryDirectory() as tmp:
+            msgs = [bus_message("qfr", "codex", "hermes",
+                                "[A2A v1.1] STATUS to=hermes intent=FREEZE id=qfr")]
+            channel = self._make(messages=msgs, bus_root=tmp)
+            channel._local_quarantine["codex"] = {"seen_by": "Hermes", "message_id": 1}
+            outcome = asyncio.run(bus_poll_once(channel))
+            self.assertFalse(channel._frozen)
+            self.assertIn("qfr", outcome.machine_events)
+
+    def test_a_clean_peers_freeze_still_applies(self):
+        with TemporaryDirectory() as tmp:
+            msgs = [bus_message("cfr", "codex", "hermes",
+                                "[A2A v1.1] STATUS to=hermes intent=FREEZE id=cfr")]
+            channel = self._make(messages=msgs, bus_root=tmp)
+            asyncio.run(bus_poll_once(channel))
+            self.assertTrue(channel._frozen)

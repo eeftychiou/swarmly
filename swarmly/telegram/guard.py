@@ -487,6 +487,15 @@ def prepare(folder: Path, role: str, env: Dict[str, str], *, alias: str = "",
             if safe_alias
             else (folder / "approvals.json")
         )
+    if "SWARMLY_QUARANTINE_FILE" not in out:
+        # #560: the transport writes the active quarantine set beside the approvals file; the
+        # offline merge gate reads it through this env, exactly as it reads approvals.
+        safe_alias = re.sub(r"[^a-z0-9_.-]+", "_", str(alias or "").lower()).strip("._")
+        out["SWARMLY_QUARANTINE_FILE"] = str(
+            (folder.parent / f"quarantine-gate-{safe_alias}.json")
+            if safe_alias
+            else (folder / "quarantine-gate.json")
+        )
     if protected_paths is not None:
         out["SWARMLY_PROTECTED_PATHS"] = json.dumps(list(protected_paths))
     # #228: who the guard speaks for, so a merge it runs can say so on the PR. Written even

@@ -1079,6 +1079,23 @@ def _is_machine_event(envelope: Envelope) -> bool:
     return MachineEventClassifier().classify(envelope) is not None
 
 
+def _quarantine_drops(channel: Any, alias: str) -> bool:
+    """Whether *alias* is quarantined, so its bus traffic must be dropped (#560).
+
+    The channel holds the view; a view we cannot read fails closed -- a quarantined bot's
+    messages are the unsafe way to be wrong.
+    """
+    check = getattr(channel, "_is_quarantined", None)
+    if not callable(check) or not alias:
+        return False
+    try:
+        return bool(check(alias))
+    except Exception:                              # noqa: BLE001 - never run a bad view
+        logger.warning("poll: the quarantine view could not be read; dropping the message",
+                       exc_info=True)
+        return True
+
+
 def _is_freeze_control(envelope: Envelope) -> bool:
     """Whether this envelope is a STATUS FREEZE/RESUME that must apply even while frozen."""
     kind = (envelope.type or "").upper()
@@ -1547,6 +1564,17 @@ async def bus_poll_once(channel: Any, *,
                     addressable_seen += 1
 
             if message_id in seen or _older_than(message, since):
+                continue
+
+            # 1.3b: a quarantined bot's bus traffic is dropped before any side effect --
+            # an actionable body, a STATE note, or a FREEZE/RESUME -- the same rule the
+            # Telegram ingress applies in handle_event (#560). Before the compat skip, so
+            # both bus modes drop it.
+            if _quarantine_drops(channel, sender):
+                logger.warning("poll: %s is from quarantined %s; ignored",
+                               message_id, sender)
+                outcome.machine_events.append(message_id)
+                seen[message_id] = None
                 continue
 
             # Transport-compat mode preserves the legacy ``check_gitbus`` rules:

@@ -939,6 +939,8 @@ class AgentChannel:
         #: Both of the above survive a restart (#570 review): DM records have no peer copy, and
         #: evidence is what lets a peer's record still verify on this bot after it restarts.
         self._quarantine_path = _state_file(config, "quarantine")
+        #: The offline merge gate reads this file (#560): the aliases this bot drops on.
+        self._quarantine_gate_path = _state_file(config, "quarantine-gate")
         self._load_quarantine()
         # 1.5: the first host fingerprint seen per alias is pinned, so a bot cannot later
         # move itself (or a host) by editing its own pulse. Kept on disk across restarts.
@@ -949,6 +951,8 @@ class AgentChannel:
             if isinstance(alias, str) and _valid_host_fingerprint(fp)}
         self._host_mismatch_warned: Set[str] = set()
         self._host_invalid_warned: Set[str] = set()
+        # The offline gate's file exists from the first start, even with nothing in it.
+        self._write_quarantine_gate()
         # #548: the coordinator this bot took the role from, and whether the takeover's first
         # wake tick still has to adopt its owed rows. Kept on disk: a restart as acting
         # coordinator must still take over a demoted coordinator's hand-offs (#549 review).
@@ -9642,6 +9646,11 @@ class AgentChannel:
                 return False
         if kind == "self":
             return True
+        quarantined = {str(alias).strip().lower() for alias in self._quarantine_view()}
+        if debtor and debtor in quarantined:
+            # A quarantined bot cannot act on its rows: the coordinator takes them over, the
+            # same way it takes over a frozen peer's (#560, design v2 §4.3).
+            return True
         frozen = {str(alias).strip().lower() for alias in self.frozen_peers()}
         if debtor and debtor == former:
             if created_at is None or not at or float(created_at) <= at:
@@ -12087,6 +12096,18 @@ class AgentChannel:
             "evidence": [[chat, message, evidence]
                          for (chat, message), evidence in self._inbound_evidence.items()],
         }, "quarantine records")
+        self._write_quarantine_gate()
+
+    def _write_quarantine_gate(self) -> None:
+        """Publish the active quarantine set for the offline merge gate (#560).
+
+        The gate runs inside the wrapped ``gh``, without the channel, so it reads this file
+        the way it reads the approvals file. The aliases are the ones this transport would
+        drop on, so a sticky or DM-local record counts too.
+        """
+        aliases = sorted(self._quarantine_view())
+        save_state(self._quarantine_gate_path, {"quarantined": aliases},
+                   "quarantine set")
 
     #: How many decoy-bearing messages to keep evidence for (the newest win). A verified
     #: record is already sticky, so pruning old copies cannot lift a quarantine.
@@ -12185,6 +12206,7 @@ class AgentChannel:
                 return True                # another peer already reported this message: no op
             try:
                 if link is not None and await link.write_quarantine(alias, record):
+                    self._write_quarantine_gate()
                     return True
             except Exception:                      # noqa: BLE001 - fall back to the local view
                 logger.warning("quarantine: store write failed; keeping it local", exc_info=True)
@@ -12234,10 +12256,12 @@ class AgentChannel:
         hit = scanner.find(event.text or "", source="inbound")
         if hit is None:
             return False
-        # One decoy is seen by every bot in the group: only the bot the message addresses
-        # posts the alert, so the topic gets one notice, not one per peer (#570 review).
-        await self._honeytoken_inbound(
-            hit, event, announce=self.mentions_me(event.text or "") or event.replies_to_bot)
+        # One decoy is seen by every bot in the group: the bot the message addresses posts
+        # the alert. When it addresses nobody the coordinator does, so the topic still gets
+        # exactly one notice (#570 review; fallback in #560).
+        announce = (self.mentions_me(event.text or "") or event.replies_to_bot
+                    or self.is_coordinator())
+        await self._honeytoken_inbound(hit, event, announce=announce)
         return True
 
     def _is_security_stop(self) -> bool:

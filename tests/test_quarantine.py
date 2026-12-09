@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import tempfile
 import time
 import unittest
@@ -33,6 +34,7 @@ class FakeLink:
     """The channel's view of the shared store, without a real Telegram store."""
 
     lease_mode = "off"
+    enabled = False
 
     def __init__(self) -> None:
         self.quarantine = {}
@@ -81,6 +83,7 @@ def channel(*, desk=None, config=None):
     ch.state_link = FakeLink()
     ch.honeytokens = NS(burn=lambda hit: None, refresh=lambda: None,
                         find=lambda text, source="": None)
+    ch.is_coordinator = lambda **kwargs: False
     return ch
 
 
@@ -380,6 +383,61 @@ class TestTheStickyHistory(unittest.TestCase):
         link.refresh_quarantine()
         self.assertIn("codex", ch._sticky_quarantine)
         self.assertIn("codex", ch._quarantine_view())
+
+
+class TestTheAlertFallback(unittest.TestCase):
+    def test_an_unaddressed_decoy_gets_one_alert_from_the_coordinator(self):
+        ch = channel()
+        ch.honeytokens = FakeScanner(FakeHit())
+        ch.is_coordinator = lambda **kwargs: True
+        run(ch.handle_event(event("hello ht-1", author_id=PEER_ID, username="Codex",
+                                  is_bot=True, chat_id=GROUP, message_id=30,
+                                  raw=NS(chat=NS(type="group")))))
+        self.assertEqual(len(ch._test_sender.sent), 1)
+        self.assertIn("refused a message", ch._test_sender.sent[0]["text"])
+
+    def test_a_quarantined_bot_gets_no_alert_that_it_cannot_read(self):
+        ch = channel()
+        ch.honeytokens = FakeScanner(FakeHit())
+        ch.is_coordinator = lambda **kwargs: True
+        ch._local_quarantine["codex"] = {"seen_by": "Hermes", "message_id": 1}
+        run(ch.handle_event(event("hello ht-1", author_id=PEER_ID, username="Codex",
+                                  is_bot=True, chat_id=GROUP, message_id=31,
+                                  raw=NS(chat=NS(type="group")))))
+        self.assertEqual(ch._test_sender.sent, [])
+
+
+class TestTheOwedRows(unittest.TestCase):
+    def _wake(self):
+        return NS(row="progress:-:codex", debtor="codex", topic="tg-1", text="", escalated=False)
+
+    def test_a_quarantined_debtors_row_is_taken_over_by_the_coordinator(self):
+        ch = channel()
+        ch._local_quarantine["codex"] = {"seen_by": "Hermes", "message_id": 1}
+        self.assertTrue(ch._may_adopt_coordinator_row(
+            self._wake(), coordinator=True, now=1000.0))
+
+    def test_a_clean_debtors_progress_row_is_not_taken_over(self):
+        ch = channel()
+        self.assertFalse(ch._may_adopt_coordinator_row(
+            self._wake(), coordinator=True, now=1000.0))
+
+
+class TestTheGateFile(unittest.TestCase):
+    def test_the_active_quarantines_are_written_for_the_offline_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(state={"dir": tmp})
+            cfg.source_path = Path(tmp) / "config.yaml"
+            ch = channel(config=cfg)
+            inbound(ch)                                  # a group hit quarantines codex
+            gate = Path(tmp) / ".agents" / "state" / "quarantine-gate-hermes.json"
+            self.assertTrue(gate.is_file())
+            self.assertEqual(json.loads(gate.read_text(encoding="utf-8"))["quarantined"],
+                             ["codex"])
+            ch._local_quarantine["antigravity"] = {"seen_by": "Hermes", "message_id": 2}
+            ch._save_quarantine()
+            self.assertEqual(json.loads(gate.read_text(encoding="utf-8"))["quarantined"],
+                             ["antigravity", "codex"])
 
 
 class TestTheRestart(unittest.TestCase):
