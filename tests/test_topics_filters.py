@@ -31,11 +31,14 @@ DONE_LINK = {"id": "L3", "provider": "github", "kind": "issue",
              "added_by": "legacy", "added_at": "2026-10-27T00:00:00Z"}
 
 
-def record(thread, title, links=(), status="open"):
-    return {"topic_id": thread, "chat_id": HOME, "title": title, "status": status,
-            "opened_by": "admin", "opened_at": "2026-10-27T00:00:00Z",
-            "last_activity": "2026-10-27T00:00:00Z",
-            "links": list(links), "agents": {}}
+def record(thread, title, links=(), status="open", *, archived=False):
+    row = {"topic_id": thread, "chat_id": HOME, "title": title, "status": status,
+           "opened_by": "admin", "opened_at": "2026-10-27T00:00:00Z",
+           "last_activity": "2026-10-27T00:00:00Z",
+           "links": list(links), "agents": {}}
+    if archived:
+        row["archived"] = True
+    return row
 
 
 class TestSlashTopicsFilters(unittest.TestCase):
@@ -138,6 +141,32 @@ class TestSlashTopicsFilters(unittest.TestCase):
         text = self.shadow.describe(store)
         self.assertIn("+1 closed (state=closed lists them)", text)
 
+    def test_archived_topics_are_excluded_until_all_is_set(self):
+        """#597: archived=True or status='archived' stays hidden even on state=closed until all."""
+        store = self.store(record(11, "live", [ISSUE_LINK]),
+                           record(12, "closed one", [DONE_LINK], status="closed"),
+                           record(13, "archived flag", [DONE_LINK], status="closed", archived=True),
+                           record(14, "archived status", [DONE_LINK], status="archived"))
+        default_text = self.shadow.describe(store)
+        self.assertNotIn("archived flag", default_text)
+        self.assertNotIn("archived status", default_text)
+        closed_text = self.shadow.describe(store, filters=tf.parse(["state=closed"]))
+        self.assertIn("closed one (12)", closed_text)
+        self.assertNotIn("archived flag", closed_text)
+        self.assertNotIn("archived status", closed_text)
+        all_text = self.shadow.describe(store, filters=tf.parse(["all"]))
+        self.assertIn("archived flag (13)", all_text)
+        self.assertIn("archived status (14)", all_text)
+
+    def test_search_filter_narrows_slash_topics(self):
+        """#597: /topics q=... shares search parity with the dashboard."""
+        store = self.store(record(11, "dashboard filters", [ISSUE_LINK]),
+                           record(12, "unrelated work", [PR_LINK]))
+        text = self.shadow.describe(store, filters=tf.parse(["q=dashboard"]))
+        self.assertIn("dashboard filters (11)", text)
+        self.assertNotIn("unrelated work (12)", text)
+        self.assertIn("1 hidden by the filters", text)
+
 
 class TestThePanelFilters(unittest.TestCase):
     """``registry_panel`` and ``topic_cards``: the panel's side of the same rule."""
@@ -230,6 +259,43 @@ class TestThePanelFilters(unittest.TestCase):
         self.assertEqual(view["choices"]["type"], list(tf.TYPES))
         self.assertTrue(view["asked"])
 
+    def test_panel_excludes_archived_unless_all_is_set(self):
+        """#597: archived topics stay hidden even under state=closed unless all is set."""
+        topics = [
+            record(11, "live", [ISSUE_LINK]),
+            record(12, "closed one", [DONE_LINK], status="closed"),
+            record(13, "archived flag", [DONE_LINK], status="closed", archived=True),
+            record(14, "archived status", [DONE_LINK], status="archived"),
+        ]
+        self.assertEqual([c["topic"] for c in self.cards(*topics)], ["live"])
+        closed = self.cards(*topics, filters=tf.parse(["state=closed"]))
+        self.assertEqual([c["topic"] for c in closed], ["closed one"])
+        all_cards = self.cards(*topics, filters=tf.parse(["all"]))
+        self.assertEqual(
+            {c["topic"] for c in all_cards},
+            {"live", "closed one", "archived flag", "archived status"},
+        )
+
+    def test_panel_search_filters_cards_and_counts_hidden(self):
+        """#597: search narrows topic_cards and registry_panel counts what it hid."""
+        from swarmly.state import keys as K
+        from swarmly.state.store import MemoryLog, MemoryStore
+        clock = Clock()
+        store = MemoryStore("Claudebot", MemoryLog(clock=clock), clock=clock)
+        asyncio.run(store.start())
+        asyncio.run(store.claim_lease(10 ** 6))
+        for row in (record(11, "dashboard filters", [ISSUE_LINK]),
+                    record(12, "other topic", [PR_LINK]),
+                    record(13, "archived match", [DONE_LINK], status="closed", archived=True)):
+            asyncio.run(store.write(K.topic(row["topic_id"]), row))
+        asyncio.run(store.refresh())
+
+        panel = webui.registry_panel(now=1_800_000_000.0, store=store,
+                                     filters=tf.parse(["q=dashboard"]))
+        self.assertEqual([c["topic"] for c in panel["topics"]], ["dashboard filters"])
+        self.assertEqual(panel["hidden"], 1)
+        self.assertEqual(panel["filters"]["selected"], {"q": "dashboard"})
+
 
 class TestThePageQuery(unittest.TestCase):
     """The URL is the filter: a chip writes it, and the server reads it back (#438)."""
@@ -286,6 +352,32 @@ class TestThePageQuery(unittest.TestCase):
         self.assertIn('fetch(STATE + filterQuery()', page)
         self.assertIn('id="topic-filters"', page)
         self.assertIn("filterBar(state.registry || {})", page)
+
+    def test_the_request_carries_search_query_to_the_provider(self):
+        import json
+        seen = []
+        server, url = self.start(self.provider(seen))
+        try:
+            status, body = self.get(url, webui.STATE_PATH + "?q=dashboard")
+            self.assertEqual(status, 200)
+            self.assertEqual(seen[-1].search, "dashboard")
+            self.assertEqual(json.loads(body)["filters"]["selected"], {"q": "dashboard"})
+        finally:
+            server.stop()
+
+    def test_advanced_filters_and_diagnostics_disclosures(self):
+        """#597: search + Include closed/archived + Reset stay visible; chips in Advanced;
+        session/rotation/drift bindings in per-topic Diagnostics disclosure.
+        """
+        page = page_source(title="Swarm", every=3.0)
+        self.assertIn("Include closed/archived", page)
+        self.assertIn("Advanced filters", page)
+        self.assertIn('search.id = "topic-search"', page)
+        self.assertIn("Diagnostics", page)
+        # type/state/stage chips must be appended into the Advanced disclosure, not bar directly.
+        self.assertIn('advancedBody.append(filterChip(', page)
+        # bindings (session/turns/drift/rotation) live inside the Diagnostics <details> body.
+        self.assertIn('diagBody.append(line)', page)
 
 
 if __name__ == "__main__":

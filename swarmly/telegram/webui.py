@@ -719,8 +719,12 @@ def topic_cards(*, now: float, topics: Sequence[Any] = (),
     for raw in topics:
         data = as_dict(raw)
         status = str(data.get("status") or "open").strip().lower()
-        if status not in chosen.topic_states:
-            continue                                    # closed topics carry no live work
+        archived = bool(data.get("archived")) or status == "archived"
+        if archived and not chosen.show_closed:
+            continue
+        if not (archived and chosen.show_closed and not chosen.states):
+            if status not in chosen.topic_states:
+                continue                                # closed topics carry no live work
         thread = data.get("topic_id")
         links = link_cards(data.get("links") or (), now=moment, stall_seconds=stall_seconds)
         bindings = binding_cards(data.get("agents") or {}, thread=thread, sessions=sessions,
@@ -728,6 +732,7 @@ def topic_cards(*, now: float, topics: Sequence[Any] = (),
         cards.append({
             "topic": str(data.get("title") or "").strip() or None,
             "status": status,
+            "archived": archived,
             "updated": _since(data.get("last_activity"), moment),
             "stalled": any(link.get("stalled") for link in links),
             "links": links,
@@ -780,18 +785,24 @@ def registry_panel(*, now: float, store: Any = None,
     chosen = topic_filter.DEFAULT if filters is None else filters
     cards = topic_cards(now=now, topics=topics, sessions=sessions, profiles=profiles,
                         drift=drift, stall_seconds=stall_seconds, filters=chosen)
+    def _topic_hidden(raw: Any) -> bool:
+        data = as_dict(raw)
+        status = str(data.get("status") or "open").strip().lower()
+        archived = bool(data.get("archived")) or status == "archived"
+        if archived and not chosen.show_closed:
+            return False
+        if not (archived and chosen.show_closed and not chosen.states):
+            if status not in chosen.topic_states:
+                return False
+        links = list(data.get("links") or ())
+        return not (chosen.topic_ok(status, links, archived=archived) and chosen.search_ok(data))
+
     return {"ready": True,
             "topics": cards,
             # What the filters did, so the panel can say "3 hidden" rather than look empty
             # (#438). Counted the way `/topics` counts it: a record the *filters* left out,
-            # not every closed record the view never asked for (#438 review).
-            "hidden": sum(
-                1 for raw in topics
-                if str(as_dict(raw).get("status") or "open").strip().lower()
-                in chosen.topic_states
-                and not chosen.topic_ok(
-                    str(as_dict(raw).get("status") or "open").strip().lower(),
-                    list(as_dict(raw).get("links") or ()))),
+            # not every closed/archived record the view never asked for (#438 review, #597).
+            "hidden": sum(1 for raw in topics if _topic_hidden(raw)),
             "filters": filters_view(chosen)}
 
 

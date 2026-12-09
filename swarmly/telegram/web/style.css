@@ -66,7 +66,16 @@ h2 { font: var(--font-head); text-transform: uppercase; letter-spacing: .05em; c
 .note { font: var(--font-small); color: var(--dim); margin: 0; }
 /* The Topics panel's filters (#438): chips that toggle, and one "reset" that clears them.
    A selected chip is the accent, so a filtered view is never mistaken for the whole registry. */
-.filters { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 10px; }
+.filters { display: flex; flex-direction: column; gap: 6px; margin: 0 0 10px; }
+.filters-main { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.topic-search { font: var(--font-small); color: var(--ink); background: transparent;
+  border: 1px solid var(--line); border-radius: var(--radius); padding: 3px 8px;
+  min-width: 180px; }
+.advanced-filters summary, .diagnostics summary { font: var(--font-small); color: var(--dim);
+  cursor: pointer; user-select: none; }
+.advanced-body { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.diagnostics { margin-top: var(--space-1); padding-top: var(--space-1);
+  border-top: 1px solid var(--line); }
 .chip { font: var(--font-small); color: var(--dim); background: transparent; cursor: pointer;
   border: 1px solid var(--line); border-radius: var(--pill); padding: 2px 10px; }
 .chip.on { color: var(--accent); border-color: var(--accent); font-weight: 600; }
