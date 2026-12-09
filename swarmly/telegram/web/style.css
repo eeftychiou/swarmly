@@ -107,6 +107,26 @@ pre.memory { margin: var(--space-1) 0; padding: var(--space-2); background: var(
 footer { color: var(--dim); font: var(--font-tiny); text-align: center;
   padding: var(--space-4) 0 var(--space-2); }
 
+/* #596: Projects first, their topics inside (and Other / unassigned last). A stale topic is
+   a closed <details> by default, never hidden; its summary keeps the title, badges and age. */
+.project-group { border: 1px solid var(--line); border-radius: var(--radius);
+  margin-bottom: var(--space-3); background: var(--bg); }
+.project-group:last-child { margin-bottom: 0; }
+.project-head { display: flex; align-items: baseline; gap: var(--space-2); flex-wrap: wrap;
+  cursor: pointer; padding: var(--space-2) var(--space-3); list-style: none; }
+.project-head::-webkit-details-marker { display: none; }
+.project-head .project-name { font-weight: 600; }
+.project-head::before { content: "\25B8"; color: var(--dim); font: var(--font-small); }
+.project-group[open] > .project-head::before { content: "\25BE"; }
+.project-topics { padding: 0 var(--space-2) var(--space-2); }
+.project-topics .card { background: var(--card); }
+.card.topic { padding: 0; }
+.card.topic > summary { padding: var(--space-2) var(--space-3); cursor: pointer;
+  list-style: none; }
+.card.topic > summary::-webkit-details-marker { display: none; }
+.card.topic[open] > summary { border-bottom: 1px solid var(--line); }
+.card.topic .topic-body { padding: var(--space-2) var(--space-3); }
+
 /* The control centre (#345): one control per admin command, where the thing it changes is.
    The buttons are the page's only write path, so their disabled state is drawn, not implied. */
 .controls { display: flex; flex-wrap: wrap; gap: var(--space-1); margin-top: var(--space-2); }

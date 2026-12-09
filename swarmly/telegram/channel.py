@@ -5469,11 +5469,14 @@ class AgentChannel:
         except Exception:                          # noqa: BLE001 - a page without debts
             logger.warning("web dashboard: the owed table is not readable", exc_info=True)
             owed = []
+        projects = self.web_projects()
         try:
             registry = webui.registry_panel(now=moment, store=self.registry_store(),
                                             drift=self.registry_drift(),
                                             stall_seconds=self.registry_stall_seconds(),
-                                            filters=filters)
+                                            filters=filters, projects=projects,
+                                            home_chat_id=self.config.identity.home_channel_id,
+                                            owed=owed)
         except Exception:                          # noqa: BLE001 - a page without topics
             logger.warning("web dashboard: the registry is not readable", exc_info=True)
             registry = {"ready": False, "topics": []}
@@ -5487,7 +5490,8 @@ class AgentChannel:
             # #581: the fallback has no write path, so it advertises no controls either.
             controls=(None if getattr(self, "_web_fallback", False)
                       else self.web_controls()),
-            desk=self.desk_view(now=moment))
+            desk=self.desk_view(now=moment),
+            projects=projects)
 
     # -- the page's controls (control centre 4/4, #345) --------------------------------
     def web_controls(self) -> Dict[str, Any]:
@@ -5573,6 +5577,23 @@ class AgentChannel:
         except Exception:                          # noqa: BLE001 - a page without drift
             logger.warning("web dashboard: the drift ledger is not readable", exc_info=True)
             return {"ready": False, "text": webui.NOT_READY}
+
+    def web_projects(self) -> List[Dict[str, Any]]:
+        """The effective projects, read-only, for the page's project-first grouping (#596).
+
+        Store ``project/<key>`` records merged with ``config.yaml`` by
+        :func:`~swarmly.telegram.projects.merge_projects` -- the same merge routing uses --
+        plus the record's ``state`` (a store ``state: archived`` wins over an enabled config
+        file). The rows carry their internal bindings so the registry can group cards; the
+        web layer strips them before anything reaches the wire.
+        """
+        from swarmly.telegram.projects import effective_project_views, read_store_projects
+        try:
+            records = read_store_projects(self.registry_store())
+            return effective_project_views(self.config, records)
+        except Exception:                          # noqa: BLE001 - a page without projects
+            logger.warning("web dashboard: the projects are not readable", exc_info=True)
+            return []
 
     def web_store(self) -> Dict[str, Any]:
         """``/state`` as data: which backend, which mode, and whether it is readable (#344)."""

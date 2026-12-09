@@ -103,9 +103,40 @@ function card(bot, state) {
   return box;
 }
 
+// #596: the user's own expand/collapse choices, kept in this tab (never swarm state). A
+// redraw every three seconds rebuilds the cards, so the choice has to outlive the element.
+const openStore = (name) => {
+  try {
+    const raw = sessionStorage.getItem("dashboard-open:" + name);
+    return raw ? new Map(JSON.parse(raw)) : new Map();
+  } catch (err) {
+    return new Map();                        // storage blocked: this tab's memory still works
+  }
+};
+const rememberOpen = (name, map) => {
+  try {
+    sessionStorage.setItem("dashboard-open:" + name, JSON.stringify(Array.from(map.entries())));
+  } catch (err) {
+    // A private window or a policy: the Map still holds the choice for this visit.
+  }
+};
+const TOPIC_OPEN = openStore("topics");
+const PROJECT_OPEN = openStore("projects");
+
 function topicCard(topic) {
-  const box = el("article", "card");
-  const top = el("div", "top");
+  // A stale topic is a closed <details> by default -- still on the page, its summary and
+  // counts visible -- and one with owed or open assigned work is open. The server decides
+  // `collapsed`; the reader's own tap wins from then on.
+  const key = (topic.project || "-") + "/" + (topic.topic || "?");
+  const box = el("details", "card topic");
+  box.dataset.project = topic.project || "";
+  box.open = TOPIC_OPEN.has(key) ? TOPIC_OPEN.get(key) : !topic.collapsed;
+  // A click on the summary is the reader's choice; a programmatic `open` is the default
+  // and must not be remembered, or a topic that later gains active work could stay closed.
+  const top = el("summary", "top");
+  top.addEventListener("click", () => {
+    TOPIC_OPEN.set(key, !box.open); rememberOpen("topics", TOPIC_OPEN);
+  });
   top.append(el("span", "alias", topic.topic || "?"));
   // A closed record is only on the page when `state=closed` (or `all`) asked for it, and it
   // must not draw as open (#438 review): the badge says what the record is.
@@ -113,9 +144,15 @@ function topicCard(topic) {
   const closed = topic.status === "closed";
   top.append(el("span", "badge " + (archived || closed ? "paused" : (topic.stalled ? "stuck" : "idle")),
     archived ? "archived" : (closed ? "closed" : (topic.stalled ? "stalled" : "open"))));
+  if (topic.stale) top.append(el("span", "badge stuck", "stale"));
+  if (topic.active_work) top.append(el("span", "sub", "active work"));
   if (topic.updated !== null && topic.updated !== undefined)
-    top.append(el("span", "sub", "active " + ago(topic.updated) + " ago"));
+    top.append(el("span", "sub", (topic.stale ? ago(topic.updated) + " inactive"
+                                             : "active " + ago(topic.updated) + " ago")));
+  else
+    top.append(el("span", "sub", "age unknown"));
   box.append(top);
+  const body = el("div", "topic-body");
   (topic.links || []).forEach((link) => {
     const line = el("div", "line");
     line.append(el("span", "ref", link.ref || link.name || link.id || "?"));
@@ -134,15 +171,14 @@ function topicCard(topic) {
     const who = (link.assignees || []).filter((a) => a.agent)
       .map((a) => a.agent + (a.as ? " " + a.as : ""));
     if (who.length) line.append(el("span", "sub", who.join(", ")));
-    box.append(line);
+    body.append(line);
   });
   const bindings = topic.bindings || [];
   if (bindings.length) {
     const diag = el("details", "diagnostics");
-    const diagKey = topic.topic || "";
-    if (diagKey && DIAGNOSTICS_OPEN.has(diagKey)) diag.open = true;
+    const diagKey = (topic.project || "-") + "/" + (topic.topic || "");
+    if (DIAGNOSTICS_OPEN.has(diagKey)) diag.open = true;
     diag.addEventListener("toggle", () => {
-      if (!diagKey) return;
       if (diag.open) DIAGNOSTICS_OPEN.add(diagKey); else DIAGNOSTICS_OPEN.delete(diagKey);
     });
     diag.append(el("summary", "", "Diagnostics"));
@@ -158,8 +194,56 @@ function topicCard(topic) {
       diagBody.append(line);
     });
     diag.append(diagBody);
-    box.append(diag);
+    body.append(diag);
   }
+  box.append(body);
+  return box;
+}
+
+// One project: its header (name, state, counts) and its topics inside. Active and paused
+// projects start open, archived ones closed; the reader's choice is remembered per project.
+function projectGroup(project) {
+  const key = project.key || "?";
+  const state = project.state || "active";
+  const box = el("details", "project-group");
+  box.dataset.state = state;
+  box.open = PROJECT_OPEN.has(key) ? PROJECT_OPEN.get(key) : state !== "archived";
+  // Only the reader's click is remembered; the redraw sets `open` from that memory.
+  const head = el("summary", "project-head");
+  head.addEventListener("click", () => {
+    PROJECT_OPEN.set(key, !box.open); rememberOpen("projects", PROJECT_OPEN);
+  });
+  head.append(el("span", "project-name", key));
+  head.append(el("span", "badge " + (state === "active" ? "idle" : "paused"), state));
+  const topics = project.topics || [];
+  const parts = [topics.length + (topics.length === 1 ? " topic" : " topics")];
+  if (project.stale) parts.push(project.stale + " stale");
+  head.append(el("span", "sub", parts.join(" · ")));
+  box.append(head);
+  const body = el("div", "project-topics");
+  topics.forEach((topic) => body.append(topicCard(topic)));
+  if (!topics.length) body.append(el("p", "note", "no open topics in this project"));
+  box.append(body);
+  return box;
+}
+
+// Topics that no effective project binds: one group, last, never a project of their own.
+function unassignedGroup(cards) {
+  const box = el("details", "project-group");
+  box.dataset.state = "unassigned";
+  box.open = PROJECT_OPEN.has("other:unassigned") ? PROJECT_OPEN.get("other:unassigned") : true;
+  // Only the reader's click is remembered.
+  const head = el("summary", "project-head");
+  head.addEventListener("click", () => {
+    PROJECT_OPEN.set("other:unassigned", !box.open);
+    rememberOpen("projects", PROJECT_OPEN);
+  });
+  head.append(el("span", "project-name", "Other / unassigned"));
+  head.append(el("span", "sub", cards.length + (cards.length === 1 ? " topic" : " topics")));
+  box.append(head);
+  const body = el("div", "project-topics");
+  cards.forEach((topic) => body.append(topicCard(topic)));
+  box.append(body);
   return box;
 }
 
@@ -839,6 +923,22 @@ function render(state) {
     cards.append(el("p", "note", "the registry is not read on this bot"));
   } else if (!state.registry.ready) {
     cards.append(el("p", "note", "registry not ready"));
+  } else if (Array.isArray(state.registry.projects)) {
+    // #596: projects first, their topics inside; Other / unassigned last. A project with no
+    // visible topic keeps its section (the filter may have hidden them), which is why the
+    // old "nothing matches" note is drawn beside the sections rather than instead of them.
+    const projects = state.registry.projects;
+    const unassigned = state.registry.unassigned || [];
+    const visible = projects.reduce((n, p) => n + (p.topics || []).length, 0)
+      + unassigned.length;
+    if (!visible) {
+      const hidden = (state.registry.hidden || 0);
+      cards.append(el("p", "note", hidden
+        ? "nothing matches these filters (" + hidden + " hidden)"
+        : "no open topics yet"));
+    }
+    projects.forEach((project) => cards.append(projectGroup(project)));
+    if (unassigned.length) cards.append(unassignedGroup(unassigned));
   } else if (!(state.registry.topics || []).length) {
     const hidden = (state.registry.hidden || 0);
     cards.append(el("p", "note", hidden

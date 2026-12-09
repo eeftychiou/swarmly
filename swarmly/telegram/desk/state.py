@@ -254,11 +254,32 @@ class DeskState:
             logger.warning("desk: the owed table is not readable", exc_info=True)
             return []
 
-    def registry(self, now: Optional[float] = None) -> Dict[str, Any]:
+    def projects(self) -> List[Dict[str, Any]]:
+        """The effective projects from the desk's read-only store (#596).
+
+        ``desk.yaml`` has no ``projects:`` section by design; the store's ``project/<key>``
+        records are the effective set, exactly the records the workers route by. A record's
+        ``state`` (active/paused/archived) is carried through, so a store ``archived`` wins
+        over any stale config a worker still has.
+        """
+        from swarmly.telegram.projects import effective_project_views, read_store_projects
+        try:
+            return effective_project_views(self.channel.config,
+                                           read_store_projects(self.link.store))
+        except Exception:                          # noqa: BLE001 - a page without projects
+            logger.warning("desk: the projects are not readable", exc_info=True)
+            return []
+
+    def registry(self, now: Optional[float] = None, *,
+                 projects: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+        """The grouped Topics panel; *projects* lets one request reuse its project read."""
         from swarmly.telegram import webui
         moment = self.clock() if now is None else now
         return webui.registry_panel(now=moment, store=self.link.store,
-                                    stall_seconds=float("inf"))
+                                    stall_seconds=float("inf"),
+                                    projects=self.projects() if projects is None else projects,
+                                    home_chat_id=self.config.home_channel_id,
+                                    owed=self.owed())
 
     def pulse_view(self) -> Dict[str, Dict[str, Any]]:
         now = self.clock()

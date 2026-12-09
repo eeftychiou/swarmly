@@ -268,6 +268,68 @@ def read_store_projects(store: Any) -> Dict[str, Dict[str, Any]]:
     return out
 
 
+#: The three states a project record may carry (dashboard v2 §5.2). ``state`` is the
+#: store's word; a record without it reads from ``enabled`` (active/paused), which is also
+#: what a config-only project does. The page groups by this; routing still reads ``enabled``
+#: until Phase 4 writes ``state`` (the archive actions live there).
+PROJECT_STATES: Tuple[str, ...] = ("active", "paused", "archived")
+
+#: Group order on the page: live work first, then paused, then archived.
+_PROJECT_STATE_ORDER = {"active": 0, "paused": 1, "archived": 2}
+
+
+def project_record_state(record: Any, *, fallback_enabled: bool = True) -> str:
+    """The effective state of one ``project/<key>`` record.
+
+    A valid ``state`` wins over ``enabled``; without one, ``enabled: false`` reads as paused
+    and anything else as active. Unknown values fall back the same way rather than inventing
+    a fourth state the page would not know how to draw.
+    """
+    raw = str((record or {}).get("state") if isinstance(record, Mapping) else "").strip().lower()
+    if raw in PROJECT_STATES:
+        return raw
+    enabled = (record or {}).get("enabled") if isinstance(record, Mapping) else None
+    if enabled is None:
+        enabled = fallback_enabled
+    return "active" if enabled else "paused"
+
+
+def effective_project_views(
+    config: Any,
+    store_records: Optional[Mapping[str, Mapping[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """The merged projects as read-only rows for the page (#596, #593 slice 1).
+
+    Returns, per project, its key, repo, effective ``state``, ``enabled`` and the internal
+    ``topics`` bindings ``(chat_id|None, thread_id)``. The web layer groups cards with the
+    bindings and strips them before the wire: a thread id must not reach a page.
+
+    ``merge_projects`` is the one owner of the merge (store records over config, config-only
+    projects kept, store ``enabled: false`` winning). This function adds only the state the
+    proposal needs: a store record's ``state`` is authoritative over ``config.yaml``, so an
+    archived record cannot reappear as active because the local file still says enabled.
+    """
+    backend = str(getattr(getattr(config, "state", None), "backend", "off") or "off").lower()
+    records: Dict[str, Mapping[str, Any]] = {}
+    if backend == "telegram" and store_records is not None:
+        records = {str(key): value for key, value in store_records.items()
+                   if isinstance(value, Mapping)}
+    merged = merge_projects(config, records)
+    out: List[Dict[str, Any]] = []
+    for key, project in merged.items():
+        state = (project_record_state(records[key], fallback_enabled=project.enabled)
+                 if key in records else ("active" if project.enabled else "paused"))
+        out.append({
+            "key": key,
+            "repo": str(project.repo or "").strip(),
+            "state": state,
+            "enabled": bool(project.enabled),
+            "topics": [(cid, int(tid)) for cid, tid in project.topics],
+        })
+    out.sort(key=lambda row: (_PROJECT_STATE_ORDER.get(str(row["state"]), 9), row["key"]))
+    return out
+
+
 def merge_projects(
     config: AgentConfig,
     store_records: Optional[Mapping[str, Mapping[str, Any]]] = None,

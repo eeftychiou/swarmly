@@ -232,11 +232,13 @@ class DeskApp:
         state = self.state
         now = time.time()
         if state is None:
-            return {"bots": [], "owed": [], "registry": {"ready": False, "topics": []}}
+            return {"bots": [], "owed": [], "projects": [],
+                    "registry": {"ready": False, "topics": []}}
+        projects = state.projects()
         return webui.desk_state(
             now=now, snapshots=state.snapshots(now), usage=state.usage(),
             roles=state.roles(), lease=state.lease(), owed=state.owed(),
-            registry=state.registry(now),
+            registry=state.registry(now, projects=projects), projects=projects,
             store=webui.state_view(backend=state.link.backend, mode=state.link.mode,
                                    enabled=True, ready=state.store_ready()),
             controls=(self.actions.controls(now=now) if self.actions is not None else None))

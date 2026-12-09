@@ -40,6 +40,7 @@ import hmac
 import inspect
 import json
 import logging
+import re
 import socket
 import threading
 import time
@@ -582,6 +583,100 @@ def _since(stamp: Any, moment: float) -> Optional[float]:
     return None if at is None else max(0.0, moment - at)
 
 
+#: A topic whose last activity is older than this is collapsed by default on the page --
+#: never hidden (#593 slice 1). Thirty days, as the proposal draws it.
+STALE_TOPIC_DAYS = 30.0
+STALE_TOPIC_SECONDS = STALE_TOPIC_DAYS * 86400.0
+
+
+def _ref_tokens(value: Any) -> set:
+    """The strings an owed row's ``item`` can match for one link: the ref, title, id and the
+    trailing number of a URL or ``#N``. Empty for nothing usable."""
+    text = str(value or "").strip().lstrip("#").casefold()
+    if not text:
+        return set()
+    found = {text}
+    tail = re.search(r"(\d+)$", text)
+    if tail:
+        found.add(tail.group(1))
+    return found
+
+
+def _link_tokens(raw_link: Any) -> set:
+    data = as_dict(raw_link)
+    found: set = set()
+    for field in ("ref", "name", "title", "id"):
+        found |= _ref_tokens(data.get(field))
+    return found
+
+
+def _owed_for_links(raw_links: Sequence[Any], owed: Sequence[Any]) -> int:
+    """How many open owed rows name a work item linked in this topic (#596).
+
+    The owed table records an ``item`` (``#592``); a link may carry that as its ref, title or
+    id, or as the last segment of a GitHub URL. That is the only shared token, so it is what
+    the page expands a stale topic on. A row with no such token stays in the debt table; it
+    does not make every topic active.
+    """
+    if not owed:
+        return 0
+    tokens: set = set()
+    for raw in raw_links:
+        tokens |= _link_tokens(raw)
+    if not tokens:
+        return 0
+    count = 0
+    for row in owed:
+        item = row.get("item") if isinstance(row, Mapping) else getattr(row, "item", None)
+        if _ref_tokens(item) & tokens:
+            count += 1
+    return count
+
+
+def _project_for(chat_id: Any, thread_id: Any, projects: Optional[Sequence[Mapping[str, Any]]],
+                 home_chat_id: Optional[int]) -> Optional[str]:
+    """The project key a topic belongs to, or ``None`` for Other / unassigned.
+
+    Bindings are ``(chat_id|None, thread_id)``; ``None`` means the home group. The project
+    sequence is already in display order, so a topic bound twice lands once, under the first.
+    """
+    if not projects or thread_id is None:
+        return None
+    try:
+        thread = int(thread_id)
+    except (TypeError, ValueError):
+        return None
+    chat = None if chat_id is None else int(chat_id)
+    for project in projects:
+        for pair in project.get("topics") or ():
+            try:
+                bound_chat, bound_thread = pair
+                if int(bound_thread) != thread:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            if bound_chat is None:
+                if home_chat_id is None or chat == int(home_chat_id):
+                    return str(project.get("key") or "") or None
+            else:
+                try:
+                    if chat == int(bound_chat):
+                        return str(project.get("key") or "") or None
+                except (TypeError, ValueError):
+                    continue
+    return None
+
+
+def _public_project(project: Mapping[str, Any]) -> Dict[str, Any]:
+    """A project row as the wire may carry it: no binding ids, no checkout path."""
+    return {
+        "key": str(project.get("key") or ""),
+        "repo": str(project.get("repo") or ""),
+        "state": str(project.get("state") or ""),
+        "enabled": bool(project.get("enabled", True)),
+    }
+
+
 def link_cards(links: Sequence[Any] = (), *, now: float,
                stall_seconds: float = STALL_SECONDS) -> List[Dict[str, Any]]:
     """One topic's links, read by name: the ref, its status, its phase, who is on it.
@@ -702,7 +797,10 @@ def topic_cards(*, now: float, topics: Sequence[Any] = (),
                 profiles: Optional[Mapping[str, Mapping[str, Any]]] = None,
                 drift: Optional[Mapping[Any, Mapping[str, Any]]] = None,
                 stall_seconds: float = STALL_SECONDS,
-                filters: Optional[Any] = None) -> List[Dict[str, Any]]:
+                filters: Optional[Any] = None,
+                projects: Optional[Sequence[Mapping[str, Any]]] = None,
+                home_chat_id: Optional[int] = None,
+                owed: Sequence[Any] = ()) -> List[Dict[str, Any]]:
     """One card per topic the filters keep, most recently active first (#332, #438).
 
     The default view is the admin's: open topics that still have something to do. A closed
@@ -729,11 +827,27 @@ def topic_cards(*, now: float, topics: Sequence[Any] = (),
         links = link_cards(data.get("links") or (), now=moment, stall_seconds=stall_seconds)
         bindings = binding_cards(data.get("agents") or {}, thread=thread, sessions=sessions,
                                  profiles=profiles, drift=drift, now=moment)
+        age = _since(data.get("last_activity"), moment)
+        age_days = None if age is None else age / 86400.0
+        stale = bool(age is not None and age > STALE_TOPIC_SECONDS)
+        owing = _owed_for_links(data.get("links") or (), owed)
+        open_assigned = any(
+            link.get("role") == "work" and link.get("status") == "open"
+            and bool(link.get("assignees")) for link in links)
+        active_work = bool(owing or open_assigned)
         cards.append({
             "topic": str(data.get("title") or "").strip() or None,
             "status": status,
             "archived": archived,
-            "updated": _since(data.get("last_activity"), moment),
+            "updated": age,
+            # #596: the grouping and the stale-topic rule, in one place. A stale topic with
+            # owed or open assigned work stays expanded; an unknown age is visible and open.
+            "project": _project_for(data.get("chat_id"), thread, projects, home_chat_id),
+            "age_days": (round(age_days, 1) if age_days is not None else None),
+            "stale": stale,
+            "active_work": active_work,
+            "owed": owing,
+            "collapsed": bool(stale and not active_work),
             "stalled": any(link.get("stalled") for link in links),
             "links": links,
             "bindings": bindings,
@@ -747,7 +861,10 @@ def topic_cards(*, now: float, topics: Sequence[Any] = (),
 def registry_panel(*, now: float, store: Any = None,
                    drift: Optional[Mapping[Any, Mapping[str, Any]]] = None,
                    stall_seconds: float = STALL_SECONDS,
-                   filters: Optional[Any] = None) -> Dict[str, Any]:
+                   filters: Optional[Any] = None,
+                   projects: Optional[Sequence[Mapping[str, Any]]] = None,
+                   home_chat_id: Optional[int] = None,
+                   owed: Sequence[Any] = ()) -> Dict[str, Any]:
     """The Topics panel from the store's registry -- the same records ``/topics`` reads.
 
     A store that is not started, or not yet ``ready``, is reported as such: an empty panel
@@ -784,7 +901,9 @@ def registry_panel(*, now: float, store: Any = None,
                 logger.warning("web dashboard: %s is unreadable; no limits from it", key)
     chosen = topic_filter.DEFAULT if filters is None else filters
     cards = topic_cards(now=now, topics=topics, sessions=sessions, profiles=profiles,
-                        drift=drift, stall_seconds=stall_seconds, filters=chosen)
+                        drift=drift, stall_seconds=stall_seconds, filters=chosen,
+                        projects=projects, home_chat_id=home_chat_id, owed=owed)
+
     def _topic_hidden(raw: Any) -> bool:
         data = as_dict(raw)
         status = str(data.get("status") or "open").strip().lower()
@@ -797,13 +916,35 @@ def registry_panel(*, now: float, store: Any = None,
         links = list(data.get("links") or ())
         return not (chosen.topic_ok(status, links, archived=archived) and chosen.search_ok(data))
 
-    return {"ready": True,
-            "topics": cards,
-            # What the filters did, so the panel can say "3 hidden" rather than look empty
-            # (#438). Counted the way `/topics` counts it: a record the *filters* left out,
-            # not every closed/archived record the view never asked for (#438 review, #597).
-            "hidden": sum(1 for raw in topics if _topic_hidden(raw)),
-            "filters": filters_view(chosen)}
+    panel: Dict[str, Any] = {"ready": True,
+                             "topics": cards,
+                             # What the filters did, so the panel can say "3 hidden" rather
+                             # than look empty (#438). Counted the way `/topics` counts it: a
+                             # record the *filters* left out, not every closed/archived record
+                             # the view never asked for (#438 review, #597).
+                             "hidden": sum(1 for raw in topics if _topic_hidden(raw)),
+                             "filters": filters_view(chosen)}
+    if projects is not None:
+        # #596: projects first, their topics inside; anything unmatched lands in Other /
+        # unassigned once. A project with no visible topic keeps its section (and its count
+        # says zero) -- an empty section is information, an absent project is not.
+        groups: List[Dict[str, Any]] = []
+        by_key: Dict[str, Dict[str, Any]] = {}
+        for project in projects:
+            group = _public_project(project)
+            group.update({"topics": [], "count": 0, "stale": 0})
+            groups.append(group)
+            by_key[group["key"]] = group
+        unassigned: List[Dict[str, Any]] = []
+        for card in cards:
+            group = by_key.get(str(card.get("project") or ""))
+            (group["topics"] if group is not None else unassigned).append(card)
+        for group in groups:
+            group["count"] = len(group["topics"])
+            group["stale"] = sum(1 for card in group["topics"] if card.get("stale"))
+        panel["projects"] = groups
+        panel["unassigned"] = unassigned
+    return panel
 
 
 def filters_view(filters: Any = None) -> Dict[str, Any]:
@@ -846,7 +987,8 @@ def watch_state(*, now: float, snapshots: Sequence[Snapshot] = (),
                 peers: Sequence[Any] = (), drift: Optional[Mapping[str, Any]] = None,
                 store: Optional[Mapping[str, Any]] = None,
                 controls: Optional[Mapping[str, Any]] = None,
-                desk: Optional[Mapping[str, Any]] = None
+                desk: Optional[Mapping[str, Any]] = None,
+                projects: Optional[Sequence[Mapping[str, Any]]] = None
                 ) -> Dict[str, Any]:
     """The JSON the page polls: the same records the pinned card is built from, in full.
 
@@ -887,7 +1029,18 @@ def watch_state(*, now: float, snapshots: Sequence[Snapshot] = (),
                       "topics": list(registry.get("topics") or ()),
                       # #438: what the filters left out, and which ones the page drew with.
                       "hidden": int(registry.get("hidden") or 0),
-                      "filters": dict(registry.get("filters") or filters_view())}),
+                      "filters": dict(registry.get("filters") or filters_view()),
+                      # #596: projects first, when the caller collected them. A worker or the
+                      # desk always passes the list (empty is a real "no projects"), so the
+                      # page can draw Other / unassigned; a caller that did not collect them
+                      # gets no key and the page keeps the flat list.
+                      **({"projects": list(registry.get("projects") or ()),
+                          "unassigned": list(registry.get("unassigned") or ())}
+                         if "projects" in registry else {})}),
+        # #596: the effective project records, without their binding ids (the page groups by
+        # the registry's own groups; this is the API's read-only project list).
+        "projects": (None if projects is None
+                     else [_public_project(project) for project in projects]),
         # The read commands' own views (#344). Each is ``None`` when the caller did not collect
         # it -- a view nobody read is not an empty one.
         "roster": roster_view(cards=cards, peers=peers or (), coordinator=holder),
@@ -913,7 +1066,8 @@ def desk_state(*, now: float, snapshots: Sequence[Snapshot] = (),
                roles: Optional[Mapping[str, str]] = None, lease: Optional[Any] = None,
                owed: Sequence[Any] = (), registry: Optional[Mapping[str, Any]] = None,
                store: Optional[Mapping[str, Any]] = None,
-               controls: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+               controls: Optional[Mapping[str, Any]] = None,
+               projects: Optional[Sequence[Mapping[str, Any]]] = None) -> Dict[str, Any]:
     """The desk's page JSON (2.4): the same board, with no round or drift.
 
     Every input comes from the desk's read-only view (2.3): the peers' pulse snapshots, the
@@ -924,7 +1078,7 @@ def desk_state(*, now: float, snapshots: Sequence[Snapshot] = (),
     return watch_state(now=now, snapshots=snapshots, usage=usage, roles=roles,
                        coordinator=str(getattr(lease, "holder", "") or ""),
                        lease=lease, owed=owed, registry=registry, store=store,
-                       controls=controls)
+                       controls=controls, projects=projects)
 
 
 def _round_items(round_state: Optional[Any]) -> List[Dict[str, Any]]:
