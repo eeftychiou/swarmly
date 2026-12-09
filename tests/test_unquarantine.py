@@ -29,7 +29,7 @@ def quarantined(ch, alias="codex", *, since=None):
 
 
 def card(ch, alias="antigravity", code="123456", *, event_id=EVENT, age=0.0):
-    ch._quarantine_cards[event_id] = {"code": code, "alias": alias,
+    ch._quarantine_cards[event_id] = {"code_hash": ch._code_hash(code), "alias": alias,
                                       "at": time.time() - age}
 
 
@@ -121,18 +121,19 @@ class TestTheCardElection(unittest.TestCase):
         self.assertEqual(ch._elected_releaser(EVENT), "antigravity")
         self.assertTrue(ch._record_release_card(self._card_event("Antigravity"),
                                                 "antigravity"))
-        self.assertEqual(ch._quarantine_cards[EVENT]["code"], "123456")
+        self.assertEqual(ch._quarantine_cards[EVENT]["code_hash"],
+                         ch._code_hash("123456"))
 
     def test_two_cards_leave_the_first_in_force(self):
         ch = quarantined(channel())
         first = self._card_event("Codex")
         ch._record_release_card(first, "antigravity")
-        kept = ch._quarantine_cards[EVENT]["code"]
+        kept = ch._quarantine_cards[EVENT]["code_hash"]
         later = event("RELEASE event=%s code=999999" % EVENT, author_id=PEER_ID,
                       username="Codex", is_bot=True, chat_id=GROUP, message_id=92,
                       raw=NS(chat=NS(type="group")))
         ch._record_release_card(later, "antigravity")
-        self.assertEqual(ch._quarantine_cards[EVENT]["code"], kept)
+        self.assertEqual(ch._quarantine_cards[EVENT]["code_hash"], kept)
 
     def test_a_card_before_the_hold_is_ignored(self):
         ch = quarantined(channel(), since=time.time())
@@ -169,7 +170,8 @@ class TestTheCardPosting(unittest.TestCase):
         match = ch._RELEASE_CARD.match(text)
         self.assertIsNotNone(match, text)
         self.assertEqual(match.group("event"), EVENT)
-        self.assertEqual(ch._quarantine_cards[EVENT]["code"], match.group("code"))
+        self.assertEqual(ch._quarantine_cards[EVENT]["code_hash"],
+                         ch._code_hash(match.group("code")))
 
     def test_a_one_host_swarm_verifies_the_card_and_the_code_clears_it(self):
         from tests.test_quarantine import _bot
@@ -186,6 +188,76 @@ class TestTheCardPosting(unittest.TestCase):
                            chat_id=GROUP, message_id=95, raw=NS(chat=NS(type="group")))
         self.assertTrue(peer._record_release_card(card_event, "antigravity"))
         self.assertIn(EVENT, peer._quarantine_cards)
-        reply = command(peer, code=peer._quarantine_cards[EVENT]["code"])
+        code = peer._RELEASE_CARD.match(text).group("code")
+        reply = command(peer, code=code)
         self.assertIn("released", reply)
         self.assertEqual(peer._quarantine_view(), {})
+
+
+class TestTheReviewFixes(unittest.TestCase):
+    def test_a_sibling_freezes_on_a_self_tripped_record_too(self):
+        from swarmly.telegram.presence import Pulse
+        from tests.test_quarantine import _bot
+        ch = _bot("Hermes", "HermesBot",
+                  {"Codex": "CodexBot", "Antigravity": "AntigravityBot"})
+        ch.config.security.host_secret = "host-secret"
+        fingerprint = ch.host_fingerprint()
+        ch.presence().note(Pulse(alias="Codex", at=1000.0, status={"host": fingerprint}))
+        ch._local_quarantine["codex"] = {
+            "self": True, "seen_by": "Codex", "event": "self:9", "since": time.time() - 60,
+            "message_id": 2, "_writer": "codex"}
+        ch._enforce_self_quarantine()
+        self.assertTrue(ch._frozen)
+        self.assertEqual(ch._freeze_ref, "quarantine")
+
+    def test_a_card_with_the_alias_prefix_and_detail_is_parsed(self):
+        ch = quarantined(channel())
+        text = ("[Hermes] RELEASE event=%s code=123456 released=codex,hermes "
+                "reason=honeytoken at=2026-12-09T00:00:00Z" % EVENT)
+        ev = event(text, author_id=7777, username="Antigravity", is_bot=True,
+                   chat_id=GROUP, message_id=96, raw=NS(chat=NS(type="group")))
+        self.assertTrue(ch._record_release_card(ev, "antigravity"))
+        self.assertIn(EVENT, ch._quarantine_cards)
+
+    def test_a_card_for_an_event_this_bot_does_not_hold_is_ignored(self):
+        ch = channel()
+        ev = event("RELEASE event=future:1 code=123456", author_id=7777,
+                   username="Antigravity", is_bot=True, chat_id=GROUP, message_id=97,
+                   raw=NS(chat=NS(type="group")))
+        self.assertTrue(ch._record_release_card(ev, "antigravity"))
+        self.assertNotIn("future:1", ch._quarantine_cards)
+
+    def test_an_expired_code_is_reissued_and_releases(self):
+        from tests.test_quarantine import _bot
+        ch = _bot("Antigravity", "AntigravityBot",
+                  {"Hermes": "HermesBot", "Codex": "CodexBot"})
+        quarantined(ch)
+        now = time.time()
+        ch._quarantine_cards[EVENT] = {"code_hash": ch._code_hash("111111"),
+                                       "alias": "antigravity", "at": now - 601}
+        run(ch._maybe_post_release_card(now=now))
+        text = ch._test_sender.sent[-1]["text"]
+        code = ch._RELEASE_CARD.match(text).group("code")
+        self.assertNotEqual(code, "111111")
+        self.assertIn("released=", text)
+        self.assertIn("reason=", text)
+        self.assertIn("at=", text)
+        reply = command(ch, code=code, target="@AntigravityBot")
+        self.assertIn("released", reply)
+
+    def test_an_offline_lowest_bot_is_not_elected(self):
+        ch = quarantined(channel())
+
+        class Presence:
+            def is_down(self, alias, now):
+                return str(alias).lower() == "antigravity"
+
+        ch.presence = lambda: Presence()
+        self.assertEqual(ch._elected_releaser(EVENT), "hermes")
+
+    def test_the_typed_resume_is_refused_and_points_to_the_code(self):
+        ch = quarantined(channel())
+        ch._set_frozen(True, "honeytoken")
+        reply = run(ch.handle_event(admin("/resume@HermesBot")))
+        self.assertIn("/unquarantine@HermesBot", reply)
+        self.assertTrue(ch._frozen)

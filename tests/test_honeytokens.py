@@ -568,16 +568,17 @@ class TestChannelTrip(_Tmp):
         self.assertEqual(channel._freeze_ref, "honeytoken")
         self.assertIn("transcript", "\n".join(m["text"] for m in channel._test_sender.sent))
 
-    def test_only_a_named_resume_lifts_it(self):
+    def test_no_resume_lifts_a_security_stop(self):
+        # 1.4 (#573): a security stop is released with the card code, not /resume.
         store = self.planted()
         channel = self.channel(_ReadsADecoy("Hermes", store.tokens[0].value))
         self.ask(channel)
         self.ask(channel, "/resume", message_id=2)
         self.assertTrue(channel._frozen)
         self.ask(channel, "/resume@HermesBot", message_id=3)
-        self.assertFalse(channel._frozen)
+        self.assertTrue(channel._frozen)
         posted = "\n".join(m["text"] for m in channel._test_sender.sent)
-        self.assertIn("intent=RESUMED ref=honeytoken", posted)   # peers see what was lifted
+        self.assertIn("/unquarantine@HermesBot", posted)
 
     def test_a_bare_resume_names_the_bots_still_frozen_on_a_honeytoken(self):
         store = self.planted()
@@ -1165,10 +1166,12 @@ class TestASecurityStopNeedsTheTypedAdmin(_Tmp):
         self.assertTrue(channel._frozen)
         self.assertEqual(channel._freeze_ref, "honeytoken")
 
-    def test_the_admins_typed_resume_still_lifts_it(self):
+    def test_the_admins_typed_resume_is_refused_until_unquarantine(self):
         channel = self.frozen()
         self.ask(channel, "/resume@HermesBot", message_id=3)
-        self.assertFalse(channel._frozen)
+        self.assertTrue(channel._frozen)
+        posted = "\n".join(m["text"] for m in channel._test_sender.sent)
+        self.assertIn("/unquarantine@HermesBot", posted)
 
     def test_a_page_resume_still_lifts_a_pause(self):
         channel = make_channel(self.config(), adapter=EchoAdapter("Hermes"))
