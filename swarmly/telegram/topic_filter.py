@@ -111,14 +111,15 @@ class Filters:
     types: Tuple[str, ...] = ()
     states: Tuple[str, ...] = ()
     stages: Tuple[str, ...] = ()
-    #: ``/topics all`` (and the panel's "include closed"): list closed *records* too.
+    #: ``/topics all`` (and the panel's "include closed/archived"): list closed/archived too.
     show_closed: bool = False
+    search: str = ""
     unknown: Tuple[str, ...] = field(default=())
 
     @property
     def asked(self) -> bool:
         """Whether the admin asked for something, i.e. the default view is not in force."""
-        return bool(self.types or self.states or self.stages or self.show_closed)
+        return bool(self.types or self.states or self.stages or self.show_closed or self.search)
 
     @property
     def topic_states(self) -> Tuple[str, ...]:
@@ -155,11 +156,15 @@ class Filters:
             return False
         return True
 
-    def topic_ok(self, status: str, links: Sequence[Mapping[str, Any]] = ()) -> bool:
+    def topic_ok(self, status: str, links: Sequence[Mapping[str, Any]] = (),
+                 *, archived: bool = False) -> bool:
         """Whether a topic record passes: its own status, then what its items say.
 
         A topic with no items stays unless a *type* or *stage* was asked for: "none" is the
         type of an empty topic, so ``type=none`` is how an admin asks for exactly those.
+
+        Archived topics (``archived=True`` or ``status="archived"``) are excluded unless
+        ``show_closed`` (``all``) is set, even when ``state=closed`` is selected (#597).
 
         A **tracking** link keeps the topic listed even when every work item in it is done
         (#468, acceptance as amended): a topic whose slices have all landed still has its
@@ -168,8 +173,13 @@ class Filters:
         finished round leaves the default view by closing its topic or unlinking its
         tracking issue. A *reference* link is a pointer and never keeps a topic in.
         """
-        if str(status or "open").strip().lower() not in self.topic_states:
+        norm_status = str(status or "open").strip().lower()
+        is_archived = bool(archived) or norm_status == "archived"
+        if is_archived and not self.show_closed:
             return False
+        if not (is_archived and self.show_closed and not self.states):
+            if norm_status not in self.topic_states:
+                return False
         items, tracked = [], []
         for link in links:
             role = str(dict(link or {}).get("role") or "work").strip().lower()
@@ -192,6 +202,39 @@ class Filters:
             return True
         return bool(passed)
 
+    def search_ok(self, item: Mapping[str, Any]) -> bool:
+        """Whether a topic record or card matches :attr:`search` (case-insensitive substring)."""
+        needle = self.search.strip().lower()
+        if not needle:
+            return True
+        data = dict(item or {})
+        parts: List[str] = [
+            str(data.get("title") or ""),
+            str(data.get("topic") or ""),
+            str(data.get("topic_id") or ""),
+        ]
+        for link in data.get("links") or ():
+            ld = dict(link or {})
+            parts.extend([
+                str(ld.get("title") or ""),
+                str(ld.get("name") or ""),
+                str(ld.get("ref") or ""),
+                str(ld.get("id") or ""),
+                str(ld.get("kind") or ""),
+                str(ld.get("phase") or ""),
+            ])
+            for assignee in ld.get("assignees") or ():
+                if isinstance(assignee, Mapping):
+                    parts.append(str(assignee.get("agent") or ""))
+        agents = data.get("agents")
+        if isinstance(agents, Mapping):
+            parts.extend(str(k) for k in agents)
+        for binding in data.get("bindings") or ():
+            if isinstance(binding, Mapping):
+                parts.append(str(binding.get("agent") or ""))
+                parts.append(str(binding.get("role") or ""))
+        return any(needle in part.lower() for part in parts if part)
+
     # -- the words -------------------------------------------------------------------
     def words(self) -> List[str]:
         """The filter as ``/topics`` arguments, for an answer or the page's URL."""
@@ -204,6 +247,8 @@ class Filters:
             out.append("stage=" + ",".join(self.stages))
         if self.show_closed and not self.states:
             out.append("all")
+        if self.search:
+            out.append(f"q={self.search}")
         return out
 
     def describe(self) -> str:
@@ -221,6 +266,8 @@ class Filters:
             query["stage"] = ",".join(self.stages)
         if self.show_closed:
             query["all"] = "1"
+        if self.search:
+            query["q"] = self.search
         return query
 
 
@@ -238,15 +285,21 @@ def parse(words: Iterable[Any] = ()) -> Filters:
     found: Dict[str, List[str]] = {"types": [], "states": [], "stages": []}
     unknown: List[str] = []
     show_closed = False
+    search = ""
     for token in _words_or_tokens(words):
         token = token.strip()
+        if not token:
+            continue
         if token.lower() in ("all", "show-all"):
             # `/topics ALL` has been the same ask since #435: a word this command accepts is
             # never reported back as unknown (#438 review).
             show_closed = True
             continue
-        key, _, value = token.partition("=")
+        key, sep, value = token.partition("=")
         key = key.strip().lower()
+        if sep and key in ("q", "search"):
+            search = value.strip()
+            continue
         if not value:
             unknown.append(token)
             continue
@@ -263,7 +316,7 @@ def parse(words: Iterable[Any] = ()) -> Filters:
                 found[field_name].append(word)
     return Filters(types=tuple(found["types"]), states=tuple(found["states"]),
                    stages=tuple(found["stages"]), show_closed=show_closed,
-                   unknown=tuple(unknown))
+                   search=search, unknown=tuple(unknown))
 
 
 def _words_or_tokens(words: Iterable[Any]) -> List[str]:
@@ -290,9 +343,12 @@ def select_topics(records: Sequence[Mapping[str, Any]], filters: Optional[Filter
     chosen = DEFAULT if filters is None else filters
     out: List[Mapping[str, Any]] = []
     for record in records:
+        data = dict(record or {})
         status = status_of(record) if callable(status_of) else \
-            str(dict(record or {}).get("status") or "open").strip().lower()
-        if chosen.topic_ok(status, list(dict(record or {}).get("links") or ())):
+            str(data.get("status") or "open").strip().lower()
+        archived = bool(data.get("archived")) or status == "archived"
+        if (chosen.topic_ok(status, list(data.get("links") or ()), archived=archived)
+                and chosen.search_ok(data)):
             out.append(record)
     return out
 
@@ -304,6 +360,9 @@ def select_cards(cards: Sequence[Mapping[str, Any]], filters: Optional[Filters] 
     out: List[Mapping[str, Any]] = []
     for card in cards:
         data = dict(card or {})
-        if chosen.topic_ok(str(data.get("status") or "open"), list(data.get("links") or ())):
+        status = str(data.get("status") or "open").strip().lower()
+        archived = bool(data.get("archived")) or status == "archived"
+        if (chosen.topic_ok(status, list(data.get("links") or ()), archived=archived)
+                and chosen.search_ok(data)):
             out.append(card)
     return out

@@ -109,9 +109,10 @@ function topicCard(topic) {
   top.append(el("span", "alias", topic.topic || "?"));
   // A closed record is only on the page when `state=closed` (or `all`) asked for it, and it
   // must not draw as open (#438 review): the badge says what the record is.
+  const archived = Boolean(topic.archived) || topic.status === "archived";
   const closed = topic.status === "closed";
-  top.append(el("span", "badge " + (closed ? "paused" : (topic.stalled ? "stuck" : "idle")),
-    closed ? "closed" : (topic.stalled ? "stalled" : "open")));
+  top.append(el("span", "badge " + (archived || closed ? "paused" : (topic.stalled ? "stuck" : "idle")),
+    archived ? "archived" : (closed ? "closed" : (topic.stalled ? "stalled" : "open"))));
   if (topic.updated !== null && topic.updated !== undefined)
     top.append(el("span", "sub", "active " + ago(topic.updated) + " ago"));
   box.append(top);
@@ -135,16 +136,30 @@ function topicCard(topic) {
     if (who.length) line.append(el("span", "sub", who.join(", ")));
     box.append(line);
   });
-  (topic.bindings || []).forEach((binding) => {
-    const line = el("div", "binding");
-    line.append(el("span", "", binding.agent + (binding.role ? " " + binding.role : "")));
-    line.append(el("span", "", "turns " + num(binding.turns)));
-    if (binding.drift !== null && binding.drift !== undefined)
-      line.append(el("span", "", "drift " + binding.drift));
-    if (binding.rotation_due)
-      line.append(el("span", "badge due", "rotation due: " + binding.rotation_due));
-    box.append(line);
-  });
+  const bindings = topic.bindings || [];
+  if (bindings.length) {
+    const diag = el("details", "diagnostics");
+    const diagKey = topic.topic || "";
+    if (diagKey && DIAGNOSTICS_OPEN.has(diagKey)) diag.open = true;
+    diag.addEventListener("toggle", () => {
+      if (!diagKey) return;
+      if (diag.open) DIAGNOSTICS_OPEN.add(diagKey); else DIAGNOSTICS_OPEN.delete(diagKey);
+    });
+    diag.append(el("summary", "", "Diagnostics"));
+    const diagBody = el("div", "diagnostics-body");
+    bindings.forEach((binding) => {
+      const line = el("div", "binding");
+      line.append(el("span", "", binding.agent + (binding.role ? " " + binding.role : "")));
+      line.append(el("span", "", "turns " + num(binding.turns)));
+      if (binding.drift !== null && binding.drift !== undefined)
+        line.append(el("span", "", "drift " + binding.drift));
+      if (binding.rotation_due)
+        line.append(el("span", "badge due", "rotation due: " + binding.rotation_due));
+      diagBody.append(line);
+    });
+    diag.append(diagBody);
+    box.append(diag);
+  }
   return box;
 }
 
@@ -960,9 +975,23 @@ document.documentElement.dataset.theme = SCHEME;
 // The page keeps them in its own URL query (`?type=issue&state=open&stage=review`), so a
 // view can be bookmarked, reloaded and shared, and the server reads the same words the
 // transport's `/topics` arguments parse -- one filter function, two readers.
+let ADVANCED_OPEN = false;
+const DIAGNOSTICS_OPEN = new Set();
+let SEARCH_TIMER = 0;
+
 function filterQuery() {
   const query = location.search.replace(/^[?]/, "");
   return query ? "?" + query : "";
+}
+
+function filterSearch(value) {
+  const params = new URLSearchParams(location.search);
+  const trimmed = String(value || "").trim();
+  if (trimmed) params.set("q", trimmed); else params.delete("q");
+  const text = params.toString();
+  history.replaceState(null, "", text ? "?" + text : location.pathname);
+  if (SEARCH_TIMER) clearTimeout(SEARCH_TIMER);
+  SEARCH_TIMER = setTimeout(() => { SEARCH_TIMER = 0; tick(); }, 150);
 }
 
 function filterSet(key, value) {
@@ -1005,18 +1034,47 @@ function filterBar(registry) {
   // filter, so the chip is drawn selected and the first screen never looks unfiltered.
   const chosen = (key, word) => selected(key).split(",").filter(Boolean).includes(word)
     || (Boolean(view.default) && key === "state" && word === "open");
-  (view.choices.type || []).forEach((word) =>
-    bar.append(filterChip(word, chosen("type", word), () => filterSet("type", word))));
-  (view.choices.state || []).forEach((word) =>
-    bar.append(filterChip(word, chosen("state", word), () => filterSet("state", word))));
-  (view.choices.stage || []).forEach((word) =>
-    bar.append(filterChip(word, chosen("stage", word), () => filterSet("stage", word))));
-  bar.append(filterChip("all", Boolean(selected("all")), filterAll));
+  const topRow = el("div", "filters-main");
+  const search = el("input", "topic-search");
+  search.type = "search";
+  search.id = "topic-search";
+  search.placeholder = "Search topics...";
+  search.value = selected("q");
+  search.dataset.pending = "topic-search";
+  search.addEventListener("focus", () => rememberFocus("topic-search"));
+  search.addEventListener("input", () => {
+    rememberFocus("topic-search");
+    CARET["topic-search"] = search.selectionStart;
+    filterSearch(search.value);
+  });
+  search.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      if (SEARCH_TIMER) { clearTimeout(SEARCH_TIMER); SEARCH_TIMER = 0; }
+      tick();
+    }
+  });
+  topRow.append(search);
+  topRow.append(filterChip("Include closed/archived", Boolean(selected("all")), filterAll));
   if (view.asked || Object.keys(view.selected || {}).length)
-    bar.append(filterChip("reset", false, () => {
+    topRow.append(filterChip("Reset", false, () => {
+      if (SEARCH_TIMER) { clearTimeout(SEARCH_TIMER); SEARCH_TIMER = 0; }
       history.replaceState(null, "", location.pathname);
       tick();
     }));
+  bar.append(topRow);
+  const advanced = el("details", "advanced-filters");
+  if (ADVANCED_OPEN) advanced.open = true;
+  advanced.addEventListener("toggle", () => { ADVANCED_OPEN = advanced.open; });
+  advanced.append(el("summary", "", "Advanced filters"));
+  const advancedBody = el("div", "advanced-body");
+  (view.choices.type || []).forEach((word) =>
+    advancedBody.append(filterChip(word, chosen("type", word), () => filterSet("type", word))));
+  (view.choices.state || []).forEach((word) =>
+    advancedBody.append(filterChip(word, chosen("state", word), () => filterSet("state", word))));
+  (view.choices.stage || []).forEach((word) =>
+    advancedBody.append(filterChip(word, chosen("stage", word), () => filterSet("stage", word))));
+  advanced.append(advancedBody);
+  bar.append(advanced);
   if ((view.unknown || []).length)
     bar.append(el("span", "note", "unknown filter: " + view.unknown.join(" ")));
 }
