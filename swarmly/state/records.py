@@ -17,7 +17,7 @@ from typing import Any, ClassVar, Dict, List, Optional, Type, TypeVar
 
 T = TypeVar("T", bound="Record")
 
-TOPIC_STATUS = ("open", "closed")
+TOPIC_STATUS = ("open", "closed", "archived")
 PROVIDERS = ("github", "gitlab", "gdrive", "cloud", "local", "topic")
 LINK_KINDS = ("issue", "pr", "doc", "folder", "file", "task")
 LINK_ROLES = ("tracking", "work", "reference")
@@ -213,6 +213,8 @@ class Topic(Record):
     #: ``/cleanup keep`` in the topic: /cleanup never deletes it (admin, 26 Oct: kept topics
     #: are decided in the group, not as ids in config.yaml).
     keep: bool = False
+    #: Archived topic record: excluded from default and ``state=closed`` views until ``all`` (#597).
+    archived: bool = False
 
     NESTED: ClassVar[Dict[str, Any]] = {"links": (Link, "list"), "agents": (Binding, "map"),
               "history": (Change, "list")}

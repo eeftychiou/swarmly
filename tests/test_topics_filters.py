@@ -276,6 +276,33 @@ class TestThePanelFilters(unittest.TestCase):
             {"live", "closed one", "archived flag", "archived status"},
         )
 
+    def test_registry_panel_round_trips_archived_topics_through_topic_record(self):
+        """#597: Topic.from_dict().to_dict() preserves archived=True and status='archived'."""
+        from swarmly.state import keys as K
+        from swarmly.state.store import MemoryLog, MemoryStore
+        clock = Clock()
+        store = MemoryStore("Claudebot", MemoryLog(clock=clock), clock=clock)
+        asyncio.run(store.start())
+        asyncio.run(store.claim_lease(10 ** 6))
+        for row in (
+            record(11, "live", [ISSUE_LINK]),
+            record(12, "closed one", [DONE_LINK], status="closed"),
+            record(13, "archived flag", [DONE_LINK], status="closed", archived=True),
+            record(14, "archived status", [DONE_LINK], status="archived"),
+        ):
+            asyncio.run(store.write(K.topic(row["topic_id"]), row))
+        asyncio.run(store.refresh())
+
+        closed = webui.registry_panel(now=1_800_000_000.0, store=store,
+                                      filters=tf.parse(["state=closed"]))
+        self.assertEqual([c["topic"] for c in closed["topics"]], ["closed one"])
+        all_panel = webui.registry_panel(now=1_800_000_000.0, store=store,
+                                         filters=tf.parse(["all"]))
+        self.assertEqual(
+            {c["topic"] for c in all_panel["topics"]},
+            {"live", "closed one", "archived flag", "archived status"},
+        )
+
     def test_panel_search_filters_cards_and_counts_hidden(self):
         """#597: search narrows topic_cards and registry_panel counts what it hid."""
         from swarmly.state import keys as K
