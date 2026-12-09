@@ -19,7 +19,7 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from swarmly.telegram import webui
-from swarmly.telegram.control_press import PressPolicy, parse_note
+from swarmly.telegram.control_press import TARGET, PressPolicy, parse_note
 from swarmly.telegram.desk.app import DeskApp
 from swarmly.telegram.presence import Pulse
 from swarmly.telegram.snapshot import Snapshot
@@ -145,15 +145,37 @@ class TestThePageCarriesTheDesksTiers(DeskPageCase):
             self.assertFalse(answer["ok"])
             self.assertEqual(self.notes(app), [])
 
-    def test_resume_of_a_quarantined_bot_says_release_in_telegram(self):
+    def test_no_page_control_reaches_a_quarantined_bot(self):
+        """§4.3/§4.4: a quarantined bot is released on Telegram, not from the page.
+
+        Pause and settings are refused with the resume, not only the two release-shaped
+        actions: the page cannot command an isolated bot at all, and a setting applied on
+        release would be a staged change nobody approved in Telegram.
+        """
         with self.running() as app:
             # What the desk last read from the store: the link refreshes at start and then
             # follows the store's quarantine records.
             self.state.link.quarantine = {"Claudebot": {"reason": "honeytoken", "since": 1.0}}
-            status, answer = self.post(app, self.token(app),
-                                       {"action": "bot.resume", "target": "Claudebot"})
-            self.assertFalse(answer["ok"])
-            self.assertEqual(answer["text"], "Release in Telegram")
+            token = self.token(app)
+            for body in ({"action": "bot.resume", "target": "Claudebot"},
+                         {"action": "bot.restart", "target": "Claudebot"},
+                         {"action": "bot.pause", "target": "Claudebot"},
+                         {"action": "bot.settings", "target": "Claudebot",
+                          "value": "model=opus"}):
+                status, answer = self.post(app, token, body)
+                self.assertFalse(answer["ok"], body)
+                self.assertEqual(answer["text"], "Release in Telegram", body)
+            self.assertEqual(self.notes(app), [])
+
+    def test_a_bot_control_without_a_target_is_refused_not_sent_as_self(self):
+        with self.running() as app:
+            token = self.token(app)
+            for body in ({"action": "bot.pause"},
+                         {"action": "bot.pause", "target": "self"},
+                         {"action": "bot.settings", "value": "model=opus"}):
+                status, answer = self.post(app, token, body)
+                self.assertFalse(answer["ok"], body)
+                self.assertEqual(answer["refused"], TARGET, body)
             self.assertEqual(self.notes(app), [])
 
 

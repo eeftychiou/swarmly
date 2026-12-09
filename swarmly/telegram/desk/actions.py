@@ -163,11 +163,10 @@ class DeskActions:
         """The note's target: an explicit alias, or ``*`` for a swarm-wide control.
 
         Never ``self``: a worker reads ``target=self`` as *the sender's* bot, and the sender
-        here is the desk, which has no agent to pause.
+        here is the desk, which has no agent to pause. A per-bot action without a target is
+        refused before this is reached (see :meth:`act`).
         """
-        if target:
-            return target
-        return "*" if action.startswith("swarm.") else "self"
+        return target or ("*" if action.startswith("swarm.") else "")
 
     async def act(self, request: Mapping[str, Any]) -> Dict[str, Any]:
         """Carry out one page press: refuse, ask again, or post the desk's CONTROL note."""
@@ -192,6 +191,19 @@ class DeskActions:
             # page press. The desk must not even put it on the wire.
             return self._answer(RELEASE_IN_TELEGRAM, refused=press_mod.ACTION_REFUSED,
                                 action=action, target=target)
+        quarantined = {str(name).strip().lower() for name in self.quarantine()}
+        if action and not action.startswith("swarm.") and (
+                not target or target.strip().lower() == "self"):
+            # A per-bot control needs the bot it names. "self" would be read by the worker as
+            # the *sender's* bot -- the desk, which has no agent -- so a targetless press would
+            # be a silent no-op answered "done" (QA, #600).
+            return self._answer("that control needs a bot; pick one from its card",
+                                refused=press_mod.TARGET, action=action, target=target)
+        if action and action.startswith("bot.") and target.strip().lower() in quarantined:
+            # Before a confirm code is minted: a quarantined bot is released on Telegram
+            # (§4.4), so neither its pause nor a staged setting goes out from this page.
+            return self._answer(RELEASE_IN_TELEGRAM, refused=press_mod.ACTION_REFUSED,
+                                action=action, target=target)
         data = (press_mod.confirm_data(code) if code
                 else press_mod.callback_data(action, target, value))
         press = press_mod.Press(user_id=self.admin_id, data=data, at=self.clock())
@@ -213,8 +225,14 @@ class DeskActions:
             return self._answer(RELEASE_IN_TELEGRAM, refused=press_mod.ACTION_REFUSED,
                                 action=done_action, target=done_target)
         alias = done_target.strip().lower()
-        if done_action in ("bot.resume", "bot.restart") and alias in {
-                str(name).strip().lower() for name in self.quarantine()}:
+        if done_action.startswith("bot.") and (
+                not done_target or alias == "self"):
+            # The confirm path carries no action of its own: the decision's pending action
+            # could have been minted before this rule existed. Refuse it all the same.
+            return self._answer("that control needs a bot; pick one from its card",
+                                refused=press_mod.TARGET, action=done_action,
+                                target=done_target)
+        if done_action.startswith("bot.") and alias in quarantined:
             # A quarantined bot's release is tier 3: the typed command with the card's code.
             return self._answer(RELEASE_IN_TELEGRAM, refused=press_mod.ACTION_REFUSED,
                                 action=done_action, target=done_target)
