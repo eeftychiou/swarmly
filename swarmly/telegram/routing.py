@@ -29,6 +29,8 @@ class Facts:
     linked: FrozenSet[str]                   # linked agents' aliases *and* handles, lower case
     coordinator_handle: Optional[str] = None  # its Telegram username (profile), lower case
     me_handle: Optional[str] = None          # this bot's Telegram username, lower case
+    #: Aliases this bot has quarantined (#559): their traffic is ignored before any rule.
+    quarantined: FrozenSet[str] = frozenset()
 
     def is_me(self, name: Optional[str]) -> bool:
         return name is not None and name in (self.me, self.me_handle)
@@ -71,6 +73,9 @@ class Route:
 
 
 def decide(facts: Facts, message: Message) -> Route:
+    if message.author is not None and message.author in facts.quarantined:
+        # A quarantined bot's traffic is dropped before routing, whatever it says (#559).
+        return Route(False, "quarantined")
     addressed = message.names_me or message.replies_to_me or message.handed_to_me
     named_me = (message.names_me if message.names_me_explicitly is None
                 else message.names_me_explicitly)
