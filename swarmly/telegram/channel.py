@@ -5487,9 +5487,9 @@ class AgentChannel:
             round_state=self.control_round(), owed=owed, registry=registry,
             peers=self.web_peers(), drift=self.web_drift(moment),
             store=self.web_store(),
-            # #581: the fallback has no write path, so it advertises no controls either.
-            controls=(None if getattr(self, "_web_fallback", False)
-                      else self.web_controls()),
+            # 3.2: no worker-served page takes a press -- the desk's page is the control
+            # surface -- so a worker never advertises controls, fallback or lease holder.
+            controls=None,
             desk=self.desk_view(now=moment),
             projects=projects)
 
@@ -5717,9 +5717,9 @@ class AgentChannel:
         failed_at = float(getattr(self, "_web_dashboard_failed_at", 0.0) or 0.0)
         if failed_at and now_wall - failed_at < self.WEB_RETRY_SECONDS:
             return "failed: waiting to retry the port"
-        # #581: with the desk down this copy is the fallback -- the same page, read-only. It
-        # wires no action and no memory, so every POST is a 405 exactly as on the desk's own
-        # server; #555's write path stays out of it.
+        # 3.2: the worker-served page is read-only everywhere -- the desk's page is the one
+        # place a press goes. No action is wired, so every POST is a 405; the fallback also
+        # wires no memory. #555's per-peer write path is gone.
         fallback = bool(desk["configured"] and not desk["up"])
         # The fallback answers on the loopback only: the public name belongs to the desk's
         # Mini App, and a worker cannot verify that app's initData (it has no desk token by
@@ -5731,7 +5731,7 @@ class AgentChannel:
             admin_id=getattr(self.config.identity, "admin_user_id", 0),
             init_max_age=float(getattr(web, "init_max_age", 300.0) or 0.0),
             read_max_age=float(getattr(web, "read_max_age", 86400.0) or 0.0),
-            action=None if fallback else self.web_action,
+            action=None,
             memory=None if fallback else self.web_memory)
         try:
             url = server.start()
@@ -5782,7 +5782,7 @@ class AgentChannel:
 
         1. **Who sent it**, resolved by carrier. A Telegram note has a ``from.id``: admin,
            desk, coordinator or peer. A gitbus note has only an alias, which any bot can
-           write, so the table caps it at tier 0 plus the coordinator's temporary relay.
+           write, so the table caps it at tier 0. The desk carries the rest.
            The note's ``by=`` is checked as a record but never grants anything.
         2. **Who it names.** This bot by its alias, or ``*`` for a swarm-wide control.
            ``self`` is the sender's own bot (the one the dashboard's buttons act on).
@@ -5852,7 +5852,12 @@ class AgentChannel:
             # setting -- a model or an effort pressed for this bot (#373) -- and is applied
             # below, under this bot's own rules.
             return f"refused: {note.action} is a report, not a control"
-        if not authority.may_command(principal, note.action):
+        # 3.2 removed the coordinator's relay of *pressed* settings and resumes. One action
+        # stays the recorded holder's own: a lease hand-over is the holder giving its power
+        # away (and it yields after writing the note), not a press it relays for the admin.
+        allowed = authority.may_command(principal, note.action) or (
+            handover and not synthetic and note.action == "swarm.lease")
+        if not allowed:
             tier = authority.tier_of(note.action)
             logger.warning("control note for %s refused: %s (%s) may not %s (tier %s)",
                            self.config.identity.alias, principal.kind.value, who,

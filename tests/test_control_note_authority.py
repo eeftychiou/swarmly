@@ -133,15 +133,25 @@ class TestASyntheticHandoverCannotLaunderTierTwo(unittest.TestCase):
         self.assertIn("may not swarm.lease", answer)
 
 
-class TestTheRelayFallsBackToTheNamedCoordinator(unittest.TestCase):
-    def test_a_relayed_resume_works_with_no_live_lease(self):
-        """The live lease is absent; the named coordinator still holds the dashboard."""
+class TestTheCoordinatorRelayIsGone(unittest.TestCase):
+    """3.2: the desk carries the admin's presses; the coordinator keeps tier 0 only."""
+
+    def test_a_coordinator_note_cannot_lift_a_pause(self):
         channel_ = channel()
         channel_.current_coordinator = lambda now=None: None
         channel_.named_coordinator = lambda: "Codex"
         channel_._set_frozen(True, "pause")
         apply(channel_, note("bot.resume"), author_id=PEER_ID, username="Codex")
-        self.assertFalse(channel_._frozen)
+        self.assertTrue(channel_._frozen)
+
+    def test_a_coordinator_note_cannot_change_a_setting(self):
+        channel_ = channel()
+        channel_.current_coordinator = lambda now=None: None
+        channel_.named_coordinator = lambda: "Codex"
+        body = note("bot.model", value="opus").split("\n\n", 1)[1]
+        answer = channel_.apply_control_note(body, sender="Codex", author_id=PEER_ID)
+        self.assertIn("refused", answer)
+        self.assertIn("may not bot.model", answer)
 
 
 class TestAForwardedAdminIsStillAMember(unittest.TestCase):

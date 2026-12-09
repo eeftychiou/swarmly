@@ -12,12 +12,11 @@ Carriers differ:
   a post that carries ``sender_chat``/a forward/``via_bot`` is never the admin. A desk is
   the configured ``desk.user_id``. Everyone else is a peer or unknown.
 * **Gitbus** (a note read from ``.agents/inbox/``) has only a sender alias, which any bot
-  can write. It therefore gets tier 0 plus the temporary coordinator relay, never more.
+  can write. It therefore gets tier 0 only, never more.
 
-The relay row is temporary: until the desk lands (slice 3.2) the coordinator still carries
-the admin's presses for tiers 1 and 2. 3.2 deletes it; nothing else changes. A gitbus sender
-alias is forgeable, so a note claiming the coordinator alias gets that relay too; this is a
-known gap until 3.2 removes the relay.
+The coordinator keeps tier 0 only: until 3.1 it relayed the admin's presses for tiers 1 and
+2, and 3.2 removed that row (the desk carries them now). A gitbus sender alias is
+forgeable, so a note claiming the coordinator alias cannot be more than a stop.
 """
 
 from __future__ import annotations
@@ -93,11 +92,6 @@ ACTION_TIERS: Dict[str, Tier] = {
     "bot.unquarantine": Tier.RELEASE,
 }
 
-#: Temporary until the desk lands (slice 3.2). The coordinator may still relay the
-#: admin's presses for these tiers; it never carries tier 3. Remove with the desk.
-COORDINATOR_RELAY_TIERS = frozenset({Tier.TUNE, Tier.RESTART})
-
-
 def tier_of(action: str) -> Optional[Tier]:
     """The tier of *action*, or None when this build does not know it."""
     return ACTION_TIERS.get(str(action or "").strip())
@@ -117,7 +111,8 @@ def may_command(principal: Optional[Principal], action: str) -> bool:
     if principal.kind is PrincipalKind.DESK:
         return tier <= Tier.RESTART
     if principal.kind is PrincipalKind.COORDINATOR:
-        return tier == Tier.STOP or tier in COORDINATOR_RELAY_TIERS
+        # 3.2: the desk carries the admin's presses; a coordinator may only stop work.
+        return tier == Tier.STOP
     if principal.kind is PrincipalKind.PEER:
         return tier == Tier.STOP
     return False

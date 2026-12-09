@@ -60,7 +60,7 @@ class TestMayCommand(unittest.TestCase):
     EXPECTED = {
         PrincipalKind.ADMIN: (True, True, True, True),
         PrincipalKind.DESK: (True, True, True, False),
-        PrincipalKind.COORDINATOR: (True, True, True, False),   # temporary relay, never 3
+        PrincipalKind.COORDINATOR: (True, False, False, False),  # stops only; the desk relays
         PrincipalKind.PEER: (True, False, False, False),
         PrincipalKind.QUARANTINED: (False, False, False, False),
         PrincipalKind.UNKNOWN: (False, False, False, False),
@@ -171,7 +171,10 @@ class TestTheGitbusPrincipal(unittest.TestCase):
         principal = gitbus_principal(sender_alias="Claudebot", config=self.cfg,
                                      coordinator_alias="Claudebot")
         self.assertIs(principal.kind, PrincipalKind.COORDINATOR)
-        self.assertTrue(may_command(principal, "bot.resume"))
+        # 3.2: a coordinator stops work; the desk carries the admin's presses.
+        self.assertTrue(may_command(principal, "bot.pause"))
+        self.assertFalse(may_command(principal, "bot.resume"))
+        self.assertFalse(may_command(principal, "bot.model"))
         self.assertFalse(may_command(principal, "bot.unquarantine"))
 
     def test_an_unknown_or_desk_alias_is_unknown(self):
@@ -186,8 +189,9 @@ class TestTheGitbusPrincipal(unittest.TestCase):
         self.assertFalse(may_command(principal, "bot.model"))
         self.assertFalse(may_command(principal, "bot.resume"))
 
-    def test_the_recorded_holder_may_hand_over(self):
+    def test_the_recorded_holder_is_only_tier_zero(self):
         principal = gitbus_principal(sender_alias="Claude", config=self.cfg,
                                      coordinator_alias="", handover=True)
         self.assertIs(principal.kind, PrincipalKind.COORDINATOR)
-        self.assertTrue(may_command(principal, "swarm.lease"))
+        self.assertTrue(may_command(principal, "bot.pause"))
+        self.assertFalse(may_command(principal, "swarm.lease"))

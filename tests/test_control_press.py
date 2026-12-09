@@ -29,6 +29,7 @@ NOW = 1_800_000_000.0
 #: The bot that posted a CONTROL note in these tests. A press lands on the transport that
 #: holds the dashboard, so a note is only obeyed when a bot of the swarm sent it (#133).
 SENDER = "Codex"
+DESK_ID = 4242
 
 
 def buttons_of(markup):
@@ -38,9 +39,9 @@ def buttons_of(markup):
               else (b.text, b.callback_data)) for b in row] for row in rows]
 
 
-def apply(channel, text, sender=SENDER):
+def apply(channel, text, sender=SENDER, author_id=None):
     """Apply a peer's note the way the machine-note path does: with its sender named."""
-    return channel.apply_control_note(text, sender=sender)
+    return channel.apply_control_note(text, sender=sender, author_id=author_id)
 
 
 def policy(available=("bot.pause", "bot.resume", "bot.stop_turn"), admin=ADMIN_ID):
@@ -288,7 +289,8 @@ class TestAnotherBotsControl(unittest.TestCase):
     """A press meant for another bot travels as the note the press already posts (#117)."""
 
     def channel(self, coordinator: str = None):
-        channel = make_channel(make_config(control={"chat_id": -1001234567890, "topic_id": 307}))
+        channel = make_channel(make_config(control={"chat_id": -1001234567890, "topic_id": 307},
+                                           desk={"user_id": DESK_ID}))
         channel.control_round = lambda: None
         channel.current_coordinator = lambda now=None: coordinator or channel.config.identity.alias
         return channel
@@ -319,7 +321,8 @@ class TestAnotherBotsControl(unittest.TestCase):
     def test_a_restart_note_addressed_to_this_bot_still_stops_polling(self):
         """#432: the press path carries the restart out late; the note path must not lose it."""
         channel = self.channel("Codex")
-        self.assertEqual(apply(channel, self.note("bot.restart", "Hermes")),
+        self.assertEqual(apply(channel, self.note("bot.restart", "Hermes"),
+                               sender="SwarmDeskBot", author_id=DESK_ID),
                          "applied: bot.restart")
         self.assertTrue(channel.restart_requested)
 
@@ -535,7 +538,8 @@ class TestAPeerAppliesWhatItCanAndSaysWhatItCannot(unittest.TestCase):
     """
 
     def channel(self, coordinator: str = None):
-        channel = make_channel(make_config(control={"chat_id": -1001234567890, "topic_id": 307}))
+        channel = make_channel(make_config(control={"chat_id": -1001234567890, "topic_id": 307},
+                                           desk={"user_id": DESK_ID}))
         channel.control_round = lambda: None
         channel.current_coordinator = lambda now=None: coordinator or channel.config.identity.alias
         return channel
@@ -564,7 +568,8 @@ class TestAPeerAppliesWhatItCanAndSaysWhatItCannot(unittest.TestCase):
     def test_a_control_this_bot_cannot_carry_out_says_failed(self):
         channel = self.channel("Codex")
         # `swarm.sync` is wired on the press path but there is nothing to apply from a note.
-        self.assertIn("failed:", apply(channel, self.note("swarm.sync", "Hermes")))
+        self.assertIn("failed:", apply(channel, self.note("swarm.sync", "Hermes"),
+                                       sender="SwarmDeskBot", author_id=DESK_ID))
 
     def test_one_press_posts_one_control_note(self):
         channel = self.channel()
@@ -1208,7 +1213,8 @@ class TestARefusedBroadcastStaysOutOfTheChat(unittest.TestCase):
 
     def channel(self):
         channel = make_channel(make_config(control={"chat_id": -1001234567890,
-                                                    "topic_id": 307}))
+                                                    "topic_id": 307},
+                                           desk={"user_id": DESK_ID}))
         channel.presence_clock = lambda: NOW
         channel.control_round = lambda: None
         channel.current_coordinator = lambda now=None: "Claude"
@@ -1221,7 +1227,8 @@ class TestARefusedBroadcastStaysOutOfTheChat(unittest.TestCase):
     def test_a_broadcast_this_bot_cannot_carry_out_is_logged_and_not_posted(self):
         channel = self.channel()
         with self.assertLogs("swarmly.telegram", level="WARNING") as logged:
-            said = apply(channel, self.broadcast("swarm.sync"), sender="Claude")
+            said = apply(channel, self.broadcast("swarm.sync"), sender="SwarmDeskBot",
+                     author_id=DESK_ID)
         self.assertEqual(said, "failed: swarm.sync is not carried out here")
         self.assertIn("cannot carry it out", "\n".join(logged.output))
         self.assertEqual(channel._test_sender.sent, [])        # nothing in the chat
@@ -1679,16 +1686,15 @@ class TestTheDashboardWritePath(unittest.TestCase):
         channel = self.channel()
         self.assertIn("not running", channel.web_action({"action": "bot.pause"})["text"])
 
-    def test_the_server_is_wired_to_the_write_path(self):
+    def test_the_server_wires_no_write_path(self):
+        """3.2: the worker-served page is read-only; the desk's page carries the presses."""
         channel = make_channel(make_config(web={"enabled": True, "port": 0},
                                            control={"chat_id": -1001234567890,
                                                     "topic_id": 307}))
         channel.is_coordinator = lambda now=None: True
         channel._sync_web_dashboard()
         try:
-            wired = channel._web_server.action
-            self.assertIsNotNone(wired)
-            self.assertIs(wired.__self__, channel)             # this transport's own dispatch
+            self.assertIsNone(channel._web_server.action)
         finally:
             channel.is_coordinator = lambda now=None: False
             channel._sync_web_dashboard()
@@ -1812,14 +1818,18 @@ class TestTheControlsThatChangeTheSwarm(unittest.TestCase):
 
 
 def named_bot(alias: str, *, peers: Any = None, adapter: str = "echo",
-              control: Any = None) -> Any:
+              control: Any = None, desk: Any = None) -> Any:
     """A transport for one bot of a small swarm, with its dashboard pinned in a control topic."""
     agent = {"name": f"{alias}Bot", "alias": alias, "bot_token": "123456:TEST",
              "home_channel_id": -1001234567890, "admin_user_id": ADMIN_ID}
+    overrides: dict = {}
+    if desk is not None:
+        overrides["desk"] = desk
     channel = make_channel(make_config(agent=agent, adapter={"type": adapter},
                                        peers=peers or {"Codex": "CodexBot"},
                                        control=control
-                                       or {"chat_id": -1001234567890, "topic_id": 307}))
+                                       or {"chat_id": -1001234567890, "topic_id": 307},
+                                       **overrides))
     channel.control_round = lambda: None
     channel.current_coordinator = lambda now=None: channel.config.identity.alias
     return channel
@@ -1882,27 +1892,32 @@ class TestAPickForAnotherBot(unittest.TestCase):
     def test_only_the_named_bot_applies_it_and_a_second_bot_ignores_it(self):
         sender = named_bot("Claudebot", peers={"Hermes": "HermesBot", "Hunter": "HunterBot"})
         hermes = named_bot("Hermes", peers={"Claudebot": "ClaudebotBot"},
-                           adapter="claude")     # an adapter that has an effort setting
+                           adapter="claude", desk={"user_id": DESK_ID})
         hermes.current_coordinator = lambda now=None: "Claudebot"
-        hunter = named_bot("Hunter", peers={"Claudebot": "ClaudebotBot"}, adapter="claude")
+        hunter = named_bot("Hunter", peers={"Claudebot": "ClaudebotBot"}, adapter="claude",
+                           desk={"user_id": DESK_ID})
         hunter.current_coordinator = lambda now=None: "Claudebot"
         live(sender, "Hermes", effort="low")      # a value it does not already have (#450)
         self.forward(sender, action="bot.effort", target="Hermes", value="high")
         line = [entry["text"] for entry in sender._test_sender.sent
                 if "CONTROL bot.effort" in entry["text"]][0].split("\n")[-1]
-        self.assertEqual(hermes.apply_control_note(line, sender="Claudebot"),
+        self.assertEqual(hermes.apply_control_note(line, sender="Claudebot",
+                                                   author_id=DESK_ID),
                          "applied: bot.effort")
         self.assertTrue(hermes._efforts)
-        self.assertEqual(hunter.apply_control_note(line, sender="Claudebot"),
+        self.assertEqual(hunter.apply_control_note(line, sender="Claudebot",
+                                                   author_id=DESK_ID),
                          "for Hermes: not mine")
         self.assertEqual(hunter._efforts, {})
 
     def test_the_peer_refuses_a_value_its_own_list_does_not_have(self):
-        hermes = named_bot("Hermes", peers={"Claudebot": "ClaudebotBot"}, adapter="claude")
+        hermes = named_bot("Hermes", peers={"Claudebot": "ClaudebotBot"}, adapter="claude",
+                           desk={"user_id": DESK_ID})
         hermes.current_coordinator = lambda now=None: "Claudebot"
         line = (f"CONTROL bot.effort target=Hermes value=nonsense by={ADMIN_ID} "
                 "at=2026-10-26T21:00:00Z state=done")
-        self.assertEqual(hermes.apply_control_note(line, sender="Claudebot"),
+        self.assertEqual(hermes.apply_control_note(line, sender="Claudebot",
+                                                   author_id=DESK_ID),
                          "failed: bot.effort is not carried out here")
         self.assertEqual(hermes._efforts, {})
 
@@ -1955,13 +1970,14 @@ class TestAPickForAnotherBot(unittest.TestCase):
         """Forward one effort pick and apply the note the sender posted, on *peer_control*'s bot."""
         sender = sender or named_bot("Claudebot", peers={"Hermes": "HermesBot"})
         peer = named_bot("Hermes", peers={"Claudebot": "ClaudebotBot"}, adapter="claude",
-                         control=peer_control)
+                         control=peer_control, desk={"user_id": DESK_ID})
         peer.current_coordinator = lambda now=None: "Claudebot"
         live(sender, "Hermes", effort="low")      # a value it does not already have (#450)
         self.forward(sender, action="bot.effort", target="Hermes", value="high")
         line = [entry["text"] for entry in sender._test_sender.sent
                 if "CONTROL bot.effort" in entry["text"]][0].split("\n")[-1]
-        self.assertEqual(peer.apply_control_note(line, sender="Claudebot"),
+        self.assertEqual(peer.apply_control_note(line, sender="Claudebot",
+                                                 author_id=DESK_ID),
                          "applied: bot.effort")
         return peer
 
