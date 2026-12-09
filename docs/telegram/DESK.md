@@ -34,8 +34,10 @@ swarmly-telegram desk run              # connect as the desk bot and long-poll; 
 ```
 
 `desk check` prints the desk's `user_id`: put it in every worker's `desk.user_id` so the workers
-recognise the desk's CONTROL notes (§4.2). A desk that is a plain group member with Group Privacy
-on would not see the machine lines; make it an admin or disable privacy in @BotFather.
+recognise the desk's CONTROL notes (§4.2) **and its health** (the pulse behind the pinned card's
+`Desk: up` / `Desk: down since …` and the read-only fallback, §5). A desk that is a plain group
+member with Group Privacy on would not see the machine lines; make it an admin or disable
+privacy in @BotFather.
 
 ## 3. Install as a service
 
@@ -106,13 +108,34 @@ swarmly-telegram desk token --rotate   # prints the path, never the token
 
 `desk token` alone reports the path and whether a token is present.
 
-## 5. Logs and upgrades
+## 5. Desk health and the read-only fallback
+
+The desk posts its own pulse every minute (a `STATUS intent=PULSE` line from the desk bot, in the
+swarm's pulse topic). With `desk.user_id` set in the workers' config, that pulse is also the
+desk's liveness:
+
+- the pinned card carries `Desk: up`, or `Desk: down since Nm` once the desk has been silent for
+  three minutes;
+- while the desk is down, the worker that holds the lease serves the same page **read-only** on
+  its loopback `web.port`, with the banner "Desk is down: read-only view from <bot>", and refuses
+  every POST. It needs `web.enabled: true` (and normally the same `web.port`) on that worker;
+  without it there is no fallback. The fallback answers on the loopback only -- the public name
+  stays the desk's Mini App, whose `initData` a worker cannot verify;
+- when the desk pulses again, the fallback stops on that worker's next beat and the desk takes
+  `web.port` back on its next pulse. A worker that has just started waits one window before it
+  calls a desk it has not heard from down, so a restart does not take the page from a healthy
+  desk.
+
+So a working fallback needs `desk.user_id` on the workers, `web.enabled` on the lease holder
+(usually the coordinator), and the desk's own page on its host.
+
+## 6. Logs and upgrades
 
 `journalctl --user -u swarmly-desk -f` (Linux) or the task's history (Windows); `desk run` logs
 to the desk's `state_dir` too. After an upgrade, restart the unit or task; the desk's token and
 its `desk.yaml` stay where they are.
 
-## 6. Security notes
+## 7. Security notes
 
 - The desk reads everything in the group, but it logs only metadata (chat, message, sender, text
   length), never message text.

@@ -145,6 +145,13 @@ body[data-admin="0"] .controls input { opacity: .55; cursor: not-allowed; }
   border-left: 4px solid var(--bad); border-radius: var(--radius);
   font: var(--font-small); }
 #expired[hidden] { display: none; }
+/* #581: the desk is down and a worker is serving this copy read-only. Same shape as the
+   expired banner, but it says who is serving so the address is not mistaken for the desk's. */
+#desk-down { margin: 0 0 var(--space-3); padding: var(--space-2) var(--space-3);
+  background: var(--card); color: var(--ink); border: 1px solid var(--warn);
+  border-left: 4px solid var(--warn); border-radius: var(--radius);
+  font: var(--font-small); }
+#desk-down[hidden] { display: none; }
 @media (min-width: 760px) {
   body { padding: var(--space-5); }
   /* Two columns from tablet up: the swarm beside everything else. */

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
+import json
 import os
 import unittest
 from pathlib import Path
@@ -41,7 +42,11 @@ class FakeBot:
         self.me = SimpleNamespace(id=9, username=username, can_read_all_group_messages=True)
         self.member = member or SimpleNamespace(status="administrator", can_manage_topics=True)
         self.deleted_webhooks = 0
+        self.sent = []
         self.session = SimpleNamespace(close=mock.AsyncMock())
+
+    async def send_message(self, **kwargs):
+        self.sent.append(kwargs)
 
     async def delete_webhook(self, **kwargs):
         self.deleted_webhooks += 1
@@ -231,6 +236,47 @@ class TestDeskCheck(unittest.TestCase):
         self.assertEqual(args.desk_config, "desk.yaml")
         args = parser.parse_args(["desk", "--config", "other.yaml", "run"])
         self.assertEqual(args.desk_config, "other.yaml")
+
+
+class TestTheDeskPulse(unittest.TestCase):
+    """§3.3: the desk says it is alive as itself, so workers can tell it went down."""
+
+    def _app(self, **extra):
+        from swarmly.telegram.desk.app import DeskApp
+        from swarmly.telegram.desk.config import DeskConfig
+        desk = {"name": "SwarmDeskBot", "bot_token": "1:x", "home_channel_id": HOME,
+                "admin_user_id": 42}
+        desk.update(extra)
+        with TemporaryDirectory() as tmp:
+            desk["state_dir"] = tmp
+            return DeskApp(DeskConfig.from_dict({"desk": desk}), bot=FakeBot(),
+                           dispatcher=FakeDispatcher(), serve_page=False)
+
+    def test_the_pulse_is_a_status_pulse_a_worker_can_read(self):
+        from swarmly.telegram.presence import Pulse
+        from swarmly.telegram.wire import MessageType, parse_message
+        app = self._app()
+        envelope, body = parse_message(app.pulse_line(now=1000.0))
+        self.assertEqual(envelope.type, MessageType.STATUS)
+        self.assertEqual(envelope.intent, "PULSE")
+        pulse = Pulse.from_dict(json.loads(body))
+        self.assertEqual(pulse.alias, "SwarmDeskBot")
+        self.assertEqual(pulse.role, "desk")
+        self.assertTrue(pulse.status["desk"])
+
+    def test_the_pulse_goes_to_the_state_topic_when_one_is_configured(self):
+        app = self._app(state_topic_id=1234)
+        asyncio.run(app.publish_pulse(now=1000.0))
+        self.assertEqual(app.bot.sent[0]["message_thread_id"], 1234)
+
+    def test_publishing_sends_one_silent_line_to_the_home_channel(self):
+        app = self._app()
+        asyncio.run(app.publish_pulse(now=1000.0))
+        self.assertEqual(len(app.bot.sent), 1)
+        sent = app.bot.sent[0]
+        self.assertEqual(sent["chat_id"], HOME)
+        self.assertTrue(sent["disable_notification"])
+        self.assertIn("intent=PULSE", sent["text"])
 
 
 class TestDeskStart(unittest.TestCase):

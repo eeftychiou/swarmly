@@ -784,6 +784,17 @@ async function confirmPress() {
   if (answer.ok) tick();
 }
 
+// #581: the desk is the page's home. When it is down a worker serves this copy read-only --
+// say so, and who is serving, so the address is not mistaken for the desk's own.
+function deskBanner(desk) {
+  const box = document.getElementById("desk-down");
+  const down = Boolean(desk && desk.configured && !desk.up);
+  box.hidden = !down;
+  if (!down) { box.textContent = ""; return; }
+  box.textContent = "Desk is down: read-only view" +
+    (desk.served_by ? " from " + desk.served_by : "") + ".";
+}
+
 function render(state) {
   // #481: an open dropdown cannot be redrawn without closing it, so the redraw waits for the
   // pick. The state the tick fetched is kept and drawn on release: held, not skipped.
@@ -793,6 +804,7 @@ function render(state) {
     return;
   }
   HELD = null;
+  deskBanner(state.desk);
   ADMIN = Boolean(state.admin);
   document.body.dataset.admin = ADMIN ? "1" : "0";
   document.getElementById("stamp").textContent =
@@ -874,14 +886,20 @@ const INIT = (() => {
 // refuses sessionStorage still works for the visit the link was opened in.
 const LOCAL = (() => {
   const match = location.hash.match(/(?:^|[#&])t=([^&]*)/);
-  let token = match ? decodeURIComponent(match[1]) : "";
+  let token = "";
+  try {
+    if (match) token = decodeURIComponent(match[1]);
+  } catch (err) {
+    token = "";                          // a malformed #t=% is no token, not a broken page
+  }
   try {
     if (token) sessionStorage.setItem("dashboard-token", token);
     else token = sessionStorage.getItem("dashboard-token") || "";
   } catch (err) {
-    return token;
+    // Storage blocked (a private window, a policy): the hash's token still works this visit.
   }
-  if (token && match) history.replaceState(null, "", location.pathname + location.search);
+  // Whatever happened above, the fragment goes: a token must not stay in the history.
+  if (match) history.replaceState(null, "", location.pathname + location.search);
   return token;
 })();
 
