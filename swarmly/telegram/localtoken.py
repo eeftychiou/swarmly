@@ -137,17 +137,33 @@ def _bearer(header: str) -> Optional[str]:
     return parts[1]
 
 
+def _has_port(text: str) -> bool:
+    """Whether a Host value carries a port, bracket-aware for IPv6 literals."""
+    if text.startswith("["):
+        end = text.find("]")
+        return end != -1 and text[end + 1:].startswith(":")
+    return ":" in text
+
+
 def _loopback_host(host: str) -> bool:
-    """Whether a ``Host`` header names the loopback, port included or not."""
+    """Whether a ``Host`` header names the loopback, with a well-formed port if one is given.
+
+    ``urlsplit(...).hostname`` alone accepts ``localhost:garbage``: the name parses and only
+    ``.port`` raises, so the port has to be parsed too (#586 review).
+    """
     text = str(host or "").strip().lower()
     if not text or any(mark in text for mark in "@/\\"):
         return False
     if text in ("::1", "[::1]"):
         return True
     try:
-        name = urlsplit("//" + text).hostname
-    except ValueError:                     # an unbracketed IPv6 literal, or junk
+        parsed = urlsplit("//" + text)
+        name = parsed.hostname
+        port = parsed.port                # raises ValueError on "garbage" or out of range
+    except ValueError:                    # an unbracketed IPv6 literal, junk, or a bad port
         return False
+    if _has_port(text) and port is None:
+        return False                      # "localhost:" is malformed, not a portless Host
     return bool(name) and name.lower() in LOOPBACK_HOSTS
 
 

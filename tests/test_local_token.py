@@ -154,6 +154,13 @@ class TestTheAuthorization(unittest.TestCase):
         principal, _why = self.decide(authorization="Bearer tok\u00e9n")
         self.assertIsNone(principal)
 
+    def test_a_malformed_host_port_is_refused(self):
+        # Review of #586: .hostname alone accepts "localhost:garbage"; the port must parse.
+        for host in ("localhost:garbage", "127.0.0.1:99999", "127.0.0.1:80:90",
+                     "localhost:", "[::1]:garbage", "[::1]:"):
+            principal, _why = self.decide(host=host)
+            self.assertIsNone(principal, host)
+
     def test_localhost_and_ipv6_loopback_hosts_are_accepted(self):
         for host in ("localhost:8787", "[::1]:8787", "127.0.0.1"):
             principal, why = self.decide(host=host)
