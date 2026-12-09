@@ -174,14 +174,23 @@ class TestTheCardPosting(unittest.TestCase):
                          ch._code_hash(match.group("code")))
 
     def test_a_one_host_swarm_verifies_the_card_and_the_code_clears_it(self):
+        from swarmly.telegram.presence import Pulse
         from tests.test_quarantine import _bot
         poster = _bot("Antigravity", "AntigravityBot",
                       {"Hermes": "HermesBot", "Codex": "CodexBot"})
         peer = _bot("Hermes", "HermesBot",
                     {"Antigravity": "AntigravityBot", "Codex": "CodexBot"})
         for ch in (poster, peer):
-            for alias in ("antigravity", "codex", "hermes"):
-                quarantined(ch, alias)
+            # A real one-host swarm: one fingerprint, so codex's record covers the others.
+            ch.config.security.host_secret = "host-secret"
+            fingerprint = ch.host_fingerprint()
+            for name in ("Antigravity", "Codex", "Hermes"):
+                if name.lower() != ch.config.identity.alias.lower():
+                    ch.presence().note(Pulse(alias=name, at=1000.0,
+                                             status={"host": fingerprint}))
+            quarantined(ch, "codex")
+        self.assertIn("antigravity", poster._quarantine_view())
+        self.assertIn("hermes", peer._quarantine_view())
         run(poster._maybe_post_release_card(now=time.time()))
         text = poster._test_sender.sent[-1]["text"]
         card_event = event(text, author_id=7777, username="Antigravity", is_bot=True,
@@ -261,3 +270,31 @@ class TestTheReviewFixes(unittest.TestCase):
         reply = run(ch.handle_event(admin("/resume@HermesBot")))
         self.assertIn("/unquarantine@HermesBot", reply)
         self.assertTrue(ch._frozen)
+
+
+class TestTheFirstCardOrder(unittest.TestCase):
+    def _peer_card(self, *, code, message_id):
+        return event(f"RELEASE event={EVENT} code={code}", author_id=7777,
+                     username="Antigravity", is_bot=True, chat_id=GROUP,
+                     message_id=message_id, raw=NS(chat=NS(type="group")))
+
+    def test_an_earlier_peer_card_replaces_our_later_one(self):
+        ch = quarantined(channel())
+        ch._quarantine_cards[EVENT] = {"code_hash": ch._code_hash("111111"),
+                                       "alias": "hermes", "at": time.time(),
+                                       "message_id": 200}
+        ch._record_release_card(self._peer_card(code="222222", message_id=100),
+                                "antigravity")
+        self.assertEqual(ch._quarantine_cards[EVENT]["code_hash"],
+                         ch._code_hash("222222"))
+        self.assertEqual(ch._quarantine_cards[EVENT]["message_id"], 100)
+
+    def test_a_later_peer_card_does_not_replace_ours(self):
+        ch = quarantined(channel())
+        ch._quarantine_cards[EVENT] = {"code_hash": ch._code_hash("111111"),
+                                       "alias": "hermes", "at": time.time(),
+                                       "message_id": 100}
+        ch._record_release_card(self._peer_card(code="222222", message_id=200),
+                                "antigravity")
+        self.assertEqual(ch._quarantine_cards[EVENT]["code_hash"],
+                         ch._code_hash("111111"))

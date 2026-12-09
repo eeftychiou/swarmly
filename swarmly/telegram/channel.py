@@ -12169,8 +12169,10 @@ class AgentChannel:
                 # The code was never delivered: keep no card, so the next tick posts one.
                 logger.warning("quarantine: the release card for %s was not sent", event)
                 continue
-            self._quarantine_cards[event] = {"code_hash": self._code_hash(code),
-                                             "alias": me, "at": moment}
+            message_id = getattr(self, "last_sent_message_id", None)
+            self._quarantine_cards[event] = {
+                "code_hash": self._code_hash(code), "alias": me, "at": moment,
+                "message_id": message_id if isinstance(message_id, int) else None}
             self._save_quarantine()
             logger.warning("quarantine: %s posts the release card for %s", me, event)
 
@@ -12189,9 +12191,13 @@ class AgentChannel:
             except (TypeError, ValueError):
                 age = self.RELEASE_CODE_TTL + 1
             if not existing.get("used") and age <= self.RELEASE_CODE_TTL:
-                logger.info("a valid release card for %s is already in force; ignored",
-                            event_id)
-                return True
+                earlier = self._earlier_card(event, event_id, existing)
+                if not earlier:
+                    logger.info("a valid release card for %s is already in force; ignored",
+                                event_id)
+                    return True
+            elif existing.get("used"):
+                return True             # released; a later card cannot re-open it
         view = self._quarantine_view()
         record = self._event_records(view).get(event_id)
         if not record:
@@ -12212,10 +12218,27 @@ class AgentChannel:
             logger.warning("release card for %s came before the hold ended; ignored", event_id)
             return True
         self._quarantine_cards[event_id] = {"code_hash": self._code_hash(code),
-                                            "alias": sender, "at": moment}
+                                            "alias": sender, "at": moment,
+                                            "message_id": event.message_id}
         self._save_quarantine()
         logger.warning("quarantine: keeping %s's release card for %s", sender, event_id)
         return True
+
+    def _earlier_card(self, event: ChannelEvent, event_id: str,
+                      existing: Mapping[str, Any]) -> bool:
+        """Whether an incoming card was posted before the card this bot already holds.
+
+        §4.4: the *first* card wins, not the first one a bot happened to keep. Only a card
+        this bot posted itself can lose: a peer's card already accepted stays first. Message
+        ids are comparable because every card goes to the same chat.
+        """
+        me = str(self.config.identity.alias or "").strip().lower()
+        if str(existing.get("alias") or "").strip().lower() != me:
+            return False
+        kept, incoming = existing.get("message_id"), event.message_id
+        if not isinstance(kept, int) or not isinstance(incoming, int):
+            return False                # cannot order them: keep the card in force
+        return incoming < kept
 
     def _release_with_code(self, code: str, *, now: Optional[float] = None) -> Optional[List[str]]:
         """Clear the event a valid, unused, unexpired code belongs to; None when refused."""
