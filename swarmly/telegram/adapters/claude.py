@@ -77,6 +77,12 @@ _NO_SESSION_MARKER = "no conversation found"
 _SESSION_IN_USE_MARKER = "is already in use"
 _SYSTEM_PROMPT_FLAGS = ("--system-prompt", "--system-prompt-file", "--append-system-prompt",
                         "--append-system-prompt-file")
+#: Where a resumed topic session auto-compacts (``CLAUDE_CODE_AUTO_COMPACT_WINDOW``, tokens).
+#: Every turn re-reads the whole session from the prompt cache, so its size is the cost of a
+#: turn, even a NO_REPLY one. With a 1M-token model the session grew to 360k before Claude
+#: Code compacted it (live, 9 Dec: a coordinator paying ~250k tokens per status ping).
+#: ``adapter.extra_env`` can set another size (at least 100000) or ``auto``.
+COMPACT_WINDOW = "200000"
 
 
 _rules_dir: Optional[str] = None
@@ -345,6 +351,12 @@ class ClaudeThreadAdapter(ClaudeAdapter):
         from swarmly.telegram.adapters.handover import Handovers
         self._handovers = Handovers(self.alias)
         self._session_turns: Dict[str, int] = {}     # session -> turns this process ran in it
+        #: session -> the session's running ``total_cost_usd`` after its last turn. Claude Code
+        #: restores a session's cost on ``--resume``, so the figure a resumed turn reports is
+        #: the whole session's, not the turn's: the ledger summed them ($1,552 "today" for
+        #: turns that cost $18). The turn's cost is the difference.
+        self._session_costs: Dict[str, float] = {}
+        self._costs_path: Optional[Path] = None
 
     def use_state_file(self, path: Optional[Path]) -> None:
         """Keep, per session, the hash of the channel rules it holds in ``path`` (JSON), so a
@@ -362,6 +374,14 @@ class ClaudeThreadAdapter(ClaudeAdapter):
             saved = load_state(self._generations_path, f"{self.alias}: Claude generations")
             self._generations.update({str(k): int(v) for k, v in saved.items()
                                       if isinstance(v, int) and not isinstance(v, bool)})
+            self._costs_path = self._generations_path.with_name(
+                self._generations_path.name.replace("generations", "costs"))
+            if self._costs_path == self._generations_path:
+                self._costs_path = Path(path).with_suffix(".costs.json")
+            costs = load_state(self._costs_path, f"{self.alias}: Claude session costs")
+            self._session_costs.update({str(k): float(v) for k, v in costs.items()
+                                        if isinstance(v, (int, float))
+                                        and not isinstance(v, bool)})
 
     @property
     def _create_next(self) -> bool:
@@ -468,6 +488,34 @@ class ClaudeThreadAdapter(ClaudeAdapter):
         """A persistent session should see every message explicitly addressed to it."""
         return True
 
+    def prompt_session_key(self, context_id: Optional[str]) -> Optional[str]:
+        """The session a turn in this discussion lands in, so the transport can leave out
+        what that session already holds (the lessons block) instead of re-sending it."""
+        return self.topic_session(context_id)
+
+    def environment(self, base: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+        env = super().environment(base)
+        env.setdefault("CLAUDE_CODE_AUTO_COMPACT_WINDOW", COMPACT_WINDOW)
+        return env
+
+    def _turn_cost(self, session: str, reply: AdapterReply, created: bool) -> None:
+        """Replace the session's running ``total_cost_usd`` in ``reply.meta`` with this turn's
+        share: ``cost_usd`` when the session's previous total is known, nothing otherwise
+        (the ledger then says unknown rather than repeat the session's whole bill)."""
+        total = reply.meta.pop("total_cost_usd", None)
+        if isinstance(total, bool) or not isinstance(total, (int, float)):
+            return
+        reply.meta["session_cost_usd"] = total
+        before = self._session_costs.get(session)
+        if before is not None:
+            # A lower total is a session that started over (re-created under the same id).
+            reply.meta["cost_usd"] = round(total - before if total >= before else total, 6)
+        elif created:
+            reply.meta["cost_usd"] = total            # a new session: its total is this turn
+        self._session_costs[session] = float(total)
+        save_state(self._costs_path, dict(self._session_costs),
+                   f"{self.alias}: Claude session costs")
+
     async def respond(self, message: IncomingMessage) -> Optional[AdapterReply]:
         key = self._lock_key(getattr(message, "context_id", None))
         rotating = getattr(self, "_rotating", {}).get(key)
@@ -496,12 +544,14 @@ class ClaudeThreadAdapter(ClaudeAdapter):
                 lead = self._handovers.lead(context_id) if taking_over else ""
                 first = dataclasses.replace(message, text=lead + (message.fresh_text
                                                                    or message.text or ""))
+            created = create_first
             try:
                 reply = await super().respond(first)
             finally:
                 self._create.set(False)
             if (create_first and reply is not None and not reply.ok
                     and _SESSION_IN_USE_MARKER in (reply.error or "").lower()):
+                created = False
                 reply = await super().respond(message)
             elif (reply is not None and not reply.ok
                     and _NO_SESSION_MARKER in (reply.error or "").lower()):
@@ -512,6 +562,7 @@ class ClaudeThreadAdapter(ClaudeAdapter):
                                f"{session!r} in {self.settings.cwd or 'this directory'}"
                                " (set adapter.conversation to an existing session id)"))
                 self._create.set(True)
+                created = True
                 try:
                     reply = await super().respond(
                         dataclasses.replace(message, text=message.fresh_text)
@@ -528,6 +579,7 @@ class ClaudeThreadAdapter(ClaudeAdapter):
                     save_state(self._state_path, self._rules_held,
                                f"{self.alias}: Claude sessions")
             if reply is not None:
+                self._turn_cost(session, reply, created)
                 reply.meta.setdefault("conversation", session)
                 if getattr(message, "context_id", None):
                     reply.meta.setdefault("context_id", message.context_id)

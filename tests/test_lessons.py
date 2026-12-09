@@ -181,7 +181,60 @@ class TestTheTurnPrompt(unittest.TestCase):
         note = channel._memory_note(ev)
         if ran:
             channel.lessons.turn_ran(ev.__dict__["memory_seq"], due=ev.__dict__["memory_due"])
+            channel._memory_turn_ran(ev)
         return note
+
+    def test_a_resumed_session_is_not_sent_the_same_block_every_turn(self):
+        """9 Dec: the block was two thirds of every message a coordinator's session kept."""
+        from swarmly.telegram.channel import MEMORY_REFRESH_TURNS, MEMORY_UNCHANGED_LINE
+
+        class Resumed:
+            session = "s-1"
+
+            def prompt_session_key(self, context_id):
+                return self.session
+
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp, memory_every_turns=99)
+            channel.adapter = Resumed()
+            channel.lessons.save(LESSON)
+            notes = [self.turn(channel) for _ in range(MEMORY_REFRESH_TURNS + 1)]
+            self.assertIn(LESSON, notes[0])
+            self.assertTrue(all(MEMORY_UNCHANGED_LINE in n and LESSON not in n
+                                for n in notes[1:MEMORY_REFRESH_TURNS]))
+            self.assertIn(LESSON, notes[MEMORY_REFRESH_TURNS], "refreshed every few turns")
+            self.assertNotIn(LESSON, self.turn(channel, ran=False))
+            self.assertNotIn(LESSON, self.turn(channel))
+            channel.lessons.save(LESSON + " Also: B.")
+            self.assertIn("Also: B.", self.turn(channel), "a changed block is sent")
+            channel.adapter.session = "s-2"
+            self.assertIn(LESSON, self.turn(channel), "a new session gets it")
+
+    def test_a_block_shown_on_a_turn_that_never_ran_is_shown_again(self):
+        class Resumed:
+            def prompt_session_key(self, context_id):
+                return "s-1"
+
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp, memory_every_turns=99)
+            channel.adapter = Resumed()
+            channel.lessons.save(LESSON)
+            self.assertIn(LESSON, self.turn(channel, ran=False))
+            self.assertIn(LESSON, self.turn(channel))
+
+    def test_an_update_turn_always_shows_the_block(self):
+        class Resumed:
+            def prompt_session_key(self, context_id):
+                return "s-1"
+
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp, memory_every_turns=3)
+            channel.adapter = Resumed()
+            channel.lessons.save(LESSON)
+            notes = [self.turn(channel) for _ in range(3)]
+            self.assertIn(LESSON, notes[0])
+            self.assertNotIn(LESSON, notes[1])
+            self.assertIn(LESSON, notes[2])                  # the update ask: it compresses it
 
     def test_the_update_is_asked_every_n_turns_and_not_more_often(self):
         with TemporaryDirectory() as tmp:

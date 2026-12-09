@@ -6,6 +6,21 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **A resumed Claude session's cost is no longer counted again on every turn.** Claude Code
+  restores a session's running `total_cost_usd` on `--resume`, and the ledger summed it as if
+  it were the turn's: the coordinator showed $1,552 "today" for 72 turns that cost about $18.
+  `claude_thread` now records each turn's share (the difference from the session's last total,
+  kept across restarts), and unknown for a session whose earlier total it never saw. Rows
+  already in the ledger keep their old figures.
+- **The coordinator's Claude turns cost less.** Every turn re-reads its whole topic session from
+  the prompt cache, so the session's size is the price of each turn, even a NO_REPLY. A
+  `claude_thread` session now compacts near 200k tokens instead of the 1M model's default (it
+  reached 360k), an unchanged lessons block is not re-sent with every message of a resumed
+  session, and the swarm usage table rides only on messages about usage. Together these were
+  about two thirds of what each message added to the session.
+
 ### Added
 
 - **A working dev environment in every topic folder** (`devenv:`, [docs/SANDBOX.md](docs/SANDBOX.md)).

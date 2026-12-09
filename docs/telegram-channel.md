@@ -871,6 +871,13 @@ is configured). Session ids are kept under the transport's state folder, one fil
 and survive restarts. A DeepSeek Harness or Reasonix topic session is retired after `adapter.session_turn_limit`
 turns (default 150; `0` never rotates): every turn re-reads the whole session, so a long
 topic gets slower and dearer.
+A `claude_thread` topic session auto-compacts when it nears 200,000 tokens
+(`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, set by the adapter; `adapter.extra_env` can set another size of
+at least 100000, or `auto` for the model's own window). Without it a 1M-token model let the
+coordinator's session reach 360k tokens, all of it re-read from the cache on every turn, NO_REPLY
+included. In a resumed session an unchanged lessons block is sent once and then replaced by one
+line for up to ten turns (it is sent in full again when it changes, on a memory update turn and
+on a new session), and the coordinator's swarm usage table rides only on a message about usage.
 
 **Session handover.** A retired session never leaves its successor blank. Before the
 transport drops it, the old session takes one more turn (not posted) and writes a handover

@@ -152,6 +152,15 @@ class TestSharedRoleRules(unittest.TestCase):
                 self.assertIn("coordinator merges", flat(name))
         self.assertIn("never a formal GitHub review", flat("reviewer"))
 
+    def test_the_coordinator_dispatches_and_does_not_read_code(self):
+        """9 Dec: the coordinator read diffs and ran reviews itself, and all of it stayed in a
+        topic session every later turn re-read (360k tokens)."""
+        text = flat("coordinator")
+        self.assertIn("You dispatch; you do not do the work.", text)
+        self.assertIn("Do not read diffs", text)
+        self.assertIn("do not run reviews or subagent reviews yourself", text)
+        self.assertIn("`gh pr merge <n> --merge`", text)
+
     def test_wait_examples_parse(self):
         from swarmly.telegram.wait_line import parse_line as parse_wait
         root = Path(__file__).resolve().parent.parent

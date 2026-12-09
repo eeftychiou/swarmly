@@ -323,6 +323,14 @@ OWED_GITHUB_RECHECK_SECONDS = 900.0
 OWED_GITHUB_ITEMS_PER_BEAT = 8
 #: The topic the swarm's heartbeat lives in, opened by the coordinator (limits.heartbeat_topic_id 0).
 PULSE_TOPIC_NAME = "\U0001f4e1 Swarm pulse"
+
+#: A resumed session is shown its unchanged lessons block at most once in this many turns.
+MEMORY_REFRESH_TURNS = 10
+MEMORY_UNCHANGED_LINE = ("Your lessons (`memory.md`): unchanged since they were last shown "
+                         "in this conversation; they still apply.")
+#: A message that asks about spending, so the coordinator's prompt carries the usage table.
+USAGE_ASKED = re.compile(r"(?i)\b(?:usage|cost|costs|spend|spent|spending|tokens?|budget|"
+                         r"bill|billing|quota|/usage)\b|\$\d")
 #: How long a failed attempt to open the pulse topic waits before the next one.
 PULSE_TOPIC_RETRY_SECONDS = 3600.0
 
@@ -787,6 +795,9 @@ class AgentChannel:
         # This bot's own lessons (#226): `memory-<alias>.md` beside `topics-<alias>.json`,
         # read into every turn's prompt and written on an update turn.
         self.lessons = Lessons(config)
+        #: session -> (digest of the lessons block it was last shown, turns since): a resumed
+        #: session already holds the block, so an unchanged one is not sent again every turn.
+        self._memory_shown: Dict[str, Tuple[str, int]] = {}
         self._pause_reminded: Dict[Any, float] = {}
 
         # conversational turn state & concurrency guard. With limits.max_parallel_turns 1
@@ -5079,6 +5090,8 @@ class AgentChannel:
                 event.__dict__["memory_seq"] = self.lessons.seq
                 event.__dict__["memory_reask"] = reask
                 event.__dict__["memory_due"] = due
+                block = self._memory_block_for_session(event, block,
+                                                       fresh=bool(due or reask))
             instruction = self.lessons_update_instruction() if due else ""
             parts = [part for part in (block, told, instruction) if part]
             return "\n\n[" + "\n".join(parts) + "]" if parts else ""
@@ -5086,15 +5099,59 @@ class AgentChannel:
             logger.debug("no memory note this turn", exc_info=True)
             return ""
 
+    def _memory_block_for_session(self, event: ChannelEvent, block: str, *,
+                                  fresh: bool) -> str:
+        """``block``, or one line saying it is unchanged when the session this turn resumes
+        was already shown this exact block within the last :data:`MEMORY_REFRESH_TURNS`.
+
+        Every message stays in a resumed session, so a 2 KB block sent with each one is
+        re-read on every later turn (live, 9 Dec: two thirds of a coordinator's 610k
+        characters of messages were this block and the usage table). It is sent in full on a
+        new session, when it changed, on an update turn (the bot must see what it compresses)
+        and every few turns, in case Claude Code's compaction dropped it. What was shown is
+        recorded once the turn has run (:meth:`_memory_turn_ran`).
+        """
+        if not block:
+            return block
+        try:
+            keyer = getattr(self.adapter, "prompt_session_key", None)
+            if keyer is None:
+                return block
+            session = keyer(self.topics.context(event.chat_id, event.thread_id))
+        except Exception:                              # noqa: BLE001 - send it in full
+            logger.debug("no session key for the memory block", exc_info=True)
+            return block
+        if not session:
+            return block
+        digest = hashlib.sha256(block.encode("utf-8")).hexdigest()[:16]
+        shown = self._memory_shown.get(session)
+        if not fresh and shown is not None and shown[0] == digest \
+                and shown[1] + 1 < MEMORY_REFRESH_TURNS:
+            event.__dict__["memory_shown"] = (session, digest, shown[1] + 1)
+            return MEMORY_UNCHANGED_LINE
+        event.__dict__["memory_shown"] = (session, digest, 0)
+        return block
+
+    def _memory_turn_ran(self, event: ChannelEvent) -> None:
+        shown = event.__dict__.get("memory_shown")
+        if shown:
+            self._memory_shown[shown[0]] = (shown[1], shown[2])
+
     def lessons_update_instruction(self) -> str:
         """The one instruction an update turn carries. Overridable for tests, not configured."""
         from swarmly.telegram.lessons import UPDATE_INSTRUCTION
         return UPDATE_INSTRUCTION
 
-    def _swarm_usage_note(self) -> str:
-        """For the coordinator only: the swarm's usage, so a report needs no search."""
+    def _swarm_usage_note(self, text: Optional[str] = None) -> str:
+        """For the coordinator only: the swarm's usage, so a report needs no search.
+
+        Only on a message that is about usage (``text`` given and naming cost, usage, tokens,
+        spend or budget): the table changes every turn, and in a resumed session each copy
+        stays in the context that every later turn re-reads."""
         try:
             if not self.is_coordinator():
+                return ""
+            if text is not None and not USAGE_ASKED.search(text):
                 return ""
             return ("\n\n[" + self.swarm_usage_text() + "\nUse these numbers for any cost "
                     "report; never search the disk for usage files.]")
@@ -11623,7 +11680,7 @@ class AgentChannel:
         text += self._hold_note()
         text += self._drift_note(event)
         text += self.state_link.registry_note(event.chat_id, event.thread_id)
-        text += self._swarm_usage_note()
+        text += self._swarm_usage_note(event.text or "")
         text += self._memory_note(event)
         if not event.self_task and asks_for_topic(event.text or ""):
             text += f"\n\n{TOPIC_ASKED_NOTE}"
@@ -13547,6 +13604,7 @@ class AgentChannel:
         # outcome and any update ask in this turn's prompt are spent.
         self.lessons.turn_ran(event.__dict__.get("memory_seq"),
                               due=bool(event.__dict__.get("memory_due")))
+        self._memory_turn_ran(event)
 
         if reply.meta.get("queued"):
             if ticket:
