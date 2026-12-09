@@ -17,7 +17,7 @@ from typing import Any, ClassVar, Dict, List, Optional, Type, TypeVar
 
 T = TypeVar("T", bound="Record")
 
-TOPIC_STATUS = ("open", "closed", "archived")
+TOPIC_STATUS = ("open", "closed")
 PROVIDERS = ("github", "gitlab", "gdrive", "cloud", "local", "topic")
 LINK_KINDS = ("issue", "pr", "doc", "folder", "file", "task")
 LINK_ROLES = ("tracking", "work", "reference")

@@ -277,8 +277,9 @@ class TestThePanelFilters(unittest.TestCase):
         )
 
     def test_registry_panel_round_trips_archived_topics_through_topic_record(self):
-        """#597: Topic.from_dict().to_dict() preserves archived=True and status='archived'."""
+        """#597: Topic.from_dict().to_dict() preserves archived=True while status stays open/closed."""
         from swarmly.state import keys as K
+        from swarmly.state.records import RecordError, Topic
         from swarmly.state.store import MemoryLog, MemoryStore
         clock = Clock()
         store = MemoryStore("Claudebot", MemoryLog(clock=clock), clock=clock)
@@ -287,12 +288,17 @@ class TestThePanelFilters(unittest.TestCase):
         for row in (
             record(11, "live", [ISSUE_LINK]),
             record(12, "closed one", [DONE_LINK], status="closed"),
-            record(13, "archived flag", [DONE_LINK], status="closed", archived=True),
-            record(14, "archived status", [DONE_LINK], status="archived"),
+            record(13, "archived closed", [DONE_LINK], status="closed", archived=True),
+            record(14, "archived open", [ISSUE_LINK], status="open", archived=True),
         ):
             asyncio.run(store.write(K.topic(row["topic_id"]), row))
         asyncio.run(store.refresh())
 
+        with self.assertRaises(RecordError):
+            Topic.from_dict(record(15, "bad status", [DONE_LINK], status="archived"))
+
+        default_panel = webui.registry_panel(now=1_800_000_000.0, store=store)
+        self.assertEqual([c["topic"] for c in default_panel["topics"]], ["live"])
         closed = webui.registry_panel(now=1_800_000_000.0, store=store,
                                       filters=tf.parse(["state=closed"]))
         self.assertEqual([c["topic"] for c in closed["topics"]], ["closed one"])
@@ -300,7 +306,7 @@ class TestThePanelFilters(unittest.TestCase):
                                          filters=tf.parse(["all"]))
         self.assertEqual(
             {c["topic"] for c in all_panel["topics"]},
-            {"live", "closed one", "archived flag", "archived status"},
+            {"live", "closed one", "archived closed", "archived open"},
         )
 
     def test_panel_search_filters_cards_and_counts_hidden(self):
