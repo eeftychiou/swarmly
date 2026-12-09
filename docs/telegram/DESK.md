@@ -1,0 +1,122 @@
+# The desk: the dashboard's own service
+
+The desk is a standalone Telegram bot with **no agent and no model** (design v2 §3.3). It reads
+the swarm's group and store and serves the dashboard, so the page stays up when every worker is
+stopped; the Mini App always signs its `initData` with the same bot token, the desk's. It writes
+nothing except what an admin action asks for.
+
+This page is the install: `desk.yaml`, `desk check`, and `desk install` for a systemd unit or a
+Windows scheduled task.
+
+## 1. `desk.yaml`
+
+The desk has its own config, not a worker's `config.yaml`. Keep it mode 0600: it holds the bot
+token unless `bot_token_env` is used.
+
+```yaml
+desk:
+  name: SwarmDeskBot                # the bot's Telegram username, without @
+  bot_token: "123456:ABC..."        # or bot_token_env: SWARM_DESK_BOT_TOKEN
+  home_channel_id: -1001234567890   # the group, id or a t.me/c/... link
+  admin_user_id: 1234567890         # the human the desk acts for
+  # state_dir: ~/.swarmly           # optional: the desk's ledger and the local token
+```
+
+A `.env` beside the file is read too, so `bot_token_env` can name a variable kept there. When
+neither `bot_token` nor `bot_token_env` is set, `A2A_DESK_BOT_TOKEN` is tried.
+
+## 2. Check it, then run it
+
+```bash
+swarmly-telegram desk check            # validates desk.yaml, asks getMe and group membership
+swarmly-telegram desk check --offline  # validates the file only
+swarmly-telegram desk run              # connect as the desk bot and long-poll; no agent
+```
+
+`desk check` prints the desk's `user_id`: put it in every worker's `desk.user_id` so the workers
+recognise the desk's CONTROL notes (§4.2). A desk that is a plain group member with Group Privacy
+on would not see the machine lines; make it an admin or disable privacy in @BotFather.
+
+## 3. Install as a service
+
+```bash
+swarmly-telegram desk install                 # print the unit/task for this platform
+swarmly-telegram desk install --write         # write it to its default path
+swarmly-telegram desk install --write --path /tmp/desk.service
+```
+
+`--target systemd|windows` picks the form on the other platform; `--name` sets the service/task
+name (default `swarmly-desk`); `--python` chooses the interpreter (default: the one running the
+command, so run it from the desk's own venv or pipx).
+
+The generated unit holds the absolute path to `desk.yaml`, never the token.
+
+### systemd (Linux)
+
+`desk install --write` writes `~/.config/systemd/user/swarmly-desk.service`:
+
+```bash
+swarmly-telegram desk install --write
+systemctl --user daemon-reload
+systemctl --user enable --now swarmly-desk
+journalctl --user -u swarmly-desk -f
+```
+
+The unit is a **user** unit. To start it at boot without the user logged in:
+
+```bash
+loginctl enable-linger "$USER"
+```
+
+The unit reads `%h/.a2a-desk.env` when it exists, for a token kept in `bot_token_env`.
+
+### Windows (Task Scheduler)
+
+`desk install --write` writes `%LOCALAPPDATA%\swarmly\swarmly-desk.xml`, then:
+
+```bat
+schtasks /Create /TN "swarmly-desk" /XML "%LOCALAPPDATA%\swarmly\swarmly-desk.xml" /F
+schtasks /Run /TN "swarmly-desk"
+```
+
+The task starts at logon and at boot (one minute later), runs with least privilege, and restarts
+the desk up to three times if it exits. By default it runs while the user is logged on; set the
+task's principal to **S4U** in Task Scheduler to run it without a session. Its output is in the
+task's history, and in the desk's log under `state_dir`.
+
+The desk must run as its own OS user (or in its own container): it holds the Mini App bot token,
+and the workers' `~/.swarmly` must not be readable from an agent's sandbox.
+
+## 4. The local page
+
+On the desk's host, `desk url` prints the loopback URL and its token:
+
+```bash
+swarmly-telegram desk url
+# http://127.0.0.1:8787/#t=<token>
+```
+
+The token lives in `<state_dir>/dashboard.token` (32 bytes, mode 0600) and is accepted only from
+a loopback peer whose `Host` is a loopback name, sent as `Authorization: Bearer`; a write also
+needs a loopback or absent `Origin`. Rotate it while the desk runs (it re-reads the file):
+
+```bash
+swarmly-telegram desk token --rotate   # prints the path, never the token
+```
+
+`desk token` alone reports the path and whether a token is present.
+
+## 5. Logs and upgrades
+
+`journalctl --user -u swarmly-desk -f` (Linux) or the task's history (Windows); `desk run` logs
+to the desk's `state_dir` too. After an upgrade, restart the unit or task; the desk's token and
+its `desk.yaml` stay where they are.
+
+## 6. Security notes
+
+- The desk reads everything in the group, but it logs only metadata (chat, message, sender, text
+  length), never message text.
+- The local token is a desktop credential, not a Telegram one: it never goes to Telegram, and the
+  only line it is printed on is `desk url`. Treat a paste of that line as a secret.
+- The desk never runs an agent CLI and never prompts a model, so a decoy in its input has nothing
+  to escape to.
