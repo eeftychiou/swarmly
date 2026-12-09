@@ -1,0 +1,198 @@
+"""The desk's loopback token (dashboard v2 §9, slice 2.5, #580).
+
+The token is the desktop's way into the page without Telegram: a 32-byte secret in
+``<state_dir>/dashboard.token`` (mode 0600), accepted only from a loopback peer whose ``Host``
+is a loopback name, sent as ``Authorization: Bearer``, and rotated by ``desk token --rotate``
+(the running desk re-reads it). It grants tiers 0 to 2, never tier 3.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import os
+import re
+import stat
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from swarmly.telegram import cli
+
+HOME = -1001234567890
+GOOD = """\
+desk:
+  name: SwarmDeskBot
+  bot_token: "123:token"
+  home_channel_id: %d
+  admin_user_id: 42
+  state_dir: %s
+"""
+
+
+def cli_run(argv):
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            code = cli.main(["--log-dir", "off", *argv])
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else 2
+    return code, out.getvalue(), err.getvalue()
+
+
+class TestTheTokenFile(unittest.TestCase):
+    def setUp(self):
+        self._tmp = TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.config = self.root / "desk.yaml"
+        self.config.write_text(GOOD % (HOME, self.root / "state"), encoding="utf-8")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def token_file(self):
+        return self.root / "state" / "dashboard.token"
+
+    def test_desk_url_prints_the_loopback_url_and_creates_a_private_token(self):
+        code, out, err = cli_run(["desk", "url", "--config", str(self.config)])
+        self.assertEqual(code, 0, err)
+        url = out.strip().splitlines()[-1]
+        match = re.fullmatch(r"http://127\.0\.0\.1:8787/#t=([A-Za-z0-9_-]{40,})", url)
+        self.assertIsNotNone(match, url)
+        self.assertEqual(self.token_file().read_text().strip(), match.group(1))
+        if os.name != "nt":           # Windows reports synthetic mode bits for every file
+            self.assertEqual(stat.S_IMODE(self.token_file().stat().st_mode), 0o600)
+
+    def test_desk_url_keeps_the_same_token_on_the_second_run(self):
+        first = cli_run(["desk", "url", "--config", str(self.config)])
+        second = cli_run(["desk", "url", "--config", str(self.config)])
+        self.assertEqual(first[0], 0, first[2])
+        self.assertEqual(second[0], 0, second[2])
+        self.assertEqual(first[1], second[1])
+
+    def test_rotate_replaces_the_token_and_prints_neither(self):
+        code, _out, err = cli_run(["desk", "url", "--config", str(self.config)])
+        self.assertEqual(code, 0, err)
+        old = self.token_file().read_text().strip()
+        code, out, err = cli_run(["desk", "token", "--rotate", "--config", str(self.config)])
+        self.assertEqual(code, 0, err)
+        new = self.token_file().read_text().strip()
+        self.assertNotEqual(old, new)
+        self.assertNotIn(old, out + err)
+        self.assertNotIn(new, out + err)
+        self.assertIn(str(self.token_file()), out)
+
+    @unittest.skipIf(os.name == "nt", "POSIX file modes; Windows uses the profile's ACLs")
+    def test_a_loose_token_file_is_tightened_to_owner_only(self):
+        from swarmly.telegram.localtoken import ensure_token
+        path = self.token_file()
+        path.parent.mkdir(parents=True)
+        path.write_text("loose-token\n", encoding="utf-8")
+        path.chmod(0o644)
+        self.assertEqual(ensure_token(path), "loose-token")
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
+    def test_token_without_rotate_reports_presence_without_the_value(self):
+        cli_run(["desk", "url", "--config", str(self.config)])
+        value = self.token_file().read_text().strip()
+        code, out, _err = cli_run(["desk", "token", "--config", str(self.config)])
+        self.assertEqual(code, 0)
+        self.assertIn("present", out)
+        self.assertNotIn(value, out)
+
+
+class TestTheAuthorization(unittest.TestCase):
+    def setUp(self):
+        from swarmly.telegram.localtoken import ensure_token, token_path
+        self._tmp = TemporaryDirectory()
+        self.path = token_path(Path(self._tmp.name))
+        self.token = ensure_token(self.path)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def decide(self, **fields):
+        from swarmly.telegram.localtoken import authorize
+        base = {"token": self.token, "peer": "127.0.0.1", "host": "127.0.0.1:8787",
+                "authorization": "Bearer " + self.token}
+        base.update(fields)
+        return authorize(**base)
+
+    def test_a_loopback_peer_with_a_loopback_host_gets_desk_authority(self):
+        from swarmly.telegram.authority import PrincipalKind, may_command
+        principal, why = self.decide()
+        self.assertEqual(why, "")
+        self.assertIsNotNone(principal)
+        self.assertEqual(principal.kind, PrincipalKind.DESK)
+        self.assertTrue(may_command(principal, "bot.model"))
+        self.assertFalse(may_command(principal, "bot.unquarantine"))
+
+    def test_a_rewritten_host_is_refused_even_with_the_token(self):
+        principal, why = self.decide(host="evil.example:8787")
+        self.assertIsNone(principal)
+        self.assertIn("host", why.lower())
+
+    def test_a_non_loopback_peer_is_refused(self):
+        principal, why = self.decide(peer="10.0.0.7")
+        self.assertIsNone(principal)
+        self.assertIn("loopback", why.lower())
+
+    def test_a_cross_origin_write_is_refused(self):
+        principal, why = self.decide(write=True, origin="https://evil.example")
+        self.assertIsNone(principal)
+        self.assertIn("origin", why.lower())
+
+    def test_a_write_from_the_loopback_page_is_allowed(self):
+        principal, _why = self.decide(write=True, origin="http://127.0.0.1:8787")
+        self.assertIsNotNone(principal)
+        principal, _why = self.decide(write=True, origin="")
+        self.assertIsNotNone(principal)
+
+    def test_a_wrong_or_missing_bearer_is_refused(self):
+        for header in ("", "Bearer wrong", "Basic " + self.token, "Bearer", self.token):
+            principal, _why = self.decide(authorization=header)
+            self.assertIsNone(principal, header)
+
+    def test_a_non_ascii_bearer_is_refused_not_an_exception(self):
+        principal, _why = self.decide(authorization="Bearer tok\u00e9n")
+        self.assertIsNone(principal)
+
+    def test_a_malformed_host_port_is_refused(self):
+        # Review of #586: .hostname alone accepts "localhost:garbage"; the port must parse.
+        for host in ("localhost:garbage", "127.0.0.1:99999", "127.0.0.1:80:90",
+                     "localhost:", "[::1]:garbage", "[::1]:"):
+            principal, _why = self.decide(host=host)
+            self.assertIsNone(principal, host)
+
+    def test_localhost_and_ipv6_loopback_hosts_are_accepted(self):
+        for host in ("localhost:8787", "[::1]:8787", "127.0.0.1"):
+            principal, why = self.decide(host=host)
+            self.assertIsNotNone(principal, (host, why))
+
+
+class TestRotationIsPickedUp(unittest.TestCase):
+    def test_the_running_desk_reads_the_new_token_after_a_rotation(self):
+        from swarmly.telegram.desk.app import DeskApp
+        from swarmly.telegram.desk.config import DeskConfig
+        from swarmly.telegram.localtoken import rotate_token, token_path
+        with TemporaryDirectory() as tmp:
+            config = DeskConfig.from_dict({"desk": {
+                "name": "SwarmDeskBot", "bot_token": "1:x",
+                "home_channel_id": HOME, "admin_user_id": 42, "state_dir": tmp}})
+            app = DeskApp(config)
+            old = app.ensure_local_token()
+            ok, _why = app.authorize_local(peer="127.0.0.1", host="127.0.0.1:8787",
+                                           authorization="Bearer " + old)
+            self.assertIsNotNone(ok)
+            new = rotate_token(token_path(Path(tmp)))
+            self.assertNotEqual(old, new)
+            stale, _why = app.authorize_local(peer="127.0.0.1", host="127.0.0.1:8787",
+                                              authorization="Bearer " + old)
+            self.assertIsNone(stale)
+            fresh, _why = app.authorize_local(peer="127.0.0.1", host="127.0.0.1:8787",
+                                              authorization="Bearer " + new)
+            self.assertIsNotNone(fresh)
+
+
+if __name__ == "__main__":
+    unittest.main()

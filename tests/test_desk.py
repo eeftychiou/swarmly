@@ -206,18 +206,24 @@ class TestDeskCheck(unittest.TestCase):
 
 
 class TestDeskStart(unittest.TestCase):
+    def setUp(self):
+        self._state = TemporaryDirectory()
+        self.addCleanup(self._state.cleanup)
+
     def _app(self, **kwargs):
         from swarmly.telegram.desk.app import DeskApp
         from swarmly.telegram.desk.config import DeskConfig
         name = kwargs.pop("name", "SwarmDeskBot")
         return DeskApp(DeskConfig.from_dict({"desk": {
             "name": name, "bot_token": "1:x",
-            "home_channel_id": HOME, "admin_user_id": 42}}), **kwargs)
+            "home_channel_id": HOME, "admin_user_id": 42,
+            "state_dir": self._state.name}}), **kwargs)
 
     def test_it_starts_with_a_fake_bot_and_reads_updates(self):
         bot, dispatcher = FakeBot(), FakeDispatcher()
         app = self._app(bot=bot, dispatcher=dispatcher)
         asyncio.run(app.start())
+        self.assertTrue((Path(self._state.name) / "dashboard.token").is_file())  # §9, 2.5
         self.assertEqual(bot.deleted_webhooks, 1)            # no webhook fights the poller
         self.assertEqual(dispatcher.polled, [bot])           # long polling is what reads
         asyncio.run(app.on_message(SimpleNamespace(
@@ -288,6 +294,7 @@ class TestDeskStart(unittest.TestCase):
         with self.assertRaises(DeskError):
             asyncio.run(app.start())
         self.assertEqual(app.bot.deleted_webhooks, 0)        # identity first, then any change
+        self.assertFalse((Path(self._state.name) / "dashboard.token").exists())
 
     def test_stop_closes_the_bot_session(self):
         bot = FakeBot()

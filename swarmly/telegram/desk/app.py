@@ -12,6 +12,8 @@ import logging
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
+from swarmly.telegram import localtoken
+from swarmly.telegram.authority import Principal
 from swarmly.telegram.desk.config import DeskConfig
 
 logger = logging.getLogger(__name__)
@@ -64,6 +66,10 @@ class DeskApp:
         if self.dispatcher is None:
             self.dispatcher = self._build_dispatcher()
         await self._connect()
+        try:
+            self.ensure_local_token()          # §9: created on first start, mode 0600
+        except localtoken.TokenError as exc:
+            raise DeskError(f"the local page's token cannot be created: {exc}") from exc
         if self.state is None:
             from swarmly.telegram.desk.state import DeskState
             self.state = DeskState(self.config, bot=self.bot)
@@ -98,6 +104,32 @@ class DeskApp:
         close = getattr(session, "close", None)
         if close is not None:
             await close()
+
+    # -- the local page's token (§9, 2.5) ------------------------------------------------
+    @property
+    def local_token_path(self):
+        """Where this desk keeps the token: ``<state_dir>/dashboard.token``."""
+        return localtoken.token_path(self.config.state_dir)
+
+    def ensure_local_token(self) -> str:
+        """Create (mode 0600) or read the token the local page sends back."""
+        return localtoken.ensure_token(self.local_token_path)
+
+    def authorize_local(self, *, peer: str, host: str, origin: str = "",
+                        authorization: str = "", write: bool = False
+                        ) -> tuple[Optional[Principal], str]:
+        """``(principal, why not)`` for one request from the loopback page.
+
+        The token is read on every call, so ``desk token --rotate`` takes effect in the
+        running desk without a restart (the file is the source of truth, not a cached value).
+        """
+        try:
+            token = localtoken.read_token(self.local_token_path)
+        except localtoken.TokenError as exc:
+            return None, f"the local token cannot be read: {exc}"
+        return localtoken.authorize(
+            token=token, peer=peer, host=host,
+            origin=origin, authorization=authorization, write=write)
 
     # -- updates -----------------------------------------------------------------------
     async def on_message(self, message: Any) -> None:
