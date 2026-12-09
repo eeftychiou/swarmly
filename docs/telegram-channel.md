@@ -1849,9 +1849,13 @@ multi-recipient case that missed DeepSeek on 22 Oct), in the discussion it was m
 peer's reply **in that discussion** closes it, and a reply anywhere else does not. So does the
 end of the work it was about: when every work item the topic registry links to that topic has
 merged or closed **after** the hand-off, the hand-off closes as moot (one made after that is new
-work and stays). And the admin's `/owed close [alias]` in a discussion closes the rows placed
-there, or only the named debtor's: it is the decision the stall ladder's last rung asks for. A
-sweep on
+work and stays). A `PHASE: #N done` — the coordinator's line, or the admin's `/phase` — closes
+that item's `progress` and hand-off rows at once, without waiting for the discussion's other
+items. And the admin's `/owed close` in a discussion is the decision the stall ladder's last
+rung asks for, scoped so it cannot wipe live work: bare it closes only the discussion's own
+rows (never an item's), `/owed close #N` closes that item's rows, and `/owed close --all` the
+whole discussion; a named debtor (or `@alias`) narrows any of them, and each reply says what it
+closed. A sweep on
 the heartbeat tick reads the round's items and opens the rest, each bound to the fact that
 opened it: a new head (CI owes a result, the reviewer and QA owe verdicts on **that** head), a
 fix-first or QA fail (the developer owes a new head), CI green with a merge verdict and a QA

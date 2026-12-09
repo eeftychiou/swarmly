@@ -40,6 +40,15 @@ SNAPSHOT_AFTER_OPS = 25
 #: Telegram's flood control: wait what it asks, this many times, before giving up.
 RETRIES = 3
 
+def _item_of_link(link: Any) -> str:
+    """The ``#N`` a work link names, or "" (a folder, a task or an unnumbered link names none).
+
+    An owed row is keyed by the item, so a phase becomes a row fact only when the link can be
+    named; the identity rules live in one place, :func:`swarmly.telegram.owed.item_of`.
+    """
+    from swarmly.telegram.owed import item_of
+    return item_of(getattr(link, "title", "")) or item_of(getattr(link, "ref", ""))
+
 
 def _date(message: Any) -> float:
     date = getattr(message, "date", None)
@@ -537,22 +546,65 @@ class StateLink:
         name = self.channel.topics.name(chat_id, thread_id) or ""
 
         async def record() -> None:
+            done_items: List[str] = []
             try:
                 async with self.topic_lock:
                     ops = self._ops(thread_id)
                     await store.refresh()
                     topic = ops.topic(thread_id, name)
+                    start = len(topic.history)
                     done = ops.apply(topic, lines, by)
                     done += [ops.link_agent(topic, alias, by) for alias in agents]
                     saved = await ops.save(thread_id, topic)
+                    if saved:
+                        done_items = self._done_items(topic, start)
                 if saved:
                     logger.info("registry: topic %s: %s", thread_id, "; ".join(done))
             except Exception:                          # noqa: BLE001 - shadow: never fatal
                 logger.warning("registry: the reply's lines were not recorded", exc_info=True)
+                return
+            self._settle_owed_items(done_items)
         task = asyncio.get_running_loop().create_task(record())
         self._tasks = getattr(self, "_tasks", set())
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    @staticmethod
+    def _done_items(topic: Any, start: int) -> List[str]:
+        """The items whose phase this change moved to ``done``, from the registry's history.
+
+        Reading the history, not the lines, is what makes "authorized" and "applied" the same
+        thing: ``_phase`` records a change only when the phase actually moved, so a repeated
+        ``PHASE: #N done`` (already done) settles nothing and cannot close a newer row (#603).
+        """
+        found: List[str] = []
+        for change in topic.history[start:]:
+            if str(getattr(change, "field", "") or "") != "phase" \
+                    or str(getattr(change, "to", "") or "") != "done":
+                continue
+            link = topic.link(str(getattr(change, "link", "") or ""))
+            item = _item_of_link(link) if link is not None else ""
+            if item and item not in found:
+                found.append(item)
+        return found
+
+    def _settle_owed_items(self, items: List[str]) -> None:
+        """Close the owed rows of the items whose phase just became done (#603).
+
+        The registry write has landed; a settlement that fails is logged and never undoes it.
+        A channel without the owed table (a shadow/test double) simply settles nothing.
+        """
+        settle = getattr(self.channel, "owed_settle_item_done", None)
+        if not callable(settle):
+            return
+        for item in items:
+            try:
+                closed = settle(item)
+            except Exception:                      # noqa: BLE001 - the registry write stands
+                logger.warning("owed: could not settle the rows for %s", item, exc_info=True)
+                continue
+            if closed:
+                logger.info("owed: PHASE done on %s closed %d row(s)", item, len(closed))
 
     def route_facts(self, chat_id: int, thread_id: Optional[int]) -> Optional[Any]:
         """The registry's facts for routing a message in this topic, or None when routing
@@ -915,6 +967,7 @@ class StateLink:
                           self.channel.topics.name(event.chat_id, event.thread_id) or "")
         by = f"admin:{event.author_id}" if event.author_id is not None else "admin"
         from swarmly.state.links import PhaseLine, parse_lines
+        start = len(topic.history)
         try:
             if command == "link" and args:
                 if args[0].startswith("@"):
@@ -934,6 +987,7 @@ class StateLink:
         if said.startswith("refused"):
             return f"Not changed: {said}"
         if await ops.save(event.thread_id, topic):
+            self._settle_owed_items(self._done_items(topic, start))
             return f"Recorded: {said}"
         return "The store did not take the change; try again in a moment."
 
