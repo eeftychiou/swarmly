@@ -95,6 +95,20 @@ def build_parser() -> argparse.ArgumentParser:
                             help="path to this desk's desk.yaml (default: ./desk.yaml)")
     desk_check.add_argument("--offline", action="store_true",
                             help="skip the Telegram calls (token and group membership)")
+    desk_install = desk_sub.add_parser("install", help="print or write the desk's service: a "
+                                                       "systemd user unit or a Windows task")
+    desk_install.add_argument("--target", choices=("auto", "systemd", "windows"),
+                              default="auto", help="which form (default: this platform's)")
+    desk_install.add_argument("--write", action="store_true",
+                              help="write it to its default path (or --path) instead of stdout")
+    desk_install.add_argument("--path", default="",
+                              help="where --write puts the unit or task")
+    desk_install.add_argument("--name", default="swarmly-desk",
+                              help="the service/task name (default: swarmly-desk)")
+    desk_install.add_argument("--python", default="",
+                              help="interpreter to run (default: the one running this command)")
+    desk_install.add_argument("--config", dest="desk_config", default=argparse.SUPPRESS,
+                              help="path to this desk's desk.yaml (default: ./desk.yaml)")
 
     sub.add_parser("whoami", help="verify the bot token with getMe")
     sub.add_parser("discover", help="list the chats this bot can see, to find the home channel id")
@@ -1282,6 +1296,8 @@ def _desk(args: argparse.Namespace) -> int:
     try:
         if args.desk_command == "check":
             return asyncio.run(_desk_check(config, live=not args.offline))
+        if args.desk_command == "install":
+            return _desk_install(config, args)
         return asyncio.run(_desk_run(config))
     except KeyboardInterrupt:
         logger.info("desk stopped by keyboard interrupt")
@@ -1340,6 +1356,34 @@ async def _desk_run(config: Any) -> int:
         return 2
     finally:
         await app.stop()
+    return 0
+
+
+def _desk_install(config: Any, args: Any) -> int:
+    """Print or write the desk's service unit/task. It holds the config path, never the token."""
+    from swarmly.telegram.desk import install
+    target = args.target
+    if target == "auto":
+        target = "windows" if sys.platform.startswith("win") else "systemd"
+    config_path = Path(config.source_path or "desk.yaml").expanduser().resolve()
+    forms = {"python": args.python or sys.executable, "config": str(config_path),
+             "working_directory": str(config_path.parent), "name": args.name}
+    text = (install.windows_task(**forms) if target == "windows"
+            else install.systemd_unit(**forms))
+    path = (Path(args.path).expanduser() if args.path
+            else install.install_path(target, args.name))
+    if args.write:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-16" if target == "windows" else "utf-8")
+        except OSError as exc:
+            print(f"desk install: cannot write {path}: {exc}", file=sys.stderr)
+            return 2
+        print(f"wrote {path}")
+    else:
+        print(text)
+        print(f"# save it as {path}")
+    print(install.install_steps(target, args.name, path))
     return 0
 
 

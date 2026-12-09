@@ -241,6 +241,9 @@ systemctl --user daemon-reload && systemctl --user enable --now swarmly
 journalctl --user -u swarmly -f
 ```
 
+The dashboard's desk has its own service (systemd or a Windows task) and its own install
+steps: [telegram/DESK.md](telegram/DESK.md).
+
 Upgrade with `pipx upgrade swarmly && systemctl --user restart swarmly`. On Windows, stop
 **every** agent that runs from the same install first (end their processes or scheduled tasks):
 Windows locks a running `swarmly-telegram.exe`, all agents of one install share it, and an
