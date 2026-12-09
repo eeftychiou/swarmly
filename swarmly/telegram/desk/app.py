@@ -12,11 +12,13 @@ import contextlib
 import json
 import logging
 import time
+from concurrent.futures import TimeoutError as FuturesTimeout
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 from swarmly.telegram import localtoken
 from swarmly.telegram.authority import Principal
+from swarmly.telegram.desk.actions import DeskActions
 from swarmly.telegram.desk.config import DeskConfig
 from swarmly.telegram.presence import Pulse
 from swarmly.telegram.snapshot import Snapshot
@@ -32,6 +34,8 @@ PULSE_SECONDS = 60.0
 #: How long one pulse may take to post before it is given up: a slow Telegram must not hold
 #: the desk's start (or a later beat) behind it.
 PULSE_TIMEOUT_SECONDS = 15.0
+#: How long a page press may take to become a CONTROL note before its answer says so.
+ACTION_TIMEOUT_SECONDS = 20.0
 
 
 class DeskError(RuntimeError):
@@ -58,6 +62,10 @@ class DeskApp:
         self.me: Any = None
         #: The background pulse task (§3.3), started with the desk and cancelled on stop.
         self._pulse_task: Optional[Any] = None
+        #: The desk's page actions (3.1): page request -> its own CONTROL note.
+        self.actions: Optional[DeskActions] = None
+        #: The event loop the page's presses are carried out on (the server runs in a thread).
+        self._loop: Optional[Any] = None
         self.messages_seen = 0
         self.last_seen: Optional[Dict[str, Any]] = None
 
@@ -91,6 +99,9 @@ class DeskApp:
             from swarmly.telegram.desk.state import DeskState
             self.state = DeskState(self.config, bot=self.bot)
         await self.state.start()
+        self._loop = asyncio.get_running_loop()
+        self.actions = DeskActions(self.config, state=self.state,
+                                   send_note=self._post_control_note)
         self._start_page()
         # §3.3: the desk is its own pulse, so the workers can tell it went down. One line
         # before polling starts, then every PULSE_SECONDS; the loop also retries a page port
@@ -159,6 +170,40 @@ class DeskApp:
             except Exception:                      # noqa: BLE001 - the loop must survive
                 logger.warning("desk: a pulse or the page retry failed", exc_info=True)
 
+    async def _post_control_note(self, line: str) -> None:
+        """Post one CONTROL line as the desk: the note is the press's record and its delivery."""
+        if self.config.home_channel_id is None or self.bot is None:
+            raise DeskError("the desk has no home channel to post a CONTROL note in")
+        await self.bot.send_message(
+            chat_id=int(self.config.home_channel_id),
+            text=format_message(Envelope(type=MessageType.NOTE, to="*", intent="CONTROL",
+                                         ref=f"@{str(self.config.username).lstrip('@')}"),
+                                line),
+            disable_notification=True)
+
+    def web_action(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        """One press from the page, carried out on the desk's own loop (3.1).
+
+        The HTTP server runs in a thread of its own and the note is an awaitable, so the
+        request is handed to the event loop and its answer waited for -- with a bound, like
+        the transport's own page (#342).
+        """
+        loop = self._loop
+        if loop is None or loop.is_closed() or self.actions is None:
+            return {"ok": False, "refused": "not_running",
+                    "text": "the desk is not running its controls"}
+        try:
+            future = asyncio.run_coroutine_threadsafe(self.actions.act(request), loop)
+            return dict(future.result(ACTION_TIMEOUT_SECONDS) or {})
+        except FuturesTimeout:
+            return {"ok": False, "refused": "timeout",
+                    "text": ("the press did not answer in time; it may still have gone out, "
+                             "the log will say")}
+        except Exception:                          # noqa: BLE001 - a page, not a traceback
+            logger.warning("desk: the page action failed", exc_info=True)
+            return {"ok": False, "refused": "failed",
+                    "text": "the press failed; the log has the reason"}
+
     def _start_page(self) -> None:
         """Serve the read-only page on the loopback; a busy port is a log line, not a crash."""
         if not self.serve_page:
@@ -168,7 +213,8 @@ class DeskApp:
             self.web_state, port=int(self.config.web_port or 0),
             public_host=self.config.public_host, title="Swarm desk",
             bot_token=self.config.bot_token, admin_id=self.config.admin_user_id,
-            authorize=self.authorize_local)          # §9: the loopback page's own token
+            authorize=self.authorize_local,          # §9: the loopback page's own token
+            action=self.web_action)                  # 3.1: presses leave as CONTROL notes
         try:
             server.start()
         except OSError as exc:
@@ -192,7 +238,8 @@ class DeskApp:
             roles=state.roles(), lease=state.lease(), owed=state.owed(),
             registry=state.registry(now),
             store=webui.state_view(backend=state.link.backend, mode=state.link.mode,
-                                   enabled=True, ready=state.store_ready()))
+                                   enabled=True, ready=state.store_ready()),
+            controls=(self.actions.controls(now=now) if self.actions is not None else None))
 
     async def _connect(self) -> None:
         """Verify the token and the configured name *before* changing anything on Telegram.
@@ -220,6 +267,8 @@ class DeskApp:
         if task is not None:
             with contextlib.suppress(Exception):
                 task.cancel()                      # a task from a closed loop cannot be woken
+        self._loop = None
+        self.actions = None
         if self.server is not None:
             try:
                 self.server.stop()
