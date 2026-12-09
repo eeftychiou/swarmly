@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import tempfile
 import time
 import unittest
+from pathlib import Path
 from types import SimpleNamespace as NS
 
 from swarmly.state import keys as K
@@ -46,15 +48,37 @@ class FakeLink:
         self.on_machine_calls += 1
         return True
 
+    def route_facts(self, chat_id, thread_id):
+        return None
 
-def channel(*, desk=None):
+
+class FakeScanner:
+    """A honeytoken scanner that finds one decoy in any text it is given."""
+
+    def __init__(self, hit=None):
+        self.hit = hit
+        self.scanned = []
+
+    def refresh(self):
+        pass
+
+    def find(self, text, source=""):
+        self.scanned.append((text, source))
+        return self.hit
+
+    def burn(self, hit):
+        pass
+
+
+def channel(*, desk=None, config=None):
     overrides = {"adapter": {"type": "echo", "cwd": "/tmp"}}
     if desk is not None:
         overrides["desk"] = {"user_id": desk}
         overrides["peers"] = {"Codex": "CodexBot", "DeskBot": str(desk)}
-    ch = make_channel(make_config(**overrides))
+    ch = make_channel(config or make_config(**overrides))
     ch.state_link = FakeLink()
-    ch.honeytokens = NS(burn=lambda hit: None)
+    ch.honeytokens = NS(burn=lambda hit: None, refresh=lambda: None,
+                        find=lambda text, source="": None)
     return ch
 
 
@@ -100,10 +124,16 @@ class TestTheRecord(unittest.TestCase):
             "seen_by": "Other", "message_id": 7, "chat_id": GROUP, "sender_id": PEER_ID,
             "evidence": ["ht-1"], "_writer": "other"}
         self.assertNotIn("codex", ch._quarantine_view())
-        ch._inbound_evidence[(GROUP, 7)] = {"sender_id": PEER_ID, "evidence": ["ht-1"]}
+        ch._inbound_evidence[(GROUP, 7)] = {
+            "sender_id": PEER_ID, "sender": "codex", "evidence": ["ht-1"]}
         self.assertIn("codex", ch._quarantine_view())
-        ch._inbound_evidence[(GROUP, 7)] = {"sender_id": 9999, "evidence": ["ht-1"]}
-        self.assertNotIn("codex", ch._quarantine_view())
+        other = channel()
+        other.state_link.quarantine["codex"] = {
+            "seen_by": "Other", "message_id": 7, "chat_id": GROUP, "sender_id": PEER_ID,
+            "evidence": ["ht-1"], "_writer": "other"}
+        other._inbound_evidence[(GROUP, 7)] = {
+            "sender_id": 9999, "sender": "codex", "evidence": ["ht-1"]}
+        self.assertNotIn("codex", other._quarantine_view())
 
     def test_a_self_written_record_needs_no_message(self):
         ch = channel()
@@ -138,6 +168,44 @@ class TestTheRecord(unittest.TestCase):
         ch._local_quarantine["hermes"] = {"seen_by": "Hermes", "self": True}
         self.assertFalse(run(ch._write_quarantine("codex", {"seen_by": "Hermes"})))
         self.assertNotIn("codex", ch.state_link.quarantine)
+
+    def test_a_verified_record_survives_a_delete_and_a_foreign_overwrite(self):
+        ch = channel()
+        ch._inbound_evidence[(GROUP, 7)] = {
+            "sender_id": PEER_ID, "sender": "codex", "evidence": ["ht-1"]}
+        ch.state_link.quarantine["codex"] = {
+            "seen_by": "Other", "message_id": 7, "chat_id": GROUP, "sender_id": PEER_ID,
+            "evidence": ["ht-1"], "_writer": "other"}
+        self.assertIn("codex", ch._quarantine_view())
+        del ch.state_link.quarantine["codex"]        # any bot writes None: the key is gone
+        self.assertIn("codex", ch._quarantine_view())
+        ch._inbound_evidence[(GROUP, 8)] = {
+            "sender_id": PEER_ID, "sender": "codex", "evidence": ["ht-2"]}
+        ch.state_link.quarantine["codex"] = {
+            "seen_by": "Third", "message_id": 8, "chat_id": GROUP, "sender_id": PEER_ID,
+            "evidence": ["ht-2"], "_writer": "third"}
+        self.assertEqual(ch._quarantine_view()["codex"]["message_id"], 7)
+        # The writer that verified it may still update its own record.
+        ch.state_link.quarantine["codex"]["_writer"] = "other"
+        self.assertEqual(ch._quarantine_view()["codex"]["message_id"], 8)
+
+    def test_a_record_is_bound_to_the_alias_in_its_key(self):
+        ch = channel()
+        ch._inbound_evidence[(GROUP, 7)] = {
+            "sender_id": PEER_ID, "sender": "codex", "evidence": ["ht-1"]}
+        ch.state_link.quarantine["antigravity"] = {
+            "seen_by": "Other", "message_id": 7, "chat_id": GROUP, "sender_id": PEER_ID,
+            "evidence": ["ht-1"], "_writer": "other"}
+        self.assertNotIn("antigravity", ch._quarantine_view())
+
+    def test_the_evidence_keeps_the_newest_entries(self):
+        ch = channel()
+        for n in range(ch._EVIDENCE_MAX + 5):
+            ch._inbound_evidence[(GROUP, n)] = {"at": n}
+        ch._prune_evidence()
+        self.assertEqual(len(ch._inbound_evidence), ch._EVIDENCE_MAX)
+        self.assertNotIn((GROUP, 4), ch._inbound_evidence)
+        self.assertIn((GROUP, 5), ch._inbound_evidence)
 
 
 class TestTheIngressDrop(unittest.TestCase):
@@ -186,6 +254,53 @@ class TestTheIngressDrop(unittest.TestCase):
         ch._local_quarantine["codex"] = {"seen_by": "Hermes", "message_id": 1}
         ch.lease_state = lambda now=None: NS(live=lambda moment: True, holder="Codex")
         self.assertIsNone(ch.current_coordinator())
+
+    def test_a_quarantined_holder_is_no_round_authority(self):
+        ch = channel()
+        ch._local_quarantine["codex"] = {"seen_by": "Hermes", "message_id": 1}
+        ch.lease_store = lambda: NS(
+            state=lambda now=None: NS(live=lambda moment: True, holder="Codex", term=4))
+        self.assertEqual(ch.round_authority().alias, "")
+
+
+class TestTheUnaddressedScan(unittest.TestCase):
+    def test_a_decoy_in_a_message_not_addressed_to_us_is_still_evidence(self):
+        ch = channel()
+        ch.honeytokens = FakeScanner(FakeHit())
+        run(ch.handle_event(event("hello ht-1", author_id=PEER_ID, username="Codex",
+                                  is_bot=True, chat_id=GROUP, message_id=9,
+                                  raw=NS(chat=NS(type="group")))))
+        self.assertIn((GROUP, 9), ch._inbound_evidence)
+        # A peer that saw the same message writes the record; our own copy now verifies it.
+        ch.state_link.quarantine["codex"] = {
+            "seen_by": "Antigravity", "message_id": 9, "chat_id": GROUP,
+            "sender_id": PEER_ID, "evidence": ["ht-1"], "_writer": "antigravity"}
+        self.assertIn("codex", ch._quarantine_view())
+        self.assertGreaterEqual(ch.stats.ignored, 1)
+
+    def test_a_clean_unaddressed_message_is_routed_as_before(self):
+        ch = channel()
+        run(ch.handle_event(event("hello", author_id=PEER_ID, username="Codex",
+                                  is_bot=True, chat_id=GROUP, message_id=10,
+                                  raw=NS(chat=NS(type="group")))))
+        self.assertEqual(ch._inbound_evidence, {})
+
+
+class TestTheRestart(unittest.TestCase):
+    def test_dm_records_and_decoy_evidence_survive_a_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(state={"dir": tmp})
+            cfg.source_path = Path(tmp) / "config.yaml"
+            first = channel(config=cfg)
+            inbound(first)                             # group: evidence + a shared record
+            inbound(first, private=True, message_id=2, alias="Antigravity")   # DM: local only
+            second = channel(config=cfg)               # a restart: __init__ loads the file
+            self.assertIn("antigravity", second._local_quarantine)
+            self.assertEqual(second._inbound_evidence[(GROUP, 1)]["sender"], "codex")
+            # The store's copy is gone with the old process; only our own evidence verifies.
+            second.state_link.quarantine["codex"] = dict(first.state_link.quarantine["codex"])
+            second._sticky_quarantine.clear()
+            self.assertIn("codex", second._quarantine_view())
 
 
 class TestTheRoutingFact(unittest.TestCase):
