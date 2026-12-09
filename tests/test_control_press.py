@@ -1142,6 +1142,17 @@ class TestTheLeaseControls(unittest.TestCase):
         self.assertIn("claiming the next term", answer)
         self.assertEqual(channel.store.claimed, [(5, True)])   # the next term, promoted
 
+    def test_a_quarantined_holder_cannot_hand_the_lease_on(self):
+        """3.2 review (Antigravity): the carve-out is the recorded holder's own act -- a
+        quarantined bot is isolated, so its note is refused like any other."""
+        channel = self.channel(term=4, holder="Claude", leader="")
+        channel._is_quarantined = lambda alias: str(alias).lower() == "claude"
+        line = ("CONTROL swarm.lease target=Hermes by=%d at=2027-01-15T08:00:00Z "
+                "state=done value=take" % self.ADMIN)
+        answer = apply(channel, line, sender="Claude")
+        self.assertIn("refused", answer)
+        self.assertEqual(channel.store.claimed, [])
+
     def test_a_hand_over_for_another_bot_is_not_applied_here(self):
         channel = self.channel(holder="Claude", leader="")
         line = ("CONTROL swarm.lease target=Codex by=%d at=2027-01-15T08:00:00Z "

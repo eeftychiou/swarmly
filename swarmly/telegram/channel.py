@@ -5855,8 +5855,10 @@ class AgentChannel:
         # 3.2 removed the coordinator's relay of *pressed* settings and resumes. One action
         # stays the recorded holder's own: a lease hand-over is the holder giving its power
         # away (and it yields after writing the note), not a press it relays for the admin.
+        # A quarantined holder is isolated (§4.3), so its note is refused like any other.
         allowed = authority.may_command(principal, note.action) or (
-            handover and not synthetic and note.action == "swarm.lease")
+            handover and not synthetic and note.action == "swarm.lease"
+            and not self._is_quarantined(who))
         if not allowed:
             tier = authority.tier_of(note.action)
             logger.warning("control note for %s refused: %s (%s) may not %s (tier %s)",
