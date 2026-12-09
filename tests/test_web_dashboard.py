@@ -572,6 +572,23 @@ class TestTheLeaseHoldersTransportServesIt(unittest.TestCase):
             if getattr(old, "_web_server", None) is not None:
                 old._web_server.stop()
 
+    def test_the_holder_serves_read_only_and_offers_no_controls(self):
+        """3.2: the worker-served page is read-only everywhere; the desk does the presses."""
+        channel = self.channel()
+        channel.is_coordinator = lambda now=None: True
+        self.assertTrue(channel._sync_web_dashboard().startswith("serving"))
+        try:
+            self.assertIsNone(channel.web_state()["controls"])
+            url = f"http://127.0.0.1:{channel._web_server.port}{webui.ACTION_PATH}"
+            request = urllib.request.Request(url, data=b"{}", method="POST",
+                                             headers={"Content-Type": "application/json"})
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(request, timeout=5)
+            self.assertEqual(caught.exception.code, 405)
+        finally:
+            channel._web_server.stop()
+            channel._web_server = None
+
     def test_the_lease_holder_serves_the_page_and_losing_the_lease_closes_it(self):
         channel = self.channel()
         channel.is_coordinator = lambda now=None: True
@@ -1811,13 +1828,18 @@ class TestTheControlCentre(unittest.TestCase):
         return make_channel(make_config(web=dict({"enabled": True, "port": 0}, **web)))
 
     def rows(self) -> Dict[str, Any]:
-        view = self.channel().web_state()["controls"]
+        view = self.channel().web_controls()
         self.assertTrue(view["ready"])
+        return {row["action"]: row for row in view["controls"]}
+
+    def shaped(self) -> Dict[str, Any]:
+        """The page's own shape (3.1's controls_view), which the worker page no longer sends."""
+        view = webui.controls_view(self.channel().web_controls())
         return {row["action"]: row for row in view["controls"]}
 
     def test_the_page_is_offered_a_button_per_control_this_build_carries_out(self):
         from swarmly.telegram import control as ct
-        view = self.channel().web_state()["controls"]
+        view = self.channel().web_controls()
         self.assertEqual([row["action"] for row in view["controls"]], list(ct.page_actions()))
         for row in view["controls"]:
             self.assertTrue(row["label"], row)
@@ -1832,7 +1854,7 @@ class TestTheControlCentre(unittest.TestCase):
             self.assertEqual(row["report"], ct.control(action).report, action)
 
     def test_a_picker_carries_its_choices_and_a_typed_control_its_prompt(self):
-        rows = self.rows()
+        rows = self.shaped()
         self.assertEqual([choice["value"] for choice in rows["bot.effort"]["choices"]],
                          ["low", "medium", "high", "xhigh", "max"])
         self.assertEqual(rows["bot.effort"]["typed"], "")
@@ -1843,7 +1865,7 @@ class TestTheControlCentre(unittest.TestCase):
 
     def test_no_identifier_reaches_the_controls(self):
         from tests.test_telegram_channel import GROUP
-        payload = json.dumps(self.channel().web_state()["controls"])
+        payload = json.dumps(self.channel().web_controls())
         for secret in (str(GROUP), str(ADMIN_ID), "TEST"):
             self.assertNotIn(secret, payload)
 
@@ -1893,7 +1915,7 @@ class TestTheControlCentre(unittest.TestCase):
             server.stop()
 
     def test_the_own_only_controls_are_drawn_on_this_bots_card_only(self):
-        view = self.channel().web_state()["controls"]
+        view = self.channel().web_controls()
         self.assertEqual(view["self"], "Hermes")
         rows = {row["action"]: row for row in view["controls"]}
         # CLI and memory are this bot's own (#373 kept them here); model and effort travel to
@@ -1912,7 +1934,8 @@ class TestTheControlCentre(unittest.TestCase):
         channel.presence().note(Pulse(alias="Codex", at=now, status=Snapshot(
             alias="Codex", state="idle", at=now, every=60.0, models=("gpt-x", "gpt-y"),
             efforts=("low", "high")).to_dict()), seen_at=now)
-        rows = {row["action"]: row for row in channel.web_state()["controls"]["controls"]}
+        rows = {row["action"]: row for row in
+                webui.controls_view(channel.web_controls())["controls"]}
         self.assertEqual([pick["value"] for pick in rows["bot.model"]["per_bot"]["Codex"]],
                          ["gpt-x", "gpt-y"])
         self.assertEqual([pick["value"] for pick in rows["bot.effort"]["per_bot"]["Codex"]],
