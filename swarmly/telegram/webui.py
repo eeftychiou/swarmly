@@ -834,7 +834,8 @@ def watch_state(*, now: float, snapshots: Sequence[Snapshot] = (),
                 owed: Sequence[Any] = (), registry: Optional[Mapping[str, Any]] = None,
                 peers: Sequence[Any] = (), drift: Optional[Mapping[str, Any]] = None,
                 store: Optional[Mapping[str, Any]] = None,
-                controls: Optional[Mapping[str, Any]] = None
+                controls: Optional[Mapping[str, Any]] = None,
+                desk: Optional[Mapping[str, Any]] = None
                 ) -> Dict[str, Any]:
     """The JSON the page polls: the same records the pinned card is built from, in full.
 
@@ -881,6 +882,9 @@ def watch_state(*, now: float, snapshots: Sequence[Snapshot] = (),
         "roster": roster_view(cards=cards, peers=peers or (), coordinator=holder),
         "drift": (None if drift is None else _enrich_drift(dict(drift), snapshots=snapshots, cards=cards, now=moment)),
         "store": (None if store is None else dict(store)),
+        # The desk's health (#581): ``None`` when this bot does not know of a desk. The page
+        # draws its "Desk is down: read-only view from …" banner from ``up``/``served_by``.
+        "desk": (None if desk is None else dict(desk)),
         # The controls the page may press (#345). ``None`` when the caller did not collect
         # them, exactly like the views above: a page nobody wired must not draw buttons.
         "controls": controls_view(controls),

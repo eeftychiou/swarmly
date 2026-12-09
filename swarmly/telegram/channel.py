@@ -4582,10 +4582,14 @@ class AgentChannel:
         """Any message from a peer is liveness (#82): a pulse is the common case, a message on
         any other plane is just as good, because DOWN means silent on *both* planes."""
         alias = self._alias_for(event)
+        desk = self.desk_alias()
+        if desk and self._is_desk_event(event):
+            alias = desk
         if not alias or alias == "admin" \
                 or alias.lower() == self.config.identity.alias.lower():
             return
-        if self._is_own_post(event) or not self._is_known_peer(alias):
+        if self._is_own_post(event) or not (
+                self._is_known_peer(alias) or (desk and alias == desk)):
             # Live: the "topic created" service message of the pulse topic came back as a post
             # by this bot's own username, which is not its alias, and the bot then reported
             # itself DOWN six minutes later. Only the swarm's peers are tracked.
@@ -5322,6 +5326,14 @@ class AgentChannel:
             holder = str(self.current_coordinator() or self.config.identity.alias)
             if not self._holder_public_host(holder):
                 text += f"\nDashboard: local only on {holder}"
+        # #581: the desk is the page's home; when it goes quiet the card says since when, so
+        # the admin learns it from Telegram rather than from a stale page.
+        desk = self.desk_health(now=moment)
+        if desk["configured"]:
+            if desk["up"]:
+                text += "\nDesk: up"
+            else:
+                text += f"\nDesk: down since {int((desk['silent_for'] or 0.0) // 60)}m"
         return text
 
     def control_markup(self) -> List[List[Dict[str, Any]]]:
@@ -5362,6 +5374,9 @@ class AgentChannel:
     # -- the local web page (issue #240) ------------------------------------------------
     #: How long a port that could not be bound is left alone before it is tried again.
     WEB_RETRY_SECONDS = 60.0
+    #: How long the desk may be silent before the workers serve its page read-only (#581,
+    #: design §3.3: three missed desk pulses of one minute each).
+    DESK_SILENT_SECONDS = 180.0
 
     def mini_app_url(self) -> str:
         """The address a Mini App opens, or ``""`` when there is nowhere to open (#240).
@@ -5468,7 +5483,11 @@ class AgentChannel:
             coordinator=str(self.current_coordinator(now=moment) or ""), lease=lease,
             round_state=self.control_round(), owed=owed, registry=registry,
             peers=self.web_peers(), drift=self.web_drift(moment),
-            store=self.web_store(), controls=self.web_controls())
+            store=self.web_store(),
+            # #581: the fallback has no write path, so it advertises no controls either.
+            controls=(None if getattr(self, "_web_fallback", False)
+                      else self.web_controls()),
+            desk=self.desk_view(now=moment))
 
     # -- the page's controls (control centre 4/4, #345) --------------------------------
     def web_controls(self) -> Dict[str, Any]:
@@ -5646,14 +5665,26 @@ class AgentChannel:
             if server is not None:
                 server.stop()
                 self._web_server = None
+                self._web_fallback = False
                 return "stopped: web dashboard is off"
             return "off"
+        desk = self.desk_health(now=moment)
+        if desk["configured"] and desk["up"]:
+            # The desk is up and owns web.port: a fallback from a previous outage goes, and no
+            # worker binds over it. The desk retries its own bind, so the hand-over is clean.
+            if server is not None:
+                server.stop()
+                self._web_server = None
+                self._web_fallback = False
+                return "stopped: the desk is serving"
+            return "off: the desk is serving"
         if not self.is_coordinator(now=moment):
             if server is not None:
                 # Released here, on the first beat that finds this bot replaced: the port is
                 # the new holder's to bind, and holding it would take the page from it.
                 server.stop()
                 self._web_server = None
+                self._web_fallback = False
                 return "stopped: not the lease holder (the port belongs to it)"
             return "off: not the lease holder (the port belongs to it)"
         if server is not None and server.running:
@@ -5665,14 +5696,22 @@ class AgentChannel:
         failed_at = float(getattr(self, "_web_dashboard_failed_at", 0.0) or 0.0)
         if failed_at and now_wall - failed_at < self.WEB_RETRY_SECONDS:
             return "failed: waiting to retry the port"
+        # #581: with the desk down this copy is the fallback -- the same page, read-only. It
+        # wires no action and no memory, so every POST is a 405 exactly as on the desk's own
+        # server; #555's write path stays out of it.
+        fallback = bool(desk["configured"] and not desk["up"])
+        # The fallback answers on the loopback only: the public name belongs to the desk's
+        # Mini App, and a worker cannot verify that app's initData (it has no desk token by
+        # design), nor does the tunnel move with the page. The banner says who is serving.
         server = webui.DashboardServer(
             self.web_state, port=int(getattr(web, "port", 8787) or 0),
-            public_host=str(getattr(web, "public_host", "") or ""),
+            public_host=("" if fallback else str(getattr(web, "public_host", "") or "")),
             bot_token=str(getattr(self.config.identity, "bot_token", "") or ""),
             admin_id=getattr(self.config.identity, "admin_user_id", 0),
             init_max_age=float(getattr(web, "init_max_age", 300.0) or 0.0),
             read_max_age=float(getattr(web, "read_max_age", 86400.0) or 0.0),
-            action=self.web_action, memory=self.web_memory)
+            action=None if fallback else self.web_action,
+            memory=None if fallback else self.web_memory)
         try:
             url = server.start()
         except OSError as exc:
@@ -5682,7 +5721,9 @@ class AgentChannel:
             return f"failed: {exc}"
         self._web_dashboard_failed_at = 0.0
         self._web_server = server
-        logger.info("web dashboard: serving %s (read-only, %s)", url,
+        self._web_fallback = fallback
+        logger.info("web dashboard: serving %s (%s, %s)", url,
+                    "desk down: read-only fallback" if fallback else "read-only",
                     f"Mini App for {server.public_host}" if server.requires_init else "loopback")
         return "serving " + url
 
@@ -12569,6 +12610,48 @@ class AgentChannel:
             return str(self.config.peer_alias_for(None, desk_id) or "").strip().lower()
         except Exception:                          # noqa: BLE001 - an unusable id grants nothing
             return ""
+
+    def desk_alias(self) -> str:
+        """The alias the desk's pulse is tracked under, or ``""`` when no desk is configured.
+
+        The desk is recognised by its Telegram user id (``desk.user_id``), not by anything it
+        writes (§4): its peer alias when ``peers`` maps the id, else ``desk``.
+        """
+        if getattr(getattr(self.config, "desk", None), "user_id", None) is None:
+            return ""
+        return self._desk_alias() or "desk"
+
+    def _is_desk_event(self, event: Any) -> bool:
+        """Whether *event* was posted by the configured desk bot (its id, never its name)."""
+        desk_id = getattr(getattr(self.config, "desk", None), "user_id", None)
+        if desk_id is None:
+            return False
+        return str(getattr(event, "author_id", "")) == str(desk_id)
+
+    def desk_health(self, *, now: Optional[float] = None) -> Dict[str, Any]:
+        """Whether the desk has been heard from within :attr:`DESK_SILENT_SECONDS` (§3.3).
+
+        A worker that has *never* heard the desk gets one silent window after it started
+        before it calls the desk down: at start it has heard from nobody yet, and a worker
+        that took the page the instant it booted would take it from a healthy desk.
+        """
+        moment = self.presence_clock() if now is None else float(now)
+        alias = self.desk_alias()
+        if not alias:
+            return {"configured": False, "up": True, "silent_for": None, "since": None}
+        table = self.presence()
+        peer = table.peers.get(alias)
+        since = peer.last_seen if peer is not None else table.started_at
+        silent = max(0.0, moment - since)
+        return {"configured": True, "up": silent < self.DESK_SILENT_SECONDS,
+                "silent_for": silent, "since": since}
+
+    def desk_view(self, *, now: Optional[float] = None) -> Dict[str, Any]:
+        """The page's desk row: health, plus who is serving if this bot is the fallback."""
+        view = self.desk_health(now=now)
+        view["served_by"] = (str(self.config.identity.alias)
+                             if getattr(self, "_web_fallback", False) else "")
+        return view
 
     def _quarantine_verified(self, alias: str, record: Any) -> bool:
         """A shared record counts only if its store writer or our own copy backs it."""

@@ -8,6 +8,8 @@ counted, never answered: there is no model here to prompt.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 import logging
 import time
 from types import SimpleNamespace
@@ -16,11 +18,20 @@ from typing import Any, Dict, List, Optional
 from swarmly.telegram import localtoken
 from swarmly.telegram.authority import Principal
 from swarmly.telegram.desk.config import DeskConfig
+from swarmly.telegram.presence import Pulse
+from swarmly.telegram.snapshot import Snapshot
+from swarmly.telegram.wire import Envelope, MessageType, format_message
 
 logger = logging.getLogger(__name__)
 
 #: How long ``desk check`` waits for Telegram before calling it unreachable.
 CHECK_TIMEOUT_SECONDS = 20.0
+#: How often the desk says it is alive (design §3.3). Three missed beats -- the workers'
+#: :attr:`~swarmly.telegram.channel.AgentChannel.DESK_SILENT_SECONDS` -- trip the fallback.
+PULSE_SECONDS = 60.0
+#: How long one pulse may take to post before it is given up: a slow Telegram must not hold
+#: the desk's start (or a later beat) behind it.
+PULSE_TIMEOUT_SECONDS = 15.0
 
 
 class DeskError(RuntimeError):
@@ -45,6 +56,8 @@ class DeskApp:
         #: The read-only page server (2.4), once started.
         self.server: Any = None
         self.me: Any = None
+        #: The background pulse task (§3.3), started with the desk and cancelled on stop.
+        self._pulse_task: Optional[Any] = None
         self.messages_seen = 0
         self.last_seen: Optional[Dict[str, Any]] = None
 
@@ -79,9 +92,72 @@ class DeskApp:
             self.state = DeskState(self.config, bot=self.bot)
         await self.state.start()
         self._start_page()
+        # §3.3: the desk is its own pulse, so the workers can tell it went down. One line
+        # before polling starts, then every PULSE_SECONDS; the loop also retries a page port
+        # a fallback held, which is how the port comes back to the desk.
+        await self.publish_pulse()
+        self._pulse_task = asyncio.create_task(self._pulse_loop())
         logger.info("desk: polling as %s in %s", self.config.username,
                     self.config.home_channel_id)
         await self.dispatcher.start_polling(self.bot)
+
+    # -- its own pulse (§3.3) ----------------------------------------------------------
+    def desk_pulse(self, *, now: Optional[float] = None) -> Pulse:
+        """This desk's heartbeat: who it is, and that it is not an agent."""
+        moment = time.time() if now is None else float(now)
+        alias = self.config.name.strip().lstrip("@") or "desk"
+        status = Snapshot(alias=alias, state="idle", at=moment, every=PULSE_SECONDS,
+                          rev="", topic="general").to_dict()
+        status["desk"] = True
+        return Pulse(alias=alias, at=moment, role="desk", status=status)
+
+    def pulse_line(self, *, now: Optional[float] = None) -> str:
+        """The ``STATUS intent=PULSE`` line a worker reads as the desk's liveness."""
+        pulse = self.desk_pulse(now=now)
+        return format_message(
+            Envelope(type=MessageType.STATUS, to="*", intent="PULSE",
+                     ref=f"@{str(self.config.username).lstrip('@')}", rev=""),
+            json.dumps(pulse.to_dict(), sort_keys=True, separators=(",", ":")))
+
+    async def publish_pulse(self, *, now: Optional[float] = None) -> bool:
+        """Post one silent pulse in the home channel's state topic; never fatal."""
+        if self.config.home_channel_id is None or self.bot is None:
+            return False
+        send = getattr(self.bot, "send_message", None)
+        if send is None:
+            return False
+        kwargs: Dict[str, Any] = {
+            "chat_id": int(self.config.home_channel_id),
+            "text": self.pulse_line(now=now),
+            "disable_notification": True,
+        }
+        topic = self.config.state_topic_id
+        if not topic and self.state is not None:
+            # The pulse belongs in the swarm's own pulse topic when the desk has learned it;
+            # the transport opens it, the desk only reads it.
+            with contextlib.suppress(Exception):
+                topic = await self.state.channel._ensure_pulse_topic()
+        if topic:
+            kwargs["message_thread_id"] = int(topic)
+        try:
+            await asyncio.wait_for(send(**kwargs), timeout=PULSE_TIMEOUT_SECONDS)
+        except Exception as exc:                   # noqa: BLE001 - a beat must not stop the desk
+            logger.warning("desk: the pulse could not be posted: %s", exc)
+            return False
+        return True
+
+    async def _pulse_loop(self) -> None:
+        """Pulse every :data:`PULSE_SECONDS`, and retry a page port a fallback held."""
+        while True:
+            try:
+                await asyncio.sleep(PULSE_SECONDS)
+                await self.publish_pulse()
+                if self.serve_page and self.server is None:
+                    self._start_page()             # the fallback may have released the port
+            except asyncio.CancelledError:
+                raise
+            except Exception:                      # noqa: BLE001 - the loop must survive
+                logger.warning("desk: a pulse or the page retry failed", exc_info=True)
 
     def _start_page(self) -> None:
         """Serve the read-only page on the loopback; a busy port is a log line, not a crash."""
@@ -140,6 +216,10 @@ class DeskApp:
 
     async def stop(self) -> None:
         """Close the page and the bot session; safe when nothing was started."""
+        task, self._pulse_task = self._pulse_task, None
+        if task is not None:
+            with contextlib.suppress(Exception):
+                task.cancel()                      # a task from a closed loop cannot be woken
         if self.server is not None:
             try:
                 self.server.stop()
