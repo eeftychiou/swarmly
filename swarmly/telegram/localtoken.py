@@ -94,7 +94,13 @@ def ensure_token(path: str | Path) -> str:
 
 
 def _private(path: Path) -> None:
-    """A token file readable by the group or the world is tightened to 0600, or refused."""
+    """A token file readable by the group or the world is tightened to 0600, or refused.
+
+    POSIX only: Windows reports synthetic mode bits (0666 for every file), so there is nothing
+    to tighten; the token's protection there is the ACL it inherits in the user's profile.
+    """
+    if os.name == "nt":
+        return
     try:
         mode = path.stat().st_mode
     except OSError as exc:

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 import re
 import stat
 import unittest
@@ -59,7 +60,8 @@ class TestTheTokenFile(unittest.TestCase):
         match = re.fullmatch(r"http://127\.0\.0\.1:8787/#t=([A-Za-z0-9_-]{40,})", url)
         self.assertIsNotNone(match, url)
         self.assertEqual(self.token_file().read_text().strip(), match.group(1))
-        self.assertEqual(stat.S_IMODE(self.token_file().stat().st_mode), 0o600)
+        if os.name != "nt":           # Windows reports synthetic mode bits for every file
+            self.assertEqual(stat.S_IMODE(self.token_file().stat().st_mode), 0o600)
 
     def test_desk_url_keeps_the_same_token_on_the_second_run(self):
         first = cli_run(["desk", "url", "--config", str(self.config)])
@@ -80,6 +82,7 @@ class TestTheTokenFile(unittest.TestCase):
         self.assertNotIn(new, out + err)
         self.assertIn(str(self.token_file()), out)
 
+    @unittest.skipIf(os.name == "nt", "POSIX file modes; Windows uses the profile's ACLs")
     def test_a_loose_token_file_is_tightened_to_owner_only(self):
         from swarmly.telegram.localtoken import ensure_token
         path = self.token_file()
