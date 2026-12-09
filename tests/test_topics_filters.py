@@ -158,6 +158,16 @@ class TestSlashTopicsFilters(unittest.TestCase):
         self.assertIn("archived flag (13)", all_text)
         self.assertIn("archived status (14)", all_text)
 
+    def test_all_labels_an_archived_record_archived(self):
+        """#599 QA nit: `/topics all` says what the record is, not "closed" (even if open)."""
+        store = self.store(record(11, "archived", [DONE_LINK], archived=True),
+                           record(12, "archived closed", [DONE_LINK], status="closed",
+                                  archived=True))
+        text = self.shadow.describe(store, filters=tf.parse(["all"]))
+        self.assertIn("archived (11) archived", text)
+        self.assertIn("archived closed (12) archived", text)
+        self.assertNotIn("archived (11) closed", text)
+
     def test_search_filter_narrows_slash_topics(self):
         """#597: /topics q=... shares search parity with the dashboard."""
         store = self.store(record(11, "dashboard filters", [ISSUE_LINK]),

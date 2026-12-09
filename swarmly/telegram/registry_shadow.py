@@ -337,7 +337,7 @@ class RegistryShadow:
             links = ", ".join(self._link_text(link) for link in data.get("links") or [])
             busy = working.get(f"tg-{place[0]}") or []
             lines.append(f"• {data.get('title')} ({place[0]})"
-                         + ("" if is_open else " closed")
+                         + ("" if is_open else (" archived" if archived else " closed"))
                          + (f" — {links}" if links else "")
                          + (f" — working: {', '.join(busy)}" if busy else "")
                          + ("".join(f"\n    {a}" for a in agents)))
