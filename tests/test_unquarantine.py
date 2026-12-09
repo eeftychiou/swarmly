@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
+import tempfile
 import time
 import unittest
+from pathlib import Path
 from types import SimpleNamespace as NS
 
 from tests.test_quarantine import GROUP, PEER_ID, channel, inbound  # noqa: F401 - fixtures
-from tests.test_telegram_channel import ADMIN_ID, event, run
+from tests.test_telegram_channel import ADMIN_ID, event, make_config, run
 
 EVENT = "g:1"
 
@@ -298,3 +301,109 @@ class TestTheFirstCardOrder(unittest.TestCase):
                                 "antigravity")
         self.assertEqual(ch._quarantine_cards[EVENT]["code_hash"],
                          ch._code_hash("111111"))
+
+
+class TestTheRestartBetweenTripAndRelease(unittest.TestCase):
+    """B3: a restart must not strand this bot on a security stop (#573 re-review)."""
+
+    @staticmethod
+    def _config(tmp):
+        cfg = make_config(state={"dir": tmp})
+        cfg.source_path = Path(tmp) / "config.yaml"
+        return cfg
+
+    def test_a_code_typed_after_a_restart_still_unfreezes_the_bot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._config(tmp)
+            first = channel(config=cfg)
+            first._set_frozen(True, "honeytoken")
+            first._self_quarantine_event = "self:9"
+            first._sticky_quarantine["hermes"] = {
+                "self": True, "seen_by": "Hermes", "event": "self:9",
+                "since": time.time() - 60, "message_id": 0, "_writer": "hermes"}
+            first._quarantine_cards["self:9"] = {
+                "code_hash": first._code_hash("123456"), "alias": "hermes",
+                "at": time.time(), "message_id": 90}
+            first._save_quarantine()
+            second = channel(config=cfg)           # the restart: __init__ loads the state
+            second._frozen = True                  # what _restore_freeze_state re-applies
+            second._freeze_ref = "honeytoken"
+            reply = command(second, code="123456")
+            self.assertIn("released", reply)
+            self.assertFalse(second._frozen)
+
+    def test_an_old_state_file_without_the_event_still_unfreezes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._config(tmp)
+            first = channel(config=cfg)
+            first._set_frozen(True, "honeytoken")
+            first._self_quarantine_event = "self:9"
+            first._sticky_quarantine["hermes"] = {
+                "self": True, "seen_by": "Hermes", "event": "self:9",
+                "since": time.time() - 60, "message_id": 0, "_writer": "hermes"}
+            first._quarantine_cards["self:9"] = {
+                "code_hash": first._code_hash("123456"), "alias": "hermes",
+                "at": time.time(), "message_id": 90}
+            first._save_quarantine()
+            saved = json.loads(first._quarantine_path.read_text(encoding="utf-8"))
+            saved.pop("self_event", None)     # a state file written before the event existed
+            first._quarantine_path.write_text(json.dumps(saved), encoding="utf-8")
+            second = channel(config=cfg)
+            second._frozen = True
+            second._freeze_ref = "honeytoken"
+            reply = command(second, code="123456")
+            self.assertIn("released", reply)
+            self.assertFalse(second._frozen)
+
+    def test_a_release_saved_just_before_a_crash_is_not_re_frozen(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._config(tmp)
+            first = channel(config=cfg)
+            first._set_frozen(True, "honeytoken")
+            first._self_quarantine_event = "self:9"
+            first._quarantine_released["self:9"] = time.time()
+            first._quarantine_cards["self:9"] = {
+                "code_hash": first._code_hash("123456"), "alias": "hermes",
+                "at": time.time(), "message_id": 90, "used": time.time()}
+            first._save_quarantine()
+            second = channel(config=cfg)           # crash after the save, before unfreezing
+            run(second._restore_freeze_state())
+            self.assertFalse(second._frozen)
+            self.assertIsNone(second._freeze_ref)
+
+
+class TestTwoPostersWithDifferentViews(unittest.TestCase):
+    def test_the_earlier_card_wins_when_the_two_views_disagree(self):
+        from tests.test_quarantine import _bot
+        hermes = _bot("Hermes", "HermesBot",
+                      {"Codex": "CodexBot", "Antigravity": "AntigravityBot"})
+        antigravity = _bot("Antigravity", "AntigravityBot",
+                           {"Hermes": "HermesBot", "Codex": "CodexBot"})
+        for ch in (hermes, antigravity):
+            ch._local_quarantine["codex"] = {
+                "seen_by": "Hermes", "event": EVENT, "message_id": 1,
+                "since": time.time() - 60}
+        # Hermes also holds a DM-only record for Antigravity, so its clean set is {hermes};
+        # Antigravity, which never saw it, elects itself. Both post a card.
+        hermes._local_quarantine["antigravity"] = {
+            "seen_by": "Hermes", "event": "dm:1", "message_id": 3,
+            "since": time.time() - 60}
+        self.assertEqual(hermes._elected_releaser(EVENT), "hermes")
+        self.assertEqual(antigravity._elected_releaser(EVENT), "antigravity")
+        hermes._quarantine_cards[EVENT] = {
+            "code_hash": hermes._code_hash("111111"), "alias": "hermes",
+            "at": time.time(), "message_id": 200}
+        antigravity._quarantine_cards[EVENT] = {
+            "code_hash": antigravity._code_hash("222222"), "alias": "antigravity",
+            "at": time.time(), "message_id": 100}
+        hermes._record_release_card(
+            event(f"RELEASE event={EVENT} code=222222", author_id=PEER_ID,
+                  username="Antigravity", is_bot=True, chat_id=GROUP, message_id=100,
+                  raw=NS(chat=NS(type="group"))), "antigravity")
+        antigravity._record_release_card(
+            event(f"RELEASE event={EVENT} code=111111", author_id=PEER_ID,
+                  username="Hermes", is_bot=True, chat_id=GROUP, message_id=200,
+                  raw=NS(chat=NS(type="group"))), "hermes")
+        for ch in (hermes, antigravity):
+            self.assertEqual(ch._quarantine_cards[EVENT]["code_hash"],
+                             ch._code_hash("222222"))

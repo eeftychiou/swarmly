@@ -114,10 +114,11 @@ token there would end up in a commit. Nothing is planted at the root of the file
   so a model cannot fake this alert or the freeze and resume lines (see "Model words versus
   the transport's own" in [telegram-channel.md](telegram-channel.md)).
 - The token is marked burned in the store, and keeps tripping until the next `plant`.
-- Only the admin's typed, named `/resume@<bot>` on Telegram lifts it. A page Resume or a
-  CONTROL note is refused, and a bare `/resume` for the whole swarm leaves it frozen. Before
-  resuming, look at what the bot was doing. Start a fresh session for the topic if the bot
-  should not remember the decoy.
+- Only the admin's `/unquarantine@<bot> <code>` on Telegram lifts it: the code comes from
+  the release card the swarm posts for the event. `/resume@<bot>` is refused for a security
+  stop, and a page Resume or a CONTROL note is refused too. Before releasing, look at what
+  the bot was doing. Start a fresh session for the topic if the bot should not remember the
+  decoy.
 - Same-host quarantine groups bots by an HMAC of the lower-cased hostname, under the
   per-host `security.host_secret`: a trip on one host also stops every bot on it. The first
   fingerprint seen for a peer is pinned in `.agents/state/host-fingerprints-<alias>.json`

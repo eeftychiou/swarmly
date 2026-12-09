@@ -553,7 +553,7 @@ class TestChannelTrip(_Tmp):
         posted = "\n".join(m["text"] for m in channel._test_sender.sent)
         self.assertNotIn(token.value, posted)           # the reply was dropped
         self.assertIn(token.id, posted)                 # the admin is told which decoy
-        self.assertIn("/resume@HermesBot", posted)
+        self.assertIn("/unquarantine@HermesBot", posted)
         self.assertIn("intent=FROZEN ref=honeytoken", posted)
         self.assertIsNotNone(ht.TokenStore.load(self.store_path).by_id()[token.id].burned)
 
@@ -975,11 +975,12 @@ class TestSameHostQuarantine(_Tmp):
 
 
 class TestASecurityStopNeedsTheTypedAdmin(_Tmp):
-    """A honeytoken stop is lifted by the admin's typed /resume@bot and nothing else.
+    """A honeytoken stop is never lifted by a resume: only the release code is.
 
     The hole this pins: a CONTROL note and a local dashboard press both reach
     ``_resume_self`` through ``_run_control_now`` and used to lift the stop, so whatever
-    tripped the decoy (or the page on its host) could release itself.
+    tripped the decoy (or the page on its host) could release itself. 1.4 also refuses the
+    admin's typed /resume and points at /unquarantine with the card's code.
     """
 
     #: The desk's Telegram id: #558 gives it tiers 0 to 2, so it can reach the freeze guard.

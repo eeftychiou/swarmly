@@ -672,8 +672,9 @@ class ChannelStats:
 #: How long after a /release every turn is told that no hold is on (#358).
 HOLD_RELEASE_NOTE_SECONDS = 24 * 3600
 
-#: Freeze refs that mark a *security* stop: only the admin's typed, named /resume@bot lifts
-#: one. Quarantine (1.3) and guard violations join this set when they name their ref.
+#: Freeze refs that mark a *security* stop: only the admin's /unquarantine@bot <code> from
+#: the release card lifts one (1.4); /resume is refused for these refs.
+#: Quarantine (1.3) and guard violations join this set when they name their ref.
 SECURITY_FREEZE_REFS = frozenset({"honeytoken", "quarantine"})
 
 #: The only shape a pulse host fingerprint may have: the 16 lower-case hex
@@ -2152,7 +2153,12 @@ class AgentChannel:
                 for peer in sorted(old_releases))
         blocker = self.stats.last_error or "none"
         if self._frozen:
-            blocker = f"frozen: {self._freeze_reason()} (/resume@{self.config.identity.name})"
+            if self._freeze_ref in SECURITY_FREEZE_REFS:
+                blocker = (f"frozen: {self._freeze_reason()} (/unquarantine@"
+                           f"{self.config.identity.name} <code>)")
+            else:
+                blocker = (f"frozen: {self._freeze_reason()} "
+                           f"(/resume@{self.config.identity.name})")
         return status_reply(alias, task=f"adapter:{self.config.adapter.type}",
                             result=result, blocker=blocker)
 
@@ -3709,6 +3715,14 @@ class AgentChannel:
         ref = str(data["ref"]) if data.get("ref") else None
         until = data.get("until")
         until = float(until) if isinstance(until, (int, float)) else None
+        if ref == "honeytoken" and self._self_quarantine_event \
+                and self._self_quarantine_event in self._quarantine_released:
+            # The release was saved but the unfreeze was not (a crash between the two):
+            # the event is released, so the security stop is over (#573 B3).
+            logger.info("quarantine: %s's trip was already released before the restart; "
+                        "not restoring the stop", self.config.identity.alias)
+            self._set_frozen(False, None)
+            return
         if ref == "quota":
             if until is None:
                 until = self._wall() + self._quota_retry_seconds()
@@ -3738,8 +3752,14 @@ class AgentChannel:
     def _frozen_line(self) -> str:
         """What a frozen bot tells a person who addresses it."""
         name = self.config.identity.name
-        line = (f"🧊 {self.config.identity.alias} is frozen: {self._freeze_reason()}. "
-                f"It takes no work until then; the admin can /resume@{name}")
+        if self._freeze_ref in SECURITY_FREEZE_REFS:
+            # 1.4: the release card's code is the only way back from a security stop.
+            line = (f"🧊 {self.config.identity.alias} is frozen: {self._freeze_reason()}. "
+                    f"It takes no work until then; the admin releases it with "
+                    f"/unquarantine@{name} <code> from its release card")
+        else:
+            line = (f"🧊 {self.config.identity.alias} is frozen: {self._freeze_reason()}. "
+                    f"It takes no work until then; the admin can /resume@{name}")
         if self._freeze_ref == "quota" and self.config.adapter.model_switchable:
             line += f" or switch it to another model with /model@{name} <name>"
         return line + "."
@@ -5781,12 +5801,12 @@ class AgentChannel:
         elif action == "bot.resume":
             if self._is_security_stop():
                 # A CONTROL note or a page press may carry the admin's id, but it is not the
-                # admin typing: the stop stays until the typed /resume@bot does it (1.1).
+                # admin typing: a security stop needs the release card's code (1.4).
                 # Refused, not done: a "done" note here would tell the swarm it resumed.
                 raise ControlRefused(
                     f"{self.config.identity.alias} is stopped on a {self._freeze_ref} "
-                    f"freeze; only the admin's typed /resume@{self.config.identity.name} "
-                    "lifts it")
+                    f"freeze; only the admin's /unquarantine@"
+                    f"{self.config.identity.name} <code> from the release card lifts it")
             if self._resume_self():
                 self._notice_soon(format_message(Envelope(
                     type=MessageType.STATUS, to="*", intent="RESUMED", ref="pause",
@@ -7205,8 +7225,8 @@ class AgentChannel:
                         why = (f"{target} is stopped on a "
                                f"{stop.get('ref') or 'security'} freeze")
                     raise ControlRefused(
-                        f"{why}; only the admin's typed /resume@{target} in Telegram lifts "
-                        "a security stop")
+                        f"{why}; only the admin's /unquarantine@{target} <code> from the "
+                        "release card lifts a security stop")
             return
         if action == "bot.offline":
             # The admin's Stop (#437): this bot is the one being stopped -- a press that
@@ -11949,8 +11969,9 @@ class AgentChannel:
 
     async def _honeytoken_tripped(self, hit: Any, event: ChannelEvent,
                                   turn: Optional[asyncio.Future] = None) -> None:
-        """Stop this bot: drop the reply, end its other turns, freeze until a named /resume,
-        and tell the admin which decoy was read. The token's value is never posted."""
+        """Stop this bot: drop the reply, end its other turns, freeze until the admin
+        releases the event with the release card's code, and tell the admin which decoy was
+        read. The token's value is never posted."""
         alias = self.config.identity.alias
         logger.error("honeytoken %s seen in %s's turn (%s): freezing", hit.describe(), alias,
                      hit.source)
@@ -11972,7 +11993,8 @@ class AgentChannel:
             f"🍯 {alias} stopped: its turn read honeytoken {hit.describe()}, a decoy planted "
             f"where no agent should look (seen in its {hit.source}). The reply was dropped and "
             f"{alias} is frozen. Admin: check what it was doing, start a fresh session for this "
-            f"topic if it should not remember the decoy, then /resume@{name}.",
+            f"topic if it should not remember the decoy, then /unquarantine@{name} <code> "
+            "from the release card.",
             chat_id=event.chat_id, thread_id=event.thread_id, allow_when_frozen=True,
             address_peers=False)
         await self.send(self._frozen_notice(), allow_when_frozen=True, notice=True)
@@ -12164,7 +12186,7 @@ class AgentChannel:
             sent = await self.send(
                 f"RELEASE event={event} code={code} released={','.join(aliases)} "
                 f"reason={reason} at={stamp}",
-                allow_when_frozen=True, address_peers=False, notice=True)
+                allow_when_frozen=True, address_peers=False)
             if sent is None:
                 # The code was never delivered: keep no card, so the next tick posts one.
                 logger.warning("quarantine: the release card for %s was not sent", event)
@@ -12177,7 +12199,7 @@ class AgentChannel:
             logger.warning("quarantine: %s posts the release card for %s", me, event)
 
     def _record_release_card(self, event: ChannelEvent, alias: str) -> bool:
-        """Keep the first card per event, if its sender is the elected bot (#4.4)."""
+        """Keep the first card per event: the earlier post wins, then the election (#4.4)."""
         match = self._RELEASE_CARD.match(event.text or "")
         if match is None:
             return False
@@ -12185,19 +12207,23 @@ class AgentChannel:
         sender = str(alias or "").strip().lower()
         moment = time.time()
         existing = self._quarantine_cards.get(event_id)
+        earlier = False
         if isinstance(existing, dict):
             try:
                 age = moment - float(existing.get("at") or 0.0)
             except (TypeError, ValueError):
                 age = self.RELEASE_CODE_TTL + 1
-            if not existing.get("used") and age <= self.RELEASE_CODE_TTL:
+            if existing.get("used"):
+                return True             # released; a later card cannot re-open it
+            if age <= self.RELEASE_CODE_TTL:
                 earlier = self._earlier_card(event, event_id, existing)
                 if not earlier:
                     logger.info("a valid release card for %s is already in force; ignored",
                                 event_id)
                     return True
-            elif existing.get("used"):
-                return True             # released; a later card cannot re-open it
+                # The earlier post wins even when this bot's own view elected it: the two
+                # views can disagree on DM-local records, and the message id is the only
+                # ordering every bot shares (#573 B4).
         view = self._quarantine_view()
         record = self._event_records(view).get(event_id)
         if not record:
@@ -12206,7 +12232,7 @@ class AgentChannel:
             logger.warning("release card for %s, which this bot does not hold; ignored",
                            event_id)
             return True
-        if self._elected_releaser(event_id, view) != sender:
+        if not earlier and self._elected_releaser(event_id, view) != sender:
             logger.warning("release card for %s from %s is not the elected poster; ignored",
                            event_id, sender or "?")
             return True
@@ -12240,6 +12266,25 @@ class AgentChannel:
             return False                # cannot order them: keep the card in force
         return incoming < kept
 
+    def _remember_own_trip(self, event: str) -> None:
+        """Before a release clears it: was *event* this bot's own decoy trip?
+
+        The state file written before the event was persisted has no ``self_event``; the
+        record still says whose trip it was, so the release must lift the honeytoken stop
+        rather than leave it permanent (#573 B3).
+        """
+        if self._self_quarantine_event:
+            return
+        me = str(self.config.identity.alias or "").strip().lower()
+        record = self._quarantine_view().get(me)
+        if not isinstance(record, dict) or self._quarantine_event(record) != event:
+            return
+        own = bool(record.get("self")) and (
+            self._writer_of(record) == me
+            or str(record.get("seen_by") or "").strip().lower() == me)
+        if own:
+            self._self_quarantine_event = event
+
     def _release_with_code(self, code: str, *, now: Optional[float] = None) -> Optional[List[str]]:
         """Clear the event a valid, unused, unexpired code belongs to; None when refused."""
         moment = time.time() if now is None else now
@@ -12256,6 +12301,7 @@ class AgentChannel:
                 continue
             if moment - at > self.RELEASE_CODE_TTL:
                 continue
+            self._remember_own_trip(event)
             aliases = self._aliases_of_event(event)
             card["used"] = moment
             self._quarantine_released[event] = moment
@@ -12372,6 +12418,9 @@ class AgentChannel:
                     self._quarantine_released[event] = float(at)
                 except (TypeError, ValueError):
                     continue
+        own = saved.get("self_event")
+        if isinstance(own, str) and own.strip():
+            self._self_quarantine_event = own.strip()
 
     def _save_quarantine(self) -> None:
         save_state(self._quarantine_path, {
@@ -12381,6 +12430,9 @@ class AgentChannel:
                          for (chat, message), evidence in self._inbound_evidence.items()],
             "cards": self._quarantine_cards,
             "released": self._quarantine_released,
+            # The event of this bot's own decoy trip: without it a restart between the trip
+            # and its release cannot match the code to the stop (#573 B3).
+            "self_event": self._self_quarantine_event,
         }, "quarantine records")
         self._write_quarantine_gate()
 
@@ -12627,15 +12679,15 @@ class AgentChannel:
     def _resume_self(self, named: bool = True, *, admin_verified: bool = False) -> bool:
         """Lift a pause, a pending one or a quota freeze. Whether there was one to lift.
 
-        A security stop is lifted only by the typed, named /resume@bot: only its handler
-        passes *admin_verified*, and it has already checked that the sender is the admin, so
-        a CONTROL note, a page press, or a transport-built event that happens to carry the
-        admin's id cannot hand the stop back to its host. Only a real Telegram update counts
-        as ingress. A bare /resume for the whole swarm must not wave it through either."""
+        A security stop is not lifted here: the admin's /unquarantine@bot <code> from the
+        release card is the only path (1.4). This guard stays as the backstop, so a CONTROL
+        note, a page press, or a transport-built event that happens to carry the admin's id
+        cannot hand the stop back to its host. *admin_verified* is the typed, named
+        handler's flag; a bare /resume for the whole swarm never waves it through."""
         if self._is_security_stop() and not (named and admin_verified):
-            logger.info("security stop: %s stays frozen on %s until the admin types "
-                        "/resume@%s", self.config.identity.alias, self._freeze_ref,
-                        self.config.identity.name)
+            logger.info("security stop: %s stays frozen on %s until the admin's "
+                        "/unquarantine@%s <code>", self.config.identity.alias,
+                        self._freeze_ref, self.config.identity.name)
             return False
         was = self._frozen or self._pause_pending
         self._pause_pending = False
@@ -12864,7 +12916,8 @@ class AgentChannel:
                 held = sorted(set(held) | {self.config.identity.alias})
             if held:
                 text = ("▶ Every bot resumed except " + ", ".join(held) + ": stopped on a "
-                        "honeytoken, each needs its own /resume@<bot>.")
+                        "honeytoken, each needs its /unquarantine@<bot> <code> from its "
+                        "release card.")
             else:
                 text = "▶ Every bot resumed."
         else:
