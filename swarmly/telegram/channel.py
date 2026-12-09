@@ -674,7 +674,7 @@ HOLD_RELEASE_NOTE_SECONDS = 24 * 3600
 
 #: Freeze refs that mark a *security* stop: only the admin's typed, named /resume@bot lifts
 #: one. Quarantine (1.3) and guard violations join this set when they name their ref.
-SECURITY_FREEZE_REFS = frozenset({"honeytoken"})
+SECURITY_FREEZE_REFS = frozenset({"honeytoken", "quarantine"})
 
 #: The only shape a pulse host fingerprint may have: the 16 lower-case hex
 #: :meth:`AgentChannel.host_fingerprint` emits. A peer's value is not trusted, and
@@ -941,6 +941,11 @@ class AgentChannel:
         self._quarantine_path = _state_file(config, "quarantine")
         #: The offline merge gate reads this file (#560): the aliases this bot drops on.
         self._quarantine_gate_path = _state_file(config, "quarantine-gate")
+        #: 1.4: the first release card kept per quarantine event, and the events the admin
+        #: has released. Both persist with the records, so a restart keeps a code valid and
+        #: a released event stays released.
+        self._quarantine_cards: Dict[str, Dict[str, Any]] = {}
+        self._quarantine_released: Dict[str, float] = {}
         self._load_quarantine()
         # 1.5: the first host fingerprint seen per alias is pinned, so a bot cannot later
         # move itself (or a host) by editing its own pulse. Kept on disk across restarts.
@@ -7894,6 +7899,11 @@ class AgentChannel:
                 await self._lift_expired_freeze()
             except Exception:                              # noqa: BLE001 - a tick must never die silently
                 logger.exception("freeze expiry check failed")
+            try:
+                self._enforce_self_quarantine()
+                await self._maybe_post_release_card()
+            except Exception:                              # noqa: BLE001 - a tick must never die silently
+                logger.exception("quarantine release check failed")
 
     # -- durable-plane fallback --------------------------------------------------------
     def _gitbus_root(self) -> Path:
@@ -10793,6 +10803,11 @@ class AgentChannel:
         A message accepted for a turn is kept in the inbox until this returns, so a restart
         that cuts a turn (or a queued message, or a reply not yet posted) runs it again.
         """
+        if event.author_is_bot and self._record_release_card(
+                event, self._alias_for(event)):
+            self.stats.ignored += 1
+            return None
+        self._enforce_self_quarantine()
         if self._quarantine_ingress(event):
             self.stats.ignored += 1
             return None
@@ -10818,7 +10833,8 @@ class AgentChannel:
             _cmd = parse_command(event.text or "")
             if _cmd is None or _cmd[0] not in (
                 "project", "status", "where", "diag", "ping", "approve",
-                "stop", "pause", "resume", "hold", "release", "topic", "link", "unlink", "phase",
+                "stop", "pause", "resume", "hold", "release", "unquarantine", "topic", "link",
+                "unlink", "phase",
             ):
                 await self.resolve_topic_folder(event.chat_id, event.thread_id)
             return await self._route_event(event)
@@ -11274,6 +11290,16 @@ class AgentChannel:
         if hold_reply is not None:
             self.stats.handled += 1
             return await self.send(hold_reply, reply_to_message_id=event.message_id,
+                                   chat_id=event.chat_id, thread_id=event.thread_id,
+                                   allow_when_frozen=True)
+
+        # /unquarantine[@bot] <code>: the admin's card code releases a quarantine (#561).
+        release_reply = self._handle_unquarantine(event)
+        if release_reply == "":
+            return None
+        if release_reply is not None:
+            self.stats.handled += 1
+            return await self.send(release_reply, reply_to_message_id=event.message_id,
                                    chat_id=event.chat_id, thread_id=event.thread_id,
                                    allow_when_frozen=True)
 
@@ -12031,6 +12057,165 @@ class AgentChannel:
         if changed:
             self._save_quarantine()
 
+    #: 1.4 release cards: a 30-second hold before the elected bot posts, and a 10-minute
+    #: code. Both are design v2 §4.4.
+    RELEASE_HOLD_SECONDS = 30.0
+    RELEASE_CODE_TTL = 600.0
+
+    @staticmethod
+    def _quarantine_event(record: Any) -> str:
+        """The event a record belongs to, stable across every alias of a host group."""
+        if not isinstance(record, dict):
+            return ""
+        event = str(record.get("event") or "").strip()
+        if event:
+            return event
+        chat, message = record.get("chat_id"), record.get("message_id")
+        if chat is not None and message is not None:
+            return f"{chat}:{message}"
+        since = record.get("since")
+        return f"self:{since}" if since else ""
+
+    def _quarantine_released_event(self, record: Any) -> bool:
+        event = self._quarantine_event(record)
+        return bool(event) and event in self._quarantine_released
+
+    def _release_order(self) -> List[str]:
+        """Every bot alias, deterministic and identical on every bot: sorted, people out."""
+        me = str(self.config.identity.alias or "").strip().lower()
+        people = {str(alias).strip().lower() for alias in self.config.owner_peers()}
+        people.add(self._desk_alias())
+        names = ({me} | {str(alias).strip().lower()
+                         for alias in (self.config.peers or {})}) - people
+        names.add(me)
+        return sorted(name for name in names if name)
+
+    def _elected_releaser(self, event: str, view: Optional[Mapping[str, Any]] = None) -> str:
+        """The bot §4.4 elects to post the card: lowest clean alias, else lowest quarantined."""
+        records = self._quarantine_view() if view is None else view
+        order = self._release_order()
+        free = [alias for alias in order if alias not in records]
+        if free:
+            return free[0]
+        return order[0] if order else ""
+
+    def _event_records(self, view: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
+        """event id -> one record, for the view's active quarantines."""
+        found: Dict[str, Dict[str, Any]] = {}
+        for record in view.values():
+            event = self._quarantine_event(record)
+            if event and event not in found and not self._quarantine_released_event(record):
+                found[event] = record
+        return found
+
+    def _aliases_of_event(self, event: str) -> List[str]:
+        return sorted(alias for alias, record in self._quarantine_view().items()
+                      if self._quarantine_event(record) == event)
+
+    async def _maybe_post_release_card(self, *, now: Optional[float] = None) -> None:
+        """Post this bot's card for an event it is elected to release, after the hold (#4.4)."""
+        view = self._quarantine_view()
+        me = str(self.config.identity.alias or "").strip().lower()
+        moment = time.time() if now is None else now
+        for event, record in self._event_records(view).items():
+            if event in self._quarantine_cards:
+                continue
+            if self._elected_releaser(event, view) != me:
+                continue
+            try:
+                since = float(record.get("since") or 0.0)
+            except (TypeError, ValueError):
+                since = 0.0
+            if since and moment - since < self.RELEASE_HOLD_SECONDS:
+                continue
+            code = f"{secrets.randbelow(10 ** 6):06d}"
+            self._quarantine_cards[event] = {"code": code, "alias": me, "at": moment}
+            self._save_quarantine()
+            logger.warning("quarantine: %s posts the release card for %s", me, event)
+            await self.send(f"RELEASE event={event} code={code}", allow_when_frozen=True,
+                            address_peers=False, notice=True)
+
+    def _record_release_card(self, event: ChannelEvent, alias: str) -> bool:
+        """Keep the first card per event, if its sender is the elected bot (#4.4)."""
+        match = self._RELEASE_CARD.match(event.text or "")
+        if match is None:
+            return False
+        event_id, code = match.group("event"), match.group("code")
+        sender = str(alias or "").strip().lower()
+        if event_id in self._quarantine_cards:
+            logger.info("release card for %s is already in force; later one ignored", event_id)
+            return True
+        view = self._quarantine_view()
+        if self._elected_releaser(event_id, view) != sender:
+            logger.warning("release card for %s from %s is not the elected poster; ignored",
+                           event_id, sender or "?")
+            return True
+        record = self._event_records(view).get(event_id) or {}
+        try:
+            since = float(record.get("since") or 0.0)
+        except (TypeError, ValueError):
+            since = 0.0
+        moment = time.time()
+        if since and moment - since < self.RELEASE_HOLD_SECONDS:
+            logger.warning("release card for %s came before the hold ended; ignored", event_id)
+            return True
+        self._quarantine_cards[event_id] = {"code": code, "alias": sender, "at": moment}
+        self._save_quarantine()
+        logger.warning("quarantine: keeping %s's release card for %s", sender, event_id)
+        return True
+
+    def _release_with_code(self, code: str, *, now: Optional[float] = None) -> Optional[List[str]]:
+        """Clear the event a valid, unused, unexpired code belongs to; None when refused."""
+        moment = time.time() if now is None else now
+        for event, card in list(self._quarantine_cards.items()):
+            if not isinstance(card, dict) or card.get("used"):
+                continue
+            if str(card.get("code") or "") != code:
+                continue
+            try:
+                at = float(card.get("at") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if moment - at > self.RELEASE_CODE_TTL:
+                continue
+            aliases = self._aliases_of_event(event)
+            card["used"] = moment
+            self._quarantine_released[event] = moment
+            for alias in aliases:
+                self._sticky_quarantine.pop(alias, None)
+                self._local_quarantine.pop(alias, None)
+            self._save_quarantine()
+            self._after_release()
+            logger.warning("quarantine: released %s for %s", ", ".join(aliases) or "the event",
+                           event)
+            return aliases
+        return None
+
+    def _after_release(self) -> None:
+        """Lift this bot's own quarantine freeze once the released view no longer has it."""
+        me = str(self.config.identity.alias or "").strip().lower()
+        if self._freeze_ref in ("quarantine", "honeytoken") and me not in self._quarantine_view():
+            self._set_frozen(False, None)
+            logger.info("quarantine: %s is released and unfrozen", me)
+
+    def _enforce_self_quarantine(self) -> None:
+        """A same-host sibling of a tripped bot freezes itself until released (#561)."""
+        me = str(self.config.identity.alias or "").strip().lower()
+        if not me:
+            return
+        record = self._quarantine_view().get(me)
+        # A bot that tripped its own decoy keeps its honeytoken ref (and its typed /resume);
+        # the self-freeze is for a same-host sibling that is in the view because of another
+        # bot's record (#561, from #571's review).
+        held = bool(record) and not record.get("self")
+        if held and not self._frozen:
+            logger.warning("quarantine: %s is a same-host sibling of a tripped bot; freezing",
+                           me)
+            self._set_frozen(True, "quarantine")
+        elif not held and self._freeze_ref == "quarantine":
+            self._set_frozen(False, None)
+            logger.info("quarantine: %s is no longer quarantined; unfrozen", me)
+
     def _quarantine_view(self) -> Dict[str, Dict[str, Any]]:
         """The active quarantine records: verified shared ones, the sticky ones (#570), and
         this bot's DM-local ones. A malformed record is ignored, never raised: any bot may
@@ -12041,17 +12226,22 @@ class AgentChannel:
             link = getattr(self, "state_link", None)
             shared = getattr(link, "quarantine", None) or {}
             for alias, record in shared.items():
+                if self._quarantine_released_event(record):
+                    continue
                 changed = self._remember_verified(alias, record) or changed
                 kept = self._sticky_quarantine.get(str(alias).lower())
-                if kept is not None:
+                if kept is not None and not self._quarantine_released_event(kept):
                     records[str(alias).lower()] = kept
         except Exception:                              # noqa: BLE001 - never stop routing
             logger.warning("quarantine: the shared view could not be read", exc_info=True)
         # A verified record stays until 1.4's release path, even if the store's copy is gone
         # (a delete) or was replaced by someone else's write (#570 review, item 2).
         for alias, record in self._sticky_quarantine.items():
-            records.setdefault(alias, record)
-        records.update(getattr(self, "_local_quarantine", None) or {})
+            if not self._quarantine_released_event(record):
+                records.setdefault(alias, record)
+        records.update({alias: record for alias, record
+                        in (getattr(self, "_local_quarantine", None) or {}).items()
+                        if not self._quarantine_released_event(record)})
         # 1.5: one evidence-bearing record covers every alias on that host, derived here
         # rather than written again. The desk is never quarantined by a record.
         desk_alias = self._desk_alias()
@@ -12077,17 +12267,25 @@ class AgentChannel:
                 if isinstance(record, dict):
                     target[str(alias).lower()] = dict(record)
         evidence = saved.get("evidence")
-        if not isinstance(evidence, list):
-            return
-        for entry in evidence:
-            if not isinstance(entry, (list, tuple)) or len(entry) != 3:
-                continue
-            chat, message, copy = entry
-            if not (self._valid_quarantine_id(chat)
-                    and self._valid_quarantine_id(message)):
-                continue
-            if isinstance(copy, dict):
-                self._inbound_evidence[(chat, message)] = dict(copy)
+        if isinstance(evidence, list):
+            for entry in evidence:
+                if not isinstance(entry, (list, tuple)) or len(entry) != 3:
+                    continue
+                chat, message, copy = entry
+                if not (self._valid_quarantine_id(chat)
+                        and self._valid_quarantine_id(message)):
+                    continue
+                if isinstance(copy, dict):
+                    self._inbound_evidence[(chat, message)] = dict(copy)
+        for event, card in (saved.get("cards") or {}).items():
+            if isinstance(event, str) and isinstance(card, dict):
+                self._quarantine_cards[event] = dict(card)
+        for event, at in (saved.get("released") or {}).items():
+            if isinstance(event, str):
+                try:
+                    self._quarantine_released[event] = float(at)
+                except (TypeError, ValueError):
+                    continue
 
     def _save_quarantine(self) -> None:
         save_state(self._quarantine_path, {
@@ -12095,6 +12293,8 @@ class AgentChannel:
             "sticky": self._sticky_quarantine,
             "evidence": [[chat, message, evidence]
                          for (chat, message), evidence in self._inbound_evidence.items()],
+            "cards": self._quarantine_cards,
+            "released": self._quarantine_released,
         }, "quarantine records")
         self._write_quarantine_gate()
 
@@ -12465,6 +12665,44 @@ class AgentChannel:
         logger.info("%s: /%s from the admin", self.config.identity.alias, command)
         speaks = mine if target else (self._answers_for_swarm() or self._direct_chat(event))
         return text if speaks else ""
+
+    _UNQUARANTINE_TEXT = re.compile(
+        r"^\s*(?:\[[^\]\n]{1,40}\]\s*)?/unquarantine(?:@[A-Za-z0-9_]+)?\s+"
+        r"(?P<code>\d{6})\b", re.IGNORECASE)
+
+    def _handle_unquarantine(self, event: ChannelEvent) -> Optional[str]:
+        """``/unquarantine[@bot] <code>``: the admin's code releases every alias of an event.
+
+        Every peer checks the admin's own account and the code, clears its own view and
+        records the event as released, so a replay of the same code is refused. Only the
+        addressed bot (or the coordinator for a bare command) answers.
+        """
+        parsed = parse_command(event.text or "")
+        if not parsed or parsed[0] != "unquarantine":
+            return None
+        _command, target = parsed
+        match = self._UNQUARANTINE_TEXT.match(event.text or "")
+        code = match.group("code") if match else ""
+        mine = str(self.config.identity.name or "").lstrip("@").lower()
+        my_alias = str(self.config.identity.alias or "").strip().lower()
+        if target:
+            named = target.lstrip("@").lower() in (mine, my_alias)
+        else:
+            named = (self.mentions_me(event.text or "") or self._direct_chat(event)
+                     or self._answers_for_swarm())
+        if not self._is_admin_event(event) or event.author_is_bot:
+            return "⛔ only the admin's own account can release a quarantine" if named else ""
+        if not code:
+            return ("⛔ /unquarantine needs the six-digit code from the release card"
+                    if named else "")
+        released = self._release_with_code(code)
+        if released is None:
+            return ("⛔ that code is not valid, has expired, or was already used"
+                    if named else "")
+        if not named:
+            return ""
+        return (f"▶ released {', '.join(released)}." if released
+                else "▶ released the quarantine.")
 
     def _handle_pause(self, event: ChannelEvent) -> Optional[str]:
         """``/pause`` and ``/resume`` from the admin. ``/pause@bot`` (or ``/pause @bot``)
