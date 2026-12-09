@@ -66,7 +66,8 @@ CLI_AUTH_ENV = (
 RUN_ENV = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
            "GH_TOKEN", "A2A_AGENT_ALIAS",
            # Set by the adapters themselves (environment()), for what a turn must not do.
-           "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "DSH_TELEMETRY_DISABLED",
+           "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+           "DSH_TELEMETRY_DISABLED",
            # dsh's copy of GH_TOKEN under a name its shell keeps (adapters/dsh.py).
            "SWARMLY_GH_AUTH")
 

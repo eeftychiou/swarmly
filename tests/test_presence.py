@@ -754,6 +754,14 @@ class TestSwarmUsageForTheCoordinator(unittest.TestCase):
         self.assertIn("Codex: 6 turns", note)
         self.assertIn("never search the disk", note)
 
+    def test_the_note_rides_only_on_a_message_about_usage(self):
+        channel = self.channel_with_codex_usage()
+        channel.is_coordinator = lambda now=None: True
+        self.assertEqual(channel._swarm_usage_note("@Claude_obot: QA pass on #573"), "")
+        for asked in ("what did the swarm spend today?", "token usage please", "cost report",
+                      "/usage"):
+            self.assertIn("Codex: 6 turns", channel._swarm_usage_note(asked), asked)
+
     def test_a_non_peer_is_left_out(self):
         channel = self.channel_with_codex_usage()
         channel.presence().note(pr.Pulse(alias="Claude_obot", at=NOW), seen_at=NOW)
