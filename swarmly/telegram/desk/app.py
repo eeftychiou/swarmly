@@ -41,7 +41,10 @@ class DeskApp:
     # -- construction ------------------------------------------------------------------
     def _build_bot(self) -> Any:
         from aiogram import Bot
-        return Bot(token=self.config.bot_token)
+        try:
+            return Bot(token=self.config.bot_token)
+        except Exception as exc:                      # aiogram's token-shape check
+            raise DeskError("desk.bot_token is not a Telegram bot token") from exc
 
     def _build_dispatcher(self) -> Any:
         from aiogram import Dispatcher
@@ -62,17 +65,24 @@ class DeskApp:
         await self.dispatcher.start_polling(self.bot)
 
     async def _connect(self) -> None:
-        """Clear a webhook left by another deployment, then confirm which bot this token is."""
-        delete = getattr(self.bot, "delete_webhook", None)
-        if delete is not None:
-            await delete(drop_pending_updates=False)
+        """Verify the token and the configured name *before* changing anything on Telegram.
+
+        A wrong token must not delete that bot's webhook: the identity check comes first, and
+        an empty desk.name is refused even though there is nothing to compare it with.
+        """
         self.me = await self.bot.get_me()
         configured = self.config.name.strip().lstrip("@").lower()
         actual = str(getattr(self.me, "username", "") or "").strip().lower()
-        if actual and configured and actual != configured:
+        if not configured:
+            raise DeskError("desk.name is empty, so the desk cannot verify which bot the "
+                            "token belongs to")
+        if actual and actual != configured:
             raise DeskError(f"the token belongs to @{actual}, but desk.name is "
                             f"{self.config.username!r}")
         logger.info("desk: connected as @%s (id %s)", actual or "?", getattr(self.me, "id", "?"))
+        delete = getattr(self.bot, "delete_webhook", None)
+        if delete is not None:
+            await delete(drop_pending_updates=False)
 
     async def stop(self) -> None:
         """Close the bot session; safe when nothing was started."""
@@ -83,20 +93,29 @@ class DeskApp:
 
     # -- updates -----------------------------------------------------------------------
     async def on_message(self, message: Any) -> None:
-        """Read one update. The desk answers nothing in 2.2; the store reader is 2.3."""
-        text = getattr(message, "text", None) or getattr(message, "caption", None) or ""
+        """Read one update. The desk answers nothing in 2.2; the store reader is 2.3.
+
+        Only the home channel counts, and only metadata is kept or logged: the desk sees the
+        admin's messages and every machine line, and message text has no place in its log.
+        """
         chat = getattr(message, "chat", None)
+        chat_id = getattr(chat, "id", None)
+        if self.config.home_channel_id is not None \
+                and chat_id != self.config.home_channel_id:
+            logger.debug("desk: ignoring update from chat %s (not the home channel)", chat_id)
+            return
+        text = getattr(message, "text", None) or getattr(message, "caption", None) or ""
         sender = getattr(message, "from_user", None)
         self.messages_seen += 1
         self.last_seen = {
-            "chat_id": getattr(chat, "id", None),
+            "chat_id": chat_id,
             "message_id": getattr(message, "message_id", None),
             "from_id": getattr(sender, "id", None),
-            "text": str(text)[:500],
+            "text_length": len(str(text)),
         }
-        logger.info("desk: update chat=%s message=%s from=%s: %s",
+        logger.info("desk: update chat=%s message=%s from=%s chars=%d",
                     self.last_seen["chat_id"], self.last_seen["message_id"],
-                    self.last_seen["from_id"], str(text)[:120])
+                    self.last_seen["from_id"], self.last_seen["text_length"])
 
 
 async def check_telegram(config: DeskConfig, problems: List[str], notes: List[str]) -> str:
@@ -111,7 +130,12 @@ async def check_telegram(config: DeskConfig, problems: List[str], notes: List[st
     from aiogram import Bot
     from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, \
         TelegramUnauthorizedError
-    bot = Bot(token=config.bot_token)
+    try:
+        bot = Bot(token=config.bot_token)
+    except Exception as exc:                      # aiogram's token-shape check
+        problems.append(f"desk.bot_token is not a Telegram bot token ({exc}): a token is "
+                        "'<digits>:<secret>' from @BotFather")
+        return "token invalid"
     try:
         try:
             me = await asyncio.wait_for(bot.get_me(), CHECK_TIMEOUT_SECONDS)

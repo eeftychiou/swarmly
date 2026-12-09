@@ -145,18 +145,27 @@ class DeskConfig:
         if not config_path.exists():
             raise ConfigError(f"config not found: {config_path}")
         text = config_path.read_text(encoding="utf-8")
-        try:
-            if config_path.suffix in (".yaml", ".yml"):
-                if not HAS_YAML:
-                    raise ConfigError("PyYAML is required to read desk.yaml "
-                                      "(pip install pyyaml)")
+        if config_path.suffix in (".yaml", ".yml"):
+            if not HAS_YAML:
+                raise ConfigError("PyYAML is required to read desk.yaml "
+                                  "(pip install pyyaml)")
+            try:
                 data = yaml.safe_load(text) or {}
-            else:
+            except yaml.YAMLError as exc:
+                # Never str(exc): PyYAML quotes the offending line, which may be the token.
+                # The parser's own problem and position are enough to find it.
+                problem = str(getattr(exc, "problem", "") or "invalid YAML")
+                mark = getattr(exc, "problem_mark", None)
+                where = (f" at line {mark.line + 1}, column {mark.column + 1}"
+                         if mark is not None else "")
+                raise ConfigError(f"could not read {config_path}: {problem}{where}") from None
+        else:
+            try:
                 data = json.loads(text)
-        except ConfigError:
-            raise
-        except Exception as exc:                       # json/yaml syntax: name the file
-            raise ConfigError(f"could not read {config_path}: {exc}") from exc
+            except json.JSONDecodeError as exc:
+                # Same rule as YAML: the line's content can be the token.
+                raise ConfigError(f"could not read {config_path}: {exc.msg} at line "
+                                  f"{exc.lineno}, column {exc.colno}") from None
         return cls.from_dict(data, source_path=config_path)
 
     # -- reading -----------------------------------------------------------------------

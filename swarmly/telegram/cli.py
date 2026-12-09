@@ -1323,6 +1323,13 @@ async def _desk_check(config: Any, live: bool = True) -> int:
 async def _desk_run(config: Any) -> int:
     """Start the desk: connect as its own bot and long-poll for updates (no model)."""
     from swarmly.telegram.desk.app import DeskApp, DeskError
+    problems = config.validate()
+    if problems:
+        # check reports them with detail; run must not start on a config check would refuse.
+        print("desk config error: the config is not usable", file=sys.stderr)
+        for problem in problems:
+            print(f"  ✗ {problem}", file=sys.stderr)
+        return 2
     app = DeskApp(config)
     logger = logging.getLogger("swarmly.telegram.cli")
     try:

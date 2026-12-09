@@ -153,6 +153,42 @@ class TestDeskCheck(unittest.TestCase):
         self.assertEqual(code, 1, err)
         self.assertIn("OtherBot", out + err)
 
+    def test_run_refuses_a_config_check_would_refuse(self):
+        with TemporaryDirectory() as tmp:
+            path = desk_yaml(tmp, GOOD.replace("  name: SwarmDeskBot\n", ""))
+            code, out, err = cli_run(["--log-dir", "off", "desk", "run",
+                                      "--config", str(path)])
+        self.assertEqual(code, 2)
+        self.assertIn("desk.name", err)
+
+    def test_check_reports_a_malformed_token_without_a_traceback(self):
+        text = GOOD.replace("123:token", "not-a-token")
+        with TemporaryDirectory() as tmp:
+            code, out, err = cli_run(["--log-dir", "off", "desk", "check",
+                                      "--config", str(desk_yaml(tmp, text))])
+        self.assertEqual(code, 1, err)
+        self.assertIn("not a Telegram bot token", out + err)
+        self.assertNotIn("Traceback", out + err)
+
+    def test_run_reports_a_malformed_token_without_a_traceback(self):
+        text = GOOD.replace("123:token", "not-a-token")
+        with TemporaryDirectory() as tmp:
+            code, out, err = cli_run(["--log-dir", "off", "desk", "run",
+                                      "--config", str(desk_yaml(tmp, text))])
+        self.assertEqual(code, 2, err)
+        self.assertIn("not a Telegram bot token", out + err)
+        self.assertNotIn("Traceback", out + err)
+
+    def test_a_yaml_error_does_not_print_the_token(self):
+        text = ('desk:\n  name: SwarmDeskBot\n'
+                '  bot_token: "123:SUPERSECRET\n  home_channel_id: -1\n')
+        with TemporaryDirectory() as tmp:
+            code, out, err = cli_run(["--log-dir", "off", "desk", "check",
+                                      "--config", str(desk_yaml(tmp, text)), "--offline"])
+        self.assertEqual(code, 2)
+        self.assertNotIn("SUPERSECRET", out + err)
+        self.assertIn("could not read", err)
+
     def test_the_desk_commands_parse(self):
         parser = cli.build_parser()
         args = parser.parse_args(["desk", "check"])
@@ -166,8 +202,9 @@ class TestDeskStart(unittest.TestCase):
     def _app(self, **kwargs):
         from swarmly.telegram.desk.app import DeskApp
         from swarmly.telegram.desk.config import DeskConfig
+        name = kwargs.pop("name", "SwarmDeskBot")
         return DeskApp(DeskConfig.from_dict({"desk": {
-            "name": "SwarmDeskBot", "bot_token": "1:x",
+            "name": name, "bot_token": "1:x",
             "home_channel_id": HOME, "admin_user_id": 42}}), **kwargs)
 
     def test_it_starts_with_a_fake_bot_and_reads_updates(self):
@@ -182,13 +219,40 @@ class TestDeskStart(unittest.TestCase):
         self.assertEqual(app.messages_seen, 1)
         self.assertEqual(app.last_seen["chat_id"], HOME)
         self.assertEqual(app.last_seen["message_id"], 7)
-        self.assertIn("STATUS PULSE", app.last_seen["text"])
+        self.assertEqual(app.last_seen["text_length"], len("[Codex] STATUS PULSE"))
+        self.assertNotIn("text", app.last_seen)              # metadata only: the desk sees DMs
+
+    def test_the_update_log_carries_no_message_text(self):
+        app = self._app(bot=FakeBot(), dispatcher=FakeDispatcher())
+        with self.assertLogs("swarmly.telegram.desk.app", level="INFO") as captured:
+            asyncio.run(app.on_message(SimpleNamespace(
+                message_id=9, chat=SimpleNamespace(id=HOME),
+                from_user=SimpleNamespace(id=5), text="SECRET admin words")))
+        logged = "\n".join(captured.output)
+        self.assertIn("chars=", logged)                     # the log did fire
+        self.assertNotIn("SECRET", logged)
+
+    def test_an_update_from_another_chat_is_ignored(self):
+        app = self._app(bot=FakeBot(), dispatcher=FakeDispatcher())
+        asyncio.run(app.on_message(SimpleNamespace(
+            message_id=8, chat=SimpleNamespace(id=-100999),
+            from_user=SimpleNamespace(id=5), text="elsewhere")))
+        self.assertEqual(app.messages_seen, 0)
+        self.assertIsNone(app.last_seen)
+
+    def test_an_empty_name_is_refused_before_the_webhook_is_touched(self):
+        from swarmly.telegram.desk.app import DeskError
+        app = self._app(bot=FakeBot("OtherBot"), dispatcher=FakeDispatcher(), name="")
+        with self.assertRaises(DeskError):
+            asyncio.run(app.start())
+        self.assertEqual(app.bot.deleted_webhooks, 0)
 
     def test_a_token_for_another_bot_stops_the_start(self):
         from swarmly.telegram.desk.app import DeskError
         app = self._app(bot=FakeBot(username="OtherBot"), dispatcher=FakeDispatcher())
         with self.assertRaises(DeskError):
             asyncio.run(app.start())
+        self.assertEqual(app.bot.deleted_webhooks, 0)        # identity first, then any change
 
     def test_stop_closes_the_bot_session(self):
         bot = FakeBot()
