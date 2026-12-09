@@ -12641,7 +12641,11 @@ class AgentChannel:
             return {"configured": False, "up": True, "silent_for": None, "since": None}
         table = self.presence()
         peer = table.peers.get(alias)
-        since = peer.last_seen if peer is not None else table.started_at
+        # Floor the stamp at this table's own start: a restored presence file carries the
+        # desk's *previous* run's last_seen, and a worker that restarts long after must not
+        # read that as hours of silence and start a false fallback on its first beat.
+        since = max(peer.last_seen if peer is not None else table.started_at,
+                    table.started_at)
         silent = max(0.0, moment - since)
         return {"configured": True, "up": silent < self.DESK_SILENT_SECONDS,
                 "silent_for": silent, "since": since}

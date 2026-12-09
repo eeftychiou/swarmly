@@ -81,6 +81,26 @@ class TestTheDeskPulse(unittest.TestCase):
         self.assertTrue(worker.desk_health(now=1000.0)["up"])
         self.assertFalse(worker.desk_health(now=1181.0)["up"])
 
+    def test_a_restored_presence_file_does_not_make_a_healthy_desk_look_down(self):
+        """A worker that restarts long after the desk last pulsed gets the fresh window."""
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "presence.json"
+            first = desk_worker()
+            first._presence_state_path = lambda: path
+            first.presence_clock = lambda: 1000.0
+            line = desk_pulse(1000.0)
+            envelope, _body = parse_message(line)
+            first._note_peer_liveness(envelope, desk_event(line))
+            self.assertTrue(path.exists())
+            second = desk_worker()
+            second._presence_state_path = lambda: path
+            second.presence_clock = lambda: 5000.0
+            second.presence()                    # restore: the desk's old last_seen comes back
+            self.assertTrue(second.desk_health(now=5000.0)["up"])
+            self.assertFalse(second.desk_health(now=5181.0)["up"])
+
     def test_the_pinned_card_says_the_desk_is_down(self):
         worker = desk_worker()
         worker.presence_clock = lambda: 1000.0
@@ -173,6 +193,7 @@ class TestThePageSaysTheDeskIsDown(unittest.TestCase):
         self.assertTrue('id="desk-down"' in page)
         self.assertTrue("Desk is down: read-only view" in page)
         self.assertTrue("desk && desk.configured && !desk.up" in page)
+        self.assertTrue("deskBanner(state.desk);" in page)   # the call, not only the function
 
     def test_the_hash_is_stripped_even_when_session_storage_is_blocked(self):
         js = webui.APP_JS
