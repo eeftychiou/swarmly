@@ -26,7 +26,7 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import MutableMapping, Optional
+from typing import Any, MutableMapping, Optional
 
 from swarmly import __version__
 from swarmly.logsetup import configure as configure_logging
@@ -79,6 +79,23 @@ def build_parser() -> argparse.ArgumentParser:
                                          "what the agent will do")
     check.add_argument("--offline", action="store_true",
                        help="skip the Telegram calls (token and group membership)")
+
+    desk = sub.add_parser("desk", help="run or check the standalone desk (dashboard v2 §3.3): "
+                                       "its own bot token, no agent and no model")
+    desk.add_argument("--config", dest="desk_config", default="desk.yaml",
+                      help="path to this desk's desk.yaml (default: ./desk.yaml)")
+    desk_sub = desk.add_subparsers(dest="desk_command", required=True)
+    desk_run = desk_sub.add_parser("run", help="connect as the desk bot and read updates; it "
+                                               "answers nothing and runs no model")
+    desk_run.add_argument("--config", dest="desk_config", default=argparse.SUPPRESS,
+                          help="path to this desk's desk.yaml (default: ./desk.yaml)")
+    desk_check = desk_sub.add_parser("check", help="validate desk.yaml, and ask Telegram about "
+                                                   "the token and the group")
+    desk_check.add_argument("--config", dest="desk_config", default=argparse.SUPPRESS,
+                            help="path to this desk's desk.yaml (default: ./desk.yaml)")
+    desk_check.add_argument("--offline", action="store_true",
+                            help="skip the Telegram calls (token and group membership)")
+
     sub.add_parser("whoami", help="verify the bot token with getMe")
     sub.add_parser("discover", help="list the chats this bot can see, to find the home channel id")
 
@@ -236,6 +253,8 @@ def build_parser() -> argparse.ArgumentParser:
     # keeps the top-level value when it is not repeated there.
     for name, command in sub.choices.items():
         if name != "github-poll":                 # an alias: the same parser as gh-poll
+            if name == "desk":
+                continue                          # desk.yaml: its own --config, below its name
             command.add_argument("--config", default=argparse.SUPPRESS,
                                  help="path to this agent's config.yaml (default: ./config.yaml)")
     return parser
@@ -1245,12 +1264,87 @@ def _init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _desk(args: argparse.Namespace) -> int:
+    """``swarmly-telegram desk run|check``: a stand-alone bot with no agent config (#577)."""
+    from swarmly.telegram.desk.config import DeskConfig
+    path = Path(args.desk_config).expanduser()
+    configure_logging(f"swarmly-telegram-desk-{args.desk_command}", verbose=args.verbose,
+                      directory=args.log_dir)
+    logger = logging.getLogger("swarmly.telegram.cli")
+    try:
+        config = DeskConfig.load(path)
+    except ConfigError as exc:
+        logger.error("desk config error in %s: %s", path, exc)
+        print(f"desk config error: {exc}", file=sys.stderr)
+        return 2
+    logger.info("swarmly-telegram desk %s (config %s, name %s)",
+                args.desk_command, path, config.username)
+    try:
+        if args.desk_command == "check":
+            return asyncio.run(_desk_check(config, live=not args.offline))
+        return asyncio.run(_desk_run(config))
+    except KeyboardInterrupt:
+        logger.info("desk stopped by keyboard interrupt")
+        print("\nstopped")
+        return 130
+
+
+async def _desk_check(config: Any, live: bool = True) -> int:
+    """Validate desk.yaml and, unless --offline, ask Telegram about the token and the group."""
+    problems = config.validate()
+    print(f"desk name       : {config.name}")
+    print(f"telegram name   : {config.username}")
+    print(f"home channel id : {config.home_channel_id}")
+    print(f"admin user id   : {config.admin_user_id}")
+    print(f"state dir       : {config.state_dir}")
+    print(f"token           : {'present' if config.token_is_present() else 'MISSING'}")
+    notes: list = []
+    if live:
+        from swarmly.telegram.desk.app import check_telegram
+        status = await check_telegram(config, problems, notes)
+        print(f"telegram        : {status}")
+    else:
+        print("telegram        : not asked (--offline)")
+    if problems:
+        print("\nPROBLEMS:")
+        for problem in problems:
+            print(f"  ✗ {problem}")
+    if notes:
+        print("\nNOTES:")
+        for note in notes:
+            print(f"  ! {note}")
+    if problems:
+        print("\nFAILED — fix the problems above.")
+        return 1
+    print("\nOK — desk config is usable.")
+    return 0
+
+
+async def _desk_run(config: Any) -> int:
+    """Start the desk: connect as its own bot and long-poll for updates (no model)."""
+    from swarmly.telegram.desk.app import DeskApp, DeskError
+    app = DeskApp(config)
+    logger = logging.getLogger("swarmly.telegram.cli")
+    try:
+        await app.start()
+    except DeskError as exc:
+        logger.error("desk cannot start: %s", exc)
+        print(f"desk: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        await app.stop()
+    return 0
+
+
 def main(argv: Optional[list] = None) -> int:
     from swarmly.winconsole import hide_child_consoles
     hide_child_consoles()             # pythonw on Windows: no console window per child process
     args = build_parser().parse_args(argv)
     if args.command == "init":
         return _init(args)
+    if args.command == "desk":
+        # desk.yaml is not a worker config: load it before AgentConfig below would refuse it.
+        return _desk(args)
     configure_logging(f"swarmly-telegram-{args.command}", verbose=args.verbose,
                       directory=args.log_dir)
     try:
