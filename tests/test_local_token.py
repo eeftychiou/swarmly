@@ -235,13 +235,14 @@ class TestTheOwnerOnlyAcl(unittest.TestCase):
     def test_windows_resets_existing_aces_then_grants_only_the_owner(self):
         from swarmly.telegram import localtoken
         done = SimpleNamespace(returncode=0, stdout="", stderr="")
+        path = Path("C:/state/dashboard.token")
         with mock.patch.dict(os.environ, {"USERNAME": "DeskUser"}, clear=False):
             with mock.patch("swarmly.telegram.localtoken.subprocess.run",
                             return_value=done) as run:
-                localtoken._private(Path("C:/state/dashboard.token"), windows=True)
+                localtoken._private(path, windows=True)
         calls = [call.args[0] for call in run.call_args_list]
         self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[0][:2], ["icacls", "C:/state/dashboard.token"])
+        self.assertEqual(calls[0][:2], ["icacls", str(path)])   # Windows-native separators
         self.assertEqual(calls[0][2:], ["/reset"])        # a pre-existing explicit ACE goes
         self.assertIn("/inheritance:r", calls[1])         # the folder's inherited one too
         self.assertIn("/grant:r", calls[1])
@@ -278,10 +279,11 @@ class TestTheOwnerOnlyAcl(unittest.TestCase):
             added = subprocess.run(["icacls", str(path), "/grant", "*S-1-1-0:(R)"],
                                    capture_output=True, text=True)
             self.assertEqual(added.returncode, 0, added.stderr or added.stdout)
-            self.assertIn("S-1-1-0", self.sddl(path))   # positive control: Everyone is there
+            # SDDL prints Everyone as its well-known alias ``WD`` (S-1-1-0), not the SID.
+            self.assertIn("WD", self.sddl(path))        # positive control: Everyone is there
             localtoken._private(path)
             after = self.sddl(path)
-            self.assertNotIn("S-1-1-0", after)          # the explicit foreign ACE is gone
+            self.assertNotIn("WD", after)               # the explicit foreign ACE is gone
             self.assertEqual(after.count("(A;"), 1)     # exactly one allow ACE: the owner
 
     @staticmethod
@@ -300,6 +302,7 @@ class TestTheOwnerOnlyAcl(unittest.TestCase):
                     localtoken._private(Path("C:/state/dashboard.token"), windows=True)
         run.assert_not_called()               # refused, not "grant to some other account"
 
+    @unittest.skipIf(os.name == "nt", "POSIX modes; Windows reports synthetic 0666 bits")
     def test_posix_still_tightens_when_asked_explicitly(self):
         from swarmly.telegram import localtoken
         with TemporaryDirectory() as tmp:
