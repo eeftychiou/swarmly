@@ -20,6 +20,9 @@ desk:
   home_channel_id: -1001234567890   # the group, id or a t.me/c/... link
   admin_user_id: 1234567890         # the human the desk acts for
   # state_dir: ~/.swarmly           # optional: the desk's ledger and the local token
+  # github:                         # optional: the account the workers poll with
+  #   login: efty-swarm-bot         # project.add refuses a repo it cannot read (§5.4)
+  #   token_env: GH_TOKEN
 ```
 
 A `.env` beside the file is read too, so `bot_token_env` can name a variable kept there. When
@@ -110,6 +113,34 @@ swarmly-telegram desk token --rotate   # prints the path, never the token
 ```
 
 `desk token` alone reports the path and whether a token is present.
+
+### Project actions from the page
+
+The project cards carry the 4.2/4.4 actions: **add**, **assign**, **unassign**, **order**, and
+#607's **pause**, **resume** and **archive**. They POST to `/api/action` behind the same
+admin login as the bot controls:
+
+```jsonc
+{"action": "project.add", "value": "owner/repo or https://github.com/o/r [key]"}
+{"action": "project.assign", "target": "app", "value": "Codex developer,qa-tester"}
+{"action": "project.unassign", "target": "app", "value": "Codex"}
+{"action": "project.order", "target": "app", "value": "Claudebot Codex Reasonix"}
+{"action": "project.pause", "target": "app"}
+{"action": "project.resume", "target": "app"}
+{"action": "project.archive", "target": "app"}
+```
+
+The desk writes `project/<key>` itself through the same compare-and-set the workers use, under
+the command's rules: a key derived from the repo unless given, no duplicate key or repo, exactly
+one coordinator, the role table, and every member once in the order. Pause/resume/archive write
+the record's `state` (`paused`/`active`/`archived`) with `enabled` beside it, exactly as
+`/project pause|resume|archive` (#607); `resume` is also the way back from archive, so the page
+needs no separate `restore`. With `desk.github` set, `add` also makes the command's reachability
+probe first (§5.4): a repo the named account cannot read is refused, with the account named in
+the message. Without that block the desk cannot check, exactly like a worker with no `github`
+section. This is the desk's one allowed store write: its reader is otherwise read-only
+(`StateLink.admin_write` refuses any key outside one `project/<key>` segment), and the write is
+opened only for the length of one admin press.
 
 ## 5. Desk health and the read-only fallback
 

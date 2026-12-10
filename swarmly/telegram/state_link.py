@@ -17,6 +17,7 @@ at all keeps the gitbus paths, which is what ``state.backend: off`` means.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import logging
 import time
@@ -82,10 +83,29 @@ class ChannelIO(TelegramIO):
     def __init__(self, channel: "AgentChannel", *, read_only: bool = False) -> None:
         self.channel = channel
         self.read_only = read_only
+        #: >0 only inside :meth:`writable` -- the desk's one admin-action write (4.6).
+        self._writer = 0
+        self._write_gate = asyncio.Lock()
 
     def _write_guard(self) -> None:
-        if self.read_only:
+        if self.read_only and not self._writer:
             raise ReadOnlyStoreError("this reader is read-only: the desk never writes the store")
+
+    @contextlib.asynccontextmanager
+    async def writable(self):
+        """Open the write guard for one admin action (4.6), then close it again.
+
+        Only :meth:`StateLink.admin_write` uses this, and only for ``project/`` keys. The
+        gate serialises those writes, so a first action cannot still be inside it while a
+        second one starts, and nothing else the desk does -- its beat, its reads -- can ride
+        the window.
+        """
+        async with self._write_gate:
+            self._writer += 1
+            try:
+                yield
+            finally:
+                self._writer -= 1
 
     async def _place(self) -> Any:
         chat = int(self.channel.config.identity.home_channel_id or 0)
@@ -327,6 +347,31 @@ class StateLink:
             logger.warning("state: could not read the quarantine history", exc_info=True)
             return []
         return history
+
+    async def admin_write(self, key: str, value: Optional[Dict[str, Any]]) -> Any:
+        """The desk's one write path (§10, 4.6): a project record, nothing else.
+
+        The desk is a read-only reader by design (2.3). An admin's project action needs the
+        store written, so this narrow door exists: ``project/<key>`` with one non-empty key
+        segment only -- never another prefix and never a second path segment -- one write at
+        a time, through the same CAS the workers use. Every other write still raises
+        :class:`ReadOnlyStoreError`.
+        """
+        store = self.store
+        if store is None or not getattr(store, "ready", False):
+            raise ReadOnlyStoreError("the store is not ready")
+        text = str(key or "")
+        segment = text[len("project/"):] if text.startswith("project/") else ""
+        if not segment or "/" in segment:
+            raise ReadOnlyStoreError(f"the desk may only write a project record, not {key}")
+        if not self.read_only:
+            return await store.write(key, value)
+        io = getattr(store, "io", None)
+        writable = getattr(io, "writable", None)
+        if callable(writable):
+            async with writable():
+                return await store.write(key, value)
+        return await store.write(key, value)     # an injected IO with no read-only guard
 
     async def write_quarantine(self, alias: str, record: Dict[str, Any]) -> bool:
         """Write ``quarantine/<alias>``. False when the store is off or the write lost."""

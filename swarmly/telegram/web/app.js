@@ -202,7 +202,7 @@ function topicCard(topic) {
 
 // One project: its header (name, state, counts) and its topics inside. Active and paused
 // projects start open, archived ones closed; the reader's choice is remembered per project.
-function projectGroup(project) {
+function projectGroup(project, pageState) {
   const key = project.key || "?";
   const state = project.state || "active";
   const box = el("details", "project-group");
@@ -223,6 +223,10 @@ function projectGroup(project) {
   const body = el("div", "project-topics");
   topics.forEach((topic) => body.append(topicCard(topic)));
   if (!topics.length) body.append(el("p", "note", "no open topics in this project"));
+  // 4.6: the project's own actions, from the desk's controls (assign/unassign/order; the
+  // read-only worker page has none, so this draws nothing there).
+  const actions = controlsFor(pageState, "project", key);
+  if (actions.childNodes.length) body.append(actions);
   box.append(body);
   return box;
 }
@@ -937,7 +941,11 @@ function render(state) {
         ? "nothing matches these filters (" + hidden + " hidden)"
         : "no open topics yet"));
     }
-    projects.forEach((project) => cards.append(projectGroup(project)));
+    // 4.6: adding a project is drawn once, above the groups; its key is the repo unless
+    // the admin types one after the URL.
+    const add = controlsFor(state, "projects", "");
+    if (add.childNodes.length) cards.append(add);
+    projects.forEach((project) => cards.append(projectGroup(project, state)));
     if (unassigned.length) cards.append(unassignedGroup(unassigned));
   } else if (!(state.registry.topics || []).length) {
     const hidden = (state.registry.hidden || 0);

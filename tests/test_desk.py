@@ -131,6 +131,23 @@ class TestDeskYaml(unittest.TestCase):
         self.assertEqual(config.state_topic_id, 1234)
         self.assertEqual(config.validate(), [])
 
+    def test_the_github_identity_is_optional(self):
+        from swarmly.telegram.desk.config import DeskConfig
+        with TemporaryDirectory() as tmp:
+            plain = DeskConfig.load(desk_yaml(tmp))
+            config = DeskConfig.load(desk_yaml(tmp, GOOD + (
+                "  github:\n    login: efty-swarm-bot\n    token_env: SWARM_GH\n")))
+        self.assertIsNone(plain.github)
+        self.assertEqual(config.github.login, "efty-swarm-bot")
+        self.assertEqual(config.github.token_env, "SWARM_GH")
+        self.assertEqual(config.validate(), [])
+
+    def test_a_typo_in_the_github_block_is_named(self):
+        from swarmly.telegram.desk.config import DeskConfig
+        with TemporaryDirectory() as tmp:
+            config = DeskConfig.load(desk_yaml(tmp, GOOD + "  github:\n    loging: x\n"))
+        self.assertIn("desk.github.loging: unknown key", "\n".join(config.validate()))
+
     def test_a_typo_is_named_with_the_closest_key(self):
         from swarmly.telegram.desk.config import DeskConfig
         with TemporaryDirectory() as tmp:
