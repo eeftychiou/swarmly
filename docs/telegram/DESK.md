@@ -111,6 +111,25 @@ swarmly-telegram desk token --rotate   # prints the path, never the token
 
 `desk token` alone reports the path and whether a token is present.
 
+### Project actions from the page
+
+The project cards carry the 4.2/4.4 actions: **add**, **assign**, **unassign** and **order**
+(pause/resume/archive follow the 4.3 slice). They POST to `/api/action` behind the same
+admin login as the bot controls:
+
+```jsonc
+{"action": "project.add", "value": "owner/repo or https://github.com/o/r [key]"}
+{"action": "project.assign", "target": "app", "value": "Codex developer,qa-tester"}
+{"action": "project.unassign", "target": "app", "value": "Codex"}
+{"action": "project.order", "target": "app", "value": "Claudebot Codex Reasonix"}
+```
+
+The desk writes `project/<key>` itself through the same compare-and-set the workers use, under
+the command's rules: a key derived from the repo unless given, no duplicate key or repo, exactly
+one coordinator, the role table, and every member once in the order. This is the desk's one
+allowed store write: its reader is otherwise read-only (`StateLink.admin_write` refuses any key
+outside `project/`), and the write is opened only for the length of one admin press.
+
 ## 5. Desk health and the read-only fallback
 
 The desk posts its own pulse every minute (a `STATUS intent=PULSE` line from the desk bot, in the

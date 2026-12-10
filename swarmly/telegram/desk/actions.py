@@ -23,19 +23,47 @@ desk runs no agent, so there is no "self" to configure.
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import re
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from swarmly.state import keys as K
+from swarmly.state.records import now_iso
 from swarmly.telegram import authority
 from swarmly.telegram import control as control_mod
 from swarmly.telegram import control_press as press_mod
+from swarmly.telegram import role_rules
 from swarmly.telegram.authority import Principal, PrincipalKind
+from swarmly.telegram.projects import (project_key_for, project_members,
+                                       read_store_projects, repo_owner_name)
 from swarmly.telegram.snapshot import Snapshot
+
+logger = logging.getLogger("swarmly.telegram.desk.actions")
 
 #: What the page is told when a control needs the admin's own Telegram account (§4.4).
 RELEASE_IN_TELEGRAM = "Release in Telegram"
 #: The parallel-turn choices the desk can offer a bot whose beat did not name them.
 PARALLEL_CHOICES: Tuple[str, ...] = tuple(str(n) for n in range(1, 9))
+
+#: 4.6: the project actions the desk performs itself. They are **store writes**, not CONTROL
+#: notes (§10): the desk carries the admin's project records, and no worker has to be awake.
+PROJECT_ACTIONS: Tuple[str, ...] = (
+    "project.add", "project.assign", "project.unassign", "project.order")
+PROJECT_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+#: What the page draws for a project: one typed field per action, pressed with the key as
+#: its target. The add row is drawn once in the Projects panel, the rest on each card.
+PROJECT_ROWS: Tuple[Tuple[str, str, str, str, str], ...] = (
+    ("project.add", "Add project", "projects", "owner/repo or URL [key]",
+     "Adds the project to the store; the key comes from the repo unless given."),
+    ("project.assign", "Assign", "project", "bot role[,role]",
+     "Writes the member's roles; one coordinator and the role table apply."),
+    ("project.unassign", "Unassign", "project", "bot",
+     "Removes the member; the checkout stays on disk."),
+    ("project.order", "Set order", "project", "bot bot ...",
+     "Succession order: name every member once."),
+)
 
 
 def _pairs(values: Sequence[str]) -> List[List[str]]:
@@ -53,6 +81,9 @@ class DeskActions:
         self.send_note = send_note
         self.clock = clock
         self.admin_id = int(getattr(config, "admin_user_id", 0) or 0)
+        # 4.6: two add presses must not both pass the repo-duplicate check before either
+        # writes; the store's CAS is per key, so the desk serialises its own project writes.
+        self._project_lock = asyncio.Lock()
         self.available = self.available_actions()
         self.policy = press_mod.PressPolicy(
             admin_id=self.admin_id, clock=clock, available=self.available,
@@ -143,7 +174,192 @@ class DeskActions:
                 from swarmly.telegram.roles import known_roles
                 row["then"] = _pairs(list(known_roles()))
             rows.append(row)
+        for action, label, where, typed, note in PROJECT_ROWS:
+            rows.append({"action": action, "label": label, "confirm": False, "report": False,
+                         "note": note, "typed": typed, "where": where, "self_only": False,
+                         "choices": []})
         return {"ready": True, "self": "", "controls": rows}
+
+    # -- project actions (4.6, #610) ------------------------------------------------------
+    async def _project_action(self, action: str, target: str, value: str) -> Dict[str, Any]:
+        """One project press: validate it like the command, then write ``project/<key>``."""
+        link = getattr(self.state, "link", None)
+        store = getattr(link, "store", None)
+        if link is None or store is None or not getattr(store, "ready", False):
+            return self._answer("the desk's store is not readable just now",
+                                refused="not_ready", action=action, target=target)
+        try:
+            text, ok, result_target = await self._run_project_action(action, target, value)
+        except Exception:                          # noqa: BLE001 - a page, not a traceback
+            logger.warning("desk: %s failed", action, exc_info=True)
+            return self._answer("the project action failed; the log has the reason",
+                                refused="failed", action=action, target=target)
+        return self._answer(text, action=action, target=result_target or target, ok=ok,
+                            refused="" if ok else press_mod.ACTION_REFUSED)
+
+    async def _run_project_action(self, action: str, target: str,
+                                  value: str) -> Tuple[str, bool, str]:
+        if action == "project.add":
+            return await self._project_add(value)
+        key = str(target or "").strip()
+        if not PROJECT_KEY_RE.fullmatch(key):
+            return f"Unknown project '{key}'.", False, key
+        if action == "project.assign":
+            return await self._project_assign(key, value)
+        if action == "project.unassign":
+            return await self._project_unassign(key, value)
+        return await self._project_order(key, value)
+
+    def _stamped(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        payload["updated_by"] = str(getattr(self.config, "name", "") or "desk")
+        payload["updated_at"] = now_iso()
+        return payload
+
+    async def _project_write(self, key: str, build: Any) -> Tuple[str, bool, str]:
+        """CAS one project record like the command does, through the desk's admin door."""
+        link = self.state.link
+        for _ in range(3):
+            await link.store.refresh()
+            current = link.store.read(K.project(key))
+            ok, payload, message = build(current)
+            if not ok:
+                return message, False, key
+            result = await link.admin_write(K.project(key), payload)
+            if result.applied:
+                return message, True, key
+        return f"Project '{key}' changed under the press; try again.", False, key
+
+    @staticmethod
+    def _coordinator_reason(members: Mapping[str, Any], key: str, alias: str,
+                            action: str) -> str:
+        """The same exactly-one-coordinator invariant the command enforces (#608)."""
+        holders = [name for name, spec in members.items()
+                   if any(str(role).strip().lower() == "coordinator"
+                          for role in (spec or {}).get("roles", []))]
+        if len(holders) > 1:
+            return (f"Cannot assign coordinator to {alias}: {holders[0]} already holds it "
+                    f"in '{key}'.")
+        if not holders:
+            if action == "unassign":
+                return f"Cannot unassign {alias}: it is the only coordinator of '{key}'."
+            return (f"Cannot assign {alias} to '{key}': the project would have no "
+                    f"coordinator.")
+        return ""
+
+    async def _project_add(self, value: str) -> Tuple[str, bool, str]:
+        tokens = value.split()
+        if not tokens or len(tokens) > 2:
+            return "Usage: add <owner/repo or GitHub URL> [key]", False, ""
+        repo = repo_owner_name(tokens[0])
+        if repo is None:
+            return (f"Invalid repo {tokens[0]!r}: expected a GitHub URL or 'owner/name'.",
+                    False, "")
+        key = tokens[1] if len(tokens) == 2 else project_key_for(repo)
+        if not PROJECT_KEY_RE.fullmatch(key):
+            return (f"Invalid project key {key!r}: use letters, digits, '.', '-' or '_'.",
+                    False, key)
+
+        def build(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            if current is not None:
+                return False, None, f"Project '{key}' already exists; pass a different key."
+            for other_key, record in read_store_projects(self.state.link.store).items():
+                if other_key != key and str(record.get("repo") or "").strip().lower() \
+                        == repo.lower():
+                    return False, None, (f"Repository {repo} is already project "
+                                         f"'{other_key}'.")
+            payload = self._stamped({
+                "repo": repo, "topics": [], "state": "active", "enabled": True,
+                "members": {}, "worktrees": False, "reply_chars": None})
+            return True, payload, f"Project '{key}' added (repo={repo}, state=active)."
+
+        async with self._project_lock:
+            return await self._project_write(key, build)
+
+    async def _project_assign(self, key: str, value: str) -> Tuple[str, bool, str]:
+        tokens = value.split()
+        if len(tokens) < 2:
+            return "Usage: assign <bot> <role>[,<role>...]", False, key
+        bot = tokens[0].lstrip("@").strip()
+        try:
+            roles = role_rules.normalize_roles(tokens[1:])
+        except role_rules.UnknownRole as exc:
+            return (f"Unknown role '{exc}'. Roles: {', '.join(role_rules.ROLES)}.",
+                    False, key)
+        if not roles:
+            return "Usage: assign <bot> <role>[,<role>...]", False, key
+        reason = role_rules.check_roles(roles)
+        if reason:
+            return f"Cannot assign {bot} to '{key}': {reason}.", False, key
+
+        def build(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            if current is None:
+                return False, None, f"Unknown project '{key}'."
+            members = project_members(current)
+            alias = next((name for name in members if name.lower() == bot.lower()), bot)
+            ordered = dict(members)
+            ordered[alias] = {"roles": list(roles)}
+            refusal = self._coordinator_reason(ordered, key, alias, "assign")
+            if refusal:
+                return False, None, refusal
+            payload = self._stamped({**current, "members": ordered})
+            return True, payload, f"Assigned {alias} to '{key}' as {', '.join(roles)}."
+
+        return await self._project_write(key, build)
+
+    async def _project_unassign(self, key: str, value: str) -> Tuple[str, bool, str]:
+        tokens = value.split()
+        if len(tokens) != 1:
+            return "Usage: unassign <bot>", False, key
+        bot = tokens[0].lstrip("@").strip()
+
+        def build(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            if current is None:
+                return False, None, f"Unknown project '{key}'."
+            members = project_members(current)
+            alias = next((name for name in members if name.lower() == bot.lower()), None)
+            if alias is None:
+                return False, None, f"Cannot unassign {bot}: not a member of '{key}'."
+            ordered = dict(members)
+            del ordered[alias]
+            refusal = self._coordinator_reason(ordered, key, alias, "unassign")
+            if refusal:
+                return False, None, refusal
+            payload = self._stamped({**current, "members": ordered})
+            return True, payload, f"Unassigned {alias} from '{key}'."
+
+        return await self._project_write(key, build)
+
+    async def _project_order(self, key: str, value: str) -> Tuple[str, bool, str]:
+        names = value.split()
+        if not names:
+            return "Usage: order <bot> <bot> ...", False, key
+
+        def build(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            if current is None:
+                return False, None, f"Unknown project '{key}'."
+            members = project_members(current)
+            if not members:
+                return False, None, f"Cannot set the order: '{key}' has no members."
+            wanted: List[str] = []
+            for raw in names:
+                name = raw.lstrip("@").strip()
+                match = next((member for member in members
+                              if member.lower() == name.lower()), None)
+                if match is None:
+                    return False, None, (f"Cannot set the order: {name} is not a member "
+                                         f"of '{key}'.")
+                if match in wanted:
+                    return False, None, f"Cannot set the order: {match} appears twice."
+                wanted.append(match)
+            missing = [member for member in members if member not in wanted]
+            if missing:
+                return False, None, ("Cannot set the order: missing "
+                                     + ", ".join(missing) + ".")
+            ordered = {member: members[member] for member in wanted}
+            payload = self._stamped({**current, "members": ordered})
+            return True, payload, f"Order for '{key}': " + " \u2192 ".join(ordered) + "."
+
+        return await self._project_write(key, build)
 
     # -- one press ----------------------------------------------------------------------
     @staticmethod
@@ -186,6 +402,9 @@ class DeskActions:
         if any(ch.isspace() for ch in code):
             return self._answer("that confirmation expired or was already used",
                                 refused=press_mod.EXPIRED, action=action)
+        if action in PROJECT_ACTIONS:
+            # 4.6: a project action is the desk's own store write, not a CONTROL note.
+            return await self._project_action(action, target, value)
         if action and authority.tier_of(action) is authority.Tier.RELEASE:
             # §4.4: a security release is the admin's own account and a fresh code, never a
             # page press. The desk must not even put it on the wire.
