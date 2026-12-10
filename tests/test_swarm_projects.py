@@ -668,16 +668,19 @@ class TestDisabledProjectEffects(unittest.TestCase):
 
             async def go():
                 await ch.state_link.store.start()
-                await ch.handle_event(event(
-                    "/project add active org/active here",
-                    author_id=ADMIN_ID, username="admin", is_bot=False,
-                    thread_id=10, message_id=1,
-                ))
-                await ch.handle_event(event(
-                    "/project add pausedorg org/disabled",
-                    author_id=ADMIN_ID, username="admin", is_bot=False,
-                    thread_id=11, message_id=2,
-                ))
+                # 4.2: a swarm with a GitHub account probes the repo on add; this test's
+                # repos are fixtures, so the probe is answered without the network.
+                with mock.patch("swarmly.telegram.channel.repo_readable", return_value=None):
+                    await ch.handle_event(event(
+                        "/project add active org/active here",
+                        author_id=ADMIN_ID, username="admin", is_bot=False,
+                        thread_id=10, message_id=1,
+                    ))
+                    await ch.handle_event(event(
+                        "/project add pausedorg org/disabled",
+                        author_id=ADMIN_ID, username="admin", is_bot=False,
+                        thread_id=11, message_id=2,
+                    ))
                 await ch.handle_event(event(
                     "/project disable pausedorg",
                     author_id=ADMIN_ID, username="admin", is_bot=False,

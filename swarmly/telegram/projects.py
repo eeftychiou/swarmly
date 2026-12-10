@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import logging
+import re
 import subprocess
 import sys
 import threading
@@ -20,6 +21,70 @@ logger = logging.getLogger("swarmly.telegram.projects")
 
 #: Where per-topic working copies live, under the checkout they are made from.
 WORKTREES_DIRNAME = ".swarmly-worktrees"
+
+
+#: The add command's short form and the two GitHub spellings it accepts (#606).
+_REPO_TEXT = re.compile(r"^[\w.-]+/[\w.-]+$")
+_GITHUB_URL = re.compile(r"^(?:https?://)?(?:www\.)?github\.com/(.+)$", re.I)
+_GITHUB_SSH = re.compile(r"^(?:ssh://)?git@github\.com[:/](.+)$", re.I)
+
+
+def repo_owner_name(value: Any) -> Optional[str]:
+    """``owner/name`` from a shape ``/project add`` accepts, else ``None`` (#606).
+
+    Accepts ``https://github.com/o/r`` (with ``.git``, a trailing slash, a query), the SSH
+    form ``git@github.com:o/r.git`` (and ``ssh://``), and the short ``o/r``. A URL for another
+    host is refused rather than guessed: the key and the checkout are for GitHub projects.
+    """
+    text = str(value or "").strip().strip("<>")
+    if not text:
+        return None
+    from_url = False
+    found = _GITHUB_SSH.match(text)
+    if found:
+        text, from_url = found.group(1), True
+    else:
+        found = _GITHUB_URL.match(text)
+        if found:
+            text, from_url = found.group(1), True
+        elif "://" in text or "@" in text or ":" in text:
+            return None
+    if from_url:
+        text = text.split("?", 1)[0].split("#", 1)[0]   # ?tab=readme, #readme
+    text = text.rstrip("/")
+    if text.lower().endswith(".git"):
+        text = text[:-4]
+    parts = [part for part in text.split("/") if part]
+    if len(parts) != 2:
+        return None
+    repo = f"{parts[0]}/{parts[1]}"
+    return repo if _REPO_TEXT.fullmatch(repo) else None
+
+
+def project_key_for(repo: str) -> str:
+    """A project key from the repo name: lower-case ``[a-z0-9-]``, never empty (#606)."""
+    name = str(repo or "").strip().rstrip("/").split("/")[-1]
+    key = re.sub(r"[^a-z0-9-]+", "-", name.lower()).strip("-")
+    key = re.sub(r"-{2,}", "-", key)
+    return key or "project"
+
+
+def repo_readable(repo: str, *, token_env: str = "GH_TOKEN",
+                  login: str = "") -> Optional[str]:
+    """``None`` when the swarm's GitHub token can read *repo*, else a one-line reason (#606).
+
+    A 404 is what an admin sees most (a private repo the bot was never added to), so the
+    reason names the account whose token answered: the fix is one invite, not a guess.
+    """
+    from swarmly.github.client import GitHubClient
+    ok, why = GitHubClient(token_env=token_env or "GH_TOKEN").repo_readable(repo)
+    if ok:
+        return None
+    who = f"the GitHub token for @{login}" if login else "the swarm's GitHub token"
+    if why == "not-found":
+        return (f"GitHub answers 404 for {repo}: {who} cannot read it. Add that account "
+                f"to the repo, or check the URL.")
+    return f"GitHub could not check {repo}: {why}"
 
 
 def topic_worktree_path(base_cwd: Union[str, Path], name: str) -> Path:

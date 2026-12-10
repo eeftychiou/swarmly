@@ -92,9 +92,12 @@ from swarmly.telegram.projects import (
     format_store_topics,
     merge_projects,
     parse_store_topics,
+    project_key_for,
     project_members,
     project_to_record,
     read_store_projects,
+    repo_owner_name,
+    repo_readable,
     topic_worktree_path,
 )
 from swarmly.telegram.quota import describe_until, quota_resets_at, ttl_for
@@ -14370,7 +14373,7 @@ class AgentChannel:
             # An ``@bot`` there is the command's argument, not a peer the message addresses:
             # keep it (the same rule as ``/owed close @X``). Other actions read as before.
             args = command_args(event.text or "", keep_handles=True)
-        usage = ("Usage: /project list | /project add <key> <owner/repo> [here] | "
+        usage = ("Usage: /project list | /project add <github-url|owner/repo> [key] [here] | "
                  "/project bind <key> | /project unbind <key> | /project disable <key> | "
                  "/project enable <key> | /project assign <key> <bot> <role>[,<role>...] | "
                  "/project unassign <key> <bot> | /project order <key> <bot> <bot> ... | "
@@ -14409,7 +14412,6 @@ class AgentChannel:
         from swarmly.state import keys as K
         from swarmly.state.records import now_iso
         _KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
-        _REPO_RE = re.compile(r"^[\w.-]+/[\w.-]+$")
         home = self.config.identity.home_channel_id
 
         def _topic_entry_for_event() -> Union[int, str]:
@@ -14450,16 +14452,56 @@ class AgentChannel:
             return False, f"State store conflict for project '{pkey}'; try again."
 
         if action == "add":
-            if len(args) not in (3, 4) or (len(args) == 4 and args[3].lower() != "here"):
-                return "Usage: /project add <key> <owner/repo> [here]"
-            pkey, repo = args[1].strip(), args[2].strip()
+            tokens = list(args[1:])
+            if not tokens or len(tokens) > 3:
+                return "Usage: /project add <github-url|owner/repo> [key] [here]"
+            repo = repo_owner_name(tokens[0])
+            explicit_key = ""
+            rest = tokens[1:]
+            if repo is None:
+                if len(tokens) < 2:
+                    return (f"Invalid repo {tokens[0]!r}: expected a GitHub URL or "
+                            f"'owner/name'.")
+                # The earlier ``<key> <owner/repo> [here]`` form stays readable.
+                explicit_key, rest = tokens[0], tokens[1:]
+                repo = repo_owner_name(rest[0])
+                if repo is None:
+                    return (f"Invalid repo {rest[0]!r}: expected a GitHub URL or "
+                            f"'owner/name'.")
+                rest = rest[1:]
+                if not _KEY_RE.fullmatch(explicit_key):
+                    return (f"Invalid project key {explicit_key!r}: use letters, digits, "
+                            f"'.', '-' or '_'.")
+            bind_here = bool(rest) and rest[-1].lower() == "here"
+            if bind_here:
+                rest = rest[:-1]
+            if len(rest) > 1:
+                return "Usage: /project add <github-url|owner/repo> [key] [here]"
+            if rest:
+                explicit_key = rest[0].strip()
+            pkey = explicit_key or project_key_for(repo)
             if not _KEY_RE.fullmatch(pkey):
-                return f"Invalid project key {pkey!r}: use letters, digits, '.', '-' or '_'."
-            if not _REPO_RE.fullmatch(repo):
-                return f"Invalid repo {repo!r}: expected 'owner/name'."
-            bind_here = len(args) == 4
+                return (f"Invalid project key {pkey!r}: use letters, digits, '.', '-' "
+                        f"or '_'.")
             if bind_here and event.thread_id is None:
-                return "Usage: /project add <key> <owner/repo> [here] ('here' must be run inside a topic)."
+                return ("Usage: /project add <github-url|owner/repo> [key] [here] "
+                        "('here' must be run inside a topic).")
+            existing = self.effective_projects()
+            same_key = next((key for key in existing if key.lower() == pkey.lower()), None)
+            if same_key is not None:
+                return f"Project '{same_key}' already exists; pass a different key."
+            for other_key, other in existing.items():
+                if str(getattr(other, "repo", "") or "").strip().lower() == repo.lower():
+                    return f"Repository {repo} is already project '{other_key}'."
+            if getattr(self.config, "github", None) and self.config.github.login:
+                # §5.4: the account that will poll and clone the repo must be able to read it.
+                # A 15 s gh call; off the loop so a slow GitHub does not hold the transport.
+                problem = await asyncio.to_thread(
+                    repo_readable, repo,
+                    token_env=self.config.github.token_env,
+                    login=self.config.github.login)
+                if problem:
+                    return problem
             topics_list = [_topic_entry_for_event()] if bind_here else []
 
             def build_add(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:

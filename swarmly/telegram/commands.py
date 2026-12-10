@@ -56,8 +56,8 @@ MENU_COMMANDS: Tuple[Tuple[str, str], ...] = (
     ("release", "Admin: release a held swarm"),
     ("cli", "Admin: run a native CLI command, no tokens"),
     ("topic", "Admin: these issues or PRs live in this topic"),
-    ("project", "Admin: list, add, bind, enable/disable, assign roles, order, or import "
-                "projects"),
+    ("project", "Admin: list, add from a URL, bind, enable/disable, assign roles, order, "
+                "or import projects"),
     ("approve", "Admin: approve or revoke a PR head touching protected files"),
     ("cleanup", "Admin: tidy finished topics"),
     ("admit", "Admin: admit a bot to the swarm"),
@@ -101,6 +101,9 @@ _COMMAND_REPLY = re.compile(r"^(?:@\w+[\s:,]*)*(?:\[[^\]\n]{1,40}\]\s*)?"
                             r"|Unassigned [^\n]{1,80} from '[A-Za-z0-9_.-]+'"
                             r"|Order for '[A-Za-z0-9_.-]+': "
                             r"|Cannot (?:assign|unassign|set the order) "
+                            r"|Repository \S+ is already project "
+                            r"|GitHub (?:answers 404 for|could not check) "
+                            r"|Invalid repo "
                             r"|Imported \d+ project"
                             r"|All \d+ config\.yaml project"
                             r"|Usage: /project "
