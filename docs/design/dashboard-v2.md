@@ -100,11 +100,16 @@ depends on which bot happens to serve, because Telegram signs `initData` with on
 - **Health:** the desk posts its own pulse; workers show "desk: down since …" on the pinned card
   when it stops, so the admin learns it from Telegram.
 
-**Fallback (B, reduced):** when no desk pulse has been seen for 3 minutes, the named coordinator,
-or failing that any worker on a host with `web.enabled`, serves the same page **read-only**
-on `web.port`. It never accepts writes, so it needs none of the "any peer may command" trust that
-made #555 risky. The page shows a banner: "Desk is down: read-only view from <bot>". When the
-desk returns, the fallback releases the port.
+**Fallback (B, reduced):** when no desk pulse has been seen for 3 minutes, the **lease holder**
+(the named coordinator, or the acting holder) serves the same page **read-only** on `web.port`;
+no other worker binds it. This is the 2.6 decision on #592: the original "or failing that any
+worker" was narrowed because the port, the tunnel and the pinned link follow the lease — the
+holder is the one deterministic server, and the port hand-over already assumes it (the old
+holder releases on the first beat that sees itself replaced, the new one binds). Any-worker
+would race several snapshots for one port and leave two release paths. The fallback never
+accepts writes, so it needs none of the "any peer may command" trust that made #555 risky, and
+it needs no local token (§9). The page shows a banner: "Desk is down: read-only view from
+<bot>". When the desk returns, the fallback releases the port.
 
 Why not B alone: it keeps the Mini App tied to whichever bot serves, and it needs every peer to be
 trusted to command every other peer, which D2 rules out. Why not E: a second place holding the
@@ -544,7 +549,7 @@ Destructive actions use the existing two-tap confirm.
 
 ## 9. Desktop access without Telegram
 
-**Per-host local token, loopback only**, served by the desk (and accepted read-only by the fallback):
+**Per-host local token, loopback only**, served by the desk:
 
 - The desk **must** run as its own OS user. `~/.swarmly/dashboard.token` (32 random bytes,
   URL-safe), created on first start with mode `0600`. `swarmly-telegram desk url` prints `http://127.0.0.1:8787/#t=<token>`.
@@ -558,8 +563,16 @@ Destructive actions use the existing two-tap confirm.
 - A token request is the admin for tiers 0 to 2 and for project, account and price actions. Never
   tier 3.
 - CSRF: writes need the `Authorization` header and a loopback or absent `Origin`. No cookies.
-- `desk token --rotate` replaces it; the desk re-reads on change. `web.local_token: false` keeps
-  loopback read-only.
+- `desk token --rotate` replaces it; the desk re-reads on change.
+
+**The fallback does not require the token (2.6 decision, #592).** The worker-served read-only
+fallback (§3.3) answers on the loopback **without** `dashboard.token`: it has no write path
+(a POST to `/api/action`, `/state.json` or `/memory` is 405), carries no controls and no memory
+view, and a worker must not read the desk user's credential — copying it to every worker
+would widen the one secret §9 keeps on the desk's own user. The fallback ignores any
+`Authorization` header rather than verifying what it cannot hold. If reads must be gated, the
+desk must be up; the fallback's residual is an anonymous, redacted, read-only page on the
+loopback.
 
 ---
 
@@ -661,7 +674,7 @@ bot on that host (quarantine_host on), a card still appears, and the admin's cod
 | 2.3 | **Desk reads the store and pulses** (state_link read-only, rebuild from pin; pulses from Telegram or refs). | `desk/state.py`, `state_link.py` (read-only flag) | M | With recorded updates, the desk's view equals a worker's. |
 | 2.4 | **Desk serves the page read-only**, Mini App `initData` with its own token. | `desk/app.py`, `webui.py` | S | Page renders from the desk with every worker stopped. |
 | 2.5 | **Local token.** | new `swarmly/telegram/localtoken.py`, `desk/app.py`, `cli.py` (`desk url`, `desk token --rotate`) | M | Tests from §9: loopback peer + Host → admin; rewritten Host → refused; cross-origin → refused; rotation. |
-| 2.6 | **Desk health and worker fallback.** Desk pulse; workers note "desk down"; read-only fallback serving with banner; port released when the desk returns. Reuses #555's serving code, without its write changes. | `channel.py`, `webui.py` | M | Tests: desk silent 3 min → fallback serves read-only; desk back → fallback stops; fallback refuses every POST. |
+| 2.6 | **Desk health and worker fallback.** Desk pulse; workers note "desk down"; read-only fallback served by the lease holder only (no local token — #592), with banner; port released when the desk returns. Reuses #555's serving code, without its write changes. | `channel.py`, `webui.py` | M | Tests: desk silent 3 min → fallback serves read-only; desk back → fallback stops; fallback refuses every POST; a non-holder never binds. |
 | 2.7 | **Service install.** `desk install` for Windows (scheduled task) and systemd. | `desk/install.py`, docs | S | Generates the unit/task; documented. |
 
 **Gate:** with every worker stopped, the page opens from the Mini App and from `127.0.0.1` on the

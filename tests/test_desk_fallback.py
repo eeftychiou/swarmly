@@ -14,6 +14,7 @@ import urllib.error
 import urllib.request
 from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 from swarmly.telegram import webui
 from swarmly.telegram.presence import Pulse
@@ -161,6 +162,49 @@ class TestTheReadOnlyFallback(unittest.TestCase):
         finally:
             worker._web_server.stop()
             worker._web_server = None
+
+    def test_the_fallback_needs_no_token_and_never_reads_one(self):
+        """#592 decision: the worker fallback is anonymous, read-only and tokenless.
+
+        ``dashboard.token`` is the desk user's credential; a worker must not read it. The
+        fallback has no write path, so there is no authority for a token to grant.
+        """
+        worker = self.worker()
+        worker.presence()                        # the table starts now, as a fresh boot does
+        worker.presence_clock = lambda: 1181.0
+        with mock.patch("swarmly.telegram.localtoken.read_token") as read:
+            worker._sync_web_dashboard(now=1181.0)
+            try:
+                server = worker._web_server
+                self.assertIsNone(server.action)      # no write path at all
+                self.assertIsNone(server.memory)      # a bot's notes are not on a fallback
+                self.assertEqual(server.public_host, "")
+                payload = read_state(server)          # no Authorization header is sent
+                self.assertTrue(payload["desk"]["configured"])
+                self.assertFalse(payload["desk"]["up"])
+            finally:
+                worker._web_server.stop()
+                worker._web_server = None
+        read.assert_not_called()
+
+    def test_a_non_holder_never_serves_the_fallback(self):
+        """#592 decision: one port per host, and it follows the lease — holder only."""
+        worker = desk_worker()
+        worker.presence_clock = lambda: 1000.0
+        worker.presence()                        # the table starts at 1000, a fresh boot
+        worker.presence_clock = lambda: 1181.0
+        worker.is_coordinator = lambda now=None: False
+        started: list = []
+        original = webui.DashboardServer.start
+        webui.DashboardServer.start = lambda server: started.append(server.requested_port) \
+            or "http://127.0.0.1:1/"
+        try:
+            said = worker._sync_web_dashboard(now=1181.0)
+        finally:
+            webui.DashboardServer.start = original
+        self.assertIn("not the lease holder", said)
+        self.assertEqual(started, [])
+        self.assertIsNone(getattr(worker, "_web_server", None))
 
     def test_the_desk_coming_back_stops_the_fallback_and_frees_the_port(self):
         worker = self.worker()
