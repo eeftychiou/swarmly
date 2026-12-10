@@ -128,17 +128,30 @@ def _private(path: Path, *, windows: Optional[bool] = None) -> None:
 def _private_windows(path: Path) -> None:
     """Give *path* an owner-only ACL with ``icacls``, or refuse it (#589).
 
-    ``icacls`` ships with Windows, so this needs no extra dependency. ``/inheritance:r``
-    drops every ACE the folder granted — that is the leak when ``state_dir`` is shared —
-    and ``/grant:r <user>:(F)`` leaves exactly one: this user's. A refusal is an error, never
-    a token others may read; the desk then says why instead of serving it.
+    ``icacls`` ships with Windows, so this needs no extra dependency. Two steps, because
+    each clears a different leak:
+
+    1. ``/reset`` discards every **explicit** ACE already on the file — an earlier build, a
+       copy, or an admin may have granted another account; ``/inheritance:r`` alone keeps
+       those, which is the review finding on #612.
+    2. ``/inheritance:r /grant:r <user>:(F)`` then drops what the folder grants (the leak
+       when ``state_dir`` is shared) and leaves exactly one ACE: this user's.
+
+    A refusal is an error, never a token others may read; the desk then says why instead of
+    serving it.
     """
     user = str(os.environ.get("USERNAME") or "").strip()
     if not user:
         raise TokenError(f"{path} cannot be restricted to its owner: USERNAME is not set")
+    _icacls(path, "/reset")
+    _icacls(path, "/inheritance:r", "/grant:r", f"{user}:(F)")
+
+
+def _icacls(path: Path, *args: str) -> None:
+    """Run one ``icacls`` change on *path*, or refuse the token with the tool's own words."""
     try:
         done = subprocess.run(
-            ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:(F)"],
+            ["icacls", str(path), *args],
             capture_output=True, text=True, errors="replace")
     except OSError as exc:
         raise TokenError(f"{path} cannot be restricted to its owner: {exc}") from exc

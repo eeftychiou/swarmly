@@ -99,8 +99,9 @@ swarmly-telegram desk url
 ```
 
 The token lives in `<state_dir>/dashboard.token` (32 bytes; mode 0600 on POSIX, an owner-only
-ACL on Windows — `icacls` removes the folder's inherited grants, and a token whose ACL cannot be
-restricted is refused rather than served) and is accepted only from a loopback peer whose `Host`
+ACL on Windows — `icacls` resets any pre-existing grants, removes the folder's inherited ones
+and leaves only the owner's, and a token whose ACL cannot be restricted is refused rather than
+served) and is accepted only from a loopback peer whose `Host`
 is a loopback name, sent as `Authorization: Bearer`; a write also needs a loopback or absent
 `Origin`. Rotate it while the desk runs (it re-reads the file):
 
