@@ -394,11 +394,13 @@ class TestBatchedEscalationsOneWakePerItemDisabledProjects(unittest.TestCase):
         wakes = wk.plan([old_head, new_head], now=3000.0, repo_of=lambda _r: SHOWCASE)
         self.assertEqual([w.row for w in wakes], [new_head.id])
 
-    def test_disabled_and_removed_project_rows_close_as_project_disabled(self):
+    def test_paused_archived_and_removed_rows_close_with_their_reason(self):
         channel, store = make_owed_channel(
             projects={
                 "swarmly": {"repo": REPO, "cwd": ".", "topics": [5122]},
                 "showcase": {"repo": SHOWCASE, "cwd": ".", "topics": [], "enabled": False},
+                "oldarch": {"repo": "org/oldarch", "cwd": ".", "topics": [],
+                            "state": "archived"},
             },
         )
         self.addCleanup(channel._test_temps[0].cleanup)
@@ -407,6 +409,12 @@ class TestBatchedEscalationsOneWakePerItemDisabledProjects(unittest.TestCase):
             kind="merge", item="#10", head="9027efb", debtor="Hermes",
             owes="a merge of #10", observed="ready",
             opened_by=f"WAIT line in tg-1 repo={SHOWCASE}",
+            created_at=NOW - 100, updated_at=NOW - 100,
+        )
+        archived_row = ow.Row(
+            kind="merge", item="#20", head="2223334", debtor="Hermes",
+            owes="a merge of #20", observed="ready",
+            opened_by="WAIT line in tg-1 repo=org/oldarch",
             created_at=NOW - 100, updated_at=NOW - 100,
         )
         removed_row = ow.Row(
@@ -422,12 +430,14 @@ class TestBatchedEscalationsOneWakePerItemDisabledProjects(unittest.TestCase):
             opened_by=f"WAIT line in tg-1 repo={REPO}",
             created_at=NOW - 100, updated_at=NOW - 100,
         )
-        store.save_all([disabled_row, removed_row, active_row])
+        store.save_all([disabled_row, archived_row, removed_row, active_row])
 
         channel.owed_wake_tick(now=NOW)
         by_item = {r.item: r for r in store.load()}
         self.assertFalse(by_item["#10"].is_open)
-        self.assertEqual(by_item["#10"].closed_by, "project disabled")
+        self.assertEqual(by_item["#10"].closed_by, "project paused")
+        self.assertFalse(by_item["#20"].is_open)
+        self.assertEqual(by_item["#20"].closed_by, "project archived")
         self.assertFalse(by_item["#25"].is_open)
         self.assertEqual(by_item["#25"].closed_by, "project disabled")
         self.assertTrue(by_item["#30"].is_open)

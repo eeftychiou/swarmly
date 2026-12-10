@@ -51,6 +51,41 @@ class TestTheRecordShape(unittest.TestCase):
         self.assertEqual(again.get("members"), MEMBERS)
 
 
+class TestConfigOnlyProjects(unittest.TestCase):
+    """Carried from the #613 QA: config-only state, not just store records."""
+
+    def test_config_only_state_is_parsed_and_merged(self):
+        for state, enabled in (("active", True), ("paused", False), ("archived", False)):
+            with self.subTest(state=state):
+                config = make_config(projects={"app": {"repo": "org/app", "state": state}})
+                self.assertEqual(config.projects["app"].state, state)
+                project = merge_projects(config, {})["app"]
+                self.assertEqual(project.state, state)
+                self.assertEqual(project.enabled, enabled)
+
+    def test_a_bad_config_state_is_a_config_error(self):
+        from swarmly.telegram.config import ConfigError
+        with self.assertRaises(ConfigError):
+            make_config(projects={"app": {"repo": "org/app", "state": "retired"}})
+
+
+class TestMembersOrder(unittest.TestCase):
+    """The member order is the coordinator succession (§6.3), so it must survive."""
+
+    def test_member_order_is_kept_through_merge_and_record(self):
+        members = {"Claudebot": {"roles": ["coordinator"]},
+                   "Hydrogen": {"roles": ["architect"]},
+                   "Codex": {"roles": ["developer"]}}
+        config = store_config(app={"repo": "org/app", "members": members})
+        self.assertEqual(list(config.projects["app"].members), list(members))
+        record = project_to_record(config.projects["app"], updated_by="Desk",
+                                   updated_at=NOW)
+        merged = merge_projects(config, {"app": record})["app"]
+        self.assertEqual(list(merged.members), list(members))
+        again = project_to_record(merged, updated_by="Desk", updated_at=NOW)
+        self.assertEqual(list(again["members"]), list(members))
+
+
 class TestStateWinsOverEnabled(unittest.TestCase):
     def test_state_wins_over_a_disagreeing_enabled(self):
         config = store_config(app={"repo": "org/app"})
