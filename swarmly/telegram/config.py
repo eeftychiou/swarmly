@@ -1149,6 +1149,18 @@ def checkout_repo(path: Optional[str]) -> str:
     return ""
 
 
+def _inside_git_work_tree(path: Path) -> bool:
+    """Whether *path* is a git work tree, or lies inside one (a ``.git`` entry above it)."""
+    current = path.expanduser()
+    while True:
+        if (current / ".git").exists():
+            return True
+        parent = current.parent
+        if parent == current:               # the filesystem root: nothing above it
+            return False
+        current = parent
+
+
 def project_cwd_for(config: Any, key: str, repo: str) -> str:
     """Where this bot keeps project *key* when config.yaml names no ``projects.<key>.cwd``.
 
@@ -1166,7 +1178,11 @@ def project_cwd_for(config: Any, key: str, repo: str) -> str:
     if not root and adapter_cwd and not sandboxed:
         # A container mounts only its configured roots, so a sandboxed bot never gets the
         # parent folder (it holds the other bots' checkouts): it needs workspace.root.
-        root = str(Path(adapter_cwd).expanduser().parent)
+        candidate = Path(adapter_cwd).expanduser().parent
+        # §5.3: the fallback must never resolve inside a git work tree -- a topic worktree
+        # or a sub-folder of a checkout does not stand in for a workspace root.
+        if not _inside_git_work_tree(candidate):
+            root = str(candidate)
     return default_project_cwd(root, key, alias)
 
 
