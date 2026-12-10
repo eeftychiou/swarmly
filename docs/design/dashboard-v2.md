@@ -591,7 +591,8 @@ Project, account and price actions are swarm-wide store writes executed by the d
 admin (the #551 owner rule). Per-bot actions go out as the desk's CONTROL notes under §4.2. Since
 4.6 the project half is implemented: the desk writes only `project/<key>` records, through the
 same CAS the workers use (`StateLink.admin_write`), while its reader stays read-only for every
-other key.
+other key. `add` keeps the §5.4 reachability check when `desk.github` names the workers' account;
+without that block the desk cannot probe, as a worker without a `github` section cannot.
 
 ---
 

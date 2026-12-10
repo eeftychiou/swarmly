@@ -37,7 +37,8 @@ from swarmly.telegram import control_press as press_mod
 from swarmly.telegram import role_rules
 from swarmly.telegram.authority import Principal, PrincipalKind
 from swarmly.telegram.projects import (project_key_for, project_members,
-                                       read_store_projects, repo_owner_name)
+                                       read_store_projects, repo_owner_name,
+                                       repo_readable)
 from swarmly.telegram.snapshot import Snapshot
 
 logger = logging.getLogger("swarmly.telegram.desk.actions")
@@ -246,6 +247,17 @@ class DeskActions:
                     f"coordinator.")
         return ""
 
+    def _duplicate_project(self, key: str, repo: str,
+                           current: Optional[Dict[str, Any]]) -> str:
+        """The command's duplicate rule: one record per key, one per repo (#606)."""
+        if current is not None:
+            return f"Project '{key}' already exists; pass a different key."
+        for other_key, record in read_store_projects(self.state.link.store).items():
+            if other_key != key and str(record.get("repo") or "").strip().lower() \
+                    == repo.lower():
+                return f"Repository {repo} is already project '{other_key}'."
+        return ""
+
     async def _project_add(self, value: str) -> Tuple[str, bool, str]:
         tokens = value.split()
         if not tokens or len(tokens) > 2:
@@ -260,18 +272,28 @@ class DeskActions:
                     False, key)
 
         def build(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
-            if current is not None:
-                return False, None, f"Project '{key}' already exists; pass a different key."
-            for other_key, record in read_store_projects(self.state.link.store).items():
-                if other_key != key and str(record.get("repo") or "").strip().lower() \
-                        == repo.lower():
-                    return False, None, (f"Repository {repo} is already project "
-                                         f"'{other_key}'.")
+            duplicate = self._duplicate_project(key, repo, current)
+            if duplicate:
+                return False, None, duplicate
             payload = self._stamped({
                 "repo": repo, "topics": [], "state": "active", "enabled": True,
                 "members": {}, "worktrees": False, "reply_chars": None})
             return True, payload, f"Project '{key}' added (repo={repo}, state=active)."
 
+        # §5.4 parity with ``/project add``: check duplicates and readability first, then
+        # re-check the duplicate under the lock inside the CAS (the store CAS is per key,
+        # so two adds of one repo under different keys need this lock).
+        await self.state.link.store.refresh()
+        duplicate = self._duplicate_project(
+            key, repo, self.state.link.store.read(K.project(key)))
+        if duplicate:
+            return duplicate, False, key
+        github = getattr(self.config, "github", None)
+        if github is not None and getattr(github, "login", ""):
+            problem = await asyncio.to_thread(
+                repo_readable, repo, token_env=github.token_env, login=github.login)
+            if problem:
+                return problem, False, key
         async with self._project_lock:
             return await self._project_write(key, build)
 

@@ -352,14 +352,17 @@ class StateLink:
         """The desk's one write path (§10, 4.6): a project record, nothing else.
 
         The desk is a read-only reader by design (2.3). An admin's project action needs the
-        store written, so this narrow door exists: ``project/`` keys only, one write at a
-        time, through the same CAS the workers use. Every other write still raises
+        store written, so this narrow door exists: ``project/<key>`` with one non-empty key
+        segment only -- never another prefix and never a second path segment -- one write at
+        a time, through the same CAS the workers use. Every other write still raises
         :class:`ReadOnlyStoreError`.
         """
         store = self.store
         if store is None or not getattr(store, "ready", False):
             raise ReadOnlyStoreError("the store is not ready")
-        if not str(key or "").startswith("project/"):
+        text = str(key or "")
+        segment = text[len("project/"):] if text.startswith("project/") else ""
+        if not segment or "/" in segment:
             raise ReadOnlyStoreError(f"the desk may only write a project record, not {key}")
         if not self.read_only:
             return await store.write(key, value)

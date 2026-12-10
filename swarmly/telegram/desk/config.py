@@ -12,6 +12,9 @@ The desk is not a worker: it runs no agent and no model, so it does not read the
       state_topic_id: 1234          # optional: the Swarm pulse topic the store is pinned in
       web_port: 8787                # optional: the loopback port the page is served on
       public_host: desk.example.ts.net  # optional: the name the Mini App is opened under
+      github:                       # optional: the account the workers poll with
+        login: efty-swarm-bot       # add refuses a repo this account cannot read (§5.4)
+        token_env: GH_TOKEN
 
 ``bot_token_env`` names an environment variable (a ``.env`` beside the file is read too); with
 neither, ``A2A_DESK_BOT_TOKEN`` is tried. Nothing here is a secret beyond the token, which is
@@ -39,7 +42,7 @@ except ImportError:                        # pragma: no cover - the telegram ext
 
 #: The keys ``desk.yaml`` reads. Anything else is a typo until this list grows.
 KNOWN_KEYS = ("name", "bot_token", "bot_token_env", "home_channel_id", "admin_user_id",
-              "state_dir", "state_topic_id", "web_port", "public_host")
+              "state_dir", "state_topic_id", "web_port", "public_host", "github")
 
 #: A private group's message link, ``https://t.me/c/<id>/<topic>/<message>``.
 _CHAT_LINK = re.compile(r"(?:https?://)?t\.me/c/(\d+)(?:/\d+)*/?")
@@ -88,7 +91,29 @@ def _unknown_keys(data: Dict[str, Any], desk: Dict[str, Any]) -> List[str]:
         close = difflib.get_close_matches(name, KNOWN_KEYS, n=1)
         hint = f" (did you mean desk.{close[0]}?)" if close else ""
         found.append(f"desk.{name}: unknown key, ignored{hint}")
+    github = desk.get("github")
+    if isinstance(github, dict):
+        for key in github:
+            name = str(key)
+            if name in ("login", "token_env"):
+                continue
+            close = difflib.get_close_matches(name, ("login", "token_env"), n=1)
+            hint = f" (did you mean desk.github.{close[0]}?)" if close else ""
+            found.append(f"desk.github.{name}: unknown key, ignored{hint}")
     return found
+
+
+@dataclass
+class DeskGitHub:
+    """The GitHub identity the workers poll with (design §5.4), for add's reachability check.
+
+    The desk runs no poller, but a project it adds is polled by a worker; so the account that
+    will read the repo is named here, and ``project.add`` refuses one it cannot. Without this
+    block the desk cannot check -- the same as a worker without a ``github`` section.
+    """
+
+    login: str = ""
+    token_env: str = "GH_TOKEN"
 
 
 @dataclass
@@ -108,6 +133,8 @@ class DeskConfig:
     #: The name the Mini App is opened under (Tailscale Funnel). Empty: a loopback page only,
     #: which needs no ``initData``; with a name, every state read needs the desk's own login.
     public_host: str = ""
+    #: The account the workers poll with (optional): ``project.add`` checks readability.
+    github: Optional[DeskGitHub] = None
     source_path: Optional[Path] = None
     #: Keys in the raw file that nothing reads (reported by ``check``, never fatal).
     unknown_keys: List[str] = field(default_factory=list, repr=False, compare=False)
@@ -140,6 +167,15 @@ class DeskConfig:
         state = raw.get("state_dir")
         state_dir = Path(str(state)).expanduser() if state else default_state_dir()
 
+        github_raw = raw.get("github")
+        github: Optional[DeskGitHub] = None
+        if isinstance(github_raw, dict):
+            github = DeskGitHub(
+                login=str(github_raw.get("login") or "").strip(),
+                token_env=str(github_raw.get("token_env") or "GH_TOKEN").strip() or "GH_TOKEN")
+        elif github_raw is not None:
+            raise ConfigError("'desk.github' must be a mapping (login, token_env)")
+
         port_raw = raw.get("web_port")
         web_port = 8787 if port_raw is None or str(port_raw).strip() == "" else \
             _as_int("web_port", port_raw)
@@ -152,6 +188,7 @@ class DeskConfig:
             state_topic_id=_as_int("state_topic_id", raw.get("state_topic_id")),
             web_port=int(web_port if web_port is not None else 8787),
             public_host=str(raw.get("public_host") or "").strip().lower(),
+            github=github,
             source_path=source_path,
             unknown_keys=_unknown_keys(data, raw),
         )
@@ -214,5 +251,8 @@ class DeskConfig:
         if "://" in self.public_host or "/" in self.public_host:
             problems.append("desk.public_host must be a host name, not a URL "
                             "(e.g. desk.example.ts.net)")
+        if self.github is not None and not self.github.login:
+            problems.append("desk.github.login is required when desk.github is set — "
+                            "the GitHub account the workers poll with")
         problems.extend(self.unknown_keys)
         return problems

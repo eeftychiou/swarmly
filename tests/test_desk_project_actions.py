@@ -11,6 +11,7 @@ from __future__ import annotations
 import unittest
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest import mock
 
 from swarmly.state import keys as K
 from swarmly.telegram import webui
@@ -137,6 +138,15 @@ class TestTheWriteDoorIsNarrow(DeskProjectCase):
         with self.assertRaises(ReadOnlyStoreError):
             run(self.state.link.admin_write(K.quarantine("Codex"), {"reason": "x"}))
 
+    def test_admin_write_refuses_a_key_that_is_not_one_project_segment(self):
+        # The door's own invariant, whatever the caller already checks (review, #618).
+        for bad in (K.project(""), "project/a/b", "project/../Codex"):
+            with self.assertRaises(ReadOnlyStoreError, msg=bad):
+                run(self.state.link.admin_write(bad, {"x": 1}))
+        written = run(self.state.link.admin_write(K.project("app"), {"repo": "org/app"}))
+        self.assertTrue(written.applied, written)
+        self.assertEqual(self.record("app").get("repo"), "org/app")
+
     def test_the_read_only_guard_opens_only_inside_writable(self):
         io = ChannelIO(SimpleNamespace(), read_only=True)
         with self.assertRaises(ReadOnlyStoreError):
@@ -162,6 +172,54 @@ class TestTheWriteDoorIsNarrow(DeskProjectCase):
         # The page draws them where the thing they change is.
         self.assertIn('controlsFor(pageState, "project"', webui.APP_JS)
         self.assertIn('controlsFor(state, "projects"', webui.APP_JS)
+
+
+class TestAddChecksTheRepoLikeTheCommand(DeskProjectCase):
+    """§5.4 parity: with a ``desk.github`` identity, add refuses a repo it cannot read."""
+
+    def setUp(self):
+        super().setUp()
+        self.actions = DeskActions(
+            desk_config(self.tmp.name, github={"login": "swarm-bot"}),
+            state=self.state)
+        self.seen = []
+        self.problem = None
+
+        def probe(repo, *, token_env="GH_TOKEN", login=""):
+            self.seen.append((repo, token_env, login))
+            return self.problem
+
+        patcher = mock.patch("swarmly.telegram.desk.actions.repo_readable",
+                             side_effect=probe)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_a_repo_the_account_cannot_read_is_refused_and_not_written(self):
+        self.problem = ("GitHub answers 404 for org/private: the GitHub token for "
+                        "@swarm-bot cannot read it.")
+        answer = self.act(action="project.add", value="https://github.com/org/private")
+        self.assertFalse(answer["ok"], answer)
+        self.assertIn("404", answer["text"])
+        self.assertIsNone(self.record("private"))
+        self.assertEqual(self.seen, [("org/private", "GH_TOKEN", "swarm-bot")])
+
+    def test_a_readable_repo_is_added(self):
+        answer = self.act(action="project.add", value="org/app")
+        self.assertTrue(answer["ok"], answer)
+        self.assertEqual(self.seen, [("org/app", "GH_TOKEN", "swarm-bot")])
+
+    def test_a_token_env_is_honoured(self):
+        self.actions = DeskActions(
+            desk_config(self.tmp.name,
+                        github={"login": "swarm-bot", "token_env": "SWARM_GH"}),
+            state=self.state)
+        self.assertTrue(self.act(action="project.add", value="org/app")["ok"])
+        self.assertEqual(self.seen, [("org/app", "SWARM_GH", "swarm-bot")])
+
+    def test_no_github_identity_means_no_probe(self):
+        self.actions = DeskActions(desk_config(self.tmp.name), state=self.state)
+        self.assertTrue(self.act(action="project.add", value="org/app")["ok"])
+        self.assertEqual(self.seen, [])
 
 
 class TestThePageGate(DeskPageCase):
