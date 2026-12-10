@@ -7,6 +7,7 @@ account that needs access; tests are red first.
 
 from __future__ import annotations
 
+import asyncio
 import tempfile
 import unittest
 from pathlib import Path
@@ -189,6 +190,27 @@ class TestAddingFromAUrl(AddCase):
         self.assertIn("404", reply)
         self.assertIn("@swarm-bot", reply)
         self.assertIsNone(self.record("private"))
+
+    def test_concurrent_adds_of_one_repo_leave_exactly_one_project(self):
+        """#616 QA: two adds of the same repo under different keys must not both land."""
+        async def go():
+            return await asyncio.gather(
+                self.channel._handle_project(event(
+                    "/project add org/race one", author_id=ADMIN_ID, username="admin",
+                    is_bot=False, thread_id=50, message_id=101)),
+                self.channel._handle_project(event(
+                    "/project add org/race two", author_id=ADMIN_ID, username="admin",
+                    is_bot=False, thread_id=50, message_id=102)),
+            )
+
+        with mock.patch("swarmly.telegram.channel.repo_readable", return_value=None):
+            first, second = run(go())
+        self.assertEqual(sum("added" in (reply or "") for reply in (first, second)), 1,
+                         (first, second))
+        self.assertEqual(sum("already project" in (reply or "") for reply in (first, second)),
+                         1, (first, second))
+        found = [key for key in ("one", "two") if self.record(key) is not None]
+        self.assertEqual(len(found), 1, found)
 
     def test_a_non_admin_cannot_add(self):
         reply = self.add("owner/webapp", member=9876543210)

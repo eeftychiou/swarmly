@@ -810,6 +810,9 @@ class AgentChannel:
         # forum topic gets its own lock (one turn per topic, in order) and _turn_slots caps
         # how many topics run at once.
         self._turn_lock = asyncio.Lock()
+        # Project adds are rare and admin-only; this keeps two add tasks from both passing
+        # the repo-duplicate check before either writes (QA on #616).
+        self._project_add_lock = asyncio.Lock()
         self._turn_locks: Dict[Tuple[int, Optional[int]], asyncio.Lock] = {}
         self._idle_event = asyncio.Event()
         self._idle_event.set()
@@ -14451,6 +14454,22 @@ class AgentChannel:
             self._rebuild_router()
             return False, f"State store conflict for project '{pkey}'; try again."
 
+        def duplicate_project(pkey: str, repo: str) -> str:
+            """Why ``pkey``/``repo`` cannot be added now, or "".
+
+            Read from the merge, so config-only projects count too. Called once before the
+            GitHub probe (a cheap refusal) and again inside the CAS after ``store.refresh()``
+            -- the authoritative check, because a peer may have written while we probed.
+            """
+            existing = self.effective_projects()
+            same_key = next((key for key in existing if key.lower() == pkey.lower()), None)
+            if same_key is not None:
+                return f"Project '{same_key}' already exists; pass a different key."
+            for other_key, other in existing.items():
+                if str(getattr(other, "repo", "") or "").strip().lower() == repo.lower():
+                    return f"Repository {repo} is already project '{other_key}'."
+            return ""
+
         if action == "add":
             tokens = list(args[1:])
             if not tokens or len(tokens) > 3:
@@ -14486,13 +14505,9 @@ class AgentChannel:
             if bind_here and event.thread_id is None:
                 return ("Usage: /project add <github-url|owner/repo> [key] [here] "
                         "('here' must be run inside a topic).")
-            existing = self.effective_projects()
-            same_key = next((key for key in existing if key.lower() == pkey.lower()), None)
-            if same_key is not None:
-                return f"Project '{same_key}' already exists; pass a different key."
-            for other_key, other in existing.items():
-                if str(getattr(other, "repo", "") or "").strip().lower() == repo.lower():
-                    return f"Repository {repo} is already project '{other_key}'."
+            duplicate = duplicate_project(pkey, repo)
+            if duplicate:
+                return duplicate
             if getattr(self.config, "github", None) and self.config.github.login:
                 # §5.4: the account that will poll and clone the repo must be able to read it.
                 # A 15 s gh call; off the loop so a slow GitHub does not hold the transport.
@@ -14510,6 +14525,12 @@ class AgentChannel:
                         f"Project '{pkey}' already exists (repo {current.get('repo')}); "
                         "use /project bind, enable, or remove."
                     )
+                # Re-check inside the CAS, after ``_cas_write``'s refresh: the pre-probe
+                # check can be stale by now, and the store's per-key CAS cannot notice a
+                # same-repo record another add wrote under a different key.
+                duplicate = duplicate_project(pkey, repo)
+                if duplicate:
+                    return False, None, duplicate
                 if bind_here:
                     other = self.router.project_for(
                         event.chat_id, event.thread_id, include_disabled=True
@@ -14533,7 +14554,8 @@ class AgentChannel:
                 suffix = f", bound topic {event.thread_id}" if bind_here else ""
                 return True, payload, f"Project '{pkey}' added (repo={repo}, state=active{suffix})."
 
-            _ok, reply = await _cas_write(pkey, build_add)
+            async with self._project_add_lock:
+                _ok, reply = await _cas_write(pkey, build_add)
             return reply
 
         if action in ("bind", "unbind"):
