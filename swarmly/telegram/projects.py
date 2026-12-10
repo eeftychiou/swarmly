@@ -363,6 +363,21 @@ def project_members(record: Any = None, fallback: Any = None) -> Dict[str, Dict[
     return out
 
 
+def project_assigns(project: Any, alias: str) -> bool:
+    """Whether *alias* is assigned to *project* (§5.3).
+
+    A record that carries ``members`` assigns its work: an alias outside them is not
+    assigned, so it gets no ``<key>-<alias>`` checkout and never clones. A project with no
+    members (a config-only project, or a record older than 4.4) keeps the legacy reading:
+    every bot bound to its topics works in it.
+    """
+    members = project_members(project, getattr(project, "members", None))
+    if not members:
+        return True
+    name = str(alias or "").strip().lstrip("@").lower()
+    return any(str(member).strip().lower() == name for member in members)
+
+
 def read_store_projects(store: Any) -> Dict[str, Dict[str, Any]]:
     """Read all ``project/<key>`` records from *store*, or ``{}`` when unavailable."""
     if store is None or not getattr(store, "ready", False):
@@ -475,9 +490,11 @@ def merge_projects(
             project_state_ = project_record_state(
                 rec, fallback_enabled=bool(local.enabled) if local else True)
             enabled = project_state_ == "active"
-            cwd = (local.cwd if local and local.cwd else "") or project_cwd_for(
-                config, pkey, repo
-            )
+            # §5.3: only an assigned bot gets the derived checkout; a local override is
+            # the admin's own decision and stands either way.
+            cwd = (local.cwd if local and local.cwd else "") or (
+                project_cwd_for(config, pkey, repo)
+                if project_assigns(rec, alias) else "")
             if local is not None and local._worktrees_explicit is not None:
                 worktrees = bool(local._worktrees_explicit)
                 wt_explicit: Optional[bool] = local._worktrees_explicit
@@ -515,7 +532,8 @@ def merge_projects(
     for pkey, local in config_projects.items():
         if pkey in merged:
             continue
-        cwd = local.cwd or project_cwd_for(config, pkey, local.repo)
+        cwd = local.cwd or (project_cwd_for(config, pkey, local.repo)
+                            if project_assigns(local, alias) else "")
         state_ = project_state(local)
         merged[pkey] = ProjectSettings(
             key=local.key,
