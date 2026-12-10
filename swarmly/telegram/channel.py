@@ -82,6 +82,7 @@ from swarmly.telegram.control_press import PressPolicy
 from swarmly.telegram import control_press as press_mod
 from swarmly.telegram import snapshot as snapshot_mod
 
+from swarmly.telegram import role_rules
 from swarmly.telegram import usage as usage_mod
 from swarmly.telegram.pulsebus import PulseBus, notes_from
 from swarmly.telegram.projects import (
@@ -91,6 +92,7 @@ from swarmly.telegram.projects import (
     format_store_topics,
     merge_projects,
     parse_store_topics,
+    project_members,
     project_to_record,
     read_store_projects,
     topic_worktree_path,
@@ -14364,9 +14366,15 @@ class AgentChannel:
         if not self._is_admin_event(event):
             return "⛔ only the admin can manage projects"
         args = command_args(event.text or "")
+        if args and args[0].lower() in ("assign", "unassign", "order"):
+            # An ``@bot`` there is the command's argument, not a peer the message addresses:
+            # keep it (the same rule as ``/owed close @X``). Other actions read as before.
+            args = command_args(event.text or "", keep_handles=True)
         usage = ("Usage: /project list | /project add <key> <owner/repo> [here] | "
                  "/project bind <key> | /project unbind <key> | /project disable <key> | "
-                 "/project enable <key> | /project remove <key> | /project import")
+                 "/project enable <key> | /project assign <key> <bot> <role>[,<role>...] | "
+                 "/project unassign <key> <bot> | /project order <key> <bot> <bot> ... | "
+                 "/project remove <key> | /project import")
         if not args:
             return usage
         action = args[0].lower()
@@ -14578,6 +14586,108 @@ class AgentChannel:
                 return True, base, f"Project '{pkey}' {word}."
 
             _ok, reply = await _cas_write(pkey, build_toggle)
+            return reply
+
+        if action in ("assign", "unassign", "order"):
+            if action == "assign" and len(args) < 4:
+                return "Usage: /project assign <key> <bot> <role>[,<role>...]"
+            if action == "unassign" and len(args) != 3:
+                return "Usage: /project unassign <key> <bot>"
+            if action == "order" and len(args) < 3:
+                return "Usage: /project order <key> <bot> <bot> ..."
+            pkey = args[1].strip()
+            if not _KEY_RE.fullmatch(pkey):
+                return f"Unknown project '{pkey}'."
+            bot = str(args[2]).strip().lstrip("@")
+            if not bot:
+                return f"Usage: /project {action} <key> <bot>"
+            roles: List[str] = []
+            if action == "assign":
+                try:
+                    roles = role_rules.normalize_roles(args[3:])
+                except role_rules.UnknownRole as exc:
+                    return (f"Unknown role '{exc}'. Roles: "
+                            f"{', '.join(role_rules.ROLES)}.")
+                if not roles:
+                    return "Usage: /project assign <key> <bot> <role>[,<role>...]"
+                reason = role_rules.check_roles(roles)
+                if reason:
+                    return f"Cannot assign {bot} to '{pkey}': {reason}."
+
+            def build_members(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+                base = current
+                if base is None:
+                    local = self.config.projects.get(pkey)
+                    if local is None:
+                        return False, None, f"Unknown project '{pkey}'."
+                    base = project_to_record(
+                        local, updated_by=self.config.identity.alias,
+                        updated_at=now_iso(), home_chat_id=home,
+                    )
+                else:
+                    base = dict(base)
+                members = project_members(base)
+                canonical = self.config.peer_alias_for(bot) or bot
+                existing = next((alias for alias in members
+                                 if alias.lower() in (canonical.lower(), bot.lower())), None)
+                alias = existing or canonical
+                if action == "order":
+                    if not members:
+                        return False, None, (f"Cannot set the order: '{pkey}' has no "
+                                             f"members.")
+                    wanted: List[str] = []
+                    for raw in args[2:]:
+                        one = str(raw).strip().lstrip("@")
+                        one = self.config.peer_alias_for(one) or one
+                        match = next((name for name in members
+                                      if name.lower() == one.lower()), None)
+                        if match is None:
+                            return False, None, (f"Cannot set the order: {one} is not a "
+                                                 f"member of '{pkey}'.")
+                        if match in wanted:
+                            return False, None, (f"Cannot set the order: {match} appears "
+                                                 f"twice.")
+                        wanted.append(match)
+                    missing = [name for name in members if name not in wanted]
+                    if missing:
+                        return False, None, ("Cannot set the order: missing "
+                                             + ", ".join(missing) + ".")
+                    ordered = {name: members[name] for name in wanted}
+                else:
+                    ordered = dict(members)
+                    if action == "assign":
+                        ordered[alias] = {"roles": list(roles)}
+                    else:
+                        if alias not in ordered:
+                            return False, None, (f"Cannot unassign {alias}: not a member "
+                                                 f"of '{pkey}'.")
+                        del ordered[alias]
+                    # A hand-written record may spell it differently; the invariant is
+                    # about the role, not the spelling.
+                    holders = [name for name, spec in ordered.items()
+                               if any(str(role).strip().lower() == "coordinator"
+                                      for role in (spec or {}).get("roles", []))]
+                    if len(holders) > 1:
+                        return False, None, (f"Cannot assign coordinator to {alias}: "
+                                             f"{holders[0]} already holds it in '{pkey}'.")
+                    if not holders:
+                        if action == "unassign":
+                            return False, None, (f"Cannot unassign {alias}: it is the only "
+                                                 f"coordinator of '{pkey}'.")
+                        return False, None, (f"Cannot assign {alias} to '{pkey}': the "
+                                             f"project would have no coordinator.")
+                base["members"] = ordered
+                base["updated_by"] = self.config.identity.alias
+                base["updated_at"] = now_iso()
+                if action == "assign":
+                    msg = f"Assigned {alias} to '{pkey}' as {', '.join(roles)}."
+                elif action == "unassign":
+                    msg = f"Unassigned {alias} from '{pkey}'."
+                else:
+                    msg = f"Order for '{pkey}': " + " \u2192 ".join(ordered) + "."
+                return True, base, msg
+
+            _ok, reply = await _cas_write(pkey, build_members)
             return reply
 
         if action == "remove":

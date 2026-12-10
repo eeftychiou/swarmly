@@ -53,6 +53,7 @@ from swarmly.state import keys as K
 from swarmly.telegram import topic_filter
 from swarmly.state.records import Profile, RecordError, Topic, as_dict
 from swarmly.telegram.drift import RESET_AT as DRIFT_RESET_AT
+from swarmly.telegram.projects import project_members
 from swarmly.telegram.snapshot import (BUSY, DOWN, FROZEN, IDLE, PAUSED, STUCK, Snapshot)
 
 #: One word per state, and the colour class the page paints it with (#241's vocabulary).
@@ -674,6 +675,8 @@ def _public_project(project: Mapping[str, Any]) -> Dict[str, Any]:
         "repo": str(project.get("repo") or ""),
         "state": str(project.get("state") or ""),
         "enabled": bool(project.get("enabled", True)),
+        # 4.4: members are page data (aliases + roles only; never a chat id or a path).
+        "members": project_members(project),
     }
 
 
