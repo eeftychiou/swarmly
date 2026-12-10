@@ -5723,6 +5723,11 @@ class AgentChannel:
         # place a press goes. No action is wired, so every POST is a 405; the fallback also
         # wires no memory. #555's per-peer write path is gone.
         fallback = bool(desk["configured"] and not desk["up"])
+        # §3.3/§9 decisions (2.6, #592): the fallback is the lease holder's alone -- one port
+        # per host, and the tunnel and pinned link follow the lease -- and it needs no
+        # dashboard.token: it has no write path, and a worker must not read the desk user's
+        # credential. Loopback + Host + read-only are its boundary; the desk's page is the
+        # token-gated one.
         # The fallback answers on the loopback only: the public name belongs to the desk's
         # Mini App, and a worker cannot verify that app's initData (it has no desk token by
         # design), nor does the tunnel move with the page. The banner says who is serving.
