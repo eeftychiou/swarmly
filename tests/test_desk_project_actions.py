@@ -2,8 +2,8 @@
 
 Acceptance: each project action from the page writes the store, under the same gates as the
 desk's 3.1 actions (the page's verified admin login). Add/assign/unassign/order are the 4.2/
-4.4 actions; pause/resume/archive follow with #615. The desk is otherwise a read-only reader,
-so the write is a narrow ``project/``-only door (tested here).
+4.4 actions; pause/resume/archive carry #607's states (§5.1). The desk is otherwise a
+read-only reader, so the write is a narrow ``project/``-only door (tested here).
 """
 
 from __future__ import annotations
@@ -86,6 +86,40 @@ class TestTheActionsWriteTheStore(DeskProjectCase):
                                  value="Codex")["ok"])
         self.assertEqual(list(self.members("app")), ["Reasonix", "Claudebot"])
 
+    def test_pause_resume_and_archive_write_state_and_enabled(self):
+        self.act(action="project.add", value="org/app")
+        self.act(action="project.assign", target="app", value="Claudebot coordinator")
+
+        paused = self.act(action="project.pause", target="app")
+        self.assertTrue(paused["ok"], paused)
+        record = self.record("app")
+        self.assertEqual(record.get("state"), "paused")
+        self.assertFalse(record.get("enabled"))
+        self.assertEqual(record.get("repo"), "org/app")
+        self.assertEqual(record.get("members"), {"Claudebot": {"roles": ["coordinator"]}})
+
+        resumed = self.act(action="project.resume", target="app")
+        self.assertTrue(resumed["ok"], resumed)
+        self.assertEqual(self.record("app").get("state"), "active")
+        self.assertTrue(self.record("app").get("enabled"))
+
+        archived = self.act(action="project.archive", target="app")
+        self.assertTrue(archived["ok"], archived)
+        self.assertEqual(self.record("app").get("state"), "archived")
+        self.assertFalse(self.record("app").get("enabled"))
+
+        # #607: resume is the way back from archive too, so the page needs no `restore`.
+        reopened = self.act(action="project.resume", target="app")
+        self.assertTrue(reopened["ok"], reopened)
+        self.assertEqual(self.record("app").get("state"), "active")
+        self.assertTrue(self.record("app").get("enabled"))
+
+    def test_the_state_actions_refuse_an_unknown_project(self):
+        for action in ("project.pause", "project.resume", "project.archive"):
+            answer = self.act(action=action, target="nope")
+            self.assertFalse(answer["ok"], action)
+            self.assertIn("Unknown project 'nope'", answer["text"], action)
+
 
 class TestTheRulesMatchTheCommand(DeskProjectCase):
     def setUp(self):
@@ -164,11 +198,17 @@ class TestTheWriteDoorIsNarrow(DeskProjectCase):
         view = self.actions.controls()
         rows = {row["action"]: row for row in view["controls"]}
         for action in ("project.add", "project.assign", "project.unassign",
-                       "project.order"):
+                       "project.order", "project.pause", "project.resume",
+                       "project.archive"):
             self.assertIn(action, rows)
             self.assertFalse(rows[action]["self_only"])
         self.assertEqual(rows["project.add"]["where"], "projects")
         self.assertEqual(rows["project.assign"]["where"], "project")
+        # The state actions need the card's key and nothing typed.
+        for action in ("project.pause", "project.resume", "project.archive"):
+            self.assertEqual(rows[action]["where"], "project")
+            self.assertEqual(rows[action]["typed"], "")
+            self.assertFalse(rows[action]["confirm"])
         # The page draws them where the thing they change is.
         self.assertIn('controlsFor(pageState, "project"', webui.APP_JS)
         self.assertIn('controlsFor(state, "projects"', webui.APP_JS)

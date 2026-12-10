@@ -51,7 +51,8 @@ PARALLEL_CHOICES: Tuple[str, ...] = tuple(str(n) for n in range(1, 9))
 #: 4.6: the project actions the desk performs itself. They are **store writes**, not CONTROL
 #: notes (§10): the desk carries the admin's project records, and no worker has to be awake.
 PROJECT_ACTIONS: Tuple[str, ...] = (
-    "project.add", "project.assign", "project.unassign", "project.order")
+    "project.add", "project.assign", "project.unassign", "project.order",
+    "project.pause", "project.resume", "project.archive")
 PROJECT_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 #: What the page draws for a project: one typed field per action, pressed with the key as
 #: its target. The add row is drawn once in the Projects panel, the rest on each card.
@@ -64,6 +65,12 @@ PROJECT_ROWS: Tuple[Tuple[str, str, str, str, str], ...] = (
      "Removes the member; the checkout stays on disk."),
     ("project.order", "Set order", "project", "bot bot ...",
      "Succession order: name every member once."),
+    ("project.pause", "Pause", "project", "",
+     "Stops work in the project; its owed rows close as paused."),
+    ("project.resume", "Resume", "project", "",
+     "Back to active; this also reopens an archived project."),
+    ("project.archive", "Archive", "project", "",
+     "Hides the project from routing; resume brings it back."),
 )
 
 
@@ -209,6 +216,8 @@ class DeskActions:
             return await self._project_assign(key, value)
         if action == "project.unassign":
             return await self._project_unassign(key, value)
+        if action in ("project.pause", "project.resume", "project.archive"):
+            return await self._project_state(key, action.split(".", 1)[1])
         return await self._project_order(key, value)
 
     def _stamped(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -380,6 +389,20 @@ class DeskActions:
             ordered = {member: members[member] for member in wanted}
             payload = self._stamped({**current, "members": ordered})
             return True, payload, f"Order for '{key}': " + " \u2192 ".join(ordered) + "."
+
+        return await self._project_write(key, build)
+
+    async def _project_state(self, key: str, action: str) -> Tuple[str, bool, str]:
+        """#607's states (§5.1): ``state`` is the record's word, ``enabled`` rides beside it."""
+        wanted = {"pause": "paused", "resume": "active", "archive": "archived"}[action]
+        word = {"pause": "paused", "resume": "resumed", "archive": "archived"}[action]
+
+        def build(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            if current is None:
+                return False, None, f"Unknown project '{key}'."
+            payload = self._stamped({**current, "state": wanted,
+                                     "enabled": wanted == "active"})
+            return True, payload, f"Project '{key}' {word}."
 
         return await self._project_write(key, build)
 
