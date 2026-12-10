@@ -13,9 +13,12 @@ import io
 import os
 import re
 import stat
+import subprocess
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import mock
 
 from swarmly.telegram import cli
 
@@ -201,6 +204,113 @@ class TestRotationIsPickedUp(unittest.TestCase):
             fresh, _why = app.authorize_local(peer="127.0.0.1", host="127.0.0.1:8787",
                                               authorization="Bearer " + new)
             self.assertIsNotNone(fresh)
+
+
+class TestTheOwnerOnlyAcl(unittest.TestCase):
+    """#589: 0600 is a POSIX mode; on Windows the token still has to be owner-only."""
+
+    def test_a_new_token_is_tightened_after_it_is_created(self):
+        from swarmly.telegram import localtoken
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dashboard.token"
+            with mock.patch.object(localtoken, "_private",
+                                   wraps=localtoken._private) as private:
+                token = localtoken.ensure_token(path)
+            self.assertTrue(token)
+            private.assert_any_call(path)
+
+    def test_rotation_tightens_the_replacement_before_it_lands(self):
+        from swarmly.telegram import localtoken
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dashboard.token"
+            localtoken.ensure_token(path)
+            with mock.patch.object(localtoken, "_private",
+                                   wraps=localtoken._private) as private:
+                localtoken.rotate_token(path)
+            self.assertEqual(private.call_count, 1)
+            checked = Path(private.call_args.args[0])
+            self.assertEqual(checked.parent, path.parent)      # the replacement...
+            self.assertNotEqual(checked, path)                 # ...before it replaces
+
+    def test_windows_resets_existing_aces_then_grants_only_the_owner(self):
+        from swarmly.telegram import localtoken
+        done = SimpleNamespace(returncode=0, stdout="", stderr="")
+        path = Path("C:/state/dashboard.token")
+        with mock.patch.dict(os.environ, {"USERNAME": "DeskUser"}, clear=False):
+            with mock.patch("swarmly.telegram.localtoken.subprocess.run",
+                            return_value=done) as run:
+                localtoken._private(path, windows=True)
+        calls = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][:2], ["icacls", str(path)])   # Windows-native separators
+        self.assertEqual(calls[0][2:], ["/reset"])        # a pre-existing explicit ACE goes
+        self.assertIn("/inheritance:r", calls[1])         # the folder's inherited one too
+        self.assertIn("/grant:r", calls[1])
+        self.assertEqual(calls[1][-1], "DeskUser:(F)")    # and one ACE remains: the owner's
+
+    def test_a_refused_acl_is_an_error_not_a_loose_token(self):
+        from swarmly.telegram import localtoken
+        failed = SimpleNamespace(returncode=1, stdout="", stderr="Access is denied.\n")
+        with mock.patch.dict(os.environ, {"USERNAME": "DeskUser"}, clear=False):
+            with mock.patch("swarmly.telegram.localtoken.subprocess.run",
+                            return_value=failed):
+                with self.assertRaises(localtoken.TokenError) as caught:
+                    localtoken._private(Path("C:/state/dashboard.token"), windows=True)
+        self.assertIn("owner-only", str(caught.exception))
+        self.assertIn("Access is denied.", str(caught.exception))
+
+    def test_a_refused_grant_after_the_reset_is_an_error(self):
+        from swarmly.telegram import localtoken
+        ok = SimpleNamespace(returncode=0, stdout="", stderr="")
+        failed = SimpleNamespace(returncode=1, stdout="", stderr="Access is denied.\n")
+        with mock.patch.dict(os.environ, {"USERNAME": "DeskUser"}, clear=False):
+            with mock.patch("swarmly.telegram.localtoken.subprocess.run",
+                            side_effect=[ok, failed]):
+                with self.assertRaises(localtoken.TokenError) as caught:
+                    localtoken._private(Path("C:/state/dashboard.token"), windows=True)
+        self.assertIn("owner-only", str(caught.exception))
+
+    @unittest.skipUnless(os.name == "nt", "a real ACL and PowerShell exist only on Windows")
+    def test_a_preexisting_foreign_ace_does_not_survive(self):
+        from swarmly.telegram import localtoken
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dashboard.token"
+            path.write_text("token\n", encoding="utf-8")
+            added = subprocess.run(["icacls", str(path), "/grant", "*S-1-1-0:(R)"],
+                                   capture_output=True, text=True)
+            self.assertEqual(added.returncode, 0, added.stderr or added.stdout)
+            # SDDL prints Everyone as its well-known alias ``WD`` (S-1-1-0), not the SID.
+            self.assertIn("WD", self.sddl(path))        # positive control: Everyone is there
+            localtoken._private(path)
+            after = self.sddl(path)
+            self.assertNotIn("WD", after)               # the explicit foreign ACE is gone
+            self.assertEqual(after.count("(A;"), 1)     # exactly one allow ACE: the owner
+
+    @staticmethod
+    def sddl(path):
+        done = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+             f"(Get-Acl -LiteralPath '{path}').Sddl"],
+            capture_output=True, text=True)
+        return (done.stdout or "").strip()
+
+    def test_windows_without_a_username_is_refused(self):
+        from swarmly.telegram import localtoken
+        with mock.patch.dict(os.environ, {"USERNAME": ""}, clear=False):
+            with mock.patch("swarmly.telegram.localtoken.subprocess.run") as run:
+                with self.assertRaises(localtoken.TokenError):
+                    localtoken._private(Path("C:/state/dashboard.token"), windows=True)
+        run.assert_not_called()               # refused, not "grant to some other account"
+
+    @unittest.skipIf(os.name == "nt", "POSIX modes; Windows reports synthetic 0666 bits")
+    def test_posix_still_tightens_when_asked_explicitly(self):
+        from swarmly.telegram import localtoken
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dashboard.token"
+            path.write_text("loose\n", encoding="utf-8")
+            path.chmod(0o644)
+            localtoken._private(path, windows=False)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
 
 
 if __name__ == "__main__":

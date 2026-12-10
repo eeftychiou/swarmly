@@ -547,8 +547,10 @@ Destructive actions use the existing two-tap confirm.
 **Per-host local token, loopback only**, served by the desk (and accepted read-only by the fallback):
 
 - The desk **must** run as its own OS user. `~/.swarmly/dashboard.token` (32 random bytes,
-  URL-safe), created on first start with mode `0600`. `swarmly-telegram desk url` prints `http://127.0.0.1:8787/#t=<token>`.
-  The token never goes to Telegram or the logs beyond that one line.
+  URL-safe), created on first start with mode `0600` (an owner-only ACL on Windows, where a
+  shared `state_dir` must not expose it; #589). `swarmly-telegram desk url` prints
+  `http://127.0.0.1:8787/#t=<token>`. The token never goes to Telegram or the logs beyond that
+  one line.
 - The page moves the token from the URL fragment to `sessionStorage`, strips `#t=` with
   `history.replaceState` (so it does not stay in browser history), and sends it as
   `Authorization: Bearer <token>`.
