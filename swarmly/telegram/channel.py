@@ -92,9 +92,12 @@ from swarmly.telegram.projects import (
     format_store_topics,
     merge_projects,
     parse_store_topics,
+    project_key_for,
     project_members,
     project_to_record,
     read_store_projects,
+    repo_owner_name,
+    repo_readable,
     topic_worktree_path,
 )
 from swarmly.telegram.quota import describe_until, quota_resets_at, ttl_for
@@ -807,6 +810,9 @@ class AgentChannel:
         # forum topic gets its own lock (one turn per topic, in order) and _turn_slots caps
         # how many topics run at once.
         self._turn_lock = asyncio.Lock()
+        # Project adds are rare and admin-only; this keeps two add tasks from both passing
+        # the repo-duplicate check before either writes (QA on #616).
+        self._project_add_lock = asyncio.Lock()
         self._turn_locks: Dict[Tuple[int, Optional[int]], asyncio.Lock] = {}
         self._idle_event = asyncio.Event()
         self._idle_event.set()
@@ -14375,7 +14381,7 @@ class AgentChannel:
             # An ``@bot`` there is the command's argument, not a peer the message addresses:
             # keep it (the same rule as ``/owed close @X``). Other actions read as before.
             args = command_args(event.text or "", keep_handles=True)
-        usage = ("Usage: /project list | /project add <key> <owner/repo> [here] | "
+        usage = ("Usage: /project list | /project add <github-url|owner/repo> [key] [here] | "
                  "/project bind <key> | /project unbind <key> | /project disable <key> | "
                  "/project enable <key> | /project assign <key> <bot> <role>[,<role>...] | "
                  "/project unassign <key> <bot> | /project order <key> <bot> <bot> ... | "
@@ -14414,7 +14420,6 @@ class AgentChannel:
         from swarmly.state import keys as K
         from swarmly.state.records import now_iso
         _KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
-        _REPO_RE = re.compile(r"^[\w.-]+/[\w.-]+$")
         home = self.config.identity.home_channel_id
 
         def _topic_entry_for_event() -> Union[int, str]:
@@ -14454,17 +14459,69 @@ class AgentChannel:
             self._rebuild_router()
             return False, f"State store conflict for project '{pkey}'; try again."
 
+        def duplicate_project(pkey: str, repo: str) -> str:
+            """Why ``pkey``/``repo`` cannot be added now, or "".
+
+            Read from the merge, so config-only projects count too. Called once before the
+            GitHub probe (a cheap refusal) and again inside the CAS after ``store.refresh()``
+            -- the authoritative check, because a peer may have written while we probed.
+            """
+            existing = self.effective_projects()
+            same_key = next((key for key in existing if key.lower() == pkey.lower()), None)
+            if same_key is not None:
+                return f"Project '{same_key}' already exists; pass a different key."
+            for other_key, other in existing.items():
+                if str(getattr(other, "repo", "") or "").strip().lower() == repo.lower():
+                    return f"Repository {repo} is already project '{other_key}'."
+            return ""
+
         if action == "add":
-            if len(args) not in (3, 4) or (len(args) == 4 and args[3].lower() != "here"):
-                return "Usage: /project add <key> <owner/repo> [here]"
-            pkey, repo = args[1].strip(), args[2].strip()
+            tokens = list(args[1:])
+            if not tokens or len(tokens) > 3:
+                return "Usage: /project add <github-url|owner/repo> [key] [here]"
+            repo = repo_owner_name(tokens[0])
+            explicit_key = ""
+            rest = tokens[1:]
+            if repo is None:
+                if len(tokens) < 2:
+                    return (f"Invalid repo {tokens[0]!r}: expected a GitHub URL or "
+                            f"'owner/name'.")
+                # The earlier ``<key> <owner/repo> [here]`` form stays readable.
+                explicit_key, rest = tokens[0], tokens[1:]
+                repo = repo_owner_name(rest[0])
+                if repo is None:
+                    return (f"Invalid repo {rest[0]!r}: expected a GitHub URL or "
+                            f"'owner/name'.")
+                rest = rest[1:]
+                if not _KEY_RE.fullmatch(explicit_key):
+                    return (f"Invalid project key {explicit_key!r}: use letters, digits, "
+                            f"'.', '-' or '_'.")
+            bind_here = bool(rest) and rest[-1].lower() == "here"
+            if bind_here:
+                rest = rest[:-1]
+            if len(rest) > 1:
+                return "Usage: /project add <github-url|owner/repo> [key] [here]"
+            if rest:
+                explicit_key = rest[0].strip()
+            pkey = explicit_key or project_key_for(repo)
             if not _KEY_RE.fullmatch(pkey):
-                return f"Invalid project key {pkey!r}: use letters, digits, '.', '-' or '_'."
-            if not _REPO_RE.fullmatch(repo):
-                return f"Invalid repo {repo!r}: expected 'owner/name'."
-            bind_here = len(args) == 4
+                return (f"Invalid project key {pkey!r}: use letters, digits, '.', '-' "
+                        f"or '_'.")
             if bind_here and event.thread_id is None:
-                return "Usage: /project add <key> <owner/repo> [here] ('here' must be run inside a topic)."
+                return ("Usage: /project add <github-url|owner/repo> [key] [here] "
+                        "('here' must be run inside a topic).")
+            duplicate = duplicate_project(pkey, repo)
+            if duplicate:
+                return duplicate
+            if getattr(self.config, "github", None) and self.config.github.login:
+                # §5.4: the account that will poll and clone the repo must be able to read it.
+                # A 15 s gh call; off the loop so a slow GitHub does not hold the transport.
+                problem = await asyncio.to_thread(
+                    repo_readable, repo,
+                    token_env=self.config.github.token_env,
+                    login=self.config.github.login)
+                if problem:
+                    return problem
             topics_list = [_topic_entry_for_event()] if bind_here else []
 
             def build_add(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
@@ -14473,6 +14530,12 @@ class AgentChannel:
                         f"Project '{pkey}' already exists (repo {current.get('repo')}); "
                         "use /project bind, enable, or remove."
                     )
+                # Re-check inside the CAS, after ``_cas_write``'s refresh: the pre-probe
+                # check can be stale by now, and the store's per-key CAS cannot notice a
+                # same-repo record another add wrote under a different key.
+                duplicate = duplicate_project(pkey, repo)
+                if duplicate:
+                    return False, None, duplicate
                 if bind_here:
                     other = self.router.project_for(
                         event.chat_id, event.thread_id, include_disabled=True
@@ -14496,7 +14559,8 @@ class AgentChannel:
                 suffix = f", bound topic {event.thread_id}" if bind_here else ""
                 return True, payload, f"Project '{pkey}' added (repo={repo}, state=active{suffix})."
 
-            _ok, reply = await _cas_write(pkey, build_add)
+            async with self._project_add_lock:
+                _ok, reply = await _cas_write(pkey, build_add)
             return reply
 
         if action in ("bind", "unbind"):

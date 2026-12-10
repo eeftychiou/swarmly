@@ -240,6 +240,22 @@ class GitHubClient:
         state = self.ref_state_or_404(repo, number)
         return None if state == "404" else state
 
+    def repo_readable(self, repo: str) -> Tuple[bool, str]:
+        """Whether this client's token can read *repo*; ``(False, why)`` with GitHub's words.
+
+        One ``gh api repos/<repo>`` call. A 404 comes back as the tag ``not-found``: it is
+        both "no such repo" and "a private repo this token cannot see", so the caller names
+        the account instead of guessing which (#606).
+        """
+        code, out, err = self._run(["api", f"repos/{repo}", "--jq", ".full_name"],
+                                   timeout=15.0)
+        if code == 0:
+            return True, ""
+        text = (err or out or "").strip()
+        if "404" in text or "not found" in text.lower():
+            return False, "not-found"
+        return False, text.splitlines()[-1].strip() if text else f"gh exited {code}"
+
     def ref_kind_state(self, repo: str, number: int) -> Optional[Tuple[str, bool]]:
         """(``open`` | ``closed`` | ``merged``, is a pull request) in one call; None if unknown.
 
