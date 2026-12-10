@@ -14471,14 +14471,17 @@ class AgentChannel:
                 payload = {
                     "repo": repo,
                     "topics": topics_list,
+                    # §5.1 record v2: state is the word, enabled rides along for one release.
+                    "state": "active",
                     "enabled": True,
+                    "members": {},
                     "worktrees": False,
                     "reply_chars": None,
                     "updated_by": self.config.identity.alias,
                     "updated_at": now_iso(),
                 }
                 suffix = f", bound topic {event.thread_id}" if bind_here else ""
-                return True, payload, f"Project '{pkey}' added (repo={repo}, enabled=true{suffix})."
+                return True, payload, f"Project '{pkey}' added (repo={repo}, state=active{suffix})."
 
             _ok, reply = await _cas_write(pkey, build_add)
             return reply
@@ -14565,6 +14568,9 @@ class AgentChannel:
                     )
                 else:
                     base = dict(base)
+                # §5.1/4.1: ``state`` is the record's word; ``enabled`` rides with it for one
+                # release so an older reader still understands the record.
+                base["state"] = "active" if want_enabled else "paused"
                 base["enabled"] = want_enabled
                 base["updated_by"] = self.config.identity.alias
                 base["updated_at"] = now_iso()

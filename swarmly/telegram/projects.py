@@ -240,16 +240,62 @@ def project_to_record(
     updated_at: str,
     home_chat_id: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Convert a :class:`ProjectSettings` into a ``project/<key>`` store payload."""
+    """Convert a :class:`ProjectSettings` into a ``project/<key>`` store payload.
+
+    §5.1 record v2: ``state`` is the record's word and ``enabled`` is written beside it for
+    one release, so an older reader still understands the record. ``members`` keeps its
+    order (coordinator succession).
+    """
+    state = project_state(project)
     return {
         "repo": str(project.repo or "").strip(),
         "topics": format_store_topics(project.topics, home_chat_id),
-        "enabled": bool(project.enabled),
+        "state": state,
+        "enabled": state == "active",
+        "members": project_members(None, getattr(project, "members", None)),
         "worktrees": bool(project.worktrees),
         "reply_chars": project.reply_chars,
         "updated_by": str(updated_by or "").strip(),
         "updated_at": str(updated_at or "").strip(),
     }
+
+
+def project_state(project: Any) -> str:
+    """The effective state of one :class:`ProjectSettings`.
+
+    A valid ``state`` is the record's word; without one the state derives from ``enabled``
+    (active or paused), which is exactly what a record older than §5.1 carries.
+    """
+    raw = str(getattr(project, "state", "") or "").strip().lower()
+    if raw in PROJECT_STATES:
+        return raw
+    return "active" if getattr(project, "enabled", True) else "paused"
+
+
+def project_members(record: Any = None, fallback: Any = None) -> Dict[str, Dict[str, List[str]]]:
+    """``members`` off a record (or *fallback*), normalized: alias -> ``{"roles": [...]}``.
+
+    Malformed entries are dropped rather than raised: a store record is written by peers,
+    and one bad member must not take the whole project's routing down. Order is kept.
+    """
+    raw = record.get("members") if isinstance(record, Mapping) else None
+    if not isinstance(raw, Mapping):
+        raw = fallback if isinstance(fallback, Mapping) else None
+    if not isinstance(raw, Mapping):
+        return {}
+    out: Dict[str, Dict[str, List[str]]] = {}
+    for alias, spec in raw.items():
+        name = str(alias or "").strip().lstrip("@")
+        roles = spec.get("roles") if isinstance(spec, Mapping) else None
+        if isinstance(roles, str):
+            roles = [roles]
+        if not name or not isinstance(roles, list):
+            continue
+        clean = [str(role).strip() for role in roles
+                 if isinstance(role, str) and str(role).strip()]
+        if clean:
+            out[name] = {"roles": clean}
+    return out
 
 
 def read_store_projects(store: Any) -> Dict[str, Dict[str, Any]]:
@@ -270,8 +316,8 @@ def read_store_projects(store: Any) -> Dict[str, Dict[str, Any]]:
 
 #: The three states a project record may carry (dashboard v2 §5.2). ``state`` is the
 #: store's word; a record without it reads from ``enabled`` (active/paused), which is also
-#: what a config-only project does. The page groups by this; routing still reads ``enabled``
-#: until Phase 4 writes ``state`` (the archive actions live there).
+#: what a config-only project does. Since 4.1 the merge turns the effective state back into
+#: ``enabled``, so routing and the page agree on one word.
 PROJECT_STATES: Tuple[str, ...] = ("active", "paused", "archived")
 
 #: Group order on the page: live work first, then paused, then archived.
@@ -317,13 +363,12 @@ def effective_project_views(
     merged = merge_projects(config, records)
     out: List[Dict[str, Any]] = []
     for key, project in merged.items():
-        state = (project_record_state(records[key], fallback_enabled=project.enabled)
-                 if key in records else ("active" if project.enabled else "paused"))
         out.append({
             "key": key,
             "repo": str(project.repo or "").strip(),
-            "state": state,
+            "state": project_state(project),
             "enabled": bool(project.enabled),
+            "members": dict(project.members),
             "topics": [(cid, int(tid)) for cid, tid in project.topics],
         })
     out.sort(key=lambda row: (_PROJECT_STATE_ORDER.get(str(row["state"]), 9), row["key"]))
@@ -361,12 +406,10 @@ def merge_projects(
                 topics = parse_store_topics(rec.get("topics"))
             else:
                 topics = list(local.topics) if local else []
-            if rec.get("enabled") is False:
-                enabled = False
-            elif "enabled" in rec and rec.get("enabled") is not None:
-                enabled = bool(rec.get("enabled"))
-            else:
-                enabled = bool(local.enabled) if local else True
+            # §5.1: a valid ``state`` wins; without one, ``enabled`` reads as before.
+            project_state_ = project_record_state(
+                rec, fallback_enabled=bool(local.enabled) if local else True)
+            enabled = project_state_ == "active"
             cwd = (local.cwd if local and local.cwd else "") or project_cwd_for(
                 config, pkey, repo
             )
@@ -399,6 +442,8 @@ def merge_projects(
                 worktrees=worktrees,
                 reply_chars=reply_chars,
                 enabled=enabled,
+                state=project_state_,
+                members=project_members(rec, local.members if local else None),
                 _worktrees_explicit=wt_explicit,
             )
 
@@ -406,6 +451,7 @@ def merge_projects(
         if pkey in merged:
             continue
         cwd = local.cwd or project_cwd_for(config, pkey, local.repo)
+        state_ = project_state(local)
         merged[pkey] = ProjectSettings(
             key=local.key,
             repo=local.repo,
@@ -413,7 +459,9 @@ def merge_projects(
             topics=list(local.topics),
             worktrees=bool(local.worktrees),
             reply_chars=local.reply_chars,
-            enabled=bool(local.enabled),
+            enabled=state_ == "active",
+            state=state_,
+            members=project_members(None, local.members),
             _worktrees_explicit=local._worktrees_explicit,
         )
     return merged

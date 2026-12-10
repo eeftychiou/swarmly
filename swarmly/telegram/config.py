@@ -205,6 +205,32 @@ def _project_setup(key: Any, value: Any) -> Optional[str]:
     return value.strip() or "off"
 
 
+#: Dashboard v2 §5.1: a project record's three states.
+PROJECT_STATES: Tuple[str, ...] = ("active", "paused", "archived")
+
+
+def _project_members(key: Any, value: Any) -> Dict[str, Dict[str, List[str]]]:
+    """``projects.<key>.members``: alias -> ``{"roles": [...]}``, or ``{}`` when unset."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ConfigError(f"projects.{key}.members must be a mapping of bot -> {{roles: [...]}}")
+    members: Dict[str, Dict[str, List[str]]] = {}
+    for alias, spec in value.items():
+        name = str(alias or "").strip().lstrip("@")
+        if not name:
+            raise ConfigError(f"projects.{key}.members has an empty bot name")
+        raw_roles = spec.get("roles") if isinstance(spec, dict) else None
+        if isinstance(raw_roles, str):
+            raw_roles = [raw_roles]
+        if not isinstance(raw_roles, list) or not all(isinstance(r, str) for r in raw_roles) \
+                or not [r for r in raw_roles if str(r).strip()]:
+            raise ConfigError(
+                f"projects.{key}.members.{name}.roles must be a list of role names")
+        members[name] = {"roles": [str(r).strip() for r in raw_roles if str(r).strip()]}
+    return members
+
+
 #: Review P1-7: the keys each section of the transport config is read for. Anything else
 #: is reported by :func:`unknown_keys` (and ``swarmly-telegram check``) instead of being
 #: ignored without a word. ``peers`` maps free-form aliases and ``limits`` is checked
@@ -224,7 +250,8 @@ KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
             "folder", "gdrive", "swarm", "swarm_agent", "allow_unsigned", "senders",
             "mirror_handoffs"),
     "fallback": ("gitbus_root", "gitbus_ref", "gitbus_poll_minutes"),
-    "projects": ("repo", "cwd", "topics", "worktrees", "reply_chars", "enabled", "setup"),
+    "projects": ("repo", "cwd", "topics", "worktrees", "reply_chars", "enabled", "state",
+                 "members", "setup"),
     "devenv": ("setup", "timeout"),
     "workspace": ("root",),
     "owed": ("adopt_max_age_hours", "unreachable_checks", "max_age_days", "max_lifetime_wakes"),
@@ -1154,6 +1181,12 @@ class ProjectSettings:
     #: None (the default) keeps the global one, so a config without it behaves as before.
     reply_chars: Optional[int] = None
     enabled: bool = True
+    #: Dashboard v2 §5.1: the record's state. Empty derives it from ``enabled`` (active or
+    #: paused), so a config without it behaves exactly as before; a store record's own
+    #: ``state`` wins over both (``projects.project_record_state``).
+    state: str = ""
+    #: alias -> ``{"roles": [...]}``, in coordinator-succession order (§5.1/§6.3).
+    members: Dict[str, Dict[str, List[str]]] = field(default_factory=dict)
     #: ``devenv.setup`` for this project's folders only (auto, off or a shell command);
     #: None keeps the global one. Config-only, like ``devenv``.
     setup: Optional[str] = None
@@ -1646,6 +1679,10 @@ class AgentConfig:
                 )
                 worktrees = bool(worktrees_explicit) if worktrees_explicit is not None else False
                 enabled = _parse_bool(f"projects.{pkey}.enabled", pval.get("enabled", True))
+                state = str(pval.get("state") or "").strip().lower()
+                if state and state not in PROJECT_STATES:
+                    raise ConfigError(
+                        f"projects.{pkey}.state must be one of {', '.join(PROJECT_STATES)}")
                 reply_chars = None
                 if pval.get("reply_chars") is not None and pval.get("reply_chars") != "":
                     reply_chars = _parse_int(f"projects.{pkey}.reply_chars",
@@ -1688,6 +1725,8 @@ class AgentConfig:
                     worktrees=bool(worktrees),
                     reply_chars=reply_chars,
                     enabled=bool(enabled),
+                    state=state,
+                    members=_project_members(pkey, pval.get("members")),
                     setup=_project_setup(pkey, pval.get("setup")),
                     _worktrees_explicit=worktrees_explicit,
                 )
