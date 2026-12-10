@@ -557,14 +557,14 @@ class TestDisabledProjectEffects(unittest.TestCase):
                 ))
                 sent_before = len(ch._test_sender.sent)
 
-                # First task message in disabled topic -> answers once "project showcase is disabled", no turn
+                # First task message in a paused topic -> answers once "is paused", no turn
                 await ch.handle_event(event(
                     "@HermesBot please review #10",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
                     thread_id=77, message_id=3,
                 ))
                 self.assertEqual(len(ch._test_sender.sent), sent_before + 1)
-                self.assertIn("project showcase is disabled", ch._test_sender.sent[-1]["text"])
+                self.assertIn("project showcase is paused", ch._test_sender.sent[-1]["text"])
                 self.assertFalse((Path(ws) / "showcase-hermes").exists())
 
                 # Second message while still disabled -> no repeat reply and no turn
@@ -686,6 +686,16 @@ class TestDisabledProjectEffects(unittest.TestCase):
                     author_id=ADMIN_ID, username="admin", is_bot=False,
                     thread_id=11, message_id=3,
                 ))
+                await ch.handle_event(event(
+                    "/project add oldarch org/oldarch",
+                    author_id=ADMIN_ID, username="admin", is_bot=False,
+                    thread_id=11, message_id=4,
+                ))
+                await ch.handle_event(event(
+                    "/project archive oldarch",
+                    author_id=ADMIN_ID, username="admin", is_bot=False,
+                    thread_id=11, message_id=5,
+                ))
 
                 client = mock.MagicMock()
                 client.open_prs.return_value = []
@@ -757,7 +767,7 @@ class TestDisabledProjectEffects(unittest.TestCase):
                 saved = owed_store.load()
                 self.assertEqual(len(saved), 1)
                 self.assertFalse(saved[0].is_open)
-                self.assertEqual(saved[0].closed_by, "project disabled")
+                self.assertEqual(saved[0].closed_by, "project paused")
                 self.assertEqual(turns, [])
 
             run(go())

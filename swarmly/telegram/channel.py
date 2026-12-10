@@ -94,6 +94,7 @@ from swarmly.telegram.projects import (
     parse_store_topics,
     project_key_for,
     project_members,
+    project_state,
     project_to_record,
     read_store_projects,
     repo_owner_name,
@@ -9564,24 +9565,44 @@ class AgentChannel:
         disabled.difference_update(enabled)
         return enabled, disabled, bool(projects)
 
-    def _row_project_disabled(self, row: Any, *, allow_removed: bool = True) -> bool:
-        """Whether *row* belongs to a disabled or removed project."""
+    def _row_project_state(self, row: Any, *, allow_removed: bool = True) -> Optional[str]:
+        """The state of the project *row* belongs to, or None when it is active/unknown.
+
+        ``"paused"`` and ``"archived"`` are the record's states (§5.2); ``"removed"`` is a
+        project the config no longer names (and, when *allow_removed*, is closed as before).
+        """
         topic = str(getattr(row, "topic", "") or "").strip()
         if topic:
             target = self._place_target(topic)
             if target is not None:
                 project = self.router.project_for(target[0], target[1], include_disabled=True)
-                if project is not None and not getattr(project, "enabled", True):
-                    return True
+                if project is not None:
+                    state = project_state(project)
+                    return None if state == "active" else state
         repo = self._owed_row_repo(row)
         if not repo:
-            return False
+            return None
+        for settings in self.effective_projects().values():
+            if str(getattr(settings, "repo", "") or "").strip().lower() != repo:
+                continue
+            state = project_state(settings)
+            return None if state == "active" else state
         enabled, disabled, has_projects = self._project_repo_sets()
         if repo in disabled:
-            return True
+            return "paused"
         if allow_removed and has_projects and repo not in enabled:
-            return True
-        return False
+            return "removed"
+        return None
+
+    def _row_project_disabled(self, row: Any, *, allow_removed: bool = True) -> bool:
+        """Whether *row* belongs to a paused, archived or removed project."""
+        return self._row_project_state(row, allow_removed=allow_removed) is not None
+
+    def _row_project_closed_by(self, row: Any, *, allow_removed: bool = True) -> str:
+        """The ``closed_by`` word for a row whose project is not active (§5.2)."""
+        state = self._row_project_state(row, allow_removed=allow_removed)
+        return {"paused": "project paused", "archived": "project archived"}.get(
+            state or "", "project disabled")
 
     def _owed_item_status(self, repo: str, label: str) -> Optional[str]:
         """"open", "closed", "merged", "404" or None for ``#N`` in *repo*."""
@@ -9642,9 +9663,13 @@ class AgentChannel:
         for row in rows:
             if not row.is_open:
                 continue
-            if self._row_project_disabled(row, allow_removed=not str(row.key_extra or "").startswith("wake#")):
+            allow_removed = not str(row.key_extra or "").startswith("wake#")
+            if self._row_project_disabled(row, allow_removed=allow_removed):
                 if owns(row):
-                    row.state, row.closed_by, row.updated_at = CLOSED, "project disabled", moment
+                    row.state, row.closed_by, row.updated_at = (
+                        CLOSED,
+                        self._row_project_closed_by(row, allow_removed=allow_removed),
+                        moment)
                     disabled.append(row)
                     continue
             remaining.append(row)
@@ -9789,7 +9814,8 @@ class AgentChannel:
         merged = self._owed_merged_keys()
         closed: List[Any] = []
         for row in disabled:
-            row.state, row.closed_by, row.updated_at = CLOSED, "project disabled", moment
+            row.state, row.closed_by, row.updated_at = (
+                CLOSED, self._row_project_closed_by(row), moment)
             closed.append(row)
         after_rows = candidates() if due else rows
         parked_ids = {r.id for r in parked}
@@ -11690,16 +11716,19 @@ class AgentChannel:
         # §3: a topic bound to a disabled project is not routed to it and never runs a turn.
         disabled_proj = self.router.disabled_project_for(event.chat_id, event.thread_id)
         if disabled_proj is not None:
-            told_key = (int(event.chat_id), event.thread_id, disabled_proj.key)
-            if told_key not in self._disabled_project_told:
-                self._disabled_project_told.add(told_key)
-                await self.send(
-                    f"⚠️ project {disabled_proj.key} is disabled",
-                    reply_to_message_id=event.message_id,
-                    chat_id=event.chat_id,
-                    thread_id=event.thread_id,
-                    notice=True,
-                )
+            # §5.2: a paused project gets one reply ("project X is paused"); an archived one
+            # is hidden from the default view, so a message there is ignored without a word.
+            if project_state(disabled_proj) != "archived":
+                told_key = (int(event.chat_id), event.thread_id, disabled_proj.key)
+                if told_key not in self._disabled_project_told:
+                    self._disabled_project_told.add(told_key)
+                    await self.send(
+                        f"⚠️ project {disabled_proj.key} is paused",
+                        reply_to_message_id=event.message_id,
+                        chat_id=event.chat_id,
+                        thread_id=event.thread_id,
+                        notice=True,
+                    )
             self.stats.ignored += 1
             return None
 
@@ -14382,8 +14411,10 @@ class AgentChannel:
             # keep it (the same rule as ``/owed close @X``). Other actions read as before.
             args = command_args(event.text or "", keep_handles=True)
         usage = ("Usage: /project list | /project add <github-url|owner/repo> [key] [here] | "
-                 "/project bind <key> | /project unbind <key> | /project disable <key> | "
-                 "/project enable <key> | /project assign <key> <bot> <role>[,<role>...] | "
+                 "/project bind <key> | /project unbind <key> | /project pause <key> | "
+                 "/project resume <key> | /project archive <key> | /project restore <key> | "
+                 "/project disable <key> | /project enable <key> | "
+                 "/project assign <key> <bot> <role>[,<role>...] | "
                  "/project unassign <key> <bot> | /project order <key> <bot> <bot> ... | "
                  "/project remove <key> | /project import")
         if not args:
@@ -14655,6 +14686,40 @@ class AgentChannel:
                 return True, base, f"Project '{pkey}' {word}."
 
             _ok, reply = await _cas_write(pkey, build_toggle)
+            return reply
+
+        if action in ("pause", "resume", "archive", "restore"):
+            if len(args) != 2:
+                return f"Usage: /project {action} <key>"
+            pkey = args[1].strip()
+            if not _KEY_RE.fullmatch(pkey):
+                return f"Unknown project '{pkey}'."
+            wanted = {"pause": "paused", "resume": "active", "archive": "archived",
+                      "restore": "active"}[action]
+            word = {"pause": "paused", "resume": "resumed", "archive": "archived",
+                    "restore": "restored"}[action]
+
+            def build_state(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+                base = current
+                if base is None:
+                    local = self.config.projects.get(pkey)
+                    if local is None:
+                        return False, None, f"Unknown project '{pkey}'."
+                    base = project_to_record(
+                        local, updated_by=self.config.identity.alias,
+                        updated_at=now_iso(), home_chat_id=home,
+                    )
+                else:
+                    base = dict(base)
+                # §5.1/§5.2: state is the record's word (enabled rides beside it), and
+                # archive is reversible: restore (or resume) is how it comes back.
+                base["state"] = wanted
+                base["enabled"] = wanted == "active"
+                base["updated_by"] = self.config.identity.alias
+                base["updated_at"] = now_iso()
+                return True, base, f"Project '{pkey}' {word}."
+
+            _ok, reply = await _cas_write(pkey, build_state)
             return reply
 
         if action in ("assign", "unassign", "order"):
