@@ -1,8 +1,9 @@
 """The desk's loopback token (dashboard v2 §9, slice 2.5, #580).
 
 The page is the admin's, but the desktop has no Telegram login: the desk writes a 32-byte
-secret to ``<state_dir>/dashboard.token`` (mode 0600), ``desk url`` prints
-``http://127.0.0.1:8787/#t=<token>``, and the page sends it back as
+secret to ``<state_dir>/dashboard.token`` (mode 0600 on POSIX, an owner-only ACL on Windows:
+``state_dir`` may be shared, and a file's POSIX mode means nothing to NTFS — #589), ``desk
+url`` prints ``http://127.0.0.1:8787/#t=<token>``, and the page sends it back as
 ``Authorization: Bearer <token>``.
 
 One function decides every local request, :func:`authorize`:
@@ -25,6 +26,7 @@ import hmac
 import ipaddress
 import os
 import secrets
+import subprocess
 import tempfile
 from pathlib import Path
 from typing import Optional, Tuple
@@ -65,7 +67,7 @@ def read_token(path: str | Path) -> Optional[str]:
 
 
 def ensure_token(path: str | Path) -> str:
-    """Read the token, creating it with mode 0600 when it does not exist yet."""
+    """Read the token, creating it owner-only when it does not exist yet."""
     path = Path(path)
     existing = read_token(path)
     if existing:
@@ -79,6 +81,7 @@ def ensure_token(path: str | Path) -> str:
         # Another process won the race: its token is the one in force.
         raced = read_token(path)
         if raced:
+            _private(path)
             return raced
         raise TokenError(f"{path} exists but holds no token; rotate it") from None
     except OSError as exc:
@@ -86,20 +89,29 @@ def ensure_token(path: str | Path) -> str:
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             handle.write(token + "\n")
+        _private(path)
     except OSError as exc:
         with contextlib.suppress(OSError):
             path.unlink()
         raise TokenError(f"cannot write {path}: {exc}") from exc
+    except TokenError:
+        with contextlib.suppress(OSError):
+            path.unlink()
+        raise
     return token
 
 
-def _private(path: Path) -> None:
-    """A token file readable by the group or the world is tightened to 0600, or refused.
+def _private(path: Path, *, windows: Optional[bool] = None) -> None:
+    """A token file readable by others is tightened to its owner, or refused.
 
-    POSIX only: Windows reports synthetic mode bits (0666 for every file), so there is nothing
-    to tighten; the token's protection there is the ACL it inherits in the user's profile.
+    POSIX: a file the group or the world may read is chmodded to 0600. Windows: ``0600``
+    means nothing to NTFS (every file reports synthetic 0666 bits), so the ACL is the control
+    — the file gets an owner-only ACL, and a shared ``state_dir`` no longer leaves the token
+    readable by its other users (#589).
     """
-    if os.name == "nt":
+    on_windows = (os.name == "nt") if windows is None else bool(windows)
+    if on_windows:
+        _private_windows(path)
         return
     try:
         mode = path.stat().st_mode
@@ -113,8 +125,32 @@ def _private(path: Path) -> None:
                              f"to 0600: {exc}") from exc
 
 
+def _private_windows(path: Path) -> None:
+    """Give *path* an owner-only ACL with ``icacls``, or refuse it (#589).
+
+    ``icacls`` ships with Windows, so this needs no extra dependency. ``/inheritance:r``
+    drops every ACE the folder granted — that is the leak when ``state_dir`` is shared —
+    and ``/grant:r <user>:(F)`` leaves exactly one: this user's. A refusal is an error, never
+    a token others may read; the desk then says why instead of serving it.
+    """
+    user = str(os.environ.get("USERNAME") or "").strip()
+    if not user:
+        raise TokenError(f"{path} cannot be restricted to its owner: USERNAME is not set")
+    try:
+        done = subprocess.run(
+            ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:(F)"],
+            capture_output=True, text=True, errors="replace")
+    except OSError as exc:
+        raise TokenError(f"{path} cannot be restricted to its owner: {exc}") from exc
+    if done.returncode != 0:
+        lines = (done.stderr or done.stdout or "").strip().splitlines()
+        reason = lines[-1].strip() if lines else f"icacls exited {done.returncode}"
+        raise TokenError(f"{path} is readable by others and its ACL could not be made "
+                         f"owner-only: {reason}")
+
+
 def rotate_token(path: str | Path) -> str:
-    """Replace the token atomically, mode 0600. A running desk reads the new one next call."""
+    """Replace the token atomically, owner-only. A running desk reads the new one next call."""
     path = Path(path)
     try:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -127,7 +163,14 @@ def rotate_token(path: str | Path) -> str:
         os.chmod(temporary, 0o600)
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             handle.write(token + "\n")
+        # The replacement is private before it lands, so the live path never inherits the
+        # folder's ACL and there is no window where the new token is readable by others.
+        _private(Path(temporary))
         os.replace(temporary, path)
+    except TokenError:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise
     except OSError as exc:
         with contextlib.suppress(OSError):
             os.unlink(temporary)

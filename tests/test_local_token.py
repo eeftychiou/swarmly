@@ -16,6 +16,8 @@ import stat
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import mock
 
 from swarmly.telegram import cli
 
@@ -201,6 +203,73 @@ class TestRotationIsPickedUp(unittest.TestCase):
             fresh, _why = app.authorize_local(peer="127.0.0.1", host="127.0.0.1:8787",
                                               authorization="Bearer " + new)
             self.assertIsNotNone(fresh)
+
+
+class TestTheOwnerOnlyAcl(unittest.TestCase):
+    """#589: 0600 is a POSIX mode; on Windows the token still has to be owner-only."""
+
+    def test_a_new_token_is_tightened_after_it_is_created(self):
+        from swarmly.telegram import localtoken
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dashboard.token"
+            with mock.patch.object(localtoken, "_private",
+                                   wraps=localtoken._private) as private:
+                token = localtoken.ensure_token(path)
+            self.assertTrue(token)
+            private.assert_any_call(path)
+
+    def test_rotation_tightens_the_replacement_before_it_lands(self):
+        from swarmly.telegram import localtoken
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dashboard.token"
+            localtoken.ensure_token(path)
+            with mock.patch.object(localtoken, "_private",
+                                   wraps=localtoken._private) as private:
+                localtoken.rotate_token(path)
+            self.assertEqual(private.call_count, 1)
+            checked = Path(private.call_args.args[0])
+            self.assertEqual(checked.parent, path.parent)      # the replacement...
+            self.assertNotEqual(checked, path)                 # ...before it replaces
+
+    def test_windows_gets_an_owner_only_acl_from_icacls(self):
+        from swarmly.telegram import localtoken
+        done = SimpleNamespace(returncode=0, stdout="", stderr="")
+        with mock.patch.dict(os.environ, {"USERNAME": "DeskUser"}, clear=False):
+            with mock.patch("swarmly.telegram.localtoken.subprocess.run",
+                            return_value=done) as run:
+                localtoken._private(Path("C:/state/dashboard.token"), windows=True)
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[0], "icacls")
+        self.assertEqual(argv[1], "C:/state/dashboard.token")
+        self.assertIn("/inheritance:r", argv)          # the shared folder's grant goes...
+        self.assertIn("/grant:r", argv)
+        self.assertEqual(argv[-1], "DeskUser:(F)")     # ...and only the owner remains
+
+    def test_a_refused_acl_is_an_error_not_a_loose_token(self):
+        from swarmly.telegram import localtoken
+        failed = SimpleNamespace(returncode=1, stdout="", stderr="Access is denied.\n")
+        with mock.patch.dict(os.environ, {"USERNAME": "DeskUser"}, clear=False):
+            with mock.patch("swarmly.telegram.localtoken.subprocess.run",
+                            return_value=failed):
+                with self.assertRaises(localtoken.TokenError) as caught:
+                    localtoken._private(Path("C:/state/dashboard.token"), windows=True)
+        self.assertIn("owner-only", str(caught.exception))
+        self.assertIn("Access is denied.", str(caught.exception))
+
+    def test_windows_without_a_username_is_refused(self):
+        from swarmly.telegram import localtoken
+        with mock.patch.dict(os.environ, {"USERNAME": ""}, clear=False):
+            with self.assertRaises(localtoken.TokenError):
+                localtoken._private(Path("C:/state/dashboard.token"), windows=True)
+
+    def test_posix_still_tightens_when_asked_explicitly(self):
+        from swarmly.telegram import localtoken
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dashboard.token"
+            path.write_text("loose\n", encoding="utf-8")
+            path.chmod(0o644)
+            localtoken._private(path, windows=False)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
 
 
 if __name__ == "__main__":
