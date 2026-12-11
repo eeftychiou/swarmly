@@ -39,6 +39,12 @@ NEXT_ACTOR_KEY = "next"
 #: The CI values that count as a result.
 RESULTS = ("green", "pass", "passed", "ok", "fail", "failed", "red", "error")
 
+#: W2 (#623): how long a CI-only row stays quiet before one coordinator alert. Reviews land in
+#: minutes while the matrix takes tens of them, so the ordinary 30-minute ladder nagged a debt
+#: nobody could act on. A wait longer than this is no longer "still running" by assumption: it
+#: may be stalled or cancelled, and the alert names the check and the head so someone can look.
+CI_WAIT_MINUTES = 60.0
+
 #: A verdict value that settles a reviewer's or QA's debt.
 SETTLED = ("merge", "pass", "passed", "green", "approved", "lgtm", "ok")
 
@@ -203,6 +209,25 @@ def stall_text(row: Row, step: str, *, minutes: float, unable: str = "",
             f"/owed close in that discussion clears it.")
 
 
+def ci_wait_text(row: Row, step: str, *, minutes: float) -> str:
+    """The one alert a CI-only row earns after :data:`CI_WAIT_MINUTES`.
+
+    It names the check and the short head (``ci py3.11 @4030f13``) so the coordinator can look
+    at the actual run, and it says in words that the wait is not a merge authorization: a green
+    CI is one input to the gate, never the coordinator's merge.
+    """
+    check = str(row.check or "").strip()
+    head = str(row.head or "").strip()[:7]
+    what = f"ci {check} @{head}" if check else f"ci @{head}"
+    if step == STALL_ADMIN:
+        return (f"{what} has still not completed after {_wait_words(minutes)}. The admin "
+                f"should decide: check the run, or /owed close in that discussion if the wait "
+                f"no longer applies.")
+    return (f"{what} has not completed after {_wait_words(minutes)}. This row is a wait, not "
+            f"a merge: check the run, or say in one line why it is still owed; merge only on a "
+            f"green result.")
+
+
 def moment_of(row: Row) -> float:
     """The moment a row asked to be looked at (its ``deadline``), or 0 when it named none."""
     try:
@@ -251,6 +276,13 @@ def stalls(rows: Iterable[Row], *, now: Optional[float] = None, minutes: float,
     one reminder it promised itself -- and it is written down in ``docs/telegram-channel.md``
     rather than papered over (#213 review).
 
+    **A CI-only row is not on this clock (W2, #623).** A ``ci`` row is the transport's own
+    wait: no bot can answer it, so it gets no reminder rung. It stays quiet for
+    :data:`CI_WAIT_MINUTES` while the matrix runs, then raises one coordinator alert naming the
+    check and head; a later tick escalates to the admin as usual. A row that names its own
+    deadline still fires that first, and a swarm with the ladder off gets no CI alert unless the
+    row promised a moment.
+
     **A rung whose deliverer cannot act is skipped (#246).** ``unable`` maps a bot's alias
     (lower case) to why it cannot act -- paused, frozen, out of quota, down -- and the ladder
     exists to route round a bot that is not there. The reminder rung is the debtor's alone, so
@@ -270,6 +302,27 @@ def stalls(rows: Iterable[Row], *, now: Optional[float] = None, minutes: float,
         rung = int(row.stalls or 0)
         if rung >= len(STALL_STEPS):
             continue                      # the ladder is done: nothing left to climb
+        if row.kind == "ci":
+            # W2 (#623): a CI-only row names the run it waits on and stays quiet for the
+            # matrix, then raises one coordinator alert. It never starts a bot reminder: CI is
+            # a fact the transport observes, and no bot can answer it. The ceiling is its own
+            # clock, not ``stall_minutes`` -- the wait is predictable and long, not stalled.
+            if minutes <= 0 and not (row.deadline and moment >= moment_of(row)):
+                continue                # the ladder is off, and no promise named a moment
+            waited_ci = max(0.0, moment - float(row.updated_at or row.created_at or 0.0))
+            due = waited_ci >= CI_WAIT_MINUTES * 60.0
+            if not due and rung == 0 and row.deadline and moment >= moment_of(row):
+                due = True              # its own promised moment still comes first (#213)
+            if not due:
+                continue
+            step_at = max(rung, STALL_STEPS.index(STALL_COORDINATOR))
+            if step_at >= len(STALL_STEPS):
+                continue
+            step = STALL_STEPS[step_at]
+            out.append(Stall(row=row.id, step=step, debtor=row.debtor,
+                             text=ci_wait_text(row, step, minutes=waited_ci / 60.0),
+                             rung=step_at))
+            continue
         waited = overdue(row, now=moment, limit=limit)
         if waited is None:
             continue

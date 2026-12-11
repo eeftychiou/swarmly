@@ -1771,14 +1771,17 @@ turns it into a row — no timer, no check, nothing the model has to remember:
 
 ```
 WAIT review #133 head 38f1977 from Reasonix
-WAIT ci #173 head 9fb2f21
+WAIT ci #173 head 9fb2f21 check py3.11
 WAIT merge #173 head b40f3ae from Claudebot
 WAIT progress #166 from Antigravity
 WAIT answer on the Drive credentials
 ```
 
 `review` and `qa` are verdict rows on that head, `ci` is the transport's own, `merge` the
-coordinator's, `progress` an owner's, and `answer` the admin's. A head-bound kind without a
+coordinator's, `progress` an owner's, and `answer` the admin's. A `ci` row may name its check
+(`check py3.11`) and waits quietly for `CI_WAIT_MINUTES` (60) before one coordinator alert says
+`ci py3.11 @<sha>`: a matrix run is a predictable wait, not a bot stall, and the alert never
+authorizes the merge. A head-bound kind without a
 `head <sha>` is refused, a verdict/merge/progress without `from <alias>` is refused, `ci` may
 not name a bot as its debtor, **a bot that cannot act now is refused as a debtor** (paused,
 out of quota, or DOWN — "Antigravity is paused: name a peer who can act"), and an unknown kind
