@@ -345,11 +345,45 @@ class TestEnsure(unittest.TestCase):
             0, f"true {box.spec_hash()} sha256:old", ""))])
         self.assertIn(("rm", "-f", "swarmly-codex"), seen)
 
-    def test_starts_a_stopped_container(self):
+    def test_starts_an_older_stopped_container(self):
+        """A container made before the restart policy (none) is started as before."""
         _, seen = self.run_ensure([self.IMAGE, (("inspect",), lambda box: (
-            0, f"false {box.spec_hash()} sha256:new", ""))])
+            0, f"false {box.spec_hash()} sha256:new no", ""))])
         self.assertIn(("start", "swarmly-codex"), seen)
         self.assertFalse(any(a[0] == "run" for a in seen))
+
+    def test_a_container_stopped_by_hand_stays_stopped(self):
+        stopped = (("inspect",), lambda box: (
+            0, f"false {box.spec_hash()} sha256:new unless-stopped", ""))
+        with self.assertRaises(sb.SandboxError) as caught:
+            self.run_ensure([self.IMAGE, stopped])
+        self.assertIn("docker start swarmly-codex", str(caught.exception))
+
+    def test_a_container_stopped_by_hand_is_not_replaced_either(self):
+        stopped = (("inspect",), (0, "false oldspec sha256:old unless-stopped", ""))
+        with self.assertRaises(sb.SandboxError):
+            self.run_ensure([self.IMAGE, stopped])
+
+    def test_login_starts_a_container_stopped_by_hand(self):
+        box = sb.DockerSandbox(settings(home=tempfile.mkdtemp()), "Codex", windows=False)
+        seen = []
+
+        def fake(*args, timeout=sb.DOCKER_TIMEOUT, env=None):
+            seen.append(args)
+            if args[:2] == ("image", "inspect"):
+                return 0, "sha256:new", ""
+            if args[0] == "inspect":
+                return 0, f"false {box.spec_hash()} sha256:new unless-stopped", ""
+            return 0, "", ""
+
+        with mock.patch.object(box, "_docker", fake):
+            asyncio.run(box.ensure(sweep=False, start_stopped=True))
+        self.assertIn(("start", "swarmly-codex"), seen)
+
+    def test_new_containers_keep_a_manual_stop(self):
+        box = sb.DockerSandbox(settings(home=tempfile.mkdtemp()), "Codex", windows=False)
+        args = box.run_args()
+        self.assertEqual(args[args.index("--restart") + 1], "unless-stopped")
 
     def test_a_rebuilt_image_is_taken_at_the_next_turn(self):
         box = sb.DockerSandbox(settings(home=tempfile.mkdtemp()), "Codex", windows=False)

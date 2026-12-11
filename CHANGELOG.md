@@ -8,6 +8,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **A sandbox you stop stays stopped.** Every turn, including the automatic ones (bus
+  deliveries, PR watches, wakes), started a stopped `swarmly-<alias>` container again, so
+  `docker stop` or Stop in Docker Desktop lasted only until the next turn. Containers are now
+  made with Docker's `unless-stopped` policy: Docker brings them back after a reboot, and one
+  stopped by hand is left stopped; its turns fail with a note to run `docker start`.
+  `sandbox-login` still starts it. Existing containers are replaced once, at their next turn.
 - **A resumed Claude session's cost is no longer counted again on every turn.** Claude Code
   restores a session's running `total_cost_usd` on `--resume`, and the ledger summed it as if
   it were the turn's: the coordinator showed $1,552 "today" for 72 turns that cost about $18.
