@@ -857,7 +857,11 @@ cross-role rules so every turn's prompt stays compact:
 - **Acceptance-test-first:** for behaviour changes, the developer runs the new acceptance test
   against the parent commit and quotes a `Red:` block (test id, command, and assertion failure
   line — not an import, collection, or fixture error) plus `Verified:` (exact commands using
-  `.venv` and results). Docs-only PRs and pure refactors state why there is no red step.
+  `.venv` and results). **A slice stacked on another PR re-runs its acceptance red at the
+  landed dependency's merge commit** once that dependency lands, and the PR body cites the
+  test and that sha: a red proven against a base that is not `main` may no longer hold, or the
+  test may pass for the wrong reason. Docs-only PRs and pure refactors state why there is no
+  red step.
 - **Control lines (stripped by the transport before posting):**
   - `NEW_TOPIC: #<n> <title>` — open a topic for a tracking issue.
   - `LINK: <ref> [as work|reference|tracking] [— title]` — register a topic link (§11.3).
