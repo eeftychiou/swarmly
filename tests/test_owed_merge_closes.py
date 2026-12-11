@@ -180,6 +180,33 @@ class TestARevertOwesTheRowsAgain(unittest.TestCase):
         closed = {row.id: row for row in self.store.load() if not row.is_open}
         self.assertIn("merged in #640", closed[progress("#610").id].closed_by)
 
+    def test_a_failed_save_does_not_lose_the_revert(self):
+        # Codex at a679143: the revert was remembered as acted on before its rows were saved.
+        self.reverts.merged.append(("#630", "Reverts owner/swarmly#618", NOW + 60))
+        save_all = self.store.save_all
+
+        def fail(rows):
+            raise OSError("disk full")
+
+        self.store.save_all = fail
+        run(self.channel.owed_settle_from_github(now=NOW + 2 * R))
+        self.store.save_all = save_all
+        later = NOW + 4 * R
+        run(self.channel.owed_settle_from_github(now=later))
+        self.assertEqual(self.owed_on_610(later),
+                         sorted([progress("#610").id, handoff("#610").id, ci("#610").id]))
+
+    def test_a_stop_after_the_rows_are_saved_keeps_them_owed(self):
+        # The rows were saved, the revert was not remembered: a restart acts on it again.
+        self.reverts.merged.append(("#630", "Reverts owner/swarmly#618", NOW + 60))
+        self.channel._owed_save_reverts = lambda: None
+        run(self.channel.owed_settle_from_github(now=NOW + 2 * R))
+        for name in ("_owed_revert_state", "_owed_reverts_scanned", "_owed_reverts_listed"):
+            self.channel.__dict__.pop(name, None)             # a restart forgets them
+        later = NOW + 4 * R
+        run(self.channel.owed_settle_from_github(now=later))
+        self.assertEqual(len(self.owed_on_610(later)), 3)
+
     def test_a_revert_of_another_pr_or_another_repo_owes_nothing(self):
         self.reverts.merged.append(("#630", "Reverts owner/swarmly#617", NOW + 60))
         self.reverts.merged.append(("#631", "Reverts owner/other#618", NOW + 60))
