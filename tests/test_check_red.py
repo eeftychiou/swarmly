@@ -75,6 +75,26 @@ class TestTheClaim(unittest.TestCase):
             extra="Platform-gated test: not applicable — no platform test."))
         self.assertEqual(claim.platform, "")
 
+    def test_new_api_outside_the_red_block_does_not_authorise(self):
+        """A 'new API' note in Scope/Verified must not excuse a red error it does not cover."""
+        body = ("## Red\n\nAt parent 51e010d: `pytest tests/test_owed.py::TestX::test_y`\n\n"
+                "## Verified\n\nNew API: `Stall` is new, but not for this red.\n")
+        claim = check_red.parse_claim(body)
+        self.assertFalse(claim.new_api)
+
+    def test_the_red_block_ends_at_the_next_top_level_heading(self):
+        body = ("## Red\n\nAt parent 51e010d: `pytest tests/test_x.py::test_y`\n\n"
+                "## Live demonstrations\n\n`pytest tests/test_other.py::test_z`\n\n## Verified\n")
+        claim = check_red.parse_claim(body)
+        self.assertEqual(claim.tests, ["tests/test_x.py::test_y"])
+
+    def test_a_heading_inside_a_fence_does_not_end_the_red_block(self):
+        body = ("## Red\n\nAt parent 51e010d:\n```\n## captured output\n"
+                "FAILED tests/test_x.py::test_y - AssertionError: 1 != 2\n```\n")
+        claim = check_red.parse_claim(body)
+        self.assertTrue(claim.ok)
+        self.assertEqual(claim.tests, ["tests/test_x.py::test_y"])
+
     def test_a_missing_red_block_is_refused(self):
         claim = check_red.parse_claim("Closes #1\n\n## Verified\n\n- done")
         self.assertFalse(claim.ok)
@@ -108,10 +128,69 @@ class TestTheDecision(unittest.TestCase):
         self.assertEqual(refused.kind, "collection")
         self.assertTrue(check_red.classify(out, 2, self.claim(new_api=True)).ok)
 
-    def test_a_mix_with_one_assertion_replays(self):
+    def test_a_failure_outside_the_named_tests_is_refused(self):
         out = ("ERROR tests/test_y.py - ImportError: x\n"
                "FAILED tests/test_x.py::test_x - AssertionError: 1 != 2")
-        self.assertTrue(check_red.classify(out, 1, self.claim()).ok)
+        decision = check_red.classify(out, 1, self.claim())
+        self.assertFalse(decision.ok)
+        self.assertIn("not one of the tests", decision.reason)
+
+    def test_a_sibling_named_test_that_fails_is_not_credited_by_a_sibling_assertion(self):
+        claim = check_red.Claim(
+            parent="abc1234",
+            tests=["tests/test_x.py::test_x", "tests/test_y.py::test_y"],
+            files=["tests/test_x.py", "tests/test_y.py"])
+        out = ("ERROR tests/test_y.py - ImportError: x\n"
+               "FAILED tests/test_x.py::test_x - AssertionError: 1 != 2")
+        decision = check_red.classify(out, 1, claim)
+        self.assertFalse(decision.ok)
+        self.assertIn("second named test", decision.reason)
+
+    def test_the_named_test_must_be_the_one_that_fails(self):
+        out = "FAILED tests/test_x.py::test_other - AssertionError: 1 != 2"
+        decision = check_red.classify(out, 1, self.claim())
+        self.assertFalse(decision.ok)
+
+    def test_a_passing_named_test_is_not_credited_by_another_named_tests_failure(self):
+        claim = check_red.Claim(
+            parent="abc1234",
+            tests=["tests/test_x.py::test_x", "tests/test_y.py::test_y"],
+            files=["tests/test_x.py", "tests/test_y.py"])
+        out = ("FAILED tests/test_y.py::test_y - AssertionError: 1 != 2\n"
+               "1 failed, 1 passed in 0.1s")
+        decision = check_red.classify(out, 1, claim)
+        self.assertFalse(decision.ok)
+        self.assertIn("did not fail", decision.reason)
+
+    def test_a_collection_error_on_the_named_tests_file_can_replay(self):
+        claim = check_red.Claim(parent="abc1234", tests=["tests/test_x.py::test_x"],
+                                files=["tests/test_x.py"], new_api=True)
+        out = "ERROR tests/test_x.py - ImportError: cannot import name 'new_helper'"
+        decision = check_red.classify(out, 2, claim)
+        self.assertTrue(decision.ok, decision.reason)
+        self.assertEqual(decision.kind, "collection")
+
+    def test_reasons_omitted_on_the_summary_are_read_from_the_traceback_rows(self):
+        claim = check_red.Claim(parent="abc1234", tests=["tests/test_x.py"],
+                                files=["tests/test_x.py"])
+        out = ("/usr/lib/python3.11/unittest/case.py:703: AssertionError: 1 != 2\n"
+               "/usr/lib/python3.11/unittest/case.py:703: AssertionError: 3 != 4\n"
+               "FAILED tests/test_x.py::test_x\n"
+               "FAILED tests/test_x.py::test_y\n"
+               "2 failed in 0.1s")
+        self.assertTrue(check_red.classify(out, 1, claim).ok)
+
+    def test_an_unlabelled_error_cannot_hide_behind_an_assertion_row(self):
+        claim = check_red.Claim(parent="abc1234", tests=["tests/test_x.py"],
+                                files=["tests/test_x.py"])
+        out = ("/usr/lib/python3.11/unittest/case.py:703: AttributeError: no attribute 'check'\n"
+               "/usr/lib/python3.11/unittest/case.py:703: AssertionError: 1 != 2\n"
+               "FAILED tests/test_x.py::test_x\n"
+               "FAILED tests/test_x.py::test_y\n"
+               "2 failed in 0.1s")
+        decision = check_red.classify(out, 1, claim)
+        self.assertFalse(decision.ok)
+        self.assertIn("new API", decision.reason)
 
     def test_a_green_run_is_not_a_replay(self):
         decision = check_red.classify("2 passed in 0.1s", 0, self.claim())

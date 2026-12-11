@@ -901,7 +901,9 @@ template is [`.github/PULL_REQUEST_TEMPLATE.md`](../../.github/PULL_REQUEST_TEMP
 three lines on purpose, and QA asks for the test rather than growing the ritual.
 
 **Replay the red (W8, #633).** `python scripts/check_red.py --pr <n>` copies the PR's test
-files onto a worktree at the parent sha and runs them there: an assertion failure counts, a
-collection error counts only when the body says `new API`, and a skip names the platform where
-the test really runs. The CI job is **advisory** (it prints the decision and never blocks);
-blocking is the admin's later call.
+files onto a worktree at the parent sha and runs them there. The decision binds to the test the
+block names first: an assertion failure in it counts, a failure of any other named test refuses
+the replay (a mixed batch cannot credit a claim that did not fail), a collection error counts
+only when the `Red:` section itself says `new API`, and a skip names the platform where the test
+really runs. The CI job is **advisory** (it prints the decision and never blocks); blocking is
+the admin's later call.
