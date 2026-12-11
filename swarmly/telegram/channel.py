@@ -92,6 +92,7 @@ from swarmly.telegram.projects import (
     format_store_topics,
     merge_projects,
     parse_store_topics,
+    project_assigns,
     project_key_for,
     project_members,
     project_state,
@@ -467,6 +468,9 @@ ADDRESS_ALONE = "Address one of those handles alone if the work is meant for me.
 #: One drop notice per reason per topic per window: a peer that keeps naming this bot in the
 #: same dropped shape hears it once, not once per message.
 DROP_NOTICE_SECONDS = 600.0
+
+#: §6.4: the non-member line the admin may get, once per topic per hour.
+NONMEMBER_NOTICE_SECONDS = 3600.0
 #: A frozen bot tells a person who addresses it so at most once per topic per window.
 FROZEN_REMINDER_SECONDS = 600.0
 
@@ -657,6 +661,7 @@ class ChannelEvent:
     handoff: bool = False                  # set by routing: an expected hand-off, no cooldown
     cooldown_left: float = 0.0             # set by routing: a message to this bot the cooldown dropped
     unlinked: bool = False                 # set by routing: named here, but not linked to the topic
+    nonmember: str = ""                    # set by routing: outside the topic project's members
     replies_to_peer: Optional[str] = None  # the handle of another bot this message replies to
     self_task: bool = False                # a brief this agent gave itself (topic or membership)
     reassembled: bool = False              # #29: the split parts of one reply, joined already
@@ -1205,6 +1210,8 @@ class AgentChannel:
                                       reply_chars=config.limits.reply_chars)
 
         self._disabled_project_told: Set[Tuple[int, Optional[int], str]] = set()
+        # §6.4: the one non-member line the admin may get, once per topic per hour.
+        self._nonmember_told: Dict[Tuple[int, Optional[int]], float] = {}
         self._effective_projects: Dict[str, ProjectSettings] = {}
         self.router: ProjectRouter
         self._rebuild_router()
@@ -1881,6 +1888,12 @@ class AgentChannel:
                     return False, "a bare /owed: the coordinator answers it"
 
         if event.replies_to_bot:
+            # §6.4: a reply cannot carry a non-member into the project's turn either; the
+            # registry below never sees this path, so the same gate stands here.
+            nonmember = self._nonmember_project(event)
+            if nonmember:
+                event.nonmember = nonmember
+                return False, f"not a member of project {nonmember}"
             return True, "reply to this bot"
 
         # A person naming several bots in one message gets one turn: the first bot named acts
@@ -1920,8 +1933,12 @@ class AgentChannel:
         facts = self.state_link.route_facts(event.chat_id, event.thread_id)
         if facts is None:
             return None
+        project = self.router.project_for(event.chat_id, event.thread_id)
+        members = project_members(None, getattr(project, "members", None)) if project else {}
         facts = dataclasses.replace(
-            facts, quarantined=frozenset(self._quarantine_view()))
+            facts, quarantined=frozenset(self._quarantine_view()),
+            project=project.key if project is not None else "",
+            members=frozenset(K.norm(name) for name in members) or None)
         author = (self.config.peer_alias_for(event.author_username, event.author_id)
                   if event.author_is_bot else None)
         named = self._peer_handles_named(text)
@@ -1941,6 +1958,7 @@ class AgentChannel:
             author_handle=(event.author_username or "").lstrip("@").lower() or None)
         route = decide(facts, message)
         event.unlinked = route.refuse_unlinked
+        event.nonmember = route.nonmember
         return route.respond, route.reason
 
     def _peer_handles_named(self, text: str) -> List[str]:
@@ -1969,6 +1987,42 @@ class AgentChannel:
         me = K.norm(self.config.identity.alias)
         return any(isinstance(line, AssignLine) and K.norm(line.agent.lstrip("@")) == me
                    for line in parse_lines(text or ""))
+
+    def _nonmember_project(self, event: ChannelEvent) -> str:
+        """The project whose topic this bot is not a member of, or "" (§6.4).
+
+        A project whose record carries no members keeps the legacy reading -- every bot
+        bound to its topics works in it -- so only a non-empty ``members`` map gates.
+        """
+        project = self.router.project_for(event.chat_id, event.thread_id)
+        if project is None:
+            return ""
+        if not project_members(None, getattr(project, "members", None)):
+            return ""
+        return "" if project_assigns(project, self.config.identity.alias) else project.key
+
+    async def _nonmember_notice(self, event: ChannelEvent, key: str) -> None:
+        """§6.4: the admin naming a bot that isn't a project member gets one line, no turn.
+
+        Once per topic per hour. Anyone else gets nothing at all: a non-member ignores the
+        project's traffic silently, and a peer's transport drops "⚠️" notices."""
+        if not self._is_admin_event(event):
+            return
+        if not (event.replies_to_bot or self.mentions_me(event.text or "")
+                or self._assigned_to_me(event.text or "")):
+            return
+        topic_key = (int(event.chat_id), event.thread_id)
+        now = self._clock()
+        last = self._nonmember_told.get(topic_key)
+        if last is not None and now - last < NONMEMBER_NOTICE_SECONDS:
+            return
+        self._nonmember_told[topic_key] = now
+        alias = self.config.identity.alias
+        await self.send(
+            f"⚠️ I'm not assigned to project {key}. `/project assign {key} {alias} <role>` "
+            f"adds me.",
+            reply_to_message_id=event.message_id, chat_id=event.chat_id,
+            thread_id=event.thread_id, notice=True)
 
     async def _unlinked_notice(self, event: ChannelEvent) -> None:
         """Say once per window that this bot was named in a topic it is not linked to, so the
@@ -12031,6 +12085,8 @@ class AgentChannel:
             self.stats.ignored += 1
             if event.cooldown_left > 0:
                 await self._cooldown_notice(event)     # a notice, not a turn: still None
+            elif event.nonmember:
+                await self._nonmember_notice(event, event.nonmember)   # §6.4: admin only
             elif event.unlinked:
                 await self._unlinked_notice(event)     # phase 6: named, but not linked here
             else:
@@ -12053,8 +12109,9 @@ class AgentChannel:
                                    chat_id=event.chat_id, thread_id=event.thread_id,
                                    allow_when_frozen=True, address_peers=False)
 
-        # §5, Rule 5: an addressed REQUEST from a peer is acknowledged going in.
-        if self.replies is None:
+        # §5, Rule 5: an addressed REQUEST from a peer is acknowledged going in -- unless
+        # §6.4 keeps this bot out of the topic's project, where it stays silent (no ACK).
+        if self.replies is None and not self._nonmember_project(event):
             await self._ack_inbound_request(envelope, event)
 
         # §3: a topic bound to a disabled project is not routed to it and never runs a turn.
