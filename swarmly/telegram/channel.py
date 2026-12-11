@@ -664,6 +664,61 @@ class ChannelEvent:
     real_ingress: bool = False             # set by event_from_aiogram: a Telegram update
 
 
+@dataclass(frozen=True)
+class ProjectAction:
+    """One ``/project`` action: its usage line and the handler that runs it.
+
+    W7 (#625): the table is the one place a slice registers a command. A new action adds an
+    entry here plus its handler, instead of editing the shared usage literal and dispatch
+    block that made #615 conflict on every rebase.
+    """
+
+    usage: str
+    handler: str
+    #: ``list`` reads without the state store; every writing action needs it.
+    needs_store: bool = True
+
+
+#: A project key: letters, digits, ``.``, ``-`` and ``_`` (it is the record's path segment).
+_PROJECT_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+#: Every ``/project`` subcommand, in the order the help line advertises it.
+PROJECT_ACTIONS: Dict[str, ProjectAction] = {
+    "list": ProjectAction("/project list", "_project_list", needs_store=False),
+    "add": ProjectAction("/project add <github-url|owner/repo> [key] [here]", "_project_add"),
+    "bind": ProjectAction("/project bind <key>", "_project_bind"),
+    "unbind": ProjectAction("/project unbind <key>", "_project_bind"),
+    "pause": ProjectAction("/project pause <key>", "_project_state"),
+    "resume": ProjectAction("/project resume <key>", "_project_state"),
+    "archive": ProjectAction("/project archive <key>", "_project_state"),
+    "restore": ProjectAction("/project restore <key>", "_project_state"),
+    "disable": ProjectAction("/project disable <key>", "_project_toggle"),
+    "enable": ProjectAction("/project enable <key>", "_project_toggle"),
+    "assign": ProjectAction("/project assign <key> <bot> <role>[,<role>...]",
+                            "_project_members"),
+    "unassign": ProjectAction("/project unassign <key> <bot>", "_project_members"),
+    "order": ProjectAction("/project order <key> <bot> <bot> ...", "_project_members"),
+    "remove": ProjectAction("/project remove <key>", "_project_remove"),
+    "import": ProjectAction("/project import", "_project_import"),
+}
+
+
+def project_usage() -> str:
+    """The ``/project`` help line, generated from :data:`PROJECT_ACTIONS`."""
+    return "Usage: " + " | ".join(action.usage for action in PROJECT_ACTIONS.values())
+
+
+@dataclass
+class _ProjectCall:
+    """What one ``/project`` handler reads: the event, its args, the store and the home chat."""
+
+    event: ChannelEvent
+    args: List[str]
+    store: Any = None
+    home: Any = None
+
+
 class ControlRefused(Exception):
     """A control that cannot be carried out here, with the words to answer the presser."""
 
@@ -14376,10 +14431,12 @@ class AgentChannel:
         return changed
 
     async def _handle_project(self, event: ChannelEvent) -> Optional[str]:
-        """``/project list|add|bind|unbind|disable|enable|remove|import``.
+        """``/project <action>``: admin-only, any topic, dispatched through ``PROJECT_ACTIONS``.
 
-        Admin-only, any topic. Writes ``project/<key>`` to the shared state store and
-        rebuilds the router immediately.
+        Auth, parsing and the store-readiness gate are shared here; the action itself is the
+        table's handler. The record is written to the shared state store and the router is
+        rebuilt immediately. W7 (#625): the usage line is generated from the table, so a slice
+        adds one entry plus its handler instead of editing this block.
         """
         if not self._commands_enabled():
             return None
@@ -14410,477 +14467,517 @@ class AgentChannel:
             # An ``@bot`` there is the command's argument, not a peer the message addresses:
             # keep it (the same rule as ``/owed close @X``). Other actions read as before.
             args = command_args(event.text or "", keep_handles=True)
-        usage = ("Usage: /project list | /project add <github-url|owner/repo> [key] [here] | "
-                 "/project bind <key> | /project unbind <key> | /project pause <key> | "
-                 "/project resume <key> | /project archive <key> | /project restore <key> | "
-                 "/project disable <key> | /project enable <key> | "
-                 "/project assign <key> <bot> <role>[,<role>...] | "
-                 "/project unassign <key> <bot> | /project order <key> <bot> <bot> ... | "
-                 "/project remove <key> | /project import")
+        usage = project_usage()
         if not args:
             return usage
         action = args[0].lower()
-        if action == "list":
-            if len(args) != 1:
-                return "Usage: /project list"
-            projects = self.effective_projects()
-            if not projects:
-                return "No projects configured."
-            lines = [f"Projects ({len(projects)}):"]
-            for pkey in sorted(projects):
-                proj = projects[pkey]
-                state = "enabled" if getattr(proj, "enabled", True) else "disabled"
-                topic_strs = [
-                    str(tid) if (cid is None or cid == self.config.identity.home_channel_id)
-                    else f"{cid}/{tid}"
-                    for cid, tid in proj.topics
-                ]
-                topics_text = ",".join(topic_strs) if topic_strs else "none"
-                cwd_text = proj.cwd or "(none)"
-                lines.append(
-                    f"- {pkey}: repo={proj.repo} {state} topics=[{topics_text}] cwd={cwd_text}"
-                )
-            return "\n".join(lines)
+        entry = PROJECT_ACTIONS.get(action)
+        # An unknown action keeps the old order of refusals: the store gate first, then the
+        # table's help. Only ``list`` reads without the store.
+        needs_store = entry.needs_store if entry is not None else True
+        store = None
+        if needs_store:
+            if not self.state_link.enabled:
+                return ("State store is off (state.backend is not telegram); "
+                        "/project changes require the state store.")
+            store = self.state_link.store
+            if store is None or not store.ready:
+                return "State store is not ready yet; try again in a moment."
+        if entry is None:
+            return usage
+        call = _ProjectCall(
+            event=event,
+            args=args,
+            store=store,
+            home=self.config.identity.home_channel_id,
+        )
+        return await getattr(self, entry.handler)(call)
 
-        if not self.state_link.enabled:
-            return "State store is off (state.backend is not telegram); /project changes require the state store."
-        store = self.state_link.store
-        if store is None or not store.ready:
-            return "State store is not ready yet; try again in a moment."
+    async def _project_cas_write(self, store: Any, pkey: str,
+                                 build_next: Any) -> Tuple[bool, str]:
+        """Write ``project/<pkey>`` with the shared refresh/build/retry loop.
 
+        ``build_next`` reads the record it saw after a refresh and returns
+        ``(write?, payload, reply)``; a refusal returns its message without writing.
+        """
         from swarmly.state import keys as K
-        from swarmly.state.records import now_iso
-        _KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
-        home = self.config.identity.home_channel_id
 
-        def _topic_entry_for_event() -> Union[int, str]:
-            assert event.thread_id is not None
-            if home is None or int(event.chat_id) == int(home):
-                return int(event.thread_id)
-            return f"{int(event.chat_id)}/{int(event.thread_id)}"
-
-        def _topic_matches_event(topics_raw: Any) -> bool:
-            target_pair = (
-                None if (home is None or int(event.chat_id) == int(home)) else int(event.chat_id),
-                int(event.thread_id) if event.thread_id is not None else -1,
-            )
-            for cid, tid in parse_store_topics(topics_raw):
-                norm_cid = (
-                    None if (cid is None or (home is not None and int(cid) == int(home)))
-                    else int(cid)
-                )
-                if (norm_cid, int(tid)) == target_pair:
-                    return True
-            return False
-
-        async def _cas_write(pkey: str, build_next: Any) -> Tuple[bool, str]:
-            store_key = K.project(pkey)
-            for _ in range(3):
-                await store.refresh()
+        store_key = K.project(pkey)
+        for _ in range(3):
+            await store.refresh()
+            self._rebuild_router()
+            current = store.read(store_key)
+            ok, payload, msg = build_next(current)
+            if not ok:
+                return False, msg
+            res = await store.write(store_key, payload)
+            if res.applied:
                 self._rebuild_router()
-                current = store.read(store_key)
-                ok, payload, msg = build_next(current)
-                if not ok:
-                    return False, msg
-                res = await store.write(store_key, payload)
-                if res.applied:
-                    self._rebuild_router()
-                    return True, msg
-            await store.refresh()
-            self._rebuild_router()
-            return False, f"State store conflict for project '{pkey}'; try again."
+                return True, msg
+        await store.refresh()
+        self._rebuild_router()
+        return False, f"State store conflict for project '{pkey}'; try again."
 
-        def duplicate_project(pkey: str, repo: str) -> str:
-            """Why ``pkey``/``repo`` cannot be added now, or "".
+    def _project_duplicate(self, pkey: str, repo: str) -> str:
+        """Why ``pkey``/``repo`` cannot be added now, or "".
 
-            Read from the merge, so config-only projects count too. Called once before the
-            GitHub probe (a cheap refusal) and again inside the CAS after ``store.refresh()``
-            -- the authoritative check, because a peer may have written while we probed.
-            """
-            existing = self.effective_projects()
-            same_key = next((key for key in existing if key.lower() == pkey.lower()), None)
-            if same_key is not None:
-                return f"Project '{same_key}' already exists; pass a different key."
-            for other_key, other in existing.items():
-                if str(getattr(other, "repo", "") or "").strip().lower() == repo.lower():
-                    return f"Repository {repo} is already project '{other_key}'."
-            return ""
+        Read from the merge, so config-only projects count too. Called once before the
+        GitHub probe (a cheap refusal) and again inside the CAS after ``store.refresh()``
+        -- the authoritative check, because a peer may have written while we probed.
+        """
+        existing = self.effective_projects()
+        same_key = next((key for key in existing if key.lower() == pkey.lower()), None)
+        if same_key is not None:
+            return f"Project '{same_key}' already exists; pass a different key."
+        for other_key, other in existing.items():
+            if str(getattr(other, "repo", "") or "").strip().lower() == repo.lower():
+                return f"Repository {repo} is already project '{other_key}'."
+        return ""
 
-        if action == "add":
-            tokens = list(args[1:])
-            if not tokens or len(tokens) > 3:
-                return "Usage: /project add <github-url|owner/repo> [key] [here]"
-            repo = repo_owner_name(tokens[0])
-            explicit_key = ""
-            rest = tokens[1:]
-            if repo is None:
-                if len(tokens) < 2:
-                    return (f"Invalid repo {tokens[0]!r}: expected a GitHub URL or "
-                            f"'owner/name'.")
-                # The earlier ``<key> <owner/repo> [here]`` form stays readable.
-                explicit_key, rest = tokens[0], tokens[1:]
-                repo = repo_owner_name(rest[0])
-                if repo is None:
-                    return (f"Invalid repo {rest[0]!r}: expected a GitHub URL or "
-                            f"'owner/name'.")
-                rest = rest[1:]
-                if not _KEY_RE.fullmatch(explicit_key):
-                    return (f"Invalid project key {explicit_key!r}: use letters, digits, "
-                            f"'.', '-' or '_'.")
-            bind_here = bool(rest) and rest[-1].lower() == "here"
-            if bind_here:
-                rest = rest[:-1]
-            if len(rest) > 1:
-                return "Usage: /project add <github-url|owner/repo> [key] [here]"
-            if rest:
-                explicit_key = rest[0].strip()
-            pkey = explicit_key or project_key_for(repo)
-            if not _KEY_RE.fullmatch(pkey):
-                return (f"Invalid project key {pkey!r}: use letters, digits, '.', '-' "
-                        f"or '_'.")
-            if bind_here and event.thread_id is None:
-                return ("Usage: /project add <github-url|owner/repo> [key] [here] "
-                        "('here' must be run inside a topic).")
-            duplicate = duplicate_project(pkey, repo)
-            if duplicate:
-                return duplicate
-            if getattr(self.config, "github", None) and self.config.github.login:
-                # §5.4: the account that will poll and clone the repo must be able to read it.
-                # A 15 s gh call; off the loop so a slow GitHub does not hold the transport.
-                problem = await asyncio.to_thread(
-                    repo_readable, repo,
-                    token_env=self.config.github.token_env,
-                    login=self.config.github.login)
-                if problem:
-                    return problem
-            topics_list = [_topic_entry_for_event()] if bind_here else []
+    def _project_topic_entry(self, event: ChannelEvent, home: Any) -> Union[int, str]:
+        """The store's topic entry for the event's topic (``<thread>`` or ``<chat>/<thread>``)."""
+        assert event.thread_id is not None
+        if home is None or int(event.chat_id) == int(home):
+            return int(event.thread_id)
+        return f"{int(event.chat_id)}/{int(event.thread_id)}"
 
-            def build_add(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
-                if current is not None:
-                    return False, None, (
-                        f"Project '{pkey}' already exists (repo {current.get('repo')}); "
-                        "use /project bind, enable, or remove."
-                    )
-                # Re-check inside the CAS, after ``_cas_write``'s refresh: the pre-probe
-                # check can be stale by now, and the store's per-key CAS cannot notice a
-                # same-repo record another add wrote under a different key.
-                duplicate = duplicate_project(pkey, repo)
-                if duplicate:
-                    return False, None, duplicate
-                if bind_here:
-                    other = self.router.project_for(
-                        event.chat_id, event.thread_id, include_disabled=True
-                    )
-                    if other is not None and other.key != pkey:
-                        return False, None, (
-                            f"Topic {event.thread_id} is already bound to project '{other.key}'."
-                        )
-                payload = {
-                    "repo": repo,
-                    "topics": topics_list,
-                    # §5.1 record v2: state is the word, enabled rides along for one release.
-                    "state": "active",
-                    "enabled": True,
-                    "members": {},
-                    "worktrees": False,
-                    "reply_chars": None,
-                    "updated_by": self.config.identity.alias,
-                    "updated_at": now_iso(),
-                }
-                suffix = f", bound topic {event.thread_id}" if bind_here else ""
-                return True, payload, f"Project '{pkey}' added (repo={repo}, state=active{suffix})."
+    def _project_topic_matches(self, event: ChannelEvent, home: Any, topics_raw: Any) -> bool:
+        """Whether the stored ``topics`` already names the event's topic."""
+        target_pair = (
+            None if (home is None or int(event.chat_id) == int(home)) else int(event.chat_id),
+            int(event.thread_id) if event.thread_id is not None else -1,
+        )
+        for cid, tid in parse_store_topics(topics_raw):
+            norm_cid = (
+                None if (cid is None or (home is not None and int(cid) == int(home)))
+                else int(cid)
+            )
+            if (norm_cid, int(tid)) == target_pair:
+                return True
+        return False
 
-            async with self._project_add_lock:
-                _ok, reply = await _cas_write(pkey, build_add)
-            return reply
-
-        if action in ("bind", "unbind"):
-            if len(args) != 2:
-                return f"Usage: /project {action} <key>"
-            if event.thread_id is None:
-                return f"Run /project {action} <key> inside a topic."
-            pkey = args[1].strip()
-            if not _KEY_RE.fullmatch(pkey):
-                return f"Unknown project '{pkey}'."
-
-            def build_bind(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
-                if action == "bind":
-                    other = self.router.project_for(
-                        event.chat_id, event.thread_id, include_disabled=True
-                    )
-                    if other is not None and other.key != pkey:
-                        return False, None, (
-                            f"Topic {event.thread_id} is already bound to project '{other.key}'."
-                        )
-                base = current
-                if base is None:
-                    local = self.config.projects.get(pkey)
-                    if local is None:
-                        return False, None, f"Unknown project '{pkey}'."
-                    base = project_to_record(
-                        local, updated_by=self.config.identity.alias,
-                        updated_at=now_iso(), home_chat_id=home,
-                    )
-                else:
-                    base = dict(base)
-                parsed_topics = parse_store_topics(base.get("topics"))
-                entry_pair = (
-                    None if (home is None or int(event.chat_id) == int(home))
-                    else int(event.chat_id),
-                    int(event.thread_id),
-                )
-                already = _topic_matches_event(base.get("topics"))
-                if action == "bind":
-                    if already and current is not None:
-                        return False, None, f"Topic {event.thread_id} is already bound to project '{pkey}'."
-                    if not already:
-                        parsed_topics.append(entry_pair)
-                    msg = f"Bound topic {event.thread_id} to project '{pkey}'."
-                else:
-                    if not already:
-                        return False, None, f"Topic {event.thread_id} was not bound to project '{pkey}'."
-                    parsed_topics = [
-                        (cid, tid) for cid, tid in parsed_topics
-                        if not (
-                            (None if (cid is None or (home is not None and int(cid) == int(home)))
-                             else int(cid)) == entry_pair[0]
-                            and int(tid) == entry_pair[1]
-                        )
-                    ]
-                    msg = f"Unbound topic {event.thread_id} from project '{pkey}'."
-                base["topics"] = format_store_topics(parsed_topics, home)
-                base["updated_by"] = self.config.identity.alias
-                base["updated_at"] = now_iso()
-                return True, base, msg
-
-            _ok, reply = await _cas_write(pkey, build_bind)
-            return reply
-
-        if action in ("disable", "enable"):
-            if len(args) != 2:
-                return f"Usage: /project {action} <key>"
-            pkey = args[1].strip()
-            if not _KEY_RE.fullmatch(pkey):
-                return f"Unknown project '{pkey}'."
-            want_enabled = (action == "enable")
-
-            def build_toggle(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
-                base = current
-                if base is None:
-                    local = self.config.projects.get(pkey)
-                    if local is None:
-                        return False, None, f"Unknown project '{pkey}'."
-                    base = project_to_record(
-                        local, updated_by=self.config.identity.alias,
-                        updated_at=now_iso(), home_chat_id=home,
-                    )
-                else:
-                    base = dict(base)
-                # §5.1/4.1: ``state`` is the record's word; ``enabled`` rides with it for one
-                # release so an older reader still understands the record.
-                base["state"] = "active" if want_enabled else "paused"
-                base["enabled"] = want_enabled
-                base["updated_by"] = self.config.identity.alias
-                base["updated_at"] = now_iso()
-                word = "enabled" if want_enabled else "disabled"
-                return True, base, f"Project '{pkey}' {word}."
-
-            _ok, reply = await _cas_write(pkey, build_toggle)
-            return reply
-
-        if action in ("pause", "resume", "archive", "restore"):
-            if len(args) != 2:
-                return f"Usage: /project {action} <key>"
-            pkey = args[1].strip()
-            if not _KEY_RE.fullmatch(pkey):
-                return f"Unknown project '{pkey}'."
-            wanted = {"pause": "paused", "resume": "active", "archive": "archived",
-                      "restore": "active"}[action]
-            word = {"pause": "paused", "resume": "resumed", "archive": "archived",
-                    "restore": "restored"}[action]
-
-            def build_state(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
-                base = current
-                if base is None:
-                    local = self.config.projects.get(pkey)
-                    if local is None:
-                        return False, None, f"Unknown project '{pkey}'."
-                    base = project_to_record(
-                        local, updated_by=self.config.identity.alias,
-                        updated_at=now_iso(), home_chat_id=home,
-                    )
-                else:
-                    base = dict(base)
-                # §5.1/§5.2: state is the record's word (enabled rides beside it), and
-                # archive is reversible: restore (or resume) is how it comes back.
-                base["state"] = wanted
-                base["enabled"] = wanted == "active"
-                base["updated_by"] = self.config.identity.alias
-                base["updated_at"] = now_iso()
-                return True, base, f"Project '{pkey}' {word}."
-
-            _ok, reply = await _cas_write(pkey, build_state)
-            return reply
-
-        if action in ("assign", "unassign", "order"):
-            if action == "assign" and len(args) < 4:
-                return "Usage: /project assign <key> <bot> <role>[,<role>...]"
-            if action == "unassign" and len(args) != 3:
-                return "Usage: /project unassign <key> <bot>"
-            if action == "order" and len(args) < 3:
-                return "Usage: /project order <key> <bot> <bot> ..."
-            pkey = args[1].strip()
-            if not _KEY_RE.fullmatch(pkey):
-                return f"Unknown project '{pkey}'."
-            bot = str(args[2]).strip().lstrip("@")
-            if not bot:
-                return f"Usage: /project {action} <key> <bot>"
-            roles: List[str] = []
-            if action == "assign":
-                try:
-                    roles = role_rules.normalize_roles(args[3:])
-                except role_rules.UnknownRole as exc:
-                    return (f"Unknown role '{exc}'. Roles: "
-                            f"{', '.join(role_rules.ROLES)}.")
-                if not roles:
-                    return "Usage: /project assign <key> <bot> <role>[,<role>...]"
-                reason = role_rules.check_roles(roles)
-                if reason:
-                    return f"Cannot assign {bot} to '{pkey}': {reason}."
-
-            def build_members(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
-                base = current
-                if base is None:
-                    local = self.config.projects.get(pkey)
-                    if local is None:
-                        return False, None, f"Unknown project '{pkey}'."
-                    base = project_to_record(
-                        local, updated_by=self.config.identity.alias,
-                        updated_at=now_iso(), home_chat_id=home,
-                    )
-                else:
-                    base = dict(base)
-                members = project_members(base)
-                canonical = self.config.peer_alias_for(bot) or bot
-                existing = next((alias for alias in members
-                                 if alias.lower() in (canonical.lower(), bot.lower())), None)
-                alias = existing or canonical
-                if action == "order":
-                    if not members:
-                        return False, None, (f"Cannot set the order: '{pkey}' has no "
-                                             f"members.")
-                    wanted: List[str] = []
-                    for raw in args[2:]:
-                        one = str(raw).strip().lstrip("@")
-                        one = self.config.peer_alias_for(one) or one
-                        match = next((name for name in members
-                                      if name.lower() == one.lower()), None)
-                        if match is None:
-                            return False, None, (f"Cannot set the order: {one} is not a "
-                                                 f"member of '{pkey}'.")
-                        if match in wanted:
-                            return False, None, (f"Cannot set the order: {match} appears "
-                                                 f"twice.")
-                        wanted.append(match)
-                    missing = [name for name in members if name not in wanted]
-                    if missing:
-                        return False, None, ("Cannot set the order: missing "
-                                             + ", ".join(missing) + ".")
-                    ordered = {name: members[name] for name in wanted}
-                else:
-                    ordered = dict(members)
-                    if action == "assign":
-                        ordered[alias] = {"roles": list(roles)}
-                    else:
-                        if alias not in ordered:
-                            return False, None, (f"Cannot unassign {alias}: not a member "
-                                                 f"of '{pkey}'.")
-                        del ordered[alias]
-                    # A hand-written record may spell it differently; the invariant is
-                    # about the role, not the spelling.
-                    holders = [name for name, spec in ordered.items()
-                               if any(str(role).strip().lower() == "coordinator"
-                                      for role in (spec or {}).get("roles", []))]
-                    if len(holders) > 1:
-                        return False, None, (f"Cannot assign coordinator to {alias}: "
-                                             f"{holders[0]} already holds it in '{pkey}'.")
-                    if not holders:
-                        if action == "unassign":
-                            return False, None, (f"Cannot unassign {alias}: it is the only "
-                                                 f"coordinator of '{pkey}'.")
-                        return False, None, (f"Cannot assign {alias} to '{pkey}': the "
-                                             f"project would have no coordinator.")
-                base["members"] = ordered
-                base["updated_by"] = self.config.identity.alias
-                base["updated_at"] = now_iso()
-                if action == "assign":
-                    msg = f"Assigned {alias} to '{pkey}' as {', '.join(roles)}."
-                elif action == "unassign":
-                    msg = f"Unassigned {alias} from '{pkey}'."
-                else:
-                    msg = f"Order for '{pkey}': " + " \u2192 ".join(ordered) + "."
-                return True, base, msg
-
-            _ok, reply = await _cas_write(pkey, build_members)
-            return reply
-
-        if action == "remove":
-            if len(args) != 2:
-                return "Usage: /project remove <key>"
-            pkey = args[1].strip()
-            if not _KEY_RE.fullmatch(pkey):
-                return f"Unknown project '{pkey}'."
-
-            def build_remove(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
-                if current is None:
-                    return False, None, f"No store record for project '{pkey}'."
-                note = " (still present in config.yaml)" if pkey in self.config.projects else ""
-                return True, None, f"Removed project '{pkey}' (checkout left on disk{note})."
-
-            _ok, reply = await _cas_write(pkey, build_remove)
-            return reply
-
-        if action == "import":
-            if len(args) != 1:
-                return "Usage: /project import"
-            if not self.config.projects:
-                return "No projects in config.yaml to import."
-            await store.refresh()
-            to_write: List[Tuple[str, Dict[str, Any]]] = []
-            skipped: List[str] = []
-            for pkey, proj in sorted(self.config.projects.items()):
-                store_key = K.project(pkey)
-                if store.read(store_key) is not None:
-                    skipped.append(pkey)
-                    continue
-                to_write.append((
-                    store_key,
-                    project_to_record(
-                        proj,
-                        updated_by=self.config.identity.alias,
-                        updated_at=now_iso(),
-                        home_chat_id=home,
-                    ),
-                ))
-            if not to_write:
-                return (
-                    f"All {len(skipped)} config.yaml project(s) already exist in the store: "
-                    f"{', '.join(skipped)}."
-                )
-            results = await store.write_many(to_write)
-            imported = [K.project_of(r.key) or r.key for r in results if r.applied]
-            failed = [K.project_of(r.key) or r.key for r in results if not r.applied]
-            self._rebuild_router()
-            parts = [
-                f"Imported {len(imported)} project(s) from config.yaml: {', '.join(imported) or 'none'}"
+    async def _project_list(self, call: _ProjectCall) -> str:
+        """``/project list``: the merged view, no store write."""
+        event, args, store, home = call.event, call.args, call.store, call.home
+        if len(args) != 1:
+            return "Usage: /project list"
+        projects = self.effective_projects()
+        if not projects:
+            return "No projects configured."
+        lines = [f"Projects ({len(projects)}):"]
+        for pkey in sorted(projects):
+            proj = projects[pkey]
+            state = "enabled" if getattr(proj, "enabled", True) else "disabled"
+            topic_strs = [
+                str(tid) if (cid is None or cid == self.config.identity.home_channel_id)
+                else f"{cid}/{tid}"
+                for cid, tid in proj.topics
             ]
-            if skipped:
-                parts.append(f"skipped {len(skipped)} already in store ({', '.join(skipped)})")
-            if failed:
-                parts.append(f"conflicted on {', '.join(failed)}")
-            return "; ".join(parts) + "."
+            topics_text = ",".join(topic_strs) if topic_strs else "none"
+            cwd_text = proj.cwd or "(none)"
+            lines.append(
+                f"- {pkey}: repo={proj.repo} {state} topics=[{topics_text}] cwd={cwd_text}"
+            )
+        return "\n".join(lines)
 
-        return usage
+    async def _project_add(self, call: _ProjectCall) -> str:
+        """``/project add``: parse the repo, probe it, then write the record."""
+        event, args, store, home = call.event, call.args, call.store, call.home
+        from swarmly.state.records import now_iso
+        tokens = list(args[1:])
+        if not tokens or len(tokens) > 3:
+            return "Usage: /project add <github-url|owner/repo> [key] [here]"
+        repo = repo_owner_name(tokens[0])
+        explicit_key = ""
+        rest = tokens[1:]
+        if repo is None:
+            if len(tokens) < 2:
+                return (f"Invalid repo {tokens[0]!r}: expected a GitHub URL or "
+                        f"'owner/name'.")
+            # The earlier ``<key> <owner/repo> [here]`` form stays readable.
+            explicit_key, rest = tokens[0], tokens[1:]
+            repo = repo_owner_name(rest[0])
+            if repo is None:
+                return (f"Invalid repo {rest[0]!r}: expected a GitHub URL or "
+                        f"'owner/name'.")
+            rest = rest[1:]
+            if not _PROJECT_KEY_RE.fullmatch(explicit_key):
+                return (f"Invalid project key {explicit_key!r}: use letters, digits, "
+                        f"'.', '-' or '_'.")
+        bind_here = bool(rest) and rest[-1].lower() == "here"
+        if bind_here:
+            rest = rest[:-1]
+        if len(rest) > 1:
+            return "Usage: /project add <github-url|owner/repo> [key] [here]"
+        if rest:
+            explicit_key = rest[0].strip()
+        pkey = explicit_key or project_key_for(repo)
+        if not _PROJECT_KEY_RE.fullmatch(pkey):
+            return (f"Invalid project key {pkey!r}: use letters, digits, '.', '-' "
+                    f"or '_'.")
+        if bind_here and event.thread_id is None:
+            return ("Usage: /project add <github-url|owner/repo> [key] [here] "
+                    "('here' must be run inside a topic).")
+        duplicate = self._project_duplicate(pkey, repo)
+        if duplicate:
+            return duplicate
+        if getattr(self.config, "github", None) and self.config.github.login:
+            # §5.4: the account that will poll and clone the repo must be able to read it.
+            # A 15 s gh call; off the loop so a slow GitHub does not hold the transport.
+            problem = await asyncio.to_thread(
+                repo_readable, repo,
+                token_env=self.config.github.token_env,
+                login=self.config.github.login)
+            if problem:
+                return problem
+        topics_list = [self._project_topic_entry(event, home)] if bind_here else []
+
+        def build_add(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            if current is not None:
+                return False, None, (
+                    f"Project '{pkey}' already exists (repo {current.get('repo')}); "
+                    "use /project bind, enable, or remove."
+                )
+            # Re-check inside the CAS, after ``_project_cas_write``'s refresh: the pre-probe
+            # check can be stale by now, and the store's per-key CAS cannot notice a
+            # same-repo record another add wrote under a different key.
+            duplicate = self._project_duplicate(pkey, repo)
+            if duplicate:
+                return False, None, duplicate
+            if bind_here:
+                other = self.router.project_for(
+                    event.chat_id, event.thread_id, include_disabled=True
+                )
+                if other is not None and other.key != pkey:
+                    return False, None, (
+                        f"Topic {event.thread_id} is already bound to project '{other.key}'."
+                    )
+            payload = {
+                "repo": repo,
+                "topics": topics_list,
+                # §5.1 record v2: state is the word, enabled rides along for one release.
+                "state": "active",
+                "enabled": True,
+                "members": {},
+                "worktrees": False,
+                "reply_chars": None,
+                "updated_by": self.config.identity.alias,
+                "updated_at": now_iso(),
+            }
+            suffix = f", bound topic {event.thread_id}" if bind_here else ""
+            return True, payload, f"Project '{pkey}' added (repo={repo}, state=active{suffix})."
+
+        async with self._project_add_lock:
+            _ok, reply = await self._project_cas_write(store, pkey, build_add)
+        return reply
+
+    async def _project_bind(self, call: _ProjectCall) -> str:
+        """``/project bind|unbind``: move one topic binding on the record."""
+        event, args, store, home = call.event, call.args, call.store, call.home
+        action = args[0].lower()
+        from swarmly.state.records import now_iso
+        if len(args) != 2:
+            return f"Usage: /project {action} <key>"
+        if event.thread_id is None:
+            return f"Run /project {action} <key> inside a topic."
+        pkey = args[1].strip()
+        if not _PROJECT_KEY_RE.fullmatch(pkey):
+            return f"Unknown project '{pkey}'."
+
+        def build_bind(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            if action == "bind":
+                other = self.router.project_for(
+                    event.chat_id, event.thread_id, include_disabled=True
+                )
+                if other is not None and other.key != pkey:
+                    return False, None, (
+                        f"Topic {event.thread_id} is already bound to project '{other.key}'."
+                    )
+            base = current
+            if base is None:
+                local = self.config.projects.get(pkey)
+                if local is None:
+                    return False, None, f"Unknown project '{pkey}'."
+                base = project_to_record(
+                    local, updated_by=self.config.identity.alias,
+                    updated_at=now_iso(), home_chat_id=home,
+                )
+            else:
+                base = dict(base)
+            parsed_topics = parse_store_topics(base.get("topics"))
+            entry_pair = (
+                None if (home is None or int(event.chat_id) == int(home))
+                else int(event.chat_id),
+                int(event.thread_id),
+            )
+            already = self._project_topic_matches(event, home, base.get("topics"))
+            if action == "bind":
+                if already and current is not None:
+                    return False, None, f"Topic {event.thread_id} is already bound to project '{pkey}'."
+                if not already:
+                    parsed_topics.append(entry_pair)
+                msg = f"Bound topic {event.thread_id} to project '{pkey}'."
+            else:
+                if not already:
+                    return False, None, f"Topic {event.thread_id} was not bound to project '{pkey}'."
+                parsed_topics = [
+                    (cid, tid) for cid, tid in parsed_topics
+                    if not (
+                        (None if (cid is None or (home is not None and int(cid) == int(home)))
+                         else int(cid)) == entry_pair[0]
+                        and int(tid) == entry_pair[1]
+                    )
+                ]
+                msg = f"Unbound topic {event.thread_id} from project '{pkey}'."
+            base["topics"] = format_store_topics(parsed_topics, home)
+            base["updated_by"] = self.config.identity.alias
+            base["updated_at"] = now_iso()
+            return True, base, msg
+
+        _ok, reply = await self._project_cas_write(store, pkey, build_bind)
+        return reply
+
+    async def _project_toggle(self, call: _ProjectCall) -> str:
+        """``/project enable|disable``: the active/paused aliases of 4.1."""
+        event, args, store, home = call.event, call.args, call.store, call.home
+        action = args[0].lower()
+        from swarmly.state.records import now_iso
+        if len(args) != 2:
+            return f"Usage: /project {action} <key>"
+        pkey = args[1].strip()
+        if not _PROJECT_KEY_RE.fullmatch(pkey):
+            return f"Unknown project '{pkey}'."
+        want_enabled = (action == "enable")
+
+        def build_toggle(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            base = current
+            if base is None:
+                local = self.config.projects.get(pkey)
+                if local is None:
+                    return False, None, f"Unknown project '{pkey}'."
+                base = project_to_record(
+                    local, updated_by=self.config.identity.alias,
+                    updated_at=now_iso(), home_chat_id=home,
+                )
+            else:
+                base = dict(base)
+            # §5.1/4.1: ``state`` is the record's word; ``enabled`` rides with it for one
+            # release so an older reader still understands the record.
+            base["state"] = "active" if want_enabled else "paused"
+            base["enabled"] = want_enabled
+            base["updated_by"] = self.config.identity.alias
+            base["updated_at"] = now_iso()
+            word = "enabled" if want_enabled else "disabled"
+            return True, base, f"Project '{pkey}' {word}."
+
+        _ok, reply = await self._project_cas_write(store, pkey, build_toggle)
+        return reply
+
+    async def _project_state(self, call: _ProjectCall) -> str:
+        """``/project pause|resume|archive|restore`` (§5.2, 4.3)."""
+        event, args, store, home = call.event, call.args, call.store, call.home
+        action = args[0].lower()
+        from swarmly.state.records import now_iso
+        if len(args) != 2:
+            return f"Usage: /project {action} <key>"
+        pkey = args[1].strip()
+        if not _PROJECT_KEY_RE.fullmatch(pkey):
+            return f"Unknown project '{pkey}'."
+        wanted = {"pause": "paused", "resume": "active", "archive": "archived",
+                  "restore": "active"}[action]
+        word = {"pause": "paused", "resume": "resumed", "archive": "archived",
+                "restore": "restored"}[action]
+
+        def build_state(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            base = current
+            if base is None:
+                local = self.config.projects.get(pkey)
+                if local is None:
+                    return False, None, f"Unknown project '{pkey}'."
+                base = project_to_record(
+                    local, updated_by=self.config.identity.alias,
+                    updated_at=now_iso(), home_chat_id=home,
+                )
+            else:
+                base = dict(base)
+            # §5.1/§5.2: state is the record's word (enabled rides beside it), and
+            # archive is reversible: restore (or resume) is how it comes back.
+            base["state"] = wanted
+            base["enabled"] = wanted == "active"
+            base["updated_by"] = self.config.identity.alias
+            base["updated_at"] = now_iso()
+            return True, base, f"Project '{pkey}' {word}."
+
+        _ok, reply = await self._project_cas_write(store, pkey, build_state)
+        return reply
+
+    async def _project_members(self, call: _ProjectCall) -> str:
+        """``/project assign|unassign|order``: the members map (4.4)."""
+        event, args, store, home = call.event, call.args, call.store, call.home
+        action = args[0].lower()
+        from swarmly.state.records import now_iso
+        if action == "assign" and len(args) < 4:
+            return "Usage: /project assign <key> <bot> <role>[,<role>...]"
+        if action == "unassign" and len(args) != 3:
+            return "Usage: /project unassign <key> <bot>"
+        if action == "order" and len(args) < 3:
+            return "Usage: /project order <key> <bot> <bot> ..."
+        pkey = args[1].strip()
+        if not _PROJECT_KEY_RE.fullmatch(pkey):
+            return f"Unknown project '{pkey}'."
+        bot = str(args[2]).strip().lstrip("@")
+        if not bot:
+            return f"Usage: /project {action} <key> <bot>"
+        roles: List[str] = []
+        if action == "assign":
+            try:
+                roles = role_rules.normalize_roles(args[3:])
+            except role_rules.UnknownRole as exc:
+                return (f"Unknown role '{exc}'. Roles: "
+                        f"{', '.join(role_rules.ROLES)}.")
+            if not roles:
+                return "Usage: /project assign <key> <bot> <role>[,<role>...]"
+            reason = role_rules.check_roles(roles)
+            if reason:
+                return f"Cannot assign {bot} to '{pkey}': {reason}."
+
+        def build_members(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            base = current
+            if base is None:
+                local = self.config.projects.get(pkey)
+                if local is None:
+                    return False, None, f"Unknown project '{pkey}'."
+                base = project_to_record(
+                    local, updated_by=self.config.identity.alias,
+                    updated_at=now_iso(), home_chat_id=home,
+                )
+            else:
+                base = dict(base)
+            members = project_members(base)
+            canonical = self.config.peer_alias_for(bot) or bot
+            existing = next((alias for alias in members
+                             if alias.lower() in (canonical.lower(), bot.lower())), None)
+            alias = existing or canonical
+            if action == "order":
+                if not members:
+                    return False, None, (f"Cannot set the order: '{pkey}' has no "
+                                         f"members.")
+                wanted: List[str] = []
+                for raw in args[2:]:
+                    one = str(raw).strip().lstrip("@")
+                    one = self.config.peer_alias_for(one) or one
+                    match = next((name for name in members
+                                  if name.lower() == one.lower()), None)
+                    if match is None:
+                        return False, None, (f"Cannot set the order: {one} is not a "
+                                             f"member of '{pkey}'.")
+                    if match in wanted:
+                        return False, None, (f"Cannot set the order: {match} appears "
+                                             f"twice.")
+                    wanted.append(match)
+                missing = [name for name in members if name not in wanted]
+                if missing:
+                    return False, None, ("Cannot set the order: missing "
+                                         + ", ".join(missing) + ".")
+                ordered = {name: members[name] for name in wanted}
+            else:
+                ordered = dict(members)
+                if action == "assign":
+                    ordered[alias] = {"roles": list(roles)}
+                else:
+                    if alias not in ordered:
+                        return False, None, (f"Cannot unassign {alias}: not a member "
+                                             f"of '{pkey}'.")
+                    del ordered[alias]
+                # A hand-written record may spell it differently; the invariant is
+                # about the role, not the spelling.
+                holders = [name for name, spec in ordered.items()
+                           if any(str(role).strip().lower() == "coordinator"
+                                  for role in (spec or {}).get("roles", []))]
+                if len(holders) > 1:
+                    return False, None, (f"Cannot assign coordinator to {alias}: "
+                                         f"{holders[0]} already holds it in '{pkey}'.")
+                if not holders:
+                    if action == "unassign":
+                        return False, None, (f"Cannot unassign {alias}: it is the only "
+                                             f"coordinator of '{pkey}'.")
+                    return False, None, (f"Cannot assign {alias} to '{pkey}': the "
+                                         f"project would have no coordinator.")
+            base["members"] = ordered
+            base["updated_by"] = self.config.identity.alias
+            base["updated_at"] = now_iso()
+            if action == "assign":
+                msg = f"Assigned {alias} to '{pkey}' as {', '.join(roles)}."
+            elif action == "unassign":
+                msg = f"Unassigned {alias} from '{pkey}'."
+            else:
+                msg = f"Order for '{pkey}': " + " \u2192 ".join(ordered) + "."
+            return True, base, msg
+
+        _ok, reply = await self._project_cas_write(store, pkey, build_members)
+        return reply
+
+    async def _project_remove(self, call: _ProjectCall) -> str:
+        """``/project remove``: drop the store record, leave the checkout."""
+        event, args, store, home = call.event, call.args, call.store, call.home
+        if len(args) != 2:
+            return "Usage: /project remove <key>"
+        pkey = args[1].strip()
+        if not _PROJECT_KEY_RE.fullmatch(pkey):
+            return f"Unknown project '{pkey}'."
+
+        def build_remove(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            if current is None:
+                return False, None, f"No store record for project '{pkey}'."
+            note = " (still present in config.yaml)" if pkey in self.config.projects else ""
+            return True, None, f"Removed project '{pkey}' (checkout left on disk{note})."
+
+        _ok, reply = await self._project_cas_write(store, pkey, build_remove)
+        return reply
+
+    async def _project_import(self, call: _ProjectCall) -> str:
+        """``/project import``: copy config.yaml projects into the store."""
+        event, args, store, home = call.event, call.args, call.store, call.home
+        from swarmly.state.records import now_iso
+        from swarmly.state import keys as K
+        if len(args) != 1:
+            return "Usage: /project import"
+        if not self.config.projects:
+            return "No projects in config.yaml to import."
+        await store.refresh()
+        to_write: List[Tuple[str, Dict[str, Any]]] = []
+        skipped: List[str] = []
+        for pkey, proj in sorted(self.config.projects.items()):
+            store_key = K.project(pkey)
+            if store.read(store_key) is not None:
+                skipped.append(pkey)
+                continue
+            to_write.append((
+                store_key,
+                project_to_record(
+                    proj,
+                    updated_by=self.config.identity.alias,
+                    updated_at=now_iso(),
+                    home_chat_id=home,
+                ),
+            ))
+        if not to_write:
+            return (
+                f"All {len(skipped)} config.yaml project(s) already exist in the store: "
+                f"{', '.join(skipped)}."
+            )
+        results = await store.write_many(to_write)
+        imported = [K.project_of(r.key) or r.key for r in results if r.applied]
+        failed = [K.project_of(r.key) or r.key for r in results if not r.applied]
+        self._rebuild_router()
+        parts = [
+            f"Imported {len(imported)} project(s) from config.yaml: {', '.join(imported) or 'none'}"
+        ]
+        if skipped:
+            parts.append(f"skipped {len(skipped)} already in store ({', '.join(skipped)})")
+        if failed:
+            parts.append(f"conflicted on {', '.join(failed)}")
+        return "; ".join(parts) + "."
 
     def _pin_linked_item(self, event: ChannelEvent) -> List[str]:
         """The admin's ``/link #N`` (as work) says what ``/topic #N`` says: the item lives in
