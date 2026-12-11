@@ -4,7 +4,9 @@ Live (Phases 2-4): rows on an issue kept reminding after the PR that closed it m
 #616 and #618. GitHub's own rules decide which issue a PR closes: a closing keyword
 (``Closes``/``Fixes``/``Resolves #N``) in the body of a PR that actually **merged**. A PR closed
 without merging, or one that is only ``Part of #N``, settles nothing on #N. An issue closed on
-GitHub settles its rows, and when it is reopened they are owed again.
+GitHub settles its rows, and when it is reopened they are owed again. A merged PR that
+**reverts** the one whose merge settled them (GitHub's ``Reverts owner/repo#M``) makes them
+owed again too, even while the issue itself still reads closed.
 """
 
 import unittest
@@ -44,6 +46,18 @@ def with_bodies(rows, states, bodies):
     channel, store = channel_with(rows, states)
     channel.owed_pr_body_reader = Bodies(bodies)
     return channel, store
+
+
+class Reverts:
+    """The merged revert PRs GitHub lists for a repo: ``(label, body, merged_at)``."""
+
+    def __init__(self):
+        self.merged = []
+        self.asked = []
+
+    def __call__(self, repo):
+        self.asked.append(repo)
+        return list(self.merged)
 
 
 class TestClosingRefs(unittest.TestCase):
@@ -113,6 +127,81 @@ class TestAReopenOwesTheRowsAgain(unittest.TestCase):
         run(channel.owed_settle_from_github(now=NOW))
         run(channel.owed_settle_from_github(now=NOW + 2 * OWED_GITHUB_RECHECK_SECONDS))
         self.assertEqual(open_ids(store), [])
+
+
+R = OWED_GITHUB_RECHECK_SECONDS
+
+
+class TestARevertOwesTheRowsAgain(unittest.TestCase):
+    """#622 fix-first (Codex): a merged-then-reverted item owes its progress/hand-off/ci rows."""
+
+    def setUp(self):
+        self.admin_closed = ow.Row(kind="progress", item="#610", debtor="DeepSeek",
+                                   owes="progress on #610", created_at=NOW - 86400,
+                                   updated_at=NOW - 3600, state=ow.CLOSED,
+                                   closed_by="dismissed by the admin")
+        rows = [merge("#618"), merge("#640"), progress("#610"), handoff("#610"), ci("#610"),
+                self.admin_closed]
+        self.channel, self.store = with_bodies(
+            rows, {"#618": "merged", "#640": "open", "#610": "closed"},
+            {"#618": "Adds pause/resume.\n\nCloses #610", "#640": "Fixes #610 again"})
+        self.reverts = Reverts()
+        self.channel.owed_revert_reader = self.reverts
+        run(self.channel.owed_settle_from_github(now=NOW))
+        self.assertEqual(open_ids(self.store), [merge("#640").id])
+
+    def owed_on_610(self, at):
+        return sorted(row.id for row in self.store.open_rows(now=at) if row.item == "#610")
+
+    def test_a_merged_revert_owes_the_rows_its_merge_settled(self):
+        self.reverts.merged.append(("#630", "Reverts owner/swarmly#618", NOW + 60))
+        later = NOW + 2 * R
+        run(self.channel.owed_settle_from_github(now=later))
+        self.assertEqual(self.owed_on_610(later),
+                         sorted([progress("#610").id, handoff("#610").id, ci("#610").id]))
+        rows = {row.id: row for row in self.store.load()}
+        self.assertFalse(rows[merge("#618").id].is_open)       # the reverted PR stays merged
+        self.assertFalse(rows[self.admin_closed.id].is_open)   # the admin's close stands
+
+    def test_the_issue_still_closed_does_not_settle_them_again(self):
+        self.reverts.merged.append(("#630", "Reverts owner/swarmly#618", NOW + 60))
+        for beat in range(2, 8, 2):
+            run(self.channel.owed_settle_from_github(now=NOW + beat * R))
+        later = NOW + 8 * R
+        self.assertEqual(len(self.owed_on_610(later)), 3)
+
+    def test_a_new_merge_that_closes_the_item_settles_them_again(self):
+        self.reverts.merged.append(("#630", "Reverts owner/swarmly#618", NOW + 60))
+        run(self.channel.owed_settle_from_github(now=NOW + 2 * R))
+        self.channel.owed_item_reader.states["#640"] = "merged"
+        later = NOW + 4 * R
+        run(self.channel.owed_settle_from_github(now=later))
+        self.assertEqual(self.owed_on_610(later), [])
+        closed = {row.id: row for row in self.store.load() if not row.is_open}
+        self.assertIn("merged in #640", closed[progress("#610").id].closed_by)
+
+    def test_a_revert_of_another_pr_or_another_repo_owes_nothing(self):
+        self.reverts.merged.append(("#630", "Reverts owner/swarmly#617", NOW + 60))
+        self.reverts.merged.append(("#631", "Reverts owner/other#618", NOW + 60))
+        later = NOW + 2 * R
+        run(self.channel.owed_settle_from_github(now=later))
+        self.assertEqual(self.owed_on_610(later), [])
+
+    def test_rows_settled_after_the_revert_are_not_reopened_by_it(self):
+        self.reverts.merged.append(("#630", "Reverts owner/swarmly#618", NOW - 7200))
+        later = NOW + 2 * R
+        run(self.channel.owed_settle_from_github(now=later))
+        self.assertEqual(self.owed_on_610(later), [])
+
+
+class TestRevertRefs(unittest.TestCase):
+
+    def test_github_revert_bodies_name_the_reverted_pr(self):
+        self.assertEqual(ow.reverted_prs("Reverts owner/swarmly#618", "owner/swarmly"), ["#618"])
+        self.assertEqual(ow.reverted_prs("Reverts #618\nReverts #619", "owner/swarmly"),
+                         ["#618", "#619"])
+        self.assertEqual(ow.reverted_prs("Reverts owner/other#618", "owner/swarmly"), [])
+        self.assertEqual(ow.reverted_prs("This does not revert #618", "owner/swarmly"), [])
 
 
 if __name__ == "__main__":
