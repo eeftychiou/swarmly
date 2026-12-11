@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from swarmly.telegram import merge_gate as mg
 
@@ -122,6 +123,18 @@ class PatchSignatureTests(unittest.TestCase):
         carried = self.view(new_head, new_base, self.body())
         self.assertIsNone(mg.check("gh", ["pr", "merge", "1"], self.env,
                                    view=carried, cwd=str(self.repo)))
+
+    def test_an_unprovable_clean_rebase_does_not_carry(self):
+        """None is not proof: if range-diff cannot run, the verdict gets a fresh review."""
+        old_view = self.view(self.old_head, self.base, self.body())
+        self.assertIsNone(mg.check("gh", ["pr", "merge", "1"], self.env,
+                                   view=old_view, cwd=str(self.repo)))
+        new_base, new_head = self.rebase()
+        carried = self.view(new_head, new_base, self.body())
+        with mock.patch.object(mg, "_clean_rebase", return_value=None):
+            why = mg.check("gh", ["pr", "merge", "1"], self.env,
+                           view=carried, cwd=str(self.repo))
+        self.assertIn("a reviewer's merge verdict", why or "")
 
     def test_check_refuses_the_verdict_when_the_patch_was_edited(self):
         old_view = self.view(self.old_head, self.base, self.body())

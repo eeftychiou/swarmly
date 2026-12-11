@@ -193,8 +193,8 @@ def _clean_rebase(old_base: str, old_head: str, base: str, head: str, *,
                   env: Optional[Dict[str, str]]) -> Optional[bool]:
     """``git range-diff`` all ``=`` when both histories are present; None when it cannot tell.
 
-    After a force-push the old commit is often gone, which is why the recorded evidence above
-    is the primary proof; this is a second, stronger check when the old history still exists.
+    ``None`` is not evidence: the caller refuses the carry unless this returns True. After a
+    force-push the old commit is often gone, so the honest outcome there is a fresh review.
     """
     if not old_base or not old_head:
         return None
@@ -273,9 +273,10 @@ def reviewed_patches(view: Dict[str, Any], *, cwd: Optional[str] = None,
     compared with what the reviewer actually saw. An older head is used only from the record:
     after a force-push the commit may be gone, and recomputing it against a new base would
     sign a different range. A recorded signature is offered only when the current signature is
-    exactly equal and, if the old history is still present, ``git range-diff`` pairs every
-    commit as unchanged. Anything unreadable or contradictory is absent -- no entry means a
-    fresh review, never a free pass.
+    exactly equal and ``git range-diff`` pairs every commit as unchanged. A range-diff that
+    cannot run (old history gone, git error) proves nothing and is treated as no carry.
+    Anything unreadable or contradictory is absent -- no entry means a fresh review, never a
+    free pass.
     """
     head = str(view.get("headRefOid") or "").strip().lower()
     base = str(view.get("baseRefOid") or "").strip()
@@ -312,7 +313,10 @@ def reviewed_patches(view: Dict[str, Any], *, cwd: Optional[str] = None,
                 continue
             clean = _clean_rebase(str(rec.get("base") or ""), sha, base, head,
                                   cwd=cwd, env=env)
-            if clean is False:
+            if clean is not True:
+                # Not proven clean is not clean: no old history, a failed range-diff or any
+                # `!` pair means a fresh review. The recorded signature only *permits* the
+                # check; it is not a substitute for it.
                 continue
             out[sha] = patch
     return out
