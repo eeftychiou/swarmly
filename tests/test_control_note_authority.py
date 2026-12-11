@@ -188,3 +188,61 @@ class TestAForwardedAdminIsStillAMember(unittest.TestCase):
                                        is_bot=False, raw=raw, chat_id=ADMIN_ID,
                                        message_id=34)))
         self.assertTrue(channel_._test_sender.sent, "the forwarded admin message was dropped")
+
+
+def raw_note(action: str, target: str, by: int = ADMIN_ID) -> str:
+    """A CONTROL note with *target* as written, including the empty string (#600's class)."""
+    when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(NOW))
+    return (f"[A2A v1.1] NOTE to=* intent=CONTROL ref=t\n\n"
+            f"CONTROL {action} target={target} by={by} at={when} state=done")
+
+
+class TestANoteNeedsARealTarget(unittest.TestCase):
+    """W5 (#632): the consumer-side half of #600's "no targetless press".
+
+    Production never writes an empty target (``PressPolicy.log_line`` makes it ``self``, and
+    the desk refuses a per-bot press without one). A forged or older note still reaches this
+    path, and the reader must never read ``self`` as *itself*: self is the sender's bot, and the
+    sender is the desk, which has no agent. These are the words that keep a silent no-op from
+    being answered "done".
+    """
+
+    def test_an_empty_target_is_not_this_bot(self):
+        channel_ = channel()
+        apply(channel_, raw_note("bot.pause", ""), author_id=DESK_ID, username="DeskBot")
+        self.assertFalse(channel_._frozen)
+
+    def test_self_is_the_senders_bot_never_the_reader(self):
+        channel_ = channel()
+        apply(channel_, note("bot.pause", target="self"), author_id=DESK_ID,
+              username="DeskBot")
+        self.assertFalse(channel_._frozen)
+
+    def test_a_named_target_still_lands(self):
+        """The positive control: the two refusals above are not a broken channel."""
+        channel_ = channel()
+        apply(channel_, note("bot.pause", target="Hermes"), author_id=DESK_ID,
+              username="DeskBot")
+        self.assertTrue(channel_._frozen)
+
+
+class TestAQuarantinedSenderIsDropped(unittest.TestCase):
+    """W5 (#632): a quarantined sender's machine note never reaches the control path.
+
+    ``_handle_machine_event`` drops every machine event from a quarantined alias before the
+    CONTROL note is parsed (§4.3). The positive control shows the same note pausing the bot
+    when the sender is not quarantined.
+    """
+
+    def test_a_quarantined_sender_cannot_stop_this_bot(self):
+        channel_ = channel()
+        channel_._local_quarantine["codex"] = {"seen_by": "Codex", "self": True}
+        apply(channel_, note("bot.pause", target="Hermes"), author_id=PEER_ID,
+              username="Codex")
+        self.assertFalse(channel_._frozen)
+
+    def test_the_same_note_from_a_live_peer_stops_it(self):
+        channel_ = channel()
+        apply(channel_, note("bot.pause", target="Hermes"), author_id=PEER_ID,
+              username="Codex")
+        self.assertTrue(channel_._frozen)

@@ -241,3 +241,123 @@ class TestNoCloneWithoutAssignment(unittest.TestCase):
 
 if __name__ == "__main__":       # pragma: no cover
     unittest.main()
+
+
+class TestTheDerivedPathMatrix(unittest.TestCase):
+    """W5 (#632): the path contract as a matrix, not one scenario per shape.
+
+    ``adapter.cwd`` is the bot's own checkout, a linked work tree, a sub-folder of one, or a
+    plain folder; ``workspace.root`` is set or unset. Whatever the combination, a derived
+    checkout is ``<root>/<key>-<alias>`` or nothing -- never a path inside a work tree (the
+    bot's own repo is reused only when it *is* the project's repo, and an admin override is
+    the admin's own decision).
+    """
+
+    def _tree(self, root: Path) -> dict:
+        repo = root / "repo"
+        _git_checkout(repo)
+        pkg = repo / "pkg"
+        pkg.mkdir()
+        other = root / "other"
+        _git_checkout(other, "https://github.com/org/other.git")
+        other_pkg = other / "pkg"
+        other_pkg.mkdir()
+        linked = repo / ".swarmly-worktrees" / "topic-1"
+        _linked_worktree(linked, repo, "topic-1", "https://github.com/org/repo.git")
+        plain = root / "plain"
+        plain.mkdir()
+        swarm = root / "swarm"
+        swarm.mkdir()
+        return {"repo": repo, "pkg": pkg, "other": other, "other_pkg": other_pkg,
+                "linked": linked, "plain": plain, "swarm": swarm}
+
+    def test_every_shape_derives_a_path_outside_a_work_tree(self):
+        from swarmly.telegram.config import project_cwd_for
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = self._tree(Path(tmp))
+            root, app = t["swarm"], t["swarm"] / "app-hermes"
+            cases = [
+                # (adapter.cwd, project repo, workspace root, expected, why)
+                (t["repo"], "org/repo", root, t["repo"], "adapter.cwd is the project repo"),
+                (t["repo"], "org/repo", None, t["repo"], "repo reuse needs no root"),
+                (t["repo"], "org/app", root, app, "root wins over a different checkout"),
+                (t["repo"], "org/app", None, Path(tmp) / "app-hermes",
+                 "the parent stands in for the root"),
+                (t["linked"], "org/app", root, app, "root wins, never the work tree"),
+                (t["linked"], "org/app", None, "", "no fallback inside a linked work tree"),
+                (t["pkg"], "org/app", root, app, "root wins over a sub-folder"),
+                (t["pkg"], "org/app", None, "", "no fallback inside a checkout's sub-folder"),
+                (t["other_pkg"], "org/app", None, "",
+                 "no fallback inside another bot's checkout"),
+                (t["plain"], "org/app", None, Path(tmp) / "app-hermes",
+                 "a plain folder's parent is a usable root"),
+                (t["other"], "org/app", root, app, "another checkout never gets cloned into"),
+                (t["other"], "org/other", None, t["other"], "its own repo is reused"),
+                (t["linked"], "org/repo", None, t["linked"],
+                 "its own work tree is the bot's choice, not a derived path"),
+            ]
+            for adapter_cwd, repo, workspace, expected, why in cases:
+                with self.subTest(shape=adapter_cwd.name, repo=repo, root=bool(workspace),
+                                  why=why):
+                    cfg = make_config(adapter={"type": "echo", "cwd": str(adapter_cwd)},
+                                      agent={"alias": "Hermes"},
+                                      workspace={"root": str(workspace)} if workspace else {})
+                    got = project_cwd_for(cfg, "app", repo)
+                    self.assertEqual(got, str(expected) if expected else "", why)
+                    if got and Path(got) != Path(adapter_cwd):
+                        for taken in (t["repo"], t["other"]):
+                            self.assertFalse(
+                                Path(got).resolve().is_relative_to(taken.resolve()),
+                                f"{got} lands inside {taken}", )
+
+    def test_only_an_assigned_bot_gets_the_derived_checkout(self):
+        from swarmly.telegram.projects import merge_projects
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = self._tree(Path(tmp))
+            cfg = make_config(agent={"alias": "Hermes"},
+                              workspace={"root": str(t["swarm"])},
+                              state={"backend": "telegram"})
+            base = {"repo": "org/app", "topics": [12], "state": "active"}
+
+            def merged(members=None, *, cwd=None):
+                cfg_ = cfg
+                if cwd is not None:
+                    cfg_ = make_config(agent={"alias": "Hermes"},
+                                       workspace={"root": str(t["swarm"])},
+                                       state={"backend": "telegram"},
+                                       adapter={"type": "echo", "cwd": str(cwd)})
+                record = dict(base)
+                if members is not None:
+                    record["members"] = members
+                return merge_projects(cfg_, {"app": record})["app"].cwd
+
+            self.assertEqual(merged({"Hermes": {"roles": ["developer"]}}),
+                             str(t["swarm"] / "app-hermes"))
+            self.assertEqual(merged({"Codex": {"roles": ["developer"]}}), "")
+            # Members-less is the legacy reading: a checkout, as before 4.4.
+            self.assertEqual(merged(), str(t["swarm"] / "app-hermes"))
+            # A local override is the admin's own decision, assigned or not.
+            cfg_ = make_config(agent={"alias": "Hermes"},
+                               workspace={"root": str(t["swarm"])},
+                               state={"backend": "telegram"},
+                               projects={"app": {"repo": "org/app",
+                                                 "cwd": str(Path(tmp) / "chosen"),
+                                                 "topics": [12]}})
+            record = dict(base, members={"Codex": {"roles": ["developer"]}})
+            self.assertEqual(merge_projects(cfg_, {"app": record})["app"].cwd,
+                             str(Path(tmp) / "chosen"))
+
+    def test_the_derived_checkout_is_not_inside_the_adapter_checkout(self):
+        """The sub-folder case: the parent of a checkout is the checkout, not a workspace."""
+        from swarmly.telegram.config import project_cwd_for
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = self._tree(Path(tmp))
+            cfg = make_config(adapter={"type": "echo", "cwd": str(t["pkg"])},
+                              agent={"alias": "Hermes"})
+            self.assertEqual(project_cwd_for(cfg, "app", "org/other"), "")
+            cfg = make_config(adapter={"type": "echo", "cwd": str(t["other_pkg"])},
+                              agent={"alias": "Hermes"})
+            self.assertEqual(project_cwd_for(cfg, "app", "org/other"), "")
