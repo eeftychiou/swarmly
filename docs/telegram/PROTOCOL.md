@@ -879,3 +879,19 @@ cross-role rules so every turn's prompt stays compact:
   - `ROLE: @<bot> <role> [<reason>]` — coordinator-only runtime role assignment (cannot move
     the coordinator role; see [ROLES.md](../ROLES.md)).
 
+
+### The QA checklist (W3, #630)
+
+A `QA: pass` checks the evidence, not only the prose. Read the PR's three evidence lines and
+**run the test each one names**, or point at the CI job that runs it:
+
+- **`Invariant:`** — the guard sits where every caller must pass, not only at today's caller.
+  Run the test that fails without it. Missing or vacuous? `QA: fail`.
+- **`Check-then-write …`** — the re-check is inside the lock/CAS, after the last `await`. Run the
+  interleaving test. A claim with no test is not evidence.
+- **`Platform-gated test:`** — if the test skips here, the positive control and the platform where
+  it first really runs are named; read that CI job's result. A skipped test is not a passing one.
+
+A blank line is accepted only with its reason on the line ("not applicable — docs only"). The
+template is [`.github/PULL_REQUEST_TEMPLATE.md`](../../.github/PULL_REQUEST_TEMPLATE.md); it is
+three lines on purpose, and QA asks for the test rather than growing the ritual.
