@@ -899,3 +899,9 @@ A `QA: pass` checks the evidence, not only the prose. Read the PR's three eviden
 A blank line is accepted only with its reason on the line ("not applicable — docs only"). The
 template is [`.github/PULL_REQUEST_TEMPLATE.md`](../../.github/PULL_REQUEST_TEMPLATE.md); it is
 three lines on purpose, and QA asks for the test rather than growing the ritual.
+
+**Replay the red (W8, #633).** `python scripts/check_red.py --pr <n>` copies the PR's test
+files onto a worktree at the parent sha and runs them there: an assertion failure counts, a
+collection error counts only when the body says `new API`, and a skip names the platform where
+the test really runs. The CI job is **advisory** (it prints the decision and never blocks);
+blocking is the admin's later call.
