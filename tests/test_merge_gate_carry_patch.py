@@ -15,13 +15,14 @@ from pathlib import Path
 from unittest import mock
 
 from swarmly.telegram import merge_gate as mg
+from tests.gitenv import git_env
 
 SIGN = "\n— Antigravity"
 
 
 def run_git(repo: Path, *args: str, env: dict) -> str:
     done = subprocess.run(["git", *args], cwd=str(repo), capture_output=True, text=True,
-                          env=env)
+                          env=git_env(env))
     if done.returncode != 0:
         raise AssertionError(f"git {' '.join(args)}: {done.stderr}")
     return done.stdout.strip()
@@ -35,10 +36,8 @@ class PatchSignatureTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.repo = self.root / "repo"
         self.repo.mkdir()
-        self.env = {key: value for key, value in os.environ.items()
-                    if not key.startswith("GIT_CONFIG_")}
         self.patches = str(self.root / "merge-patches.json")
-        self.env["SWARMLY_MERGE_PATCH_FILE"] = self.patches
+        self.env = git_env({"SWARMLY_MERGE_PATCH_FILE": self.patches})
         run_git(self.repo, "init", "-q", "-b", "main", env=self.env)
         run_git(self.repo, "config", "user.name", "Test", env=self.env)
         run_git(self.repo, "config", "user.email", "test@a2a.local", env=self.env)
