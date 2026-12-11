@@ -11,6 +11,12 @@ verdict counts only in a comment that **names the head** (7+ characters of its s
 own commit authors does not count, so a developer cannot pass its own PR. The latest counted
 comment wins, so a fix-first after a merge verdict on the same head blocks again.
 
+A head change does not always throw the verdicts away (W6, #624): the gate records the
+signature of the commits a verdict was made on (one patch-id per commit), and a comment on an
+older head still counts when that signature equals the current head's -- a clean rebase keeps
+the patches, an edited or extra commit does not. CI is still checked on the current head, and a
+head the gate never recorded (or cannot read) gets a fresh review, never a carried one.
+
 The gate checks words and signatures, not identity: the shared login means anyone can type
 any signature. It stops a merge the rulebook rules out by mistake or drift; it is not a
 security boundary.
@@ -24,9 +30,13 @@ off for one command; the guard records each such bypass in the drift ledger.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import subprocess
+import time
+from collections.abc import Mapping
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 try:
@@ -104,6 +114,222 @@ def _names_head(body: str, head: str) -> bool:
         return False
     text = body.lower()
     return any(head[:n] in text for n in (40, 12, 10, 8, 7))
+
+
+# -- W6 (#624): a verdict carries across a head change only on the identical patch ----------
+
+_PATCH_FILE_ENV = "SWARMLY_MERGE_PATCH_FILE"
+_PATCH_FILE_DEFAULT = "merge-patches.json"
+_HEADS_KEPT_PER_PR = 20
+_HEAD_TOKEN = re.compile(r"\b([0-9a-f]{7,40})\b", re.IGNORECASE)
+
+
+def _git(args: Sequence[str], *, cwd: Optional[str] = None,
+         env: Optional[Dict[str, str]] = None) -> Optional[str]:
+    try:
+        done = subprocess.run(["git", *args], capture_output=True, text=True, timeout=30,
+                              cwd=cwd, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout if done.returncode == 0 else None
+
+
+def patch_evidence(base: str, head: str, *, cwd: Optional[str] = None,
+                   env: Optional[Dict[str, str]] = None) -> Optional[Dict[str, Any]]:
+    """What the commits in ``base..head`` actually change, as three independent checks.
+
+    ``tree`` is the full diff against the merge base with git's volatile ``index`` lines
+    dropped (their blob ids change on every rebase even when the content does not), so a
+    whitespace or content edit changes it. ``patches`` is one ``git patch-id --stable`` per
+    commit, which pins the commit series: the same total diff split differently is refused.
+    ``commits`` is the ordered subject list, so a rewritten or re-ordered series is refused.
+    A range with no commits or no diff has no evidence and never carries.
+    """
+    base, head = str(base or "").strip(), str(head or "").strip()
+    if not base or not head:
+        return None
+    diff = _git(["diff", "--binary", "--no-color", f"{base}...{head}"], cwd=cwd, env=env)
+    if diff is None or not diff.strip():
+        return None
+    tree = hashlib.sha256(
+        "\n".join(line for line in diff.splitlines()
+                  if not line.startswith("index ")).encode("utf-8", "surrogateescape")
+    ).hexdigest()
+    log = _git(["log", "--no-merges", "--binary", "-p", f"{base}..{head}"], cwd=cwd, env=env)
+    if not log:
+        return None
+    try:
+        done = subprocess.run(["git", "patch-id", "--stable"], input=log, capture_output=True,
+                              text=True, timeout=30, cwd=cwd, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    ids = [line.split()[0] for line in done.stdout.splitlines() if line.strip()]
+    subjects = _git(["log", "--reverse", "--format=%s", f"{base}..{head}"], cwd=cwd, env=env)
+    if not ids or subjects is None:
+        return None
+    commits = [line for line in subjects.splitlines() if line.strip()]
+    if not commits:
+        return None
+    return {"tree": tree, "patches": "\n".join(ids), "commits": "\n".join(commits)}
+
+
+def _signature_of(evidence: Mapping[str, str]) -> str:
+    material = "\n".join([str(evidence.get("tree") or ""), str(evidence.get("patches") or ""),
+                          str(evidence.get("commits") or "")])
+    return "sha256:" + hashlib.sha256(material.encode("utf-8", "surrogateescape")).hexdigest()
+
+
+def patch_signature(base: str, head: str, *, cwd: Optional[str] = None,
+                    env: Optional[Dict[str, str]] = None) -> Optional[str]:
+    """The composite of :func:`patch_evidence`: equal only for the identical reviewed change."""
+    evidence = patch_evidence(base, head, cwd=cwd, env=env)
+    return _signature_of(evidence) if evidence else None
+
+
+def _clean_rebase(old_base: str, old_head: str, base: str, head: str, *,
+                  cwd: Optional[str] = None,
+                  env: Optional[Dict[str, str]]) -> Optional[bool]:
+    """``git range-diff`` all ``=`` when both histories are present; None when it cannot tell.
+
+    ``None`` is not evidence: the caller refuses the carry unless this returns True. After a
+    force-push the old commit is often gone, so the honest outcome there is a fresh review.
+    """
+    if not old_base or not old_head:
+        return None
+    if _git(["cat-file", "-e", f"{old_head}^{{commit}}"], cwd=cwd, env=env) is None:
+        return None
+    done = _git(["range-diff", "--no-color", f"{old_base}..{old_head}", f"{base}..{head}"],
+                cwd=cwd, env=env)
+    if done is None:
+        return None
+    markers = re.findall(r"(?m)^\s*\d+:\s+\S+\s+([=!<>])\s+\d+:", done)
+    if not markers:
+        return None
+    return all(marker == "=" for marker in markers)
+
+
+def _patch_path(env: Optional[Dict[str, str]]) -> Optional[str]:
+    """Where reviewed-head signatures are kept; beside the approvals file when it is known."""
+    env = env or {}
+    path = str(env.get(_PATCH_FILE_ENV) or "").strip()
+    if path:
+        return path
+    approvals = str(env.get("SWARMLY_APPROVALS_FILE") or "").strip()
+    if approvals:
+        return os.path.join(os.path.dirname(approvals) or ".", _PATCH_FILE_DEFAULT)
+    return None
+
+
+def _load_records(path: Optional[str]) -> Dict[str, Any]:
+    if not path:
+        return {}
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_records(path: Optional[str], data: Dict[str, Any]) -> None:
+    if not path:
+        return
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        tmp = f"{path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=1, sort_keys=True)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _record_key(view: Dict[str, Any]) -> str:
+    repo, number = _pr_identity(view)
+    return f"{repo.lower()}#{number}" if repo and number else ""
+
+
+def _mentioned_heads(view: Dict[str, Any]) -> List[str]:
+    """The head-looking tokens in verdict comments, in first-seen order."""
+    found: List[str] = []
+    for comment in view.get("comments") or []:
+        body = str((comment or {}).get("body") or "")
+        if not any(rx.search(body) for rx in (_REVIEW_FIX, _REVIEW_MERGE, _QA_FAIL, _QA_PASS)):
+            continue
+        for token in _HEAD_TOKEN.findall(body):
+            token = token.lower()
+            if token not in found:
+                found.append(token)
+    return found[:20]
+
+
+def reviewed_patches(view: Dict[str, Any], *, cwd: Optional[str] = None,
+                     env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """``{head: signature}`` for the current head and every reviewed older head we recorded.
+
+    The current head's signature is computed now and remembered, so a later head change can be
+    compared with what the reviewer actually saw. An older head is used only from the record:
+    after a force-push the commit may be gone, and recomputing it against a new base would
+    sign a different range. A recorded signature is offered only when the current signature is
+    exactly equal and ``git range-diff`` pairs every commit as unchanged. A range-diff that
+    cannot run (old history gone, git error) proves nothing and is treated as no carry.
+    Anything unreadable or contradictory is absent -- no entry means a fresh review, never a
+    free pass.
+    """
+    head = str(view.get("headRefOid") or "").strip().lower()
+    base = str(view.get("baseRefOid") or "").strip()
+    out: Dict[str, str] = {}
+    if not head or not base:
+        return out
+    key = _record_key(view)
+    path = _patch_path(env)
+    records = _load_records(path)
+    per_pr = records.get(key) if isinstance(records.get(key), dict) else {}
+    evidence = patch_evidence(base, head, cwd=cwd, env=env)
+    current = _signature_of(evidence) if evidence else ""
+    if not current:
+        stored = per_pr.get(head)
+        current = str((stored or {}).get("patch") or "") if isinstance(stored, dict) else ""
+    if current:
+        out[head] = current
+        per_pr[head] = {"base": base, "patch": current, "at": time.time(),
+                        "tree": (evidence or {}).get("tree", ""),
+                        "patches": (evidence or {}).get("patches", ""),
+                        "commits": (evidence or {}).get("commits", "")}
+        if len(per_pr) > _HEADS_KEPT_PER_PR:
+            kept = sorted(per_pr.items(),
+                          key=lambda item: float((item[1] or {}).get("at") or 0.0))[-_HEADS_KEPT_PER_PR:]
+            per_pr = dict(kept)
+        records[key] = per_pr
+        _save_records(path, records)
+    for token in _mentioned_heads(view):
+        for sha, rec in per_pr.items():
+            if sha == head or not isinstance(rec, dict):
+                continue
+            patch = str(rec.get("patch") or "")
+            if not patch or patch != current or not sha.startswith(token):
+                continue
+            clean = _clean_rebase(str(rec.get("base") or ""), sha, base, head,
+                                  cwd=cwd, env=env)
+            if clean is not True:
+                # Not proven clean is not clean: no old history, a failed range-diff or any
+                # `!` pair means a fresh review. The recorded signature only *permits* the
+                # check; it is not a substitute for it.
+                continue
+            out[sha] = patch
+    return out
+
+
+def _named_head(body: str, head: str, patches: Optional[Mapping[str, str]]) -> Optional[str]:
+    """The head a verdict comment names: the current one, else a reviewed older one."""
+    if head and _names_head(body, head):
+        return head
+    for sha in patches or {}:
+        if sha and sha != head and _names_head(body, sha):
+            return sha
+    return None
 
 
 def _ci(rollup: Any) -> str:
@@ -189,12 +415,18 @@ def evaluate(
     protected_paths: Optional[Sequence[str]] = None,
     pr_repo: str = "",
     pr_number: Optional[int] = None,
+    patches: Optional[Mapping[str, str]] = None,
 ) -> List[str]:
     """What the PR still lacks on its head; empty when the gate is met.
 
     *alias* is the bot the guard speaks for (``SWARMLY_ALIAS``): it may not merge a PR it
     authored itself (#549 review) -- the rulebook's author check was only applied to verdict
     comments, not to who runs ``gh pr merge``.
+
+    *patches* (W6, #624) maps heads to the signature of the commits they carried. A verdict
+    comment that names an older head counts only when that head's signature equals the current
+    head's, so a clean rebase carries the review and an edited patch does not. Anything absent
+    means the comment does not count.
     """
     head = str(view.get("headRefOid") or "")
     missing: List[str] = []
@@ -203,12 +435,20 @@ def evaluate(
         missing.append(f"green CI (it is {ci})")
     authors = _authors(view)
     blocked = {str(name).strip().lower() for name in (quarantined or ())}
+    present = patches if isinstance(patches, Mapping) else {}
+    current_patch = present.get(head) if head else None
     review = qa = None
     unsigned = own = quarantined_hit = False
     for comment in view.get("comments") or []:
         body = str((comment or {}).get("body") or "")
-        if not _names_head(body, head):
+        named = _named_head(body, head, present)
+        if named is None:
             continue
+        if named != head:
+            # W6: an older head's verdict counts only on the identical patch now at the head.
+            # Either side missing its signature is a fresh review, never a free pass.
+            if not current_patch or present.get(named) != current_patch:
+                continue
         if not any(rx.search(body) for rx in (_REVIEW_FIX, _REVIEW_MERGE, _QA_FAIL, _QA_PASS)):
             continue
         who = signer(body)
@@ -291,23 +531,30 @@ def bypassed(args: Sequence[str], env: Any) -> bool:
     return _off(dict(env)) and pr_target(args) is not None
 
 
-def check(real_gh: str, args: Sequence[str], env: Dict[str, str]) -> Optional[str]:
+def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
+          view: Optional[Dict[str, Any]] = None, cwd: Optional[str] = None) -> Optional[str]:
     """Why the merge in *args* is refused, or None to let it run (also when the gate cannot
-    read the PR: an unreadable PR is gh's to report, not the gate's to invent)."""
+    read the PR: an unreadable PR is gh's to report, not the gate's to invent).
+
+    *view* and *cwd* are for tests and embedded callers: a view is the ``gh pr view`` JSON,
+    and *cwd* is the checkout whose git object store can answer for the heads in it.
+    """
     if _off(env):
         return None
     target = pr_target(args)
     if target is None:
         return None
     number = target["number"]
-    try:
-        done = subprocess.run(
-            [real_gh, "pr", "view", *([number] if number else []), *target["repo_args"],
-             "--json", "headRefOid,statusCheckRollup,comments,commits,files,url,number"],
-            capture_output=True, text=True, timeout=60, env=env)
-        view = json.loads(done.stdout) if done.returncode == 0 else None
-    except (OSError, subprocess.SubprocessError, ValueError):
-        view = None
+    if view is None:
+        try:
+            done = subprocess.run(
+                [real_gh, "pr", "view", *([number] if number else []), *target["repo_args"],
+                 "--json",
+                 "headRefOid,baseRefOid,statusCheckRollup,comments,commits,files,url,number"],
+                capture_output=True, text=True, timeout=60, env=env, cwd=cwd)
+            view = json.loads(done.stdout) if done.returncode == 0 else None
+        except (OSError, subprocess.SubprocessError, ValueError):
+            view = None
     if not isinstance(view, dict):
         if number and number.isdigit():
             return None            # gh reports an unreadable PR itself when the merge runs
@@ -318,6 +565,7 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str]) -> Optional[st
     protected_paths = gov.parse_protected_paths_env(env.get("SWARMLY_PROTECTED_PATHS"))
     repo_arg = _repo_from_args(target["repo_args"])
     pr_num = int(number) if number and number.isdigit() else None
+    patches = reviewed_patches(view, cwd=cwd, env=env)
     missing = evaluate(
         view,
         alias=str(env.get("SWARMLY_ALIAS") or ""),
@@ -326,6 +574,7 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str]) -> Optional[st
         protected_paths=protected_paths,
         pr_repo=repo_arg,
         pr_number=pr_num,
+        patches=patches,
     )
     if not missing:
         return None
