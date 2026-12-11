@@ -864,7 +864,10 @@ cross-role rules so every turn's prompt stays compact:
   - `ASSIGN: @<bot> <ref|L1> as <role>` — assign a linked item to an agent.
   - `PHASE: <ref|L1> <phase>` — update item phase (`research`, `design`, `development`,
     `review`, `qa`, `done`, `blocked`).
-  - `WAIT ci [owner/repo]#<n> head <sha>` — wait on CI (`from` is forbidden).
+  - `WAIT ci [owner/repo]#<n> head <sha> [check <name>]` — wait on CI (`from` is
+    forbidden). `check py3.11` names the job in the row and its alert; without it the alert
+    names the head alone. A CI-only row stays quiet for `CI_WAIT_MINUTES` (60) and then raises
+    one coordinator alert (`ci py3.11 @<sha>`); that alert is a wait, never a merge.
   - `WAIT <kind> [owner/repo]#<n> head <sha> from <alias>` — wait on a head-bound verdict or
     merge (`<kind>` is one of `review`, `qa`, `merge`).
   - `WAIT <kind> [owner/repo]#<n> from <alias>` — wait on peer progress or handoff (`<kind>`

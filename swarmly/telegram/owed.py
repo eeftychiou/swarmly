@@ -221,6 +221,9 @@ class Row:
     opened_by: str = ""             # the fact that opened it
     observed: str = ""              # the last value seen, for #163's delta
     head: str = ""                  # the head this debt is bound to, when it is
+    #: For a ``ci`` row (W2, #623): the check the wait names (``py3.11``), when it is known.
+    #: A CI result on the row's head answers the row whatever check it names.
+    check: str = ""
     topic: str = ""                 # the discussion it belongs to (a tg- token)
     deadline: float = 0.0           # absolute; 0 means "no deadline"
     state: str = OPEN
@@ -343,6 +346,7 @@ class Row:
             "version": self.version, "kind": self.kind, "item": self.item,
             "debtor": self.debtor, "owes": self.owes, "waiting_on": self.waiting_on,
             "opened_by": self.opened_by, "observed": self.observed, "head": self.head,
+            "check": self.check,
             "topic": self.topic, "key_extra": self.key_extra, "flag": self.flag,
             "woken": self.woken, "wakes": int(self.wakes),
             "lifetime_wakes": int(self.lifetime_wakes),
@@ -368,6 +372,7 @@ class Row:
             waiting_on=str(data.get("waiting_on") or ""),
             opened_by=str(data.get("opened_by") or ""),
             observed=str(data.get("observed") or ""), head=str(data.get("head") or ""),
+            check=str(data.get("check") or ""),
             topic=str(data.get("topic") or ""), key_extra=str(data.get("key_extra") or ""),
             flag=str(data.get("flag") or ""),
             woken=str(data.get("woken") or ""), wakes=int(data.get("wakes") or 0),

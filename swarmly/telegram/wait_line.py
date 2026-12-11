@@ -74,6 +74,14 @@ def _head(words: Sequence[str]) -> str:
     return ""
 
 
+def _check(words: Sequence[str]) -> str:
+    """The ``check <name>`` token on a ``WAIT ci`` line, or "" when it names none."""
+    for index, word in enumerate(words):
+        if word.lower() == "check" and index + 1 < len(words):
+            return words[index + 1].strip().strip("\"'")
+    return ""
+
+
 def _from(words: Sequence[str]) -> str:
     """The ``from <alias>`` token, or "" when the line names none."""
     for index, word in enumerate(words):
@@ -203,8 +211,15 @@ def parse_line(line: str, *, topic: str = "", place: str = "",
         raise WaitError(f"{item} names no repository here, and this swarm works in "
                         f"{len(repos)}: write it as owner/name{item}, e.g. "
                         f"WAIT {kind} {sorted(repos)[0]}{item} …")
-    owes = _owes(kind, words, head, item)
     row_kind = KINDS[kind]
+    check = ""
+    if row_kind == "ci":
+        check = _check(words)
+        if any(word.lower() == "check" for word in words) and not check:
+            raise WaitError("WAIT ci check needs the check's name: check py3.11")
+        if check and (" " in check or len(check) > 40):
+            raise WaitError("WAIT ci check takes one short name: check py3.11")
+    owes = f"a result on {check}" if check else _owes(kind, words, head, item)
     if row_kind == "handoff":
         extra = place
     elif row_kind == "admin":
@@ -217,7 +232,7 @@ def parse_line(line: str, *, topic: str = "", place: str = "",
                    # verdict", so prefixing it again read "a review a review verdict" (25 Oct).
                    owes=f"a {kind} {owes}" if kind in ("review", "qa")
                    and owes.lower().startswith(("on ", "at ")) else owes,
-                   head=head, topic=topic, key_extra=extra,
+                   head=head, check=check, topic=topic, key_extra=extra,
                    opened_by=f"WAIT line in {topic or 'a discussion'}"
                    + (f"{REPO_TAG}{where}" if item and where else ""),
                    created_at=moment, updated_at=moment)
