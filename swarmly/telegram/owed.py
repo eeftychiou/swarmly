@@ -127,6 +127,41 @@ def item_of(value: Any) -> str:
     return f"#{int(found.group(1))}" if found else ""
 
 
+#: GitHub's closing keywords (#622): ``Closes #N``, ``fixed: #N``, ``Resolves #N``. A ref in
+#: another repo (``owner/repo#N``) and ``Part of #N`` are not this repo's item closing.
+_CLOSING_REF = re.compile(
+    r"(?<![\w/])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*#(\d+)\b", re.I)
+
+#: The kinds of row a merged PR settles on the item it closes (#622): the work it owed, the
+#: hand-offs about it and its CI. A verdict or a merge debt is bound to a head, not the issue.
+MERGE_CLOSES_KINDS = ("progress", "handoff", "ci")
+
+
+_REVERT_REF = re.compile(r"\breverts\s+(?:([\w.-]+/[\w.-]+))?#(\d+)\b", re.I)
+
+
+def reverted_prs(body: Any, repo: str) -> List[str]:
+    """The PRs in *repo* a revert PR's body undoes (GitHub's ``Reverts owner/repo#M``, #622)."""
+    found: List[str] = []
+    for match in _REVERT_REF.finditer(str(body or "")):
+        if match.group(1) and match.group(1).lower() != str(repo or "").lower():
+            continue
+        item = f"#{int(match.group(2))}"
+        if item not in found:
+            found.append(item)
+    return found
+
+
+def closing_refs(body: Any) -> List[str]:
+    """The items (``#N``) a PR body closes by GitHub's keywords, in order, once each (#622)."""
+    found: List[str] = []
+    for match in _CLOSING_REF.finditer(str(body or "")):
+        item = f"#{int(match.group(1))}"
+        if item not in found:
+            found.append(item)
+    return found
+
+
 def normalize_verdict(value: Any, kind: str = "") -> str:
     """A verdict, in the one vocabulary the rows are written in ("" when it is not one).
 

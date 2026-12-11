@@ -448,6 +448,22 @@ class GitHubClient:
         return [d for d in data if isinstance(d, dict) and d.get("number")] \
             if isinstance(data, list) else None
 
+    def merged_reverts(self, repo: str, limit: int = 20) -> Optional[List[Dict[str, Any]]]:
+        """Merged PRs whose body says ``Reverts``, newest first, with ``number``, ``body`` and
+        ``mergedAt``; None when gh cannot say (#622)."""
+        code, out, err = self._run(["pr", "list", "--repo", repo, "--state", "merged",
+                                    "--search", "Reverts in:body sort:updated-desc",
+                                    "--limit", str(int(limit)), "--json", "number,body,mergedAt"])
+        if code != 0:
+            logger.warning("merged_reverts(%s) failed (code %d): %s", repo, code, err.strip())
+            return None
+        try:
+            data = json.loads(out)
+        except ValueError:
+            return None
+        return [d for d in data if isinstance(d, dict) and d.get("number")] \
+            if isinstance(data, list) else None
+
     def pr_diff(self, repo: str, number: int) -> str:
         """The PR's unified diff, or "" when gh cannot say."""
         code, out, _err = self._run(["pr", "diff", str(number), "--repo", repo], timeout=60.0)
