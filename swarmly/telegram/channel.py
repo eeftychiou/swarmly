@@ -891,6 +891,8 @@ class AgentChannel:
         #: How a merged PR's body is read for the items it closes (#622): ``(repo, "#N")`` ->
         #: the body, or None. None here means `gh`; tests stub it like the one above.
         self.owed_pr_body_reader: Optional[Callable[..., Optional[str]]] = None
+        # #622: the merged revert PRs of a repo as ``(label, body, merged_at)``; a stub in tests.
+        self.owed_revert_reader: Optional[Callable[..., Any]] = None
         #: When each ``(repo, "#N")`` was last asked about on GitHub, and the ones it showed
         #: merged -- final, so they are never asked about again and the sweep counts them done.
         self._owed_item_checked: Dict[Tuple[str, str], float] = {}
@@ -9638,6 +9640,143 @@ class AgentChannel:
         pr = self._github_client().pr_view(repo, int(str(label).lstrip("#")))
         return None if pr is None else pr.body
 
+    def _owed_merged_reverts(self, repo: str) -> Optional[List[Tuple[str, str, float]]]:
+        """``(label, body, merged_at)`` of the merged PRs in *repo* that say ``Reverts``."""
+        import datetime as _dt
+        if self.owed_revert_reader is not None:
+            return [(str(label), str(body or ""), float(at))
+                    for label, body, at in self.owed_revert_reader(repo) or []]
+        if self.owed_item_reader is not None:
+            return []                             # item reads are stubbed: one source, not two
+        listed = getattr(self._github_client(), "merged_reverts", None)
+        data = listed(repo) if callable(listed) else None
+        if data is None:
+            return None
+        found: List[Tuple[str, str, float]] = []
+        for entry in data:
+            try:
+                at = _dt.datetime.fromisoformat(str(entry.get("mergedAt") or "").replace(
+                    "Z", "+00:00")).timestamp()
+            except ValueError:
+                continue                          # not merged, or no time: not a revert yet
+            found.append((f"#{int(entry['number'])}", str(entry.get("body") or ""), at))
+        return found
+
+    def _owed_reverts_path(self) -> Optional[Path]:
+        merged = self._owed_merged_path()
+        return None if merged is None else Path(merged).with_name("owed-reverts.json")
+
+    def _owed_reverts(self) -> Dict[str, Any]:
+        """``seen``: the revert PRs already acted on; ``held``: ``(repo, "#N") -> "#M"``, the
+        items a revert of ``#M`` owes again, which a GitHub read of ``#M`` or ``#N`` does not
+        settle until another PR merges that closes ``#N`` or ``#N`` reads open (#622)."""
+        state = getattr(self, "_owed_revert_state", None)
+        if state is None:
+            state = {"seen": set(), "held": {}}
+            path = self._owed_reverts_path()
+            try:
+                data = json.loads(path.read_text(encoding="utf-8")) if path else {}
+            except (OSError, ValueError):
+                data = {}
+            data = data if isinstance(data, dict) else {}
+            for entry in data.get("seen") or []:
+                if isinstance(entry, list) and len(entry) == 2:
+                    state["seen"].add((str(entry[0]), str(entry[1])))
+            for entry in data.get("held") or []:
+                if isinstance(entry, list) and len(entry) == 3:
+                    state["held"][(str(entry[0]), str(entry[1]))] = str(entry[2])
+            self._owed_revert_state = state
+        return state
+
+    def _owed_save_reverts(self) -> None:
+        path = self._owed_reverts_path()
+        if path is None:
+            return
+        state = self._owed_reverts()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({
+                "seen": sorted([list(key) for key in state["seen"]])[-2000:],
+                "held": sorted([[*key, pr] for key, pr in state["held"].items()])[-2000:],
+            }), encoding="utf-8")
+        except OSError:
+            logger.warning("owed: could not remember the reverts at %s", path)
+
+    def _owed_revert_scan(self, rows: Sequence[Any], moment: float,
+                          me: str) -> List[Any]:
+        """Owe again the rows a merge settled once a merged PR reverts that merge (#622).
+
+        GitHub's own revert PR says ``Reverts owner/repo#M``. Each item ``#M``'s body closes
+        (``Closes #N``) owes its progress, hand-off and ci rows again when GitHub settled them
+        (``... on GitHub``) before the revert merged -- an admin's close, a verdict and a
+        ``PHASE done`` stand, and ``#M``'s own rows stay closed: it is still merged. A repo is
+        listed at most once per recheck window, and each revert is acted on once."""
+        from swarmly.telegram.owed import MERGE_CLOSES_KINDS, OPEN, closing_refs, reverted_prs
+        window = float(self.max_age_days() or 7.0) * 86400.0
+        settled = [row for row in rows
+                   if not row.is_open and row.kind in MERGE_CLOSES_KINDS
+                   and _OWED_ITEM.fullmatch(row.item or "")
+                   and str(row.closed_by or "").endswith(" on GitHub")
+                   and moment - float(row.updated_at or 0.0) <= window]
+        repos = sorted({repo for repo in (self._owed_row_repo(row) for row in settled) if repo})
+        listed: Dict[str, float] = self.__dict__.setdefault("_owed_reverts_listed", {})
+        state = self._owed_reverts()
+        back: List[Any] = []
+        changed = False
+        coordinating: Optional[bool] = None
+        for repo in repos:
+            if moment - listed.get(repo, 0.0) < OWED_GITHUB_RECHECK_SECONDS:
+                continue
+            listed[repo] = moment
+            try:
+                reverts = self._owed_merged_reverts(repo)
+            except Exception:                      # noqa: BLE001 - unknown is not a fact
+                logger.debug("owed: could not list %s's reverts", repo, exc_info=True)
+                continue
+            for label, body, merged_at in reverts or []:
+                if (repo, label) in state["seen"] or moment - merged_at > window:
+                    continue
+                items: Dict[str, str] = {}
+                try:
+                    for pr in reverted_prs(body, repo):
+                        for item in closing_refs(self._owed_pr_body(repo, pr)):
+                            if item != pr:
+                                items.setdefault(item, pr)
+                except Exception:                  # noqa: BLE001 - the next listing tries again
+                    logger.debug("owed: could not read what %s reverts", label, exc_info=True)
+                    continue
+                state["seen"].add((repo, label))
+                changed = True
+                for row in settled:
+                    item = "#" + row.item.lstrip("#")
+                    if item not in items or self._owed_row_repo(row) != repo \
+                            or float(row.updated_at or 0.0) > merged_at or row in back:
+                        continue
+                    if str(row.debtor).strip().lower() != me:
+                        if coordinating is None:
+                            coordinating = bool(self.is_coordinator(now=moment))
+                        if not coordinating:
+                            continue
+                    row.state, row.closed_by = OPEN, ""
+                    row.created_at = row.updated_at = moment
+                    row.wakes, row.woken, row.woken_at, row.stalls, row.escalated = (
+                        0, "", 0.0, 0, False)
+                    back.append(row)
+                for item, pr in items.items():
+                    state["held"][(repo, item)] = pr
+        if changed:
+            self._owed_save_reverts()
+        return back
+
+    def _owed_release_held(self, keys: Iterable[Tuple[str, str]]) -> None:
+        """An item that reads open, or that a new merge closes, is no longer held (#622)."""
+        held = self._owed_reverts()["held"]
+        gone = [key for key in keys if key in held]
+        for key in gone:
+            held.pop(key, None)
+        if gone:
+            self._owed_save_reverts()
+
     def _owed_reopenable_keys(self, rows: Sequence[Any], moment: float) -> Set[Tuple[str, str]]:
         """The ``(repo, "#N")`` whose rows GitHub closed recently, and could owe again (#622).
 
@@ -9796,6 +9935,13 @@ class AgentChannel:
         not_found: Set[Tuple[str, str]] = set()
         closed_by_merge: Dict[Tuple[str, str], str] = {}   # (repo, "#N") -> the PR that closed it
         reopened_rows: List[Any] = []
+        reverted_rows: List[Any] = []
+        if moment - float(self.__dict__.get("_owed_reverts_scanned", 0.0)) \
+                >= OWED_GITHUB_RECHECK_SECONDS:
+            # #622: a merged revert owes again what the reverted merge settled.
+            self._owed_reverts_scanned = moment
+            reverted_rows = await asyncio.to_thread(
+                self._owed_revert_scan, store.load(), moment, me)
         for _row, key in rows:
             if key in due or key in self._owed_merged_keys() \
                     or moment - self._owed_item_checked.get(key, 0.0) < OWED_GITHUB_RECHECK_SECONDS:
@@ -9853,9 +9999,12 @@ class AgentChannel:
             self._owed_note_merged(newly_merged)
             self._owed_note_closed(newly_stopped)
             self._owed_clear_closed(newly_merged + reopened)
+            self._owed_release_held(reopened)
             stopped = set(newly_stopped)
 
         merged = self._owed_merged_keys()
+        held = self._owed_reverts()["held"]
+        released: List[Tuple[str, str]] = []
         closed: List[Any] = []
         for row in disabled:
             row.state, row.closed_by, row.updated_at = (
@@ -9870,9 +10019,18 @@ class AgentChannel:
                 parked.append(row)
                 parked_ids.add(row.id)
                 continue
-            if key in merged:
+            item_key = (key[0], "#" + row.item.lstrip("#"))
+            renewed = False
+            if row.kind in MERGE_CLOSES_KINDS and item_key in held:
+                # #622: owed again by a revert of held[item_key]: neither that PR's merge nor
+                # the issue still reading closed settles it -- only another PR that closes it.
+                if closed_by_merge.get(item_key, held[item_key]) == held[item_key]:
+                    continue
+                renewed = True
+                released.append(item_key)
+            if key in merged and not renewed:
                 fact = Fact(kind="merge", item=row.item)
-            elif key in stopped and key[1] == "#" + row.item.lstrip("#"):
+            elif key in stopped and key[1] == "#" + row.item.lstrip("#") and not renewed:
                 fact = Fact(kind="close", item=row.item)
             elif row.kind in MERGE_CLOSES_KINDS \
                     and (key[0], "#" + row.item.lstrip("#")) in closed_by_merge:
@@ -9888,7 +10046,8 @@ class AgentChannel:
                 continue
             row.state, row.closed_by, row.updated_at = "closed", f"{reason} on GitHub", moment
             closed.append(row)
-        saves = closed + parked + reopened_rows
+        self._owed_release_held(released)
+        saves = closed + parked + reopened_rows + reverted_rows
         if not saves:
             return []
         try:
@@ -9904,7 +10063,8 @@ class AgentChannel:
                 f"`/owed` shows them; `/owed close` or `/project disable <key>` clears them.")
         done = ([f"closed {row.id} ({row.closed_by})" for row in closed]
                 + [f"flagged {row.id} (unreachable)" for row in parked]
-                + [f"reopened {row.id} (reopened on GitHub)" for row in reopened_rows])
+                + [f"reopened {row.id} (reopened on GitHub)" for row in reopened_rows]
+                + [f"reopened {row.id} (reverted on GitHub)" for row in reverted_rows])
         logger.info("owed: %s", "; ".join(done[:8]))
         return done
 

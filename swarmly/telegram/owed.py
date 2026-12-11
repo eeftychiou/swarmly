@@ -137,6 +137,21 @@ _CLOSING_REF = re.compile(
 MERGE_CLOSES_KINDS = ("progress", "handoff", "ci")
 
 
+_REVERT_REF = re.compile(r"\breverts\s+(?:([\w.-]+/[\w.-]+))?#(\d+)\b", re.I)
+
+
+def reverted_prs(body: Any, repo: str) -> List[str]:
+    """The PRs in *repo* a revert PR's body undoes (GitHub's ``Reverts owner/repo#M``, #622)."""
+    found: List[str] = []
+    for match in _REVERT_REF.finditer(str(body or "")):
+        if match.group(1) and match.group(1).lower() != str(repo or "").lower():
+            continue
+        item = f"#{int(match.group(2))}"
+        if item not in found:
+            found.append(item)
+    return found
+
+
 def closing_refs(body: Any) -> List[str]:
     """The items (``#N``) a PR body closes by GitHub's keywords, in order, once each (#622)."""
     found: List[str] = []

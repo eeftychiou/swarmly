@@ -194,6 +194,22 @@ class TestARevertOwesTheRowsAgain(unittest.TestCase):
         self.assertEqual(self.owed_on_610(later), [])
 
 
+class TestTheRevertListing(unittest.TestCase):
+
+    def test_github_merged_reverts_become_label_body_and_merge_time(self):
+        class Client:
+            def merged_reverts(self, repo):
+                return [{"number": 630, "body": "Reverts owner/swarmly#618",
+                         "mergedAt": "1970-01-24T03:33:20Z"},
+                        {"number": 631, "body": "Reverts owner/swarmly#600", "mergedAt": None}]
+
+        channel, _store = channel_with([], {})
+        channel.owed_item_reader = None
+        channel._github_client = lambda: Client()
+        self.assertEqual(channel._owed_merged_reverts(REPO),
+                         [("#630", "Reverts owner/swarmly#618", NOW)])
+
+
 class TestRevertRefs(unittest.TestCase):
 
     def test_github_revert_bodies_name_the_reverted_pr(self):
