@@ -9702,15 +9702,19 @@ class AgentChannel:
         except OSError:
             logger.warning("owed: could not remember the reverts at %s", path)
 
-    def _owed_revert_scan(self, rows: Sequence[Any], moment: float,
-                          me: str) -> List[Any]:
+    def _owed_revert_scan(self, rows: Sequence[Any], moment: float, me: str
+                          ) -> Tuple[List[Any], Set[Tuple[str, str]], Dict[Tuple[str, str], str]]:
         """Owe again the rows a merge settled once a merged PR reverts that merge (#622).
 
         GitHub's own revert PR says ``Reverts owner/repo#M``. Each item ``#M``'s body closes
         (``Closes #N``) owes its progress, hand-off and ci rows again when GitHub settled them
         (``... on GitHub``) before the revert merged -- an admin's close, a verdict and a
         ``PHASE done`` stand, and ``#M``'s own rows stay closed: it is still merged. A repo is
-        listed at most once per recheck window, and each revert is acted on once."""
+        listed at most once per recheck window, and each revert is acted on once.
+
+        Returns the rows to save, the reverts seen and the items held. Nothing is remembered
+        here: the caller does that once the rows are saved, so a failed save or a stop between
+        the two writes lets the next listing act on the revert again (Codex, #629)."""
         from swarmly.telegram.owed import MERGE_CLOSES_KINDS, OPEN, closing_refs, reverted_prs
         window = float(self.max_age_days() or 7.0) * 86400.0
         settled = [row for row in rows
@@ -9718,11 +9722,18 @@ class AgentChannel:
                    and _OWED_ITEM.fullmatch(row.item or "")
                    and str(row.closed_by or "").endswith(" on GitHub")
                    and moment - float(row.updated_at or 0.0) <= window]
-        repos = sorted({repo for repo in (self._owed_row_repo(row) for row in settled) if repo})
+        # Open rows count too: after a stop, a revert whose rows were saved is listed again and
+        # its items held again, though nothing is left to reopen.
+        repos = sorted({repo for repo in (self._owed_row_repo(row) for row in rows
+                                          if row.kind in MERGE_CLOSES_KINDS
+                                          and _OWED_ITEM.fullmatch(row.item or "")
+                                          and moment - float(row.updated_at or 0.0) <= window)
+                        if repo})
         listed: Dict[str, float] = self.__dict__.setdefault("_owed_reverts_listed", {})
         state = self._owed_reverts()
         back: List[Any] = []
-        changed = False
+        seen: Set[Tuple[str, str]] = set()
+        held: Dict[Tuple[str, str], str] = {}
         coordinating: Optional[bool] = None
         for repo in repos:
             if moment - listed.get(repo, 0.0) < OWED_GITHUB_RECHECK_SECONDS:
@@ -9745,8 +9756,7 @@ class AgentChannel:
                 except Exception:                  # noqa: BLE001 - the next listing tries again
                     logger.debug("owed: could not read what %s reverts", label, exc_info=True)
                     continue
-                state["seen"].add((repo, label))
-                changed = True
+                seen.add((repo, label))
                 for row in settled:
                     item = "#" + row.item.lstrip("#")
                     if item not in items or self._owed_row_repo(row) != repo \
@@ -9763,10 +9773,21 @@ class AgentChannel:
                         0, "", 0.0, 0, False)
                     back.append(row)
                 for item, pr in items.items():
-                    state["held"][(repo, item)] = pr
-        if changed:
-            self._owed_save_reverts()
-        return back
+                    held[(repo, item)] = pr
+        return back, seen, held
+
+    def _owed_commit_reverts(self, seen: Set[Tuple[str, str]], held: Dict[Tuple[str, str], str],
+                             released: Iterable[Tuple[str, str]]) -> None:
+        """Remember the reverts acted on and the items they hold, once their rows are saved."""
+        state = self._owed_reverts()
+        gone = [key for key in released if key in state["held"] or key in held]
+        if not seen and not held and not gone:
+            return
+        state["seen"].update(seen)
+        state["held"].update(held)
+        for key in gone:
+            state["held"].pop(key, None)
+        self._owed_save_reverts()
 
     def _owed_release_held(self, keys: Iterable[Tuple[str, str]]) -> None:
         """An item that reads open, or that a new merge closes, is no longer held (#622)."""
@@ -9936,11 +9957,13 @@ class AgentChannel:
         closed_by_merge: Dict[Tuple[str, str], str] = {}   # (repo, "#N") -> the PR that closed it
         reopened_rows: List[Any] = []
         reverted_rows: List[Any] = []
+        seen_reverts: Set[Tuple[str, str]] = set()
+        held_now: Dict[Tuple[str, str], str] = {}
         if moment - float(self.__dict__.get("_owed_reverts_scanned", 0.0)) \
                 >= OWED_GITHUB_RECHECK_SECONDS:
             # #622: a merged revert owes again what the reverted merge settled.
             self._owed_reverts_scanned = moment
-            reverted_rows = await asyncio.to_thread(
+            reverted_rows, seen_reverts, held_now = await asyncio.to_thread(
                 self._owed_revert_scan, store.load(), moment, me)
         for _row, key in rows:
             if key in due or key in self._owed_merged_keys() \
@@ -10003,7 +10026,7 @@ class AgentChannel:
             stopped = set(newly_stopped)
 
         merged = self._owed_merged_keys()
-        held = self._owed_reverts()["held"]
+        held = {**self._owed_reverts()["held"], **held_now}
         released: List[Tuple[str, str]] = []
         closed: List[Any] = []
         for row in disabled:
@@ -10046,15 +10069,21 @@ class AgentChannel:
                 continue
             row.state, row.closed_by, row.updated_at = "closed", f"{reason} on GitHub", moment
             closed.append(row)
-        self._owed_release_held(released)
         saves = closed + parked + reopened_rows + reverted_rows
         if not saves:
+            self._owed_commit_reverts(seen_reverts, held_now, released)
             return []
         try:
             store.save_all(saves)
         except Exception:                          # noqa: BLE001 - the next beat tries again
             logger.warning("owed: could not write the rows GitHub settled", exc_info=True)
+            # The reverts are not remembered: the next listing acts on them again (#629).
+            listed = self.__dict__.get("_owed_reverts_listed", {})
+            for repo, _label in seen_reverts:
+                listed.pop(repo, None)
+            self.__dict__.pop("_owed_reverts_scanned", None)
             return []
+        self._owed_commit_reverts(seen_reverts, held_now, released)
         if parked and (self.is_coordinator(now=moment) if coordinating is None else coordinating):
             listed = "; ".join(f"{r.subject} ({r.debtor})" for r in parked[:8])
             more = f" (+{len(parked) - 8} more)" if len(parked) > 8 else ""
