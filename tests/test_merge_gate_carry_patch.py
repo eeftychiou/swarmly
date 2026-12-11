@@ -90,6 +90,30 @@ class PatchSignatureTests(unittest.TestCase):
         new = mg.patch_signature(self.base, new_head, cwd=str(self.repo), env=self.env)
         self.assertNotEqual(old, new)
 
+    def test_a_whitespace_only_edit_is_not_the_same_change(self):
+        """patch-id alone can gloss whitespace; the full tree diff must still refuse it."""
+        old = mg.patch_signature(self.base, self.old_head, cwd=str(self.repo), env=self.env)
+        (self.repo / "b.txt").write_text("one \n", encoding="utf-8")
+        run_git(self.repo, "commit", "-qam", "trailing space", env=self.env)
+        new_head = run_git(self.repo, "rev-parse", "HEAD", env=self.env)
+        new = mg.patch_signature(self.base, new_head, cwd=str(self.repo), env=self.env)
+        self.assertNotEqual(old, new)
+
+    def test_the_same_tree_resplit_into_other_commits_does_not_carry(self):
+        """Same content, different commit series: not a clean rebase, so no carry."""
+        (self.repo / "c.txt").write_text("second\n", encoding="utf-8")
+        run_git(self.repo, "add", "-A", env=self.env)
+        run_git(self.repo, "commit", "-qm", "second commit", env=self.env)
+        two = run_git(self.repo, "rev-parse", "HEAD", env=self.env)
+        tree = run_git(self.repo, "rev-parse", "HEAD^{tree}", env=self.env)
+        old = mg.patch_signature(self.base, two, cwd=str(self.repo), env=self.env)
+        run_git(self.repo, "reset", "-q", "--soft", self.base, env=self.env)
+        run_git(self.repo, "commit", "-qm", "one squashed commit", env=self.env)
+        squashed = run_git(self.repo, "rev-parse", "HEAD", env=self.env)
+        self.assertEqual(tree, run_git(self.repo, "rev-parse", "HEAD^{tree}", env=self.env))
+        new = mg.patch_signature(self.base, squashed, cwd=str(self.repo), env=self.env)
+        self.assertNotEqual(old, new)
+
     def test_check_carries_the_verdict_after_a_clean_rebase(self):
         old_view = self.view(self.old_head, self.base, self.body())
         self.assertIsNone(mg.check("gh", ["pr", "merge", "1"], self.env,

@@ -134,17 +134,27 @@ def _git(args: Sequence[str], *, cwd: Optional[str] = None,
     return done.stdout if done.returncode == 0 else None
 
 
-def patch_signature(base: str, head: str, *, cwd: Optional[str] = None,
-                    env: Optional[Dict[str, str]] = None) -> Optional[str]:
-    """A stable signature of the commits in ``base..head``: one patch-id per commit.
+def patch_evidence(base: str, head: str, *, cwd: Optional[str] = None,
+                   env: Optional[Dict[str, str]] = None) -> Optional[Dict[str, Any]]:
+    """What the commits in ``base..head`` actually change, as three independent checks.
 
-    A clean rebase rewrites the commits but keeps every patch, so the signature is unchanged.
-    Any content change -- a conflict resolution, an amend, an extra commit -- changes it. A
-    range with no patch at all (binary-only, empty) has no signature and never carries.
+    ``tree`` is the full diff against the merge base with git's volatile ``index`` lines
+    dropped (their blob ids change on every rebase even when the content does not), so a
+    whitespace or content edit changes it. ``patches`` is one ``git patch-id --stable`` per
+    commit, which pins the commit series: the same total diff split differently is refused.
+    ``commits`` is the ordered subject list, so a rewritten or re-ordered series is refused.
+    A range with no commits or no diff has no evidence and never carries.
     """
     base, head = str(base or "").strip(), str(head or "").strip()
     if not base or not head:
         return None
+    diff = _git(["diff", "--binary", "--no-color", f"{base}...{head}"], cwd=cwd, env=env)
+    if diff is None or not diff.strip():
+        return None
+    tree = hashlib.sha256(
+        "\n".join(line for line in diff.splitlines()
+                  if not line.startswith("index ")).encode("utf-8", "surrogateescape")
+    ).hexdigest()
     log = _git(["log", "--no-merges", "--binary", "-p", f"{base}..{head}"], cwd=cwd, env=env)
     if not log:
         return None
@@ -156,10 +166,48 @@ def patch_signature(base: str, head: str, *, cwd: Optional[str] = None,
     if done.returncode != 0:
         return None
     ids = [line.split()[0] for line in done.stdout.splitlines() if line.strip()]
-    if not ids:
+    subjects = _git(["log", "--reverse", "--format=%s", f"{base}..{head}"], cwd=cwd, env=env)
+    if not ids or subjects is None:
         return None
-    digest = hashlib.sha256("\n".join(ids).encode("utf-8", "surrogateescape")).hexdigest()
-    return f"sha256:{digest}"
+    commits = [line for line in subjects.splitlines() if line.strip()]
+    if not commits:
+        return None
+    return {"tree": tree, "patches": "\n".join(ids), "commits": "\n".join(commits)}
+
+
+def _signature_of(evidence: Mapping[str, str]) -> str:
+    material = "\n".join([str(evidence.get("tree") or ""), str(evidence.get("patches") or ""),
+                          str(evidence.get("commits") or "")])
+    return "sha256:" + hashlib.sha256(material.encode("utf-8", "surrogateescape")).hexdigest()
+
+
+def patch_signature(base: str, head: str, *, cwd: Optional[str] = None,
+                    env: Optional[Dict[str, str]] = None) -> Optional[str]:
+    """The composite of :func:`patch_evidence`: equal only for the identical reviewed change."""
+    evidence = patch_evidence(base, head, cwd=cwd, env=env)
+    return _signature_of(evidence) if evidence else None
+
+
+def _clean_rebase(old_base: str, old_head: str, base: str, head: str, *,
+                  cwd: Optional[str] = None,
+                  env: Optional[Dict[str, str]]) -> Optional[bool]:
+    """``git range-diff`` all ``=`` when both histories are present; None when it cannot tell.
+
+    After a force-push the old commit is often gone, which is why the recorded evidence above
+    is the primary proof; this is a second, stronger check when the old history still exists.
+    """
+    if not old_base or not old_head:
+        return None
+    if _git(["cat-file", "-e", f"{old_head}^{{commit}}"], cwd=cwd, env=env) is None:
+        return None
+    done = _git(["range-diff", "--no-color", f"{old_base}..{old_head}", f"{base}..{head}"],
+                cwd=cwd, env=env)
+    if done is None:
+        return None
+    markers = re.findall(r"(?m)^\s*\d+:\s+\S+\s+([=!<>])\s+\d+:", done)
+    if not markers:
+        return None
+    return all(marker == "=" for marker in markers)
 
 
 def _patch_path(env: Optional[Dict[str, str]]) -> Optional[str]:
@@ -224,8 +272,10 @@ def reviewed_patches(view: Dict[str, Any], *, cwd: Optional[str] = None,
     The current head's signature is computed now and remembered, so a later head change can be
     compared with what the reviewer actually saw. An older head is used only from the record:
     after a force-push the commit may be gone, and recomputing it against a new base would
-    sign a different range. Anything unreadable is simply absent -- no entry means a fresh
-    review, never a free pass.
+    sign a different range. A recorded signature is offered only when the current signature is
+    exactly equal and, if the old history is still present, ``git range-diff`` pairs every
+    commit as unchanged. Anything unreadable or contradictory is absent -- no entry means a
+    fresh review, never a free pass.
     """
     head = str(view.get("headRefOid") or "").strip().lower()
     base = str(view.get("baseRefOid") or "").strip()
@@ -236,13 +286,17 @@ def reviewed_patches(view: Dict[str, Any], *, cwd: Optional[str] = None,
     path = _patch_path(env)
     records = _load_records(path)
     per_pr = records.get(key) if isinstance(records.get(key), dict) else {}
-    current = patch_signature(base, head, cwd=cwd, env=env)
-    if current is None:
+    evidence = patch_evidence(base, head, cwd=cwd, env=env)
+    current = _signature_of(evidence) if evidence else ""
+    if not current:
         stored = per_pr.get(head)
         current = str((stored or {}).get("patch") or "") if isinstance(stored, dict) else ""
     if current:
         out[head] = current
-        per_pr[head] = {"base": base, "patch": current, "at": time.time()}
+        per_pr[head] = {"base": base, "patch": current, "at": time.time(),
+                        "tree": (evidence or {}).get("tree", ""),
+                        "patches": (evidence or {}).get("patches", ""),
+                        "commits": (evidence or {}).get("commits", "")}
         if len(per_pr) > _HEADS_KEPT_PER_PR:
             kept = sorted(per_pr.items(),
                           key=lambda item: float((item[1] or {}).get("at") or 0.0))[-_HEADS_KEPT_PER_PR:]
@@ -254,8 +308,13 @@ def reviewed_patches(view: Dict[str, Any], *, cwd: Optional[str] = None,
             if sha == head or not isinstance(rec, dict):
                 continue
             patch = str(rec.get("patch") or "")
-            if patch and sha.startswith(token):
-                out[sha] = patch
+            if not patch or patch != current or not sha.startswith(token):
+                continue
+            clean = _clean_rebase(str(rec.get("base") or ""), sha, base, head,
+                                  cwd=cwd, env=env)
+            if clean is False:
+                continue
+            out[sha] = patch
     return out
 
 
