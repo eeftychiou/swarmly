@@ -888,6 +888,9 @@ class AgentChannel:
         #: How an owed row's item is read on GitHub: ``(repo, "#N")`` -> "open", "closed",
         #: "merged" or None. None here means `gh`; tests stub it like the one above.
         self.owed_item_reader: Optional[Callable[..., Optional[str]]] = None
+        #: How a merged PR's body is read for the items it closes (#622): ``(repo, "#N")`` ->
+        #: the body, or None. None here means `gh`; tests stub it like the one above.
+        self.owed_pr_body_reader: Optional[Callable[..., Optional[str]]] = None
         #: When each ``(repo, "#N")`` was last asked about on GitHub, and the ones it showed
         #: merged -- final, so they are never asked about again and the sweep counts them done.
         self._owed_item_checked: Dict[Tuple[str, str], float] = {}
@@ -9628,6 +9631,33 @@ class AgentChannel:
             cache[(repo, number)] = (time.time(), state)
         return state
 
+    def _owed_pr_body(self, repo: str, label: str) -> Optional[str]:
+        """The body of PR ``#N`` in *repo*, or None when it cannot be read (#622)."""
+        if self.owed_pr_body_reader is not None:
+            return self.owed_pr_body_reader(repo, label)
+        pr = self._github_client().pr_view(repo, int(str(label).lstrip("#")))
+        return None if pr is None else pr.body
+
+    def _owed_reopenable_keys(self, rows: Sequence[Any], moment: float) -> Set[Tuple[str, str]]:
+        """The ``(repo, "#N")`` whose rows GitHub closed recently, and could owe again (#622).
+
+        Only those are read again after their rows close, so a reopen is seen; the window is
+        ``owed.max_age_days``, beyond which a row would have expired anyway."""
+        window = float(self.max_age_days() or 7.0) * 86400.0
+        keys: Set[Tuple[str, str]] = set()
+        for row in rows:
+            if row.is_open or not _OWED_ITEM.fullmatch(row.item or ""):
+                continue
+            if not str(row.closed_by or "").endswith(" on GitHub") \
+                    or str(row.closed_by).startswith("merged on GitHub"):
+                continue
+            if moment - float(row.updated_at or 0.0) > window:
+                continue
+            repo = self._owed_row_repo(row)
+            if repo:
+                keys.add((repo, "#" + row.item.lstrip("#")))
+        return keys
+
     def _owed_item_state(self, repo: str, label: str) -> Optional[str]:
         """"open", "closed" or "merged" for ``#N`` in *repo* on GitHub; None if unknown."""
         status = self._owed_item_status(repo, label)
@@ -9710,7 +9740,7 @@ class AgentChannel:
 
     async def owed_settle_from_github(self, *, now: Optional[float] = None) -> List[str]:
         """Close the rows whose PR GitHub shows merged or closed, and park unreachable ones."""
-        from swarmly.telegram.owed import CLOSED, Fact, closes
+        from swarmly.telegram.owed import CLOSED, MERGE_CLOSES_KINDS, Fact, closes
         if self.config.github is None or self.held():
             return []                              # GitHub is not this bot's to read
         moment = time.time() if now is None else float(now)
@@ -9764,6 +9794,8 @@ class AgentChannel:
         due: List[Tuple[str, str]] = []
         stopped: Set[Tuple[str, str]] = set()      # read closed (not merged) on this beat
         not_found: Set[Tuple[str, str]] = set()
+        closed_by_merge: Dict[Tuple[str, str], str] = {}   # (repo, "#N") -> the PR that closed it
+        reopened_rows: List[Any] = []
         for _row, key in rows:
             if key in due or key in self._owed_merged_keys() \
                     or moment - self._owed_item_checked.get(key, 0.0) < OWED_GITHUB_RECHECK_SECONDS:
@@ -9771,8 +9803,13 @@ class AgentChannel:
             due.append(key)
             if len(due) >= OWED_GITHUB_ITEMS_PER_BEAT:
                 break
+        all_rows: List[Any] = []
         if len(due) < OWED_GITHUB_ITEMS_PER_BEAT:
             round_keys = {(repo, pr) for (repo, _item), pr in self._owed_round_prs.items()}
+            if self._owed_closed_keys():
+                # #622: an item whose rows GitHub closed is read again, so a reopen is seen.
+                all_rows = store.load()
+                round_keys |= self._owed_reopenable_keys(all_rows, moment)
             for key in sorted(self._owed_closed_keys() & round_keys):
                 if key in due or key in self._owed_merged_keys() \
                         or moment - self._owed_item_checked.get(key, 0.0) < OWED_GITHUB_RECHECK_SECONDS:
@@ -9806,6 +9843,13 @@ class AgentChannel:
             newly_merged = [key for key, state in zip(due, states) if state == "merged"]
             newly_stopped = [key for key, state in zip(due, states) if state == "closed"]
             reopened = [key for key, state in zip(due, states) if state == "open"]
+            # #622: read closed before and open now -- the item is owed again.
+            back = {key for key in reopened if key in self._owed_closed_keys()}
+            if back:
+                reopened_rows = self._owed_reopen(all_rows or store.load(), back, moment, me)
+            # #622: a merged PR settles the items its body closes (``Closes #N``); a PR
+            # closed without merging, or one that is ``Part of #N``, settles nothing there.
+            closed_by_merge = await asyncio.to_thread(self._owed_merge_closes, newly_merged)
             self._owed_note_merged(newly_merged)
             self._owed_note_closed(newly_stopped)
             self._owed_clear_closed(newly_merged + reopened)
@@ -9830,6 +9874,13 @@ class AgentChannel:
                 fact = Fact(kind="merge", item=row.item)
             elif key in stopped and key[1] == "#" + row.item.lstrip("#"):
                 fact = Fact(kind="close", item=row.item)
+            elif row.kind in MERGE_CLOSES_KINDS \
+                    and (key[0], "#" + row.item.lstrip("#")) in closed_by_merge:
+                pr = closed_by_merge[(key[0], "#" + row.item.lstrip("#"))]
+                row.state, row.updated_at = "closed", moment
+                row.closed_by = f"merged in {pr} (closes #{row.item.lstrip('#')}) on GitHub"
+                closed.append(row)
+                continue
             else:
                 continue
             reason = closes(row, fact)
@@ -9837,7 +9888,7 @@ class AgentChannel:
                 continue
             row.state, row.closed_by, row.updated_at = "closed", f"{reason} on GitHub", moment
             closed.append(row)
-        saves = closed + parked
+        saves = closed + parked + reopened_rows
         if not saves:
             return []
         try:
@@ -9852,9 +9903,58 @@ class AgentChannel:
                 f"{len(parked)} owed row(s) unreachable (parked): {listed}{more} — "
                 f"`/owed` shows them; `/owed close` or `/project disable <key>` clears them.")
         done = ([f"closed {row.id} ({row.closed_by})" for row in closed]
-                + [f"flagged {row.id} (unreachable)" for row in parked])
+                + [f"flagged {row.id} (unreachable)" for row in parked]
+                + [f"reopened {row.id} (reopened on GitHub)" for row in reopened_rows])
         logger.info("owed: %s", "; ".join(done[:8]))
         return done
+
+    def _owed_merge_closes(self, merged: Sequence[Tuple[str, str]]) -> Dict[Tuple[str, str], str]:
+        """``(repo, "#N") -> "#PR"`` for each item a just-merged PR closes by keyword (#622).
+
+        Only a PR GitHub read as **merged** is asked, and only its closing keywords count, so
+        ``Part of #N`` and a PR closed unmerged settle nothing. A body that cannot be read
+        settles nothing either: the issue's own close still does."""
+        from swarmly.telegram.owed import closing_refs
+        found: Dict[Tuple[str, str], str] = {}
+        for repo, label in merged:
+            try:
+                body = self._owed_pr_body(repo, label)
+            except Exception:                      # noqa: BLE001 - unknown is not a fact
+                logger.debug("owed: could not read %s %s's body", repo, label, exc_info=True)
+                continue
+            for item in closing_refs(body):
+                if item != label:
+                    found.setdefault((repo, item), label)
+        return found
+
+    def _owed_reopen(self, rows: Sequence[Any], keys: Set[Tuple[str, str]], moment: float,
+                     me: str) -> List[Any]:
+        """Open again the rows GitHub closed on an item it now reads open (#622).
+
+        Only rows a GitHub fact closed (``... on GitHub``) come back -- an admin's close, a
+        verdict or a ``PHASE done`` stays closed -- and never a PR's own merge. A reopened row
+        is new (``created_at`` now), so another writer's closed copy does not fold it away."""
+        from swarmly.telegram.owed import OPEN
+        back: List[Any] = []
+        coordinating: Optional[bool] = None
+        for row in rows:
+            if row.is_open or not _OWED_ITEM.fullmatch(row.item or ""):
+                continue
+            closed_by = str(row.closed_by or "")
+            if not closed_by.endswith(" on GitHub") or closed_by.startswith("merged on GitHub"):
+                continue
+            if (self._owed_row_repo(row), "#" + row.item.lstrip("#")) not in keys:
+                continue
+            if str(row.debtor).strip().lower() != me:
+                if coordinating is None:
+                    coordinating = bool(self.is_coordinator(now=moment))
+                if not coordinating:
+                    continue
+            row.state, row.closed_by = OPEN, ""
+            row.created_at = row.updated_at = moment
+            row.wakes, row.woken, row.woken_at, row.stalls, row.escalated = 0, "", 0.0, 0, False
+            back.append(row)
+        return back
 
     # -- waking on news (issue #163, item 4's second half) -------------------------------
 
