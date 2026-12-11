@@ -52,6 +52,10 @@ DEFAULT_IMAGE = "swarmly-agent:latest"
 CONTAINER_HOME = "/home/agent"
 #: Where each turn's process-group id is written inside the container.
 PID_DIR = "/tmp/swarmly-turns"
+#: The container's restart policy. Docker restarts it after a reboot or a Docker restart,
+#: and keeps it stopped after a ``docker stop``; swarmly then does not start it either.
+RESTART_POLICY = "unless-stopped"
+
 #: A ``docker`` call that manages the container (inspect, run, start) may take this long.
 DOCKER_TIMEOUT = 120.0
 
@@ -278,7 +282,10 @@ class DockerSandbox:
 
     def run_args(self) -> List[str]:
         """``docker run`` arguments (without the docker program) that create the container."""
-        args = ["run", "-d", "--name", self.name, "--init",
+        # unless-stopped: Docker brings the box back after a reboot or a Docker restart, and
+        # remembers a `docker stop` (or Docker Desktop's Stop): ensure_sync then leaves a
+        # stopped box stopped instead of starting it again at the next turn.
+        args = ["run", "-d", "--name", self.name, "--init", "--restart", RESTART_POLICY,
                 "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                 "--label", "swarmly.sandbox=1", "--label", f"swarmly.agent={self.alias}"]
         user = self.user()
@@ -310,7 +317,8 @@ class DockerSandbox:
         spec = {"image": self.settings.image, "home": str(self.host_home),
                 "roots": self.settings.roots, "user": self.user(),
                 "network": self.settings.network, "memory": self.settings.memory,
-                "cpus": self.settings.cpus, "pids": self.settings.pids_limit, "v": 1}
+                "cpus": self.settings.cpus, "pids": self.settings.pids_limit,
+                "restart": RESTART_POLICY, "v": 1}
         if self.settings.ports:
             spec["ports"] = self.settings.ports
         return hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()[:16]
@@ -396,15 +404,20 @@ class DockerSandbox:
             return 127, "", str(exc)
         return done.returncode, (done.stdout or "").strip(), (done.stderr or "").strip()
 
-    async def ensure(self, sweep: bool = True) -> None:
+    async def ensure(self, sweep: bool = True, start_stopped: bool = False) -> None:
         """Make sure the container exists, matches the config and runs (off the loop)."""
-        await asyncio.to_thread(self.ensure_sync, sweep)
+        await asyncio.to_thread(self.ensure_sync, sweep, start_stopped)
 
-    def ensure_sync(self, sweep: bool = True) -> None:
+    def ensure_sync(self, sweep: bool = True, start_stopped: bool = False) -> None:
         """Make sure the container exists, matches the config and the current image, and
         runs; create or replace it if not. ``sweep`` ends turns a previous transport left
         running in it (once per process); ``sandbox-login`` passes False, so a login beside
-        a running transport does not end that transport's turns."""
+        a running transport does not end that transport's turns.
+
+        A container made with the ``unless-stopped`` policy that is not running was stopped
+        by hand (Docker restarts it after a reboot itself): it is left stopped and this
+        raises SandboxError, unless ``start_stopped`` (``sandbox-login``, run by hand). An
+        older container, made without the policy, is started or replaced as before."""
         with self._lock:
             if self._ready and self._current():
                 return
@@ -418,9 +431,14 @@ class DockerSandbox:
             self._image_id = image_id
             rc, out, _ = self._docker(
                 "inspect", "-f", '{{.State.Running}} {{index .Config.Labels "swarmly.spec"}} '
-                '{{index .Config.Labels "swarmly.image"}}', self.name, timeout=30)
+                '{{index .Config.Labels "swarmly.image"}} {{.HostConfig.RestartPolicy.Name}}',
+                self.name, timeout=30)
             if rc == 0:
-                running, spec, made_from = (out.split() + ["", "", ""])[:3]
+                running, spec, made_from, policy = (out.split() + ["", "", "", ""])[:4]
+                if running != "true" and policy == RESTART_POLICY and not start_stopped:
+                    raise SandboxError(
+                        f"container {self.name} is stopped, and swarmly leaves a stopped "
+                        f"sandbox stopped; start it again with: docker start {self.name}")
                 if spec != self.spec_hash() or made_from != image_id:
                     logger.info("%s: sandbox settings or image changed; replacing container "
                                 "%s", self.alias, self.name)
