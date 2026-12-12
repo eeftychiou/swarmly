@@ -66,6 +66,14 @@ class Recorder(SessionAdapter):
         return AdapterReply(text="[Hermes] noted")
 
 
+class LostSession(Recorder):
+    """A resumable runtime whose session is gone: it starts a replacement from ``fresh_text``."""
+
+    async def respond(self, message):
+        self.prompts.append(message.fresh_text or "")
+        return AdapterReply(text="[Hermes] noted")
+
+
 class LazySessionAdapter(SessionAdapter):
     """Like Reasonix/dsh: fresh on a topic until the first turn makes its session."""
 
@@ -172,6 +180,23 @@ class AcceptanceTests(BriefCase):
         self.loop.run_until_complete(channel.handle_event(self.message(message_id=2)))
         self.assertEqual(len(recorder.prompts), 2, recorder.prompts)
         self.assertNotIn("Project brief", recorder.prompts[1])          # same session
+
+    def test_a_replacement_session_still_gets_the_brief(self):
+        """Fix-first #665: a lost session answers from fresh_text, which dropped the brief."""
+        channel, store = self.channel()
+        self.swarm_lease(store)
+        self.project_lease(channel)
+        self.topic(store, [tracking(), work()])
+        recorder = LostSession()
+        channel._adapter_for = lambda chat_id, thread_id: recorder
+
+        self.loop.run_until_complete(channel.handle_event(self.message()))
+        self.assertEqual(len(recorder.prompts), 1, recorder.prompts)
+        prompt = recorder.prompts[0]
+        # The positive control: it is a whole fresh prompt, not an empty fallback.
+        self.assertIn("what is left on the round?", prompt)
+        self.assertIn("Project brief for app", prompt)
+        self.assertIn("#651 (tracking)", prompt)
 
     def test_a_project_coordinator_gets_the_brief_from_the_store(self):
         channel, store = self.channel()

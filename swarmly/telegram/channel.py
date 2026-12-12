@@ -12610,7 +12610,10 @@ class AgentChannel:
             # are placed by the transport (see _private_chat_handoffs).
             private_chat=is_admin_dm,
             role_brief=self._role_brief(event.chat_id, event.thread_id),
-            fresh_text=self._fresh_text(event, text[len(brief) + len(recap):]),
+            # A replacement session gets the fresh recap + the brief + the message: the
+            # brief rides before the message here too, never only in the resumed-prompt text.
+            fresh_text=self._fresh_text(
+                event, brief + text[len(brief) + len(recap):]),
             reassembled=event.reassembled,
         )
 
