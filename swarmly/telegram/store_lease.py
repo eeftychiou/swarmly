@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from swarmly.telegram.lease import LeaseError, LeaseState
+from swarmly.state import keys as K
 
 logger = logging.getLogger("swarmly.telegram.store_lease")
 
@@ -151,3 +152,166 @@ class StoreLease:
         if not result.applied:
             raise LeaseError(f"the store refused the yield of term {wanted}: {result.reason}")
         logger.info("store lease: yielded term %d (%s)", wanted, reason or "no reason given")
+
+
+# -- the per-project lease (dashboard v2 §6.3, 5.3a / #642) --------------------------------
+
+
+def project_lease_key(project: str) -> str:
+    """The store key holding *project*'s lease: ``lease/<key>`` (#642)."""
+    return K.lease(str(project or "").strip())
+
+
+@dataclass
+class ProjectClaim:
+    """One claim on a project lease, on the same terms as a ``StoreClaim``."""
+
+    term: int
+    alias: str
+    expires_at: float
+    renews_at: float = 0.0
+
+
+class ProjectLease:
+    """One project's lease: the single ``lease/<key>`` record, claimed by compare-and-set.
+
+    The key is anyone's to write (``state/keys.py``), so the store's compare-and-set is the
+    winner rule: two claims against one version leave the earlier position, and the other
+    write is refused. Term, TTL and membership are this class's: a claim takes the next term
+    only after the current one lapsed, a renewal rewrites the same term later, and a non-member
+    never writes. The fold's swarm-lease rules (holder-only renewal, no live-term steal) do not
+    apply to this key -- nothing routes by a project lease before 5.3c, where that gap is the
+    follow-up on #642.
+    """
+
+    def __init__(self, store: Any, loop: asyncio.AbstractEventLoop, *, project: str,
+                 members: Any, ttl_seconds: float = 600.0, clock: Any = None) -> None:
+        self.store = store
+        self.loop = loop
+        self.project = str(project or "").strip()
+        self.ttl_seconds = float(ttl_seconds)
+        self.clock = clock or store.clock
+        self._names = {K.norm(a): str(a).strip() for a in members if str(a).strip()}
+
+    # -- calls into the loop (the same boundary as StoreLease) -----------------------------
+    def _on_loop(self) -> bool:
+        try:
+            return asyncio.get_running_loop() is self.loop
+        except RuntimeError:
+            return False
+
+    def _run(self, make: Any) -> Any:
+        if self.loop is None:
+            raise LeaseError("the project lease has no event loop yet")
+        if self._on_loop():
+            raise LeaseError("a blocking store call on the event loop")
+        if not self.loop.is_running():
+            return self.loop.run_until_complete(make())
+        return asyncio.run_coroutine_threadsafe(make(), self.loop).result(CALL_SECONDS)
+
+    def _offset(self) -> float:
+        """Server time minus this bot's clock, as the store measures it."""
+        return float(self.store.server_now()) - float(self.store.clock())
+
+    def refresh(self, *, force: bool = False) -> bool:
+        """True when the store can answer; from a worker thread it also folds new lines."""
+        if self.store is None or not getattr(self.store, "ready", False):
+            return False
+        if self._on_loop():
+            return True
+        try:
+            self._run(self.store.refresh)
+            return True
+        except Exception:                              # noqa: BLE001 - no answer, no authority
+            logger.warning("project lease: refresh failed", exc_info=True)
+            return False
+
+    # -- the lease -------------------------------------------------------------------------
+    def state(self, *, now: Optional[float] = None) -> LeaseState:
+        """The claim on ``lease/<key>``: its holder and term, expired when its TTL is up."""
+        if self.store is None or not getattr(self.store, "ready", False):
+            return LeaseState(status="unreadable", term=0, holder="", expires_at=0.0)
+        moment = float(self.clock() if now is None else now)
+        offset = self._offset()
+        entry = self.store.log.entries.get(project_lease_key(self.project))
+        if entry is None or not isinstance(entry.value, dict):
+            return LeaseState(status="absent", term=0, holder="", expires_at=0.0)
+        term = int(entry.value.get("term") or 0)
+        ttl = float(entry.value.get("ttl") or self.ttl_seconds)
+        raw = str(entry.value.get("holder") or "").strip()
+        holder = self._names.get(K.norm(raw), raw)
+        if term <= 0 or ttl <= 0 or not holder:
+            return LeaseState(status="absent", term=0, holder="", expires_at=0.0)
+        claim = ProjectClaim(term=term, alias=holder,
+                             expires_at=float(entry.at) + ttl - offset,
+                             renews_at=float(entry.at) - offset)
+        return LeaseState(status="ok", term=term, holder=holder,
+                          expires_at=claim.expires_at, claim=claim)
+
+    def holds(self, alias: str, *, now: Optional[float] = None) -> bool:
+        """Whether *alias* holds the project lease right now."""
+        return self.state(now=now).holds(alias, float(self.clock() if now is None else now))
+
+    def claim(self, alias: str, *, term: Optional[int] = None,
+              now: Optional[float] = None) -> ProjectClaim:
+        """Claim or renew the lease for *alias*, a member; a live holder is never displaced."""
+        name = K.norm(alias)
+        if name not in self._names:
+            raise LeaseError(f"{alias} is not a member of project {self.project}")
+        moment = float(self.clock() if now is None else now)
+        if not self.refresh():
+            raise LeaseError(f"the project lease of {self.project} could not be read; "
+                             "refusing to claim blind")
+        current = self.state(now=moment)
+        if current.status == "unreadable":
+            raise LeaseError(f"the project lease of {self.project} could not be read; "
+                             "refusing to claim blind")
+        held = current.live(moment)
+        if held and K.norm(current.holder) != name:
+            raise LeaseError(f"the project lease of {self.project} is held by "
+                             f"{current.holder} until {current.expires_at:.0f}")
+        if term is None:
+            wanted = current.term if (held and K.norm(current.holder) == name) \
+                else current.term + 1
+        else:
+            wanted = int(term)
+        if wanted < current.term:
+            raise LeaseError(f"term {wanted} is behind {current.term}; a lease never goes back")
+        value = {"holder": self._names[name], "term": max(wanted, 1),
+                 "ttl": self.ttl_seconds, "project": self.project}
+        result = self._run(lambda: self.store.write(
+            project_lease_key(self.project), value, confirm=True))
+        if not result.applied:
+            raise LeaseError(f"the store refused {alias}'s claim on {self.project}: "
+                             f"{result.reason}")
+        fresh = self.state(now=moment)
+        if not (fresh.live(moment) and K.norm(fresh.holder) == name
+                and fresh.term == wanted):
+            raise LeaseError(f"{alias} lost the {self.project} claim to "
+                             f"{fresh.holder or 'nobody'}")
+        return fresh.claim or ProjectClaim(term=wanted, alias=self._names[name],
+                                           expires_at=fresh.expires_at)
+
+    def renew(self, alias: str, *, now: Optional[float] = None) -> ProjectClaim:
+        """Write the same term again: a later store op, a later expiry."""
+        name = K.norm(alias)
+        if name not in self._names:
+            raise LeaseError(f"{alias} is not a member of project {self.project}")
+        moment = float(self.clock() if now is None else now)
+        current = self.state(now=moment)
+        if not (current.live(moment) and K.norm(current.holder) == name):
+            raise LeaseError(f"{alias} does not hold the project lease of {self.project}")
+        return self.claim(alias, term=current.term, now=moment)
+
+    def claim_or_renew(self, alias: str, *, now: Optional[float] = None,
+                       renew_seconds: float = 120.0) -> ProjectClaim:
+        """The beat: renew when due, claim when absent or lapsed, leave a live peer alone."""
+        moment = float(self.clock() if now is None else now)
+        current = self.state(now=moment)
+        name = K.norm(alias)
+        if current.live(moment) and K.norm(current.holder) == name:
+            renews_at = float(getattr(current.claim, "renews_at", 0.0) or 0.0)
+            due = (moment - renews_at) >= float(renew_seconds) \
+                or (current.expires_at - moment) <= self.ttl_seconds / 2
+            return self.renew(alias, now=moment) if due else current.claim
+        return self.claim(alias, now=moment)

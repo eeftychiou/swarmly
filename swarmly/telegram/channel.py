@@ -8299,6 +8299,66 @@ class AgentChannel:
             self.__dict__["_store_lease_obj"] = cached
         return cached
 
+    def project_lease(self, key: str) -> Any:
+        """The project lease for *key*, or None when this swarm has no store lease (#642).
+
+        The project lease lives where the swarm lease does: on the shared state store. A
+        gitbus-lease swarm keeps one coordinator for every project (dashboard v2 §6.3), so it
+        has no project lease to read or write; a project with no members keeps that reading.
+        """
+        if not self.store_lease_on():
+            return None
+        project = self.effective_projects().get(str(key or "").strip())
+        if project is None or not getattr(project, "enabled", True):
+            return None
+        members = project_members(project, getattr(project, "members", None))
+        if not members:
+            return None
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        if store is None:
+            return None
+        from swarmly.telegram.store_lease import ProjectLease
+        return ProjectLease(store, self.__dict__.get("_loop"), project=str(key),
+                            members=list(members), ttl_seconds=self._lease_ttl(),
+                            clock=self._lease_clock)
+
+    def project_coordinator(self, project: Any) -> str:
+        """The member a project's lease normally goes to: the first with the coordinator role."""
+        for alias, spec in project_members(project, getattr(project, "members", None)).items():
+            roles = [str(role).strip().lower() for role in (spec.get("roles") or [])]
+            if "coordinator" in roles:
+                return alias
+        return ""
+
+    def check_project_leases(self, *, now: Optional[float] = None) -> list:
+        """Claim or renew the project leases this bot coordinates (#642); a worker-thread call.
+
+        Only the project's designated coordinator claims on the beat: a member that is not it,
+        a project this bot is not a member of, and a gitbus-lease swarm are all untouched.
+        """
+        if not self.store_lease_on():
+            return []
+        moment = self._lease_clock() if now is None else float(now)
+        me = str(self.config.identity.alias or "").strip().lower()
+        renew = float(getattr(self.config.limits, "lease_renew_seconds", 120.0) or 120.0)
+        claimed = []
+        for key, project in self.effective_projects().items():
+            if not getattr(project, "enabled", True) or not project_assigns(
+                    project, self.config.identity.alias):
+                continue
+            if str(self.project_coordinator(project) or "").strip().lower() != me:
+                continue
+            lease = self.project_lease(key)
+            if lease is None:
+                continue
+            try:
+                claimed.append(lease.claim_or_renew(self.config.identity.alias, now=moment,
+                                                    renew_seconds=renew))
+            except Exception:                      # noqa: BLE001 - a beat must not die here
+                logger.warning("lease: could not claim the project lease of %s", key,
+                               exc_info=True)
+        return claimed
+
     def lease_fence(self, *, now: Optional[float] = None) -> bool:
         """May this bot still act? Freshly read from the bus, once per side effect.
 
@@ -11276,6 +11336,15 @@ class AgentChannel:
             return None
         if state.status == "unreadable":
             return None                                # no answer, no claim (and no noise)
+
+        # #642: the project leases beat beside the swarm lease. A project's designated
+        # coordinator claims or renews it here; the swarm lease keeps General and swarm-wide
+        # duties, and a gitbus-lease swarm has no project lease at all (dashboard v2 §6.3).
+        if self.store_lease_on():
+            try:
+                await asyncio.to_thread(self.check_project_leases, now=moment)
+            except Exception:                      # noqa: BLE001 - the swarm lease still runs
+                logger.warning("lease: the project lease beat failed", exc_info=True)
 
         async def claim_at(term: int, promoted: bool = False) -> Any:
             async with self._lease_lock():
