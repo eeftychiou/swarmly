@@ -82,6 +82,7 @@ from swarmly.telegram.control_press import PressPolicy
 from swarmly.telegram import control_press as press_mod
 from swarmly.telegram import snapshot as snapshot_mod
 
+from swarmly.telegram import project_brief
 from swarmly.telegram import role_rules
 from swarmly.telegram import usage as usage_mod
 from swarmly.telegram.pulsebus import PulseBus, notes_from
@@ -864,6 +865,9 @@ class AgentChannel:
         #: session -> (digest of the lessons block it was last shown, turns since): a resumed
         #: session already holds the block, so an unchanged one is not sent again every turn.
         self._memory_shown: Dict[str, Tuple[str, int]] = {}
+        #: session -> the project brief that session was shown (§6.3, slice 5.4): built from
+        #: the store each coordinator turn, sent once and again only when it changes.
+        self._project_brief_shown: Dict[str, str] = {}
         self._pause_reminded: Dict[Any, float] = {}
 
         # conversational turn state & concurrency guard. With limits.max_parallel_turns 1
@@ -12572,7 +12576,8 @@ class AgentChannel:
             instructions = reply_instructions(self.config, ticket, workdir=workdir)
         text = await self._with_attachments(event)
         recap = self._topic_recap(event)
-        text = recap + text
+        brief = self._project_brief_note(event)
+        text = brief + recap + text
         if not event.author_is_bot and not is_admin_dm:     # peers can't see a DM
             text += self._waiting_note(event.text)
         text += self._frozen_peers_note()
@@ -12605,7 +12610,7 @@ class AgentChannel:
             # are placed by the transport (see _private_chat_handoffs).
             private_chat=is_admin_dm,
             role_brief=self._role_brief(event.chat_id, event.thread_id),
-            fresh_text=self._fresh_text(event, text[len(recap):]),
+            fresh_text=self._fresh_text(event, text[len(brief) + len(recap):]),
             reassembled=event.reassembled,
         )
 
@@ -14550,6 +14555,7 @@ class AgentChannel:
         self.lessons.turn_ran(event.__dict__.get("memory_seq"),
                               due=bool(event.__dict__.get("memory_due")))
         self._memory_turn_ran(event)
+        self._project_brief_turn_ran(event)
 
         if reply.meta.get("queued"):
             if ticket:
@@ -17471,6 +17477,59 @@ class AgentChannel:
             briefs.append(f"{role.name}: {role.description}" if role is not None
                           else f"{name} (no role file yet)")
         return " | ".join(briefs)
+
+    def _project_brief_note(self, event: Optional[ChannelEvent] = None) -> str:
+        """The project brief, for the project coordinator's turn, before the message (§6.3).
+
+        Built from the store and capped at :data:`project_brief.BRIEF_CAP`. A resumed session
+        is shown it once and again only when it changes; a runtime that starts every turn
+        fresh has no session to remember it in, so it carries the brief each turn (capped, so
+        a few hundred tokens at most). Prepended rather than appended so a session that turns
+        out gone (``fresh_text``) starts with it too. Empty outside a project's topics, for a
+        bot that is not the topic's dispatcher, and for a session already shown this text.
+        """
+        if event is None or event.thread_id is None:
+            return ""
+        try:
+            project = self.router.project_for(event.chat_id, event.thread_id)
+            if project is None:
+                return ""
+            holder = str(self.routing_coordinator(event.chat_id, event.thread_id)
+                         or "").strip().lower()
+            if not holder or holder != str(self.config.identity.alias or "").strip().lower():
+                return ""
+            block = project_brief.render(project_brief.build(self, project))
+            if not block:
+                return ""
+            context = self.topics.context(event.chat_id, event.thread_id)
+            session = project_brief.session_key(
+                self._adapter_for(event.chat_id, event.thread_id), context)
+            if session and self._project_brief_shown.get(session) == block:
+                return ""
+            # Spent once the turn has run, like the lessons block: a held or folded message
+            # must not count as a brief the session was shown. The session is read *then*
+            # too: a runtime that starts its first session with this very turn has no id to
+            # check yet, and a lost one is replaced during the turn.
+            event.__dict__["project_brief"] = (event.chat_id, event.thread_id, context,
+                                               block, session)
+            return block + "\n\n"
+        except Exception:                              # noqa: BLE001 - a turn without the brief
+            logger.debug("no project brief this turn", exc_info=True)
+            return ""
+
+    def _project_brief_turn_ran(self, event: ChannelEvent) -> None:
+        mark = event.__dict__.get("project_brief")
+        if not mark:
+            return
+        chat_id, thread_id, context, block, expected = mark
+        session = expected
+        try:
+            session = project_brief.session_key(
+                self._adapter_for(chat_id, thread_id), context) or expected
+        except Exception:                              # noqa: BLE001 - keep the expected id
+            pass
+        if session:
+            self._project_brief_shown[session] = block
 
     def _role_name(self) -> str:
         role = self._role()
