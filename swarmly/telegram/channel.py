@@ -9739,6 +9739,38 @@ class AgentChannel:
         return {"paused": "project paused", "archived": "project archived"}.get(
             state or "", "project disabled")
 
+    def owed_head_wake(self, repo: str, number: int, head: str,
+                       default: Optional[Tuple[int, Optional[int]]] = None
+                       ) -> Optional[Tuple[int, Optional[int]]]:
+        """Where a CI result on this head should wake, when an open owed row names it (#655).
+
+        The repo CI poll baselines a head it first sees terminal, so a restart does not replay
+        old results; a row still owed on that head is the exception, because the result is the
+        news the waiting bot asked for. Returns the row's own discussion (or *default* when it
+        names none this transport can place), and ``None`` when no open row names the head --
+        which keeps the baseline rule. Read from this bot's table only: it wakes no other bot.
+        """
+        label = f"#{int(number)}"
+        want = str(head or "").strip().lower()
+        wanted_repo = str(repo or "").strip().lower()
+        if not want or not wanted_repo:
+            return None
+        try:
+            rows = self.owed_store().open_rows()
+        except Exception:                          # noqa: BLE001 - a poll must never die here
+            logger.warning("owed: could not read the table for a CI wake", exc_info=True)
+            return None
+        for row in rows:
+            if not row.is_open or str(getattr(row, "item", "") or "").strip() != label:
+                continue
+            row_head = str(getattr(row, "head", "") or "").strip().lower()
+            if not row_head or not (want.startswith(row_head) or row_head.startswith(want)):
+                continue
+            if self._owed_row_repo(row) != wanted_repo:
+                continue
+            return self._place_target(str(getattr(row, "topic", "") or "")) or default
+        return None
+
     def _owed_item_status(self, repo: str, label: str) -> Optional[str]:
         """"open", "closed", "merged", "404" or None for ``#N`` in *repo*."""
         if self.owed_item_reader is not None:

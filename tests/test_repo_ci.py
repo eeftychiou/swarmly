@@ -35,17 +35,22 @@ class RepoCITests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.tmp.cleanup)
         self.adapter = FakeAdapter()
 
-    def watcher(self, polls, **github):
+    def watcher(self, polls, owed=None, pr_checks=None, **github):
         cfg = make_test_config(self.tmp.name, **github)
         client = MagicMock(spec=GitHubClient)
         client.notifications.return_value = []
         client.issues_with_label.return_value = []
         client.open_pr_checks.side_effect = list(polls)
+        if pr_checks is not None:
+            client.pr_checks.return_value = pr_checks
         channel = MagicMock()
         channel._adapter_for.return_value = self.adapter
         channel.send = AsyncMock()
         channel.has_recent_ref.return_value = False
         channel.topic_for_text.return_value = (GROUP, 9400)
+        # #655: the channel answers whether an open owed row names this head and where it
+        # lives; None is "no row", which keeps the repo poll's baseline rule.
+        channel.owed_head_wake.return_value = owed
         state = Path(self.tmp.name) / "state.json"
         return lambda: GitHubWatcher(cfg, client=client, state_path=state, channel=channel)
 
@@ -127,6 +132,40 @@ class RepoCITests(unittest.IsolatedAsyncioTestCase):
         state["linked"] = True
         await self.poll(maybe_linked)
         self.assertEqual(len(self.adapter.received), 1)
+
+    async def test_an_owed_row_on_a_first_seen_green_head_wakes_once(self):
+        """#654: a WAIT ci row on the head must not be baselined away. The green is news for
+        the waiting bot, so the first poll after a deploy wakes it -- once, in its own topic."""
+        make = self.watcher([[checks(654, "1468e2a", "success")],
+                             [checks(654, "1468e2a", "success")]],
+                            owed=(GROUP, 9400))
+        outcome = await self.poll(make)
+        self.assertEqual(len(self.adapter.received), 1)
+        self.assertIn("#654", self.adapter.received[0].text)
+        self.assertEqual(outcome.delivered_topics, [(GROUP, 9400)])
+        await self.poll(make)
+        self.assertEqual(len(self.adapter.received), 1, "one wake per head, not per poll")
+
+    async def test_a_first_seen_terminal_head_with_no_owed_row_stays_quiet(self):
+        make = self.watcher([[checks(229, "7f23954", "success")],
+                             [checks(229, "7f23954", "success")]], owed=None)
+        outcome = await self.poll(make)
+        self.assertEqual(self.adapter.received, [])
+        self.assertEqual(outcome.delivered_topics, [])
+
+    async def test_an_owed_row_and_a_per_pr_watch_make_exactly_one_wake(self):
+        from swarmly.github.watch import register_ci_watch
+        cfg = make_test_config(self.tmp.name)
+        # The watcher derives its CI state file from the state path it is given.
+        self.assertTrue(register_ci_watch(cfg, "example-org/webapp", 654, GROUP, 12,
+                                          state_path=Path(self.tmp.name) / "state-ci.json"))
+        make = self.watcher([[checks(654, "1468e2a", "success")],
+                             [checks(654, "1468e2a", "success")]],
+                            owed=(GROUP, 9400),
+                            pr_checks=checks(654, "1468e2a", "success"))
+        await self.poll(make)
+        self.assertEqual(len(self.adapter.received), 1,
+                         "one wake: the owed row's, never a second from the per-PR watch")
 
     async def test_it_can_be_turned_off(self):
         make = self.watcher([[checks(230, "474778a", "pending")],
