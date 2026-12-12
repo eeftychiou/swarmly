@@ -8330,33 +8330,139 @@ class AgentChannel:
                 return alias
         return ""
 
-    def check_project_leases(self, *, now: Optional[float] = None) -> list:
-        """Claim or renew the project leases this bot coordinates (#642); a worker-thread call.
+    def _project_member_order(self, project: Any) -> list:
+        """The succession order: the regular coordinator, then the members after it."""
+        members = list(project_members(project, getattr(project, "members", None)))
+        regular = str(self.project_coordinator(project) or "").strip().lower()
+        for place, name in enumerate(members):
+            if str(name).strip().lower() == regular:
+                return members[place:] + members[:place]
+        return members
 
-        Only the project's designated coordinator claims on the beat: a member that is not it,
-        a project this bot is not a member of, and a gitbus-lease swarm are all untouched.
+    def _project_may_coordinate(self, project: Any, alias: str) -> bool:
+        """Whether *alias* may hold coordinator beside its own roles (developer is banned)."""
+        wanted = str(alias or "").strip().lower()
+        for name, spec in project_members(project, getattr(project, "members", None)).items():
+            if str(name).strip().lower() != wanted:
+                continue
+            roles = [str(role).strip().lower() for role in (spec.get("roles") or [])]
+            return "developer" not in roles
+        return False
+
+    def _project_member_up(self, alias: str, *, now: float) -> bool:
+        """Whether *alias* can act now: not down, held, frozen or quarantined (§6.3)."""
+        name = str(alias or "").strip().lower()
+        me = str(self.config.identity.alias or "").strip().lower()
+        if name == me:
+            if self._frozen or self._pause_pending or getattr(self, "_going_offline", False):
+                return False
+            return not self._is_quarantined(name)
+        try:
+            if self._is_quarantined(name):
+                return False
+            display = str(alias or "").strip()
+            table = self.presence()
+            peer = table.peers.get(display) or table.peers.get(name)
+            if peer is not None and (peer.frozen or peer.held):
+                return False
+            said = table.status(display, now)
+            if said == "unknown" and display != name:
+                said = table.status(name, now)
+            return said in ("up", "busy")
+        except Exception:                          # noqa: BLE001 - no presence, no candidate
+            logger.warning("lease: could not read presence for %s", alias, exc_info=True)
+            return False
+
+    def project_auto_paused(self, key: str, *, now: Optional[float] = None) -> bool:
+        """Whether the project is paused because no member can coordinate (#643, §6.3).
+
+        Derived, never written: the record's state is untouched, and a returned member
+        unpauses the project on the next beat with no write. A project with no members has
+        no project lease and is never auto-paused this way.
+        """
+        if not self.store_lease_on():
+            return False
+        project = self.effective_projects().get(str(key or "").strip())
+        if project is None or not getattr(project, "enabled", True):
+            return False
+        if not project_members(project, getattr(project, "members", None)):
+            return False
+        moment = self._lease_clock() if now is None else float(now)
+        return not any(
+            self._project_member_up(name, now=moment)
+            and self._project_may_coordinate(project, name)
+            for name in self._project_member_order(project))
+
+    def _project_renewal_due(self, lease: Any, state: Any, moment: float,
+                             renew_seconds: float) -> bool:
+        """Whether a holder is at its renewal boundary -- the point a hand-back may happen."""
+        renews_at = float(getattr(state.claim, "renews_at", 0.0) or 0.0)
+        return (moment - renews_at) >= float(renew_seconds) \
+            or (state.expires_at - moment) <= lease.ttl_seconds / 2
+
+    def _project_lease_beat(self, key: str, project: Any, moment: float,
+                            renew_seconds: float) -> Any:
+        lease = self.project_lease(key)
+        if lease is None:
+            return None
+        me = self.config.identity.alias
+        state = lease.state(now=moment)
+        if state.live(moment):
+            if str(state.holder).strip().lower() != str(me).strip().lower():
+                return None                       # a live peer holds; it renews or hands back
+            if not self._project_member_up(me, now=moment):
+                # Frozen, held, quarantined or leaving: stop renewing and let the TTL free
+                # the lease for the next member. A live claim is never displaced early.
+                return None
+            if not self._project_may_coordinate(project, me):
+                # The record now gives this bot a role coordinator may not sit beside
+                # (developer): it steps down rather than renew a banned combination.
+                lease.yield_lease(me, now=moment)
+                return None
+            regular = self.project_coordinator(project)
+            if str(me).strip().lower() != str(regular).strip().lower() \
+                    and self._project_member_up(regular, now=moment) \
+                    and self._project_may_coordinate(project, regular) \
+                    and self.is_idle() \
+                    and self._project_renewal_due(lease, state, moment, renew_seconds):
+                # The regular coordinator is back: hand back at the renewal boundary.
+                lease.yield_lease(me, now=moment)
+                return None
+            return lease.claim_or_renew(me, now=moment, renew_seconds=renew_seconds)
+        for name in self._project_member_order(project):
+            if not self._project_may_coordinate(project, name):
+                continue
+            if not self._project_member_up(name, now=moment):
+                continue
+            if str(name).strip().lower() == str(me).strip().lower():
+                return lease.claim(me, now=moment)
+            return None                           # an earlier member is the one to claim
+        return None                               # no candidate: derived auto-pause
+
+    def check_project_leases(self, *, now: Optional[float] = None) -> list:
+        """Beat the project leases: renew, fail over, hand back (#642/#643).
+
+        Runs in a worker thread (the store calls block). The election is derived, never
+        written: the regular coordinator first, then the members after it in order, each
+        only while up and allowed to hold coordinator. No candidate means auto-paused.
         """
         if not self.store_lease_on():
             return []
         moment = self._lease_clock() if now is None else float(now)
-        me = str(self.config.identity.alias or "").strip().lower()
         renew = float(getattr(self.config.limits, "lease_renew_seconds", 120.0) or 120.0)
         claimed = []
         for key, project in self.effective_projects().items():
             if not getattr(project, "enabled", True) or not project_assigns(
                     project, self.config.identity.alias):
                 continue
-            if str(self.project_coordinator(project) or "").strip().lower() != me:
-                continue
-            lease = self.project_lease(key)
-            if lease is None:
-                continue
             try:
-                claimed.append(lease.claim_or_renew(self.config.identity.alias, now=moment,
-                                                    renew_seconds=renew))
-            except Exception:                      # noqa: BLE001 - a beat must not die here
-                logger.warning("lease: could not claim the project lease of %s", key,
+                claim = self._project_lease_beat(key, project, moment, renew)
+            except Exception:                  # noqa: BLE001 - a beat must not die here
+                logger.warning("lease: the project lease beat failed for %s", key,
                                exc_info=True)
+                claim = None
+            if claim is not None:
+                claimed.append(claim)
         return claimed
 
     def lease_fence(self, *, now: Optional[float] = None) -> bool:
