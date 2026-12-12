@@ -1989,17 +1989,44 @@ class AgentChannel:
                    for line in parse_lines(text or ""))
 
     def _nonmember_project(self, event: ChannelEvent) -> str:
+        return self._nonmember_topic(event.chat_id, event.thread_id)
+
+    def _nonmember_topic(self, chat_id: int, thread_id: Optional[int]) -> str:
         """The project whose topic this bot is not a member of, or "" (§6.4).
 
         A project whose record carries no members keeps the legacy reading -- every bot
         bound to its topics works in it -- so only a non-empty ``members`` map gates.
         """
-        project = self.router.project_for(event.chat_id, event.thread_id)
+        project = self.router.project_for(chat_id, thread_id)
         if project is None:
             return ""
         if not project_members(None, getattr(project, "members", None)):
             return ""
         return "" if project_assigns(project, self.config.identity.alias) else project.key
+
+    def _row_nonmember_project(self, row: Any) -> str:
+        """The project a row's discussion belongs to, when this bot is not a member (§6.4)."""
+        topic = str(getattr(row, "topic", "") or "").strip()
+        if not topic:
+            return ""
+        target = self._place_target(topic)
+        return "" if target is None else self._nonmember_topic(target[0], target[1])
+
+    def _nonmember_line(self, key: str) -> str:
+        """The one transport line a non-member may post about a project (§6.4)."""
+        return (f"⚠️ I'm not assigned to project {key}. "
+                f"`/project assign {key} {self.config.identity.alias} <role>` adds me.")
+
+    def _nonmember_tell(self, chat_id: int, thread_id: Optional[int], *,
+                        now: Optional[float] = None) -> bool:
+        """Claim the topic's one non-member line for this hour (True to post it)."""
+        topic_key = (int(chat_id), thread_id)
+        moment = self._clock() if now is None else float(now)
+        last = self._nonmember_told.get(topic_key)
+        if last is not None and moment - last < NONMEMBER_NOTICE_SECONDS:
+            return False
+        self._nonmember_told[topic_key] = moment
+        return True
 
     async def _nonmember_notice(self, event: ChannelEvent, key: str) -> None:
         """§6.4: the admin naming a bot that isn't a project member gets one line, no turn.
@@ -2011,16 +2038,10 @@ class AgentChannel:
         if not (event.replies_to_bot or self.mentions_me(event.text or "")
                 or self._assigned_to_me(event.text or "")):
             return
-        topic_key = (int(event.chat_id), event.thread_id)
-        now = self._clock()
-        last = self._nonmember_told.get(topic_key)
-        if last is not None and now - last < NONMEMBER_NOTICE_SECONDS:
+        if not self._nonmember_tell(event.chat_id, event.thread_id):
             return
-        self._nonmember_told[topic_key] = now
-        alias = self.config.identity.alias
         await self.send(
-            f"⚠️ I'm not assigned to project {key}. `/project assign {key} {alias} <role>` "
-            f"adds me.",
+            self._nonmember_line(key),
             reply_to_message_id=event.message_id, chat_id=event.chat_id,
             thread_id=event.thread_id, notice=True)
 
@@ -9958,6 +9979,7 @@ class AgentChannel:
             return coordinating
 
         disabled: List[Any] = []
+        foreign: List[Tuple[str, int, Optional[int]]] = []
         remaining: List[Any] = []
         for row in rows:
             if not row.is_open:
@@ -9970,6 +9992,18 @@ class AgentChannel:
                         self._row_project_closed_by(row, allow_removed=allow_removed),
                         moment)
                     disabled.append(row)
+                    continue
+            if str(row.debtor or "").strip().lower() == me:
+                foreign_project = self._row_nonmember_project(row)
+                if foreign_project:
+                    # §6.4: this bot is not a member of the row's project, so it neither
+                    # wakes nor keeps the row. Another bot's row is left alone below.
+                    row.state, row.closed_by, row.updated_at = (
+                        CLOSED, "not a member", moment)
+                    disabled.append(row)
+                    target = self._place_target(str(row.topic or ""))
+                    if target is not None:
+                        foreign.append((foreign_project, int(target[0]), target[1]))
                     continue
             remaining.append(row)
 
@@ -9990,6 +10024,9 @@ class AgentChannel:
             more = f" (+{len(expired) - 8} more)" if len(expired) > 8 else ""
             self._post_general_notice(
                 f"{len(expired)} owed row(s) expired (>{days_str}d): {listed}{more}")
+        for project_key, chat_id, thread_id in foreign:
+            if self._nonmember_tell(chat_id, thread_id, now=moment):
+                self._post_notice(self._nonmember_line(project_key), chat_id, thread_id)
         done = [f"closed {row.id} ({row.closed_by})" for row in closed]
         logger.info("owed: %s", "; ".join(done[:8]))
         return done
@@ -10476,6 +10513,11 @@ class AgentChannel:
                 done.append(f"{wake.row}: held: no discussion to wake in")
                 continue
             key = (int(target[0]), target[1])
+            foreign_project = self._nonmember_topic(key[0], key[1])
+            if foreign_project:
+                # §6.4: never wake a non-member into the project's topic.
+                done.append(f"{wake.row}: held: not a member of project {foreign_project}")
+                continue
             if key in self._busy_since or key in fired:
                 if wake.adopted:
                     deferred.add(wake.row)
@@ -10835,6 +10877,11 @@ class AgentChannel:
                 done.append(f"{stall.row}: held: nowhere to say it")
                 continue
             key = (int(target[0]), target[1])
+            foreign_project = self._nonmember_topic(key[0], key[1])
+            if foreign_project:
+                # §6.4: a non-member is never woken into the project's topic.
+                done.append(f"{stall.row}: held: not a member of project {foreign_project}")
+                continue
             if key in self._busy_since or key in fired:
                 done.append(f"{stall.row}: held: turn running")
                 continue
@@ -16182,6 +16229,13 @@ class AgentChannel:
         QA the round had given to a stand-in, and the round sat for eight hours. Returns an
         object with ``ok`` and ``text``, for the GitHub poller's retry logic.
         """
+        nonmember = self._nonmember_topic(chat_id, thread_id)
+        if nonmember:
+            # §6.4: a poll event for a project this bot is not in runs no turn. It is
+            # "delivered" (dropped) so the poller does not retry it.
+            if self._nonmember_tell(chat_id, thread_id):
+                self._post_notice(self._nonmember_line(nonmember), chat_id, thread_id)
+            return types.SimpleNamespace(ok=True, text="", error="")
         task = ChannelEvent(text=text, chat_id=chat_id, thread_id=thread_id,
                             topic_name=self.topics.name(chat_id, thread_id), self_task=True,
                             author_username=f"{self.config.identity.alias} (own brief)")
