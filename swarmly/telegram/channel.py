@@ -12364,7 +12364,7 @@ class AgentChannel:
             # #425: the admin's private chat: no peer sees a reply there, so its hand-offs
             # are placed by the transport (see _private_chat_handoffs).
             private_chat=is_admin_dm,
-            role_brief=self._role_brief(),
+            role_brief=self._role_brief(event.chat_id, event.thread_id),
             fresh_text=self._fresh_text(event, text[len(recap):]),
             reassembled=event.reassembled,
         )
@@ -17185,10 +17185,52 @@ class AgentChannel:
         except Exception:                                  # noqa: BLE001 - check reports it
             return None
 
-    def _role_brief(self) -> Optional[str]:
-        """"<role>: <description>" for the turn card, or None without a readable role."""
-        role = self._role() if self.config.identity.role else None
-        return f"{role.name}: {role.description}" if role is not None else None
+    def _project_roles(self, chat_id: int, thread_id: Optional[int]) -> List[str]:
+        """The roles this bot holds in the topic's project, in the project's order (§6.1).
+
+        Empty outside a project topic, for a project that names no members, and for a bot the
+        record does not list; each of those keeps ``agent.role`` as before.
+        """
+        project = self.router.project_for(chat_id, thread_id)
+        if project is None:
+            return []
+        members = project_members(None, getattr(project, "members", None))
+        mine = str(self.config.identity.alias or "").strip().lstrip("@").lower()
+        handle = str(self.config.identity.name or "").strip().lstrip("@").lower()
+        for alias, spec in members.items():
+            if str(alias).strip().lstrip("@").lower() not in (mine, handle):
+                continue
+            roles = (spec or {}).get("roles") if isinstance(spec, dict) else None
+            if isinstance(roles, str):
+                roles = [roles]
+            return [str(role).strip() for role in roles or [] if str(role).strip()]
+        return []
+
+    def _role_brief(self, chat_id: Optional[int] = None,
+                    thread_id: Optional[int] = None) -> Optional[str]:
+        """"<role>: <description>" for the turn card, or None without a readable role.
+
+        In a project topic this is **every** role the project assigned this bot (§6.1),
+        combined into the one brief the turn card carries; General and a project without
+        members keep ``agent.role``, as does a bot the project does not list.
+        """
+        from swarmly.telegram.roles import RoleError
+        names = (self._project_roles(chat_id, thread_id)
+                 if chat_id is not None and thread_id is not None else [])
+        if not names:
+            role = self._role() if self.config.identity.role else None
+            return f"{role.name}: {role.description}" if role is not None else None
+        briefs: List[str] = []
+        for name in names:
+            try:
+                role = self.config.role_named(name)
+            except RoleError:
+                # 5.9 adds architect.md and security-reviewer.md: until then a project may
+                # name a role without a file, and that must not cost the turn its other roles.
+                role = None
+            briefs.append(f"{role.name}: {role.description}" if role is not None
+                          else f"{name} (no role file yet)")
+        return " | ".join(briefs)
 
     def _role_name(self) -> str:
         role = self._role()

@@ -2173,11 +2173,21 @@ class AgentConfig:
         Only the bus checkout is searched: like the signing-key registry, it is a tree swarmly
         never moves forward on its own, whereas agents edit their working directories and
         check out pull-request branches there, which must not rewrite a reviewer's role."""
-        if not self.identity.role:
+        return self.role_named(self.identity.role)
+
+    def role_named(self, name: Optional[str]) -> Optional["Role"]:
+        """One role by name, resolved exactly like :meth:`role` (dashboard v2 §6.1).
+
+        A turn in a project topic carries the roles the project assigned this bot, so the
+        channel loads each by name here; the source path and bus checkout are the same ones
+        ``agent.role`` uses, so a project role reads the same file the role command shows.
+        """
+        spec = str(name or "").strip()
+        if not spec:
             return None
         from swarmly.telegram.roles import load_role, role_dirs
         base = self.source_path.parent if self.source_path else None
-        return load_role(self.identity.role, role_dirs(self.bus.repo), base=base)
+        return load_role(spec, role_dirs(self.bus.repo), base=base)
 
     def roles_share_a_working_tree(self) -> Optional[str]:
         """The bus checkout, when it has project roles and is also the adapter's or a

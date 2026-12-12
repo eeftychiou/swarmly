@@ -320,6 +320,10 @@ def is_silent_reply(text: str) -> bool:
 #: overrides it, and ``projects.<key>.reply_chars`` overrides that for one project's topics.
 DEFAULT_REPLY_CHARS = 500
 
+#: A project turn can carry several roles (§6.1), so its brief is allowed more room than
+#: one role's line in the turn card.
+ROLE_BRIEF_CHARS = 320
+
 _LEAD_RULES = [
     "- The transport selected this message for you. Preserve its original addressing; a message addressed to several peers also addresses you.",
     "- An addressed question, review request, routing test, or action MUST get an answer or an explicit blocker. A transport ACK only means received, never completed.",
@@ -506,7 +510,7 @@ def turn_card(message: Any) -> str:
     at the start of a long session and lose weight as it grows (live test: agents drifted to
     the wrong topic and forgot the bus). The transport enforces placement and the bus
     itself; this keeps the model from fighting it."""
-    role = plain(getattr(message, "role_brief", None) or "", limit=160)
+    role = plain(getattr(message, "role_brief", None) or "", limit=ROLE_BRIEF_CHARS)
     limit = getattr(message, "reply_chars", None) or DEFAULT_REPLY_CHARS
     if getattr(message, "private_chat", False):
         # #425: the admin's own chat with this bot. Peers never see a reply here, so a
