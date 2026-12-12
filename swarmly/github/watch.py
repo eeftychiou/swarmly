@@ -1216,6 +1216,28 @@ class GitHubWatcher:
         # turn lock and posts the reply, and the CLI path has no topic to post into.
         return await self._deliver(project, incoming, chat_id, thread_id, self._router)
 
+    def _owed_head_target(self, repo: str, checks: PRChecks,
+                          default: Tuple[int, Optional[int]]) -> Optional[Tuple[int, Optional[int]]]:
+        """Where an open owed row on this head wants its CI wake, or None (#655).
+
+        The channel owns the table; a head no open row names keeps the poll's baseline rule.
+        ``default`` is used when the row names no discussion this transport can place.
+        """
+        if checks.state == "pending":
+            return None
+        probe = getattr(self.channel, "owed_head_wake", None)
+        if not callable(probe):
+            return None
+        try:
+            found = probe(repo, checks.number, checks.head_sha, default)
+        except Exception:                                  # noqa: BLE001 - a poll must survive
+            logger.warning("repo CI: the owed-row probe failed for %s#%s", repo,
+                           checks.number, exc_info=True)
+            return None
+        if isinstance(found, tuple) and len(found) == 2:
+            return (int(found[0]), found[1])
+        return None
+
     async def _poll_repo_ci(self, project: Any, router: Optional[ProjectRouter],
                             outcome: GitHubPollOutcome) -> None:
         """Every open PR of the project's repo, every poll: a run that finishes wakes the
@@ -1263,14 +1285,19 @@ class GitHubWatcher:
             before = self.ci_state.reported_result(key)
             if before == revision:
                 continue
-            if checks.state == "pending" or before != f"{checks.head_sha}:pending":
+            # #655: a head first seen terminal is baselined so a restart does not replay old
+            # results -- unless an open owed row names this head. Then the result is news for
+            # the bot waiting on it, and one wake is due (the row's own discussion).
+            owed = self._owed_head_target(repo, checks, default)
+            if owed is None and (checks.state == "pending"
+                                 or before != f"{checks.head_sha}:pending"):
                 self.ci_state.mark_reported(key, revision)
                 changed = True
                 outcome.ci_watched += 1
                 continue                                  # in flight, or never seen running
-            where = default
+            where = owed if owed is not None else default
             finder = getattr(self.channel, "topic_for_text", None)
-            if callable(finder):
+            if owed is None and callable(finder):
                 hit = None
                 try:
                     hit = finder(f"#{checks.number}")
