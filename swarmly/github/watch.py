@@ -1264,10 +1264,15 @@ class GitHubWatcher:
             if before == revision:
                 continue
             if checks.state == "pending" or before != f"{checks.head_sha}:pending":
-                self.ci_state.mark_reported(key, revision)
-                changed = True
-                outcome.ci_watched += 1
-                continue                                  # in flight, or never seen running
+                # A result this poll did not watch run is a baseline: recorded, wakes
+                # nobody. That is wrong for a head a `WAIT ci` row still names -- the
+                # row is waiting for exactly this fact (issue #655, round 5.5b: #654's
+                # 7 green checks landed at 08:07:38Z and the merge waited 45 minutes).
+                if checks.state == "pending" or not self._owed_ci_names(checks):
+                    self.ci_state.mark_reported(key, revision)
+                    changed = True
+                    outcome.ci_watched += 1
+                    continue                              # in flight, or never seen running
             where = default
             finder = getattr(self.channel, "topic_for_text", None)
             if callable(finder):
@@ -1467,6 +1472,38 @@ class GitHubWatcher:
         """
         self.ci_state.merge_from(self.ci_state_path, keep_out=keep_out)
         self.ci_state.save(self.ci_state_path)
+
+    def _owed_ci_names(self, checks: PRChecks) -> bool:
+        """True when an open CI row of the owed table still names this PR and head (#655).
+
+        The baseline above keeps a restart from waking the coordinator on every PR that was
+        already finished. An owed `WAIT ci` row is not a restart: it is the swarm saying, in
+        the table, that it is waiting for this head's result. Emitting the result once is
+        what lets `owed_sweep` record the green and open the merge row; a head with no such
+        row stays as quiet as it was.
+        """
+        store_of = getattr(self.channel, "owed_store", None)
+        if not callable(store_of):
+            return False
+        try:
+            rows = list(store_of().load() or [])
+        except Exception:                                 # noqa: BLE001 - a poll never dies
+            logger.debug("repo CI: the owed table could not be read", exc_info=True)
+            return False
+        head = str(checks.head_sha or "").lower()
+        item = f"#{checks.number}"
+        for row in rows:
+            if str(getattr(row, "state", "open")) != "open":
+                continue
+            if str(getattr(row, "kind", "")) != "ci":
+                continue
+            if str(getattr(row, "item", "")) != item:
+                continue
+            row_head = str(getattr(row, "head", "") or "").lower()
+            if row_head and head and row_head != head:
+                continue                                  # a row for an older head is answered
+            return True
+        return False
 
     async def _wake_on_ci(self, watch: Dict[str, Any], checks: PRChecks,
                           outcome: GitHubPollOutcome,

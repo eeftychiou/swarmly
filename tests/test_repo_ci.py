@@ -135,6 +135,42 @@ class RepoCITests(unittest.IsolatedAsyncioTestCase):
         await self.poll(make)
         self.assertEqual(self.adapter.received, [])
 
+    async def test_a_first_seen_green_wakes_when_a_ci_row_names_the_head(self):
+        """Issue #655: a `WAIT ci` row on this head is not a baseline.
+
+        The row is the swarm waiting for exactly this result, so the first poll that sees
+        it must emit the fact once -- otherwise `owed_sweep` never records the green and
+        the merge row never opens (round 5.5b: #654 waited 45 minutes on an admin ping).
+        """
+        from swarmly.telegram.owed import Row
+        make = self.watcher([[checks(654, "1468e2a", "success")]])
+
+        def owed():
+            watcher = make()
+            watcher.channel.owed_store.return_value.load.return_value = [
+                Row(kind="ci", item="#654", debtor="CI", owes="CI on #654 at 1468e2a",
+                    head="1468e2a")]
+            return watcher
+
+        await self.poll(owed)
+        self.assertEqual(len(self.adapter.received), 1, "the owed row's result must wake")
+        self.assertIn("#654", self.adapter.received[0].text)
+
+    async def test_a_ci_row_on_another_head_stays_a_baseline(self):
+        """A row bound to an older head does not replay this head's old result."""
+        from swarmly.telegram.owed import Row
+        make = self.watcher([[checks(654, "7f23954", "success")]])
+
+        def owed():
+            watcher = make()
+            watcher.channel.owed_store.return_value.load.return_value = [
+                Row(kind="ci", item="#654", debtor="CI", owes="CI on #654 at 1468e2a",
+                    head="1468e2a")]
+            return watcher
+
+        await self.poll(owed)
+        self.assertEqual(self.adapter.received, [], "a row for an older head answers nothing")
+
 
 if __name__ == "__main__":
     unittest.main()
