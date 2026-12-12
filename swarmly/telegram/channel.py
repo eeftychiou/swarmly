@@ -8322,6 +8322,34 @@ class AgentChannel:
                             members=list(members), ttl_seconds=self._lease_ttl(),
                             clock=self._lease_clock)
 
+    def routing_coordinator(self, chat_id: int, thread_id: Optional[int]) -> str:
+        """The alias a topic routes to: its project's lease holder, else the swarm's (§6.3).
+
+        Slice 5.3c (#644): a project topic is dispatched by ``lease/<key>``, not by the swarm
+        lease, so a project whose coordinator is away is not taken over by whichever bot
+        holds the swarm's. General and a topic with no project keep the swarm holder. An
+        empty string means "nobody dispatches this topic": the project has a lease record but
+        no live holder, so the swarm holder must not stand in for it.
+        """
+        project = (self.router.project_for(chat_id, thread_id)
+                   if thread_id is not None else None)
+        if project is not None:
+            lease = self.project_lease(project.key)
+            if lease is not None:
+                try:
+                    state = lease.state()
+                except Exception:                  # noqa: BLE001 - a routing read must answer
+                    logger.warning("lease: could not read the project lease for %s",
+                                   project.key, exc_info=True)
+                    state = None
+                if state is not None and state.live(self._lease_clock()):
+                    return str(getattr(state, "holder", "") or "").strip()
+                return ""
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        if store is None or not getattr(store, "ready", False):
+            return ""
+        return str(store.holder() or "").strip()
+
     def project_coordinator(self, project: Any) -> str:
         """The member a project's lease normally goes to: the first with the coordinator role."""
         for alias, spec in project_members(project, getattr(project, "members", None)).items():

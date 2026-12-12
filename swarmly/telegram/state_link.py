@@ -669,7 +669,11 @@ class StateLink:
         pulse = getattr(self.channel, "_pulse_topic", None)
         if callable(pulse) and pulse() == thread_id:
             return None                        # transport-only: nothing there is routed
-        holder = store.holder()
+        chooser = getattr(self.channel, "routing_coordinator", None)
+        found = chooser(chat_id, thread_id) if callable(chooser) else None
+        # §6.3: a project topic routes by its project's lease; General and unbound topics by
+        # the swarm's (5.3c). A non-string answer (a stubbed channel) keeps the swarm holder.
+        holder = str(found).strip() if isinstance(found, str) else store.holder()
         data = store.read(K.topic(thread_id))
         if not holder or (data and data.get("status") == "closed"):
             return None
