@@ -9742,7 +9742,7 @@ class AgentChannel:
     def owed_head_wake(self, repo: str, number: int, head: str,
                        default: Optional[Tuple[int, Optional[int]]] = None
                        ) -> Optional[Tuple[int, Optional[int]]]:
-        """Where a CI result on this head should wake, when an open owed row names it (#655).
+        """Where a CI result on this head should wake, when an open ``ci`` row names it (#655).
 
         The repo CI poll baselines a head it first sees terminal, so a restart does not replay
         old results; a row still owed on that head is the exception, because the result is the
@@ -9760,8 +9760,13 @@ class AgentChannel:
         except Exception:                          # noqa: BLE001 - a poll must never die here
             logger.warning("owed: could not read the table for a CI wake", exc_info=True)
             return None
+        #: Only ``WAIT ci``'s row is a CI debt (#655 review): a verdict names the same head but
+        #: waits on a reviewer, and a merge row opens only once CI is already green -- its
+        #: first-seen green is exactly the replay the baseline exists to swallow.
         for row in rows:
             if not row.is_open or str(getattr(row, "item", "") or "").strip() != label:
+                continue
+            if str(getattr(row, "kind", "") or "").strip().lower() != "ci":
                 continue
             row_head = str(getattr(row, "head", "") or "").strip().lower()
             if not row_head or not (want.startswith(row_head) or row_head.startswith(want)):

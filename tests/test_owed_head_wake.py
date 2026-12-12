@@ -77,6 +77,25 @@ class OwedHeadWakeTests(unittest.TestCase):
         channel._test_table[1].save_all([closed])
         self.assertIsNone(channel.owed_head_wake(REPO, 656, "1468e2a91d9d5", default))
 
+    def test_a_matching_non_ci_row_keeps_the_baseline(self):
+        """#655 review: a verdict row names the same head but waits on a reviewer, not CI.
+
+        A merge row is the same: it opens only once CI is already green, so a first-seen green
+        on it is exactly the replay the baseline exists to swallow.
+        """
+        channel = self.channel()
+        token = channel.topics.context(GROUP, TOPIC)
+        default = (GROUP, None)
+        for kind, item in (("verdict", "#657"), ("merge", "#658"), ("fix", "#659")):
+            row = ci_row(token, item=item, kind=kind, owes=f"a {kind} on 1468e2a")
+            channel._test_table[1].save_all([row])
+            self.assertIsNone(
+                channel.owed_head_wake(REPO, int(item[1:]), "1468e2a91d9d5", default), kind)
+        # A ``ci`` row on the same head still wakes: the filter must not drop the debt.
+        channel._test_table[1].save_all([ci_row(token, item="#660")])
+        self.assertEqual(channel.owed_head_wake(REPO, 660, "1468e2a91d9d5", default),
+                         (GROUP, TOPIC))
+
 
 if __name__ == "__main__":      # pragma: no cover
     unittest.main()
