@@ -170,6 +170,8 @@ class ProjectClaim:
     alias: str
     expires_at: float
     renews_at: float = 0.0
+    #: The holder gave the lease up at a boundary: the term stays, the claim is not live.
+    yielded: bool = False
 
 
 class ProjectLease:
@@ -244,7 +246,12 @@ class ProjectLease:
             return LeaseState(status="absent", term=0, holder="", expires_at=0.0)
         claim = ProjectClaim(term=term, alias=holder,
                              expires_at=float(entry.at) + ttl - offset,
-                             renews_at=float(entry.at) - offset)
+                             renews_at=float(entry.at) - offset,
+                             yielded=bool(entry.value.get("yielded")))
+        if claim.yielded:
+            # A handed-back lease keeps its term for the record but is nobody's to renew.
+            return LeaseState(status="ok", term=term, holder=holder, expires_at=0.0,
+                              claim=claim)
         return LeaseState(status="ok", term=term, holder=holder,
                           expires_at=claim.expires_at, claim=claim)
 
@@ -291,6 +298,31 @@ class ProjectLease:
                              f"{fresh.holder or 'nobody'}")
         return fresh.claim or ProjectClaim(term=wanted, alias=self._names[name],
                                            expires_at=fresh.expires_at)
+
+    def yield_lease(self, alias: str, *, now: Optional[float] = None) -> None:
+        """Give the lease up at a boundary, keeping the term for the record (#643).
+
+        The next claim (the returning coordinator's) takes the term after it; a yield is
+        never a way to keep the lease, so it writes the same term with ``yielded`` set. Only
+        the live holder may yield: a stale or non-holder write is refused.
+        """
+        name = K.norm(alias)
+        if name not in self._names:
+            raise LeaseError(f"{alias} is not a member of project {self.project}")
+        moment = float(self.clock() if now is None else now)
+        current = self.state(now=moment)
+        if not (current.live(moment) and K.norm(current.holder) == name):
+            raise LeaseError(f"{alias} does not hold the project lease of {self.project}")
+        value = {"holder": self._names[name], "term": current.term,
+                 "ttl": self.ttl_seconds, "project": self.project, "yielded": True}
+        result = self._run(lambda: self.store.write(
+            project_lease_key(self.project), value, confirm=True))
+        if not result.applied:
+            raise LeaseError(f"the store refused {alias}'s yield of {self.project}: "
+                             f"{result.reason}")
+        fresh = self.state(now=moment)
+        if fresh.live(moment) or not getattr(fresh.claim, "yielded", False):
+            raise LeaseError(f"{alias} could not yield the {self.project} lease")
 
     def renew(self, alias: str, *, now: Optional[float] = None) -> ProjectClaim:
         """Write the same term again: a later store op, a later expiry."""
