@@ -46,6 +46,22 @@ class NegatedQATests(unittest.TestCase):
     def test_a_genuine_pass_still_counts(self):
         self.assertEqual(mg.evaluate(view(comment("QA: pass at 850bcdf."))), [])
 
+    def test_a_negation_after_the_phrase_also_withholds_the_pass(self):
+        """Review on #662: "QA pass was not given" is a withheld pass, not a pass."""
+        for wording in ("QA pass was not given.",
+                        "QA pass is never recorded on this head.",
+                        "QA passed but the run was not signed off."):
+            with self.subTest(wording=wording):
+                missing = mg.evaluate(view(comment(wording)))
+                self.assertIn("a QA pass", missing)
+
+    def test_a_later_qualifier_does_not_turn_a_pass_into_a_withheld_one(self):
+        for wording in ("QA pass, not sure about the rest.",
+                        "QA pass with no blockers.",
+                        "QA pass; everything is green."):
+            with self.subTest(wording=wording):
+                self.assertEqual(mg.evaluate(view(comment(wording))), [])
+
     def test_a_negation_in_an_earlier_clause_does_not_negate_a_real_pass(self):
         body = comment("Not sure about the earlier run, but QA: pass at 850bcdf.")
         self.assertEqual(mg.evaluate(view(body)), [])
@@ -54,6 +70,9 @@ class NegatedQATests(unittest.TestCase):
         missing = mg.evaluate(view(comment("QA: pass."), comment("not a QA pass.")))
         self.assertIn("a QA pass", missing)
         self.assertEqual(mg.evaluate(view(comment("not a QA pass."), comment("QA: pass."))), [])
+        # ... and a later *postposed* negation withdraws one too.
+        missing = mg.evaluate(view(comment("QA: pass."), comment("QA pass was not given.")))
+        self.assertIn("a QA pass", missing)
 
     def test_a_negated_mention_does_not_hide_a_real_pass_in_the_same_comment(self):
         body = comment("Earlier I said not a QA pass; final: QA: pass at 850bcdf.")

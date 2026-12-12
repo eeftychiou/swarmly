@@ -60,10 +60,22 @@ _QA_PASS_NEGATED = re.compile(
     r"pass(?:es|ed)?\b")
 
 
+#: #659 review: the negation can *follow* the phrase too -- "QA pass was not given", "QA pass
+#: is never recorded". Only a negated auxiliary ("was not", "is never", "didn't", "hasn't")
+#: counts, and a comma, stop or newline in between breaks the link, so "QA pass with no
+#: blockers" and "QA pass, not sure about the rest" are still passes.
+_QA_PASS_POSTPONED = re.compile(
+    r"(?i)\bQA\b\W{0,6}(?:\*\*)?\s*pass(?:es|ed)?\b"
+    r"(?:[ \t*_`]+\w+){0,4}?[ \t*_`]+"
+    r"(?:(?:was|were|is|are|has|have|had|did|does|do|been|be)\b[ \t*_`]+)?"
+    r"(?:not|never|hasn't|haven't|hadn't|isn't|wasn't|weren't|aren't|didn't|doesn't|don't)\b")
+
+
 def qa_passes(body: str) -> bool:
     """Whether *body* says QA passed, ignoring a negated mention of a pass (#659)."""
     text = body or ""
     negated = [match.span() for match in _QA_PASS_NEGATED.finditer(text)]
+    negated += [match.span() for match in _QA_PASS_POSTPONED.finditer(text)]
     for match in _QA_PASS.finditer(text):
         if not any(start <= match.start() < end for start, end in negated):
             return True
@@ -486,7 +498,7 @@ def evaluate(
             qa = "fail"
         elif qa_passes(body):
             qa = "pass"
-        elif _QA_PASS_NEGATED.search(body):
+        elif _QA_PASS_NEGATED.search(body) or _QA_PASS_POSTPONED.search(body):
             # A later withheld pass withdraws an earlier one: "latest verdict wins" has to
             # mean the latest *QA statement*, not only the latest one that says pass (#659).
             qa = None
