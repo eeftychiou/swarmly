@@ -9,6 +9,7 @@ value it does not own, whatever it posts.
 key                        only writer
 =========================  =====================================================
 ``lease``                  any bot may claim; the fold picks one winner per term
+``lease/<key>``            any bot may claim; the key's compare-and-set picks one winner
 ``governance/approvals``   any bot that saw the admin's ``/approve`` command
 ``project/<key>``          any bot that executes an admin ``/project`` command
 ``topic/<id>``             the lease holder of the current term
@@ -33,6 +34,7 @@ _TOPIC_AGENT = re.compile(r"^topic/(-?\d+)/agent/([A-Za-z0-9_.-]+)$")
 _AGENT = re.compile(r"^agent/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
 _PROBE = re.compile(r"^probe/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
 _PROJECT = re.compile(r"^project/([A-Za-z0-9_.-]+)$")
+_LEASE_KEY = re.compile(r"^lease/([A-Za-z0-9_.-]+)$")
 _QUARANTINE = re.compile(r"^quarantine/([A-Za-z0-9_.-]+)$")
 
 #: What ``owner`` returns for a key the lease holder writes.
@@ -69,6 +71,17 @@ def project(key: str) -> str:
     return f"project/{str(key or '').strip()}"
 
 
+def lease(key: str) -> str:
+    """A project's lease key: ``lease/<key>``, any bot may claim it (#642)."""
+    return f"lease/{str(key or '').strip()}"
+
+
+def lease_of(key: str) -> Optional[str]:
+    """Project key for a ``lease/<key>`` store key, else None."""
+    found = _LEASE_KEY.match(str(key or ""))
+    return found.group(1) if found else None
+
+
 def quarantine(alias: str) -> str:
     """The swarm-wide quarantine record for *alias* (any bot may write it; evidence-bound)."""
     return f"quarantine/{norm(alias)}"
@@ -88,7 +101,8 @@ def project_of(key: str) -> Optional[str]:
 
 def owner(key: str) -> str:
     """``HOLDER``, ``ANYONE`` or the (lower-case) alias that alone may write ``key``."""
-    if key in (LEASE, GOVERNANCE_APPROVALS) or _PROJECT.match(key) or _QUARANTINE.match(key):
+    if key in (LEASE, GOVERNANCE_APPROVALS) or _PROJECT.match(key) \
+            or _LEASE_KEY.match(key) or _QUARANTINE.match(key):
         return ANYONE
     if key == OWED or _TOPIC.match(key):
         return HOLDER
