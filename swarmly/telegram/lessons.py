@@ -69,8 +69,14 @@ def _safe(alias: str) -> str:
     return re.sub(r"[^a-z0-9_.-]+", "_", str(alias or "").strip().lower()).strip("._") or "agent"
 
 
-def memory_path(config: Any) -> Optional[Path]:
-    """``memory-<alias>.md`` in the transport's state folder; None when it has no home."""
+def _project_suffix(project: Any) -> str:
+    """``-<project>`` for a project's own file; "" for the global one (§6.3: per project)."""
+    name = str(project or "").strip()
+    return f"-{_safe(name)}" if name else ""
+
+
+def memory_path(config: Any, project: Any = "") -> Optional[Path]:
+    """``memory-<alias>[-<project>].md`` in the transport's state folder; None with no home."""
     if getattr(config, "source_path", None) is None:
         return None
     try:
@@ -78,10 +84,10 @@ def memory_path(config: Any) -> Optional[Path]:
         folder = state_dir(config)
     except Exception:                                # noqa: BLE001 - kept in memory only
         return None
-    return folder / f"memory-{_safe(config.identity.alias)}.md"
+    return folder / f"memory-{_safe(config.identity.alias)}{_project_suffix(project)}.md"
 
 
-def turns_path(config: Any) -> Optional[Path]:
+def turns_path(config: Any, project: Any = "") -> Optional[Path]:
     """Where the turn counter between updates is kept, beside the memory itself."""
     if getattr(config, "source_path", None) is None:
         return None
@@ -90,7 +96,8 @@ def turns_path(config: Any) -> Optional[Path]:
         folder = state_dir(config)
     except Exception:                                # noqa: BLE001 - kept in memory only
         return None
-    return folder / f"memory-turns-{_safe(config.identity.alias)}.json"
+    return folder / (f"memory-turns-{_safe(config.identity.alias)}"
+                     f"{_project_suffix(project)}.json")
 
 
 def extract_block(text: str) -> Tuple[str, Optional[str], Optional[str]]:
@@ -157,15 +164,17 @@ def prompt_block(memory: str, *, max_bytes: int = MAX_BYTES) -> str:
 class Lessons:
     """One bot's memory file, the turn counter between updates, and the cap."""
 
-    def __init__(self, config: Any):
+    def __init__(self, config: Any, project: Any = ""):
         limits = getattr(config, "limits", None)
         # The cap is exactly what config says: a floor here would silently refuse a smaller
         # one an admin asked for, and the refusal is the point (#226).
         self.max_bytes = max(1, int(getattr(limits, "memory_max_bytes", MAX_BYTES) or MAX_BYTES))
         self.every_turns = max(1, int(getattr(limits, "memory_every_turns", EVERY_TURNS)
                                      or EVERY_TURNS))
-        self.path = memory_path(config)
-        self.counter_path = turns_path(config)
+        #: The project whose lessons these are ("" for General and unbound topics, §6.3/§5.5).
+        self.project = str(project or "").strip()
+        self.path = memory_path(config, self.project)
+        self.counter_path = turns_path(config, self.project)
         self.memory = self._load()
         state = load_state(self.counter_path, "memory turn counter") if self.counter_path else {}
         state = state if isinstance(state, dict) else {}
