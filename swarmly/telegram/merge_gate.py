@@ -51,6 +51,35 @@ _REVIEW_MERGE = re.compile(
 _REVIEW_FIX = re.compile(r"(?i)\b(?:verdict|review)\b\W{0,6}(?:\*\*)?\s*fix[\s-]?first\b")
 _QA_PASS = re.compile(r"(?i)\bQA\b\W{0,6}(?:\*\*)?\s*pass(?:es|ed)?\b")
 _QA_FAIL = re.compile(r"(?i)\bQA\b\W{0,6}(?:\*\*)?\s*fail(?:s|ed)?\b")
+#: #659: a *withheld* pass ("not a QA pass", "no QA pass", "did not mark QA pass") is not a
+#: pass. The negation has to sit in the same clause -- no comma, stop or newline between it
+#: and "QA" -- so "not sure, but QA: pass" still counts as the pass it is.
+_QA_PASS_NEGATED = re.compile(
+    r"(?i)\b(?:not|never|no|without|cannot|can't|didn't|doesn't|isn't|wasn't|aren't|"
+    r"weren't|don't|nor)\b(?:[ \t*_`]+\w+){0,3}?[ \t*_`]+QA\b\W{0,6}(?:\*\*)?\s*"
+    r"pass(?:es|ed)?\b")
+
+
+#: #659 review: the negation can *follow* the phrase too -- "QA pass was not given", "QA pass
+#: is never recorded". Only a negated auxiliary ("was not", "is never", "didn't", "hasn't")
+#: counts, and a comma, stop or newline in between breaks the link, so "QA pass with no
+#: blockers" and "QA pass, not sure about the rest" are still passes.
+_QA_PASS_POSTPONED = re.compile(
+    r"(?i)\bQA\b\W{0,6}(?:\*\*)?\s*pass(?:es|ed)?\b"
+    r"(?:[ \t*_`]+\w+){0,4}?[ \t*_`]+"
+    r"(?:(?:was|were|is|are|has|have|had|did|does|do|been|be)\b[ \t*_`]+)?"
+    r"(?:not|never|hasn't|haven't|hadn't|isn't|wasn't|weren't|aren't|didn't|doesn't|don't)\b")
+
+
+def qa_passes(body: str) -> bool:
+    """Whether *body* says QA passed, ignoring a negated mention of a pass (#659)."""
+    text = body or ""
+    negated = [match.span() for match in _QA_PASS_NEGATED.finditer(text)]
+    negated += [match.span() for match in _QA_PASS_POSTPONED.finditer(text)]
+    for match in _QA_PASS.finditer(text):
+        if not any(start <= match.start() < end for start, end in negated):
+            return True
+    return False
 
 _DONE_OK = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 
@@ -467,8 +496,12 @@ def evaluate(
             review = "merge"
         if _QA_FAIL.search(body):
             qa = "fail"
-        elif _QA_PASS.search(body):
+        elif qa_passes(body):
             qa = "pass"
+        elif _QA_PASS_NEGATED.search(body) or _QA_PASS_POSTPONED.search(body):
+            # A later withheld pass withdraws an earlier one: "latest verdict wins" has to
+            # mean the latest *QA statement*, not only the latest one that says pass (#659).
+            qa = None
     if review != "merge":
         missing.append("a reviewer's merge verdict" + (" (the latest says fix-first)"
                                                         if review == "fix-first" else ""))
