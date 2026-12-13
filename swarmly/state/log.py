@@ -35,6 +35,14 @@ from swarmly.state import keys as K
 
 SNAPSHOT_VERSION = 1
 
+#: The project lease's TTL in the client (the channel passes the swarm lease's TTL, a
+#: 60-minute takeover by default) and the fold's ceiling (#679). A member may not write a
+#: lease that outlives twice that default: the fold refuses it, so a writer cannot lock a
+#: project's routing "forever" with one huge ttl. The cap is documented in
+#: ``docs/design/dashboard-v2.md`` §6.3 beside the project-lease bullet.
+PROJECT_LEASE_TTL_DEFAULT = 3600.0
+PROJECT_LEASE_TTL_MAX = PROJECT_LEASE_TTL_DEFAULT * 2.0
+
 
 @dataclass(frozen=True)
 class Op:
@@ -317,8 +325,15 @@ class StateLog:
         # A project lease stores its ttl, not an absolute expiry (the swarm lease normalizes
         # that in _apply); liveness is the claim's op time plus that ttl, as ProjectLease reads
         # it -- old and new values alike.
-        expires = (float(entry.at) + float(current.get("ttl") or 0.0)
-                   if entry is not None else 0.0)
+        raw_ttl = current.get("ttl")
+        try:
+            ttl = float(raw_ttl) if raw_ttl is not None else PROJECT_LEASE_TTL_DEFAULT
+        except (TypeError, ValueError):
+            ttl = 0.0
+        # Clamp what the fold honours, so a claim written before this rule (or in a trusted
+        # snapshot) still cannot hold the project past the ceiling (#679).
+        ttl = min(max(ttl, 0.0), PROJECT_LEASE_TTL_MAX)
+        expires = float(entry.at) + ttl if entry is not None else 0.0
         # A yielded claim keeps its term for the record but is nobody's to renew: the
         # next claim takes the term after it (ProjectLease.state reads it the same way).
         live = bool(holder) and not current.get("yielded") and op.at < expires
@@ -339,9 +354,21 @@ class StateLog:
         members = self._project_members(project)
         if members is not None and op.writer not in members:
             return f"{op.writer} is not a member of project {project}"
+        if value.get("ttl") is not None:
+            try:
+                wanted_ttl = float(value.get("ttl"))
+            except (TypeError, ValueError):
+                return "a lease write without a usable ttl"
+            if wanted_ttl <= 0 or wanted_ttl > PROJECT_LEASE_TTL_MAX:
+                return (f"a project-lease ttl must be 1-{int(PROJECT_LEASE_TTL_MAX)}s; "
+                        f"{int(wanted_ttl)}s is refused")
         if wanted == term:
             if current.get("yielded"):
                 return f"term {wanted} was yielded; the next claim takes the next term"
+            if not live:
+                # A lapsed term is free for anyone, including the old holder only by taking
+                # the next term; renewing it would revive a dead coordinator's right (#679).
+                return f"term {wanted} has expired; the next claim takes the next term"
             if holder is None or holder != op.writer:
                 return f"term {wanted} is not this bot's to renew"
             return None

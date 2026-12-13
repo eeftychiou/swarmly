@@ -181,9 +181,10 @@ class ProjectLease:
     winner rule: two claims against one version leave the earlier position, and the other
     write is refused. Term, TTL and membership are this class's: a claim takes the next term
     only after the current one lapsed, a renewal rewrites the same term later, and a non-member
-    never writes. The fold's swarm-lease rules (holder-only renewal, no live-term steal) do not
-    apply to this key -- nothing routes by a project lease before 5.3c, where that gap is the
-    follow-up on #642.
+    never writes. Since #673 the fold enforces the same rules on every reader (non-member and
+    another bot's name refused, holder-only renewal, no live-term steal, expired/yielded terms
+    free), and #679 caps the TTL at 7200 s (twice the default takeover); this class's
+    checks are the fast path, the fold is the backstop.
     """
 
     def __init__(self, store: Any, loop: asyncio.AbstractEventLoop, *, project: str,

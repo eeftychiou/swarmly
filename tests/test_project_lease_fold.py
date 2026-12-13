@@ -95,6 +95,41 @@ class ProjectLeaseFoldTests(unittest.TestCase):
         log.add(claim(5, "reasonix", term=2, base=2, at=111))
         self.assertNotIn(5, log.rejected)
 
+    def test_an_expired_claim_cannot_renew_its_own_term(self):
+        """A lapsed claim is free for anyone; its old holder must take the next term."""
+        log = self.log(project_record(1), claim(2, "claudebot", at=0))
+        log.add(claim(3, "claudebot", base=1, at=5000))       # the claim expired at 600
+        self.assertIn(3, log.rejected)
+        self.assertIn("expired", log.rejected[3])
+        log.add(claim(4, "reasonix", term=2, base=1, at=5001))
+        self.assertNotIn(4, log.rejected)
+        self.assertEqual(str(log.value(K.lease(PROJECT))["holder"]).lower(), "reasonix")
+
+    def test_a_ttl_above_the_cap_is_refused(self):
+        """One member must not lock the project's routing for years with a huge ttl."""
+        log = self.log(project_record(1))
+        log.add(claim(2, "claudebot", at=0, ttl=10 ** 12))
+        self.assertIn(2, log.rejected)
+        self.assertIn("ttl", log.rejected[2])
+        self.assertIsNone(log.value(K.lease(PROJECT)))
+        log.add(claim(3, "claudebot", at=1, ttl=7200))        # the documented cap is fine
+        self.assertNotIn(3, log.rejected)
+        self.assertEqual(str(log.value(K.lease(PROJECT))["holder"]).lower(), "claudebot")
+
+    def test_only_the_holder_may_release_and_a_stale_release_changes_nothing(self):
+        log = self.log(project_record(1), claim(2, "claudebot", at=0))
+        log.add(op(3, K.lease(PROJECT), 1, "reasonix", None, at=10))   # not the holder
+        self.assertIn(3, log.rejected)
+        self.assertIn("only the holder", log.rejected[3])
+        self.assertEqual(str(log.value(K.lease(PROJECT))["holder"]).lower(), "claudebot")
+        log.add(op(4, K.lease(PROJECT), 0, "claudebot", None, at=20))  # a stale base
+        self.assertIn(4, log.rejected)
+        self.assertIn("compare-and-set", log.rejected[4])
+        self.assertEqual(str(log.value(K.lease(PROJECT))["holder"]).lower(), "claudebot")
+        log.add(op(5, K.lease(PROJECT), 1, "claudebot", None, at=30))  # the holder releases
+        self.assertNotIn(5, log.rejected)
+        self.assertIsNone(log.value(K.lease(PROJECT)))
+
     def test_a_claim_in_another_bots_name_is_rejected(self):
         log = self.log(project_record(1),
                        claim(2, "claudebot", holder="Reasonix", at=0, base=0))
