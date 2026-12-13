@@ -15035,25 +15035,21 @@ class AgentChannel:
             return None
 
     def _publish_merge_eligibility(self) -> Optional[Path]:
-        """Write the online project members and their roles for the merge gate (#647).
+        """Write the project's role-holders for the merge gate (#647).
 
-        A PR's eligibility is snapshotted at its first verdict, so this file only has to say
-        who is up *now*; the guard freezes it. A bot the presence table does not know (or
-        reports DOWN, frozen or paused) is left out: an unknown bot is not an online one.
+        These are the **role-holders**, not a live-online list: the guard freezes them on the
+        PR at its first verdict, which is what makes a peer going offline later irrelevant.
+        The snapshot is read before the adapter runs, so a verdict this turn posts sees the
+        roster this turn was given.
         """
         path = _state_file(self.config, "merge-eligible")
         if path is None:
             return None
-        mine = str(self.config.identity.alias or "").strip().lower()
         bots: Dict[str, List[str]] = {}
         for alias, role in self.control_roles().items():
             name = str(alias).strip()
             if not name:
                 continue
-            if name.lower() != mine:
-                state = str(self.peer_state(name) or "").lower()
-                if state in (snapshot_mod.DOWN, snapshot_mod.FROZEN, snapshot_mod.PAUSED):
-                    continue
             bots[name] = [part.strip() for part in str(role or "").split(",")
                           if part.strip()]
         try:

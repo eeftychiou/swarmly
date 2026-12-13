@@ -221,9 +221,31 @@ def comment_merge(real: str, args: Sequence[str], env: Mapping[str, str],
     return body
 
 
-#: A head named in a verdict comment (#647): the freeze happens when the review is posted,
-#: and the comment is the only place the guard learns which head was reviewed.
-_HEAD_IN_TEXT = re.compile(r"\b[0-9a-fA-F]{7,40}\b")
+#: The flags a ``gh pr comment`` takes a value for, so the PR itself is found (#647).
+_COMMENT_VALUE_OPTIONS = ("-b", "--body", "-F", "--body-file", "-R", "--repo")
+
+
+def _comment_pr(args: Sequence[str]) -> str:
+    """The PR a ``gh pr comment`` names: its first argument that is not a flag or value."""
+    rest = list(args)[2:]                       # drop ``pr comment``
+    idx = 0
+    while idx < len(rest):
+        word = rest[idx]
+        if word.startswith("-"):
+            idx += 2 if word in _COMMENT_VALUE_OPTIONS else 1
+            continue
+        return word
+    return ""
+
+
+def _repo_entry(args: Sequence[str]) -> Sequence[str]:
+    """The ``--repo`` a command names, in the form a following gh call accepts."""
+    for idx, word in enumerate(args):
+        if word in ("-R", "--repo") and idx + 1 < len(args):
+            return ["--repo", args[idx + 1]]
+        if word.startswith("--repo="):
+            return [word]
+    return []
 
 
 def _comment_body(args: Sequence[str]) -> str:
@@ -242,10 +264,35 @@ def _comment_body(args: Sequence[str]) -> str:
     return ""
 
 
-def _comment_head(body: str) -> str:
-    """The first 7-40 hex token in a verdict comment: the head it names, or ""."""
-    found = _HEAD_IN_TEXT.findall(body or "")
-    return found[0].lower() if found else ""
+def _freeze_eligibility(real: str, args: Sequence[str], body: str, gate: Any) -> bool:
+    """Post the frozen eligible set on the PR at its first verdict (#647).
+
+    The record rides the PR itself, not this bot's state folder: the reviewer and the merger
+    are different bots, and a per-bot ledger is invisible to the other one (#681 review).
+    """
+    pr = _comment_pr(split_gh(args)[1])
+    if not pr:
+        return False
+    repo = _repo_entry(args)
+    code, out = _gh_run([real, *repo, "pr", "view", pr, "--json", "headRefOid,comments"])
+    if code != 0:
+        return False
+    try:
+        view = json.loads(out)
+    except ValueError:
+        return False
+    if not isinstance(view, dict):
+        return False
+    head = str(view.get("headRefOid") or "")
+    named = gate.head_in_body(body, head)
+    if not named or gate.eligibility_from_view(view, named):
+        return False                            # not this head, or already frozen: first wins
+    bots = gate.load_eligibility(dict(os.environ))
+    if not bots:
+        return False
+    record = gate.eligibility_record(named, bots)
+    code, _out = _gh_run([real, *repo, "pr", "comment", pr, "--body", record])
+    return code == 0
 
 
 def _gh_run(argv: Sequence[str]) -> "tuple[int, str]":
@@ -437,7 +484,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             # then, so a peer going offline before the merge cannot change the result.
             body = _comment_body(split_gh(args)[1])
             if merge_gate.verdict_comment(body):
-                merge_gate.freeze_eligibility(dict(os.environ), _comment_head(body))
+                _freeze_eligibility(real, args, body, merge_gate)
     # `gh -R owner/repo pr merge 5` merges just as `gh pr merge 5` does, so the comment goes
     # by the subcommand found after the global options -- and repeats that prefix on its own
     # calls, or the SHA and the comment would name this checkout's repository instead (#232).
@@ -578,8 +625,6 @@ def prepare(folder: Path, role: str, env: Dict[str, str], *, alias: str = "",
         out["SWARMLY_DRIFT_FILE"] = drift
     if approvals:
         out["SWARMLY_APPROVALS_FILE"] = approvals
-    if eligible:
-        out["SWARMLY_MERGE_ELIGIBLE_FILE"] = eligible
     elif "SWARMLY_APPROVALS_FILE" not in out:
         safe_alias = re.sub(r"[^a-z0-9_.-]+", "_", str(alias or "").lower()).strip("._")
         out["SWARMLY_APPROVALS_FILE"] = str(
@@ -587,6 +632,8 @@ def prepare(folder: Path, role: str, env: Dict[str, str], *, alias: str = "",
             if safe_alias
             else (folder / "approvals.json")
         )
+    if eligible:
+        out["SWARMLY_MERGE_ELIGIBLE_FILE"] = eligible
     if "SWARMLY_QUARANTINE_FILE" not in out:
         # #560: the transport writes the active quarantine set beside the approvals file; the
         # offline merge gate reads it through this env, exactly as it reads approvals.

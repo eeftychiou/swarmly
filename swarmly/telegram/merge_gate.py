@@ -364,55 +364,70 @@ def load_eligibility(env: Optional[Mapping[str, str]]) -> Dict[str, List[str]]:
     return out
 
 
-def frozen_eligibility(env: Optional[Mapping[str, str]], head: str) -> Dict[str, List[str]]:
-    """The eligibility snapshot frozen for *head* at its first verdict, or {}."""
-    if not head:
+#: #647: the eligibility record rides one machine comment on the PR, so the reviewer's bot
+#: writes it and the merger's bot reads it — a per-bot ledger would never cross.
+ELIGIBLE_MARKER = "<!-- swarmly-eligibility:"
+ELIGIBLE_END = "-->"
+
+#: The roles that may verify a PR: the separation rule counts these holders, never the author.
+VERIFY_ROLES = frozenset({"reviewer", "qa-tester", "qa", "security-reviewer"})
+
+
+def eligibility_record(head: str, bots: Mapping[str, Sequence[str]]) -> str:
+    """The PR comment that freezes who was eligible when the head was first reviewed."""
+    payload = json.dumps({"head": str(head), "bots": {str(name): list(roles)
+                                                       for name, roles in bots.items()},
+                          "at": time.time()}, sort_keys=True)
+    return (f"{ELIGIBLE_MARKER} {payload} {ELIGIBLE_END}\n"
+            f"Eligibility snapshot for `{str(head)[:7]}`: {len(bots)} role-holder(s).")
+
+
+def eligibility_from_view(view: Mapping[str, Any], head: str) -> Dict[str, List[str]]:
+    """The first eligibility record on the PR for *head*, or {} when none was written."""
+    wanted = str(head).strip().lower()
+    if not wanted:
         return {}
-    records = _load_records(_patch_path(dict(env or {})))
-    frozen = records.get("eligibility") if isinstance(records, dict) else None
-    row = frozen.get(str(head).lower()) if isinstance(frozen, dict) else None
-    if row is None and isinstance(frozen, dict):
-        # The verdict comment names the head short (7-40 chars); the gate has the full sha.
-        # A prefix match in either direction is the same commit for this record.
-        wanted = str(head).lower()
-        for key, candidate in frozen.items():
-            held = str(key).lower()
-            if held and (wanted.startswith(held) or held.startswith(wanted)):
-                row = candidate
-                break
-    bots = row.get("bots") if isinstance(row, dict) else None
-    if not isinstance(bots, dict):
-        return {}
-    out: Dict[str, List[str]] = {}
-    for alias, roles in bots.items():
-        name = str(alias).strip().lstrip("@")
-        if name:
-            out[name] = [str(role) for role in (roles or []) if str(role).strip()]
-    return out
+    for comment in view.get("comments") or []:
+        body = str((comment or {}).get("body") or "")
+        start = body.find(ELIGIBLE_MARKER)
+        if start < 0:
+            continue
+        end = body.find(ELIGIBLE_END, start)
+        if end < 0:
+            continue
+        try:
+            row = json.loads(body[start + len(ELIGIBLE_MARKER):end].strip())
+        except ValueError:
+            continue
+        held = str(row.get("head") or "").strip().lower()
+        if not held or not (wanted.startswith(held) or held.startswith(wanted)):
+            continue
+        bots = row.get("bots")
+        if not isinstance(bots, dict):
+            continue
+        out: Dict[str, List[str]] = {}
+        for alias, roles in bots.items():
+            name = str(alias).strip().lstrip("@")
+            if name:
+                out[name] = [str(role) for role in (roles or []) if str(role).strip()]
+        return out
+    return {}
 
 
-def freeze_eligibility(env: Optional[Mapping[str, str]], head: str) -> bool:
-    """Freeze the live snapshot for *head* if it is not frozen yet; True when written.
+def head_in_body(body: str, current_head: str) -> str:
+    """The head a comment names: a hex token that is a prefix of *current_head* (or "").
 
-    First verdict wins: a later comment (a second reviewer, a fix round) must not refresh the
-    snapshot, or the very offline it exists to absorb would change the PR's result.
+    Comment ids, run ids and plain numbers are hex-shaped too, so the gate's own head is the
+    anchor: only a token that matches it can be the head the review was made on (#681 review).
     """
-    values = dict(env or {})
-    head = str(head or "").strip().lower()
-    if not head:
-        return False
-    bots = load_eligibility(values)
-    if not bots:
-        return False
-    path = _patch_path(values)
-    records = _load_records(path)
-    if not isinstance(records.get("eligibility"), dict):
-        records["eligibility"] = {}
-    if head in records["eligibility"]:
-        return False
-    records["eligibility"][head] = {"bots": bots, "at": time.time()}
-    _save_records(path, records)
-    return True
+    current = str(current_head or "").strip().lower()
+    if not current:
+        return ""
+    for token in re.findall(r"\b[0-9a-fA-F]{7,40}\b", body or ""):
+        token = token.lower()
+        if current.startswith(token) or token.startswith(current):
+            return token
+    return ""
 
 
 def verdict_comment(body: str) -> bool:
@@ -666,8 +681,14 @@ def evaluate(
                                                         if review == "fix-first" else ""))
     if qa != "pass":
         missing.append("a QA pass" + (" (the latest says fail)" if qa == "fail" else ""))
-    eligible_aliases = {str(name).strip().lower() for name in (eligible or {})
-                        if str(name).strip()}
+    # Eligible = a non-author project member holding a verifying role (#647, §6.1). The
+    # snapshot is frozen at the first verdict, so a peer going offline later cannot shrink it.
+    eligible_aliases = {
+        str(name).strip().lower()
+        for name, roles in (eligible or {}).items()
+        if str(name).strip() and str(name).strip().lower() not in authors
+        and VERIFY_ROLES & {str(role).strip().lower() for role in (roles or [])}
+    }
     if review == "merge" and qa == "pass" and review_by and qa_by:
         same = review_by.lower() == qa_by.lower()
         if same and len(eligible_aliases) >= 3:
@@ -785,7 +806,7 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
     pr_num = int(number) if number and number.isdigit() else None
     patches = reviewed_patches(view, cwd=cwd, env=env)
     head_full = str(view.get("headRefOid") or "")
-    eligible = frozen_eligibility(env, head_full) or load_eligibility(env)
+    eligible = eligibility_from_view(view, head_full) or load_eligibility(env)
     single: Dict[str, Any] = {}
     missing = evaluate(
         view,
