@@ -422,7 +422,8 @@ class MergeReportTests(unittest.TestCase):
             ledger = Path(tmp) / "drift.json"
             fake = types.ModuleType("merge_gate")
 
-            def fake_check(real, args, env, *, view=None, cwd=None, report=None):
+            def fake_check(real, args, env, *, view=None, cwd=None, report=None,
+                           outcome=None):
                 if report is not None:
                     report.update({"repo": "eeftychiou/swarmly", "number": 547,
                                    "head": HEAD, "files": ["AGENTS.md"],
