@@ -1,0 +1,137 @@
+"""Role coverage: lend uncovered roles, derived auto-pause (dashboard v2 §6.2, 5.8 / #649).
+
+Each project needs a coordinator, developer, reviewer, QA-tester and (while the security
+review is on) a security-reviewer. A needed role no online member holds is lent to the first
+online member, in project order, that may hold it beside its own roles under the §6.1 table.
+The two- and three-bot layouts come out as §6.2's table. One bot online (or no member able to
+coordinate) auto-pauses the project, derived: no store write, and the next beat with enough
+bots up clears it. The pulse shows both the lent roles and the auto-pause reason.
+"""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from swarmly.state import keys as K
+from swarmly.telegram.presence import Presence, Pulse
+from tests.aio import run
+from tests.test_state_store import Clock, FakeGroup
+from tests.test_swarm_projects import _make_store_channel
+from tests.test_telegram_channel import ADMIN_ID, GROUP, event
+from tests.test_transport_enforcement import Recording
+
+PROJECT = "app"
+TOPIC = 9400
+
+TWO = {"Reasonix": {"roles": ["coordinator"]},
+       "Hermes": {"roles": ["developer"]}}
+THREE = {"Reasonix": {"roles": ["coordinator"]},
+         "Hermes": {"roles": ["developer"]},
+         "Codex": {"roles": ["reviewer", "developer"]}}
+
+
+class CoverageCase(unittest.TestCase):
+    def setUp(self):
+        self.loop = __import__("asyncio").new_event_loop()
+        self.addCleanup(self.loop.close)
+        self.server = Clock()
+        self.group = FakeGroup(self.server)
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self._workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(self._workspace.cleanup)
+
+    def channel(self, alias, members, *, up=(), adapter=None):
+        channel = _make_store_channel(
+            tmp_dir=Path(self._tmp.name), alias=alias, bot_name=f"{alias}Bot",
+            peers={}, group=self.group,
+            projects={"app": {"repo": "org/app", "topics": [TOPIC],
+                              "members": dict(members)}},
+            workspace={"root": self._workspace.name})
+        if adapter is not None:
+            channel.adapter = adapter
+            channel._topic_adapter = lambda workdir, suffix: adapter
+        run(channel.state_link.store.start())
+        channel._lease_clock = self.server
+        channel.presence_clock = self.server
+        channel.__dict__["_loop"] = self.loop
+        table = Presence(self.server(), down_after=60.0, grace=0.0)
+        channel._presence = table
+        for who in up:
+            table.note(Pulse(alias=who, at=self.server()))
+        channel.control_round = lambda: None
+        return channel, channel.state_link.store
+
+    def roles(self, channel):
+        return set(channel._project_roles(GROUP, TOPIC))
+
+    def turn(self, channel):
+        run(channel.handle_event(event(
+            f"@{channel.config.identity.name} build it", author_id=ADMIN_ID,
+            username="admin", is_bot=False, thread_id=TOPIC, message_id=11)))
+
+
+class LayoutTests(CoverageCase):
+    def test_the_two_bot_layout_covers_every_needed_role(self):
+        up = ("Reasonix", "Hermes")
+        reasonix, _ = self.channel("Reasonix", TWO, up=up)
+        hermes, _ = self.channel("Hermes", TWO, up=up)
+        self.assertEqual(self.roles(reasonix),
+                         {"coordinator", "reviewer", "qa-tester", "security-reviewer"})
+        self.assertEqual(self.roles(hermes), {"developer", "architect", "researcher"})
+        self.assertFalse({"coordinator", "developer"} <= self.roles(reasonix))
+
+    def test_the_three_bot_layout_covers_every_needed_role(self):
+        up = ("Reasonix", "Hermes", "Codex")
+        reasonix, _ = self.channel("Reasonix", THREE, up=up)
+        hermes, _ = self.channel("Hermes", THREE, up=up)
+        codex, _ = self.channel("Codex", THREE, up=up)
+        self.assertEqual(self.roles(reasonix),
+                         {"coordinator", "qa-tester", "security-reviewer"})
+        self.assertEqual(self.roles(hermes), {"developer", "architect"})
+        self.assertEqual(self.roles(codex), {"reviewer", "developer", "researcher"})
+        self.assertFalse({"coordinator", "developer"} <= self.roles(reasonix))
+
+    def test_the_lent_role_rides_the_turn_brief(self):
+        up = ("Reasonix", "Hermes")
+        hermes, _ = self.channel("Hermes", TWO, up=up)
+        brief = hermes._role_brief(GROUP, TOPIC)
+        self.assertIn("developer", brief)
+        self.assertIn("architect", brief)
+
+
+class AutoPauseTests(CoverageCase):
+    def test_one_bot_online_auto_pauses_without_a_store_write(self):
+        channel, store = self.channel("Reasonix", TWO)
+        self.assertTrue(channel.project_auto_paused(PROJECT, now=self.server()))
+        self.assertIsNone(store.read(K.lease(PROJECT)))
+        text = channel.control_text()
+        self.assertIn("Auto-paused: app", text)
+        self.assertIn("only one bot online", text)
+
+    def test_an_auto_paused_project_runs_no_turn(self):
+        adapter = Recording("on it")
+        channel, store = self.channel("Reasonix", TWO, adapter=adapter)
+        self.turn(channel)
+        self.assertEqual(adapter.prompts, [])
+        self.assertIsNone(store.read(K.lease(PROJECT)))
+
+    def test_a_second_bot_returning_clears_it_and_the_turn_runs(self):
+        adapter = Recording("on it")
+        channel, _ = self.channel("Reasonix", TWO, up=("Hermes",), adapter=adapter)
+        self.assertFalse(channel.project_auto_paused(PROJECT, now=self.server()))
+        self.turn(channel)
+        self.assertEqual(len(adapter.prompts), 1)
+
+    def test_the_pulse_names_who_acts_which_role(self):
+        channel, _ = self.channel("Reasonix", TWO, up=("Hermes",))
+        text = channel.control_text()
+        self.assertIn("Acting: app", text)
+        self.assertIn("reviewer", text)
+        self.assertIn("qa-tester", text)
+
+
+if __name__ == "__main__":      # pragma: no cover
+    unittest.main()
