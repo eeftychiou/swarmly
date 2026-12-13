@@ -27,14 +27,17 @@ def facts_for_hermes(coordinator="claudebot", linked=("claudebot", "claude_obot"
                  coordinator_handle="claude_obot", me_handle="hermesbot")
 
 
-def channel_for(*, members=MEMBERS, facts=None):
+_LIVE = object()                  # facts=None means "the lease has no live holder"
+
+
+def channel_for(*, members=MEMBERS, facts=_LIVE):
     projects = {} if members is None else {"app": {"repo": "org/app", "topics": [TOPIC],
                                                    "members": members}}
     config = make_config(peers=PEERS, projects=projects)
     adapter = Recording("on it")
     channel = make_channel(config, adapter=adapter)
     channel.state_link.route_facts = (
-        lambda chat, thread: (facts if facts is not None else facts_for_hermes())
+        lambda chat, thread: (facts_for_hermes() if facts is _LIVE else facts)
         if thread == TOPIC else None)
     channel.state_link.note_admin_mentions = lambda *a, **kw: None
     channel._topic_adapter = lambda workdir, suffix: adapter    # count turns, not replies
@@ -87,6 +90,45 @@ class DecideMembershipTests(unittest.TestCase):
                                                author_is_admin=True, names_me=True,
                                                replies_to_me=False,
                                                handed_to_me=False)).respond)
+
+
+class MembershipWithoutALiveLease(unittest.TestCase):
+    """#668: the membership gate cannot depend on the registry having facts.
+
+    ``route_facts()`` is None while the project's lease has no live holder -- before the first
+    claim, between a yield and the reclaim, and while auto-paused -- and the mention rules used
+    to run a non-member's turn in exactly that window.
+    """
+
+    def test_a_non_member_mention_gets_no_turn_with_or_without_a_live_lease(self):
+        for facts in (None, facts_for_hermes()):
+            with self.subTest(live_lease=facts is not None):
+                channel, adapter = channel_for(facts=facts)
+                run(channel.handle_event(peer("@HermesBot take this over")))
+                self.assertEqual(adapter.prompts, [])
+
+    def test_the_admin_naming_a_non_member_gets_no_turn_either(self):
+        for facts in (None, facts_for_hermes()):
+            with self.subTest(live_lease=facts is not None):
+                channel, adapter = channel_for(facts=facts)
+                run(channel.handle_event(admin("@HermesBot what is left?")))
+                self.assertEqual(adapter.prompts, [])
+                # The admin still gets the one transport line, without a model turn.
+                self.assertIn("not assigned to project app", channel._test_sender.last)
+
+    def test_an_assign_to_a_non_member_gets_no_turn_without_a_live_lease(self):
+        channel, adapter = channel_for(facts=None)
+        run(channel.handle_event(event("ASSIGN: @HermesBot fix the parser",
+                                       author_id=ADMIN_ID, username="admin",
+                                       is_bot=False, thread_id=TOPIC)))
+        self.assertEqual(adapter.prompts, [])
+
+    def test_a_members_mention_still_runs_without_a_live_lease(self):
+        channel, adapter = channel_for(
+            members={"Claudebot": {"roles": ["coordinator"]},
+                     "Hermes": {"roles": ["developer"]}}, facts=None)
+        run(channel.handle_event(admin("@HermesBot build it")))
+        self.assertEqual(len(adapter.prompts), 1)          # positive control
 
 
 class NonMemberChannelTests(unittest.TestCase):
