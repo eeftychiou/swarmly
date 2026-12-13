@@ -92,3 +92,87 @@ def normalize_roles(values: Iterable[str]) -> List[str]:
             if name not in roles:
                 roles.append(name)
     return roles
+
+
+#: The roles one project needs someone online to hold, in the design's order (§6.2). The
+#: security-reviewer joins them while the security review is on (``security.review_paths``).
+NEEDED_ROLES: Tuple[str, ...] = ("coordinator", "developer", "reviewer", "qa-tester",
+                                 "security-reviewer")
+
+#: Roles lent only when a bot has room, so a two-bot swarm names who may take them (§6.2).
+OPTIONAL_ROLES: Tuple[str, ...] = ("architect", "researcher")
+
+
+class Coverage:
+    """Who holds what in one project right now, and why it is paused ("" when it is not).
+
+    ``roles`` is every named member's own roles plus what was lent to it, ``acting`` only what
+    was lent, and ``paused`` a one-line reason when the project must not route (§6.2).
+    """
+
+    def __init__(self, roles: Dict[str, List[str]], acting: Dict[str, List[str]],
+                 paused: str = "") -> None:
+        self.roles = roles
+        self.acting = acting
+        self.paused = paused
+
+
+def needed_roles(*, security: bool = True) -> List[str]:
+    """The needed roles, with the security-reviewer only while that review is on (§6.2)."""
+    return [role for role in NEEDED_ROLES if security or role != "security-reviewer"]
+
+
+def _known(roles: Iterable[str]) -> List[str]:
+    """The role names this design defines, lower-cased and deduplicated, order kept."""
+    out: List[str] = []
+    for raw in roles or ():
+        name = str(raw or "").strip().lower()
+        if name in ROLES and name not in out:
+            out.append(name)
+    return out
+
+
+def coverage(members: Dict[str, Dict[str, List[str]]], up: Iterable[str], *,
+             needed: Optional[Sequence[str]] = None) -> Coverage:
+    """Derive the project's role coverage from who is online (§6.2).
+
+    Every needed role no online member holds is lent to the first online member, in project
+    order, that may hold it beside its own roles. Two bots are the minimum: with fewer, or
+    when nobody online may coordinate, the project is paused with a reason -- derived here,
+    never written, so the next beat with enough bots up clears it.
+    """
+    order = [str(alias).strip().lstrip("@") for alias in members]
+    online = [alias for alias in order if alias in {str(name).strip().lstrip("@")
+                                                    for name in up}]
+    roles = {alias: _known((members.get(alias) or {}).get("roles") or []) for alias in order}
+    acting: Dict[str, List[str]] = {alias: [] for alias in online}
+    if len(online) < 2:
+        reason = ("no member is online" if not online else
+                  "only one bot online: nobody could check its work")
+        return Coverage(roles, acting, reason)
+    held = {alias: list(roles[alias]) for alias in online}
+    for role in needed or NEEDED_ROLES:
+        if any(role in held[alias] for alias in online):
+            continue
+        for alias in online:
+            if all(compatible(role, mine) for mine in held[alias]):
+                held[alias].append(role)
+                acting[alias].append(role)
+                break
+    if not any("coordinator" in held[alias] for alias in online):
+        return Coverage(
+            {alias: held.get(alias, roles[alias]) for alias in order}, acting,
+            "no online member may coordinate (coordinator + developer is banned)")
+    # Optional roles ride on the members without the coordinator, one each in turn, so the
+    # two- and three-bot layouts of §6.2 come out as the design's table.
+    lenders = [alias for alias in online if "coordinator" not in held[alias]]
+    for index, role in enumerate(OPTIONAL_ROLES):
+        if not lenders:
+            break
+        start = index % len(lenders)
+        for alias in lenders[start:] + lenders[:start]:
+            if all(compatible(role, mine) for mine in held[alias]):
+                held[alias].append(role)
+                acting[alias].append(role)
+                break
+    return Coverage({alias: held.get(alias, roles[alias]) for alias in order}, acting)
