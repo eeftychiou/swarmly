@@ -862,6 +862,12 @@ class AgentChannel:
         # This bot's own lessons (#226): `memory-<alias>.md` beside `topics-<alias>.json`,
         # read into every turn's prompt and written on an update turn.
         self.lessons = Lessons(config)
+        #: project key -> that project's lessons (§6.3): a project keeps its own
+        #: `memory-<alias>-<project>.md`, so one project's lessons do not bias another's.
+        self._project_lessons: Dict[str, Any] = {}
+        #: project key -> the last-round block its acting coordinator's first turn still owes
+        #: (§6.3, slice 5.5). Spent by that turn, not by a held or folded message.
+        self._handover_pending: Dict[str, str] = {}
         #: session -> (digest of the lessons block it was last shown, turns since): a resumed
         #: session already holds the block, so an unchanged one is not sent again every turn.
         self._memory_shown: Dict[str, Tuple[str, int]] = {}
@@ -2450,6 +2456,15 @@ class AgentChannel:
         logger.info("/reasoning: %s now reasons at %s in %s", alias, level, key)
         return f"{alias} reasons at {level} here from the next turn."
 
+    def _memory_scope(self, lessons: Any) -> str:
+        """Which memory file a ``/memory`` command is about (review of #666, point 4)."""
+        path = getattr(lessons, "path", None)
+        name = path.name if path is not None else "in memory only"
+        if lessons is self.lessons:
+            return f"the global memory (`{name}`)"
+        return (f"project {lessons.project}'s memory (`{name}`); the global memory is "
+                f"unchanged")
+
     def _memory_command(self, event: ChannelEvent) -> str:
         """``/memory`` shows this bot's ``memory.md``; ``/memory clear`` empties it. Admin only.
 
@@ -2463,13 +2478,16 @@ class AgentChannel:
                            event.author_username)
             return f"{alias}: only the admin can read or clear my memory."
         args = command_args(event.text or "")
+        lessons = self._lessons_for(event)
+        scope = self._memory_scope(lessons)
         if not args:
-            return describe_memory(self.lessons.text(), max_bytes=self.lessons.max_bytes)
+            return (f"{alias}: {scope}.\n"
+                    + describe_memory(lessons.text(), max_bytes=lessons.max_bytes))
         if len(args) > 1 or args[0].lower() != "clear":
             return f"{alias}: /memory shows it; /memory clear empties it."
-        said = self.lessons.clear()
-        logger.info("/memory clear from the admin: %s", said)
-        return f"{alias}: {said}"
+        said = lessons.clear()
+        logger.info("/memory clear from the admin: %s (%s)", said, scope)
+        return f"{alias}: {said} — {scope}."
 
     def _model_command(self, event: ChannelEvent) -> str:
         """``/model`` shows the discussion's model; ``/model <name>`` (admin only) switches it
@@ -5219,6 +5237,48 @@ class AgentChannel:
         return ("Swarm usage today (UTC), from each bot's own ledger and heartbeat; a number a "
                 "CLI does not report is left out:\n" + "\n".join(lines))
 
+    def _lessons_for(self, event: Optional[ChannelEvent] = None) -> Any:
+        """The lessons a turn in *event*'s discussion reads and writes (§6.3, slice 5.5).
+
+        A project topic keeps its own files (``memory-<alias>-<project>.md``), so what a bot
+        learned in one project does not crowd or bias another's; General and unbound topics
+        keep ``memory-<alias>.md`` exactly as before.
+        """
+        if event is not None and event.thread_id is not None:
+            try:
+                project = self.router.project_for(event.chat_id, event.thread_id)
+            except Exception:                      # noqa: BLE001 - the global memory stands
+                project = None
+            if project is not None:
+                key = str(project.key)
+                found = self._project_lessons.get(key)
+                if found is None:
+                    found = self._project_lessons[key] = Lessons(self.config, key)
+                    logger.info("lessons: project %s keeps its own memory file", key)
+                return found
+        return self.lessons
+
+    def _project_lessons_head(self, lessons: Any) -> Optional[str]:
+        """The heading for a project's own lessons, or None for the global ones."""
+        if lessons is self.lessons or not getattr(lessons, "project", ""):
+            return None
+        return (f"Your lessons for project {lessons.project} (its own memory file, kept "
+                f"beside the global one):")
+
+    def _with_global_lessons(self, block: str, lessons: Any) -> str:
+        """The global lessons ahead of a project's own: the project file supplements it.
+
+        Everything a bot learned before a project existed, or in General, stays visible in
+        that project's topics; the project file adds what it learned there. A project file
+        therefore never hides ``memory-<alias>.md`` (review of #666).
+        """
+        if lessons is self.lessons:
+            return block
+        global_block = self.lessons.block()
+        if not global_block:
+            return block
+        return global_block + "\n\n" + block if block else global_block
+
     def _memory_note(self, event: Optional[ChannelEvent] = None) -> str:
         """This bot's own lessons, what became of its last memory block, and — every
         ``limits.memory_every_turns`` turns, or right after a refusal — the one instruction to
@@ -5231,15 +5291,17 @@ class AgentChannel:
         does not spend them.
         """
         try:
-            block = self.lessons.block()
-            told = self.lessons.note()
+            lessons = self._lessons_for(event)
+            block = lessons.block(self._project_lessons_head(lessons))
+            block = self._with_global_lessons(block, lessons)
+            told = lessons.note()
             told = f"After your last reply: {told}" if told else ""
-            reask = self.lessons.again
-            due = self.lessons.note_turn()
+            reask = lessons.again
+            due = lessons.note_turn()
             if event is not None:
                 # Spent once this turn has run (turn_ran); a block this turn writes answers
                 # the re-ask, so its refusal is not re-asked (review of #307).
-                event.__dict__["memory_seq"] = self.lessons.seq
+                event.__dict__["memory_seq"] = lessons.seq
                 event.__dict__["memory_reask"] = reask
                 event.__dict__["memory_due"] = due
                 block = self._memory_block_for_session(event, block,
@@ -8467,7 +8529,15 @@ class AgentChannel:
             if not self._project_member_up(name, now=moment):
                 continue
             if str(name).strip().lower() == str(me).strip().lower():
-                return lease.claim(me, now=moment)
+                previous = str(getattr(state, "holder", "") or "").strip().lower()
+                # "When the lease moves" (§6.3): a first claim on a project (no previous
+                # holder) has moved nothing, while a lapsed holder or a hand-back has
+                # (review of #666).
+                moved = bool(previous) and previous != str(me).strip().lower()
+                claim = lease.claim(me, now=moment)
+                if claim is not None and moved:
+                    self.__dict__.setdefault("_project_claimed_now", set()).add(key)
+                return claim
             return None                           # an earlier member is the one to claim
         return None                               # no candidate: derived auto-pause
 
@@ -8480,6 +8550,7 @@ class AgentChannel:
         """
         if not self.store_lease_on():
             return []
+        self.__dict__["_project_claimed_now"] = set()
         moment = self._lease_clock() if now is None else float(now)
         renew = float(getattr(self.config.limits, "lease_renew_seconds", 120.0) or 120.0)
         claimed = []
@@ -8495,6 +8566,10 @@ class AgentChannel:
                 claim = None
             if claim is not None:
                 claimed.append(claim)
+            else:
+                # Not this bot's project any more (handed back, or a peer holds it): a
+                # hand-over block it still owes would be stale context on a later turn.
+                self._handover_pending.pop(str(key), None)
         return claimed
 
     def lease_fence(self, *, now: Optional[float] = None) -> bool:
@@ -9070,10 +9145,11 @@ class AgentChannel:
         body, memory, reason = extract_block(text or "")
         if memory is None and reason is None:
             return text
+        lessons = self._lessons_for(event)
         notes: List[str] = []
         saved = False
         if memory is not None:
-            saved, said = self.lessons.save(memory)
+            saved, said = lessons.save(memory)
             # Not "MEMORY: ..." -- that is the marker `extract_block` opens on, and a note fed
             # back into a turn must not read as a block to copy (review of #231).
             notes.append(("Memory updated: " if saved else "Memory refused: ") + said)
@@ -9081,8 +9157,8 @@ class AgentChannel:
                         len(memory.encode("utf-8")))
         if reason:
             notes.append(f"Memory: {reason}")
-        self.lessons.tell("\n".join(notes), refused=not saved,
-                          reasked=bool(event.__dict__.get("memory_reask")))
+        lessons.tell("\n".join(notes), refused=not saved,
+                     reasked=bool(event.__dict__.get("memory_reask")))
         return body
 
     def _round_summary(self, event: Optional[ChannelEvent]) -> str:
@@ -11482,7 +11558,14 @@ class AgentChannel:
             try:
                 await asyncio.to_thread(self.check_project_leases, now=moment)
             except Exception:                      # noqa: BLE001 - the swarm lease still runs
+                self.__dict__["_project_claimed_now"] = set()
                 logger.warning("lease: the project lease beat failed", exc_info=True)
+            try:
+                # §6.3 hand-over: a fresh project claim says so in the project's topic.
+                await self._post_project_handovers(
+                    set(self.__dict__.get("_project_claimed_now") or ()))
+            except Exception:                      # noqa: BLE001 - a beat must not die here
+                logger.warning("lease: the project hand-over post failed", exc_info=True)
 
         async def claim_at(term: int, promoted: bool = False) -> Any:
             async with self._lease_lock():
@@ -12577,7 +12660,8 @@ class AgentChannel:
         text = await self._with_attachments(event)
         recap = self._topic_recap(event)
         brief = self._project_brief_note(event)
-        text = brief + recap + text
+        handover = self._handover_note(event)
+        text = brief + handover + recap + text
         if not event.author_is_bot and not is_admin_dm:     # peers can't see a DM
             text += self._waiting_note(event.text)
         text += self._frozen_peers_note()
@@ -12613,7 +12697,7 @@ class AgentChannel:
             # A replacement session gets the fresh recap + the brief + the message: the
             # brief rides before the message here too, never only in the resumed-prompt text.
             fresh_text=self._fresh_text(
-                event, brief + text[len(brief) + len(recap):]),
+                event, brief + handover + text[len(brief) + len(handover) + len(recap):]),
             reassembled=event.reassembled,
         )
 
@@ -14555,10 +14639,11 @@ class AgentChannel:
 
         # The model answered, or took the prompt into its running task (queued): the memory
         # outcome and any update ask in this turn's prompt are spent.
-        self.lessons.turn_ran(event.__dict__.get("memory_seq"),
-                              due=bool(event.__dict__.get("memory_due")))
+        self._lessons_for(event).turn_ran(event.__dict__.get("memory_seq"),
+                                          due=bool(event.__dict__.get("memory_due")))
         self._memory_turn_ran(event)
         self._project_brief_turn_ran(event)
+        self._handover_turn_ran(event)
 
         if reply.meta.get("queued"):
             if ticket:
@@ -17533,6 +17618,99 @@ class AgentChannel:
             pass
         if session:
             self._project_brief_shown[session] = block
+
+    def _handover_topic(self, project: Any) -> Optional[Tuple[int, Optional[int]]]:
+        """The project topic a hand-over post goes to: its most recently active one.
+
+        The lease is the project's, not one topic's, so the post follows the work: the topic
+        the swarm last spoke in is the one the acting coordinator is about to read. No topic
+        seen here yet keeps the project's first bound topic.
+        """
+        entries = self.router.topics_of(project.key)
+        if not entries:
+            return None
+
+        def recency(entry: Tuple[int, Optional[int]]) -> float:
+            seen = self.topics.last_seen(*entry)
+            return float("-inf") if seen is None else float(seen)
+
+        return max(entries, key=recency)
+
+    def _topic_label(self, chat_id: int, thread_id: Optional[int]) -> str:
+        """How a hand-over names the topic its round state came from (review of #666)."""
+        if thread_id is None:
+            return "General"
+        name = str(self.topics.name(chat_id, thread_id) or "").strip()
+        return f"topic “{name}” (#{thread_id})" if name else f"topic #{thread_id}"
+
+    def _project_handover_text(self, project: Any, state: str = "", *,
+                               label: str = "this topic") -> str:
+        """What the hand-over post says: who now coordinates, the brief, the last round."""
+        parts = [f"🔄 Project {project.key}: {self.config.identity.alias} now holds the "
+                 f"coordinator lease."]
+        brief = project_brief.render(project_brief.build(self, project))
+        if brief:
+            parts.append(brief)
+        if state:
+            parts.append(f"Last round in {label}, from the transport:\n" + state)
+        return "\n\n".join(parts)
+
+    async def _post_project_handovers(self, keys: Iterable[str]) -> None:
+        """Post each fresh project claim into its topic, with the brief and the last round.
+
+        §6.3's hand-over, slice 5.5: the coordinator that replaces another starts with the
+        same context. The same last-round state is kept for that coordinator's first turn,
+        because a session-resuming runtime does not read its own post back out of the recap.
+        """
+        for key in keys:
+            project = self.effective_projects().get(str(key))
+            if project is None or not getattr(project, "enabled", True):
+                continue
+            destination = self._handover_topic(project)
+            if destination is None:
+                continue
+            chat_id, thread_id = destination
+            label = self._topic_label(chat_id, thread_id)
+            state = self._topic_memory.round_state(chat_id, thread_id)
+            if state:
+                self._handover_pending[str(project.key)] = (
+                    f"Last round in {label}, from the transport:\n{state}")
+            await self.send(self._project_handover_text(project, state, label=label),
+                            chat_id=chat_id, thread_id=thread_id, silent=True,
+                            notice=True, address_peers=False)
+            logger.info("lease: %s now coordinates project %s; the hand-over is in topic %s",
+                        self.config.identity.alias, project.key, thread_id)
+
+    def _handover_note(self, event: Optional[ChannelEvent] = None) -> str:
+        """The last-round block, on the acting coordinator's first turn after a hand-over.
+
+        The post in the topic is the visible record; this is the same state in the prompt, once
+        (spent by :meth:`_handover_turn_ran`), so a runtime that resumes a session gets it too.
+        """
+        if event is None or event.thread_id is None:
+            return ""
+        try:
+            project = self.router.project_for(event.chat_id, event.thread_id)
+            if project is None:
+                return ""
+            pending = self._handover_pending.get(str(project.key))
+            if not pending:
+                return ""
+            holder = str(self.routing_coordinator(event.chat_id, event.thread_id)
+                         or "").strip().lower()
+            if not holder or holder != str(self.config.identity.alias or "").strip().lower():
+                return ""
+            event.__dict__["handover_key"] = str(project.key)
+            return (f"[Hand-over: you now hold project {project.key}'s coordinator lease. "
+                    f"{pending}]\n\n")
+        except Exception:                              # noqa: BLE001 - a turn without it
+            logger.debug("no hand-over note this turn", exc_info=True)
+            return ""
+
+    def _handover_turn_ran(self, event: ChannelEvent) -> None:
+        key = event.__dict__.get("handover_key")
+        if key:
+            self._handover_pending.pop(str(key), None)
 
     def _role_name(self) -> str:
         role = self._role()

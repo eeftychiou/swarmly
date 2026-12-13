@@ -166,6 +166,46 @@ class TopicMemory:
         topic = self._topics.get((int(chat_id), thread_id))
         return topic["opening"] if topic else None
 
+    #: What a hand-over shows of the last round, and the cap on the whole block.
+    ROUND_PROGRESS, ROUND_RECENT, ROUND_CHARS = 6, 3, 1200
+
+    def round_state(self, chat_id: int, thread_id: Optional[int], *,
+                    limit: int = ROUND_CHARS) -> str:
+        """The last round in this discussion, as a short block for a hand-over (§6.3, 5.5).
+
+        The task, the progress list and the latest messages -- what a fresh turn would be
+        told, without the "answer the new message" framing: the transport posts it into the
+        topic and prepends it to the acting coordinator's first turn there, so it starts with
+        the same context the coordinator it replaced had. "" for a topic never seen here.
+        """
+        topic = self._topics.get((int(chat_id), thread_id))
+        if not topic:
+            return ""
+        parts: List[str] = []
+        opening: Optional[Entry] = topic["opening"]
+        if opening:
+            parts.append(f"The task, as first posted by {opening[1]}:\n"
+                         + _quote(_cut(opening[2], FRESH_TASK)))
+        recent = list(topic["log"])[-self.ROUND_RECENT:]
+        recent_ids = {e[0] for e in recent if e[0] is not None}
+        if opening is not None:
+            recent = [e for e in recent if e[0] != opening[0]]
+        progress = [e for e in topic["progress"]
+                    if (e[0] is None or e[0] not in recent_ids)
+                    and (opening is None or e[0] != opening[0])][-self.ROUND_PROGRESS:]
+        if progress:
+            parts.append("Progress so far, oldest first:\n"
+                         + "\n".join(f"- {who}: {_cut(text, FRESH_CHARS)}"
+                                     for _, who, text in progress))
+        if recent:
+            parts.append("Latest messages, oldest first:\n"
+                         + "\n".join(f"- {who}: {_cut(text, FRESH_CHARS)}"
+                                     for _, who, text in recent))
+        if not parts:
+            return ""
+        # _cut appends its own mark, so the block stays within *limit*.
+        return _cut("\n\n".join(parts), max(0, limit - 1))
+
     def recap(self, chat_id: int, thread_id: Optional[int], *, current_id: Optional[int],
               fresh: bool, own_alias: str, mark_seen: bool = True) -> str:
         """The context block that goes before the new message; "" when there is none."""
