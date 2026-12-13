@@ -590,6 +590,7 @@ class AgentAdapter(ABC):
         self.approvals_path: str = ""               # <state.dir>/approvals.json for the guard
         self.eligible_path: str = ""                # online members/roles for the merge gate
         self.protected_paths: Optional[List[str]] = None  # governance.protected_paths
+        self.security_paths: Optional[List[str]] = None  # security.review_paths (#648)
         self.lease_term: int = 0                    # the term that lease is at (#228)
         self.guard_dir: Optional[Path] = None       # where guard.py's wrappers go
         # security.honeytokens: the channel hands its scanner over; a run that prints a
@@ -642,7 +643,8 @@ class AgentAdapter(ABC):
             env = prepare(self.guard_dir, role, env, alias=self.alias, term=self.lease_term,
                           drift=self.drift_path, approvals=self.approvals_path,
                           eligible=self.eligible_path,
-                          protected_paths=self.protected_paths)
+                          protected_paths=self.protected_paths,
+                          security_paths=self.security_paths)
         return env
 
     def transcript_roots(self) -> List[Path]:

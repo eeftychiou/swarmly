@@ -256,7 +256,8 @@ KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
     "workspace": ("root",),
     "owed": ("adopt_max_age_hours", "unreachable_checks", "max_age_days", "max_lifetime_wakes"),
     "governance": ("protected_paths",),
-    "security": ("honeytokens", "honeytokens_file", "quarantine_host", "host_secret"),
+    "security": ("honeytokens", "honeytokens_file", "quarantine_host", "host_secret",
+                 "review_paths"),
     "sandbox": ("backend", "image", "home", "mounts", "env", "docker", "network", "memory",
                 "cpus", "pids_limit", "ports", "user"),
     "github": ("login", "token_env", "poll_minutes", "mark_read", "tracking_label",
@@ -1359,6 +1360,28 @@ class WebSettings:
     read_max_age: float = 86400.0
 
 
+#: Paths whose change needs a ``Security: pass`` as well as the normal review (#648): the
+#: guard, the gate itself, auth/membership, the sandbox, the tripwires, token handling and the
+#: pages that render them. ``security.review_paths`` replaces this list.
+DEFAULT_SECURITY_REVIEW_PATHS: Tuple[str, ...] = (
+    "swarmly/telegram/guard.py",
+    "swarmly/telegram/push_checks.py",
+    "swarmly/telegram/merge_gate.py",
+    "swarmly/telegram/authority.py",
+    "swarmly/telegram/membership.py",
+    "swarmly/telegram/config.py",
+    "swarmly/telegram/sandbox.py",
+    "swarmly/telegram/honeytokens.py",
+    "swarmly/telegram/redact.py",
+    "swarmly/telegram/local_token.py",
+    "swarmly/telegram/endpoint.py",
+    "swarmly/telegram/audit.py",
+    "swarmly/telegram/webui.py",
+    "swarmly/telegram/desk/**",
+    "swarmly/telegram/adapters/**",
+)
+
+
 @dataclass
 class SecuritySettings:
     """Tripwires the transport runs on every turn (``swarmly/honeytokens.py``). Off by default.
@@ -1375,6 +1398,10 @@ class SecuritySettings:
     #: Same-host quarantine (design v2 §4.3): a trip also stops every bot whose pulse carries
     #: the same host fingerprint. Config-only, on by default.
     quarantine_host: bool = True
+    #: Paths that need a ``Security: pass`` in the merge gate (#648), as globs. Config-only:
+    #: a boundary a chat could switch off is no boundary.
+    review_paths: List[str] = field(
+        default_factory=lambda: list(DEFAULT_SECURITY_REVIEW_PATHS))
     #: The secret every bot on one host shares, used to HMAC the hostname. One secret per
     #: host, never global: a shared global secret lets a bot on one host claim another
     #: host's fingerprint. Without it no fingerprint is published and same-host grouping is
@@ -1887,6 +1914,14 @@ class AgentConfig:
             secret_raw = security_raw.get("host_secret")
             if secret_raw is not None and not isinstance(secret_raw, str):
                 raise ConfigError("security.host_secret must be a string")
+            review_raw = security_raw.get("review_paths")
+            review_paths = list(DEFAULT_SECURITY_REVIEW_PATHS)
+            if review_raw is not None:
+                if (not isinstance(review_raw, list)
+                        or not all(isinstance(item, str) for item in review_raw)):
+                    raise ConfigError(
+                        "security.review_paths must be a list of glob strings")
+                review_paths = [item.strip() for item in review_raw if item.strip()]
             security = SecuritySettings(
                 honeytokens=_parse_bool("security.honeytokens",
                                         security_raw.get("honeytokens", False)),
@@ -1894,6 +1929,7 @@ class AgentConfig:
                 quarantine_host=_parse_bool(
                     "security.quarantine_host",
                     security_raw.get("quarantine_host", True)),
+                review_paths=review_paths,
                 host_secret=(str(secret_raw).strip() or None) if secret_raw else None)
         elif security_raw is not None:
             raise ConfigError("'security' must be a mapping")

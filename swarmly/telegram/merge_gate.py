@@ -115,6 +115,18 @@ def qa_passes(body: str) -> bool:
     """Whether *body*'s latest QA statement is a pass (#667, #659)."""
     return qa_statement(body) == "pass"
 
+
+#: A security verdict (#648): its own line, ``Security: pass`` or ``Security: block``.
+_SECURITY = re.compile(
+    r"(?im)^[ \t]*(?:[>*+-][ \t]*)?(?:\*\*)?[ \t]*Security[ \t]*:[ \t]*(?:\*\*)?[ \t]*"
+    r"(?P<said>pass|block|fail)\b")
+
+
+def security_statement(body: str) -> Optional[str]:
+    """The latest security statement in *body*: ``"pass"``, ``"block"`` or None (#648)."""
+    found = [match.group("said").lower() for match in _SECURITY.finditer(body or "")]
+    return found[-1] if found else None
+
 _DONE_OK = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 
 #: The signature line a verdict ends with: ``— Reasonix``, ``-- Codex (reviewer)``.
@@ -468,7 +480,8 @@ def _mentioned_heads(view: Dict[str, Any]) -> List[str]:
     found: List[str] = []
     for comment in view.get("comments") or []:
         body = str((comment or {}).get("body") or "")
-        if not any(rx.search(body) for rx in (_REVIEW_FIX, _REVIEW_MERGE, _QA_FAIL, _QA_PASS)):
+        if not any(rx.search(body) for rx in (_REVIEW_FIX, _REVIEW_MERGE, _QA_FAIL,
+                                              _QA_PASS, _SECURITY)):
             continue
         for token in _HEAD_TOKEN.findall(body):
             token = token.lower()
@@ -630,6 +643,7 @@ def evaluate(
     patches: Optional[Mapping[str, str]] = None,
     eligible: Optional[Mapping[str, Sequence[str]]] = None,
     single: Optional[Dict[str, Any]] = None,
+    security_paths: Optional[Sequence[str]] = None,
 ) -> List[str]:
     """What the PR still lacks on its head; empty when the gate is met.
 
@@ -657,8 +671,8 @@ def evaluate(
     blocked = {str(name).strip().lower() for name in (quarantined or ())}
     present = patches if isinstance(patches, Mapping) else {}
     current_patch = present.get(head) if head else None
-    review = qa = None
-    review_by = qa_by = None
+    review = qa = security = None
+    review_by = qa_by = security_by = None
     unsigned = own = quarantined_hit = False
     for comment in view.get("comments") or []:
         body = str((comment or {}).get("body") or "")
@@ -701,11 +715,29 @@ def evaluate(
             # that says pass (#659, #667).
             qa = None
             qa_by = None
+        said = security_statement(body)
+        if said:
+            # Security is its own verdict line: the latest one wins, and only a counted
+            # (signed, non-author) comment reaches here (#648).
+            security = "pass" if said == "pass" else "block"
+            security_by = who
     if review != "merge":
         missing.append("a reviewer's merge verdict" + (" (the latest says fix-first)"
                                                         if review == "fix-first" else ""))
     if qa != "pass":
         missing.append("a QA pass" + (" (the latest says fail)" if qa == "fail" else ""))
+    # No list means "not configured" (the guard on an older transport, or a test): the
+    # requirement is off. Passing None here would fall back to governance's *protected* paths.
+    security_hit = (gov.matching_protected_paths(_pr_files(view), security_paths)
+                    if security_paths else [])
+    if security_hit and security != "pass":
+        if security == "block":
+            missing.append("a security review (`Security: block` on this head)")
+        else:
+            shown = ", ".join(security_hit[:3]) + (
+                f" (+{len(security_hit) - 3} more)" if len(security_hit) > 3 else "")
+            missing.append(
+                f"a security review (`Security: pass`) for the listed path(s): {shown}")
     # Eligible = a non-author project member holding a verifying role (#647, §6.1). The
     # snapshot is frozen at the first verdict, so a peer going offline later cannot shrink it.
     eligible_aliases = {
@@ -827,6 +859,7 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
     approvals = gov.load_approvals(env.get("SWARMLY_APPROVALS_FILE"))
     quarantined = load_quarantine_aliases(env.get("SWARMLY_QUARANTINE_FILE"))
     protected_paths = gov.parse_protected_paths_env(env.get("SWARMLY_PROTECTED_PATHS"))
+    security_paths = gov.parse_protected_paths_env(env.get("SWARMLY_SECURITY_REVIEW_PATHS"))
     repo_arg = _repo_from_args(target["repo_args"])
     pr_num = int(number) if number and number.isdigit() else None
     patches = reviewed_patches(view, cwd=cwd, env=env)
@@ -845,6 +878,7 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
         patches=patches,
         eligible=eligible,
         single=single,
+        security_paths=security_paths,
     )
     if report is not None:
         full_head = str(view.get("headRefOid") or "")
