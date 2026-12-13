@@ -28,6 +28,7 @@ from typing import Any, Optional
 
 from swarmly.telegram.lease import LeaseError, LeaseState
 from swarmly.state import keys as K
+from swarmly.state.log import PROJECT_LEASE_TTL_DEFAULT, project_lease_ttl
 
 logger = logging.getLogger("swarmly.telegram.store_lease")
 
@@ -181,9 +182,12 @@ class ProjectLease:
     winner rule: two claims against one version leave the earlier position, and the other
     write is refused. Term, TTL and membership are this class's: a claim takes the next term
     only after the current one lapsed, a renewal rewrites the same term later, and a non-member
-    never writes. The fold's swarm-lease rules (holder-only renewal, no live-term steal) do not
-    apply to this key -- nothing routes by a project lease before 5.3c, where that gap is the
-    follow-up on #642.
+    never writes. Since #673 the fold enforces the same rules on every reader (non-member and
+    another bot's name refused, holder-only renewal, no live-term steal, expired/yielded terms
+    free), and #679 caps the TTL at 7200 s (twice the default takeover); this class's
+    checks are the fast path, the fold is the backstop. The client writes the capped value
+    and reads a legacy record at the cap too (#682), so a large ``takeover_minutes`` cannot
+    make every claim refused.
     """
 
     def __init__(self, store: Any, loop: asyncio.AbstractEventLoop, *, project: str,
@@ -191,7 +195,9 @@ class ProjectLease:
         self.store = store
         self.loop = loop
         self.project = str(project or "").strip()
-        self.ttl_seconds = float(ttl_seconds)
+        # The fold refuses a claim above PROJECT_LEASE_TTL_MAX, so the client writes the
+        # clamped value rather than a ttl the store would reject (#682).
+        self.ttl_seconds = project_lease_ttl(ttl_seconds)
         self.clock = clock or store.clock
         self._names = {K.norm(a): str(a).strip() for a in members if str(a).strip()}
 
@@ -239,7 +245,9 @@ class ProjectLease:
         if entry is None or not isinstance(entry.value, dict):
             return LeaseState(status="absent", term=0, holder="", expires_at=0.0)
         term = int(entry.value.get("term") or 0)
-        ttl = float(entry.value.get("ttl") or self.ttl_seconds)
+        # The same helper the fold uses, so a legacy over-cap record is read as expired by
+        # both instead of one saying live and the other saying lapsed (#682 review).
+        ttl = project_lease_ttl(entry.value.get("ttl"), PROJECT_LEASE_TTL_DEFAULT)
         raw = str(entry.value.get("holder") or "").strip()
         holder = self._names.get(K.norm(raw), raw)
         if term <= 0 or ttl <= 0 or not holder:

@@ -387,7 +387,9 @@ store write (project writes are admin-only): routing is suppressed and the page 
 
 - **Project lease.** `lease/<key>` in the store, same mechanics as today's swarm lease (term, TTL,
   renew on beat), held only by members. It needs the store lease (`state.lease: store`); a
-  gitbus-lease swarm keeps one coordinator for all projects.
+  gitbus-lease swarm keeps one coordinator for all projects. The fold caps the TTL at 7200 s
+  (twice the 60-minute default takeover) and refuses a claim above it, so one member cannot lock a
+  project's routing for years with a single write.
 - **Any member can coordinate (Q3).** Normally the member with the `coordinator` role holds it.
   When that bot is down, paused, frozen or quarantined past the TTL, the **next member in the
   project's order** that is up and may hold `coordinator` beside its roles (coordinator +
