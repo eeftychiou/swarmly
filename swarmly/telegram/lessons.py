@@ -140,7 +140,8 @@ def size_of(text: str) -> int:
     return len((text or "").encode("utf-8"))
 
 
-def prompt_block(memory: str, *, max_bytes: int = MAX_BYTES) -> str:
+def prompt_block(memory: str, *, max_bytes: int = MAX_BYTES,
+                 head: str = BLOCK_HEAD) -> str:
     """The "Your lessons so far" block for a turn, or "" when there is nothing to show.
 
     A memory already past the cap is shown **cut to the cap** with a line saying so: the bot
@@ -154,7 +155,7 @@ def prompt_block(memory: str, *, max_bytes: int = MAX_BYTES) -> str:
         encoded = shown.encode("utf-8")[:max_bytes]
         shown = encoded.decode("utf-8", errors="ignore").rstrip()
         cut = True
-    lines = [BLOCK_HEAD, shown]
+    lines = [head, shown]
     if cut:
         lines.append(f"[cut at {max_bytes} bytes to fit the cap — compress it on your next "
                      f"memory update]")
@@ -199,8 +200,8 @@ class Lessons:
     def text(self) -> str:
         return self.memory
 
-    def block(self) -> str:
-        return prompt_block(self.memory, max_bytes=self.max_bytes)
+    def block(self, head: Optional[str] = None) -> str:
+        return prompt_block(self.memory, max_bytes=self.max_bytes, head=head or BLOCK_HEAD)
 
     def save(self, memory: str) -> Tuple[bool, str]:
         """Store a memory block, or refuse it: ``(saved, message for the bot)``.

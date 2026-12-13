@@ -85,9 +85,10 @@ class HandoverCase(unittest.TestCase):
     def channel(self, config=None, *, up=("Hermes",)):
         config = config or project_config()
         channel = make_channel(config)
-        store = TelegramStore("Hermes", FakeIO(self.group, "Hermes"), clock=self.server)
+        alias = str(config.identity.alias)
+        store = TelegramStore(alias, FakeIO(self.group, alias), clock=self.server)
         store.CONFIRM_SECONDS = 0.0
-        self.group.stores["Hermes"] = store
+        self.group.stores[alias] = store
         self.loop.run_until_complete(store.start())
         channel.state_link.store = store
         channel._lease_clock = self.server
@@ -110,6 +111,17 @@ class HandoverCase(unittest.TestCase):
     def claim(self, channel):
         """The project lease moves to Hermes: the beat runs through check_lease, as it does."""
         self.loop.run_until_complete(channel.check_lease(now=self.server()))
+
+    def lapse(self, holder="Reasonix"):
+        """*holder* held project app's lease and the TTL lapsed: the next claim is a move.
+
+        Register this channel's store before the holder's, so the claim reaches the store
+        this test observes (the fake group delivers a write to every store already up).
+        """
+        other, _store = self.channel(project_config(alias=holder), up=(holder, "Hermes"))
+        other.check_project_leases(now=self.server())
+        self.server.t += 3600                      # the lease TTL is 600 s
+        return other
 
     def message(self, thread=TOPIC, message_id=1):
         return event("what is next here?", author_id=ADMIN_ID, username="alice",
@@ -153,11 +165,21 @@ class RoundStateTests(unittest.TestCase):
 class HandoverPostTests(HandoverCase):
     """The post: once per fresh claim, into the project's topic, with brief and round state."""
 
-    def test_a_fresh_project_claim_posts_the_brief_and_the_last_round(self):
+    def test_the_first_claim_of_a_project_posts_nothing(self):
+        """Review of #666: a new project (or a lease turned on) has not moved anywhere."""
+        channel, _store = self.channel(project_config(alias="Reasonix"), up=("Reasonix",))
+        self.seed_topic_memory(channel)
+        sent = Sent()
+        channel.send = sent
+        self.claim(channel)
+        self.assertEqual(sent.handovers(), [])
+
+    def test_a_moved_project_claim_posts_the_brief_and_the_last_round(self):
         channel, _store = self.channel()
         self.seed_topic_memory(channel)
         sent = Sent()
         channel.send = sent
+        self.lapse()                                      # Reasonix held, then it lapsed
 
         self.claim(channel)
 
@@ -176,6 +198,7 @@ class HandoverPostTests(HandoverCase):
         self.seed_topic_memory(channel)
         sent = Sent()
         channel.send = sent
+        self.lapse()
         self.claim(channel)
         self.assertEqual(len(sent.handovers()), 1, sent.calls)
         self.loop.run_until_complete(channel.check_lease(now=self.server() + 5))
@@ -187,6 +210,24 @@ class HandoverPostTests(HandoverCase):
         channel.check_project_leases(now=self.server())     # the regular coordinator is up
         self.assertNotIn(PROJECT, channel._handover_pending)
 
+    def test_the_hand_over_names_the_topic_the_round_was_in(self):
+        channel, _store = self.channel()
+        channel.topics.remember(GROUP, OTHER, "The other project topic")
+        self.seed_topic_memory(channel, TOPIC)
+        self.seed_topic_memory(channel, OTHER, progress="#646 hand-over in the other topic")
+        channel.topics.touch(GROUP, TOPIC, when=self.server() - 600)
+        channel.topics.touch(GROUP, OTHER, when=self.server() - 10)
+        channel.send = Sent()
+        self.lapse()
+        self.claim(channel)                       # the post went to OTHER
+        recorder = TurnRecorder()
+        channel._adapter_for = lambda chat_id, thread_id: recorder
+
+        self.loop.run_until_complete(channel.handle_event(self.message(thread=TOPIC)))
+        prompt = recorder.prompts[0]
+        self.assertIn("The other project topic", prompt)      # says which topic it describes
+        self.assertIn("#646 hand-over in the other topic", prompt)
+
     def test_the_post_goes_to_the_projects_most_recently_active_topic(self):
         channel, _store = self.channel()
         self.seed_topic_memory(channel, TOPIC)
@@ -195,6 +236,7 @@ class HandoverPostTests(HandoverCase):
         channel.topics.touch(GROUP, OTHER, when=self.server() - 10)
         sent = Sent()
         channel.send = sent
+        self.lapse()
         self.claim(channel)
         handovers = sent.handovers()
         self.assertEqual(len(handovers), 1, sent.calls)
@@ -208,19 +250,20 @@ class HandoverTurnTests(HandoverCase):
         channel, _store = self.channel()
         self.seed_topic_memory(channel)
         channel.send = Sent()
+        self.lapse()
         self.claim(channel)
         recorder = TurnRecorder()
         channel._adapter_for = lambda chat_id, thread_id: recorder
 
         self.loop.run_until_complete(channel.handle_event(self.message()))
         self.assertEqual(len(recorder.prompts), 1, recorder.prompts)
-        self.assertIn("Last round here", recorder.prompts[0])
+        self.assertIn("Last round in topic #9646", recorder.prompts[0])
         self.assertIn(PROGRESS, recorder.prompts[0])
         self.assertIn("Project brief for app", recorder.prompts[0])   # 5.4 still rides
 
         self.loop.run_until_complete(channel.handle_event(self.message(message_id=2)))
         self.assertEqual(len(recorder.prompts), 2, recorder.prompts)
-        self.assertNotIn("Last round here", recorder.prompts[1])      # spent once
+        self.assertNotIn("Last round in topic", recorder.prompts[1])      # spent once
 
 
 def config_with_project(tmp: str) -> AgentConfig:
@@ -259,7 +302,8 @@ class PerProjectLessonsTests(unittest.TestCase):
             channel.lessons.save("- the global lesson")
             note = channel._memory_note(self.project_event())
             self.assertIn("the project's own lesson", note)          # positive control
-            self.assertNotIn("the global lesson", note)
+            self.assertIn("the global lesson", note)                 # the project supplements it
+            self.assertIn("Your lessons for project app", note)      # ... under its own heading
             general = channel._memory_note(event("@here next", author_id=ADMIN_ID,
                                                  username="alice", is_bot=False))
             self.assertIn("the global lesson", general)
@@ -273,6 +317,16 @@ class PerProjectLessonsTests(unittest.TestCase):
             self.assertTrue(path.exists(), "no project lessons file was written")
             self.assertIn("learned in app", path.read_text(encoding="utf-8"))
             self.assertNotIn("learned in app", channel.lessons.text())
+
+    def test_memory_clear_says_which_file_it_cleared(self):
+        with TemporaryDirectory() as tmp:
+            channel, path = self.channel(tmp)
+            path.write_text("- a project lesson\n", encoding="utf-8")
+            answer = channel._memory_command(
+                event("/memory clear", author_id=ADMIN_ID, username="alice", is_bot=False,
+                      thread_id=TOPIC, chat_id=GROUP))
+            self.assertIn("memory-hermes-app.md", answer)
+            self.assertIn("global memory is unchanged", answer)
 
     def test_the_project_files_live_beside_the_global_ones(self):
         with TemporaryDirectory() as tmp:
