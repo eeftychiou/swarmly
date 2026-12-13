@@ -14426,6 +14426,7 @@ class AgentChannel:
         eligible = self._publish_merge_eligibility()
         adapter.eligible_path = str(eligible) if eligible is not None else ""
         adapter.protected_paths = list(self.config.governance.protected_paths)
+        adapter.security_paths = list(self.config.security.review_paths)
         self._remember_work_place(event.chat_id, event.thread_id)  # where peer-back goes
         adapter.lease_term = self._turn_term()
         turn = asyncio.ensure_future(adapter.respond(incoming))

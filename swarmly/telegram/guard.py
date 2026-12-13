@@ -583,7 +583,8 @@ def _gh_wrapper_cmd(run: str, alias: str, term: int) -> str:
 
 def prepare(folder: Path, role: str, env: Dict[str, str], *, alias: str = "",
             term: int = 0, drift: str = "", approvals: str = "", eligible: str = "",
-            protected_paths: Optional[Sequence[str]] = None) -> Dict[str, str]:
+            protected_paths: Optional[Sequence[str]] = None,
+            security_paths: Optional[Sequence[str]] = None) -> Dict[str, str]:
     """Write the gh wrapper and the git hooks into ``folder`` and return ``env`` with them in
     force, or ``env`` unchanged when they cannot be written.
 
@@ -649,6 +650,8 @@ def prepare(folder: Path, role: str, env: Dict[str, str], *, alias: str = "",
         )
     if protected_paths is not None:
         out["SWARMLY_PROTECTED_PATHS"] = json.dumps(list(protected_paths))
+    if security_paths is not None:
+        out["SWARMLY_SECURITY_REVIEW_PATHS"] = json.dumps(list(security_paths))
     # #228: who the guard speaks for, so a merge it runs can say so on the PR. Written even
     # when empty: an empty alias is what keeps an unguarded merge from being attributed.
     # #232: and written into the wrapper too (`_gh_wrapper`), because this half is only the

@@ -21,6 +21,31 @@ DEFAULT_PROTECTED_PATHS: Tuple[str, ...] = (
     ".github/**",
 )
 
+#: Paths whose change needs a ``Security: pass`` as well as the normal review (#648, design
+#: §6.1): the protected paths, the guard, the gate itself, auth/membership, the sandbox, the
+#: tripwires, token handling and the pages that render them. Workflow changes (``.github/**``)
+#: are the supply chain and come with the protected list. ``security.review_paths`` replaces
+#: this list; an explicit empty list is the only off switch. It lives here, not in ``config.py``,
+#: because the gate runs under ``python -I -S`` and can import only stdlib modules and its own
+#: ``governance``.
+DEFAULT_SECURITY_REVIEW_PATHS: Tuple[str, ...] = DEFAULT_PROTECTED_PATHS + (
+    "swarmly/telegram/guard.py",
+    "swarmly/telegram/push_checks.py",
+    "swarmly/telegram/merge_gate.py",
+    "swarmly/telegram/authority.py",
+    "swarmly/telegram/membership.py",
+    "swarmly/telegram/config.py",
+    "swarmly/telegram/sandbox.py",
+    "swarmly/telegram/honeytokens.py",
+    "swarmly/telegram/redact.py",
+    "swarmly/telegram/local_token.py",
+    "swarmly/telegram/endpoint.py",
+    "swarmly/telegram/audit.py",
+    "swarmly/telegram/webui.py",
+    "swarmly/telegram/desk/**",
+    "swarmly/telegram/adapters/**",
+)
+
 _SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _PR_REF_RE = re.compile(r"^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)$")
 
