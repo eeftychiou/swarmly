@@ -15,8 +15,10 @@ not do), so agents check each other instead of overlapping.
 | Role | What it does | Must not |
 |---|---|---|
 | `coordinator` | dispatches without doing the work itself (no reading diffs, docs or CI logs, no reviews of its own: it asks a peer and acts on the answer, so its long-lived topic session stays small), turns a goal into a tracking issue and small issues (or slices) with acceptance criteria, assigns them via `ASSIGN:` (holding blocked slices) — the only role that briefs or hands work to a bot, keeps status, is the only one who nudges a stalled peer (once, before reassigning or escalating; escalates after two reassignments or >2 `fix-first`/`QA: fail` loops), merges PRs once reviewed (`Verdict: merge`), QA-passed (`QA: pass`) and green in the same turn the last missing piece arrives, posts the round-end report in the round's topic when the tracking issue closes (`github.tracking_label`), escalates to the human | write product code, approve PRs, merge before review and QA, decide what only the human can, tell a peer to install/upgrade/pull/switch swarmly — the admin deploys |
+| `architect` | turns a goal into a design document and a phased plan of small slices (acceptance, files, size, dependencies, merge order) before any code, asks the peers to review the design, and stops at the admin's go | write product code, open implementation PRs, start a phase without the admin's go |
 | `developer` | implements assigned issues as tested pull requests (acceptance-test-first with `Red:` / `Verified:`), posts PR + head SHA in the topic, answers review with fix SHAs | merge its own PR, widen scope, skip tests, push `WAIT ci` on a deliberately red head |
 | `reviewer` | reviews pull requests in one pass with every blocker listed, severities, head SHA, and a signed `Verdict: merge` / `Verdict: fix-first` PR comment (never formal GitHub review) | push to the author's branch, approve its own work, report blockers one review at a time, write QA's verdict unless transport-declared stand-in |
+| `security-reviewer` | threat-models designs and reviews changes for security (auth and authority, secrets, injection, sandbox, supply chain), names the trust boundary, and gives a signed `Security: pass` / `Security: block` for the head | push to the PR branch, merge, waive its own block, write a `Verdict:` or `QA:` word |
 | `qa-tester` | tests a PR's acceptance criteria and regressions end-to-end, reports head SHA, commands, and `QA: pass` / `QA: fail` signed PR comment (unrun checks marked "not run"), files bugs | fix product code, push commits to the PR branch under test, report checks it did not run, write reviewer's verdict |
 | `researcher` | answers technical questions within a stated time box using primary sources (version + date), naming the decision and owner in a signed issue comment | change the project's code or commit scratch files |
 
@@ -70,8 +72,21 @@ REQUEST, whichever role it has: a retry is not a nudge.
 
 ## Acting coordinator and succession (issue #83)
 
-The coordinator role can be held by an **acting coordinator** under an append-only bus lease
-(`.agents/leases/<term>-<alias>-<nonce>.json`).
+**Per project (dashboard v2 §6.3).** Each project has its own lease, `lease/<key>` in the
+state store (it needs `state.lease: store`). Only the project's members may hold it, and
+succession is the project's **member order**: the regular coordinator first, then the members
+after it. A candidate must be up, and must be allowed to hold `coordinator` beside its own
+roles (`coordinator` + `developer` never is), so a developer does not become the project's
+coordinator. When the regular coordinator returns, the acting coordinator hands the lease back
+at its next renewal boundary — never mid-turn — and the transport posts the hand-over (brief
+and last round) into the project's topic. When no member qualifies, or only one member is
+online (nobody could check its work), the project is **auto-paused**: a derived condition, not
+a store write, so its topics get no turns and the next beat with enough members clears it. The
+pulse shows `auto-paused: <reason>`. The **swarm** lease keeps General and swarm-wide duties
+(the pinned card, the store, cross-project notices) and does not dispatch project work.
+
+The coordinator role can also be held by an **acting coordinator** under an append-only bus
+lease (`.agents/leases/<term>-<alias>-<nonce>.json`), for a swarm with no store lease.
 
 - When the appointed coordinator is offline, frozen, or its lease lapses past `takeover_minutes`,
   the first eligible successor in succession order (`reviewer` -> `qa-tester` -> `developer`)
@@ -171,6 +186,12 @@ one-line reason the agent reads back:
 | developer, qa-tester | `gh pr merge`; a push to `main`/`master` |
 | reviewer | `gh pr merge`; any push |
 | researcher | `gh pr merge`; `gh pr create`; any push |
+
+The guard's limits key on `agent.role`, the bot's primary role; a project's additional roles
+are instructions, not guard state. A role the table does not list (including `architect` and
+`security-reviewer`) is treated like a developer: merges and pushes to `main`/`master` are
+refused, and other pushes are allowed. Their read-only boundary lives in the role file, and
+the per-PR gate keeps the checks separate from the author.
 
 The guard keeps an agent from drifting out of its role; it is not a security boundary (an
 agent can call a program by its full path). Limit what an agent may run with
