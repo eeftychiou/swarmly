@@ -29,7 +29,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 #: Branches only the coordinator updates directly (others push a branch and open a PR).
 PROTECTED = ("main", "master")
@@ -283,7 +283,8 @@ def _pre_push(args: Sequence[str]) -> int:
             print("swarmly guard: the push checks could not run", file=sys.stderr)
         if found:
             kind, why = found
-            _drift(os.environ.get("SWARMLY_DRIFT_FILE", ""), kind, why)
+            _drift(os.environ.get("SWARMLY_DRIFT_FILE", ""), kind, why,
+                   data=_report_data(kind, lines, os.environ.get("SWARMLY_REAL_GIT") or "git"))
     if why:
         print(f"swarmly guard: refused the push: {why}.", file=sys.stderr)
         return REFUSED
@@ -295,14 +296,36 @@ def _pre_push(args: Sequence[str]) -> int:
                           text=True).returncode
 
 
-def _drift(ledger: str, kind: str, evidence: str) -> None:
+def _report_data(kind: str, lines: Sequence[str], git: str) -> Dict[str, Any]:
+    """The structured detail a report carries: the protected push (#674), else {}."""
+    if kind != "protected_path_unapproved" or not lines:
+        return {}
+    parts = lines[0].split()
+    if len(parts) < 4:
+        return {}
+    local = parts[1]
+    branch = parts[2].removeprefix("refs/heads/")
+    return {"branch": branch, "head": local,
+            "subject": _git_line(git, "log", "-1", "--format=%s", local)}
+
+
+def _git_line(git: str, *args: str) -> str:
+    try:
+        done = subprocess.run([git, *args], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return done.stdout.strip()[:200]
+
+
+def _drift(ledger: str, kind: str, evidence: str,
+           data: Optional[Dict[str, Any]] = None) -> None:
     """One violation into the transport's drift ledger (drift.py), from this process."""
     if not ledger:
         return
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     try:
         from drift import append_inbox
-        append_inbox(ledger, kind, evidence)
+        append_inbox(ledger, kind, evidence, data=data)
     except Exception:                                  # noqa: BLE001 - never block on it
         pass
 

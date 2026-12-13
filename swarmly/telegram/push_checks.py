@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import re
 import subprocess
-from typing import Any, Callable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 try:
     from . import governance as gov
@@ -155,6 +155,7 @@ def check(
     *,
     approvals: Any = None,
     protected_paths: Optional[Sequence[str]] = None,
+    data: Optional[Dict[str, Any]] = None,
 ) -> Optional[Tuple[str, str]]:
     """``(drift kind, why)`` for the first rule these pre-push lines break, or None.
 
@@ -204,10 +205,17 @@ def check(
                     shown = ", ".join(bad_files[:5]) + (
                         f" (+{len(bad_files) - 5} more)" if len(bad_files) > 5 else ""
                     )
+                    if isinstance(data, dict):
+                        # #674: the transport turns this into an approval card. The head is
+                        # the pushed commit; a PR head, when one exists, is resolved by the
+                        # transport before the card binds it.
+                        data.update({"branch": branch, "head": local,
+                                     "files": list(bad_files)})
                     return (
                         "protected_path_unapproved",
                         f"the push to {branch} changes protected file(s) ({shown}) without "
-                        f"an admin approval for {head_hint}; ask the admin for `/approve`",
+                        f"an admin approval for {head_hint}; an approval card is waiting "
+                        f"above (or ask the admin for `/approve`)",
                     )
     return None
 
