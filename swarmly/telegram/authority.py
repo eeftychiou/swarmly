@@ -90,6 +90,9 @@ ACTION_TIERS: Dict[str, Tier] = {
     "swarm.failback": Tier.RESTART,
     # tier 3 -- security release (1.4); only the admin's own account
     "bot.unquarantine": Tier.RELEASE,
+    # #674: a protected-path approval widens what may land on main, so it is the admin's own
+    # account too -- never a desk relay, a coordinator or a peer's note.
+    "approval": Tier.RELEASE,
 }
 
 def tier_of(action: str) -> Optional[Tier]:

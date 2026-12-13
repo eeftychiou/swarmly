@@ -75,6 +75,7 @@ from swarmly.telegram import topic_filter
 from swarmly.telegram.poll import bus_poll_once
 from swarmly.telegram.presence import Presence, Pulse, hold_action
 
+from swarmly.telegram import approval_card as approval_mod
 from swarmly.telegram import authority
 from swarmly.telegram import control as control_mod
 from swarmly.telegram.control_center import ControlCenter
@@ -1145,6 +1146,12 @@ class AgentChannel:
         self.state_link = StateLink(self)        # the shared state store (shadow, phase 1)
         from swarmly.telegram.governance import load_approvals
         self._approvals: Dict[str, Dict[str, Any]] = load_approvals(self._approvals_path())
+        # #674: the approval cards this bot posted, keyed by the commit they bind. Kept beside
+        # the other state so a restart edits the live card instead of posting a second one.
+        self._approval_cards: Dict[str, approval_mod.Card] = self._load_approval_cards()
+        #: The one PR lookup tried per commit and process, so a beat never shells out twice for
+        #: the same card; empty is remembered too (a local-only branch is not retried at once).
+        self._approval_pr_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         from swarmly.telegram.roster import Roster
         self.roster = Roster(config, clock=lambda: self._clock())   # bots admitted at runtime
         from swarmly.telegram.membership import Membership
@@ -6597,17 +6604,21 @@ class AgentChannel:
             kwargs["message_thread_id"] = thread_id
         return {"chat_id": chat_id, **kwargs}
 
-    async def _offer_confirm(self, decision: Any) -> None:
+    async def _offer_confirm(self, decision: Any, *,
+                             place: Optional[Tuple[int, Optional[int]]] = None) -> None:
         """Post the second tap as a button carrying the code the policy just minted (#153).
 
         Every "tap again" the policy says is only true if the minted code can be sent back;
         without a button the presser's only option is to press the first one again, which mints
         a *new* code and confirms nothing (review, #153). A failure here is logged and never
         raised: the words still name the code, and the typed form is accepted too.
+
+        *place* is where the first tap was shown -- an approval card in a work topic (#674):
+        the second tap belongs under it, not in the control topic.
         """
         code = str(getattr(decision, "code", "") or "")
         bot = getattr(self, "bot", None)
-        chat_id, thread_id = self._control_chat()
+        chat_id, thread_id = place if place is not None else self._control_chat()
         if not code or bot is None or not chat_id:
             return
         rows = control_mod.confirm_keyboard(decision.action, code,
@@ -7069,7 +7080,10 @@ class AgentChannel:
         if existing is not None:
             return existing
         policy = PressPolicy(admin_id=self.config.identity.admin_user_id,
-                             available=self.control_actions(),
+                             # The approval card's button (#674) is pressable, but it is not
+                             # in `control_actions()`: no pin, page or CONTROL note may carry
+                             # it, so the only way to approve is the card the admin can read.
+                             available=self.control_actions() + (approval_mod.ACTION,),
                              alias=self.config.identity.alias,
                              code=lambda: secrets.token_hex(2))
         self._control_policy = policy
@@ -7143,6 +7157,20 @@ class AgentChannel:
                 answer = f"{stale} coordinates now: press the dashboard in its message."
                 self._control_answer = answer
                 return answer
+            if (decision.verdict == press_mod.CONFIRM
+                    and decision.action == approval_mod.ACTION):
+                # #674: a card that is gone, already approved or superseded must not mint a
+                # second tap. The admin check above already ran, so a stranger still learns
+                # nothing about which cards exist.
+                said = self._approval_refusal(decision.target)
+                if said:
+                    if decision.code:
+                        self.control_policy().drop(decision.code)
+                    record(press_mod.REFUSED, action=decision.action,
+                           target=decision.target, reason=press_mod.ACTION_REFUSED)
+                    self._control_answer = said
+                    return said
+                decision.text = self._approval_confirm_text(decision)
             if decision.verdict == press_mod.RUN:
                 answer = await self._run_control(decision.action, decision.target,
                                                  presser=str(press.user_id),
@@ -7158,7 +7186,10 @@ class AgentChannel:
                        code=decision.code)
                 # The policy minted a code; without a button for it the second tap is not
                 # deliverable, and nothing that stops or changes can be carried out (#153).
-                await self._offer_confirm(decision)
+                # An approval card's second tap stays under the card (#674).
+                await self._offer_confirm(
+                    decision, place=self._approval_place_for(decision.target)
+                    if decision.action == approval_mod.ACTION else None)
             # A swarm-wide control posts its own ``target=*`` note (which already names the
             # pressing bot), so a second, local note would double every press on the bus. That
             # note carries *via* itself (``_run_control``), so a page's press is marked on it
@@ -7510,6 +7541,10 @@ class AgentChannel:
         # a peer's card would set *this* bot, and answering it later would let a press get one
         # tap too far (review, #345).
         self._refuse_peer_self_only(action, target)
+        if action == approval_mod.ACTION:
+            # #674: the card's second tap. The card key is the target, and only the commit it
+            # binds is approved -- never a branch, a PR number or the current head.
+            return await self._approve_card(target, presser=presser)
         if action == "swarm.hold":
             return self._hold_control("hold")
         if action == "swarm.release":
@@ -7747,6 +7782,12 @@ class AgentChannel:
         # Round 5.5 (#161): a turn whose CLI has gone silent past the kill limit is stopped
         # here, through the /stop path. Liveness only -- this never starts a turn.
         await self.check_stuck_turns(now=moment)
+        # #674: a protected push the guard refused is a report on the drift ledger; the beat
+        # turns it into one card with an Approve button in this bot's topic.
+        try:
+            await self._approvals_tick(now=moment)
+        except Exception:                          # noqa: BLE001 - a beat must not fail on it
+            logger.warning("approval cards: the beat could not post them", exc_info=True)
         # Close rows for disabled/removed projects and expire stale rows before GitHub checks.
         try:
             self.owed_settle_stale(now=moment)
@@ -15003,6 +15044,471 @@ class AgentChannel:
                 return True
         return changed
 
+    # -- the approval card (#674) ------------------------------------------------------
+    def _approval_cards_path(self) -> Optional[Path]:
+        return _state_file(self.config, "approval-cards")
+
+    def _load_approval_cards(self) -> Dict[str, approval_mod.Card]:
+        """Cards this bot posted before a restart, so a live card is edited, never doubled."""
+        path = self._approval_cards_path()
+        if path is None or not path.is_file():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            logger.warning("approval cards: unreadable %s; starting fresh", path)
+            return {}
+        rows = data.get("cards") if isinstance(data, dict) else None
+        out: Dict[str, approval_mod.Card] = {}
+        for row in rows or ():
+            card = approval_mod.card_from_dict(row)
+            if card is not None:
+                out[card.key] = card
+        return out
+
+    def _save_approval_cards(self) -> None:
+        path = self._approval_cards_path()
+        if path is None:
+            return
+        try:
+            rows = [approval_mod.card_to_dict(card)
+                    for card in list(self._approval_cards.values())[-100:]]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(f".tmp-{os.getpid()}")
+            tmp.write_text(json.dumps({"cards": rows}, indent=1, sort_keys=True),
+                           encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            logger.warning("approval cards: could not save %s", path, exc_info=True)
+
+    def _approval_place(self) -> Tuple[int, Optional[int]]:
+        """Where a card goes: this bot's last work topic, else its control topic or home.
+
+        The guard runs inside the bot's turn, so the bot's own topic is where the admin is
+        already reading that work. Never Swarm pulse: ``_work_place`` leaves it out.
+        """
+        where = self._work_place()
+        if where is not None:
+            return where
+        settings = self.control_settings()
+        home = int(self.config.identity.home_channel_id or 0)
+        if settings is not None:
+            chat = int(getattr(settings, "chat_id", 0) or 0)
+            if chat > 0:
+                return chat, None
+            if chat:
+                return chat, getattr(settings, "topic_id", None)
+        return home, None
+
+    def _approval_place_for(self, key: str) -> Optional[Tuple[int, Optional[int]]]:
+        card = self._approval_cards.get(str(key or "").strip())
+        return (card.chat_id, card.thread_id) if card is not None and card.chat_id else None
+
+    @staticmethod
+    def _markup(rows: List[List[Dict[str, Any]]]) -> Any:
+        """The keyboard as aiogram wants it, or the plain shape where aiogram is absent."""
+        try:
+            from aiogram.types import InlineKeyboardMarkup
+            return InlineKeyboardMarkup(inline_keyboard=rows)
+        except Exception:                          # noqa: BLE001 - no aiogram: plain dict
+            return {"inline_keyboard": rows}
+
+    def _approval_pr(self, repo: str, head: str) -> Dict[str, Any]:
+        """The pull request whose head is *head*, from one GitHub read, or {}.
+
+        The guard refuses a push to main; the commit that needs the approval is the merged
+        PR's head, so one API read gives the card its PR number, title, author and branch.
+        A failure is a card without a link, never a card that cannot be posted.
+        """
+        repo = str(repo or "").strip()
+        head = str(head or "").strip()
+        if not repo or not head:
+            return {}
+        try:
+            done = subprocess.run(
+                ["gh", "api", f"repos/{repo}/commits/{head}/pulls"],
+                capture_output=True, text=True, timeout=20)
+            rows = json.loads(done.stdout or "[]") if done.returncode == 0 else []
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return {}
+        if not isinstance(rows, list):
+            return {}
+        # One commit can belong to several PRs (a cherry-pick, a branch reused). Only the PR
+        # whose own head is this exact commit is *this* request's PR; anything else would put
+        # the wrong number and link on the card (#674 review).
+        bound = head.lower()
+        matching = [row for row in rows if isinstance(row, dict)
+                    and str((row.get("head") or {}).get("sha") or "").lower() == bound]
+        row = matching[0] if matching else None
+        if not isinstance(row, dict):
+            return {}
+        pr_head = row.get("head") if isinstance(row.get("head"), dict) else {}
+        try:
+            return {"number": max(0, int(row.get("number") or 0)),
+                    "title": str(row.get("title") or ""),
+                    "author": str((row.get("user") or {}).get("login") or ""),
+                    "branch": str(pr_head.get("ref") or ""),
+                    "head": str(pr_head.get("sha") or "")}
+        except (TypeError, ValueError, AttributeError):
+            return {}
+
+    def _approval_pr_cached(self, repo: str, head: str, moment: float) -> Dict[str, Any]:
+        """One lookup per commit (an empty answer is retried after ten minutes at most)."""
+        key = f"{str(repo).lower()}@{str(head).lower()}"
+        cached = self._approval_pr_cache.get(key)
+        if cached is not None and (cached[1].get("number")
+                                   or moment - float(cached[0]) < 600.0):
+            return dict(cached[1])
+        found = self._approval_pr(repo, head)
+        self._approval_pr_cache[key] = (float(moment), dict(found))
+        return found
+
+    async def _approval_request_from(self, data: Any, *,
+                                     now: Optional[float] = None) -> Optional[approval_mod.Request]:
+        """The card's request from a drift report, enriched with its pull request."""
+        report = dict(data) if isinstance(data, dict) else {}
+        if not str(report.get("repo") or "").strip():
+            # A remote the wrapper could not read as owner/name (a local path, another host):
+            # a bot with one configured project can still say which repository this is.
+            only = self._configured_repos()
+            if len(only) == 1:
+                report["repo"] = only[0]
+        request = approval_mod.request_from_report(report)
+        if request is None:
+            return None
+        if request.number:
+            return request
+        moment = self._clock() if now is None else float(now)
+        found = await asyncio.to_thread(self._approval_pr_cached,
+                                        request.repo, request.head, moment)
+        if not found:
+            return request
+        return dataclasses.replace(
+            request, number=max(0, int(found.get("number") or 0)),
+            title=str(found.get("title") or request.title),
+            author=str(found.get("author") or request.author),
+            branch=str(found.get("branch") or request.branch))
+
+    async def _approvals_tick(self, *, now: Optional[float] = None) -> int:
+        """Turn every protected-push report on the drift ledger into one live card.
+
+        The report is already durable (the guard wrote the inbox); this only reads it, so a
+        beat that misses a card leaves the row for the next one. A card per bound commit, the
+        same commit edits in place, any other commit marks the old card stale (#674).
+        """
+        moment = self.presence_clock() if now is None else float(now)
+        try:
+            self.drift.fold_inbox()
+        except Exception:                          # noqa: BLE001 - the rows are already saved
+            logger.debug("approval cards: the drift inbox did not fold", exc_info=True)
+        posted = 0
+        for row in list(getattr(self.drift, "rows", ())):
+            if getattr(row, "kind", "") not in ("protected_path_unapproved",
+                                                "merge_gate_refused"):
+                continue
+            if getattr(row, "reset", False) or not getattr(row, "data", None):
+                continue
+            if moment - float(getattr(row, "at", 0.0) or 0.0) > 7 * 86400.0:
+                continue                           # too old to still be a live push
+            try:
+                request = await self._approval_request_from(row.data, now=moment)
+                if request is not None and await self._post_approval_card(
+                        request, now=moment, report_at=float(getattr(row, "at", 0.0) or 0.0)):
+                    posted += 1
+            except Exception:                      # noqa: BLE001 - one row, not the beat
+                logger.warning("approval cards: could not post for %r", row.data,
+                               exc_info=True)
+        return posted
+
+    @staticmethod
+    def _same_approval_request(one: approval_mod.Request,
+                               other: approval_mod.Request) -> bool:
+        """Whether two requests are the same PR (or branch), whatever commit they bind."""
+        if str(one.repo).lower() != str(other.repo).lower():
+            return False
+        if one.number and other.number:
+            return int(one.number) == int(other.number)
+        return str(one.branch or "").lower() == str(other.branch or "").lower()
+
+    async def _post_approval_card(self, request: approval_mod.Request, *,
+                                  now: Optional[float] = None,
+                                  report_at: Optional[float] = None
+                                  ) -> Optional[approval_mod.Card]:
+        """Post, or update in place, the one card for the commit *request* binds.
+
+        *report_at* is when the report was written (the drift row's own time). It is what tells
+        a fresh push of the same commit from the beat replaying a report that is already on the
+        ledger: only a report newer than the moment the card went stale revives it (#674 review).
+        """
+        if not isinstance(request, approval_mod.Request) or not request.bound():
+            return None
+        moment = self._clock() if now is None else float(now)
+        reported = (float(report_at) if report_at is not None
+                    else float(request.at or moment))
+        cards = self._approval_cards
+        existing = cards.get(request.key)
+        if existing is not None:
+            if existing.stale:
+                stale_at = float(existing.extra.get("stale_at") or 0.0)
+                if stale_at and reported <= stale_at:
+                    return existing          # a replay, not a new push: the old card stays stale
+                # The same commit is pushed again after being superseded: the object is the
+                # same, so its card becomes live again instead of a second one being posted.
+                existing.stale = False
+                existing.extra.pop("moved_to", None)
+                existing.extra.pop("stale_at", None)
+                await self._refresh_approval_card(existing, request, force=True)
+                self._save_approval_cards()
+                return existing
+            await self._refresh_approval_card(existing, request)
+            return existing
+        for card in list(cards.values()):
+            if card.stale or card.key == request.key:
+                continue
+            if self._same_approval_request(card.request, request):
+                await self._stale_card(card, request.head, now=moment)
+        chat_id, thread_id = self._approval_place()
+        card = approval_mod.Card(request=request, chat_id=chat_id, thread_id=thread_id,
+                                 posted_at=moment)
+        await self._send_approval_card(card)
+        cards[card.key] = card
+        self._save_approval_cards()
+        return card
+
+    async def _refresh_approval_card(self, card: approval_mod.Card,
+                                     request: approval_mod.Request, *,
+                                     force: bool = False) -> None:
+        """Edit a live card when its request gained a PR or a title; nothing when unchanged."""
+        if request == card.request and not force:
+            return
+        card.request = request
+        text = approval_mod.render(request)
+        approved_at = str(card.extra.get("approved_at") or "")
+        if approved_at:
+            text += f"\n\n✅ Approved by the admin at {approved_at}."
+        await self._edit_approval_card(
+            card, text, approval_mod.keyboard(request, stale=card.stale,
+                                              approved=bool(approved_at)))
+        self._save_approval_cards()
+
+    async def _send_approval_card(self, card: approval_mod.Card) -> None:
+        """Post the card and its buttons; a delivery failure falls back to the pasted line."""
+        bot = getattr(self, "bot", None)
+        if bot is None or not card.chat_id:
+            await self._send_approval_fallback(card)
+            return
+        kwargs: Dict[str, Any] = {
+            "chat_id": int(card.chat_id), "text": approval_mod.render(card.request),
+            "reply_markup": self._markup(approval_mod.keyboard(card.request)),
+            "disable_web_page_preview": True}
+        if card.thread_id is not None:
+            kwargs["message_thread_id"] = int(card.thread_id)
+        try:
+            sent = await bot.send_message(**kwargs)
+        except Exception:                          # noqa: BLE001 - degrade, never go silent
+            logger.warning("approval cards: the card for %s could not be sent",
+                           card.request.binding, exc_info=True)
+            await self._send_approval_fallback(card)
+            return
+        message_id = getattr(sent, "message_id", None)
+        if message_id is not None:
+            card.message_id = int(message_id)
+
+    async def _send_approval_fallback(self, card: approval_mod.Card) -> None:
+        """#674 criterion 6: no button means the literal `/approve` line, said out loud."""
+        line = approval_mod.fallback_line(card.request)
+        card.extra["fallback"] = True
+        text = (approval_mod.render(card.request)
+                + "\n\n⚠️ The Approve button could not be delivered. To approve without it, "
+                  "paste:\n" + f"`{line}`")
+        try:
+            # Not ``notice``: an ephemeral notice is swept, and a fallback approval line must
+            # outlive the sweep -- it is the admin's only way to approve from the chat.
+            await self.send(text, chat_id=card.chat_id or None, thread_id=card.thread_id)
+        except Exception:                          # noqa: BLE001 - the report is not a turn
+            logger.warning("approval cards: the fallback line for %s did not go out",
+                           card.request.binding, exc_info=True)
+
+    async def _edit_approval_card(self, card: approval_mod.Card, text: str,
+                                  rows: List[List[Dict[str, Any]]]) -> bool:
+        """Edit a posted card in place; says whether Telegram took it."""
+        bot = getattr(self, "bot", None)
+        if bot is None or not card.message_id or not card.chat_id:
+            return False
+        try:
+            await bot.edit_message_text(chat_id=int(card.chat_id),
+                                        message_id=int(card.message_id), text=text,
+                                        reply_markup=self._markup(rows),
+                                        disable_web_page_preview=True)
+        except Exception:                          # noqa: BLE001 - the card still stands
+            logger.warning("approval cards: could not edit %s", card.message_id,
+                           exc_info=True)
+            return False
+        return True
+
+    async def _stale_card(self, card: approval_mod.Card, moved_to: str, *,
+                          now: Optional[float] = None) -> None:
+        """#674 criterion 3: the old card is marked stale and loses its Approve button."""
+        card.stale = True
+        card.extra["stale_at"] = self._clock() if now is None else float(now)
+        card.extra["moved_to"] = str(moved_to or "")
+        short = str(moved_to or "")[:7]
+        text = (approval_mod.render(card.request)
+                + f"\n\n⚠️ Superseded: the head moved to `{short}`. This card can no longer "
+                  "approve; press the fresh card above.")
+        await self._edit_approval_card(card, text,
+                                       approval_mod.keyboard(card.request, stale=True))
+        self._save_approval_cards()
+
+    async def _revive_approval_card(self, key_pr: str) -> None:
+        """A revoked approval puts a live card's button back, so the same head can be pressed."""
+        from swarmly.telegram import governance as gov
+        changed = False
+        for card in self._approval_cards.values():
+            request = card.request
+            card_key = (gov.pr_key(request.repo, request.number) if request.number
+                        else f"{request.repo.lower()}@{str(request.head).lower()}")
+            if card_key != key_pr:
+                continue
+            if not card.extra.get("approved_at"):
+                continue
+            for field_name in ("approved_at", "approved_by", "approved_head"):
+                card.extra.pop(field_name, None)
+            changed = True
+            if not card.stale:
+                await self._edit_approval_card(
+                    card, approval_mod.render(card.request),
+                    approval_mod.keyboard(card.request))
+        if changed:
+            self._save_approval_cards()
+
+    def _approval_refusal(self, key: str) -> str:
+        """Why this card cannot be pressed, or "" -- the one rule both taps share."""
+        card = self._approval_cards.get(str(key or "").strip())
+        if card is None:
+            return ("That approval card is no longer live. Ask the bot that posted it for a "
+                    "fresh card (the head may have moved).")
+        if card.stale:
+            moved = str(card.extra.get("moved_to") or "")[:7]
+            return (f"head moved to `{moved}`; a fresh card follows — press that one."
+                    if moved else
+                    "The head moved; a fresh card follows — press that one.")
+        if card.extra.get("approved_at"):
+            return f"That commit is already approved (`{card.request.short}`)."
+        return ""
+
+    def _approval_confirm_text(self, decision: Any) -> str:
+        """The second-tap words name the card, so a press is never approved by mistake."""
+        card = self._approval_cards.get(str(getattr(decision, "target", "") or "").strip())
+        if card is None:
+            return str(getattr(decision, "text", "") or "")
+        return (f"Tap again to approve {approval_mod.summary(card.request)}. "
+                f"Or answer `{press_mod.PREFIX}confirm:{decision.code}` within "
+                f"{self.control_policy().confirm_seconds / 60:g} minute(s).")
+
+    async def _approve_card(self, key: str, *, presser: str = "") -> str:
+        """#674 criterion 2: write exactly `/approve`'s entry, for the commit the card binds."""
+        from swarmly.state.records import now_iso
+        from swarmly.telegram import governance as gov
+
+        said = self._approval_refusal(key)
+        if said:
+            raise ControlRefused(said)
+        card = self._approval_cards[str(key).strip()]
+        request = card.request
+        if not request.bound():
+            raise ControlRefused("That card carries no commit to approve; ask for a fresh one.")
+        head = str(request.head).strip().lower()
+        try:
+            presser_id = int(presser or 0)
+        except (TypeError, ValueError):
+            presser_id = 0
+        # A PR-bound card writes the same `owner/repo#N` key `/approve` does. A local-only
+        # commit has no PR number: keying it `#0` made two branches overwrite each other and
+        # made the entry invisible to the gate once the commit became PR N, so it is keyed by
+        # the commit and carries no `number` (the head+repo match still lets the gate read it).
+        if request.number:
+            key_pr = gov.pr_key(request.repo, request.number)
+            number_field: Dict[str, Any] = {"number": int(request.number)}
+        else:
+            key_pr = f"{request.repo.lower()}@{head}"
+            number_field = {}
+        entry: Dict[str, Any] = {
+            "repo": request.repo,
+            **number_field,
+            "head": head,
+            "approved_by": presser_id,
+            "approved_at": now_iso(),
+            "recorded_by": self.config.identity.alias,
+        }
+
+        def do_approve(current: Dict[str, Dict[str, Any]]
+                       ) -> Tuple[bool, Dict[str, Dict[str, Any]]]:
+            existing = current.get(key_pr)
+            if isinstance(existing, dict) and str(existing.get("head") or "").lower() == head:
+                return False, current
+            nxt = dict(current)
+            nxt[key_pr] = entry
+            return True, nxt
+
+        ok = await self._write_approval_change(do_approve)
+        if ok is None:
+            raise ControlRefused(
+                f"State store conflict recording approval for {key_pr}; press the card again.")
+        note = (f"APPROVAL {key_pr} head={head} by={presser or 'unknown'} "
+                f"at={entry['approved_at']} method=card")
+        logger.info("approval: %s", note)
+        try:
+            await self._post_control_note(note)
+        except Exception:                          # noqa: BLE001 - the entry is written
+            logger.warning("approval: the audit line did not go out", exc_info=True)
+        card.extra.update({"approved_at": entry["approved_at"],
+                           "approved_by": entry["approved_by"], "approved_head": head})
+        text = (approval_mod.render(request)
+                + f"\n\n✅ Approved by the admin at {entry['approved_at']}.")
+        await self._edit_approval_card(card, text,
+                                       approval_mod.keyboard(request, approved=True))
+        self._save_approval_cards()
+        return f"✅ Approved {approval_mod.summary(request)}. The merge gate can read it now."
+
+    @staticmethod
+    def _age_seconds(seconds: float) -> str:
+        seconds = max(0.0, float(seconds or 0.0))
+        if seconds < 90:
+            return f"{int(seconds)}s"
+        if seconds < 5400:
+            return f"{int(seconds // 60)}m"
+        if seconds < 2 * 86400:
+            return f"{int(seconds // 3600)}h"
+        return f"{int(seconds // 86400)}d"
+
+    def _iso_age(self, when: Any) -> str:
+        """How long ago an ISO stamp was, or "" when it cannot be read."""
+        import datetime
+        try:
+            moment = datetime.datetime.fromisoformat(
+                str(when).replace("Z", "+00:00")).timestamp()
+        except (TypeError, ValueError):
+            return ""
+        return self._age_seconds(time.time() - moment)
+
+    def _approval_waiting_lines(self, now: float) -> List[str]:
+        """Every card still awaiting a press, with its short head and age (#674 criterion 7)."""
+        lines: List[str] = []
+        waiting = [card for card in self._approval_cards.values()
+                   if not card.extra.get("approved_at")]
+        for card in sorted(waiting, key=lambda item: item.posted_at):
+            request = card.request
+            where = (f"{request.repo}#{request.number}" if request.number
+                     else f"{request.repo} `{request.branch or '?'}`")
+            state = "stale" if card.stale else "live"
+            moved = ""
+            if card.stale and card.extra.get("moved_to"):
+                moved = f", head moved to {str(card.extra['moved_to'])[:7]}"
+            lines.append(f"- {where} head {request.short} ({state} card, "
+                         f"{self._age_seconds(now - card.posted_at)} old{moved})")
+        return lines
+
     async def _handle_approve(self, event: ChannelEvent) -> Optional[str]:
         """``/approve owner/repo#N <head-sha>``, ``/approve list``, ``/approve revoke owner/repo#N``.
 
@@ -15049,15 +15555,22 @@ class AgentChannel:
                 path = self._approvals_path()
                 approvals = gov.load_approvals(path) if path is not None and path.exists() \
                     else dict(self._approvals)
-            if not approvals:
+            waiting = self._approval_waiting_lines(self._clock())
+            if not approvals and not waiting:
                 return "No admin approvals recorded."
-            lines = [f"Admin approvals ({len(approvals)}):"]
+            lines = ([f"Admin approvals ({len(approvals)}):"] if approvals
+                     else ["No admin approvals recorded."])
             for key in sorted(approvals):
                 entry = approvals[key]
-                sha = str(entry.get("head") or "")[:12]
+                sha = str(entry.get("head") or "")[:7]
                 when = str(entry.get("approved_at") or "")
-                suffix = f" ({when})" if when else ""
+                age = self._iso_age(when)
+                suffix = (f" ({when}, {age} ago)" if when and age
+                          else (f" ({when})" if when else ""))
                 lines.append(f"- {key} head {sha}{suffix}")
+            if waiting:
+                lines.append(f"Cards waiting ({len(waiting)}):")
+                lines.extend(waiting)
             return "\n".join(lines)
 
         if not self._is_admin_event(event):
@@ -15084,6 +15597,11 @@ class AgentChannel:
                 return True, nxt
 
             existed = await self._write_approval_change(do_revoke)
+            if existed:
+                # The card that recorded this approval must not keep saying "approved": the
+                # admin revoked it, so its button is live again (a stale card stays stale --
+                # its head still moved and still needs a fresh card).
+                await self._revive_approval_card(key)
             if not speaks:
                 return ""
             if existed is None:

@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import re
 import subprocess
-from typing import Any, Callable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 try:
     from . import governance as gov
@@ -108,11 +108,11 @@ def _unapproved_protected(
         return None
     seen = set() if seen is None else seen
     if commit in seen:
-        return (hit, commit[:7])
+        return (hit, commit)
     seen.add(commit)
     parents = git("rev-list", "--parents", "-n", "1", commit).split()
     if len(parents) < 3:
-        return (hit, commit[:7])
+        return (hit, commit)
     first_parent, merged_heads = parents[1], parents[2:]
     for head in merged_heads:
         if gov.has_approval(approvals, head):
@@ -123,7 +123,7 @@ def _unapproved_protected(
         own = gov.matching_protected_paths(
             _changed_files(git, head, fork) if fork else hit, protected_paths)
         if own:
-            return (own, head[:7])
+            return (own, head)
     merge_edits = gov.matching_protected_paths(
         [
             line.strip()
@@ -135,7 +135,7 @@ def _unapproved_protected(
         protected_paths,
     )
     if merge_edits:
-        return (merge_edits, commit[:7])
+        return (merge_edits, commit)
     if base and first_parent.lower() != base.lower():
         earlier_hit = gov.matching_protected_paths(
             _changed_files(git, first_parent, base), protected_paths
@@ -155,6 +155,7 @@ def check(
     *,
     approvals: Any = None,
     protected_paths: Optional[Sequence[str]] = None,
+    data: Optional[Dict[str, Any]] = None,
 ) -> Optional[Tuple[str, str]]:
     """``(drift kind, why)`` for the first rule these pre-push lines break, or None.
 
@@ -204,10 +205,18 @@ def check(
                     shown = ", ".join(bad_files[:5]) + (
                         f" (+{len(bad_files) - 5} more)" if len(bad_files) > 5 else ""
                     )
+                    if isinstance(data, dict):
+                        # #674: the transport turns this into an approval card. The head is
+                        # the exact commit whose protected changes the guard refused -- a
+                        # merged PR's head, not the push tip -- so the approval binds what
+                        # the review saw and what `/approve` would name.
+                        data.update({"branch": branch, "head": head_hint,
+                                     "files": list(bad_files)})
                     return (
                         "protected_path_unapproved",
                         f"the push to {branch} changes protected file(s) ({shown}) without "
-                        f"an admin approval for {head_hint}; ask the admin for `/approve`",
+                        f"an admin approval for {head_hint[:7]}; an approval card is waiting "
+                        f"above (or ask the admin for `/approve`)",
                     )
     return None
 

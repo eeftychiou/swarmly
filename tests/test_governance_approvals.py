@@ -483,7 +483,7 @@ class TestMergeGateProtectedPaths(unittest.TestCase):
         self.assertEqual(
             missing,
             [
-                f"admin approval for {HEAD[:7]} "
+                f"admin approval for {HEAD[:7]}: an approval card is waiting above "
                 "(PR changes protected files: swarmly/telegram/roles/coordinator.md, AGENTS.md)"
             ],
         )

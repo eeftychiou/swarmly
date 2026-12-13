@@ -77,6 +77,12 @@ class DriftLedgerTests(unittest.TestCase):
         self.assertEqual(self.ledger.decide().score, 3)
         self.assertFalse(self.ledger.inbox.exists())
 
+    def test_a_report_carries_its_structured_detail(self):
+        dr.append_inbox(str(self.ledger.path), "protected_path_unapproved", "push refused",
+                        data={"repo": "o/r", "branch": "b", "head": "abc1234"})
+        (row,) = self.ledger.fold_inbox()
+        self.assertEqual(row.data, {"repo": "o/r", "branch": "b", "head": "abc1234"})
+
 
 class MergeGateTests(unittest.TestCase):
 

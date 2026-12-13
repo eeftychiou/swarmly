@@ -29,7 +29,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 #: Branches only the coordinator updates directly (others push a branch and open a PR).
 PROTECTED = ("main", "master")
@@ -269,6 +269,7 @@ def _pre_push(args: Sequence[str]) -> int:
         # The rulebook's push rules (admin, 24 Oct): no secrets, no force over another
         # agent's branch, and a coordinator pushes merges only.
         sys.path.insert(0, str(Path(__file__).resolve().parent))
+        report: Dict[str, Any] = {}
         try:
             from governance import load_approvals, parse_protected_paths_env
             from push_checks import check as push_check, default_git
@@ -277,13 +278,17 @@ def _pre_push(args: Sequence[str]) -> int:
             found = push_check(lines, os.environ.get("SWARMLY_ROLE", ""),
                                os.environ.get("GIT_AUTHOR_NAME", ""),
                                default_git(os.environ.get("SWARMLY_REAL_GIT") or "git"),
-                               approvals=approvals, protected_paths=protected)
+                               approvals=approvals, protected_paths=protected,
+                               data=report)
         except Exception:                              # noqa: BLE001 - a partial install
             found = None                               # must not block every push
             print("swarmly guard: the push checks could not run", file=sys.stderr)
         if found:
             kind, why = found
-            _drift(os.environ.get("SWARMLY_DRIFT_FILE", ""), kind, why)
+            _drift(os.environ.get("SWARMLY_DRIFT_FILE", ""), kind, why,
+                   data=_report_data(
+                       kind, report, args[1] if len(args) > 1 else "",
+                       os.environ.get("SWARMLY_REAL_GIT") or "git"))
     if why:
         print(f"swarmly guard: refused the push: {why}.", file=sys.stderr)
         return REFUSED
@@ -295,14 +300,54 @@ def _pre_push(args: Sequence[str]) -> int:
                           text=True).returncode
 
 
-def _drift(ledger: str, kind: str, evidence: str) -> None:
+def _repo_slug(url: str) -> str:
+    """``owner/name`` from a GitHub remote, or "" -- the card's PR identity needs a repo."""
+    found = re.search(r"github\.com[:/]+([^/]+/[^/\s]+?)(?:\.git)?/?$", str(url or ""))
+    return found.group(1) if found else ""
+
+
+def _report_data(kind: str, report: Mapping[str, Any], url: str,
+                 git: str) -> Dict[str, Any]:
+    """The structured detail a report carries: a protected push or merge (#674), else {}.
+
+    ``push_checks`` fills branch, head and files; this adds what only the wrapper knows: the
+    repository the remote names, the commit subject, and the bot whose push was refused. The
+    transport needs all of it to write a card in prose and bind the exact commit.
+    """
+    if kind not in ("protected_path_unapproved", "merge_gate_refused") or not report:
+        return {}
+    data = dict(report)
+    repo = _repo_slug(url)
+    if repo:
+        data.setdefault("repo", repo)
+    head = str(data.get("head") or "")
+    if head:
+        subject = _git_line(git, "log", "-1", "--format=%s", head)
+        if subject:
+            data.setdefault("subject", subject)
+    asked = os.environ.get(ALIAS_ENV, "").strip()
+    if asked:
+        data.setdefault("asked_by", asked)
+    return data
+
+
+def _git_line(git: str, *args: str) -> str:
+    try:
+        done = subprocess.run([git, *args], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return done.stdout.strip()[:200]
+
+
+def _drift(ledger: str, kind: str, evidence: str,
+           data: Optional[Dict[str, Any]] = None) -> None:
     """One violation into the transport's drift ledger (drift.py), from this process."""
     if not ledger:
         return
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     try:
         from drift import append_inbox
-        append_inbox(ledger, kind, evidence)
+        append_inbox(ledger, kind, evidence, data=data)
     except Exception:                                  # noqa: BLE001 - never block on it
         pass
 
@@ -332,10 +377,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             merge_gate = None                          # must not break every gh call
             print("swarmly guard: the merge gate could not load", file=sys.stderr)
         if merge_gate is not None:
-            why = merge_gate.check(real, args, dict(os.environ))
+            report: Dict[str, Any] = {}
+            why = merge_gate.check(real, args, dict(os.environ), report=report)
             ledger = os.environ.get("SWARMLY_DRIFT_FILE", "")
             if why:
-                _drift(ledger, "merge_gate_refused", f"gh {' '.join(args)}: {why}")
+                _drift(ledger, "merge_gate_refused", f"gh {' '.join(args)}: {why}",
+                       data=_report_data(
+                           "merge_gate_refused", report, "",
+                           os.environ.get("SWARMLY_REAL_GIT") or "git"))
             elif merge_gate.bypassed(args, os.environ):
                 _drift(ledger, "merge_gate_bypassed", f"gh {' '.join(args)}")
     if why:
