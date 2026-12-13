@@ -88,17 +88,32 @@ _QA_PASS_PENDING = re.compile(
     r"\b(?:pending|awaiting|once|when|after|will\s+follow|to\s+follow|not\s+yet)\b)")
 
 
-def qa_passes(body: str) -> bool:
-    """Whether *body* carries the gate's QA statement (#667, #659).
+def qa_statement(body: str) -> Optional[str]:
+    """The latest QA statement in *body*: ``"pass"``, ``"fail"``, ``"withheld"`` or None.
 
-    Only a ``QA: pass`` line counts, optionally naming the head and nothing else on the line.
-    The old pattern read any mention of the words, so a pending "Awaiting CI before QA pass"
-    opened the gate with no QA at all.
+    Within one comment the **latest** statement decides (#667): a pass line followed by
+    "Awaiting CI before QA pass" is withdrawn, and a pass after a fail or a pending line wins.
+    Withheld means a negation, a postponed "was not given", or a still-pending statement
+    (#659). None means the body says nothing about QA, so an earlier comment's word stands.
     """
-    for match in _QA_PASS_LINE.finditer(body or ""):
+    text = body or ""
+    found: List[Tuple[int, str]] = []
+    for match in _QA_FAIL.finditer(text):
+        found.append((match.start(), "fail"))
+    for match in _QA_PASS_LINE.finditer(text):
         if _QA_PASS_TAIL.match(match.group("tail")):
-            return True
-    return False
+            found.append((match.start(), "pass"))
+    for pattern in (_QA_PASS_NEGATED, _QA_PASS_POSTPONED, _QA_PASS_PENDING):
+        for match in pattern.finditer(text):
+            found.append((match.start(), "withheld"))
+    if not found:
+        return None
+    return max(found, key=lambda item: item[0])[1]
+
+
+def qa_passes(body: str) -> bool:
+    """Whether *body*'s latest QA statement is a pass (#667, #659)."""
+    return qa_statement(body) == "pass"
 
 _DONE_OK = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 
@@ -513,12 +528,12 @@ def evaluate(
             review = "fix-first"
         elif _REVIEW_MERGE.search(body):
             review = "merge"
-        if _QA_FAIL.search(body):
+        said = qa_statement(body)
+        if said == "fail":
             qa = "fail"
-        elif qa_passes(body):
+        elif said == "pass":
             qa = "pass"
-        elif _QA_PASS_NEGATED.search(body) or _QA_PASS_POSTPONED.search(body) \
-                or _QA_PASS_PENDING.search(body):
+        elif said == "withheld":
             # A later withheld or still-pending pass withdraws an earlier one: "latest
             # verdict wins" has to mean the latest *QA statement*, not only the latest one
             # that says pass (#659, #667).

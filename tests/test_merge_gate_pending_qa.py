@@ -48,6 +48,17 @@ class PendingQAIsNotAPass(unittest.TestCase):
                                    comment("Awaiting CI before QA pass.")))
         self.assertIn("a QA pass", missing)
 
+    def test_a_pending_statement_after_a_pass_in_the_same_comment_withdraws_it(self):
+        """Review of #671: one comment's last QA statement decides, not its first pass line."""
+        body = comment("QA: pass at 850bcdf.\nAwaiting CI before QA pass.")
+        self.assertIn("a QA pass", mg.evaluate(view(body)))
+
+    def test_a_pass_after_a_pending_or_failed_statement_in_one_comment_wins(self):
+        for wording in ("Awaiting CI before QA pass.\nQA: pass at 850bcdf.",
+                        "QA: fail.\nQA: pass at 850bcdf."):
+            with self.subTest(wording=wording):
+                self.assertEqual(mg.evaluate(view(comment(wording))), [])
+
 
 class TheGatesOwnLine(unittest.TestCase):
     """Positive controls: the canonical line still opens the gate."""
