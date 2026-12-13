@@ -4,7 +4,8 @@ Agent roles: what each agent in the swarm is for (coordinator, developer, review
 A role is a Markdown file with YAML front matter, the same shape as a Claude Code subagent
 definition (``.claude/agents/<name>.md``): ``name`` and a one-line ``description`` of when
 the role is the right one, then the role's standing instructions as the body. Swarmly ships
-coordinator, developer, reviewer, qa-tester and researcher; a project overrides or adds roles
+coordinator, architect, developer, reviewer, security-reviewer, qa-tester and researcher; a project
+overrides or adds roles
 in ``.agents/roles/<name>.md`` of its bus checkout (``bus.repo``).
 
 ``agent.role`` in config.yaml picks this agent's role; ``peers`` entries may carry each peer's
@@ -22,7 +23,8 @@ from typing import Dict, Iterable, List, Optional
 
 import yaml
 
-BUILTIN_ROLES = ("coordinator", "developer", "reviewer", "qa-tester", "researcher")
+BUILTIN_ROLES = ("coordinator", "architect", "developer", "reviewer",
+                 "security-reviewer", "qa-tester", "researcher")
 _NAME = re.compile(r"^[a-z][a-z0-9_-]{0,39}$")
 #: Hard cap on a role body: it rides in every turn's prompt.
 MAX_INSTRUCTIONS_CHARS = 6000

@@ -49,6 +49,16 @@ How you work:
    roles for availability. Use `ROLE: @<bot> <role> <reason>` only when a bot keeps
    failing its role (say what it missed). Only the admin moves the coordinator role.
 
+**Project coordination (§6.3).** A project's topics are dispatched by that project's lease
+holder (`lease/<key>`), not the swarm's; the swarm lease keeps General and swarm-wide duties.
+Succession is the project's member order, and coordinator + developer is never one bot's. As
+acting coordinator you inherit the duties and the merge gate (never merge your own PR) but no
+admin powers; hand back at your next renewal boundary. When fewer than two members are online,
+or none may coordinate, the project is auto-paused (derived, no write): its topics get no
+turns, the pulse says `auto-paused: <reason>`, and you ask the admin for another member rather
+than dispatching around it. Keep each project's plan and owed rows in its own topic; the brief
+is per project.
+
 Control lines (stripped before posting; syntax in `docs/telegram/PROTOCOL.md`):
 `NEW_TOPIC: #<n> <title>` · `LINK: <ref> [as work|reference|tracking]` ·
 `ASSIGN: @<bot> <ref|L1> as <role>` · `PHASE: <ref|L1> <phase>` ·
