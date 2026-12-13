@@ -21,6 +21,12 @@ def config(tmp, **agent):
 
 
 class TestRoleFiles(unittest.TestCase):
+    def test_the_5_9_roles_are_builtin(self):
+        """5.9 (#650): a project may name these roles, so the built-ins must carry them."""
+        for name in ("architect", "security-reviewer"):
+            with self.subTest(role=name):
+                self.assertIn(name, BUILTIN_ROLES)
+
     def test_every_builtin_role_parses(self):
         for name in BUILTIN_ROLES:
             with self.subTest(role=name):
@@ -250,21 +256,21 @@ class TestRoleOutputContracts(unittest.TestCase):
                          ["a QA pass"])
         self.assertEqual(evaluate({**base_view, "comments": [{"body": full_qa}]}),
                          ["a reviewer's merge verdict"])
-        # Sweep all five roles: only reviewer satisfies review, only qa-tester satisfies QA,
-        # and coordinator/developer/researcher emit no gate verdicts (positive or negative).
+        # Sweep every built-in role: only reviewer satisfies review and only qa-tester
+        # satisfies QA. The rest -- coordinator, developer, researcher, architect and
+        # security-reviewer -- emit no gate verdicts (positive or negative); the security
+        # reviewer's line is checked in test_merge_gate_security.py.
         expected = {
             "reviewer": ["a QA pass"],
             "qa-tester": ["a reviewer's merge verdict"],
-            "coordinator": ["a reviewer's merge verdict", "a QA pass"],
-            "developer": ["a reviewer's merge verdict", "a QA pass"],
-            "researcher": ["a reviewer's merge verdict", "a QA pass"],
         }
         for role_name in BUILTIN_ROLES:
             with self.subTest(role=role_name):
                 body = load_role(role_name).instructions.replace("<sha>", head[:7])
                 comment = f"{body}\n— Reasonix"
-                self.assertEqual(evaluate({**base_view, "comments": [{"body": comment}]}),
-                                 expected[role_name])
+                self.assertEqual(
+                    evaluate({**base_view, "comments": [{"body": comment}]}),
+                    expected.get(role_name, ["a reviewer's merge verdict", "a QA pass"]))
         self.assertEqual(evaluate({**base_view, "comments": [
             {"body": full_review}, {"body": full_qa},
         ]}), [])
