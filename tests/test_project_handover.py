@@ -220,6 +220,9 @@ class HandoverPostTests(HandoverCase):
         channel.send = Sent()
         self.lapse()
         self.claim(channel)                       # the post went to OTHER
+        # 5.8 (§6.2): one bot online auto-pauses the project, so the second member is up now;
+        # the hand-over prompt is what this test reads.
+        channel._presence.note(Pulse(alias="Codex", at=self.server()))
         recorder = TurnRecorder()
         channel._adapter_for = lambda chat_id, thread_id: recorder
 
@@ -252,6 +255,8 @@ class HandoverTurnTests(HandoverCase):
         channel.send = Sent()
         self.lapse()
         self.claim(channel)
+        # 5.8 (§6.2): one bot online auto-pauses the project, so the second member is up now.
+        channel._presence.note(Pulse(alias="Codex", at=self.server()))
         recorder = TurnRecorder()
         channel._adapter_for = lambda chat_id, thread_id: recorder
 

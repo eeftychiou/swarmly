@@ -5561,7 +5561,27 @@ class AgentChannel:
                 text += "\nDesk: up"
             else:
                 text += f"\nDesk: down since {int((desk['silent_for'] or 0.0) // 60)}m"
+        note = self.project_coverage_note(now=moment)
+        if note:
+            text += f"\n{note}"
         return text
+
+    def project_coverage_note(self, *, now: Optional[float] = None) -> str:
+        """The pulse's §6.2 lines: auto-paused projects, and the roles this bot acts in.
+
+        Derived from the same coverage the turn brief uses, so the card the admin reads and
+        the roles a turn carries never disagree.
+        """
+        lines: List[str] = []
+        mine = str(self.config.identity.alias or "").strip().lstrip("@").lower()
+        for key in self.effective_projects():
+            plan = self.project_coverage(key, now=now)
+            if plan.paused:
+                lines.append(f"Auto-paused: {key} — {plan.paused}")
+            for alias, acting in plan.acting.items():
+                if acting and str(alias).strip().lstrip("@").lower() == mine:
+                    lines.append(f"Acting: {key} — {', '.join(acting)}")
+        return "\n".join(lines)
 
     def control_markup(self) -> List[List[Dict[str, Any]]]:
         """The pinned card's keyboard: the dashboard button first when a Mini App is set.
@@ -8518,25 +8538,40 @@ class AgentChannel:
             logger.warning("lease: could not read presence for %s", alias, exc_info=True)
             return False
 
+    def project_coverage(self, key: str, *, now: Optional[float] = None) -> Any:
+        """Who holds which role in *key*, own and lent, and why it is paused (§6.2).
+
+        Derived on every read from the members record and live presence: no store write, so a
+        returned member clears an auto-pause on the next beat. Empty outside a store-lease
+        swarm (one coordinator for every project, §6.3) and for a project with no members.
+        """
+        empty = role_rules.Coverage({}, {}, "")
+        if not self.store_lease_on():
+            return empty
+        project = self.effective_projects().get(str(key or "").strip())
+        if project is None or not getattr(project, "enabled", True):
+            return empty
+        members = project_members(project, getattr(project, "members", None))
+        if not members:
+            return empty
+        moment = self._lease_clock() if now is None else float(now)
+        up = [alias for alias in members if self._project_member_up(alias, now=moment)]
+        security = bool(getattr(getattr(self.config, "security", None), "review_paths", None))
+        return role_rules.coverage(members, up,
+                                   needed=role_rules.needed_roles(security=security))
+
+    def project_auto_pause_reason(self, key: str, *, now: Optional[float] = None) -> str:
+        """Why *key* is auto-paused right now (§6.2), or "" when it is not."""
+        return self.project_coverage(key, now=now).paused
+
     def project_auto_paused(self, key: str, *, now: Optional[float] = None) -> bool:
-        """Whether the project is paused because no member can coordinate (#643, §6.3).
+        """Whether the project is paused because nobody could check its work (§6.2).
 
         Derived, never written: the record's state is untouched, and a returned member
         unpauses the project on the next beat with no write. A project with no members has
         no project lease and is never auto-paused this way.
         """
-        if not self.store_lease_on():
-            return False
-        project = self.effective_projects().get(str(key or "").strip())
-        if project is None or not getattr(project, "enabled", True):
-            return False
-        if not project_members(project, getattr(project, "members", None)):
-            return False
-        moment = self._lease_clock() if now is None else float(now)
-        return not any(
-            self._project_member_up(name, now=moment)
-            and self._project_may_coordinate(project, name)
-            for name in self._project_member_order(project))
+        return bool(self.project_auto_pause_reason(key, now=now))
 
     def _project_renewal_due(self, lease: Any, state: Any, moment: float,
                              renew_seconds: float) -> bool:
@@ -12557,6 +12592,27 @@ class AgentChannel:
                     )
             self.stats.ignored += 1
             return None
+
+        # §6.2: an auto-paused project is not routed to anyone -- derived from presence, never
+        # stored, so the next beat with enough bots up routes again. Commands above still run.
+        project = self.router.project_for(event.chat_id, event.thread_id)
+        if project is not None:
+            reason = self.project_auto_pause_reason(project.key)
+            if reason:
+                # §6.2 "the admin told": one transport line per topic, like the paused project
+                # just above -- otherwise a human in the topic sees the ACK and then silence.
+                told_key = (int(event.chat_id), event.thread_id, f"auto:{project.key}")
+                if told_key not in self._disabled_project_told:
+                    self._disabled_project_told.add(told_key)
+                    await self.send(
+                        f"⚠️ project {project.key} is auto-paused: {reason}",
+                        reply_to_message_id=event.message_id,
+                        chat_id=event.chat_id,
+                        thread_id=event.thread_id,
+                        notice=True,
+                    )
+                self.stats.ignored += 1
+                return None
 
         # Topic registry, phase 4: with limits.general_turns "never", no model turn runs in
         # General or Swarm pulse (an own brief is moved to a work topic, a person's work gets
@@ -18105,7 +18161,10 @@ class AgentChannel:
             roles = (spec or {}).get("roles") if isinstance(spec, dict) else None
             if isinstance(roles, str):
                 roles = [roles]
-            return [str(role).strip() for role in roles or [] if str(role).strip()]
+            own = [str(role).strip() for role in roles or [] if str(role).strip()]
+            # §6.2: an uncovered role is lent to this bot, and its brief gains it too.
+            lent = self.project_coverage(project.key).acting.get(alias) or []
+            return own + [role for role in lent if role not in own]
         return []
 
     def _role_brief(self, chat_id: Optional[int] = None,
