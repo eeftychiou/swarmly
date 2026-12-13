@@ -12,6 +12,7 @@ import asyncio
 import unittest
 
 from swarmly.state import keys as K
+from swarmly.state.log import PROJECT_LEASE_TTL_MAX, Entry
 from swarmly.state.telegram_store import TelegramStore
 from swarmly.telegram.lease import LeaseError
 from tests.test_state_store import Clock, FakeGroup, FakeIO, OffsetClock
@@ -41,6 +42,38 @@ class ProjectLeaseTests(unittest.TestCase):
         from swarmly.telegram.store_lease import ProjectLease
         return ProjectLease(store, self.loop, project=PROJECT, members=list(members),
                             ttl_seconds=ttl)
+
+    def test_a_configured_ttl_above_the_cap_is_clamped_before_the_store(self):
+        """takeover_minutes has no upper bound; a 180-minute lease must still claim (#682)."""
+        hermes = self.store_for("Hermes")
+        mine = self.lease_for(hermes, ttl=10800)            # 3 hours
+        claim = mine.claim("Hermes")
+        self.assertEqual(claim.term, 1)
+        self.assertTrue(mine.state().holds("Hermes", self.server()))
+        stored = hermes.log.entries[K.lease(PROJECT)].value
+        self.assertEqual(float(stored["ttl"]), PROJECT_LEASE_TTL_MAX)
+
+    def test_the_client_reader_clamps_a_legacy_over_cap_ttl(self):
+        """A record written before the cap must read as expired in both the fold and here."""
+        hermes = self.store_for("Hermes")
+        now = self.server()
+        hermes.log.entries[K.lease(PROJECT)] = Entry(
+            value={"holder": "Hermes", "term": 1, "ttl": 10800, "project": PROJECT},
+            version=1, term=1, writer="hermes", pos=1, at=now)
+        mine = self.lease_for(hermes)
+        state = mine.state()
+        self.assertAlmostEqual(state.expires_at - now, PROJECT_LEASE_TTL_MAX, delta=2)
+        self.assertTrue(state.live(now))
+        self.assertFalse(state.live(now + PROJECT_LEASE_TTL_MAX + 1))
+
+    def test_the_store_refuses_a_direct_huge_ttl_write(self):
+        """Bypassing the client does not bypass the fold's cap (#682)."""
+        hermes = self.store_for("Hermes")
+        result = self.loop.run_until_complete(hermes.write(
+            K.lease(PROJECT), {"holder": "Hermes", "term": 1, "ttl": 10 ** 12,
+                               "project": PROJECT}))
+        self.assertFalse(result.applied)
+        self.assertIn("ttl", result.reason)
 
     def test_a_member_claims_renews_and_a_lapsed_lease_moves(self):
         hermes, codex = self.store_for("Hermes"), self.store_for("Codex")
