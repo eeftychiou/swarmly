@@ -1801,6 +1801,16 @@ class AgentChannel:
         if not self._may_start_turns(event):
             return False, "not a member of the swarm (limits.strangers: ignore)"
 
+        # §6.4: a non-member never runs in a project's topic, whatever routing path is taken
+        # (mention, ASSIGN, reply or the registry). `decide()` checks it too, but
+        # `route_facts()` is None while the project lease has no live holder -- before the
+        # first claim, between a yield and its reclaim, and while auto-paused -- so the
+        # mention rules must not carry a non-member through that window (#668).
+        nonmember = self._nonmember_project(event)
+        if nonmember:
+            event.nonmember = nonmember
+            return False, f"not a member of project {nonmember}"
+
         # A peer transport delivers an alias-addressed message by appending its peer's handle;
         # that trailer must not pick the recipient (issue #28).
         text = self._routing_text(event.text) if event.author_is_bot else (event.text or "")
