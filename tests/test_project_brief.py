@@ -159,7 +159,9 @@ class AcceptanceTests(BriefCase):
 
     def test_the_turn_carries_the_brief_through_the_production_entry_point(self):
         """handle_event is how a Telegram update arrives: the brief must ride that turn."""
-        channel, store = self.channel()
+        # 5.8 (§6.2): a project with one member online is auto-paused before any turn, so the
+        # fixture keeps a second member up; the brief is still the only thing under test.
+        channel, store = self.channel(up=("Hermes", "Codex"))
         self.swarm_lease(store)
         self.project_lease(channel)
         self.topic(store, [tracking(), work()])
@@ -183,7 +185,8 @@ class AcceptanceTests(BriefCase):
 
     def test_a_replacement_session_still_gets_the_brief(self):
         """Fix-first #665: a lost session answers from fresh_text, which dropped the brief."""
-        channel, store = self.channel()
+        # 5.8 (§6.2): keep a second member up, or the auto-pause drops the turn itself.
+        channel, store = self.channel(up=("Hermes", "Codex"))
         self.swarm_lease(store)
         self.project_lease(channel)
         self.topic(store, [tracking(), work()])
