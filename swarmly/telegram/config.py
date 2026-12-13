@@ -1384,7 +1384,7 @@ class SecuritySettings:
 
 @dataclass
 class GovernanceSettings:
-    """Paths requiring explicit admin ``/approve`` on a PR or push to main/master.
+    """Paths requiring admin approval (a card's button, or ``/approve``) on a PR or push to main/master.
 
     Config-only (AGENTS.md §6): bots cannot widen or clear it from a chat.
     """

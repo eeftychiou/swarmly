@@ -36,7 +36,8 @@ RULES: Dict[str, Tuple[int, str]] = {
     "coordinator_code_push": (2, "The coordinator does not write product code: it merges, a "
                                  "developer writes the change."),
     "protected_path_unapproved": (3, "Changes to protected governance paths on main/master "
-                                     "require explicit admin /approve for that head."),
+                                     "require an admin approval for that head (approval card; "
+                                     "/approve as fallback)."),
     "duplicate_reply": (1, "Do not repeat a reply you already posted; answer only what is new, "
                            "or NO_REPLY."),
     "deploy_instruction": (2, "The admin deploys: never tell a peer to install, upgrade, pull "

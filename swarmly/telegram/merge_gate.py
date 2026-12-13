@@ -552,7 +552,8 @@ def evaluate(
             head_short = head[:7] if head else "unknown"
             shown = ", ".join(hit[:5]) + (f" (+{len(hit) - 5} more)" if len(hit) > 5 else "")
             missing.append(
-                f"admin approval for {head_short} (PR changes protected files: {shown})"
+                f"admin approval for {head_short}: an approval card is waiting above "
+                f"(PR changes protected files: {shown})"
             )
     if missing and unsigned:
         missing.append("(an unsigned verdict on this head was not counted: sign it `— <alias>`)")
@@ -648,7 +649,5 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
     if not missing:
         return None
     head = str(view.get("headRefOid") or "")[:7]
-    pointer = (" Press the approval card in the topic, or ask the admin for `/approve`."
-               if any(str(item).startswith("admin approval for") for item in missing) else "")
     return (f"the merge gate is not met on head {head}: missing " + "; ".join(missing)
-            + ". A verdict counts only in a comment that names this head." + pointer)
+            + ". A verdict counts only in a comment that names this head.")
