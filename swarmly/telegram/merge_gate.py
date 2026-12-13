@@ -62,22 +62,41 @@ _QA_PASS_NEGATED = re.compile(
 
 #: #659 review: the negation can *follow* the phrase too -- "QA pass was not given", "QA pass
 #: is never recorded". Only a negated auxiliary ("was not", "is never", "didn't", "hasn't")
-#: counts, and a comma, stop or newline in between breaks the link, so "QA pass with no
-#: blockers" and "QA pass, not sure about the rest" are still passes.
+#: counts, and a comma, stop or newline in between breaks the link.
 _QA_PASS_POSTPONED = re.compile(
     r"(?i)\bQA\b\W{0,6}(?:\*\*)?\s*pass(?:es|ed)?\b"
     r"(?:[ \t*_`]+\w+){0,4}?[ \t*_`]+"
     r"(?:(?:was|were|is|are|has|have|had|did|does|do|been|be)\b[ \t*_`]+)?"
     r"(?:not|never|hasn't|haven't|hadn't|isn't|wasn't|weren't|aren't|didn't|doesn't|don't)\b")
 
+#: #667: a pass is the gate's own *line*, not a mention. ``QA: pass`` (a bullet marker and
+#: bold allowed), optionally naming the head -- ``QA: pass at 850bcdf`` -- and nothing else
+#: on that line. "QA: pass pending CI" and every "awaiting a QA pass" phrasing is not a pass.
+_QA_PASS_LINE = re.compile(
+    r"(?im)^[ \t]*(?:[>*+-][ \t]*)?(?:\*\*)?[ \t]*QA[ \t]*:[ \t]*(?:\*\*)?[ \t]*"
+    r"pass(?:es|ed)?\b(?P<tail>[^\n]*)")
+_QA_PASS_TAIL = re.compile(
+    r"(?i)^[ \t*_]*(?:[.!;,)\]]*[ \t]*)?(?:at[ \t]+|on[ \t]+|head[ \t]+)?"
+    r"(?:[0-9a-f]{7,40})?[ \t*_`.:,;!)\]—-]*$")
+
+#: #667: a statement that the pass is still to come. It never opens the gate, and when it is
+#: the latest QA statement it withdraws an earlier pass, exactly as a negation does (#659).
+_QA_PASS_PENDING = re.compile(
+    r"(?i)(?:\b(?:awaiting|waiting(?:\s+(?:on|for))?|requesting|requested|pending)\b"
+    r"[^.\n]{0,40}?\bQA\b\W{0,6}(?:pass|review)\b)"
+    r"|(?:\bQA\b\W{0,6}(?:pass|review)\b[^.\n]{0,40}?"
+    r"\b(?:pending|awaiting|once|when|after|will\s+follow|to\s+follow|not\s+yet)\b)")
+
 
 def qa_passes(body: str) -> bool:
-    """Whether *body* says QA passed, ignoring a negated mention of a pass (#659)."""
-    text = body or ""
-    negated = [match.span() for match in _QA_PASS_NEGATED.finditer(text)]
-    negated += [match.span() for match in _QA_PASS_POSTPONED.finditer(text)]
-    for match in _QA_PASS.finditer(text):
-        if not any(start <= match.start() < end for start, end in negated):
+    """Whether *body* carries the gate's QA statement (#667, #659).
+
+    Only a ``QA: pass`` line counts, optionally naming the head and nothing else on the line.
+    The old pattern read any mention of the words, so a pending "Awaiting CI before QA pass"
+    opened the gate with no QA at all.
+    """
+    for match in _QA_PASS_LINE.finditer(body or ""):
+        if _QA_PASS_TAIL.match(match.group("tail")):
             return True
     return False
 
@@ -498,9 +517,11 @@ def evaluate(
             qa = "fail"
         elif qa_passes(body):
             qa = "pass"
-        elif _QA_PASS_NEGATED.search(body) or _QA_PASS_POSTPONED.search(body):
-            # A later withheld pass withdraws an earlier one: "latest verdict wins" has to
-            # mean the latest *QA statement*, not only the latest one that says pass (#659).
+        elif _QA_PASS_NEGATED.search(body) or _QA_PASS_POSTPONED.search(body) \
+                or _QA_PASS_PENDING.search(body):
+            # A later withheld or still-pending pass withdraws an earlier one: "latest
+            # verdict wins" has to mean the latest *QA statement*, not only the latest one
+            # that says pass (#659, #667).
             qa = None
     if review != "merge":
         missing.append("a reviewer's merge verdict" + (" (the latest says fix-first)"

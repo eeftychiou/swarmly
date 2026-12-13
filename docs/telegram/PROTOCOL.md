@@ -850,8 +850,9 @@ cross-role rules so every turn's prompt stays compact:
   only the PR and merge commit.
 - **Signed PR comment verdicts (#228):** because bots share one GitHub account, formal GitHub
   reviews (Approve / Request changes) are unavailable (`403`) and ignored by `merge_gate.py`.
-  Reviewer (`Verdict: merge` or `Verdict: fix-first`) and QA (`QA: pass` or `QA: fail`) post
-  PR **comments** naming the 7+ character head SHA with `— <alias>` alone on the last line.
+  Reviewer (`Verdict: merge` or `Verdict: fix-first`) and QA (`QA: pass` or `QA: fail`, on a
+  line of its own — the gate reads that line, #667) post PR **comments** naming the 7+
+  character head SHA with `— <alias>` alone on the last line.
   Neither role writes the other's verdict word except a **transport-declared** QA stand-in (never the PR
   author), which still executes real acceptance checks and records the commands and head SHA.
 - **Acceptance-test-first:** for behaviour changes, the developer runs the new acceptance test

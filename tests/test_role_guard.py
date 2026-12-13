@@ -216,12 +216,12 @@ class TestTheMergeGateThroughTheGuard(unittest.TestCase):
         self.assertNotIn("merged", done.stdout)
 
     def test_the_developers_own_verdict_is_refused(self):
-        done = self.merge("8", comments=["0636b79 Verdict: merge. QA: pass.\n— Codex"])
+        done = self.merge("8", comments=["0636b79 Verdict: merge.\nQA: pass at 0636b79.\n— Codex"])
         self.assertEqual(done.returncode, REFUSED)
         self.assertIn("own authors", done.stderr)
 
     def test_a_signed_reviewer_verdict_merges(self):
-        done = self.merge("8", comments=["0636b79 Verdict: merge. QA: pass.\n— Reasonix"])
+        done = self.merge("8", comments=["0636b79 Verdict: merge.\nQA: pass at 0636b79.\n— Reasonix"])
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("merged", done.stdout)
 

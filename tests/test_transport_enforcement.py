@@ -87,33 +87,35 @@ class MergeGateTests(unittest.TestCase):
                 "commits": [{"authors": [{"name": "Codex"}]}]}
 
     def test_met_when_merge_and_qa_pass_name_the_head_and_ci_is_green(self):
-        body = "Reviewed at 0636b79.\n**Verdict: merge.**\nQA: PASS — 368 passed.\n— Reasonix"
+        body = ("Reviewed at 0636b79.\n**Verdict: merge.**\nQA: pass at 0636b79."
+                "\n368 passed.\n— Reasonix")
         self.assertEqual(mg.evaluate(self.view(body)), [])
 
     def test_a_verdict_on_an_older_head_does_not_count(self):
-        body = "Reviewed at 3bdc901. Verdict: merge. QA: pass. — Reasonix"
+        body = ("Reviewed at 3bdc901.\nVerdict: merge.\nQA: pass at 3bdc901."
+                "\n— Reasonix")
         missing = mg.evaluate(self.view(body))
         self.assertIn("a reviewer's merge verdict", missing)
         self.assertIn("a QA pass", missing)
 
     def test_the_latest_verdict_on_the_head_wins(self):
-        missing = mg.evaluate(self.view("0636b79 Verdict: merge. QA: pass.\n— Reasonix",
+        missing = mg.evaluate(self.view("0636b79 Verdict: merge.\nQA: pass at 0636b79.\n— Reasonix",
                                         "0636b79 re-check: Verdict: fix-first, Windows quoting."
                                         "\n— Reasonix"))
         self.assertEqual(missing, ["a reviewer's merge verdict (the latest says fix-first)"])
 
     def test_pending_or_red_ci_blocks(self):
-        body = "0636b79 Verdict: merge. QA: pass.\n— Reasonix"
+        body = "0636b79 Verdict: merge.\nQA: pass at 0636b79.\n— Reasonix"
         self.assertEqual(mg.evaluate(self.view(body, ci="", status="IN_PROGRESS")),
                          ["green CI (it is pending)"])
         self.assertEqual(mg.evaluate(self.view(body, ci="FAILURE")), ["green CI (it is red)"])
 
     def test_an_unsigned_or_own_verdict_does_not_count(self):
         """#247 review: any comment's words opened the gate, the PR's developer's included."""
-        unsigned = mg.evaluate(self.view("0636b79 Verdict: merge. QA: pass."))
+        unsigned = mg.evaluate(self.view("0636b79 Verdict: merge.\nQA: pass."))
         self.assertIn("a reviewer's merge verdict", unsigned)
         self.assertIn("unsigned", unsigned[-1])
-        own = mg.evaluate(self.view("0636b79 Verdict: merge. QA: pass.\n— Codex"))
+        own = mg.evaluate(self.view("0636b79 Verdict: merge.\nQA: pass at 0636b79.\n— Codex"))
         self.assertIn("a QA pass", own)
         self.assertIn("own authors", own[-1])
         bullets = mg.evaluate(self.view("0636b79\n- Verdict: merge\n- QA: pass"))
@@ -121,7 +123,7 @@ class MergeGateTests(unittest.TestCase):
 
     def test_the_coordinator_does_not_merge_a_pr_it_authored(self):
         """#549 review: the author rule skips the author's own verdicts, not their own merge."""
-        body = "0636b79 Verdict: merge. QA: pass.\n— Reasonix"
+        body = "0636b79 Verdict: merge.\nQA: pass at 0636b79.\n— Reasonix"
         self.assertEqual(mg.evaluate(self.view(body), alias="Codex"),
                          ["a coordinator other than the PR's author (Codex)"])
         self.assertEqual(mg.evaluate(self.view(body), alias="Antigravity"), [])
@@ -130,7 +132,7 @@ class MergeGateTests(unittest.TestCase):
     def test_the_merge_check_reads_the_alias_the_guard_bakes_in(self):
         import json
         from unittest import mock
-        view = self.view("0636b79 Verdict: merge. QA: pass.\n— Reasonix")
+        view = self.view("0636b79 Verdict: merge.\nQA: pass at 0636b79.\n— Reasonix")
         done = mock.Mock(returncode=0, stdout=json.dumps(view))
         with mock.patch.object(mg.subprocess, "run", return_value=done):
             why = mg.check("gh", ["pr", "merge", "1"], {"SWARMLY_ALIAS": "Codex"})
