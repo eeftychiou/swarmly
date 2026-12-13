@@ -121,7 +121,7 @@ def refusal(role: str, tool: str, args: Sequence[str],
         return ("the researcher does not open pull requests; post the findings on the issue "
                 "and hand the build to a developer")
     if tool == "git" and words[:1] == ["push"]:
-        if role in ("reviewer", "researcher"):
+        if role in ("reviewer", "researcher", "security-reviewer"):
             return (f"the {role} does not push; leave the change to the author or a "
                     "developer")
         if _push_targets_protected(args[1:], current_branch):
@@ -313,7 +313,7 @@ def push_refusal(role: str, refs: Sequence[str]) -> Optional[str]:
     targets = [line.split()[2] for line in refs if len(line.split()) >= 4]
     if not targets:
         return None
-    if role in ("reviewer", "researcher"):
+    if role in ("reviewer", "researcher", "security-reviewer"):
         return f"the {role} does not push; leave the change to the author or a developer"
     for ref in targets:
         if ref.removeprefix("refs/heads/") in PROTECTED:

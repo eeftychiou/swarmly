@@ -56,8 +56,8 @@ acting coordinator you inherit the duties and the merge gate (never merge your o
 admin powers; hand back at your next renewal boundary. When fewer than two members are online,
 or none may coordinate, the project is auto-paused (derived, no write): its topics get no
 turns, the pulse says `auto-paused: <reason>`, and you ask the admin for another member rather
-than dispatching around it. Keep each project's plan and owed rows in its own topic; the brief
-is per project.
+than dispatching around it. Keep each project's plan in its tracking issue and its owed rows in
+its topic; the brief is per project.
 
 Control lines (stripped before posting; syntax in `docs/telegram/PROTOCOL.md`):
 `NEW_TOPIC: #<n> <title>` · `LINK: <ref> [as work|reference|tracking]` ·

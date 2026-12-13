@@ -185,13 +185,13 @@ one-line reason the agent reads back:
 | coordinator | nothing |
 | developer, qa-tester | `gh pr merge`; a push to `main`/`master` |
 | reviewer | `gh pr merge`; any push |
+| security-reviewer | `gh pr merge`; any push |
 | researcher | `gh pr merge`; `gh pr create`; any push |
 
 The guard's limits key on `agent.role`, the bot's primary role; a project's additional roles
-are instructions, not guard state. A role the table does not list (including `architect` and
-`security-reviewer`) is treated like a developer: merges and pushes to `main`/`master` are
-refused, and other pushes are allowed. Their read-only boundary lives in the role file, and
-the per-PR gate keeps the checks separate from the author.
+are instructions, not guard state. `architect` is deliberately developer-like — it has to
+push the design-doc branch -- so it is refused only `gh pr merge` and pushes to
+`main`/`master`. Any role the table does not list gets those same limits.
 
 The guard keeps an agent from drifting out of its role; it is not a security boundary (an
 agent can call a program by its full path). Limit what an agent may run with
