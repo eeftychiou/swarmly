@@ -8,6 +8,9 @@ sends it -- one structured row on the drift inbox.
 from __future__ import annotations
 
 import json
+import os
+import sys
+import types
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,6 +18,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from swarmly.telegram import approval_card as ac
+from swarmly.telegram import guard
 from swarmly.telegram import channel as channel_mod
 from swarmly.telegram import control_press as cp
 from swarmly.telegram import drift as dr
@@ -162,6 +166,27 @@ class CardTests(unittest.TestCase):
         self.assertEqual(found["number"], PR)
         with mock.patch.object(channel_mod.subprocess, "run", return_value=done):
             self.assertEqual(channel._approval_pr("eeftychiou/swarmly", NEW), {})
+
+
+    def test_re_pushing_an_older_head_stales_the_newer_card(self):
+        """A/B/A: the revived A must be the one live card for that request, not B too."""
+        channel = self.channel()
+        run(channel._post_approval_card(request(head=HEAD)))
+        run(channel._post_approval_card(request(head=NEW)))
+        a = channel._approval_cards[request(head=HEAD).key]
+        b = channel._approval_cards[request(head=NEW).key]
+        self.assertTrue(a.stale)
+        self.assertFalse(b.stale)
+        run(channel._post_approval_card(request(head=HEAD), report_at=2000.0))
+        self.assertFalse(a.stale)                   # A was pushed again, so it is live
+        self.assertTrue(b.stale)                    # ... and B is superseded, not both live
+        self.assertEqual([card.key for card in channel._approval_cards.values()
+                          if not card.stale], [a.key])
+        self.assertNotEqual(channel._approval_refusal(b.key), "")
+        observed = {}
+        run(channel.handle_control_press(press(ac.callback_data(request(head=NEW))),
+                                         observed=observed))
+        self.assertEqual(observed.get("verdict"), cp.REFUSED)
 
 
 class PressTests(unittest.TestCase):
@@ -370,6 +395,61 @@ class MergeReportTests(unittest.TestCase):
             card = channel._approval_cards[request(head=HEAD, number=547).key]
             self.assertEqual(card.request.head, HEAD)
             self.assertEqual(card.request.number, 547)
+            self.assertIn("eeftychiou/swarmly#547", channel.bot.sent[0]["text"])
+
+    def test_the_merge_refusal_keeps_the_approve_fallback(self):
+        """The refusal is the only text a bot sees if the card cannot be delivered."""
+        view = {
+            "headRefOid": HEAD, "number": 547,
+            "url": "https://github.com/eeftychiou/swarmly/pull/547",
+            "files": [{"path": "AGENTS.md"}], "comments": [],
+            "statusCheckRollup": [{"name": "lint", "status": "COMPLETED",
+                                   "conclusion": "SUCCESS"}],
+        }
+        with TemporaryDirectory() as tmp:
+            env = {"SWARMLY_ALIAS": "DeepSeek",
+                   "SWARMLY_PROTECTED_PATHS": json.dumps(["AGENTS.md"]),
+                   "SWARMLY_APPROVALS_FILE": str(Path(tmp) / "missing.json")}
+            why = mg.check("gh", ["pr", "merge", "547"], env, view=view)
+        self.assertIn("an approval card is waiting above", why)
+        self.assertIn("/approve", why)
+
+    def test_guard_main_writes_the_report_and_the_tick_posts_one_card(self):
+        """End to end: guard.main -> drift inbox -> tick -> one card bound to the PR head."""
+        with TemporaryDirectory() as tmp:
+            real_gh = Path(tmp) / "gh"
+            real_gh.write_text("", encoding="utf-8")
+            ledger = Path(tmp) / "drift.json"
+            fake = types.ModuleType("merge_gate")
+
+            def fake_check(real, args, env, *, view=None, cwd=None, report=None):
+                if report is not None:
+                    report.update({"repo": "eeftychiou/swarmly", "number": 547,
+                                   "head": HEAD, "files": ["AGENTS.md"],
+                                   "branch": "deepseek/674-approval-card",
+                                   "title": "a protected change", "author": "eeftychiou"})
+                return ("the merge gate is not met on head 95de3e0: missing admin approval "
+                        "for 95de3e0: an approval card is waiting above (PR changes "
+                        "protected files: AGENTS.md).")
+
+            fake.check = fake_check
+            fake.bypassed = lambda args, env: False
+            environ = {"SWARMLY_ALIAS": "DeepSeek", "SWARMLY_REAL_GH": str(real_gh),
+                       "SWARMLY_DRIFT_FILE": str(ledger)}
+            with mock.patch.dict(sys.modules, {"merge_gate": fake}), \
+                    mock.patch.dict(os.environ, environ):
+                code = guard.main(["gh", "pr", "merge", "547"])
+            self.assertEqual(code, guard.REFUSED)
+            self.assertTrue(Path(str(ledger.with_suffix(".inbox.jsonl"))).is_file())
+
+            channel = self.channel()
+            channel.drift = dr.DriftLedger(ledger, clock=lambda: 1000.0)
+            run(channel._approvals_tick(now=1000.0))
+            self.assertEqual(len(channel.bot.sent), 1)
+            card = channel._approval_cards[request(head=HEAD, number=547).key]
+            self.assertEqual(card.request.head, HEAD)
+            self.assertEqual(card.request.number, 547)
+            self.assertTrue(card.request.asked_by)
             self.assertIn("eeftychiou/swarmly#547", channel.bot.sent[0]["text"])
 
 
