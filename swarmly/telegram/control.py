@@ -97,6 +97,11 @@ class Control:
     #: setting a model took two presses. A settings form starts nothing and stops nothing, so
     #: it is one tap, with the same durable CONTROL line.
     one_tap: bool = False
+    #: A control that exists only on a message of its own -- the approval card (#674): its
+    #: `target` is a card key, which the dashboard and the chat keypad cannot mint. It is
+    #: deliberately absent from `control_actions()`, so no pin, page or CONTROL note carries
+    #: it; the card's Approve button is the only way to press it.
+    card_only: bool = False
 
 
 CONTROLS: Tuple[Control, ...] = (
@@ -144,6 +149,10 @@ CONTROLS: Tuple[Control, ...] = (
     Control("swarm.remove", "Remove", confirm=True,
             note="takes the bot out of this roster"),
     Control("item.nudge", "Nudge", note="costs the owner a turn"),
+    # #674: the approval card's own button. Its target is the card key, and the press records
+    # the same governance entry `/approve` writes for the commit the card binds.
+    Control("approval", "approve this commit", confirm=True, card_only=True,
+            note="records the admin's approval for exactly the commit on that card"),
 )
 
 _CONTROLS = {control.action: control for control in CONTROLS}
@@ -280,7 +289,7 @@ def page_actions() -> Tuple[str, ...]:
     The page draws what is here, so a control that is added to :data:`CONTROLS` and forgotten
     nowhere else is a button; what keeps the *commands* in step is :data:`MENU_COVERAGE`.
     """
-    return tuple(row.action for row in CONTROLS)
+    return tuple(row.action for row in CONTROLS if not row.card_only)
 
 
 # ------------------------------------------------------------------------------------
@@ -347,9 +356,10 @@ MENU_COVERAGE: Tuple[Coverage, ...] = (
         "from it could not name the topic it would bind. It stays a command typed inside "
         "that topic.")),
     Coverage("approve", why=(
-        "/approve names a pull request and exact commit SHA to authorise protected-path "
-        "changes; it stays a typed admin command in Telegram so every approval carries "
-        "the exact PR ref and head SHA the admin inspected.")),
+        "the card's Approve button is the request (#674): it names the PR and binds the "
+        "exact commit, and its second tap writes the same entry `/approve` does. The card is "
+        "posted in the bot's topic, not on this page, so the control is card-only; /approve "
+        "stays typed for scripting and when no button can be delivered.")),
     Coverage("project", why=(
         "/project add/bind/unbind act on the Telegram topic they are typed in (a dashboard "
         "page never carries raw topic thread ids), and add/remove/import manage swarm-wide "
@@ -420,8 +430,8 @@ def keyboard(actions: Iterable[str]) -> List[List[Dict[str, str]]]:
     buttons = []
     for action in actions:
         found = control(action)
-        if found is None or found.page_only:
-            continue                          # a form, not a keypad: the page draws it (#451)
+        if found is None or found.page_only or found.card_only:
+            continue      # a form for the page, or a card's own button (#451, #674)
         buttons.append({"text": found.label, "callback_data": callback_data(action)})
     return [buttons[index:index + PER_ROW] for index in range(0, len(buttons), PER_ROW)]
 

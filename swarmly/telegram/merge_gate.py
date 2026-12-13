@@ -648,5 +648,7 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
     if not missing:
         return None
     head = str(view.get("headRefOid") or "")[:7]
+    pointer = (" Press the approval card in the topic, or ask the admin for `/approve`."
+               if any(str(item).startswith("admin approval for") for item in missing) else "")
     return (f"the merge gate is not met on head {head}: missing " + "; ".join(missing)
-            + ". A verdict counts only in a comment that names this head.")
+            + ". A verdict counts only in a comment that names this head." + pointer)

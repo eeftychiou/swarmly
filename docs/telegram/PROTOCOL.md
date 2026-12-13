@@ -477,6 +477,29 @@ round moving.
 - **Round authority:** Every durable round write carries `Authority(alias, source="lease", term)`.
   Writes below the folded round term or by non-holders are refused.
 
+### Approval cards for protected paths (issue #674)
+
+A protected-path push is refused inside the offline `gh`/`git` wrapper, which cannot ask the
+admin a question. It reports the refusal on the drift inbox with structured detail (`repo`,
+`branch`, the exact offending head, the files, the subject, who pushed); the transport's beat
+posts **one card** in the reporting bot's topic:
+
+- the card reads without a commit id: repo#PR and PR title, author, the protected files, who
+  asked, and the head **short** (7) for the record only;
+- `✅ Approve` is admin-only and two-tap, through the same `control_press` codes; the second
+  tap writes exactly the governance entry `/approve` writes, for the full head the card
+  binds, and posts an audit line naming the presser, time and full head;
+- `🔗 Open PR` appears only when a PR exists; a local-only push gets prose and one button;
+- the card key is `repo@full-head`, so the same commit pushed again edits the card in place,
+  and any other commit marks it stale, refuses its press with "head moved to `<sha7>`; a
+  fresh card follows" and posts the fresh card;
+- if the button message cannot be delivered, the transport posts the literal
+  `/approve owner/repo#N <short-sha>` line; `/approve list` shows each waiting card's short
+  head and age (and marks a stale one).
+
+`/approve` stays typed for scripting and keeps writing the same store; it is the fallback,
+never the request.
+
 ## 8. Loop safety and pacing
 
 Loop safety is **routing, not a turn cap**. The turn cap (`max_agent_turns`) was removed by the

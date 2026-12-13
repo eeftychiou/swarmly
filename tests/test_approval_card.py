@@ -85,17 +85,30 @@ class StaleTests(unittest.TestCase):
     def test_a_local_only_request_is_bound_to_its_commit_too(self):
         self.assertTrue(request(number=0).bound())
 
+    def test_a_card_round_trips_through_its_file_form(self):
+        card = ac.Card(request=request(), chat_id=-1001234567890, thread_id=307,
+                       message_id=501, posted_at=1000.0, stale=True,
+                       extra={"moved_to": "a" * 40})
+        again = ac.card_from_dict(ac.card_to_dict(card))
+        self.assertEqual(again.request, card.request)
+        self.assertEqual((again.chat_id, again.thread_id, again.message_id),
+                         (card.chat_id, card.thread_id, card.message_id))
+        self.assertTrue(again.stale)
+        self.assertEqual(again.extra["moved_to"], "a" * 40)
+        self.assertIsNone(ac.card_from_dict({"request": {"repo": "x/y"}}))
+
 
 class PushCheckReportTests(unittest.TestCase):
     def test_a_protected_refusal_fills_the_report(self):
-        sys_path = None
         from swarmly.telegram import push_checks as pc
+
+        pr_head = "95de3e0bc3af50ba13b6f3cf909c003e2519f40c"
 
         def fake_git(*args):
             if args[:1] == ("merge-base",):
                 return "base"
             if args[:1] == ("rev-list",):
-                return "tip base head"
+                return f"tip base {pr_head}"
             if args[:1] == ("diff",):
                 return "swarmly/telegram/roles/qa-tester.md\n"
             return ""
@@ -105,7 +118,9 @@ class PushCheckReportTests(unittest.TestCase):
         self.assertIsNotNone(found)
         self.assertEqual(found[0], "protected_path_unapproved")
         self.assertEqual(data.get("branch"), "main")
-        self.assertEqual(data.get("head"), "tip")
+        # #674: the approval binds the commit the guard refused -- the merged PR's head, which
+        # is the commit `/approve` and the merge gate name -- not the merge tip that carried it.
+        self.assertEqual(data.get("head"), pr_head)
         self.assertEqual(data.get("files"), ["swarmly/telegram/roles/qa-tester.md"])
 
 
@@ -126,3 +141,29 @@ class ReportTests(unittest.TestCase):
 
 if __name__ == "__main__":      # pragma: no cover
     unittest.main()
+
+
+class GuardReportTests(unittest.TestCase):
+    def test_the_guard_report_carries_repo_asker_and_subject(self):
+        """#674: the card needs the repository and who asked, which only the wrapper knows."""
+        import os
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from swarmly.telegram import guard
+
+        seen = SimpleNamespace(stdout="667: a pending QA pass is not a QA pass\n",
+                               returncode=0, stderr="")
+        with mock.patch.object(guard.subprocess, "run", return_value=seen), \
+                mock.patch.dict(os.environ, {"SWARMLY_ALIAS": "DeepSeek"}):
+            data = guard._report_data(
+                "protected_path_unapproved",
+                {"branch": "main", "head": HEAD,
+                 "files": ["swarmly/telegram/roles/qa-tester.md"]},
+                "git@github.com:eeftychiou/swarmly.git", "git")
+        self.assertEqual(data["repo"], "eeftychiou/swarmly")
+        self.assertEqual(data["asked_by"], "DeepSeek")
+        self.assertEqual(data["subject"], "667: a pending QA pass is not a QA pass")
+        self.assertEqual(data["head"], HEAD)
+        self.assertEqual(data["files"], ["swarmly/telegram/roles/qa-tester.md"])
+        self.assertEqual(guard._repo_slug("/local/path/repo.git"), "")

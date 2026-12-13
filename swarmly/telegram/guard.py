@@ -269,6 +269,7 @@ def _pre_push(args: Sequence[str]) -> int:
         # The rulebook's push rules (admin, 24 Oct): no secrets, no force over another
         # agent's branch, and a coordinator pushes merges only.
         sys.path.insert(0, str(Path(__file__).resolve().parent))
+        report: Dict[str, Any] = {}
         try:
             from governance import load_approvals, parse_protected_paths_env
             from push_checks import check as push_check, default_git
@@ -277,14 +278,17 @@ def _pre_push(args: Sequence[str]) -> int:
             found = push_check(lines, os.environ.get("SWARMLY_ROLE", ""),
                                os.environ.get("GIT_AUTHOR_NAME", ""),
                                default_git(os.environ.get("SWARMLY_REAL_GIT") or "git"),
-                               approvals=approvals, protected_paths=protected)
+                               approvals=approvals, protected_paths=protected,
+                               data=report)
         except Exception:                              # noqa: BLE001 - a partial install
             found = None                               # must not block every push
             print("swarmly guard: the push checks could not run", file=sys.stderr)
         if found:
             kind, why = found
             _drift(os.environ.get("SWARMLY_DRIFT_FILE", ""), kind, why,
-                   data=_report_data(kind, lines, os.environ.get("SWARMLY_REAL_GIT") or "git"))
+                   data=_report_data(
+                       kind, report, args[1] if len(args) > 1 else "",
+                       os.environ.get("SWARMLY_REAL_GIT") or "git"))
     if why:
         print(f"swarmly guard: refused the push: {why}.", file=sys.stderr)
         return REFUSED
@@ -296,17 +300,35 @@ def _pre_push(args: Sequence[str]) -> int:
                           text=True).returncode
 
 
-def _report_data(kind: str, lines: Sequence[str], git: str) -> Dict[str, Any]:
-    """The structured detail a report carries: the protected push (#674), else {}."""
-    if kind != "protected_path_unapproved" or not lines:
+def _repo_slug(url: str) -> str:
+    """``owner/name`` from a GitHub remote, or "" -- the card's PR identity needs a repo."""
+    found = re.search(r"github\.com[:/]+([^/]+/[^/\s]+?)(?:\.git)?/?$", str(url or ""))
+    return found.group(1) if found else ""
+
+
+def _report_data(kind: str, report: Mapping[str, Any], url: str,
+                 git: str) -> Dict[str, Any]:
+    """The structured detail a report carries: the protected push (#674), else {}.
+
+    ``push_checks`` fills branch, head and files; this adds what only the wrapper knows: the
+    repository the remote names, the commit subject, and the bot whose push was refused. The
+    transport needs all of it to write a card in prose and bind the exact commit.
+    """
+    if kind != "protected_path_unapproved" or not report:
         return {}
-    parts = lines[0].split()
-    if len(parts) < 4:
-        return {}
-    local = parts[1]
-    branch = parts[2].removeprefix("refs/heads/")
-    return {"branch": branch, "head": local,
-            "subject": _git_line(git, "log", "-1", "--format=%s", local)}
+    data = dict(report)
+    repo = _repo_slug(url)
+    if repo:
+        data.setdefault("repo", repo)
+    head = str(data.get("head") or "")
+    if head:
+        subject = _git_line(git, "log", "-1", "--format=%s", head)
+        if subject:
+            data.setdefault("subject", subject)
+    asked = os.environ.get(ALIAS_ENV, "").strip()
+    if asked:
+        data.setdefault("asked_by", asked)
+    return data
 
 
 def _git_line(git: str, *args: str) -> str:
