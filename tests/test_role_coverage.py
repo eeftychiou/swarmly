@@ -48,7 +48,7 @@ class CoverageCase(unittest.TestCase):
             tmp_dir=Path(self._tmp.name), alias=alias, bot_name=f"{alias}Bot",
             peers={}, group=self.group,
             projects={"app": {"repo": "org/app", "topics": [TOPIC],
-                              "members": dict(members)}},
+                              "cwd": self._workspace.name, "members": dict(members)}},
             workspace={"root": self._workspace.name})
         if adapter is not None:
             channel.adapter = adapter
@@ -67,10 +67,10 @@ class CoverageCase(unittest.TestCase):
     def roles(self, channel):
         return set(channel._project_roles(GROUP, TOPIC))
 
-    def turn(self, channel):
+    def turn(self, channel, message_id=11):
         run(channel.handle_event(event(
             f"@{channel.config.identity.name} build it", author_id=ADMIN_ID,
-            username="admin", is_bot=False, thread_id=TOPIC, message_id=11)))
+            username="admin", is_bot=False, thread_id=TOPIC, message_id=message_id)))
 
 
 class LayoutTests(CoverageCase):
@@ -102,11 +102,39 @@ class LayoutTests(CoverageCase):
         self.assertIn("architect", brief)
 
 
+class R3PauseTests(CoverageCase):
+    """The case both §6.2 and the §5 gate name: two bots up, the coordinator down."""
+
+    def test_two_developers_online_pause_and_nobody_is_lent_coordinator(self):
+        members = {"Reasonix": {"roles": ["coordinator"]},
+                   "Hermes": {"roles": ["developer"]},
+                   "Codex": {"roles": ["developer", "reviewer"]}}
+        channel, _ = self.channel("Hermes", members, up=("Hermes", "Codex"))
+        plan = channel.project_coverage(PROJECT)
+        self.assertIn("coordinator + developer", plan.paused)
+        for alias in ("Hermes", "Codex"):
+            self.assertNotIn("coordinator", plan.roles[alias])
+            self.assertNotIn("coordinator", plan.acting.get(alias, []))
+
+    def test_with_the_coordinator_down_a_reviewer_takes_the_coordinator_role(self):
+        members = {"Reasonix": {"roles": ["coordinator"]},
+                   "Hermes": {"roles": ["developer"]},
+                   "Codex": {"roles": ["reviewer"]}}
+        channel, _ = self.channel("Hermes", members, up=("Hermes", "Codex"))
+        plan = channel.project_coverage(PROJECT)
+        self.assertEqual(plan.paused, "")
+        self.assertEqual(plan.acting.get("Codex"), ["coordinator"])
+        self.assertNotIn("coordinator", plan.roles["Hermes"])
+        self.assertIn("coordinator", plan.roles["Codex"])
+
+
 class AutoPauseTests(CoverageCase):
     def test_one_bot_online_auto_pauses_without_a_store_write(self):
         channel, store = self.channel("Reasonix", TWO)
+        ops = len(store.log.ops)
         self.assertTrue(channel.project_auto_paused(PROJECT, now=self.server()))
         self.assertIsNone(store.read(K.lease(PROJECT)))
+        self.assertEqual(len(store.log.ops), ops)      # the derived pause wrote nothing
         text = channel.control_text()
         self.assertIn("Auto-paused: app", text)
         self.assertIn("only one bot online", text)
@@ -118,11 +146,27 @@ class AutoPauseTests(CoverageCase):
         self.assertEqual(adapter.prompts, [])
         self.assertIsNone(store.read(K.lease(PROJECT)))
 
+    def test_an_auto_paused_project_tells_the_admin_once(self):
+        adapter = Recording("on it")
+        channel, _ = self.channel("Reasonix", TWO, adapter=adapter)
+        self.turn(channel)
+        self.turn(channel, message_id=12)
+        notices = [said["text"] for said in channel._test_sender.sent
+                   if "auto-paused" in said["text"]]
+        self.assertEqual(len(notices), 1, channel._test_sender.sent)
+        self.assertIn("project app is auto-paused", notices[0])
+        self.assertIn("only one bot online", notices[0])
+        self.assertEqual(adapter.prompts, [])
+
     def test_a_second_bot_returning_clears_it_and_the_turn_runs(self):
         adapter = Recording("on it")
-        channel, _ = self.channel("Reasonix", TWO, up=("Hermes",), adapter=adapter)
-        self.assertFalse(channel.project_auto_paused(PROJECT, now=self.server()))
+        channel, _ = self.channel("Reasonix", TWO, adapter=adapter)   # Hermes is down
+        self.assertTrue(channel.project_auto_paused(PROJECT, now=self.server()))
         self.turn(channel)
+        self.assertEqual(adapter.prompts, [])          # paused: no turn before the return
+        channel._presence.note(Pulse(alias="Hermes", at=self.server()))
+        self.assertFalse(channel.project_auto_paused(PROJECT, now=self.server()))
+        self.turn(channel, message_id=12)
         self.assertEqual(len(adapter.prompts), 1)
 
     def test_the_pulse_names_who_acts_which_role(self):

@@ -12596,9 +12596,23 @@ class AgentChannel:
         # §6.2: an auto-paused project is not routed to anyone -- derived from presence, never
         # stored, so the next beat with enough bots up routes again. Commands above still run.
         project = self.router.project_for(event.chat_id, event.thread_id)
-        if project is not None and self.project_auto_paused(project.key):
-            self.stats.ignored += 1
-            return None
+        if project is not None:
+            reason = self.project_auto_pause_reason(project.key)
+            if reason:
+                # §6.2 "the admin told": one transport line per topic, like the paused project
+                # just above -- otherwise a human in the topic sees the ACK and then silence.
+                told_key = (int(event.chat_id), event.thread_id, f"auto:{project.key}")
+                if told_key not in self._disabled_project_told:
+                    self._disabled_project_told.add(told_key)
+                    await self.send(
+                        f"⚠️ project {project.key} is auto-paused: {reason}",
+                        reply_to_message_id=event.message_id,
+                        chat_id=event.chat_id,
+                        thread_id=event.thread_id,
+                        notice=True,
+                    )
+                self.stats.ignored += 1
+                return None
 
         # Topic registry, phase 4: with limits.general_turns "never", no model turn runs in
         # General or Swarm pulse (an own brief is moved to a work topic, a person's work gets
