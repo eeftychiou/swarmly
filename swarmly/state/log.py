@@ -232,6 +232,9 @@ class StateLog:
         lease = self.lease()
         if op.key == K.LEASE:
             return self._lease_refusal(op, lease)
+        project = K.lease_of(op.key)
+        if project is not None:
+            return self._project_lease_refusal(op, project)
         who = K.owner(op.key)
         if who == K.ANYONE:
             return None
@@ -274,6 +277,81 @@ class StateLog:
                 return f"term {lease.term} is still held by {current}"
             return None
         return f"term {term} is behind term {lease.term}"
+
+    def _project_members(self, project: str) -> Optional[Set[str]]:
+        """The member aliases a ``project/<key>`` record names, or None when it names none.
+
+        Read from the fold itself, as of this op's position: the record's value is the one in
+        force when the write happened. A record without members keeps the legacy reading (no
+        gate), and so does a project with no record at all -- config-only or older than 4.4 --
+        so nothing that already works starts being refused.
+        """
+        entry = self.entries.get(K.project(project))
+        record = entry.value if entry is not None else None
+        if not isinstance(record, dict):
+            return None
+        raw = record.get("members")
+        if not isinstance(raw, dict) or not raw:
+            return None
+        names = {K.norm(str(alias).lstrip("@")) for alias in raw if str(alias).strip()}
+        return names or None
+
+    def _project_lease_refusal(self, op: Op, project: str) -> Optional[str]:
+        """The fold's rules for ``lease/<key>`` (#673), the same ones the client claims.
+
+        ``lease/<key>`` is anyone's *to write* by key ownership, so a direct write bypassed
+        ``ProjectLease.claim()``'s checks and could take a project's routing. The fold now
+        refuses a write that changes nothing legitimately:
+
+        * a non-member's write, when the project record names members;
+        * a claim in another bot's name;
+        * a same-term write from anyone but the current holder (a renewal), and no renewal
+          after that holder yielded the term;
+        * a higher term while the current one is still live -- an expired or yielded one may
+          be taken.
+        """
+        entry = self.entries.get(op.key)
+        current = entry.value if entry is not None and isinstance(entry.value, dict) else {}
+        holder = K.norm(current.get("holder") or "") or None
+        term = int(current.get("term") or 0)
+        # A project lease stores its ttl, not an absolute expiry (the swarm lease normalizes
+        # that in _apply); liveness is the claim's op time plus that ttl, as ProjectLease reads
+        # it -- old and new values alike.
+        expires = (float(entry.at) + float(current.get("ttl") or 0.0)
+                   if entry is not None else 0.0)
+        # A yielded claim keeps its term for the record but is nobody's to renew: the
+        # next claim takes the term after it (ProjectLease.state reads it the same way).
+        live = bool(holder) and not current.get("yielded") and op.at < expires
+        if op.value is None:
+            if holder is None or holder != op.writer:
+                return "only the holder may release a project lease"
+            return None
+        value = op.value if isinstance(op.value, dict) else {}
+        try:
+            wanted = int(value.get("term"))
+        except (TypeError, ValueError):
+            return "a lease write without a term"
+        if wanted <= 0:
+            return "a lease write without a term"
+        name = K.norm(value.get("holder") or "") or None
+        if name is not None and name != op.writer:
+            return "a claim in another bot's name"
+        members = self._project_members(project)
+        if members is not None and op.writer not in members:
+            return f"{op.writer} is not a member of project {project}"
+        if wanted == term:
+            if current.get("yielded"):
+                return f"term {wanted} was yielded; the next claim takes the next term"
+            if holder is None or holder != op.writer:
+                return f"term {wanted} is not this bot's to renew"
+            return None
+        if wanted > term:
+            if live and holder != op.writer:
+                return f"term {term} is still held by {holder}"
+            if name is None:
+                return "a claim must name its holder"
+            return None
+        return f"term {wanted} is behind term {term}"
 
     # -- snapshots -------------------------------------------------------------------------
     def snapshot(self, upto: Optional[int] = None) -> Dict[str, Any]:
