@@ -382,13 +382,36 @@ def eligibility_record(head: str, bots: Mapping[str, Sequence[str]]) -> str:
             f"Eligibility snapshot for `{str(head)[:7]}`: {len(bots)} role-holder(s).")
 
 
-def eligibility_from_view(view: Mapping[str, Any], head: str) -> Dict[str, List[str]]:
-    """The first eligibility record on the PR for *head*, or {} when none was written."""
+def _counted_verdict(body: str, head: str, authors: set) -> bool:
+    """Whether *body* is a signed verdict on *head* from a non-author (#647)."""
+    if not _names_head(body, head):
+        return False
+    if not any(rx.search(body) for rx in (_REVIEW_MERGE, _REVIEW_FIX,
+                                          _QA_PASS, _QA_FAIL)):
+        return False
+    who = signer(body)
+    return bool(who) and who.lower() not in authors
+
+
+def eligibility_from_view(view: Mapping[str, Any], head: str, *,
+                          authors: Any = ()) -> Dict[str, List[str]]:
+    """The first eligibility record on the PR for *head* that follows a counted verdict.
+
+    A record is only trusted after the first signed, non-author verdict on that head: a
+    hand-written marker posted before anyone reviewed must not decide how many bots were up
+    (#681 review). The guard's real record is posted just after that verdict, so it always
+    qualifies.
+    """
     wanted = str(head).strip().lower()
     if not wanted:
         return {}
+    blocked = {str(name).strip().lower() for name in (authors or ()) if str(name).strip()}
+    seen_verdict = False
     for comment in view.get("comments") or []:
         body = str((comment or {}).get("body") or "")
+        if not seen_verdict:
+            seen_verdict = _counted_verdict(body, wanted, blocked)
+            continue
         start = body.find(ELIGIBLE_MARKER)
         if start < 0:
             continue
@@ -399,6 +422,8 @@ def eligibility_from_view(view: Mapping[str, Any], head: str) -> Dict[str, List[
             row = json.loads(body[start + len(ELIGIBLE_MARKER):end].strip())
         except ValueError:
             continue
+        if not isinstance(row, dict):
+            continue                            # a malformed record changes nothing
         held = str(row.get("head") or "").strip().lower()
         if not held or not (wanted.startswith(held) or held.startswith(wanted)):
             continue
@@ -806,7 +831,8 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
     pr_num = int(number) if number and number.isdigit() else None
     patches = reviewed_patches(view, cwd=cwd, env=env)
     head_full = str(view.get("headRefOid") or "")
-    eligible = eligibility_from_view(view, head_full) or load_eligibility(env)
+    eligible = (eligibility_from_view(view, head_full, authors=_authors(view))
+                or load_eligibility(env))
     single: Dict[str, Any] = {}
     missing = evaluate(
         view,

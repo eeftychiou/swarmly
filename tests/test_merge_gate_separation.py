@@ -58,9 +58,9 @@ class EligibilityRecordTests(unittest.TestCase):
     def test_the_record_round_trips_and_the_first_one_wins(self):
         first = mg.eligibility_record(HEAD, THREE)
         second = mg.eligibility_record(HEAD, TWO)
-        rows = {"comments": [{"body": "noise"}, {"body": first}, {"body": second}]}
-        self.assertEqual(set(mg.eligibility_from_view(rows, HEAD)), set(THREE))
-        self.assertEqual(mg.eligibility_from_view(rows, OLD), {})
+        rows = {"comments": [verdict(), {"body": first}, {"body": second}]}
+        self.assertEqual(set(mg.eligibility_from_view(rows, HEAD, authors=())), set(THREE))
+        self.assertEqual(mg.eligibility_from_view(rows, OLD, authors=()), {})
 
     def test_the_head_is_anchored_on_the_pr_not_a_comment_id(self):
         body = "Re-review after issuecomment-7674459051, head 95de3e0: Verdict: merge"
@@ -104,7 +104,7 @@ class SeparationTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             # The reviewer's bot froze THREE on the PR; the merger's bot now sees TWO live.
             record = mg.eligibility_record(HEAD, THREE)
-            pr_view = view([{"body": record}, verdict()])
+            pr_view = view([verdict(), {"body": record}])
             env = self.env(Path(tmp) / "merger", TWO)
             why = mg.check("gh", ["pr", "merge", "547"], env, view=pr_view)
             self.assertIsNotNone(why)                # the PR record is what the gate reads
@@ -112,12 +112,48 @@ class SeparationTests(unittest.TestCase):
 
             # The other direction: frozen at TWO, three live now -> still single verifier.
             record = mg.eligibility_record(HEAD, TWO)
-            pr_view = view([{"body": record}, verdict()])
+            pr_view = view([verdict(), {"body": record}])
             env = self.env(Path(tmp) / "merger2", THREE)
             outcome = {}
             self.assertIsNone(mg.check("gh", ["pr", "merge", "547"], env,
                                        view=pr_view, outcome=outcome))
             self.assertTrue(outcome.get("single_verifier"))
+
+    def test_a_malformed_record_does_not_crash_the_gate(self):
+        with TemporaryDirectory() as tmp:
+            env = self.env(Path(tmp) / "merger", THREE)
+            bad = view([verdict(), {"body": "<!-- swarmly-eligibility: [] -->"}])
+            why = mg.check("gh", ["pr", "merge", "547"], env, view=bad)
+            self.assertIsNotNone(why)
+            self.assertIn("different bots", why)      # live file, not a traceback
+
+    def test_a_record_posted_before_any_review_does_not_win(self):
+        with TemporaryDirectory() as tmp:
+            env = self.env(Path(tmp) / "merger", THREE)
+            early = mg.eligibility_record(HEAD, TWO)
+            pr_view = view([{"body": early}, verdict()])
+            why = mg.check("gh", ["pr", "merge", "547"], env, view=pr_view)
+            self.assertIsNotNone(why)                 # ignored; live THREE still refuses
+            self.assertIn("different bots", why)
+
+    def test_a_developer_only_bot_is_not_eligible_to_verify(self):
+        """Role-blind the count is three; only one is a verifying role-holder -> single."""
+        bots = {"Claudebot": ["reviewer", "qa-tester"],
+                "DeepSeek": ["developer"], "Codex": ["developer"]}
+        single = {}
+        missing = mg.evaluate(view([verdict()]), eligible=bots, single=single)
+        self.assertEqual(missing, [])
+        self.assertTrue(single.get("single_verifier"))
+
+    def test_the_author_is_not_counted_as_an_eligible_verifier(self):
+        """Three role-holders, one is the PR author: only two may verify -> single."""
+        bots = {"Claudebot": ["reviewer"], "DeepSeek": ["reviewer"],
+                "Codex": ["reviewer"]}
+        single = {}
+        missing = mg.evaluate(view([verdict()], authors=("DeepSeek",)), eligible=bots,
+                              single=single)
+        self.assertEqual(missing, [])
+        self.assertTrue(single.get("single_verifier"))
 
     def test_the_authors_own_verdict_is_not_counted(self):
         with TemporaryDirectory() as tmp:
@@ -181,7 +217,8 @@ class MergeLineTests(unittest.TestCase):
             self.assertTrue(posts, calls)
             body = posts[-1][posts[-1].index("--body") + 1]
             self.assertIn(mg.ELIGIBLE_MARKER, body)
-            frozen = mg.eligibility_from_view({"comments": [{"body": body}]}, HEAD)
+            frozen = mg.eligibility_from_view(
+                {"comments": [verdict(), {"body": body}]}, HEAD)
             self.assertEqual(set(frozen), set(THREE))
 
 

@@ -285,7 +285,7 @@ def _freeze_eligibility(real: str, args: Sequence[str], body: str, gate: Any) ->
         return False
     head = str(view.get("headRefOid") or "")
     named = gate.head_in_body(body, head)
-    if not named or gate.eligibility_from_view(view, named):
+    if not named or gate.eligibility_from_view(view, named, authors=gate._authors(view)):
         return False                            # not this head, or already frozen: first wins
     bots = gate.load_eligibility(dict(os.environ))
     if not bots:
@@ -484,7 +484,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             # then, so a peer going offline before the merge cannot change the result.
             body = _comment_body(split_gh(args)[1])
             if merge_gate.verdict_comment(body):
-                _freeze_eligibility(real, args, body, merge_gate)
+                try:
+                    _freeze_eligibility(real, args, body, merge_gate)
+                except Exception:                  # noqa: BLE001 - the comment already posted
+                    print("swarmly guard: the eligibility record failed; the gate falls "
+                          "back to the live role-holders", file=sys.stderr)
     # `gh -R owner/repo pr merge 5` merges just as `gh pr merge 5` does, so the comment goes
     # by the subcommand found after the global options -- and repeats that prefix on its own
     # calls, or the SHA and the comment would name this checkout's repository instead (#232).
