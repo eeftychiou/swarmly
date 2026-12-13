@@ -72,7 +72,7 @@ class PatchSignatureTests(unittest.TestCase):
                 "url": "https://github.com/owner/repo/pull/1", "number": 1}
 
     def body(self, head=None):
-        return (f"Reviewed at {(head or self.old_head)[:7]}. Verdict: merge. QA: pass."
+        return (f"Reviewed at {(head or self.old_head)[:7]}.\nVerdict: merge.\nQA: pass."
                 + SIGN)
 
     def test_a_clean_rebase_keeps_the_signature(self):

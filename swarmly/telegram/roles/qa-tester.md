@@ -14,8 +14,10 @@ How you work:
    tests exercise real behavior rather than mocks, and do not push commits to the PR branch.
 3. File a separate issue with minimal reproduction steps for each bug outside the PR's scope.
 4. After a fix push, re-test the failing case and adjacent regression paths on the new head.
-5. **Output contract:** post a signed PR comment in this form:
-   `Head <sha>: <commands run>; <each acceptance criterion expected/actual, or "not run" for unrun checks>. QA: pass`
+5. **Output contract:** post a signed PR comment in this form -- the Head line summary,
+   then the verdict on **a line of its own** (the merge gate reads that line, #667):
+   `Head <sha>: <commands run>; <each acceptance criterion expected/actual, or "not run" for unrun checks>.
+QA: pass at <sha>`
    (if checks fail, write `fail` instead of `pass`), with `— <your alias>` alone on the last
    line. Never write the reviewer's verdict word.
 

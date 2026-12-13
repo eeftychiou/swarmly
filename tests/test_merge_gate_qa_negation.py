@@ -56,14 +56,15 @@ class NegatedQATests(unittest.TestCase):
                 self.assertIn("a QA pass", missing)
 
     def test_a_later_qualifier_does_not_turn_a_pass_into_a_withheld_one(self):
-        for wording in ("QA pass, not sure about the rest.",
-                        "QA pass with no blockers.",
-                        "QA pass; everything is green."):
+        """#667: the gate line stands on its own; a qualifier elsewhere does not withhold it."""
+        for wording in ("QA: pass.\nNot sure about the rest.",
+                        "QA: pass.\nNo blockers.",
+                        "QA: pass.\nEverything is green."):
             with self.subTest(wording=wording):
                 self.assertEqual(mg.evaluate(view(comment(wording))), [])
 
     def test_a_negation_in_an_earlier_clause_does_not_negate_a_real_pass(self):
-        body = comment("Not sure about the earlier run, but QA: pass at 850bcdf.")
+        body = comment("Not sure about the earlier run.\nQA: pass at 850bcdf.")
         self.assertEqual(mg.evaluate(view(body)), [])
 
     def test_the_latest_comment_at_the_head_wins(self):
@@ -75,7 +76,7 @@ class NegatedQATests(unittest.TestCase):
         self.assertIn("a QA pass", missing)
 
     def test_a_negated_mention_does_not_hide_a_real_pass_in_the_same_comment(self):
-        body = comment("Earlier I said not a QA pass; final: QA: pass at 850bcdf.")
+        body = comment("Earlier I said not a QA pass.\nQA: pass at 850bcdf.")
         self.assertEqual(mg.evaluate(view(body)), [])
 
     def test_a_negated_mention_on_an_older_head_does_not_block_a_real_one(self):
