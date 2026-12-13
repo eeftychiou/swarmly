@@ -44,7 +44,7 @@ class RenderTests(unittest.TestCase):
 class ButtonTests(unittest.TestCase):
     def test_the_callback_round_trips_and_fits_telegram(self):
         data = ac.callback_data(request())
-        self.assertEqual(ac.parse_callback(data), "eeftychiou/swarmly#671")
+        self.assertEqual(ac.parse_callback(data), ac.callback_key("eeftychiou/swarmly", HEAD))
         self.assertLessEqual(len(data.encode()), 64)
 
     def test_a_foreign_callback_is_not_ours(self):
@@ -66,14 +66,24 @@ class StaleTests(unittest.TestCase):
         card = ac.Card(request=request())
         self.assertTrue(card.stale_for("0" * 40))
         self.assertFalse(card.stale_for(HEAD))
+        self.assertFalse(card.stale_for("95de3e0"))          # a short head is still the commit
 
     def test_the_bound_head_is_the_one_the_guard_held(self):
         card = ac.Card(request=request())
         self.assertEqual(card.request.short, "95de3e0")
         self.assertTrue(card.request.bound())
+        self.assertIn(HEAD, card.request.binding)           # the full commit, not the branch
 
-    def test_a_local_only_request_cannot_be_bound_by_slash_approve(self):
-        self.assertFalse(request(number=0).bound())
+    def test_the_same_commit_is_the_same_card_and_another_sha_is_not(self):
+        one = ac.Card(request=request())
+        again = ac.Card(request=request(subject="a later push of the same commit"))
+        self.assertEqual(one.key, again.key)                # update in place, no second approval
+        moved = ac.Card(request=request(head="a" * 40))
+        self.assertNotEqual(one.key, moved.key)
+        self.assertTrue(one.stale_for("a" * 40))
+
+    def test_a_local_only_request_is_bound_to_its_commit_too(self):
+        self.assertTrue(request(number=0).bound())
 
 
 class PushCheckReportTests(unittest.TestCase):
@@ -107,7 +117,7 @@ class ReportTests(unittest.TestCase):
         self.assertIsNotNone(built)
         self.assertEqual(built.short, "95de3e0")
         self.assertEqual(built.files, ("swarmly/telegram/roles/qa-tester.md",))
-        self.assertFalse(built.bound())
+        self.assertTrue(built.bound())          # any full commit can be approved
 
     def test_an_incomplete_report_is_dropped(self):
         self.assertIsNone(ac.request_from_report({"repo": "x/y"}))

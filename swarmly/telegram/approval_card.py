@@ -12,6 +12,7 @@ and `governance` stores the approval -- all three use this module's values.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional, Sequence, Tuple
 
@@ -39,11 +40,18 @@ class Request:
     at: float = 0.0
 
     @property
+    def binding(self) -> str:
+        """What an approval binds: the full commit, never a branch or a PR number (#674)."""
+        return f"{self.repo.lower()}@{str(self.head).lower()}"
+
+    @property
     def key(self) -> str:
-        """The card's identity: one live card per PR, or per branch when there is no PR."""
-        if self.number:
-            return f"{self.repo.lower()}#{self.number}"
-        return f"{self.repo.lower()}@{self.branch or self.head}"
+        """The card's identity for one-live-card bookkeeping: the commit it binds.
+
+        A same commit pushed again is the same card (updated in place, no second approval);
+        any other sha is a different key and so a fresh card, and the earlier card is stale.
+        """
+        return hashlib.sha256(self.binding.encode("utf-8")).hexdigest()[:16]
 
     @property
     def short(self) -> str:
@@ -54,8 +62,8 @@ class Request:
         return f"https://github.com/{self.repo}/pull/{self.number}" if self.number else ""
 
     def bound(self) -> bool:
-        """Whether the card can record an approval: a PR is what `/approve` names today."""
-        return bool(self.number)
+        """Whether the card can record an approval: a full commit sha is the one requirement."""
+        return len(str(self.head or "").strip()) >= 7
 
 
 @dataclass
@@ -75,8 +83,22 @@ class Card:
         return self.request.key
 
     def stale_for(self, head: str) -> bool:
-        """Whether *head* (the PR's current head) is not the one this card was minted at."""
-        return bool(head) and not str(head).lower().startswith(self.request.short.lower())
+        """Whether *head* is not the exact commit this card is bound to (#674).
+
+        Comparison is on the full sha, prefix-tolerant only because a caller may pass a short
+        one: a card minted for abc123 can be pressed while the head is abc123def..., but not
+        after it moved to another commit.
+        """
+        mine = str(self.request.head or "").lower()
+        theirs = str(head or "").lower()
+        if not mine or not theirs:
+            return False
+        return not (theirs.startswith(mine) or mine.startswith(theirs))
+
+
+def callback_key(repo: str, head: str) -> str:
+    """The short, stable callback key for a card bound to ``repo@head`` (#674)."""
+    return hashlib.sha256(f"{repo.lower()}@{str(head).lower()}".encode("utf-8")).hexdigest()[:16]
 
 
 def render(request: Request) -> str:
@@ -93,9 +115,9 @@ def render(request: Request) -> str:
     record = f"Commit `{request.short}` on `{request.branch}`" if request.branch \
         else f"Commit `{request.short}`"
     lines.append(record + (f" — asked by {request.asked_by}" if request.asked_by else "") + ".")
-    if not request.bound():
-        lines.append("No pull request for this branch yet: the approval binds this commit; "
-                     "push again and a fresh card follows.")
+    if not request.number:
+        lines.append("No pull request for this branch yet: the approval binds this commit "
+                     "itself (same commit pushed later keeps this card).")
     return "\n".join(lines)
 
 
@@ -110,8 +132,8 @@ def _files(files: Sequence[str]) -> str:
 
 
 def callback_data(request: Request) -> str:
-    """``ctl:approval:<key>`` for the Approve button; the key is short enough for Telegram."""
-    return f"ctl:{ACTION}:{request.key}"
+    """``ctl:approval:<16-hex key>`` for the Approve button: always inside Telegram's 64."""
+    return f"ctl:{ACTION}:{callback_key(request.repo, request.head)}"
 
 
 def parse_callback(data: str) -> Optional[str]:
