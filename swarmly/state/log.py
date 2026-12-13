@@ -44,6 +44,20 @@ PROJECT_LEASE_TTL_DEFAULT = 3600.0
 PROJECT_LEASE_TTL_MAX = PROJECT_LEASE_TTL_DEFAULT * 2.0
 
 
+def project_lease_ttl(raw: Any, fallback: float = PROJECT_LEASE_TTL_DEFAULT) -> float:
+    """The project-lease TTL both the fold and the client honour (#679, #682).
+
+    A missing value takes *fallback* (the fold's default); anything unreadable or out of
+    range is clamped to ``[0, PROJECT_LEASE_TTL_MAX]``, so the fold and ``ProjectLease``
+    never disagree about whether a claim is live.
+    """
+    try:
+        value = float(raw) if raw is not None else float(fallback)
+    except (TypeError, ValueError):
+        value = 0.0
+    return min(max(value, 0.0), PROJECT_LEASE_TTL_MAX)
+
+
 @dataclass(frozen=True)
 class Op:
     pos: int                       # place in the total order
@@ -325,14 +339,9 @@ class StateLog:
         # A project lease stores its ttl, not an absolute expiry (the swarm lease normalizes
         # that in _apply); liveness is the claim's op time plus that ttl, as ProjectLease reads
         # it -- old and new values alike.
-        raw_ttl = current.get("ttl")
-        try:
-            ttl = float(raw_ttl) if raw_ttl is not None else PROJECT_LEASE_TTL_DEFAULT
-        except (TypeError, ValueError):
-            ttl = 0.0
-        # Clamp what the fold honours, so a claim written before this rule (or in a trusted
-        # snapshot) still cannot hold the project past the ceiling (#679).
-        ttl = min(max(ttl, 0.0), PROJECT_LEASE_TTL_MAX)
+        # One helper for the fold and the client, so a legacy over-cap record reads the same
+        # in both: clamped to the ceiling, a missing ttl at the default (#679, #682).
+        ttl = project_lease_ttl(current.get("ttl"), PROJECT_LEASE_TTL_DEFAULT)
         expires = float(entry.at) + ttl if entry is not None else 0.0
         # A yielded claim keeps its term for the record but is nobody's to renew: the
         # next claim takes the term after it (ProjectLease.state reads it the same way).

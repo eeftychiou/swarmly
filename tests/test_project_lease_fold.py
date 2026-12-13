@@ -15,7 +15,7 @@ from __future__ import annotations
 import unittest
 
 from swarmly.state import keys as K
-from swarmly.state.log import StateLog
+from swarmly.state.log import Entry, StateLog
 from tests.test_state_store import op
 
 PROJECT = "app"
@@ -115,6 +115,25 @@ class ProjectLeaseFoldTests(unittest.TestCase):
         log.add(claim(3, "claudebot", at=1, ttl=7200))        # the documented cap is fine
         self.assertNotIn(3, log.rejected)
         self.assertEqual(str(log.value(K.lease(PROJECT))["holder"]).lower(), "claudebot")
+
+    def test_a_legacy_over_cap_ttl_is_read_at_the_cap(self):
+        """A record written before the cap reads as lapsed at 7200 s, not 10800 s (#682)."""
+        log = StateLog()
+        log.entries[K.lease(PROJECT)] = Entry(
+            value={"holder": "claudebot", "term": 1, "ttl": 10800, "project": PROJECT},
+            version=1, term=1, writer="claudebot", pos=1, at=0.0)
+        log.add(claim(2, "claudebot", base=1, at=8000))
+        self.assertIn(2, log.rejected)
+        self.assertIn("expired", log.rejected[2])
+
+    def test_a_legacy_record_without_a_ttl_uses_the_default(self):
+        """No ttl in the record reads as the 3600 s default, not as already expired."""
+        log = StateLog()
+        log.entries[K.lease(PROJECT)] = Entry(
+            value={"holder": "claudebot", "term": 1, "project": PROJECT},
+            version=1, term=1, writer="claudebot", pos=1, at=0.0)
+        log.add(claim(2, "claudebot", base=1, at=1000))
+        self.assertNotIn(2, log.rejected)
 
     def test_only_the_holder_may_release_and_a_stale_release_changes_nothing(self):
         log = self.log(project_record(1), claim(2, "claudebot", at=0))
