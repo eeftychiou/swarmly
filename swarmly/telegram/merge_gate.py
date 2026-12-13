@@ -668,5 +668,10 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
     if not missing:
         return None
     head = str(view.get("headRefOid") or "")[:7]
-    return (f"the merge gate is not met on head {head}: missing " + "; ".join(missing)
+    said = (f"the merge gate is not met on head {head}: missing " + "; ".join(missing)
             + ". A verdict counts only in a comment that names this head.")
+    if any(str(item).startswith("admin approval for") for item in missing):
+        # The card carries the literal line, but the refusal is the only text a bot sees if
+        # the button could not be delivered, so the fallback stays here too (#677).
+        said += " Or ask the admin for `/approve`."
+    return said
