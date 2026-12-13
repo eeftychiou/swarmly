@@ -56,9 +56,11 @@ class ButtonTests(unittest.TestCase):
         self.assertEqual(line, "/approve eeftychiou/swarmly#671 95de3e0")
         self.assertNotIn(HEAD, line)
 
-    def test_a_local_only_request_has_no_approve_line(self):
+    def test_a_local_only_request_says_what_to_do_instead(self):
         line = ac.fallback_line(request(number=0))
         self.assertIn("no PR", line)
+        self.assertIn("open the PR", line)                  # actionable, not a dead end
+        self.assertIn("/approve eeftychiou/swarmly#<N> 95de3e0", line)
 
 
 class StaleTests(unittest.TestCase):

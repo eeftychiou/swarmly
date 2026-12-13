@@ -308,13 +308,13 @@ def _repo_slug(url: str) -> str:
 
 def _report_data(kind: str, report: Mapping[str, Any], url: str,
                  git: str) -> Dict[str, Any]:
-    """The structured detail a report carries: the protected push (#674), else {}.
+    """The structured detail a report carries: a protected push or merge (#674), else {}.
 
     ``push_checks`` fills branch, head and files; this adds what only the wrapper knows: the
     repository the remote names, the commit subject, and the bot whose push was refused. The
     transport needs all of it to write a card in prose and bind the exact commit.
     """
-    if kind != "protected_path_unapproved" or not report:
+    if kind not in ("protected_path_unapproved", "merge_gate_refused") or not report:
         return {}
     data = dict(report)
     repo = _repo_slug(url)
@@ -377,10 +377,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             merge_gate = None                          # must not break every gh call
             print("swarmly guard: the merge gate could not load", file=sys.stderr)
         if merge_gate is not None:
-            why = merge_gate.check(real, args, dict(os.environ))
+            report: Dict[str, Any] = {}
+            why = merge_gate.check(real, args, dict(os.environ), report=report)
             ledger = os.environ.get("SWARMLY_DRIFT_FILE", "")
             if why:
-                _drift(ledger, "merge_gate_refused", f"gh {' '.join(args)}: {why}")
+                _drift(ledger, "merge_gate_refused", f"gh {' '.join(args)}: {why}",
+                       data=_report_data(
+                           "merge_gate_refused", report, "",
+                           os.environ.get("SWARMLY_REAL_GIT") or "git"))
             elif merge_gate.bypassed(args, os.environ):
                 _drift(ledger, "merge_gate_bypassed", f"gh {' '.join(args)}")
     if why:

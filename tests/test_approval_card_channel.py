@@ -11,11 +11,15 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import mock
 
 from swarmly.telegram import approval_card as ac
+from swarmly.telegram import channel as channel_mod
 from swarmly.telegram import control_press as cp
 from swarmly.telegram import drift as dr
 from swarmly.telegram import governance as gov
+from swarmly.telegram import merge_gate as mg
 from tests.aio import run
 from tests.test_control_center import FakeBot
 from tests.test_telegram_channel import (ADMIN_ID, GROUP, event, make_channel, make_config)
@@ -36,6 +40,13 @@ def request(**kw):
 
 def press(data: str, user: int = ADMIN_ID) -> cp.Press:
     return cp.Press(user_id=user, data=data, at=1000.0)
+
+
+def approve(channel, req):
+    """One card's two taps, through the real press path."""
+    asked = {}
+    run(channel.handle_control_press(press(ac.callback_data(req)), observed=asked))
+    return run(channel.handle_control_press(press("ctl:confirm:" + asked["code"])))
 
 
 def buttons(markup):
@@ -122,6 +133,35 @@ class CardTests(unittest.TestCase):
         run(channel._post_approval_card(request()))
         text = channel._test_sender.sent[-1]["text"]
         self.assertIn("/approve eeftychiou/swarmly#671 95de3e0", text)
+
+
+    def test_two_local_only_cards_keep_distinct_commit_approvals(self):
+        channel = self.channel()
+        one = request(number=0, head=HEAD, branch="deepseek/local-a")
+        two = request(number=0, head=NEW, branch="deepseek/local-b")
+        run(channel._post_approval_card(one))
+        run(channel._post_approval_card(two))
+        approve(channel, one)
+        approve(channel, two)
+        self.assertEqual(len(channel._approvals), 2)
+        self.assertNotIn("eeftychiou/swarmly#0", channel._approvals)
+        # A local-only entry carries no number, so once the commit is PR N the gate still
+        # reads it by repo + head (the same-object-same-approval rule).
+        self.assertTrue(gov.has_approval(channel._approvals, HEAD,
+                                         pr_repo="eeftychiou/swarmly", pr_number=PR))
+        self.assertTrue(gov.has_approval(channel._approvals, NEW,
+                                         pr_repo="eeftychiou/swarmly", pr_number=PR))
+
+    def test_the_pr_lookup_prefers_the_pr_whose_head_is_the_bound_commit(self):
+        channel = self.channel()
+        rows = [{"number": 12, "head": {"sha": "b" * 40, "ref": "other"}},
+                {"number": PR, "head": {"sha": HEAD, "ref": "deepseek/671-gate"}}]
+        done = SimpleNamespace(returncode=0, stdout=json.dumps(rows))
+        with mock.patch.object(channel_mod.subprocess, "run", return_value=done):
+            found = channel._approval_pr("eeftychiou/swarmly", HEAD)
+        self.assertEqual(found["number"], PR)
+        with mock.patch.object(channel_mod.subprocess, "run", return_value=done):
+            self.assertEqual(channel._approval_pr("eeftychiou/swarmly", NEW), {})
 
 
 class PressTests(unittest.TestCase):
@@ -255,6 +295,82 @@ class DriftReportTests(unittest.TestCase):
             self.assertIn("eeftychiou/swarmly#671", text)
             self.assertIn("`95de3e0`", text)
             self.assertIn("asked by DeepSeek", text)
+
+    def test_a_replayed_report_does_not_revive_a_superseded_card(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel()
+            channel.drift = dr.DriftLedger(Path(tmp) / "drift.json", clock=lambda: 1000.0)
+            channel._approval_pr = lambda repo, head: {
+                "number": PR, "title": "a protected change", "author": "DeepSeek",
+                "branch": "deepseek/671-gate", "head": ""}
+            rows = [
+                channel.drift.make("protected_path_unapproved", "push A", at=900.0,
+                                   data={"repo": "eeftychiou/swarmly", "branch": "b",
+                                         "head": HEAD,
+                                         "files": ["swarmly/telegram/roles/qa-tester.md"]}),
+                channel.drift.make("protected_path_unapproved", "push B", at=950.0,
+                                   data={"repo": "eeftychiou/swarmly", "branch": "b",
+                                         "head": NEW,
+                                         "files": ["swarmly/telegram/roles/qa-tester.md"]}),
+            ]
+            channel.drift.rows.extend(rows)
+            channel.drift._save()
+            run(channel._approvals_tick(now=1000.0))
+            old = channel._approval_cards[request().key]
+            self.assertTrue(old.stale)
+            for moment in (1001.0, 1002.0, 1003.0):     # the beat replays both rows each time
+                run(channel._approvals_tick(now=moment))
+            self.assertTrue(old.stale)                  # replaying A is not a new push of A
+            self.assertNotEqual(channel._approval_refusal(old.key), "")
+            observed = {}
+            run(channel.handle_control_press(press(ac.callback_data(request())),
+                                             observed=observed))
+            self.assertEqual(observed.get("verdict"), cp.REFUSED)
+
+
+class MergeReportTests(unittest.TestCase):
+    def channel(self):
+        channel = make_channel(make_config(control={"chat_id": GROUP, "topic_id": 307}))
+        channel.bot = FakeBot(shared_pin=True)
+        channel.control_round = lambda: None
+        return channel
+
+    def test_a_refused_merge_reports_the_pr_head_and_the_tick_posts_a_card(self):
+        view = {
+            "headRefOid": HEAD, "baseRefOid": "b" * 40, "number": 547,
+            "url": "https://github.com/eeftychiou/swarmly/pull/547",
+            "title": "a protected change", "author": {"login": "eeftychiou"},
+            "headRefName": "deepseek/674-approval-card",
+            "files": [{"path": "AGENTS.md"}], "comments": [],
+            "statusCheckRollup": [{"name": "lint", "status": "COMPLETED",
+                                   "conclusion": "SUCCESS"}],
+            "commits": [{"authors": [{"name": "DeepSeek"}]}],
+        }
+        with TemporaryDirectory() as tmp:
+            env = {"SWARMLY_ALIAS": "DeepSeek",
+                   "SWARMLY_PROTECTED_PATHS": json.dumps(["AGENTS.md"]),
+                   "SWARMLY_APPROVALS_FILE": str(Path(tmp) / "missing.json")}
+            report = {}
+            why = mg.check("gh", ["pr", "merge", "547"], env, view=view, report=report)
+            self.assertIsNotNone(why)
+            self.assertIn("an approval card is waiting above", why)
+            self.assertEqual(report["repo"], "eeftychiou/swarmly")
+            self.assertEqual(report["number"], 547)
+            self.assertEqual(report["head"], HEAD)
+            self.assertEqual(report["files"], ["AGENTS.md"])
+
+            channel = self.channel()
+            channel.drift = dr.DriftLedger(Path(tmp) / "drift.json", clock=lambda: 1000.0)
+            row = channel.drift.make("merge_gate_refused", "gh pr merge 547", at=950.0,
+                                     data=report)
+            channel.drift.rows.append(row)
+            channel.drift._save()
+            run(channel._approvals_tick(now=1000.0))
+            self.assertEqual(len(channel.bot.sent), 1)
+            card = channel._approval_cards[request(head=HEAD, number=547).key]
+            self.assertEqual(card.request.head, HEAD)
+            self.assertEqual(card.request.number, 547)
+            self.assertIn("eeftychiou/swarmly#547", channel.bot.sent[0]["text"])
 
 
 if __name__ == "__main__":      # pragma: no cover

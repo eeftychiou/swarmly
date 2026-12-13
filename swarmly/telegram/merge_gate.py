@@ -602,12 +602,17 @@ def bypassed(args: Sequence[str], env: Any) -> bool:
 
 
 def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
-          view: Optional[Dict[str, Any]] = None, cwd: Optional[str] = None) -> Optional[str]:
+          view: Optional[Dict[str, Any]] = None, cwd: Optional[str] = None,
+          report: Optional[Dict[str, Any]] = None) -> Optional[str]:
     """Why the merge in *args* is refused, or None to let it run (also when the gate cannot
     read the PR: an unreadable PR is gh's to report, not the gate's to invent).
 
-    *view* and *cwd* are for tests and embedded callers: a view is the ``gh pr view`` JSON,
+    *view* and *cwd* are for tests and embedded callers: a view is the ``gh pr merge`` JSON,
     and *cwd* is the checkout whose git object store can answer for the heads in it.
+
+    *report*, when given, is filled with the card's structured detail when the refusal is
+    ``missing admin approval`` (#674): the guard writes it on the drift inbox, so a refused
+    `gh pr merge` posts the same kind of card a refused protected push does.
     """
     if _off(env):
         return None
@@ -620,7 +625,8 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
             done = subprocess.run(
                 [real_gh, "pr", "view", *([number] if number else []), *target["repo_args"],
                  "--json",
-                 "headRefOid,baseRefOid,statusCheckRollup,comments,commits,files,url,number"],
+                 "headRefOid,baseRefOid,statusCheckRollup,comments,commits,files,url,number,"
+                 "title,author,headRefName"],
                 capture_output=True, text=True, timeout=60, env=env, cwd=cwd)
             view = json.loads(done.stdout) if done.returncode == 0 else None
         except (OSError, subprocess.SubprocessError, ValueError):
@@ -646,6 +652,19 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
         pr_number=pr_num,
         patches=patches,
     )
+    if report is not None:
+        full_head = str(view.get("headRefOid") or "")
+        hit = gov.matching_protected_paths(_pr_files(view), protected_paths)
+        repo, num = _pr_identity(view, pr_repo=repo_arg, pr_number=pr_num)
+        if hit and full_head and repo and not gov.has_approval(
+                approvals, full_head, pr_repo=repo, pr_number=num):
+            author = view.get("author") if isinstance(view.get("author"), dict) else {}
+            report.update({
+                "repo": repo, "number": int(num or 0), "head": full_head,
+                "files": list(hit), "branch": str(view.get("headRefName") or ""),
+                "title": str(view.get("title") or ""),
+                "author": str(author.get("login") or ""),
+            })
     if not missing:
         return None
     head = str(view.get("headRefOid") or "")[:7]

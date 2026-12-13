@@ -15131,7 +15131,15 @@ class AgentChannel:
             rows = json.loads(done.stdout or "[]") if done.returncode == 0 else []
         except (OSError, subprocess.SubprocessError, ValueError):
             return {}
-        row = rows[0] if isinstance(rows, list) and rows else None
+        if not isinstance(rows, list):
+            return {}
+        # One commit can belong to several PRs (a cherry-pick, a branch reused). Only the PR
+        # whose own head is this exact commit is *this* request's PR; anything else would put
+        # the wrong number and link on the card (#674 review).
+        bound = head.lower()
+        matching = [row for row in rows if isinstance(row, dict)
+                    and str((row.get("head") or {}).get("sha") or "").lower() == bound]
+        row = matching[0] if matching else None
         if not isinstance(row, dict):
             return {}
         pr_head = row.get("head") if isinstance(row.get("head"), dict) else {}
@@ -15195,7 +15203,8 @@ class AgentChannel:
             logger.debug("approval cards: the drift inbox did not fold", exc_info=True)
         posted = 0
         for row in list(getattr(self.drift, "rows", ())):
-            if getattr(row, "kind", "") != "protected_path_unapproved":
+            if getattr(row, "kind", "") not in ("protected_path_unapproved",
+                                                "merge_gate_refused"):
                 continue
             if getattr(row, "reset", False) or not getattr(row, "data", None):
                 continue
@@ -15203,7 +15212,8 @@ class AgentChannel:
                 continue                           # too old to still be a live push
             try:
                 request = await self._approval_request_from(row.data, now=moment)
-                if request is not None and await self._post_approval_card(request, now=moment):
+                if request is not None and await self._post_approval_card(
+                        request, now=moment, report_at=float(getattr(row, "at", 0.0) or 0.0)):
                     posted += 1
             except Exception:                      # noqa: BLE001 - one row, not the beat
                 logger.warning("approval cards: could not post for %r", row.data,
@@ -15221,27 +15231,42 @@ class AgentChannel:
         return str(one.branch or "").lower() == str(other.branch or "").lower()
 
     async def _post_approval_card(self, request: approval_mod.Request, *,
-                                  now: Optional[float] = None
+                                  now: Optional[float] = None,
+                                  report_at: Optional[float] = None
                                   ) -> Optional[approval_mod.Card]:
-        """Post, or update in place, the one card for the commit *request* binds."""
+        """Post, or update in place, the one card for the commit *request* binds.
+
+        *report_at* is when the report was written (the drift row's own time). It is what tells
+        a fresh push of the same commit from the beat replaying a report that is already on the
+        ledger: only a report newer than the moment the card went stale revives it (#674 review).
+        """
         if not isinstance(request, approval_mod.Request) or not request.bound():
             return None
         moment = self._clock() if now is None else float(now)
+        reported = (float(report_at) if report_at is not None
+                    else float(request.at or moment))
         cards = self._approval_cards
         existing = cards.get(request.key)
         if existing is not None:
             if existing.stale:
+                stale_at = float(existing.extra.get("stale_at") or 0.0)
+                if stale_at and reported <= stale_at:
+                    return existing          # a replay, not a new push: the old card stays stale
                 # The same commit is pushed again after being superseded: the object is the
                 # same, so its card becomes live again instead of a second one being posted.
                 existing.stale = False
                 existing.extra.pop("moved_to", None)
+                existing.extra.pop("stale_at", None)
+                await self._refresh_approval_card(existing, request, force=True)
+                self._save_approval_cards()
+                return existing
             await self._refresh_approval_card(existing, request)
             return existing
         for card in list(cards.values()):
             if card.stale or card.key == request.key:
                 continue
             if self._same_approval_request(card.request, request):
-                await self._stale_card(card, request.head)
+                await self._stale_card(card, request.head, now=moment)
         chat_id, thread_id = self._approval_place()
         card = approval_mod.Card(request=request, chat_id=chat_id, thread_id=thread_id,
                                  posted_at=moment)
@@ -15251,9 +15276,10 @@ class AgentChannel:
         return card
 
     async def _refresh_approval_card(self, card: approval_mod.Card,
-                                     request: approval_mod.Request) -> None:
+                                     request: approval_mod.Request, *,
+                                     force: bool = False) -> None:
         """Edit a live card when its request gained a PR or a title; nothing when unchanged."""
-        if request == card.request:
+        if request == card.request and not force:
             return
         card.request = request
         text = approval_mod.render(request)
@@ -15320,9 +15346,11 @@ class AgentChannel:
             return False
         return True
 
-    async def _stale_card(self, card: approval_mod.Card, moved_to: str) -> None:
+    async def _stale_card(self, card: approval_mod.Card, moved_to: str, *,
+                          now: Optional[float] = None) -> None:
         """#674 criterion 3: the old card is marked stale and loses its Approve button."""
         card.stale = True
+        card.extra["stale_at"] = self._clock() if now is None else float(now)
         card.extra["moved_to"] = str(moved_to or "")
         short = str(moved_to or "")[:7]
         text = (approval_mod.render(card.request)
@@ -15337,7 +15365,10 @@ class AgentChannel:
         from swarmly.telegram import governance as gov
         changed = False
         for card in self._approval_cards.values():
-            if gov.pr_key(card.request.repo, card.request.number) != key_pr:
+            request = card.request
+            card_key = (gov.pr_key(request.repo, request.number) if request.number
+                        else f"{request.repo.lower()}@{str(request.head).lower()}")
+            if card_key != key_pr:
                 continue
             if not card.extra.get("approved_at"):
                 continue
@@ -15392,15 +15423,24 @@ class AgentChannel:
             presser_id = int(presser or 0)
         except (TypeError, ValueError):
             presser_id = 0
+        # A PR-bound card writes the same `owner/repo#N` key `/approve` does. A local-only
+        # commit has no PR number: keying it `#0` made two branches overwrite each other and
+        # made the entry invisible to the gate once the commit became PR N, so it is keyed by
+        # the commit and carries no `number` (the head+repo match still lets the gate read it).
+        if request.number:
+            key_pr = gov.pr_key(request.repo, request.number)
+            number_field: Dict[str, Any] = {"number": int(request.number)}
+        else:
+            key_pr = f"{request.repo.lower()}@{head}"
+            number_field = {}
         entry: Dict[str, Any] = {
             "repo": request.repo,
-            "number": int(request.number),
+            **number_field,
             "head": head,
             "approved_by": presser_id,
             "approved_at": now_iso(),
             "recorded_by": self.config.identity.alias,
         }
-        key_pr = gov.pr_key(request.repo, request.number)
 
         def do_approve(current: Dict[str, Dict[str, Any]]
                        ) -> Tuple[bool, Dict[str, Dict[str, Any]]]:

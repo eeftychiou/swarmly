@@ -152,8 +152,9 @@ def fallback_line(request: Request) -> str:
     """The literal line to paste when the button cannot be delivered (#674 criterion 6)."""
     if request.number:
         return f"/approve {request.repo}#{request.number} {request.short}"
-    return (f"no button could be delivered for {request.repo} `{request.branch}`: the push "
-            f"needs the admin on the host (there is no PR to /approve yet)")
+    return (f"no button could be delivered for {request.repo} `{request.branch}`: this commit "
+            f"has no PR yet, so there is nothing to /approve — open the PR and the card "
+            f"returns (then `/approve {request.repo}#<N> {request.short}`)")
 
 
 def request_from_report(data: Any) -> Optional[Request]:
