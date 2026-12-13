@@ -156,13 +156,20 @@ def _merge_pr(args: Sequence[str]) -> str:
     return ""
 
 
-def attribution(alias: str, term: int, sha: str) -> str:
+def attribution(alias: str, term: int, sha: str, single_verifier: str = "") -> str:
     """The one comment a merge leaves behind: who merged, at which lease term, at which
-    commit (#228). A term or SHA the transport could not read is left out, never guessed."""
+    commit (#228). A term or SHA the transport could not read is left out, never guessed.
+
+    *single_verifier* is the bot that gave both the review and the QA when fewer than three
+    eligible bots were up (#647): the merge line says so, so the admin can see the PR had only
+    one checker.
+    """
     who = alias.strip() or "an unnamed bot"
     lease = f" (lease term {int(term)})" if int(term) > 0 else ""
     at = f" at {sha.strip()}" if sha.strip() else ""
-    return f"Merged by {who}{lease}{at}"
+    one = (f" — single verifier ({single_verifier.strip()}: review + QA)"
+           if single_verifier.strip() else "")
+    return f"Merged by {who}{lease}{at}{one}"
 
 
 def merge_sha(real: str, pr: str, run: "Runner",
@@ -179,7 +186,8 @@ def merge_sha(real: str, pr: str, run: "Runner",
 
 
 def comment_merge(real: str, args: Sequence[str], env: Mapping[str, str],
-                  run: "Runner", *, global_options: Sequence[str] = ()) -> Optional[str]:
+                  run: "Runner", *, global_options: Sequence[str] = (),
+                  single_verifier: str = "") -> Optional[str]:
     """Post the attribution comment after a merge this guard ran, or None when there is
     nobody to attribute it to (an unguarded run) or no PR to comment on.
 
@@ -203,13 +211,41 @@ def comment_merge(real: str, args: Sequence[str], env: Mapping[str, str],
         term = int(str(env.get(TERM_ENV) or "0").strip() or 0)
     except ValueError:
         term = 0
-    body = attribution(alias, term, merge_sha(real, pr, run, global_options))
+    body = attribution(alias, term, merge_sha(real, pr, run, global_options),
+                       single_verifier=single_verifier)
     code, out = run([real, *global_options, "pr", "comment", pr, "--body", body])
     if code != 0:
         print(f"swarmly guard: merged, but the attribution comment on #{pr} failed: "
               f"{out.strip()[:200]}", file=sys.stderr)
         return None
     return body
+
+
+#: A head named in a verdict comment (#647): the freeze happens when the review is posted,
+#: and the comment is the only place the guard learns which head was reviewed.
+_HEAD_IN_TEXT = re.compile(r"\b[0-9a-fA-F]{7,40}\b")
+
+
+def _comment_body(args: Sequence[str]) -> str:
+    """The body a ``gh pr comment`` writes, read from ``-b/--body`` or ``-F/--body-file``."""
+    words = list(args)
+    for idx, word in enumerate(words):
+        if word in ("-b", "--body") and idx + 1 < len(words):
+            return words[idx + 1]
+        if word.startswith("--body="):
+            return word.split("=", 1)[1]
+        if word in ("-F", "--body-file") and idx + 1 < len(words):
+            try:
+                return Path(words[idx + 1]).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return ""
+    return ""
+
+
+def _comment_head(body: str) -> str:
+    """The first 7-40 hex token in a verdict comment: the head it names, or ""."""
+    found = _HEAD_IN_TEXT.findall(body or "")
+    return found[0].lower() if found else ""
 
 
 def _gh_run(argv: Sequence[str]) -> "tuple[int, str]":
@@ -368,6 +404,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     git = os.environ.get("SWARMLY_REAL_GIT") or "git"
     branch = _current_branch(git, split_git(args)[0]) if tool == "git" else None
     why = refusal(os.environ.get("SWARMLY_ROLE", ""), tool, args, branch)
+    merge_gate: Any = None
+    outcome: Dict[str, Any] = {}
     if not why and tool == "gh":
         # The merge gate (admin, 24 Oct): review merge + QA pass + green CI on the head.
         sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -378,7 +416,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print("swarmly guard: the merge gate could not load", file=sys.stderr)
         if merge_gate is not None:
             report: Dict[str, Any] = {}
-            why = merge_gate.check(real, args, dict(os.environ), report=report)
+            why = merge_gate.check(real, args, dict(os.environ), report=report,
+                                   outcome=outcome)
             ledger = os.environ.get("SWARMLY_DRIFT_FILE", "")
             if why:
                 _drift(ledger, "merge_gate_refused", f"gh {' '.join(args)}: {why}",
@@ -391,6 +430,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"swarmly guard: refused `{tool} {' '.join(args)}`: {why}.", file=sys.stderr)
         return REFUSED
     code = subprocess.call([real, *args])
+    if code == 0 and tool == "gh" and merge_gate is not None:
+        sub = [word.lower() for word in _words(split_gh(args)[1])]
+        if sub[:2] == ["pr", "comment"]:
+            # #647: a verdict comment is the "first review" moment; freeze who was eligible
+            # then, so a peer going offline before the merge cannot change the result.
+            body = _comment_body(split_gh(args)[1])
+            if merge_gate.verdict_comment(body):
+                merge_gate.freeze_eligibility(dict(os.environ), _comment_head(body))
     # `gh -R owner/repo pr merge 5` merges just as `gh pr merge 5` does, so the comment goes
     # by the subcommand found after the global options -- and repeats that prefix on its own
     # calls, or the SHA and the comment would name this checkout's repository instead (#232).
@@ -399,7 +446,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         # A merge this guard ran leaves one comment saying who merged it, at which term and
         # commit (#228). After the merge, and never in place of its exit code.
         try:
-            comment_merge(real, tail, os.environ, _gh_run, global_options=prefix)
+            comment_merge(real, tail, os.environ, _gh_run, global_options=prefix,
+                          single_verifier=(str(outcome.get("who") or "")
+                                           if outcome.get("single_verifier") else ""))
         except Exception:                          # noqa: BLE001 - the merge stands
             print("swarmly guard: the attribution comment failed", file=sys.stderr)
     return code
@@ -482,7 +531,7 @@ def _gh_wrapper_cmd(run: str, alias: str, term: int) -> str:
 
 
 def prepare(folder: Path, role: str, env: Dict[str, str], *, alias: str = "",
-            term: int = 0, drift: str = "", approvals: str = "",
+            term: int = 0, drift: str = "", approvals: str = "", eligible: str = "",
             protected_paths: Optional[Sequence[str]] = None) -> Dict[str, str]:
     """Write the gh wrapper and the git hooks into ``folder`` and return ``env`` with them in
     force, or ``env`` unchanged when they cannot be written.
@@ -529,6 +578,8 @@ def prepare(folder: Path, role: str, env: Dict[str, str], *, alias: str = "",
         out["SWARMLY_DRIFT_FILE"] = drift
     if approvals:
         out["SWARMLY_APPROVALS_FILE"] = approvals
+    if eligible:
+        out["SWARMLY_MERGE_ELIGIBLE_FILE"] = eligible
     elif "SWARMLY_APPROVALS_FILE" not in out:
         safe_alias = re.sub(r"[^a-z0-9_.-]+", "_", str(alias or "").lower()).strip("._")
         out["SWARMLY_APPROVALS_FILE"] = str(

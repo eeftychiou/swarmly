@@ -588,6 +588,7 @@ class AgentAdapter(ABC):
         self.acting_coordinator: bool = False       # holds the lease: guarded as coordinator
         self.drift_path: str = ""                   # the drift ledger the guard reports to
         self.approvals_path: str = ""               # <state.dir>/approvals.json for the guard
+        self.eligible_path: str = ""                # online members/roles for the merge gate
         self.protected_paths: Optional[List[str]] = None  # governance.protected_paths
         self.lease_term: int = 0                    # the term that lease is at (#228)
         self.guard_dir: Optional[Path] = None       # where guard.py's wrappers go
@@ -640,6 +641,7 @@ class AgentAdapter(ABC):
             role = "coordinator" if self.acting_coordinator else self.role_name
             env = prepare(self.guard_dir, role, env, alias=self.alias, term=self.lease_term,
                           drift=self.drift_path, approvals=self.approvals_path,
+                          eligible=self.eligible_path,
                           protected_paths=self.protected_paths)
         return env
 

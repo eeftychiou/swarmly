@@ -183,6 +183,12 @@ def _names_head(body: str, head: str) -> bool:
 
 _PATCH_FILE_ENV = "SWARMLY_MERGE_PATCH_FILE"
 _PATCH_FILE_DEFAULT = "merge-patches.json"
+
+#: #647: the online project members and their roles, written by the transport's beat. The
+#: guard freezes the snapshot at the first verdict comment for a head, so a peer going offline
+#: later never flips a PR's result; the gate reads the frozen copy, else this live one.
+_ELIGIBLE_FILE_ENV = "SWARMLY_MERGE_ELIGIBLE_FILE"
+_ELIGIBLE_FILE_DEFAULT = "merge-eligible.json"
 _HEADS_KEPT_PER_PR = 20
 _HEAD_TOKEN = re.compile(r"\b([0-9a-f]{7,40})\b", re.IGNORECASE)
 
@@ -312,6 +318,109 @@ def _save_records(path: Optional[str], data: Dict[str, Any]) -> None:
 def _record_key(view: Dict[str, Any]) -> str:
     repo, number = _pr_identity(view)
     return f"{repo.lower()}#{number}" if repo and number else ""
+
+
+def eligible_path(env: Optional[Mapping[str, str]]) -> Optional[str]:
+    """Where the transport publishes the online project members (#647)."""
+    values = dict(env or {})
+    path = str(values.get(_ELIGIBLE_FILE_ENV) or "").strip()
+    if path:
+        return path
+    approvals = str(values.get("SWARMLY_APPROVALS_FILE") or "").strip()
+    if approvals:
+        return os.path.join(os.path.dirname(approvals) or ".", _ELIGIBLE_FILE_DEFAULT)
+    return None
+
+
+def load_eligibility(env: Optional[Mapping[str, str]]) -> Dict[str, List[str]]:
+    """``alias -> roles`` for the online project members, or {} when the file is absent.
+
+    A missing file means "unknown", not "nobody": the gate then keeps the old behaviour
+    instead of inventing a separation rule from data it never read.
+    """
+    path = eligible_path(env)
+    if not path:
+        return {}
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    bots = data.get("bots") if isinstance(data, dict) else data
+    if not isinstance(bots, dict):
+        return {}
+    out: Dict[str, List[str]] = {}
+    for alias, roles in bots.items():
+        name = str(alias).strip().lstrip("@")
+        if not name:
+            continue
+        if isinstance(roles, dict):
+            if roles.get("online") is False:
+                continue
+            roles = roles.get("roles") or []
+        if isinstance(roles, str):
+            roles = [part.strip() for part in roles.split(",") if part.strip()]
+        out[name] = [str(role) for role in (roles or []) if str(role).strip()]
+    return out
+
+
+def frozen_eligibility(env: Optional[Mapping[str, str]], head: str) -> Dict[str, List[str]]:
+    """The eligibility snapshot frozen for *head* at its first verdict, or {}."""
+    if not head:
+        return {}
+    records = _load_records(_patch_path(dict(env or {})))
+    frozen = records.get("eligibility") if isinstance(records, dict) else None
+    row = frozen.get(str(head).lower()) if isinstance(frozen, dict) else None
+    if row is None and isinstance(frozen, dict):
+        # The verdict comment names the head short (7-40 chars); the gate has the full sha.
+        # A prefix match in either direction is the same commit for this record.
+        wanted = str(head).lower()
+        for key, candidate in frozen.items():
+            held = str(key).lower()
+            if held and (wanted.startswith(held) or held.startswith(wanted)):
+                row = candidate
+                break
+    bots = row.get("bots") if isinstance(row, dict) else None
+    if not isinstance(bots, dict):
+        return {}
+    out: Dict[str, List[str]] = {}
+    for alias, roles in bots.items():
+        name = str(alias).strip().lstrip("@")
+        if name:
+            out[name] = [str(role) for role in (roles or []) if str(role).strip()]
+    return out
+
+
+def freeze_eligibility(env: Optional[Mapping[str, str]], head: str) -> bool:
+    """Freeze the live snapshot for *head* if it is not frozen yet; True when written.
+
+    First verdict wins: a later comment (a second reviewer, a fix round) must not refresh the
+    snapshot, or the very offline it exists to absorb would change the PR's result.
+    """
+    values = dict(env or {})
+    head = str(head or "").strip().lower()
+    if not head:
+        return False
+    bots = load_eligibility(values)
+    if not bots:
+        return False
+    path = _patch_path(values)
+    records = _load_records(path)
+    if not isinstance(records.get("eligibility"), dict):
+        records["eligibility"] = {}
+    if head in records["eligibility"]:
+        return False
+    records["eligibility"][head] = {"bots": bots, "at": time.time()}
+    _save_records(path, records)
+    return True
+
+
+def verdict_comment(body: str) -> bool:
+    """Whether *body* carries a review verdict, a QA word or a security verdict (#647)."""
+    text = body or ""
+    return bool(_REVIEW_MERGE.search(text) or _REVIEW_FIX.search(text)
+                or _QA_PASS.search(text) or _QA_FAIL.search(text)
+                or re.search(r"(?i)\bsecurity\b\W{0,6}(?:pass|fail)", text))
 
 
 def _mentioned_heads(view: Dict[str, Any]) -> List[str]:
@@ -479,6 +588,8 @@ def evaluate(
     pr_repo: str = "",
     pr_number: Optional[int] = None,
     patches: Optional[Mapping[str, str]] = None,
+    eligible: Optional[Mapping[str, Sequence[str]]] = None,
+    single: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
     """What the PR still lacks on its head; empty when the gate is met.
 
@@ -490,6 +601,12 @@ def evaluate(
     comment that names an older head counts only when that head's signature equals the current
     head's, so a clean rebase carries the review and an edited patch does not. Anything absent
     means the comment does not count.
+
+    *eligible* (#647) maps the online project members to their roles, frozen at the PR's first
+    verdict. With three or more, the reviewer and the QA must be different bots; with fewer,
+    the same bot may give both and *single* is filled with ``single_verifier``/``who`` so the
+    merge line can say the PR had only one checker. No snapshot means unknown, so the gate
+    keeps the old reading instead of inventing a rule from data it never read.
     """
     head = str(view.get("headRefOid") or "")
     missing: List[str] = []
@@ -501,6 +618,7 @@ def evaluate(
     present = patches if isinstance(patches, Mapping) else {}
     current_patch = present.get(head) if head else None
     review = qa = None
+    review_by = qa_by = None
     unsigned = own = quarantined_hit = False
     for comment in view.get("comments") or []:
         body = str((comment or {}).get("body") or "")
@@ -526,23 +644,42 @@ def evaluate(
             continue
         if _REVIEW_FIX.search(body):
             review = "fix-first"
+            review_by = who
         elif _REVIEW_MERGE.search(body):
             review = "merge"
+            review_by = who
         said = qa_statement(body)
         if said == "fail":
             qa = "fail"
+            qa_by = who
         elif said == "pass":
             qa = "pass"
+            qa_by = who
         elif said == "withheld":
             # A later withheld or still-pending pass withdraws an earlier one: "latest
             # verdict wins" has to mean the latest *QA statement*, not only the latest one
             # that says pass (#659, #667).
             qa = None
+            qa_by = None
     if review != "merge":
         missing.append("a reviewer's merge verdict" + (" (the latest says fix-first)"
                                                         if review == "fix-first" else ""))
     if qa != "pass":
         missing.append("a QA pass" + (" (the latest says fail)" if qa == "fail" else ""))
+    eligible_aliases = {str(name).strip().lower() for name in (eligible or {})
+                        if str(name).strip()}
+    if review == "merge" and qa == "pass" and review_by and qa_by:
+        same = review_by.lower() == qa_by.lower()
+        if same and len(eligible_aliases) >= 3:
+            # Three bots are up, so one bot must not both review and QA the same PR (#647).
+            missing.append("a reviewer and a QA from different bots "
+                           "(three eligible bots are up)")
+        elif same and single is not None and eligible_aliases:
+            # Two (or fewer) known bots: one may give both, and the merge is marked single
+            # verifier in its line so the admin can see it had only one checker (#647). No
+            # snapshot at all is unknown, not "two" -- it is never marked from a guess.
+            single["single_verifier"] = True
+            single["who"] = review_by
     if _authored_by(view, alias):
         missing.append(f"a coordinator other than the PR's author ({str(alias).strip()})")
     hit = gov.matching_protected_paths(_pr_files(view), protected_paths)
@@ -603,7 +740,8 @@ def bypassed(args: Sequence[str], env: Any) -> bool:
 
 def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
           view: Optional[Dict[str, Any]] = None, cwd: Optional[str] = None,
-          report: Optional[Dict[str, Any]] = None) -> Optional[str]:
+          report: Optional[Dict[str, Any]] = None,
+          outcome: Optional[Dict[str, Any]] = None) -> Optional[str]:
     """Why the merge in *args* is refused, or None to let it run (also when the gate cannot
     read the PR: an unreadable PR is gh's to report, not the gate's to invent).
 
@@ -613,6 +751,10 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
     *report*, when given, is filled with the card's structured detail when the refusal is
     ``missing admin approval`` (#674): the guard writes it on the drift inbox, so a refused
     `gh pr merge` posts the same kind of card a refused protected push does.
+
+    *outcome*, when given, is filled on a passing gate with ``single_verifier`` (and who gave
+    both verdicts) when fewer than three eligible bots were up (#647), so the merge line can
+    say the PR had only one checker.
     """
     if _off(env):
         return None
@@ -642,6 +784,9 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
     repo_arg = _repo_from_args(target["repo_args"])
     pr_num = int(number) if number and number.isdigit() else None
     patches = reviewed_patches(view, cwd=cwd, env=env)
+    head_full = str(view.get("headRefOid") or "")
+    eligible = frozen_eligibility(env, head_full) or load_eligibility(env)
+    single: Dict[str, Any] = {}
     missing = evaluate(
         view,
         alias=str(env.get("SWARMLY_ALIAS") or ""),
@@ -651,6 +796,8 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
         pr_repo=repo_arg,
         pr_number=pr_num,
         patches=patches,
+        eligible=eligible,
+        single=single,
     )
     if report is not None:
         full_head = str(view.get("headRefOid") or "")
@@ -666,6 +813,8 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
                 "author": str(author.get("login") or ""),
             })
     if not missing:
+        if outcome is not None:
+            outcome.update(single)
         return None
     head = str(view.get("headRefOid") or "")[:7]
     return (f"the merge gate is not met on head {head}: missing " + "; ".join(missing)

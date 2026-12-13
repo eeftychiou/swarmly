@@ -14422,6 +14422,9 @@ class AgentChannel:
             self.state_link.sync_approvals(self.state_link.store)
         ap_path = self._approvals_path()
         adapter.approvals_path = str(ap_path) if ap_path is not None else ""
+        # #647: the merge gate reads the online members/roles frozen at a PR's first verdict.
+        eligible = self._publish_merge_eligibility()
+        adapter.eligible_path = str(eligible) if eligible is not None else ""
         adapter.protected_paths = list(self.config.governance.protected_paths)
         self._remember_work_place(event.chat_id, event.thread_id)  # where peer-back goes
         adapter.lease_term = self._turn_term()
@@ -15030,6 +15033,39 @@ class AgentChannel:
             return approvals_file(self.config)
         except Exception:                                  # noqa: BLE001 - optional
             return None
+
+    def _publish_merge_eligibility(self) -> Optional[Path]:
+        """Write the online project members and their roles for the merge gate (#647).
+
+        A PR's eligibility is snapshotted at its first verdict, so this file only has to say
+        who is up *now*; the guard freezes it. A bot the presence table does not know (or
+        reports DOWN, frozen or paused) is left out: an unknown bot is not an online one.
+        """
+        path = _state_file(self.config, "merge-eligible")
+        if path is None:
+            return None
+        mine = str(self.config.identity.alias or "").strip().lower()
+        bots: Dict[str, List[str]] = {}
+        for alias, role in self.control_roles().items():
+            name = str(alias).strip()
+            if not name:
+                continue
+            if name.lower() != mine:
+                state = str(self.peer_state(name) or "").lower()
+                if state in (snapshot_mod.DOWN, snapshot_mod.FROZEN, snapshot_mod.PAUSED):
+                    continue
+            bots[name] = [part.strip() for part in str(role or "").split(",")
+                          if part.strip()]
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(f".tmp-{os.getpid()}")
+            tmp.write_text(json.dumps({"bots": bots, "at": time.time()},
+                                      indent=1, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            logger.warning("merge eligibility: could not write %s", path, exc_info=True)
+            return None
+        return path
 
     def _mirror_approvals(self, approvals: Dict[str, Dict[str, Any]]) -> bool:
         from swarmly.telegram.governance import load_approvals, save_approvals
