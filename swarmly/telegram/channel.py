@@ -15254,9 +15254,16 @@ class AgentChannel:
                     return existing          # a replay, not a new push: the old card stays stale
                 # The same commit is pushed again after being superseded: the object is the
                 # same, so its card becomes live again instead of a second one being posted.
+                # This is A/B/A: the newer card for the same request must go stale too, or the
+                # admin sees two live cards and a press could overwrite the real head (#677).
                 existing.stale = False
                 existing.extra.pop("moved_to", None)
                 existing.extra.pop("stale_at", None)
+                for other in list(cards.values()):
+                    if other is existing or other.stale:
+                        continue
+                    if self._same_approval_request(other.request, request):
+                        await self._stale_card(other, request.head, now=moment)
                 await self._refresh_approval_card(existing, request, force=True)
                 self._save_approval_cards()
                 return existing
