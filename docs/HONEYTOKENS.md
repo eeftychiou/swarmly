@@ -129,6 +129,35 @@ A message carrying a token that arrives *from* someone else is refused, but the 
 is not frozen, because it never read the decoy. The sender's own transport is the one that
 freezes.
 
+## The security review list
+
+`security.review_paths` is a sibling setting, read by the merge gate rather than the tripwires:
+a PR that touches any of its globs cannot merge until a bot that is **not one of its authors**
+posts a `Security: pass` for the head, in a comment of its own (the security-reviewer's role is
+that line and nothing else):
+
+    Security review at 1ed2f28.
+
+    Security: pass
+
+    — Codex
+
+`Security: block` refuses the merge and says so, and `Security: fail` reads as a block. It is
+config-only for the same reason as the tripwires: a boundary a chat or the dashboard could switch
+off is no boundary (AGENTS.md §6, rule 5). An explicit empty list is the only off switch:
+
+```yaml
+# config.yaml
+security:
+  review_paths: []            # off for this bot
+  # review_paths: ["docs/**"] # or replace the default with your own globs
+```
+
+Unset means the default list, never "off": the protected paths (`governance.protected_paths`),
+the role guard and the gate itself, auth and membership, the sandbox, the tripwires, token
+handling, the pages that render them, and `.github/**` (a workflow change is the supply chain).
+The transport passes the list to the guard, which hands it to the merge gate.
+
 ## Limits
 
 This is a tripwire, not a boundary, like the role guard. An agent with

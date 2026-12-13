@@ -684,7 +684,8 @@ def evaluate(
             # Either side missing its signature is a fresh review, never a free pass.
             if not current_patch or present.get(named) != current_patch:
                 continue
-        if not any(rx.search(body) for rx in (_REVIEW_FIX, _REVIEW_MERGE, _QA_FAIL, _QA_PASS)):
+        if not any(rx.search(body) for rx in (_REVIEW_FIX, _REVIEW_MERGE, _QA_FAIL,
+                                              _QA_PASS, _SECURITY)):
             continue
         who = signer(body)
         if who is None:
@@ -726,8 +727,8 @@ def evaluate(
                                                         if review == "fix-first" else ""))
     if qa != "pass":
         missing.append("a QA pass" + (" (the latest says fail)" if qa == "fail" else ""))
-    # No list means "not configured" (the guard on an older transport, or a test): the
-    # requirement is off. Passing None here would fall back to governance's *protected* paths.
+    # check() fills in the default list when the environment does not carry one; a caller that
+    # passes None itself (tests, embedded callers) asked for no security paths: off.
     security_hit = (gov.matching_protected_paths(_pr_files(view), security_paths)
                     if security_paths else [])
     if security_hit and security != "pass":
@@ -860,6 +861,11 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
     quarantined = load_quarantine_aliases(env.get("SWARMLY_QUARANTINE_FILE"))
     protected_paths = gov.parse_protected_paths_env(env.get("SWARMLY_PROTECTED_PATHS"))
     security_paths = gov.parse_protected_paths_env(env.get("SWARMLY_SECURITY_REVIEW_PATHS"))
+    if security_paths is None:
+        # An unset variable means the default list (#648 review): a guard whose caller does not
+        # know the setting is not a reason to drop the requirement. Only an explicit ``[]``
+        # turns it off.
+        security_paths = list(gov.DEFAULT_SECURITY_REVIEW_PATHS)
     repo_arg = _repo_from_args(target["repo_args"])
     pr_num = int(number) if number and number.isdigit() else None
     patches = reviewed_patches(view, cwd=cwd, env=env)

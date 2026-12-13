@@ -46,7 +46,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
 from swarmly.telegram.devenv import DevenvSettings
 from swarmly.telegram.devenv import parse_settings as parse_devenv
-from swarmly.telegram.governance import DEFAULT_PROTECTED_PATHS
+from swarmly.telegram.governance import DEFAULT_PROTECTED_PATHS, DEFAULT_SECURITY_REVIEW_PATHS
 from swarmly.telegram.sandbox import UNSANDBOXABLE_TYPES, SandboxSettings
 from swarmly.telegram.sandbox import parse_settings as parse_sandbox
 
@@ -1358,28 +1358,6 @@ class WebSettings:
     #: ``init_max_age``. A long read window is low risk: the payload is still signature-checked
     #: and admin-only, and writes keep the short ``init_max_age`` window.
     read_max_age: float = 86400.0
-
-
-#: Paths whose change needs a ``Security: pass`` as well as the normal review (#648): the
-#: guard, the gate itself, auth/membership, the sandbox, the tripwires, token handling and the
-#: pages that render them. ``security.review_paths`` replaces this list.
-DEFAULT_SECURITY_REVIEW_PATHS: Tuple[str, ...] = (
-    "swarmly/telegram/guard.py",
-    "swarmly/telegram/push_checks.py",
-    "swarmly/telegram/merge_gate.py",
-    "swarmly/telegram/authority.py",
-    "swarmly/telegram/membership.py",
-    "swarmly/telegram/config.py",
-    "swarmly/telegram/sandbox.py",
-    "swarmly/telegram/honeytokens.py",
-    "swarmly/telegram/redact.py",
-    "swarmly/telegram/local_token.py",
-    "swarmly/telegram/endpoint.py",
-    "swarmly/telegram/audit.py",
-    "swarmly/telegram/webui.py",
-    "swarmly/telegram/desk/**",
-    "swarmly/telegram/adapters/**",
-)
 
 
 @dataclass

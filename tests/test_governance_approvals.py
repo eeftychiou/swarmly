@@ -515,6 +515,10 @@ class TestMergeGateProtectedPaths(unittest.TestCase):
             env = {
                 "SWARMLY_ALIAS": "Claude",
                 "SWARMLY_APPROVALS_FILE": str(ap_path),
+                # This fixture is about admin approval, not the security review (#648); the
+                # security list has its own tests, so opt out explicitly instead of relying
+                # on an unset variable (which now means the default list).
+                "SWARMLY_SECURITY_REVIEW_PATHS": "[]",
             }
             with mock.patch.object(mg.subprocess, "run", return_value=done) as run_mock:
                 why = mg.check("gh", ["pr", "merge", "547"], env)
@@ -534,6 +538,7 @@ class TestMergeGateProtectedPaths(unittest.TestCase):
                 "SWARMLY_ALIAS": "Claude",
                 "SWARMLY_APPROVALS_FILE": str(Path(tmp) / "missing.json"),
                 "SWARMLY_PROTECTED_PATHS": "[]",
+                "SWARMLY_SECURITY_REVIEW_PATHS": "[]",
             }
             with mock.patch.object(mg.subprocess, "run", return_value=done):
                 self.assertIsNone(mg.check("gh", ["pr", "merge", "547"], env_empty))

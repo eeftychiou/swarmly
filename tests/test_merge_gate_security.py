@@ -26,6 +26,11 @@ def comment(who="Claudebot", *, security=None, head=HEAD):
     return {"body": "\n".join(lines)}
 
 
+def security_only(said, who="Claudebot", head=HEAD):
+    """The security-reviewer's own comment: the ``Security:`` line and nothing else."""
+    return {"body": f"Security review at {head[:7]}.\n\nSecurity: {said}\n\n— {who}"}
+
+
 def view(comments, *, files, authors=("DeepSeek",)):
     return {
         "headRefOid": HEAD, "number": 547,
@@ -82,6 +87,30 @@ class SecurityGateTests(unittest.TestCase):
                            view=view([comment()], files=["README.md"]))
         self.assertIsNone(why)
 
+    def test_a_standalone_security_pass_is_read(self):
+        with TemporaryDirectory() as tmp:
+            why = mg.check("gh", ["pr", "merge", "547"], env(tmp, GUARD),
+                           view=view([comment(), security_only("pass")], files=GUARD))
+        self.assertIsNone(why)
+
+    def test_a_standalone_security_block_refuses(self):
+        with TemporaryDirectory() as tmp:
+            why = mg.check("gh", ["pr", "merge", "547"], env(tmp, GUARD),
+                           view=view([comment(), security_only("block")], files=GUARD))
+        self.assertIsNotNone(why)
+        self.assertIn("Security: block", why)
+
+    def test_an_unset_variable_means_the_default_list(self):
+        with TemporaryDirectory() as tmp:
+            bare = env(tmp, GUARD)
+            del bare["SWARMLY_SECURITY_REVIEW_PATHS"]
+            for path in (GUARD[0], ".github/workflows/ci.yml"):
+                with self.subTest(path=path):
+                    why = mg.check("gh", ["pr", "merge", "547"], bare,
+                                   view=view([comment()], files=[path]))
+                    self.assertIsNotNone(why)
+                    self.assertIn("Security: pass", why)
+
     def test_an_empty_list_disables_the_requirement(self):
         with TemporaryDirectory() as tmp:
             why = mg.check("gh", ["pr", "merge", "547"], env(tmp, []),
@@ -95,6 +124,13 @@ class SecurityConfigTests(unittest.TestCase):
         self.assertIn("swarmly/telegram/guard.py", config.security.review_paths)
         self.assertIn("swarmly/telegram/webui.py", config.security.review_paths)
         self.assertIn("swarmly/telegram/desk/**", config.security.review_paths)
+
+    def test_the_default_covers_workflows(self):
+        config = make_config()
+        self.assertIn(".github/**", config.security.review_paths)
+        # design §6.1: the protected paths too, not just the code that handles tokens.
+        self.assertIn("SECURITY.md", config.security.review_paths)
+        self.assertIn("swarmly/telegram/roles/**", config.security.review_paths)
 
     def test_the_list_can_be_overridden(self):
         config = make_config(security={"review_paths": ["docs/**", "auth/**"]})
