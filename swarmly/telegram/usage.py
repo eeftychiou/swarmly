@@ -70,7 +70,8 @@ class Entry:
     adapter: str = ""
     account: str = ""
     #: Token kinds kept apart; a kind the adapter does not report is ``None``, never 0.
-    #: ``tokens_in`` stays the sum of the reported input kinds for older readers.
+    #: ``tokens_in`` stays the sum of the reported input kinds for older readers;
+    #: ``tokens_reasoning`` is already included in ``tokens_out`` (do not add it again).
     tokens_fresh_in: Optional[int] = None
     tokens_cache_read: Optional[int] = None
     tokens_cache_write: Optional[int] = None

@@ -55,6 +55,7 @@ from swarmly.telegram.adapters.base import (
     rules_digest,
     save_state,
     turn_card,
+    usage_tokens,
 )
 from swarmly.telegram.adapters.handover import HANDOVER_PROMPT, NO_HANDOVER_LEAD, Handovers
 from swarmly.telegram.config import AdapterSettings, ConfigError
@@ -101,6 +102,8 @@ class CodexAdapter(SubprocessAdapter):
     """
 
     TYPE = "codex"
+    TOKEN_KINDS = ("tokens_fresh_in", "tokens_cache_read", "tokens_out",
+                   "tokens_reasoning")
     SESSIONS_STATE = "codex-sessions"
 
     def transcript_roots(self) -> List[Path]:
@@ -238,7 +241,7 @@ class CodexAdapter(SubprocessAdapter):
                     self._retired.discard(context_id)
                 if reply.ok and taking_over:
                     self._handovers.done(context_id)
-                used = reply.meta.get("input_tokens")
+                used = _input_tokens_from_meta(reply.meta)
                 limit = self._token_limit()
                 if reply.ok and limit and isinstance(used, int) and used >= limit and found:
                     # Every call re-reads the whole thread, so a long topic costs more each
@@ -353,12 +356,7 @@ class CodexAdapter(SubprocessAdapter):
             return super().parse_output(out, duration)
         thread_id, text, error = parse_codex_events(out)
         meta: Dict[str, Any] = {"conversation": thread_id} if thread_id else {}
-        used = codex_input_tokens(out)
-        if used is not None:
-            meta["input_tokens"] = used
-        wrote = codex_output_tokens(out)
-        if wrote is not None:
-            meta["output_tokens"] = wrote               # the ledger had input only (#125)
+        meta.update(codex_tokens(out))                  # split kinds; the ledger sums input
         if error and not text:
             return AdapterReply(ok=False, error=f"{self.alias} failed: {error}",
                                 duration_seconds=duration, meta=meta)
@@ -457,10 +455,9 @@ def parse_codex_events(out: str):
     return thread_id, text, error
 
 
-def codex_input_tokens(out: str) -> Optional[int]:
-    """The session's input tokens so far: ``turn.completed`` reports a running total for
-    the thread (cached tokens included), so the last one is the session's size."""
-    used = None
+def _last_turn_usage(out: str) -> Optional[Dict[str, Any]]:
+    """The ``usage`` of the last ``turn.completed`` event, or None."""
+    found: Optional[Dict[str, Any]] = None
     for line in (out or "").splitlines():
         line = line.strip()
         if not line.startswith("{") or "turn.completed" not in line:
@@ -470,29 +467,51 @@ def codex_input_tokens(out: str) -> Optional[int]:
         except ValueError:
             continue
         usage = event.get("usage") if isinstance(event, dict) else None
-        if event.get("type") == "turn.completed" and isinstance(usage, dict) \
-                and isinstance(usage.get("input_tokens"), int):
-            used = usage["input_tokens"]
-    return used
+        if event.get("type") == "turn.completed" and isinstance(usage, dict):
+            found = usage
+    return found
+
+
+def codex_tokens(out: str) -> Dict[str, int]:
+    """The last ``turn.completed`` usage, with the cache and reasoning kinds split out (§6.2).
+
+    Codex reports a running total for the thread (``input_tokens`` includes
+    ``cached_input_tokens``), so the fresh input is the difference and the parts add back up
+    to the old total. A kind it does not report stays absent; a reported 0 is kept.
+    """
+    usage = _last_turn_usage(out)
+    return usage_tokens(usage) if usage is not None else {}
+
+
+def codex_input_tokens(out: str) -> Optional[int]:
+    """The session's input tokens so far: ``turn.completed`` reports a running total for
+    the thread (cached tokens included), so the last one is the session's size."""
+    usage = _last_turn_usage(out)
+    value = usage.get("input_tokens") if usage is not None else None
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 \
+        else None
+
+
+def _input_tokens_from_meta(meta: Any) -> Optional[int]:
+    """The total input a Codex reply read: the sum of its split kinds, or the old key."""
+    if not isinstance(meta, dict):
+        return None
+    parts = [meta.get(key) for key in
+             ("tokens_fresh_in", "tokens_cache_read", "tokens_cache_write")]
+    known = [value for value in parts
+             if isinstance(value, int) and not isinstance(value, bool) and value >= 0]
+    if known:
+        return sum(known)
+    legacy = meta.get("input_tokens")
+    return legacy if isinstance(legacy, int) and not isinstance(legacy, bool) else None
 
 
 def codex_output_tokens(out: str) -> Optional[int]:
     """Output tokens from the last ``turn.completed`` event, counted the same way as input."""
-    wrote = None
-    for line in (out or "").splitlines():
-        line = line.strip()
-        if not line.startswith("{") or "turn.completed" not in line:
-            continue
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        usage = event.get("usage") if isinstance(event, dict) else None
-        if event.get("type") == "turn.completed" and isinstance(usage, dict) \
-                and isinstance(usage.get("output_tokens"), int) \
-                and not isinstance(usage.get("output_tokens"), bool):
-            wrote = usage["output_tokens"]
-    return wrote
+    usage = _last_turn_usage(out)
+    value = usage.get("output_tokens") if usage is not None else None
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 \
+        else None
 
 
 def _readable(detail) -> Optional[str]:

@@ -243,13 +243,30 @@ NO_REPLY = "NO_REPLY"
 _SILENT_LEAD = re.compile(r"^(?:\s*@\w+[:,]?)*\s*")
 
 
+#: The token kinds the ledger keeps apart (dashboard v2 §6.2). A kind an adapter does not
+#: report is unknown (``None``) in the ledger, never 0; a reported 0 stays 0. The input kinds
+#: (fresh, cache read, cache write) are disjoint and add up to ``tokens_in``;
+#: ``tokens_reasoning`` is a detail already included in ``tokens_out``, never added on top.
+LEDGER_TOKEN_KINDS: Tuple[str, ...] = (
+    "tokens_fresh_in", "tokens_cache_read", "tokens_cache_write", "tokens_out",
+    "tokens_reasoning",
+)
+
+
 def usage_tokens(data: Any) -> Dict[str, int]:
-    """``tokens_in``/``tokens_out`` from a result's ``usage`` block, or nothing (issue #125).
+    """The token kinds a result's ``usage`` block reports, kept apart (§6.2), or nothing.
 
     Two shapes are read. Claude's ``input_tokens`` leaves the prompt cache out, so the cache
-    reads and writes are added back (live: 192 tokens for 17 turns that cost $4.60). The
-    OpenAI/DeepSeek shape's ``prompt_tokens`` already counts its cache hits. A count that is
-    not reported stays out, so the ledger records unknown rather than zero.
+    read and write are separate kinds and ``tokens_fresh_in`` is the input itself (live: 192
+    tokens for 17 turns that cost $4.60). The OpenAI/DeepSeek shape's ``prompt_tokens``
+    already counts its cache hits, so the hit count is split out of it
+    (``tokens_fresh_in = prompt_tokens - cached``) and the parts still add up to the old
+    total. OpenAI/Codex-style ``input_tokens`` with ``cached_input_tokens`` or
+    ``input_tokens_details`` also counts its cache inside input, so that is split the same
+    way. Reasoning details (``completion_tokens_details.reasoning_tokens`` or
+    ``reasoning_output_tokens``) are kept apart from ``tokens_out``, which already includes
+    them (do not add reasoning on top of output). A kind that is not reported is absent, so
+    the ledger records unknown rather than zero; a reported 0 is kept.
     """
     usage = data.get("usage") if isinstance(data, dict) else None
     if not isinstance(usage, dict):
@@ -268,19 +285,61 @@ def usage_tokens(data: Any) -> Dict[str, int]:
                 return value
         return None
 
+    def nested(*paths: Tuple[str, str]) -> Optional[int]:
+        for outer, inner in paths:
+            block = usage.get(outer)
+            if isinstance(block, dict):
+                value = block.get(inner)
+                if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                    return value
+        return None
+
     found: Dict[str, int] = {}
-    fresh = count("input_tokens", "inputTokens")
-    if fresh is not None:
-        found["tokens_in"] = fresh + sum(
-            count(source) or 0 for source in (
-                "cache_creation_input_tokens", "cache_read_input_tokens",
-                "cacheCreationInputTokens", "cacheReadInputTokens",
-            ))
-    elif count("prompt_tokens", "promptTokens") is not None:
-        found["tokens_in"] = count("prompt_tokens", "promptTokens") or 0
+    separate_cache = count("cache_read_input_tokens", "cacheReadInputTokens",
+                           "cache_read_tokens", "cacheReadTokens")
+    input_details_cache = nested(("input_tokens_details", "cached_tokens"),
+                                 ("inputTokensDetails", "cachedTokens"))
+    cached_input = count("cached_input_tokens", "cachedInputTokens")
+    cache_read = separate_cache
+    for value in (count("prompt_cache_hit_tokens", "promptCacheHitTokens"),
+                  nested(("prompt_tokens_details", "cached_tokens"),
+                         ("promptTokensDetails", "cachedTokens")),
+                  input_details_cache, cached_input):
+        if cache_read is None:
+            cache_read = value
+    cache_write = count("cache_creation_input_tokens", "cacheCreationInputTokens",
+                        "cache_write_tokens", "cacheWriteTokens")
+    inp = count("input_tokens", "inputTokens")
+    prompt = count("prompt_tokens", "promptTokens")
+    if inp is not None:
+        inside_input = separate_cache is None and (
+            input_details_cache is not None or cached_input is not None)
+        if inside_input and cache_read is not None:
+            found["tokens_fresh_in"] = max(0, inp - cache_read)
+        else:
+            found["tokens_fresh_in"] = inp
+    elif prompt is not None:
+        found["tokens_fresh_in"] = max(0, prompt - (cache_read or 0))
+    else:
+        miss = count("prompt_cache_miss_tokens", "promptCacheMissTokens")
+        if miss is not None:
+            found["tokens_fresh_in"] = miss
+    if cache_read is not None:
+        found["tokens_cache_read"] = cache_read
+    if cache_write is not None:
+        found["tokens_cache_write"] = cache_write
     out = count("output_tokens", "outputTokens", "completion_tokens", "completionTokens")
     if out is not None:
         found["tokens_out"] = out
+    reasoning = count("reasoning_tokens", "reasoningTokens",
+                      "reasoning_output_tokens", "reasoningOutputTokens")
+    if reasoning is None:
+        reasoning = nested(("completion_tokens_details", "reasoning_tokens"),
+                           ("completionTokensDetails", "reasoningTokens"),
+                           ("output_tokens_details", "reasoning_tokens"),
+                           ("outputTokensDetails", "reasoningTokens"))
+    if reasoning is not None:
+        found["tokens_reasoning"] = reasoning
     return found
 
 
@@ -556,6 +615,9 @@ class AgentAdapter(ABC):
     WANTS_TOPIC_RECAP = False
     #: Resumes one session per discussion, so it remembers its own turns there.
     KEEPS_TOPIC_SESSION = False
+    #: Which ledger token kinds this runtime can report (dashboard v2 §6.2). A kind outside
+    #: this set is unknown (``None``), never 0; each adapter's recorded-JSON test pins it.
+    TOKEN_KINDS: Tuple[str, ...] = ()
 
     def topic_mode(self, context_id: Optional[str]) -> str:
         """See ``topic_mode`` (module level)."""

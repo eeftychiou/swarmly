@@ -408,6 +408,13 @@ class TestARaisedTurn(unittest.TestCase):
 class TestTheAdapterReports(unittest.TestCase):
     """Claude's own JSON carries the tokens; the ledger only knows what the adapter passes on."""
 
+    def assertTokenKinds(self, adapter, reply):
+        """The tokens_* keys an adapter reports are within its declared capability."""
+        keys = {key for key in (reply.meta or {}) if key.startswith("tokens_")}
+        declared = set(type(adapter).TOKEN_KINDS)
+        self.assertTrue(keys <= declared,
+                        f"{type(adapter).__name__} reported {sorted(keys - declared)}")
+
     def test_claude_tokens_land_in_the_meta(self):
         from swarmly.telegram.adapters.claude import ClaudeAdapter
         adapter = ClaudeAdapter("Hermes")
@@ -415,38 +422,78 @@ class TestTheAdapterReports(unittest.TestCase):
                               "total_cost_usd": 0.2, "num_turns": 1,
                               "usage": {"input_tokens": 11, "output_tokens": 4}})
         reply = adapter.parse_output(payload, 1.0)
-        self.assertEqual((reply.meta["tokens_in"], reply.meta["tokens_out"]), (11, 4))
+        self.assertEqual((reply.meta["tokens_fresh_in"], reply.meta["tokens_out"]), (11, 4))
         self.assertEqual(reply.meta["total_cost_usd"], 0.2)
+        self.assertNotIn("tokens_cache_read", reply.meta)       # not reported, not 0
+        self.assertTokenKinds(adapter, reply)
 
-    def test_claude_input_counts_the_prompt_cache(self):
+    def test_claude_input_counts_the_prompt_cache_as_separate_kinds(self):
         # Live: 192 input tokens for 17 turns that cost $4.60, because the cache was left out.
         from swarmly.telegram.adapters.claude import ClaudeAdapter
+        adapter = ClaudeAdapter("Hermes")
         payload = json.dumps({"result": "done", "subtype": "success", "total_cost_usd": 0.3,
                               "usage": {"input_tokens": 12, "output_tokens": 900,
                                         "cache_creation_input_tokens": 3000,
                                         "cache_read_input_tokens": 40000}})
-        reply = ClaudeAdapter("Hermes").parse_output(payload, 1.0)
-        self.assertEqual((reply.meta["tokens_in"], reply.meta["tokens_out"]), (43012, 900))
+        reply = adapter.parse_output(payload, 1.0)
+        self.assertEqual((reply.meta["tokens_fresh_in"],
+                          reply.meta["tokens_cache_read"],
+                          reply.meta["tokens_cache_write"],
+                          reply.meta["tokens_out"]), (12, 40000, 3000, 900))
+        self.assertTokenKinds(adapter, reply)
+        row = us.Entry.from_reply(alias="Hermes", started=NOW, ended=NOW + 1,
+                                  topic="general", reply=reply)
+        self.assertEqual(row.tokens_in, 43012)                   # older readers still see the sum
 
-    def test_reasonix_tokens_land_in_the_meta(self):
+    def test_reasonix_tokens_land_in_the_meta_as_kinds(self):
         # Live, round 5: DeepSeek and Reasonix reported their cost with null tokens.
         with TemporaryDirectory() as tmp:
             from tests.test_reasonix_adapter import config
             from swarmly.telegram.adapters import build_adapter
             adapter = build_adapter(config(tmp))
             adapter._turn_session.set("s1")
-            for usage, expected in (
-                    ({"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 90},
-                     (100, 5)),
+            for usage, expected, total in (
+                    ({"input_tokens": 10, "output_tokens": 5,
+                      "cache_read_input_tokens": 90},
+                     {"tokens_fresh_in": 10, "tokens_cache_read": 90, "tokens_out": 5}, 100),
                     ({"prompt_tokens": 120, "completion_tokens": 7,
-                      "prompt_cache_hit_tokens": 100}, (120, 7))):
+                      "prompt_cache_hit_tokens": 100},
+                     {"tokens_fresh_in": 20, "tokens_cache_read": 100, "tokens_out": 7},
+                     120)):
                 payload = json.dumps({"result": "done", "session_id": "s1",
                                       "total_cost_usd": 0.01, "usage": usage})
                 reply = adapter.parse_output(payload, 1.0)
-                self.assertEqual((reply.meta["tokens_in"], reply.meta["tokens_out"]), expected)
+                parts = {key: value for key, value in reply.meta.items()
+                         if key.startswith("tokens_")}
+                self.assertEqual(parts, expected)
+                self.assertTokenKinds(adapter, reply)
+                row = us.Entry.from_reply(alias="DeepSeek", started=NOW, ended=NOW + 1,
+                                          topic="general", reply=reply)
+                self.assertEqual(row.tokens_in, total)
             reply = adapter.parse_output(json.dumps({"result": "done", "total_cost_usd": 0.01}),
                                          1.0)
-            self.assertNotIn("tokens_in", reply.meta)       # not reported is unknown, not 0
+            self.assertFalse([key for key in reply.meta if key.startswith("tokens_")])
+            self.assertTokenKinds(adapter, reply)
+
+    def test_reasonix_reports_claude_named_cache_write(self):
+        # Reasonix reads Claude-named usage, so cache write is one of its declared kinds.
+        with TemporaryDirectory() as tmp:
+            from tests.test_reasonix_adapter import config
+            from swarmly.telegram.adapters import build_adapter
+            adapter = build_adapter(config(tmp))
+            adapter._turn_session.set("s1")
+            payload = json.dumps({"result": "done", "session_id": "s1",
+                                  "usage": {"input_tokens": 10, "output_tokens": 5,
+                                            "cache_creation_input_tokens": 7}})
+            reply = adapter.parse_output(payload, 1.0)
+            self.assertEqual({key: value for key, value in reply.meta.items()
+                              if key.startswith("tokens_")},
+                             {"tokens_fresh_in": 10, "tokens_cache_write": 7,
+                              "tokens_out": 5})
+            self.assertTokenKinds(adapter, reply)
+            row = us.Entry.from_reply(alias="DeepSeek", started=NOW, ended=NOW + 1,
+                                      topic="general", reply=reply)
+            self.assertEqual(row.tokens_in, 17)
 
     def test_codex_output_tokens_land_in_the_meta(self):
         from swarmly.telegram.adapters.codex import codex_output_tokens
@@ -456,6 +503,33 @@ class TestTheAdapterReports(unittest.TestCase):
                         "usage": {"input_tokens": 5000, "output_tokens": 321}})])
         self.assertEqual(codex_output_tokens(out), 321)
         self.assertIsNone(codex_output_tokens("no events"))
+
+    def test_codex_keeps_cached_and_reasoning_tokens_apart(self):
+        from swarmly.telegram.adapters.codex import CodexAdapter, codex_tokens
+        out = "\n".join([
+            json.dumps({"type": "thread.started", "thread_id": "t1"}),
+            json.dumps({"type": "item.completed",
+                        "item": {"id": "i", "type": "agent_message", "text": "ok"}}),
+            json.dumps({"type": "turn.completed",
+                        "usage": {"input_tokens": 5000, "cached_input_tokens": 4000,
+                                  "output_tokens": 321, "reasoning_output_tokens": 100}})])
+        self.assertEqual(codex_tokens(out), {
+            "tokens_fresh_in": 1000, "tokens_cache_read": 4000,
+            "tokens_out": 321, "tokens_reasoning": 100})
+        self.assertEqual(codex_tokens("no events"), {})
+        zero = json.dumps({"type": "turn.completed",
+                           "usage": {"input_tokens": 50, "cached_input_tokens": 0,
+                                     "output_tokens": 0}})
+        self.assertEqual(codex_tokens(zero), {
+            "tokens_fresh_in": 50, "tokens_cache_read": 0, "tokens_out": 0})
+        adapter = CodexAdapter("Codex", CodexAdapter.default_settings(cwd="/w"))
+        adapter._thread.set("t1")
+        reply = adapter.parse_output(out, 1.0)
+        self.assertEqual(reply.meta["tokens_fresh_in"], 1000)
+        self.assertEqual(reply.meta["tokens_cache_read"], 4000)
+        self.assertEqual(reply.meta["tokens_reasoning"], 100)
+        self.assertNotIn("tokens_cache_write", reply.meta)
+        self.assertTokenKinds(adapter, reply)
 
     def test_nothing_ran_is_zero_not_unknown(self):
         ledger = us.Ledger(None, alias="Hermes", clock=lambda: NOW)
@@ -492,7 +566,7 @@ class TestNoBackgroundTasksInATurn(unittest.TestCase):
 
 
 class TestUsageTokensParsing(unittest.TestCase):
-    """Issue #166: defensive parsing of token usage across CLI result payloads."""
+    """Issue #166 / 6.2: defensive parsing of token usage, with the kinds kept apart."""
 
     def test_nested_claude_usage_with_cache(self):
         from swarmly.telegram.adapters.base import usage_tokens
@@ -504,17 +578,35 @@ class TestUsageTokensParsing(unittest.TestCase):
                 "cache_read_input_tokens": 30,
             }
         }
-        self.assertEqual(usage_tokens(data), {"tokens_in": 150, "tokens_out": 50})
+        self.assertEqual(usage_tokens(data), {
+            "tokens_fresh_in": 100, "tokens_cache_read": 30,
+            "tokens_cache_write": 20, "tokens_out": 50})
 
-    def test_nested_openai_deepseek_usage(self):
+    def test_nested_openai_deepseek_usage_splits_the_prompt_total(self):
         from swarmly.telegram.adapters.base import usage_tokens
         data = {
             "usage": {
                 "prompt_tokens": 200,
                 "completion_tokens": 80,
+                "prompt_tokens_details": {"cached_tokens": 50},
+                "completion_tokens_details": {"reasoning_tokens": 10},
             }
         }
-        self.assertEqual(usage_tokens(data), {"tokens_in": 200, "tokens_out": 80})
+        self.assertEqual(usage_tokens(data), {
+            "tokens_fresh_in": 150, "tokens_cache_read": 50,
+            "tokens_out": 80, "tokens_reasoning": 10})
+
+    def test_deepseek_prompt_cache_hit_is_kept_apart(self):
+        from swarmly.telegram.adapters.base import usage_tokens
+        data = {"usage": {"prompt_tokens": 120, "completion_tokens": 7,
+                          "prompt_cache_hit_tokens": 100}}
+        parts = usage_tokens(data)
+        self.assertEqual(parts, {"tokens_fresh_in": 20, "tokens_cache_read": 100,
+                                 "tokens_out": 7})
+        row = us.Entry.from_reply(alias="DeepSeek", started=NOW, ended=NOW + 1,
+                                  topic="general",
+                                  reply=AdapterReply(text="ok", meta=parts))
+        self.assertEqual(row.tokens_in, 120)
 
     def test_top_level_tokens_without_usage_dict(self):
         from swarmly.telegram.adapters.base import usage_tokens
@@ -523,7 +615,7 @@ class TestUsageTokensParsing(unittest.TestCase):
             "completion_tokens": 120,
             "result": "Success",
         }
-        self.assertEqual(usage_tokens(data), {"tokens_in": 350, "tokens_out": 120})
+        self.assertEqual(usage_tokens(data), {"tokens_fresh_in": 350, "tokens_out": 120})
 
     def test_camel_case_tokens_nested_and_flat(self):
         from swarmly.telegram.adapters.base import usage_tokens
@@ -534,19 +626,132 @@ class TestUsageTokensParsing(unittest.TestCase):
                 "cacheReadInputTokens": 10,
             }
         }
-        self.assertEqual(usage_tokens(nested), {"tokens_in": 50, "tokens_out": 15})
+        self.assertEqual(usage_tokens(nested), {
+            "tokens_fresh_in": 40, "tokens_cache_read": 10, "tokens_out": 15})
 
         flat = {
             "promptTokens": 90,
             "completionTokens": 45,
         }
-        self.assertEqual(usage_tokens(flat), {"tokens_in": 90, "tokens_out": 45})
+        self.assertEqual(usage_tokens(flat), {"tokens_fresh_in": 90, "tokens_out": 45})
+
+    def test_a_reported_zero_stays_zero_and_an_unreported_kind_is_none(self):
+        from swarmly.telegram.adapters.base import usage_tokens
+        data = {"usage": {"input_tokens": 10, "output_tokens": 0,
+                          "cache_read_input_tokens": 0}}
+        parts = usage_tokens(data)
+        self.assertEqual(parts, {"tokens_fresh_in": 10, "tokens_cache_read": 0,
+                                 "tokens_out": 0})
+        row = us.Entry.from_reply(alias="Hermes", started=NOW, ended=NOW + 1,
+                                  topic="general",
+                                  reply=AdapterReply(text="ok", meta=parts))
+        self.assertEqual((row.tokens_cache_read, row.tokens_out), (0, 0))
+        self.assertIsNone(row.tokens_cache_write)
+        self.assertIsNone(row.tokens_reasoning)
+
+    def test_every_shape_and_alias_is_read(self):
+        from swarmly.telegram.adapters.base import usage_tokens
+        cases = [
+            # DeepSeek cache-miss fallback
+            ({"prompt_cache_miss_tokens": 40}, {"tokens_fresh_in": 40}),
+            ({"prompt_cache_miss_tokens": 40, "prompt_cache_hit_tokens": 10},
+             {"tokens_fresh_in": 40, "tokens_cache_read": 10}),
+            ({"promptCacheMissTokens": 40}, {"tokens_fresh_in": 40}),
+            # OpenAI Responses input_tokens total with cached details (snake and camel)
+            ({"input_tokens": 100, "input_tokens_details": {"cached_tokens": 60},
+              "output_tokens": 20},
+             {"tokens_fresh_in": 40, "tokens_cache_read": 60, "tokens_out": 20}),
+            ({"inputTokens": 100, "inputTokensDetails": {"cachedTokens": 60},
+              "outputTokens": 20},
+             {"tokens_fresh_in": 40, "tokens_cache_read": 60, "tokens_out": 20}),
+            ({"input_tokens": 100, "cached_input_tokens": 60},
+             {"tokens_fresh_in": 40, "tokens_cache_read": 60}),
+            ({"inputTokens": 100, "cachedInputTokens": 60},
+             {"tokens_fresh_in": 40, "tokens_cache_read": 60}),
+            # OpenAI/DeepSeek prompt total with cached details
+            ({"prompt_tokens": 100, "prompt_tokens_details": {"cached_tokens": 40}},
+             {"tokens_fresh_in": 60, "tokens_cache_read": 40}),
+            ({"promptTokens": 100, "promptTokensDetails": {"cachedTokens": 40}},
+             {"tokens_fresh_in": 60, "tokens_cache_read": 40}),
+            ({"prompt_tokens": 100, "promptCacheHitTokens": 40},
+             {"tokens_fresh_in": 60, "tokens_cache_read": 40}),
+            # cache write aliases
+            ({"input_tokens": 10, "cache_creation_input_tokens": 5},
+             {"tokens_fresh_in": 10, "tokens_cache_write": 5}),
+            ({"inputTokens": 10, "cacheCreationInputTokens": 5},
+             {"tokens_fresh_in": 10, "tokens_cache_write": 5}),
+            ({"input_tokens": 10, "cache_write_tokens": 5},
+             {"tokens_fresh_in": 10, "tokens_cache_write": 5}),
+            ({"inputTokens": 10, "cacheWriteTokens": 5},
+             {"tokens_fresh_in": 10, "tokens_cache_write": 5}),
+            # cache read aliases
+            ({"input_tokens": 10, "cache_read_tokens": 5},
+             {"tokens_fresh_in": 10, "tokens_cache_read": 5}),
+            ({"inputTokens": 10, "cacheReadTokens": 5},
+             {"tokens_fresh_in": 10, "tokens_cache_read": 5}),
+            # reasoning aliases and nested details
+            ({"prompt_tokens": 100, "completion_tokens": 50, "reasoning_tokens": 7},
+             {"tokens_fresh_in": 100, "tokens_out": 50, "tokens_reasoning": 7}),
+            ({"prompt_tokens": 100, "completion_tokens": 50, "reasoningTokens": 7},
+             {"tokens_fresh_in": 100, "tokens_out": 50, "tokens_reasoning": 7}),
+            ({"prompt_tokens": 100, "completion_tokens": 50, "reasoning_output_tokens": 7},
+             {"tokens_fresh_in": 100, "tokens_out": 50, "tokens_reasoning": 7}),
+            ({"prompt_tokens": 100, "completion_tokens": 50, "reasoningOutputTokens": 7},
+             {"tokens_fresh_in": 100, "tokens_out": 50, "tokens_reasoning": 7}),
+            ({"prompt_tokens": 100, "completion_tokens": 50,
+              "completionTokensDetails": {"reasoningTokens": 7}},
+             {"tokens_fresh_in": 100, "tokens_out": 50, "tokens_reasoning": 7}),
+            ({"prompt_tokens": 100, "completion_tokens": 50,
+              "output_tokens_details": {"reasoning_tokens": 7}},
+             {"tokens_fresh_in": 100, "tokens_out": 50, "tokens_reasoning": 7}),
+            ({"prompt_tokens": 100, "completion_tokens": 50,
+              "outputTokensDetails": {"reasoningTokens": 7}},
+             {"tokens_fresh_in": 100, "tokens_out": 50, "tokens_reasoning": 7}),
+        ]
+        for usage, expected in cases:
+            with self.subTest(usage=usage):
+                self.assertEqual(usage_tokens({"usage": usage}), expected)
 
     def test_antigravity_or_empty_usage_stays_empty(self):
         from swarmly.telegram.adapters.base import usage_tokens
         self.assertEqual(usage_tokens({}), {})
         self.assertEqual(usage_tokens({"result": "plain text output"}), {})
         self.assertEqual(usage_tokens(None), {})
+
+
+class TestTokenCapabilities(unittest.TestCase):
+    """6.2: every adapter declares which token kinds it can report."""
+
+    def test_each_adapter_declares_the_kinds_it_reports(self):
+        from swarmly.telegram.adapters import ADAPTER_TYPES, EchoAdapter, TOKEN_CAPABILITIES
+        from swarmly.telegram.adapters.base import LEDGER_TOKEN_KINDS, SubprocessAdapter
+        kinds = set(LEDGER_TOKEN_KINDS)
+        expected = {
+            "claude": {"tokens_fresh_in", "tokens_cache_read", "tokens_cache_write",
+                       "tokens_out"},
+            "claude_thread": {"tokens_fresh_in", "tokens_cache_read", "tokens_cache_write",
+                              "tokens_out"},
+            "reasonix": {"tokens_fresh_in", "tokens_cache_read", "tokens_cache_write",
+                         "tokens_out", "tokens_reasoning"},
+            "dsh": {"tokens_fresh_in", "tokens_cache_read", "tokens_cache_write",
+                    "tokens_out", "tokens_reasoning"},
+            "codex": {"tokens_fresh_in", "tokens_cache_read", "tokens_out",
+                      "tokens_reasoning"},
+            "codex_thread": set(),
+            "antigravity": {"tokens_fresh_in", "tokens_cache_read", "tokens_out",
+                            "tokens_reasoning"},
+            "antigravity_thread": set(),
+            "hermes": set(),
+            "echo": set(),
+            "custom": set(),
+        }
+        table = dict(TOKEN_CAPABILITIES)
+        self.assertEqual(set(table), set(expected))
+        for kind, wanted in expected.items():
+            self.assertTrue(set(table[kind]) <= kinds, kind)
+            self.assertEqual(set(table[kind]), wanted, kind)
+        self.assertEqual(set(ADAPTER_TYPES), set(expected) - {"echo", "custom"})
+        self.assertEqual(EchoAdapter("e").TOKEN_KINDS, ())
 
 
 if __name__ == "__main__":

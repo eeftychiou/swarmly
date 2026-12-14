@@ -161,6 +161,8 @@ class ClaudeAdapter(SubprocessAdapter):
     """Drive Claude Code in print mode, one process (and one fresh session) per message."""
 
     TYPE = "claude"
+    TOKEN_KINDS = ("tokens_fresh_in", "tokens_cache_read", "tokens_cache_write",
+                   "tokens_out")
     #: ``claude -p`` reads the prompt from stdin when none follows on the command line (#179).
     STDIN_PROMPT = True
 
@@ -273,7 +275,7 @@ class ClaudeAdapter(SubprocessAdapter):
             return super().parse_output(out, duration)
         meta = {key: data[key] for key in ("session_id", "total_cost_usd", "num_turns")
                 if key in data}
-        # Issue #125: the turn ledger wants the tokens, not just the money.
+        # Issue #125 / 6.2: the turn ledger wants the split token kinds, not just the money.
         meta.update(usage_tokens(data))
         model = reported_model(data.get("modelUsage"))
         if model:
