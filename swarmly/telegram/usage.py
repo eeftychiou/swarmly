@@ -85,7 +85,11 @@ class Entry:
 
     def __post_init__(self) -> None:
         parts = (self.tokens_fresh_in, self.tokens_cache_read, self.tokens_cache_write)
-        if any(part is not None for part in parts):
+        # A partial split must not overwrite a reported total (a runtime may report a cache
+        # hit inside prompt_tokens, which is the better number): recompute only when there
+        # is no total yet, or when all three input kinds are reported.
+        if any(part is not None for part in parts) and (
+                self.tokens_in is None or all(part is not None for part in parts)):
             object.__setattr__(self, "tokens_in",
                                sum(part for part in parts if part is not None))
 
@@ -168,13 +172,7 @@ class Entry:
             cost_usd=_money(meta.get("cost_usd") if meta.get("cost_usd") is not None
                             else meta.get("total_cost_usd")),
             cost_kind=_cost_kind(meta.get("cost_kind")),
-            cost_est_usd=_money(meta.get("cost_est_usd")),
-            price_id=str(meta.get("price_id") or ""),
             model=str(meta.get("model") or ""),
-            project=str(meta.get("project") or ""),
-            role=str(meta.get("role") or ""),
-            adapter=str(meta.get("adapter") or ""),
-            account=str(meta.get("account") or ""),
             turn_id=str(meta.get("turn_id") or ""),
             quota_left=_money(meta.get("quota_left")),
             quota_resets_at=_number(meta.get("quota_resets_at")))

@@ -108,7 +108,9 @@ class TestARow(unittest.TestCase):
         reply = AdapterReply(text="hi", meta={
             "tokens_fresh_in": 100, "tokens_cache_read": 20, "tokens_cache_write": 5,
             "tokens_out": 40, "tokens_reasoning": 7, "turn_id": "turn-1",
-            "cost_kind": "api_equivalent"})
+            "cost_kind": "api_equivalent", "project": "app", "role": "developer",
+            "adapter": "dsh", "account": "deepseek-api", "cost_est_usd": 0.5,
+            "price_id": "dsh/deepseek-v4"})
         row = us.Entry.from_reply(alias="DeepSeek", started=NOW, ended=NOW + 1,
                                   topic="general", reply=reply)
         self.assertEqual(row.tokens_in, 125)
@@ -116,6 +118,25 @@ class TestARow(unittest.TestCase):
                           row.tokens_cache_write, row.tokens_out, row.tokens_reasoning),
                          (100, 20, 5, 40, 7))
         self.assertEqual((row.turn_id, row.cost_kind), ("turn-1", "api_equivalent"))
+        # Turn context (6.3) and computed cost (6.4) are the channel's, never adapter meta.
+        self.assertEqual((row.project, row.role, row.adapter, row.account), ("", "", "", ""))
+        self.assertEqual((row.cost_est_usd, row.price_id), (None, ""))
+
+    def test_a_partial_split_keeps_the_reported_tokens_in_total(self):
+        row = us.Entry(alias="DeepSeek", started=NOW, tokens_in=125,
+                       tokens_cache_read=20)
+        self.assertEqual(row.tokens_in, 125)
+        reply = AdapterReply(text="hi", meta={"tokens_in": 125, "tokens_cache_read": 100})
+        from_reply = us.Entry.from_reply(alias="DeepSeek", started=NOW, ended=NOW + 1,
+                                         topic="general", reply=reply)
+        self.assertEqual(from_reply.tokens_in, 125)
+        only = us.Entry(alias="DeepSeek", started=NOW, tokens_fresh_in=100,
+                        tokens_cache_read=20)
+        self.assertEqual(only.tokens_in, 120)               # no total: sum the kinds reported
+        all_three = us.Entry(alias="DeepSeek", started=NOW, tokens_in=999,
+                             tokens_fresh_in=100, tokens_cache_read=20,
+                             tokens_cache_write=5)
+        self.assertEqual(all_three.tokens_in, 125)          # all reported: the sum is exact
 
     def test_a_missing_cost_kind_stays_none(self):
         row = us.Entry.from_reply(alias="DeepSeek", started=NOW, ended=NOW + 1,
