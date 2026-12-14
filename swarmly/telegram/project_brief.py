@@ -131,21 +131,26 @@ def _project_threads(channel: Any, key: str) -> List[Tuple[int, int]]:
 def _items(store: Any, threads: Sequence[Tuple[int, int]]) -> Tuple[List[str], set]:
     """The open tracking issues and work items the project's topics record, de-duplicated.
 
-    Returns the lines in the project's order and the ``#N``s they name, so owed rows can be
-    matched by item as well as by the topic they were made in.
+    A closed topic record is skipped, and so is a closed or abandoned link: a finished round
+    leaves the brief's open items. Returns the lines in the project's order and the ``#N``s
+    they name, so owed rows can be matched by item as well as by the topic they were made in.
     """
     lines: List[str] = []
     numbered: set = set()
     for _chat_id, thread_id in threads:
         record = store.read(K.topic(thread_id)) or {}
-        links = record.get("links") if isinstance(record, dict) else None
+        if not isinstance(record, dict):
+            continue
+        if str(record.get("status") or "open").strip().lower() != "open":
+            continue
+        links = record.get("links")
         for link in links or []:
             if not isinstance(link, dict):
                 continue
             role = str(link.get("role") or "")
             if role not in ("tracking", "work"):
                 continue
-            if role == "work" and str(link.get("status") or "open") != "open":
+            if str(link.get("status") or "open").strip().lower() != "open":
                 continue
             item = item_of(link.get("title")) or item_of(link.get("ref"))
             if not item or item in numbered:
