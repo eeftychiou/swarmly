@@ -5264,7 +5264,40 @@ class AgentChannel:
         self._usage_ledger = ledger
         return ledger
 
-    def record_turn(self, *, started: float, ended: float, event: Any, reply: Any) -> Any:
+    def _turn_context(self, event: Any = None) -> Dict[str, str]:
+        """Billing context at turn time: project key, role, adapter type, account (§7.2).
+
+        Read once when the turn starts, so a membership or role change while the model runs
+        cannot rewrite what the turn was. A project topic records its key and every role the
+        turn carries there (own and lent, in project order, comma-separated as in ``/project
+        assign``); General and unbound topics carry ``""`` for both. Adapter and account are
+        bot-level and recorded on every turn. Never raises: accounting must not fail a turn.
+        """
+        context = {"project": "", "role": "",
+                   "adapter": str(getattr(self.config.adapter, "type", "") or ""),
+                   "account": ""}
+        try:
+            book = prices_mod.effective_book(self.state_link.store)
+            account = book.account_for(self.config.identity.alias)
+            context["account"] = account.id if account is not None else ""
+        except Exception:                                  # noqa: BLE001 - a missing book only blanks it
+            logger.warning("usage: could not resolve the billing account", exc_info=True)
+        try:
+            if event is not None and getattr(event, "chat_id", None) is not None \
+                    and getattr(event, "thread_id", None) is not None:
+                project = self.router.project_for(event.chat_id, event.thread_id)
+                if project is not None:
+                    context["project"] = str(getattr(project, "key", "") or "")
+                    names = self._project_roles(event.chat_id, event.thread_id)
+                    if not names and self.config.identity.role:
+                        names = [self._role_name()]
+                    context["role"] = ",".join(names)
+        except Exception:                                  # noqa: BLE001 - a missing project only blanks it
+            logger.warning("usage: could not resolve the turn's project or role", exc_info=True)
+        return context
+
+    def record_turn(self, *, started: float, ended: float, event: Any, reply: Any,
+                    context: Optional[Dict[str, str]] = None) -> Any:
         """Put one model turn in the ledger. Never raises: accounting must not fail a turn."""
         try:
             topic = "general"
@@ -5273,8 +5306,13 @@ class AgentChannel:
             entry = usage_mod.Entry.from_reply(
                 alias=self.config.identity.alias, started=started, ended=ended,
                 topic=topic, reply=reply)
+            detail = context if isinstance(context, dict) else self._turn_context(event)
             entry = dataclasses.replace(
-                entry, model=entry.model or str(self.config.adapter.model or ""))
+                entry, model=entry.model or str(self.config.adapter.model or ""),
+                project=str(detail.get("project") or ""),
+                role=str(detail.get("role") or ""),
+                adapter=str(detail.get("adapter") or ""),
+                account=str(detail.get("account") or ""))
             return self.usage_ledger().append(entry)
         except Exception:                                  # noqa: BLE001 - accounting is a bonus
             logger.warning("usage: could not record the turn", exc_info=True)
@@ -14826,13 +14864,17 @@ class AgentChannel:
         # Wall-clock start for the ledger (#125): the turn clock is monotonic, the ledger's rows
         # are read against days, so one is anchored here and the other derived from it.
         wall_started = time.time()
+        # §7.2: the billing context is fixed when the turn starts, before the model runs.
+        context = self._turn_context(event)
         try:
             reply = await self._respond(incoming, event)
-            self.record_turn(started=wall_started, ended=time.time(), event=event, reply=reply)
+            self.record_turn(started=wall_started, ended=time.time(), event=event, reply=reply,
+                             context=context)
         except Exception as exc:                          # noqa: BLE001 - a broken adapter must not kill the loop
             # The model may well have run before it raised: a turn that ends in an exception
             # still spent something, so it goes in the ledger as an error row (#125 review).
-            self.record_turn(started=wall_started, ended=time.time(), event=event, reply=None)
+            self.record_turn(started=wall_started, ended=time.time(), event=event, reply=None,
+                             context=context)
             if ticket:
                 self.replies.queue_failed(ticket['id'], "adapter raised before queue confirmation")
             await self._note_adapter_failure(str(exc))

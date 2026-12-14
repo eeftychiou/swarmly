@@ -341,5 +341,19 @@ class AutoPauseTests(CoverageCase):
         self.assertIn("qa-tester", text)
 
 
+class TurnContextTests(CoverageCase):
+    """#699: the role recorded for a turn includes the roles lent to it at turn time."""
+
+    def test_a_lent_role_is_recorded_on_the_turn(self):
+        adapter = Recording("on it")
+        channel, _ = self.channel("Hermes", TWO, up=("Reasonix", "Hermes"), adapter=adapter)
+        self.turn(channel)
+        rows = channel.usage_ledger().entries
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].project, PROJECT)
+        self.assertEqual(set(rows[0].role.split(",")),
+                         {"developer", "architect", "researcher"})
+
+
 if __name__ == "__main__":      # pragma: no cover
     unittest.main()
