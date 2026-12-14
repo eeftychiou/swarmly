@@ -1,0 +1,10 @@
+{
+  "source": "https://api-docs.deepseek.com/quick_start/pricing",
+  "as_of": "2026-12-08",
+  "note": "recorded snapshot of the published USD-per-1M-token rates; no live fetch",
+  "models": {
+    "deepseek-flash": {"in": 0.28, "cache_read": 0.028, "cache_write": 0.28, "out": 0.42},
+    "deepseek-v4-pro": {"in": 0.55, "cache_read": 0.055, "cache_write": 0.55, "out": 2.19}
+  },
+  "off_peak_multiplier": 0.5
+}

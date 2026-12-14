@@ -364,6 +364,12 @@ MENU_COVERAGE: Tuple[Coverage, ...] = (
         "/project add/bind/unbind act on the Telegram topic they are typed in (a dashboard "
         "page never carries raw topic thread ids), and add/remove/import manage swarm-wide "
         "project records in the state store.")),
+    Coverage("price", why=(
+        "the price book is edited from chat in slice 6.4; its rows, windows and source check "
+        "reach the page with the Turns & costs panel in Phase 7 (#545).")),
+    Coverage("account", why=(
+        "billing accounts and plan fees are edited from chat in slice 6.4; their controls "
+        "reach the page with the Turns & costs panel in Phase 7 (#545).")),
 )
 
 _COVERAGE: Dict[str, Coverage] = {row.command: row for row in MENU_COVERAGE}

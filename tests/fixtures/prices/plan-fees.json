@@ -1,0 +1,9 @@
+{
+  "as_of": "2026-12-08",
+  "note": "recorded monthly plan fees from the vendor pricing pages; no live fetch",
+  "accounts": {
+    "claude-max": {"source": "https://claude.com/pricing", "fee_usd_month": 200.00},
+    "chatgpt-pro": {"source": "https://openai.com/chatgpt/pricing/", "fee_usd_month": 200.00},
+    "google-ultra": {"source": "https://one.google.com/about/ai-premium/", "fee_usd_month": 249.99}
+  }
+}

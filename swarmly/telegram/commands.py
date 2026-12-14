@@ -33,6 +33,8 @@ DIAG_COMMANDS = ("ping", "status", "diag", "where", "role")
 MENU_COMMANDS: Tuple[Tuple[str, str], ...] = (
     ("status", "This bot's state, peers, and where it runs"),
     ("usage", "What this bot spent today; add 'all' for the swarm"),
+    ("price", "Admin: show or edit the price book (rows, windows, sources)"),
+    ("account", "Admin: show or edit billing accounts and plan fees"),
     ("swarm", "The swarm: bus, coordinator and members"),
     ("round", "What the open round waits on"),
     ("owed", "What is owed right now: the open rows"),
@@ -108,6 +110,16 @@ _COMMAND_REPLY = re.compile(r"^(?:@\w+[\s:,]*)*(?:\[[^\]\n]{1,40}\]\s*)?"
                             r"|All \d+ config\.yaml project"
                             r"|Usage: /project "
                             r"|⛔ only the admin can manage projects"
+                            r"|Price book: \d+ account"
+                            r"|Price row [A-Za-z0-9_./@*-]+:"
+                            r"|Price row [A-Za-z0-9_./@*-]+ (?:saved|removed)\."
+                            r"|Price: "
+                            r"|Accounts \(\d+\):"
+                            r"|Account [A-Za-z0-9_.-]+:"
+                            r"|Account [A-Za-z0-9_.-]+ (?:saved|removed)\."
+                            r"|Account: "
+                            r"|Usage: /(?:price|account) "
+                            r"|⛔ only the admin can edit accounts and prices"
                             r"|State store is (?:off|not ready)"
                             r"|Run /project (?:bind|unbind) "
                             r")")
