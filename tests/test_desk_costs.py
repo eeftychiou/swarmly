@@ -80,6 +80,9 @@ class AllocationTests(unittest.TestCase):
         self.assertAlmostEqual(account["allocated_by_project"]["app"], 140.0, places=6)
         self.assertAlmostEqual(account["allocated_by_project"]["web"], 60.0, places=6)
         self.assertEqual(account["tokens_by_project"], {"app": 70_000, "web": 30_000})
+        self.assertAlmostEqual(account["unallocated_usd"], 0.0, places=6)
+        # chatgpt-pro (200) and google-ultra (250) are idle this month
+        self.assertAlmostEqual(report["totals"]["unallocated_usd"], 450.0, places=6)
 
     def test_allocation_is_recomputed_live_as_the_month_grows(self):
         rows = [
@@ -113,11 +116,18 @@ class AllocationTests(unittest.TestCase):
                                places=6)
         self.assertAlmostEqual(report["totals"]["plan_fees_usd"], 200.0, places=6)
 
-    def test_an_unused_plan_account_allocates_nothing(self):
+    def test_an_unused_plan_account_allocates_nothing_but_reports_its_fee_unallocated(self):
         report = self.costs.month_costs([], self.book, "2026-12")
         self.assertAlmostEqual(report["totals"]["plan_fees_usd"], 0.0, places=6)
+        self.assertAlmostEqual(report["totals"]["unallocated_usd"], 650.0, places=6)
         self.assertAlmostEqual(report["accounts"]["claude-max"]["allocated_usd"], 0.0,
                                places=6)
+        self.assertAlmostEqual(report["accounts"]["claude-max"]["unallocated_usd"], 200.0,
+                               places=6)
+        self.assertAlmostEqual(report["accounts"]["chatgpt-pro"]["unallocated_usd"], 200.0,
+                               places=6)
+        self.assertAlmostEqual(report["accounts"]["google-ultra"]["unallocated_usd"],
+                               250.0, places=6)
         self.assertEqual(report["accounts"]["claude-max"]["allocated_by_project"], {})
 
 
@@ -147,6 +157,7 @@ class ThreeTotalsTests(unittest.TestCase):
         self.assertAlmostEqual(report["totals"]["spend_usd"], 1.75, places=6)
         self.assertAlmostEqual(report["totals"]["plan_fees_usd"], 200.0, places=6)
         self.assertAlmostEqual(report["totals"]["api_equivalent_usd"], 0.4, places=6)
+        self.assertAlmostEqual(report["totals"]["unallocated_usd"], 450.0, places=6)
         self.assertAlmostEqual(report["by_project"]["app"]["spend_usd"], 1.5, places=6)
         self.assertAlmostEqual(report["by_project"]["web"]["spend_usd"], 0.25, places=6)
         self.assertAlmostEqual(report["by_project"]["app"]["api_equivalent_usd"], 0.4,
@@ -199,6 +210,25 @@ class ThreeTotalsTests(unittest.TestCase):
         self.assertAlmostEqual(report["totals"]["api_equivalent_usd"], 0.0, places=6)
         # allocation is by tokens, so the plan fee still allocates to the project
         self.assertAlmostEqual(report["totals"]["plan_fees_usd"], 200.0, places=6)
+
+
+    def test_a_v2_row_with_empty_account_is_not_rebilled_through_todays_book(self):
+        rows = [entry("Claudebot", ts(2026, 12, 10), project="app", account="",
+                      cost_kind="spend", cost_est_usd=1.0, tokens_in=100, tokens_out=0)]
+        report = self.costs.month_costs(rows, self.book, "2026-12")
+        self.assertAlmostEqual(report["totals"]["spend_usd"], 0.0, places=6)
+        self.assertAlmostEqual(report["accounts"]["claude-max"]["tokens"], 0.0, places=6)
+        self.assertAlmostEqual(report["totals"]["plan_fees_usd"], 0.0, places=6)
+        self.assertEqual(report["by_project"]["app"]["tokens"], 100)
+
+    def test_a_dollar_account_fallback_does_not_apply_to_v2_rows(self):
+        # marked as a v2 row by its adapter, but its account is missing: no account.
+        row = {"alias": "Claudebot", "started": ts(2026, 12, 10), "project": "app",
+               "adapter": "claude", "account": "", "cost_kind": "spend",
+               "tokens_in": 100, "tokens_out": 0, "cost_est_usd": 1.0}
+        report = self.costs.month_costs([row], self.book, "2026-12")
+        self.assertAlmostEqual(report["totals"]["spend_usd"], 0.0, places=6)
+        self.assertAlmostEqual(report["totals"]["plan_fees_usd"], 0.0, places=6)
 
 
 class PartialMonthTests(unittest.TestCase):
@@ -296,6 +326,40 @@ class PlanUseTests(unittest.TestCase):
         self.assertEqual(set(use), {"claude-max", "chatgpt-pro", "google-ultra"})
         self.assertTrue(all(value is None for value in use.values()))
 
+    def test_a_past_month_shows_its_own_quota_not_a_later_months_report(self):
+        rows = [
+            entry("Claudebot", ts(2026, 9, 10), account="claude-max", quota_left=99.0),
+            entry("Claudebot", ts(2026, 11, 10), account="claude-max", quota_left=90.0),
+            entry("Claudebot", ts(2026, 12, 10), account="claude-max", quota_left=5.0),
+            entry("Claudebot", ts(2027, 1, 1, 0, 0), account="claude-max", quota_left=1.0),
+        ]
+        november = self.costs.month_costs(rows, self.book, "2026-11")
+        december = self.costs.month_costs(rows, self.book, "2026-12")
+        october = self.costs.month_costs(rows, self.book, "2026-10")
+        self.assertEqual(november["plan_use"]["claude-max"]["quota_left"], 90.0)
+        self.assertEqual(december["plan_use"]["claude-max"]["quota_left"], 5.0)
+        self.assertEqual(october["plan_use"]["claude-max"]["quota_left"], 99.0)
+
+    def test_a_quota_row_with_no_account_does_not_break_the_report(self):
+        rows = [
+            entry("Hermes", ts(2026, 12, 10), project="app", account="", quota_left=5.0),
+            entry("Claudebot", ts(2026, 12, 10), project="app", account="gone-account",
+                  quota_left=7.0),
+        ]
+        report = self.costs.month_costs(rows, self.book, "2026-12")
+        self.assertTrue(all(value is None for value in report["plan_use"].values()))
+        self.assertTrue(all(value["plan_use"] is None
+                            for value in report["accounts"].values()
+                            if value["billing"] == "plan"))
+
+    def test_an_at_prefixed_alias_is_normalised(self):
+        use = self.costs.plan_use([
+            {"alias": "@Claudebot", "started": ts(2026, 12, 10),
+             "account": "claude-max", "quota_left": 12.0},
+        ], self.book)
+        self.assertEqual(use["claude-max"]["bot"], "Claudebot")
+        self.assertEqual(set(use["claude-max"]["bots"]), {"Claudebot"})
+
 
 class EdgeTests(unittest.TestCase):
     def setUp(self):
@@ -365,6 +429,7 @@ class EdgeTests(unittest.TestCase):
             [entry("Claudebot", ts(2026, 12, 10), project="app", account="free-plan",
                    tokens_in=100, tokens_out=0)], free_book, "2026-12")
         self.assertAlmostEqual(free["totals"]["plan_fees_usd"], 0.0, places=6)
+        self.assertAlmostEqual(free["totals"]["unallocated_usd"], 0.0, places=6)
         self.assertEqual(free["accounts"]["free-plan"]["allocated_by_project"], {})
 
 

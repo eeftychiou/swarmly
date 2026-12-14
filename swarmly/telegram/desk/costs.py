@@ -130,6 +130,10 @@ def _account_id(row: Any, book: Any) -> str:
     direct = str(_value(row, "account", "") or "").strip()
     if direct:
         return direct
+    # Since #717 a v2 row's empty account means "no account at turn time": never re-bill a
+    # past turn through today's book. Only pre-v2 rows fall back to the bot's alias.
+    if _is_v2_row(row):
+        return ""
     alias = _alias(row)
     if not alias:
         return ""
@@ -160,7 +164,8 @@ def plan_use(rows: Iterable[Any], book: Any) -> Dict[str, Optional[Dict[str, Any
 
     Every bot's latest row carrying ``quota_left`` or ``quota_resets_at`` is kept in
     ``bots``; the account headline is the newest report across its bots. A plan with no
-    report maps to ``None``; metered accounts are not part of plan use.
+    report maps to ``None``; metered accounts and rows with no account are not part of
+    plan use.
     """
     reports: Dict[str, Dict[str, Dict[str, Any]]] = {}
     for row in rows or []:
@@ -207,6 +212,7 @@ def _empty_account(account: Any = None) -> Dict[str, Any]:
         "tokens": 0,
         "tokens_by_project": {},
         "allocated_usd": 0.0,
+        "unallocated_usd": 0.0,
         "allocated_by_project": {},
         "spend_usd": 0.0,
         "api_equivalent_usd": 0.0,
@@ -217,11 +223,14 @@ def _empty_account(account: Any = None) -> Dict[str, Any]:
 def month_costs(rows: Iterable[Any], book: Any, month: Any) -> Dict[str, Any]:
     """One UTC month's costs: three totals, by project × bot, allocations and plan use.
 
-    *rows* may be :class:`usage.Entry` objects or JSON mappings. *month* is ``YYYY-MM`` or
-    any epoch timestamp inside it. Plan fees are allocated only when the account has tokens
-    in the month; costs with no estimate or reported value are left out rather than counted
-    as zero. ``partial`` is true for the first month of ledger history and for any month
-    containing rows that carry no ledger v2 fields.
+    *rows* must be the full ledger history (not a rotated window): the first month is the
+    earliest month present in it. *month* is ``YYYY-MM`` or any epoch timestamp inside it.
+    Plan fees are allocated only when the account has tokens in the month (an idle plan's
+    fee is reported as ``unallocated_usd``); costs with no estimate or reported value are
+    left out rather than counted as zero. ``partial`` is true for the first month of ledger
+    history and for any month containing rows that carry no ledger v2 fields. Plan use is
+    the latest quota report as of the month's end, so a past month never shows a later
+    month's quota.
     """
     all_rows = list(rows or [])
     if isinstance(month, str):
@@ -243,7 +252,8 @@ def month_costs(rows: Iterable[Any], book: Any, month: Any) -> Dict[str, Any]:
     partial = bool(month_rows) and (
         key == first_month or any(not _is_v2_row(row) for row in month_rows))
 
-    totals = {"spend_usd": 0.0, "plan_fees_usd": 0.0, "api_equivalent_usd": 0.0}
+    totals = {"spend_usd": 0.0, "plan_fees_usd": 0.0, "unallocated_usd": 0.0,
+              "api_equivalent_usd": 0.0}
     by_project: Dict[str, Dict[str, Any]] = {}
     accounts: Dict[str, Dict[str, Any]] = {}
     for account in getattr(book, "accounts", ()):
@@ -315,8 +325,15 @@ def month_costs(rows: Iterable[Any], book: Any, month: Any) -> Dict[str, Any]:
                 totals["plan_fees_usd"] += amount
         acct["allocated_by_project"] = allocated
         acct["allocated_usd"] = sum(allocated.values())
+        # A plan with no tokens in the month allocates nothing to projects, but the fee is
+        # still real money: report it as unallocated rather than dropping it.
+        unallocated = fee if total_tokens <= 0 else 0.0
+        acct["unallocated_usd"] = unallocated
+        totals["unallocated_usd"] += unallocated
 
-    uses = plan_use(all_rows, book)
+    uses = plan_use([row for row in all_rows
+                     if (_number(_value(row, "started")) is not None
+                         and _number(_value(row, "started")) < end)], book)
     for account_id, use in uses.items():
         if account_id in accounts:
             accounts[account_id]["plan_use"] = use
