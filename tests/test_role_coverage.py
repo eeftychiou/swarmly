@@ -128,6 +128,55 @@ class R3PauseTests(CoverageCase):
         self.assertIn("coordinator", plan.roles["Codex"])
 
 
+class LentRoleBoundaryTests(CoverageCase):
+    """#685: a lent role returns at the lease-renewal round boundary, not on the next read."""
+
+    MEMBERS = {"Reasonix": {"roles": ["coordinator"]},
+               "Hermes": {"roles": ["developer"]},
+               "Codex": {"roles": ["reviewer"]}}
+
+    def test_a_lent_role_survives_the_regular_holders_mid_round_return(self):
+        channel, store = self.channel("Reasonix", self.MEMBERS,
+                                      up=("Reasonix", "Hermes"))
+        claims = channel.check_project_leases(now=self.server())
+        self.assertEqual([claim.alias for claim in claims], ["Reasonix"])
+        plan = channel.project_coverage(PROJECT, now=self.server())
+        self.assertIn("reviewer", plan.acting["Reasonix"])
+        ops = len(store.log.ops)
+        # The regular reviewer comes back mid-round: reads keep the lent reviewer on Reasonix.
+        channel._presence.note(Pulse(alias="Codex", at=self.server()))
+        plan = channel.project_coverage(PROJECT, now=self.server())
+        self.assertIn("reviewer", plan.acting["Reasonix"])
+        self.assertIn("reviewer", plan.roles["Reasonix"])
+        self.assertIn("researcher", plan.acting["Hermes"])  # optional lent role stays too
+        self.assertEqual(len(store.log.ops), ops)      # no role state was written
+        # A transient pause inside the round does not lose the carried roles either.
+        peers = channel._presence.peers
+        behind = self.server() - 120.0
+        peers["Hermes"].last_seen = peers["Codex"].last_seen = behind
+        paused = channel.project_coverage(PROJECT, now=self.server())
+        self.assertIn("only one bot online", paused.paused)
+        peers["Hermes"].last_seen = peers["Codex"].last_seen = self.server()
+        plan = channel.project_coverage(PROJECT, now=self.server())
+        self.assertIn("reviewer", plan.acting["Reasonix"])
+        self.assertIn("researcher", plan.acting["Hermes"])
+        # The lease holder renews at the next boundary: the round token changes and the role
+        # returns to its regular holder; the read itself writes nothing.
+        self.server.t += 1900
+        for alias in ("Hermes", "Codex"):
+            channel._presence.note(Pulse(alias=alias, at=self.server()))
+        self.assertEqual([claim.alias
+                          for claim in channel.check_project_leases(now=self.server())],
+                         ["Reasonix"])
+        ops = len(store.log.ops)
+        plan = channel.project_coverage(PROJECT, now=self.server())
+        self.assertNotIn("reviewer", plan.acting.get("Reasonix", []))
+        self.assertIn("reviewer", plan.roles["Codex"])
+        self.assertNotIn("researcher", plan.acting.get("Hermes", []))
+        self.assertIn("researcher", plan.acting.get("Codex", []))
+        self.assertEqual(len(store.log.ops), ops)
+
+
 class AutoPauseTests(CoverageCase):
     def test_one_bot_online_auto_pauses_without_a_store_write(self):
         channel, store = self.channel("Reasonix", TWO)
@@ -167,6 +216,21 @@ class AutoPauseTests(CoverageCase):
         channel._presence.note(Pulse(alias="Hermes", at=self.server()))
         self.assertFalse(channel.project_auto_paused(PROJECT, now=self.server()))
         self.turn(channel, message_id=12)
+        self.assertEqual(len(adapter.prompts), 1)
+
+    def test_a_second_auto_pause_in_the_same_topic_notifies_again(self):
+        adapter = Recording("on it")
+        channel, _ = self.channel("Reasonix", TWO, adapter=adapter)
+        self.turn(channel)                              # pause notice 1
+        channel._presence.note(Pulse(alias="Hermes", at=self.server()))
+        self.turn(channel, message_id=12)               # recovered: turn runs, notice key cleared
+        self.assertEqual(len(adapter.prompts), 1)
+        self.server.t += 120.0                          # Hermes goes silent again
+        self.assertTrue(channel.project_auto_paused(PROJECT, now=self.server()))
+        self.turn(channel, message_id=13)
+        notices = [said["text"] for said in channel._test_sender.sent
+                   if "auto-paused" in said["text"]]
+        self.assertEqual(len(notices), 2, channel._test_sender.sent)
         self.assertEqual(len(adapter.prompts), 1)
 
     def test_the_pulse_names_who_acts_which_role(self):

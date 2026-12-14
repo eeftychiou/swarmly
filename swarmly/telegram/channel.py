@@ -8625,8 +8625,11 @@ class AgentChannel:
         """Who holds which role in *key*, own and lent, and why it is paused (§6.2).
 
         Derived on every read from the members record and live presence: no store write, so a
-        returned member clears an auto-pause on the next beat. Empty outside a store-lease
-        swarm (one coordinator for every project, §6.3) and for a project with no members.
+        returned member clears an auto-pause on the next beat. A lent role stays with its
+        acting bot for the round token's life -- the live project lease's renewal boundary
+        (§6.3) -- and returns when that boundary moves, never on a mid-round presence flap.
+        Empty outside a store-lease swarm (one coordinator for every project, §6.3) and for a
+        project with no members.
         """
         empty = role_rules.Coverage({}, {}, "")
         if not self.store_lease_on():
@@ -8640,8 +8643,62 @@ class AgentChannel:
         moment = self._lease_clock() if now is None else float(now)
         up = [alias for alias in members if self._project_member_up(alias, now=moment)]
         security = bool(getattr(getattr(self.config, "security", None), "review_paths", None))
-        return role_rules.coverage(members, up,
-                                   needed=role_rules.needed_roles(security=security))
+        token = self._project_round_token(key, moment)
+        cache = self.__dict__.setdefault("_coverage_rounds", {})
+        carry: Dict[str, str] = {}
+        if token is not None:
+            entry = cache.get(key)
+            if entry is not None and entry[0] == token:
+                for alias, roles in entry[1].items():
+                    for role in roles:
+                        carry.setdefault(role, alias)
+        plan = role_rules.coverage(members, up,
+                                   needed=role_rules.needed_roles(security=security),
+                                   carry=carry)
+        if token is None:
+            cache.pop(key, None)
+        elif plan.paused:
+            # A transient pause inside the round keeps its lent roles for the unpause; a new
+            # round token starts fresh.
+            if key not in cache or cache[key][0] != token:
+                cache[key] = (token, {})
+        else:
+            cache[key] = (token, {alias: list(roles)
+                                  for alias, roles in plan.acting.items() if roles})
+        if not plan.paused:
+            # #685 review item 6: once the project recovers, its auto-pause notice key is
+            # cleared, so a later auto-pause in the same topic tells the admin again.
+            auto_key = f"auto:{key}"
+            told = getattr(self, "_disabled_project_told", None)
+            if told and any(entry[2] == auto_key for entry in told):
+                self._disabled_project_told = {
+                    entry for entry in told if entry[2] != auto_key}
+        return plan
+
+    def _project_round_token(self, key: str, moment: float) -> Optional[Tuple[int, float]]:
+        """The shared round token: the live project lease's renewal boundary (§6.3).
+
+        ``(term, renews_at)`` changes on every lease renewal or hand-back, so lent roles
+        carried within one token return at the next renewal boundary, with no store write of
+        their own. No live lease (or a non-store swarm) means no token: coverage is derived
+        fresh from presence as before.
+        """
+        lease = self.project_lease(key)
+        if lease is None:
+            return None
+        try:
+            state = lease.state(now=moment)
+        except Exception:                          # noqa: BLE001 - a read never breaks coverage
+            logger.warning("lease: could not read the project lease for %s", key,
+                           exc_info=True)
+            return None
+        if getattr(state, "status", "") != "ok" or not state.live(moment):
+            return None
+        claim = getattr(state, "claim", None)
+        renews_at = float(getattr(claim, "renews_at", 0.0) or 0.0)
+        if renews_at <= 0:
+            return None
+        return (int(getattr(state, "term", 0) or 0), renews_at)
 
     def project_auto_pause_reason(self, key: str, *, now: Optional[float] = None) -> str:
         """Why *key* is auto-paused right now (§6.2), or "" when it is not."""
