@@ -15735,11 +15735,53 @@ class AgentChannel:
             return True, nxt
 
         ok = await self._write_approval_change(do_approve)
+        if ok is not None and self._approval_wakes_me(event, speaks=speaks):
+            # #691: the approval was recorded and answered here, and this path used to return
+            # before routing -- so the coordinator was never woken and the approved PR waited
+            # until the admin asked why. Recorded, it starts the coordinator's merge turn.
+            self._wake_for_approval(event, repo, num, sha)
         if not speaks:
             return ""
         if ok is None:
             return f"State store conflict recording approval for {repo}#{num}; try again."
         return f"Approved {repo}#{num} head {sha[:7]}."
+
+    def _approval_wakes_me(self, event: ChannelEvent, *, speaks: bool) -> bool:
+        """Whether this bot is the one that should take the turn after an admin approval (#691).
+
+        The topic's coordinator runs the merge: the project lease holder for a project's topic,
+        else the swarm lease holder, else the coordinator the admin named. With no mapping at
+        all, the bot that answered the command is the one the admin addressed.
+        """
+        target = ""
+        try:
+            target = str(self.routing_coordinator(event.chat_id, event.thread_id) or "").strip()
+        except Exception:                          # noqa: BLE001 - unknown is not this bot
+            logger.warning("approve: could not read the topic's coordinator", exc_info=True)
+        if not target:
+            try:
+                target = str(self.named_coordinator() or "").strip()
+            except Exception:                      # noqa: BLE001 - no name, no target
+                target = ""
+        if not target:
+            return bool(speaks)
+        me = str(self.config.identity.alias or "").strip().lstrip("@").lower()
+        return target.lstrip("@").lower() == me
+
+    def _wake_for_approval(self, event: ChannelEvent, repo: str, number: int, sha: str) -> None:
+        """Start the coordinator's turn for a recorded admin approval (#691).
+
+        Through :meth:`run_transport_turn` -- the path a chat message takes -- so the turn
+        carries the topic recap, the turn lock, the role brief and the reply's WAIT lines. The
+        coordinator still runs the merge gate itself: a missing verdict or red CI fails the
+        merge cleanly instead of landing on the approval alone.
+        """
+        text = (f"Admin approval recorded for {repo}#{number} at {sha}. "
+                "Run the merge gate on this head and merge the PR if review, QA and CI pass; "
+                "if a gate is still missing, say what is missing and wait.")
+        task = asyncio.create_task(self.run_transport_turn(text, event.chat_id, event.thread_id))
+        self._self_tasks.add(task)
+        self._self_tasks = {t for t in self._self_tasks if not t.done()}
 
     async def _write_approval_change(
         self,
