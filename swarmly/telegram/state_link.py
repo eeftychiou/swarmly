@@ -32,6 +32,20 @@ if TYPE_CHECKING:  # pragma: no cover
 
 logger = logging.getLogger("swarmly.telegram.state_link")
 
+
+@contextlib.contextmanager
+def _api_kind(kind: str):
+    """Label the Bot API calls made inside this block for the #704 counter."""
+    try:
+        from swarmly.telegram import api_watch
+        manager = api_watch.call_kind(kind)
+    except Exception:                              # noqa: BLE001 - watching is optional
+        yield
+        return
+    with manager:
+        yield
+
+
 #: The store lease's time to live, as today's lease.
 LEASE_TTL_SECONDS = 600.0
 #: A new snapshot at most this often, unless many writes piled up since the last one: each
@@ -134,7 +148,9 @@ class ChannelIO(TelegramIO):
 
     async def _post(self, method: Any, chat: int, topic: int, **kwargs: Any) -> Any:
         try:
-            return await self._call(method, chat_id=chat, message_thread_id=topic, **kwargs)
+            with _api_kind("state"):
+                return await self._call(method, chat_id=chat, message_thread_id=topic,
+                                        **kwargs)
         except Exception as exc:                       # noqa: BLE001 - re-raised
             if "thread not found" in str(exc).lower():
                 gone = getattr(self.channel, "pulse_topic_gone", None)
@@ -165,13 +181,15 @@ class ChannelIO(TelegramIO):
     async def pin(self, message_id: int) -> None:
         self._write_guard()
         chat, _ = await self._place()
-        await self.channel.bot.pin_chat_message(chat_id=chat, message_id=message_id,
-                                                disable_notification=True)
+        with _api_kind("state"):
+            await self.channel.bot.pin_chat_message(chat_id=chat, message_id=message_id,
+                                                    disable_notification=True)
 
     async def unpin(self, message_id: int) -> None:
         self._write_guard()
         chat, _ = await self._place()
-        await self.channel.bot.unpin_chat_message(chat_id=chat, message_id=message_id)
+        with _api_kind("state"):
+            await self.channel.bot.unpin_chat_message(chat_id=chat, message_id=message_id)
 
     async def pinned(self) -> Optional[Pinned]:
         chat, _ = await self._place()

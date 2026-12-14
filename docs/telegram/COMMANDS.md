@@ -51,7 +51,7 @@ Any member may use these.
 | Command | What it shows |
 |---|---|
 | `/ping@bot` | That the bot answers (PONG). |
-| `/status@bot` | Three lines. The bot's state, running revision, model, effort and peers (up/held/frozen/DOWN), with the messages it held or dropped. Then where it runs: the chat and topic ids, and the project, repository and working folder bound to this topic. Then transport facts for debugging: host, session, messages seen. |
+| `/status@bot` | Three lines. The bot's state, running revision, model, effort and peers (up/held/frozen/DOWN), with the messages it held or dropped, plus the measured Telegram API line `api 1h: ...` (calls by method, topic and kind, 429s, conflicts). Then where it runs: the chat and topic ids, and the project, repository and working folder bound to this topic. Then transport facts for debugging: host, session, messages seen. |
 | `/where@bot`, `/diag@bot` | Other names for `/status`, with the same answer. Not in the `/` menu. |
 | `/swarm` | The bus, the coordinator, and every member with its role and whether it is online. Home group only. |
 | `/usage@bot` (`/usage@bot all`) | What the bot spent today from its turn ledger: turns, tokens, cost where the CLI reports it; `all` lists every bot. |

@@ -84,12 +84,45 @@ class DeskApp:
         return dispatcher
 
     # -- lifecycle ---------------------------------------------------------------------
+    def _install_api_watch(self) -> Any:
+        """Register the #704 request middleware on the desk's bot, once per session."""
+        try:
+            from swarmly.telegram import api_watch
+        except Exception:                          # noqa: BLE001 - no aiogram, no watch
+            return None
+        watch = getattr(self, "api_watch", None)
+        if watch is None:
+            alias = str(self.config.name or "").strip().lstrip("@") or "desk"
+            watch = api_watch.ApiWatch(alias=alias)
+            self.api_watch = watch
+        try:
+            installed = api_watch.install(self.bot, alias=watch.alias, watch=watch)
+            if installed is not None:
+                self.api_watch = installed
+            return installed
+        except Exception:                          # noqa: BLE001 - watching must not stop us
+            logger.debug("desk: api watch not registered", exc_info=True)
+            return watch
+
+    def api_line(self, now: Optional[float] = None) -> str:
+        """The measured Telegram API line for the desk's /status (#704)."""
+        watch = getattr(self, "api_watch", None)
+        return watch.status_line(now=now) if watch is not None else "api 1h: no calls yet"
+
+    def _api_kind(self, kind: str):
+        try:
+            from swarmly.telegram import api_watch
+            return api_watch.call_kind(kind)
+        except Exception:                          # noqa: BLE001 - watching is optional
+            return contextlib.nullcontext()
+
     async def start(self) -> None:
         """Connect and long-poll until stopped. Returns only when polling stops."""
         if self.bot is None:
             self.bot = self._build_bot()
         if self.dispatcher is None:
             self.dispatcher = self._build_dispatcher()
+        self._install_api_watch()
         await self._connect()
         try:
             self.ensure_local_token()          # §9: created on first start, mode 0600
@@ -151,7 +184,8 @@ class DeskApp:
         if topic:
             kwargs["message_thread_id"] = int(topic)
         try:
-            await asyncio.wait_for(send(**kwargs), timeout=PULSE_TIMEOUT_SECONDS)
+            with self._api_kind("pulse"):
+                await asyncio.wait_for(send(**kwargs), timeout=PULSE_TIMEOUT_SECONDS)
         except Exception as exc:                   # noqa: BLE001 - a beat must not stop the desk
             logger.warning("desk: the pulse could not be posted: %s", exc)
             return False
@@ -174,12 +208,13 @@ class DeskApp:
         """Post one CONTROL line as the desk: the note is the press's record and its delivery."""
         if self.config.home_channel_id is None or self.bot is None:
             raise DeskError("the desk has no home channel to post a CONTROL note in")
-        await self.bot.send_message(
-            chat_id=int(self.config.home_channel_id),
-            text=format_message(Envelope(type=MessageType.NOTE, to="*", intent="CONTROL",
-                                         ref=f"@{str(self.config.username).lstrip('@')}"),
-                                line),
-            disable_notification=True)
+        with self._api_kind("control"):
+            await self.bot.send_message(
+                chat_id=int(self.config.home_channel_id),
+                text=format_message(Envelope(type=MessageType.NOTE, to="*", intent="CONTROL",
+                                             ref=f"@{str(self.config.username).lstrip('@')}"),
+                                    line),
+                disable_notification=True)
 
     def web_action(self, request: Mapping[str, Any]) -> Dict[str, Any]:
         """One press from the page, carried out on the desk's own loop (3.1).
@@ -338,6 +373,22 @@ class DeskApp:
             except Exception:                      # noqa: BLE001 - one update, not the desk
                 logger.warning("desk: could not read update %s",
                                self.last_seen.get("message_id"), exc_info=True)
+        from swarmly.telegram.commands import parse_command, status_reply
+        parsed = parse_command(text)
+        if parsed and parsed[0] in ("status", "diag", "where"):
+            target = parsed[1]
+            if target and target.lstrip("@").lower() == str(
+                    self.config.username).lstrip("@").lower():
+                alias = str(self.config.name or "").strip().lstrip("@") or "desk"
+                kwargs: Dict[str, Any] = {
+                    "chat_id": chat_id,
+                    "text": status_reply(alias, task="desk", result=self.api_line())}
+                if getattr(message, "message_id", None) is not None:
+                    kwargs["reply_to_message_id"] = message.message_id
+                if getattr(message, "message_thread_id", None) is not None:
+                    kwargs["message_thread_id"] = message.message_thread_id
+                with self._api_kind("reply"):
+                    await self.bot.send_message(**kwargs)
 
 
 async def check_telegram(config: DeskConfig, problems: List[str], notes: List[str]) -> str:
