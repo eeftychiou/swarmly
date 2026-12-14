@@ -138,6 +138,9 @@ def _items(store: Any, threads: Sequence[Tuple[int, int]]) -> Tuple[List[str], s
     numbered: set = set()
     for _chat_id, thread_id in threads:
         record = store.read(K.topic(thread_id)) or {}
+        if isinstance(record, dict) and str(record.get("status") or "open") != "open":
+            # #670: a closed topic record contributes no open items, whatever its links say.
+            continue
         links = record.get("links") if isinstance(record, dict) else None
         for link in links or []:
             if not isinstance(link, dict):
@@ -145,7 +148,8 @@ def _items(store: Any, threads: Sequence[Tuple[int, int]]) -> Tuple[List[str], s
             role = str(link.get("role") or "")
             if role not in ("tracking", "work"):
                 continue
-            if role == "work" and str(link.get("status") or "open") != "open":
+            if str(link.get("status") or "open") != "open":
+                # #670: a closed tracking issue is no more open than a closed work item.
                 continue
             item = item_of(link.get("title")) or item_of(link.get("ref"))
             if not item or item in numbered:
