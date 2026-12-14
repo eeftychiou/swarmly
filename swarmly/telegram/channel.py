@@ -15735,11 +15735,87 @@ class AgentChannel:
             return True, nxt
 
         ok = await self._write_approval_change(do_approve)
+        if ok is not None and self._approval_wakes_me(event, speaks=speaks):
+            # #691: the approval was recorded and answered here, and this path used to return
+            # before routing -- so the coordinator was never woken and the approved PR waited
+            # until the admin asked why. Recorded, it starts the coordinator's merge turn.
+            # A CAS conflict (``ok is None``) schedules nothing: the admin is told to retry.
+            self._wake_for_approval(event, repo, num, sha)
         if not speaks:
             return ""
         if ok is None:
             return f"State store conflict recording approval for {repo}#{num}; try again."
         return f"Approved {repo}#{num} head {sha[:7]}."
+
+    def _project_for_topic(self, event: ChannelEvent) -> Optional[Any]:
+        if event.thread_id is None:
+            return None
+        return self.router.project_for(event.chat_id, event.thread_id)
+
+    def _approval_wake_target(self, event: ChannelEvent) -> str:
+        """The alias that should take the merge turn for an approval in this topic (#691).
+
+        The project lease holder for a project's topic, else the swarm lease holder, else the
+        coordinator the admin named. For a project topic with no live lease the project's own
+        coordinator member takes it: the swarm holder must not dispatch a project topic
+        (5.3c), and a non-member woken there would only have its turn dropped (review #692).
+        """
+        project = self._project_for_topic(event)
+        try:
+            target = str(self.routing_coordinator(event.chat_id, event.thread_id) or "").strip()
+        except Exception:                          # noqa: BLE001 - unknown is not this bot
+            logger.warning("approve: could not read the topic's coordinator", exc_info=True)
+            target = ""
+        if target:
+            return target
+        if project is not None:
+            try:
+                return str(self.project_coordinator(project) or "").strip()
+            except Exception:                      # noqa: BLE001 - no project, no target
+                return ""
+        try:
+            target = str(self.current_coordinator() or "").strip()
+        except Exception:                          # noqa: BLE001 - no lease, no holder
+            target = ""
+        if target:
+            return target
+        try:
+            return str(self.named_coordinator() or "").strip()
+        except Exception:                          # noqa: BLE001 - no name, no target
+            return ""
+
+    def _approval_wakes_me(self, event: ChannelEvent, *, speaks: bool) -> bool:
+        """Whether this bot is the one that should take the turn after an admin approval (#691).
+
+        With no coordinator mapping at all, only the bot the admin's command addressed acts on
+        it; in a project topic nobody does, because a wake that is not the project's
+        coordinator is dropped and never merges.
+        """
+        if self._direct_chat(event):
+            # A private chat has no topic to wake a coordinator turn in (the wake would run
+            # no turn there); the approval is still recorded and answered as before.
+            return False
+        project = self._project_for_topic(event)
+        target = self._approval_wake_target(event)
+        if not target:
+            return bool(speaks) and project is None
+        me = str(self.config.identity.alias or "").strip().lstrip("@").lower()
+        return target.lstrip("@").lower() == me
+
+    def _wake_for_approval(self, event: ChannelEvent, repo: str, number: int, sha: str) -> None:
+        """Start the coordinator's turn for a recorded admin approval (#691).
+
+        Through :meth:`run_transport_turn` -- the path a chat message takes -- so the turn
+        carries the topic recap, the turn lock, the role brief and the reply's WAIT lines. The
+        coordinator still runs the merge gate itself: a missing verdict or red CI fails the
+        merge cleanly instead of landing on the approval alone.
+        """
+        text = (f"Admin approval recorded for {repo}#{number} at {sha}. "
+                "Run the merge gate on this head and merge the PR if review, QA and CI pass; "
+                "if a gate is still missing, say what is missing and wait.")
+        task = asyncio.create_task(self.run_transport_turn(text, event.chat_id, event.thread_id))
+        self._self_tasks.add(task)
+        self._self_tasks = {t for t in self._self_tasks if not t.done()}
 
     async def _write_approval_change(
         self,
