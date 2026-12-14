@@ -243,6 +243,32 @@ class AcceptanceTests(BriefCase):
         self.assertNotIn("#646", note)
         self.assertNotIn("#647", note)
 
+    def test_a_closed_tracking_issue_is_left_out(self):
+        channel, store = self.channel()
+        self.swarm_lease(store)
+        self.project_lease(channel)
+        closed = dict(tracking("648"), status="closed")
+        self.topic(store, [tracking("651"), closed, work("645")])
+        note = self.note(channel)
+        self.assertIn("#651 (tracking)", note)          # positive control: still open
+        self.assertNotIn("#648", note)
+        self.assertIn("#645 (development)", note)
+
+    def test_a_closed_topic_record_contributes_no_open_items(self):
+        channel, store = self.channel()
+        self.swarm_lease(store)
+        self.project_lease(channel)
+        self.topic(store, [tracking("651"), work("645")])
+        self.assertIn("#651 (tracking)", self.note(channel))   # positive control
+
+        record = store.read(K.topic(TOPIC))
+        record["status"] = "closed"
+        self.loop.run_until_complete(store.write(K.topic(TOPIC), record, confirm=True))
+        self.loop.run_until_complete(store.refresh())
+        note = self.note(channel)
+        self.assertNotIn("#651", note)
+        self.assertNotIn("#645", note)
+
     def test_owed_rows_outside_the_project_are_left_out(self):
         channel, store = self.channel()
         self.swarm_lease(store)
