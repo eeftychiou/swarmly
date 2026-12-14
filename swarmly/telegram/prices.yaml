@@ -1,0 +1,97 @@
+# The shipped price book (dashboard v2 §7.3, slice 6.4 #698).
+#
+# Every account and price row here is a default an admin can override in the shared state
+# store (keys `accounts/<id>` and `prices/<id>@<valid_from>`); the store record wins, and a
+# record `{"removed": true}` hides a default. Each default cites its source page and the
+# date the figures were read from it; tests/fixtures/prices/ holds the recorded page data
+# checked against every row, with no live fetch.
+accounts:
+  claude-max:
+    billing: plan
+    fee_usd_month: 200.00
+    bots: [Claudebot]
+    source: https://claude.com/pricing
+    as_of: 2026-12-08
+  chatgpt-pro:
+    billing: plan
+    fee_usd_month: 200.00
+    bots: [Codex]
+    source: https://openai.com/chatgpt/pricing/
+    as_of: 2026-12-08
+  google-ultra:
+    billing: plan
+    fee_usd_month: 249.99
+    bots: [Antigravity, Hydrogen]
+    source: https://one.google.com/about/ai-premium/
+    as_of: 2026-12-08
+  deepseek-api:
+    billing: metered
+    bots: [Reasonix, DeepSeek]
+    source: https://api-docs.deepseek.com/quick_start/pricing
+    as_of: 2026-12-14
+
+prices:
+  # Peak hours are 01:00-04:00 and 06:00-10:00 UTC, Monday through Friday; all other hours
+  # are off-peak at half price. The cited page excludes Chinese public holidays from peak
+  # hours, which time-of-day windows cannot express: a holiday turn inside a peak window is
+  # estimated at the peak rate, over-estimated by 2x versus off-peak (§7.3).
+  - id: dsh/deepseek-flash
+    adapter: dsh
+    model: deepseek-flash
+    valid_from: 2026-12-14
+    usd_per_mtok: {in: 0.30, cache_read: 0.006, out: 1.20}
+    windows:
+      - {name: peak, days: Mon-Fri, hours: ["01:00-04:00", "06:00-10:00"], multiplier: 1.0}
+      - {name: off-peak, default: true, multiplier: 0.5}
+    source: https://api-docs.deepseek.com/quick_start/pricing
+    as_of: 2026-12-14
+  - id: dsh/deepseek-v4-pro
+    adapter: dsh
+    model: deepseek-v4-pro
+    valid_from: 2026-12-14
+    usd_per_mtok: {in: 1.32, cache_read: 0.044, out: 3.96}
+    windows:
+      - {name: peak, days: Mon-Fri, hours: ["01:00-04:00", "06:00-10:00"], multiplier: 1.0}
+      - {name: off-peak, default: true, multiplier: 0.5}
+    source: https://api-docs.deepseek.com/quick_start/pricing
+    as_of: 2026-12-14
+  - id: dsh/deepseek-v4-flash
+    adapter: dsh
+    model: deepseek-v4-flash*
+    valid_from: 2026-12-14
+    usd_per_mtok: {in: 0.30, cache_read: 0.006, out: 1.20}
+    windows:
+      - {name: peak, days: Mon-Fri, hours: ["01:00-04:00", "06:00-10:00"], multiplier: 1.0}
+      - {name: off-peak, default: true, multiplier: 0.5}
+    source: https://api-docs.deepseek.com/quick_start/pricing
+    as_of: 2026-12-14
+  - id: reasonix/deepseek-flash
+    adapter: reasonix
+    model: deepseek-flash
+    valid_from: 2026-12-14
+    usd_per_mtok: {in: 0.30, cache_read: 0.006, out: 1.20}
+    windows:
+      - {name: peak, days: Mon-Fri, hours: ["01:00-04:00", "06:00-10:00"], multiplier: 1.0}
+      - {name: off-peak, default: true, multiplier: 0.5}
+    source: https://api-docs.deepseek.com/quick_start/pricing
+    as_of: 2026-12-14
+  - id: reasonix/deepseek-v4-pro
+    adapter: reasonix
+    model: deepseek-v4-pro
+    valid_from: 2026-12-14
+    usd_per_mtok: {in: 1.32, cache_read: 0.044, out: 3.96}
+    windows:
+      - {name: peak, days: Mon-Fri, hours: ["01:00-04:00", "06:00-10:00"], multiplier: 1.0}
+      - {name: off-peak, default: true, multiplier: 0.5}
+    source: https://api-docs.deepseek.com/quick_start/pricing
+    as_of: 2026-12-14
+  - id: reasonix/deepseek-v4-flash
+    adapter: reasonix
+    model: deepseek-v4-flash*
+    valid_from: 2026-12-14
+    usd_per_mtok: {in: 0.30, cache_read: 0.006, out: 1.20}
+    windows:
+      - {name: peak, days: Mon-Fri, hours: ["01:00-04:00", "06:00-10:00"], multiplier: 1.0}
+      - {name: off-peak, default: true, multiplier: 0.5}
+    source: https://api-docs.deepseek.com/quick_start/pricing
+    as_of: 2026-12-14

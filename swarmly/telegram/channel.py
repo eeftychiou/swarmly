@@ -83,6 +83,7 @@ from swarmly.telegram.control_press import PressPolicy
 from swarmly.telegram import control_press as press_mod
 from swarmly.telegram import snapshot as snapshot_mod
 
+from swarmly.telegram import prices as prices_mod
 from swarmly.telegram import project_brief
 from swarmly.telegram import role_rules
 from swarmly.telegram import usage as usage_mod
@@ -2952,11 +2953,46 @@ class AgentChannel:
 
     async def _transport_command(self, event: ChannelEvent) -> Optional[str]:
         """A command answered by the transport: the ones that await first, then the rest."""
-        for handler in (self._handle_cleanup, self._handle_rotate):
+        for handler in (self._handle_cleanup, self._handle_rotate, self._handle_price_book):
             reply = await handler(event)
             if reply is not None:
                 return reply
         return self._handle_command(event)
+
+    async def _handle_price_book(self, event: ChannelEvent) -> Optional[str]:
+        """``/price`` and ``/account``: admin-only, backed by the shared price book (§7.3)."""
+        if not self._commands_enabled():
+            return None
+        parsed = parse_command(event.text or "")
+        if not parsed or parsed[0] not in ("price", "account"):
+            return None
+        command, target = parsed
+        if target:
+            if target.lstrip("@").lower() != self.config.identity.name.lstrip("@").lower():
+                return None
+        elif not (self.mentions_me(event.text or "") or event.replies_to_bot
+                  or self._direct_chat(event)):
+            return None
+        if event.author_is_bot:
+            return ""
+        if not self._is_admin_event(event):
+            return "⛔ only the admin can edit accounts and prices"
+        store = self.state_link.store
+        book = prices_mod.effective_book(store)
+        change = (prices_mod.price_command(book, command_args(event.text or ""))
+                  if command == "price"
+                  else prices_mod.account_command(book, command_args(event.text or "")))
+        if not change.key:
+            return change.reply
+        if not self.state_link.enabled:
+            return ("State store is off (state.backend is not telegram); "
+                    "price book changes require the state store.")
+        if store is None or not store.ready:
+            return "State store is not ready yet; price book changes require the state store."
+        result = await store.write(change.key, change.value)
+        if not getattr(result, "applied", False):
+            return f"State store conflict for {change.key}; try again."
+        return change.reply
 
     async def _handle_rotate(self, event: ChannelEvent) -> Optional[str]:
         """``/rotate@bot``: retire this topic's session now (admin only, #433).

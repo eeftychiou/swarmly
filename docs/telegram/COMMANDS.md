@@ -76,6 +76,20 @@ Any member may use these.
 | `/role@bot` | Show a bot's role and the team's. The admin sets one with `/role@bot <role>` (or `/role @bot <role>`); every bot applies it, and the bot named (or, for `/role @bot`, the coordinator) confirms it. `/role @bot coordinator` names a new coordinator, which announces itself, and the old one becomes a developer. |
 | `/rotate@bot` (admin) | Retires this topic's CLI session now: the old one writes its handover, and the next turn starts a **new** session from the rulebook, the registry's facts and that handover — the retired id is never resumed, and `/topics` shows the new one. Answered by the transport, no model turn. |
 
+## Prices and accounts (admin)
+
+The price book (dashboard v2 §7.3) is data with history: shipped defaults live in
+`swarmly/telegram/prices.yaml`, each citing its `source` page and `as_of` date, and admin
+edits live in the shared state store under `accounts/<id>` and `prices/<id>@<valid_from>`.
+A store record overrides the default with the same key; removing a shipped default writes a
+tombstone that hides it. Window days and hours are UTC; the last window marked `default: true`
+applies outside explicit windows. Both commands are admin-only and answered by the transport.
+
+| Command | Admin | What it does |
+|---|---|---|
+| `/price@bot` | yes | Lists the effective accounts and price rows (with rates, windows, source and as_of). `/price show <id>[@<date>]` shows one row in detail. `/price set <id> adapter=<type> model=<name\|glob> valid_from=<YYYY-MM-DD> in=<usd/Mtok> [cache_read=<usd/Mtok>] [cache_write=<usd/Mtok>] out=<usd/Mtok> [windows=<json>] [source=<url>] [as_of=<YYYY-MM-DD>]` validates and stores a row; `<id>` is `<adapter>/<model>` so adapter and model can be omitted, and `windows` is a compact JSON list such as `[{"name":"peak","days":"Mon-Fri","hours":["01:00-04:00"],"multiplier":1.0},{"name":"off-peak","default":true,"multiplier":0.5}]`. A later `valid_from` supersedes older rows for turns from that date; older rows stay for older turns. `/price remove <id>@<date>` writes a tombstone, hiding a default or a stored row. |
+| `/account@bot` | yes | Lists billing accounts (`billing`, bots, plan fee, source). `/account show <id>` shows one. `/account set <id> billing=<plan\|metered> bots=<A,B> [fee_usd_month=<usd>] [source=<url>] [as_of=<YYYY-MM-DD>]` validates and stores an account (a `plan` needs `fee_usd_month`; a `metered` account has none; omitted fields keep an existing account's values). `/account remove <id>` hides a default or stored account. |
+
 ## Topics and work items (the topic registry)
 
 | Command | Admin | What it does |

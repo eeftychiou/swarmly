@@ -12,6 +12,8 @@ key                        only writer
 ``lease/<key>``            any bot may claim; the key's compare-and-set picks one winner
 ``governance/approvals``   any bot that saw the admin's ``/approve`` command
 ``project/<key>``          any bot that executes an admin ``/project`` command
+``accounts/<id>``          any bot that executes an admin ``/account`` command
+``prices/<id>@<from>``     any bot that executes an admin ``/price`` command
 ``topic/<id>``             the lease holder of the current term
 ``owed``                   the lease holder of the current term
 ``topic/<id>/agent/<a>``   agent ``<a>``'s own transport
@@ -34,6 +36,8 @@ _TOPIC_AGENT = re.compile(r"^topic/(-?\d+)/agent/([A-Za-z0-9_.-]+)$")
 _AGENT = re.compile(r"^agent/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
 _PROBE = re.compile(r"^probe/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
 _PROJECT = re.compile(r"^project/([A-Za-z0-9_.-]+)$")
+_ACCOUNT = re.compile(r"^accounts/([A-Za-z0-9_.-]+)$")
+_PRICE = re.compile(r"^prices/([A-Za-z0-9_./-]+)@(\d{4}-\d{2}-\d{2})$")
 _LEASE_KEY = re.compile(r"^lease/([A-Za-z0-9_.-]+)$")
 _QUARANTINE = re.compile(r"^quarantine/([A-Za-z0-9_.-]+)$")
 
@@ -71,6 +75,28 @@ def project(key: str) -> str:
     return f"project/{str(key or '').strip()}"
 
 
+def account(account_id: str) -> str:
+    """A billing account's store key: ``accounts/<id>`` (§7.3)."""
+    return f"accounts/{str(account_id or '').strip()}"
+
+
+def account_of(key: str) -> Optional[str]:
+    """Account id for an ``accounts/<id>`` store key, else None."""
+    found = _ACCOUNT.match(str(key or ""))
+    return found.group(1) if found else None
+
+
+def price(price_id: str, valid_from: str) -> str:
+    """One price row's store key: ``prices/<id>@<valid_from>`` (§7.3)."""
+    return f"prices/{str(price_id or '').strip()}@{str(valid_from or '').strip()}"
+
+
+def price_of(key: str) -> Optional[Tuple[str, str]]:
+    """``(price id, valid_from)`` for a ``prices/<id>@<YYYY-MM-DD>`` store key, else None."""
+    found = _PRICE.match(str(key or ""))
+    return (found.group(1), found.group(2)) if found else None
+
+
 def lease(key: str) -> str:
     """A project's lease key: ``lease/<key>``, any bot may claim it (#642)."""
     return f"lease/{str(key or '').strip()}"
@@ -102,6 +128,7 @@ def project_of(key: str) -> Optional[str]:
 def owner(key: str) -> str:
     """``HOLDER``, ``ANYONE`` or the (lower-case) alias that alone may write ``key``."""
     if key in (LEASE, GOVERNANCE_APPROVALS) or _PROJECT.match(key) \
+            or _ACCOUNT.match(key) or _PRICE.match(key) \
             or _LEASE_KEY.match(key) or _QUARANTINE.match(key):
         return ANYONE
     if key == OWED or _TOPIC.match(key):
