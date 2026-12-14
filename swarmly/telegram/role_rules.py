@@ -133,13 +133,21 @@ def _known(roles: Iterable[str]) -> List[str]:
 
 
 def coverage(members: Dict[str, Dict[str, List[str]]], up: Iterable[str], *,
-             needed: Optional[Sequence[str]] = None) -> Coverage:
+             needed: Optional[Sequence[str]] = None,
+             carry: Optional[Dict[str, str]] = None) -> Coverage:
     """Derive the project's role coverage from who is online (§6.2).
 
     Every needed role no online member holds is lent to the first online member, in project
     order, that may hold it beside its own roles. Two bots are the minimum: with fewer, or
     when nobody online may coordinate, the project is paused with a reason -- derived here,
     never written, so the next beat with enough bots up clears it.
+
+    ``carry`` maps a role to the alias it was lent to earlier in this round (keyed by the
+    shared round token in the channel): while that alias is still online and may hold it,
+    the role stays lent there even if its regular holder has returned, until the next round
+    boundary changes the token and the carry is empty again. During the carry the returning
+    regular holder's own role still reads as held as well (both briefs show it until the
+    boundary -- no mid-round swap).
     """
     order = [str(alias).strip().lstrip("@") for alias in members]
     online = [alias for alias in order if alias in {str(name).strip().lstrip("@")
@@ -151,7 +159,26 @@ def coverage(members: Dict[str, Dict[str, List[str]]], up: Iterable[str], *,
                   "only one bot online: nobody could check its work")
         return Coverage(roles, acting, reason)
     held = {alias: list(roles[alias]) for alias in online}
+    carried = {str(role).strip().lower(): str(alias).strip().lstrip("@")
+               for role, alias in (carry or {}).items() if role and alias}
+
+    def carried_to(role: str) -> Optional[str]:
+        wanted = carried.get(role)
+        if not wanted:
+            return None
+        for alias in online:
+            if alias.strip().lstrip("@").lower() == wanted.lower():
+                return alias
+        return None
+
     for role in needed or NEEDED_ROLES:
+        carried_alias = carried_to(role)
+        if carried_alias is not None \
+                and all(compatible(role, mine) for mine in held[carried_alias]):
+            if role not in held[carried_alias]:
+                held[carried_alias].append(role)
+                acting[carried_alias].append(role)
+            continue
         if any(role in held[alias] for alias in online):
             continue
         for alias in online:
@@ -167,6 +194,13 @@ def coverage(members: Dict[str, Dict[str, List[str]]], up: Iterable[str], *,
     # two- and three-bot layouts of §6.2 come out as the design's table.
     lenders = [alias for alias in online if "coordinator" not in held[alias]]
     for index, role in enumerate(OPTIONAL_ROLES):
+        carried_alias = carried_to(role)
+        if carried_alias in lenders \
+                and all(compatible(role, mine) for mine in held[carried_alias]):
+            if role not in held[carried_alias]:
+                held[carried_alias].append(role)
+                acting[carried_alias].append(role)
+            continue
         if not lenders:
             break
         start = index % len(lenders)
