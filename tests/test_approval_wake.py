@@ -168,6 +168,18 @@ class CoordinatorWakeTests(WakeCase):
         self.assertEqual(channel._wakes, [])        # the named coordinator is the target
         self.assertEqual(channel.adapter.prompts, [])
 
+    def test_a_short_approval_asks_the_coordinator_to_resolve_the_full_head(self):
+        channel = self.channel()
+        self.start(channel)
+        self.loop.run_until_complete(channel.state_link.store.claim_lease(600))
+
+        self.approve(channel, sha=HEAD[:7])
+
+        self.assertEqual(len(channel._wakes), 1)
+        prompt = channel.adapter.prompts[0]
+        self.assertIn(HEAD[:7], prompt)
+        self.assertIn("gh pr view", prompt)     # a 7-char head is resolved before the gate
+
     def test_a_private_chat_approval_wakes_nothing(self):
         """A DM has no topic for a merge turn; the approval is recorded and answered."""
         channel = self.channel(alias="Reasonix")
@@ -250,6 +262,23 @@ class ProjectTopicWakeTests(WakeCase):
         self.assertIn(HEAD, codex.adapter.prompts[0])
         self.assertFalse(any("not assigned to project" in said
                              for said in self.sent(codex)), self.sent(codex))
+
+    def test_a_project_topic_with_no_coordinator_member_wakes_nobody(self):
+        """No live lease and no member holding `coordinator`: no bot wakes itself."""
+        members = {"Codex": {"roles": ["reviewer"]},
+                   "Hermes": {"roles": ["developer"]}}
+        project = self.project(members)
+        codex = self.channel(alias="Codex", role="reviewer", peers={}, projects=project,
+                             up=("Codex", "Hermes"))
+        self.start(codex)
+
+        self.approve(codex)
+
+        self.assertEqual(codex._wakes, [])
+        self.assertEqual(codex.adapter.prompts, [])
+        replied = [said for said in self.sent(codex) if "Approved" in said]
+        self.assertTrue(replied, self.sent(codex))       # the admin still gets an answer
+        self.assertIn("Nobody coordinates project app", replied[-1])
 
     def test_an_auto_paused_project_does_not_run_the_approval_turn(self):
         members = {"Codex": {"roles": ["coordinator"]},

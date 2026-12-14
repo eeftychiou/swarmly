@@ -15745,7 +15745,14 @@ class AgentChannel:
             return ""
         if ok is None:
             return f"State store conflict recording approval for {repo}#{num}; try again."
-        return f"Approved {repo}#{num} head {sha[:7]}."
+        reply = f"Approved {repo}#{num} head {sha[:7]}."
+        project = self._project_for_topic(event)
+        if project is not None and not self._approval_wake_target(event):
+            # #693 review: the approval is recorded but no merge turn can start -- say so
+            # instead of leaving the admin to wonder why nothing ran.
+            reply += (f" Nobody coordinates project {project.key} right now, so no merge "
+                      "turn was started.")
+        return reply
 
     def _project_for_topic(self, event: ChannelEvent) -> Optional[Any]:
         if event.thread_id is None:
@@ -15773,12 +15780,9 @@ class AgentChannel:
                 return str(self.project_coordinator(project) or "").strip()
             except Exception:                      # noqa: BLE001 - no project, no target
                 return ""
-        try:
-            target = str(self.current_coordinator() or "").strip()
-        except Exception:                          # noqa: BLE001 - no lease, no holder
-            target = ""
-        if target:
-            return target
+        # No current_coordinator() lookup: for a non-project topic routing_coordinator already
+        # returns the swarm holder (or "" with no live holder, when current_coordinator() is
+        # None too), and whoever it returns would be the speaker anyway (review #692).
         try:
             return str(self.named_coordinator() or "").strip()
         except Exception:                          # noqa: BLE001 - no name, no target
@@ -15810,7 +15814,9 @@ class AgentChannel:
         coordinator still runs the merge gate itself: a missing verdict or red CI fails the
         merge cleanly instead of landing on the approval alone.
         """
-        text = (f"Admin approval recorded for {repo}#{number} at {sha}. "
+        head = sha if len(sha) >= 40 else (
+            f"{sha} (a short form: resolve the full head with `gh pr view` before the gate)")
+        text = (f"Admin approval recorded for {repo}#{number} at {head}. "
                 "Run the merge gate on this head and merge the PR if review, QA and CI pass; "
                 "if a gate is still missing, say what is missing and wait.")
         task = asyncio.create_task(self.run_transport_turn(text, event.chat_id, event.thread_id))
