@@ -39,6 +39,12 @@ ERROR = "error"
 STOPPED = "stopped"
 NO_REPLY = "no-reply"
 
+#: What a reported cost means (dashboard v2 §7.2): money actually spent, or what a plan
+#: runtime's tokens would have cost at list price. A row without a kind stays ``None``.
+SPEND = "spend"
+API_EQUIVALENT = "api_equivalent"
+COST_KINDS = (SPEND, API_EQUIVALENT)
+
 
 @dataclass(frozen=True)
 class Entry:
@@ -57,6 +63,35 @@ class Entry:
     #: What the runtime says is left, when it says anything at all.
     quota_left: Optional[float] = None
     quota_resets_at: Optional[float] = None
+    #: Billing context at turn time: project key and role ("" for General), adapter type and
+    #: billing account (dashboard v2 §7.2).
+    project: str = ""
+    role: str = ""
+    adapter: str = ""
+    account: str = ""
+    #: Token kinds kept apart; a kind the adapter does not report is ``None``, never 0.
+    #: ``tokens_in`` stays the sum of the reported input kinds for older readers.
+    tokens_fresh_in: Optional[int] = None
+    tokens_cache_read: Optional[int] = None
+    tokens_cache_write: Optional[int] = None
+    tokens_reasoning: Optional[int] = None
+    #: A uuid made at turn start: the desk's de-duplication key (§7.4).
+    turn_id: str = ""
+    #: ``spend`` or ``api_equivalent``; missing stays ``None``.
+    cost_kind: Optional[str] = None
+    #: Computed cost estimate and the price row that was used (§7.3).
+    cost_est_usd: Optional[float] = None
+    price_id: str = ""
+
+    def __post_init__(self) -> None:
+        parts = (self.tokens_fresh_in, self.tokens_cache_read, self.tokens_cache_write)
+        # A partial split must not overwrite a reported total (a runtime may report a cache
+        # hit inside prompt_tokens, which is the better number): recompute only when there
+        # is no total yet, or when all three input kinds are reported.
+        if any(part is not None for part in parts) and (
+                self.tokens_in is None or all(part is not None for part in parts)):
+            object.__setattr__(self, "tokens_in",
+                               sum(part for part in parts if part is not None))
 
     @property
     def duration(self) -> float:
@@ -65,7 +100,14 @@ class Entry:
     def to_dict(self) -> Dict[str, Any]:
         return {"alias": self.alias, "started": self.started, "ended": self.ended,
                 "topic": self.topic, "outcome": self.outcome, "tokens_in": self.tokens_in,
-                "tokens_out": self.tokens_out, "cost_usd": self.cost_usd, "model": self.model,
+                "tokens_fresh_in": self.tokens_fresh_in,
+                "tokens_cache_read": self.tokens_cache_read,
+                "tokens_cache_write": self.tokens_cache_write,
+                "tokens_out": self.tokens_out, "tokens_reasoning": self.tokens_reasoning,
+                "cost_usd": self.cost_usd, "cost_kind": self.cost_kind,
+                "cost_est_usd": self.cost_est_usd, "price_id": self.price_id,
+                "model": self.model, "project": self.project, "role": self.role,
+                "adapter": self.adapter, "account": self.account, "turn_id": self.turn_id,
                 "quota_left": self.quota_left, "quota_resets_at": self.quota_resets_at}
 
     @classmethod
@@ -83,9 +125,21 @@ class Entry:
                    topic=str(data.get("topic") or "general"),
                    outcome=str(data.get("outcome") or OK),
                    tokens_in=_count(data.get("tokens_in")),
+                   tokens_fresh_in=_count(data.get("tokens_fresh_in")),
+                   tokens_cache_read=_count(data.get("tokens_cache_read")),
+                   tokens_cache_write=_count(data.get("tokens_cache_write")),
                    tokens_out=_count(data.get("tokens_out")),
+                   tokens_reasoning=_count(data.get("tokens_reasoning")),
                    cost_usd=_money(data.get("cost_usd")),
+                   cost_kind=_cost_kind(data.get("cost_kind")),
+                   cost_est_usd=_money(data.get("cost_est_usd")),
+                   price_id=str(data.get("price_id") or ""),
                    model=str(data.get("model") or ""),
+                   project=str(data.get("project") or ""),
+                   role=str(data.get("role") or ""),
+                   adapter=str(data.get("adapter") or ""),
+                   account=str(data.get("account") or ""),
+                   turn_id=str(data.get("turn_id") or ""),
                    quota_left=_money(data.get("quota_left")),
                    quota_resets_at=_number(data.get("quota_resets_at")))
 
@@ -109,11 +163,17 @@ class Entry:
             outcome=outcome,
             tokens_in=_count(meta.get("tokens_in") if meta.get("tokens_in") is not None
                              else meta.get("input_tokens")),
+            tokens_fresh_in=_count(meta.get("tokens_fresh_in")),
+            tokens_cache_read=_count(meta.get("tokens_cache_read")),
+            tokens_cache_write=_count(meta.get("tokens_cache_write")),
             tokens_out=_count(meta.get("tokens_out") if meta.get("tokens_out") is not None
                               else meta.get("output_tokens")),
+            tokens_reasoning=_count(meta.get("tokens_reasoning")),
             cost_usd=_money(meta.get("cost_usd") if meta.get("cost_usd") is not None
                             else meta.get("total_cost_usd")),
+            cost_kind=_cost_kind(meta.get("cost_kind")),
             model=str(meta.get("model") or ""),
+            turn_id=str(meta.get("turn_id") or ""),
             quota_left=_money(meta.get("quota_left")),
             quota_resets_at=_number(meta.get("quota_resets_at")))
 
@@ -273,6 +333,13 @@ def _count(value: Any) -> Optional[int]:
 def _money(value: Any) -> Optional[float]:
     number = _number(value)
     return round(number, 6) if number is not None and number >= 0 else None
+
+
+def _cost_kind(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    kind = value.strip().lower()
+    return kind if kind in COST_KINDS else None
 
 
 def _tokens(value: Optional[int]) -> str:
