@@ -8,7 +8,9 @@ overrides and tombstones overlay the defaults, and the admin commands validate a
 from __future__ import annotations
 
 import datetime
+import fnmatch
 import json
+import re
 import tempfile
 import types
 import unittest
@@ -67,6 +69,50 @@ class ShippedDefaultsTests(unittest.TestCase):
         from swarmly.telegram.prices import load_defaults
         return load_defaults()
 
+    def recording(self):
+        """Parse the recorded DeepSeek pricing page (fetched 2026-12-14), no live fetch."""
+        text = (FIXTURES / "deepseek-pricing-2026-12-14.md").read_text(encoding="utf-8")
+        source = re.search(r"^Page:\s*(\S+)", text, re.M).group(1)
+        fetched = re.search(r"^Fetched:\s*(\S+)", text, re.M).group(1)
+        models = []
+        rates = {"PEAK": {}, "OFF-PEAK": {}}
+        for line in text.splitlines():
+            line = line.strip()
+            if not line.startswith("|"):
+                continue
+            cells = [cell.strip() for cell in line.strip("|").split("|")]
+            if cells[0] == "MODEL":
+                models = [cell.split("(")[0].strip() for cell in cells[1:]]
+                continue
+            if not cells[0].startswith("1M "):
+                continue
+            if "CACHE HIT" in cells[0]:
+                kind = "cache_read"
+            elif "CACHE MISS" in cells[0]:
+                kind = "in"
+            elif "OUTPUT TOKENS" in cells[0]:
+                kind = "out"
+            else:
+                continue
+            for model, cell in zip(models, cells[2:]):
+                rates[cells[1]].setdefault(model, {})[kind] = float(cell.lstrip("$"))
+        self.assertIn("Off-peak rates are half of the peak rates", text)
+        off_multiplier = 0.5
+        peak_text = re.search(r"Peak hours are (.+?) UTC, Monday through Friday", text, re.S)
+        self.assertIsNotNone(peak_text)
+        hours = [f"{start}-{end}" for start, end in
+                 re.findall(r"(\d{2}:\d{2})\s*-\s*(\d{2}:\d{2})", peak_text.group(1))]
+        legacy = sorted(set(re.findall(r"`(deepseek-v4-flash[^`]*)`", text)))
+        self.assertIn("Chinese public holidays", text)
+        for model in models:
+            self.assertEqual(rates["OFF-PEAK"][model],
+                             {kind: round(value * off_multiplier, 6)
+                              for kind, value in rates["PEAK"][model].items()})
+        return {"source": source, "fetched": fetched, "models": models,
+                "peak": rates["PEAK"], "off_peak": rates["OFF-PEAK"],
+                "off_multiplier": off_multiplier, "hours": hours, "days": "Mon-Fri",
+                "legacy": legacy}
+
     def test_every_default_account_and_price_row_cites_a_source_and_as_of(self):
         book = self.book()
         self.assertTrue(book.accounts)
@@ -78,56 +124,82 @@ class ShippedDefaultsTests(unittest.TestCase):
             self.assertTrue(row.source, f"price row {row.key} has no source")
             self.assertTrue(row.as_of, f"price row {row.key} has no as_of")
 
-    def test_every_shipped_row_matches_its_recorded_source_fixture(self):
-        """No live fetch: the recorded page snapshot is the authority each row is checked on."""
+    def test_every_shipped_row_matches_its_recorded_page(self):
+        """No live fetch: the recorded page is the authority every row is derived from."""
+        from swarmly.telegram.prices import _day_numbers, _hour_ranges
         book = self.book()
-        deepseek = json.loads((FIXTURES / "deepseek-pricing.json").read_text(encoding="utf-8"))
+        page = self.recording()
         plans = json.loads((FIXTURES / "plan-fees.json").read_text(encoding="utf-8"))
         for row in book.prices:
-            self.assertEqual(row.source, deepseek["source"], row.key)
-            self.assertEqual(row.as_of, deepseek["as_of"], row.key)
-            self.assertIn(row.model, deepseek["models"], row.key)
-            self.assertEqual(row.usd_per_mtok, deepseek["models"][row.model], row.key)
-            if row.windows:
-                off_peak = [w for w in row.windows if w.default]
-                self.assertEqual(len(off_peak), 1, row.key)
-                self.assertEqual(off_peak[0].multiplier,
-                                 deepseek["off_peak_multiplier"], row.key)
+            self.assertEqual(row.source, page["source"], row.key)
+            self.assertEqual(row.as_of, page["fetched"], row.key)
+            if row.model in page["models"]:
+                expected_rates = page["peak"][row.model]
+            else:
+                matched = [name for name in page["legacy"]
+                           if fnmatch.fnmatchcase(name, row.model)]
+                self.assertTrue(matched, row.key)
+                expected_rates = page["peak"]["deepseek-flash"]
+            self.assertEqual(row.usd_per_mtok, expected_rates, row.key)
+            self.assertEqual(len(row.windows), 2, row.key)
+            peak = next(window for window in row.windows if not window.default)
+            off_peak = next(window for window in row.windows if window.default)
+            self.assertEqual((peak.name, peak.multiplier, peak.days, peak.hours),
+                             ("peak", 1.0, _day_numbers(page["days"]),
+                              _hour_ranges(page["hours"])), row.key)
+            self.assertEqual((off_peak.name, off_peak.multiplier,
+                              off_peak.days, off_peak.hours),
+                             ("off-peak", page["off_multiplier"], (), ()), row.key)
+        for adapter in ("dsh", "reasonix"):
+            for model in page["models"] + page["legacy"]:
+                self.assertIsNotNone(book.price_for(adapter, model, at(2026, 12, 14)),
+                                     f"{adapter} {model}")
+        metered = book.account_for("DeepSeek")
+        self.assertEqual((metered.id, metered.source, metered.as_of),
+                         ("deepseek-api", page["source"], page["fetched"]))
         for account in book.accounts:
             if account.billing == "plan":
-                page = plans["accounts"][account.id]
-                self.assertEqual(account.source, page["source"], account.id)
+                entry = plans["accounts"][account.id]
+                self.assertEqual(account.source, entry["source"], account.id)
                 self.assertEqual(account.as_of, plans["as_of"], account.id)
-                self.assertEqual(account.fee_usd_month, page["fee_usd_month"], account.id)
-            else:
-                self.assertEqual(account.source, deepseek["source"], account.id)
-                self.assertEqual(account.as_of, deepseek["as_of"], account.id)
+                self.assertEqual(account.fee_usd_month, entry["fee_usd_month"], account.id)
 
     def test_a_default_row_without_a_source_or_as_of_is_refused(self):
         from swarmly.telegram.prices import PriceBookError, load_defaults
-        template = (
-            "accounts:\n"
-            "  team:\n"
-            "    billing: metered\n"
-            "    bots: [A]\n"
-            "    source: https://example.com/prices\n"
-            "    as_of: 2026-12-08\n"
-            "prices:\n"
-            "  - id: x/m\n"
-            "    adapter: x\n"
-            "    model: m\n"
-            "    valid_from: 2026-12-01\n"
-            "    usd_per_mtok: {in: 1.0, out: 2.0}\n"
-            "    source: https://example.com/prices\n"
-            "    as_of: 2026-12-08\n")
-        for missing, line in (("source", "    source: https://example.com/prices\n"),
-                              ("as_of", "    as_of: 2026-12-08\n")):
-            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as tmp:
-                path = Path(tmp) / "prices.yaml"
-                path.write_text(template.replace(line, "", 1), encoding="utf-8")
-                with self.assertRaises(PriceBookError) as caught:
-                    load_defaults(path)
-                self.assertIn(missing, str(caught.exception))
+
+        def yaml_text(*, account_source=True, account_as_of=True,
+                      price_source=True, price_as_of=True):
+            text = "accounts:\n  team:\n    billing: metered\n    bots: [A]\n"
+            if account_source:
+                text += "    source: https://example.com/prices\n"
+            if account_as_of:
+                text += "    as_of: 2026-12-08\n"
+            text += ("prices:\n  - id: x/m\n    adapter: x\n    model: m\n"
+                     "    valid_from: 2026-12-01\n"
+                     "    usd_per_mtok: {in: 1.0, out: 2.0}\n")
+            if price_source:
+                text += "    source: https://example.com/prices\n"
+            if price_as_of:
+                text += "    as_of: 2026-12-08\n"
+            return text
+
+        for stanza in ("account", "price"):
+            for missing in ("source", "as_of"):
+                fields = {"account_source": True, "account_as_of": True,
+                          "price_source": True, "price_as_of": True}
+                fields[f"{stanza}_{missing}"] = False
+                with self.subTest(stanza=stanza, missing=missing), \
+                        tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / "prices.yaml"
+                    path.write_text(yaml_text(**fields), encoding="utf-8")
+                    with self.assertRaises(PriceBookError) as caught:
+                        load_defaults(path)
+                    self.assertIn(missing, str(caught.exception))
+
+    def test_the_shipped_yaml_notes_the_holiday_limitation(self):
+        text = (ROOT / "swarmly" / "telegram" / "prices.yaml").read_text(encoding="utf-8")
+        self.assertIn("Chinese public holidays", text)
+        self.assertIn("over-estimated", text)
 
 
 class MatchingTests(unittest.TestCase):
@@ -174,21 +246,31 @@ class MatchingTests(unittest.TestCase):
 
     def test_windows_match_utc_days_and_hours_and_fall_back_to_default(self):
         from swarmly.telegram.prices import load_defaults, window_for
-        row = load_defaults().price_for("dsh", "deepseek-flash", at(2026, 12, 7))
+        row = load_defaults().price_for("dsh", "deepseek-flash", at(2026, 12, 14))
+        self.assertIsNotNone(row)
         self.assertEqual(row.windows[0].name, "peak")
-        # 2026-12-07 is a Monday; peak hours are 01:00-04:00 and 06:00-10:00 UTC.
-        self.assertEqual(window_for(row, at(2026, 12, 7, 1, 0)).name, "peak")
-        self.assertEqual(window_for(row, at(2026, 12, 7, 3, 59)).multiplier, 1.0)
-        self.assertEqual(window_for(row, at(2026, 12, 7, 4, 0)).name, "off-peak")
-        self.assertEqual(window_for(row, at(2026, 12, 7, 5, 0)).name, "off-peak")
-        self.assertEqual(window_for(row, at(2026, 12, 7, 6, 0)).multiplier, 1.0)
-        self.assertEqual(window_for(row, at(2026, 12, 7, 10, 0)).name, "off-peak")
+        # 2026-12-14 is a Monday; peak hours are 01:00-04:00 and 06:00-10:00 UTC.
+        self.assertEqual(window_for(row, at(2026, 12, 14, 1, 0)).name, "peak")
+        self.assertEqual(window_for(row, at(2026, 12, 14, 3, 59)).multiplier, 1.0)
+        self.assertEqual(window_for(row, at(2026, 12, 14, 4, 0)).name, "off-peak")
+        self.assertEqual(window_for(row, at(2026, 12, 14, 5, 0)).name, "off-peak")
+        self.assertEqual(window_for(row, at(2026, 12, 14, 6, 0)).multiplier, 1.0)
+        self.assertEqual(window_for(row, at(2026, 12, 14, 10, 0)).name, "off-peak")
         # Saturday is not a peak day even in the peak hours.
-        self.assertEqual(window_for(row, at(2026, 12, 12, 2, 0)).name, "off-peak")
+        self.assertEqual(window_for(row, at(2026, 12, 19, 2, 0)).name, "off-peak")
         # A datetime in another timezone is read in UTC (07:00+05:00 is 02:00 UTC, peak).
-        aware = datetime.datetime(2026, 12, 7, 7, 0,
+        aware = datetime.datetime(2026, 12, 14, 7, 0,
                                   tzinfo=datetime.timezone(datetime.timedelta(hours=5)))
         self.assertEqual(window_for(row, aware).name, "peak")
+
+    def test_a_default_window_listed_first_still_loses_to_an_explicit_window(self):
+        from swarmly.telegram.prices import PriceRow, Window, window_for
+        row = PriceRow("x/y", "x", "y", "2026-12-01", {"in": 1.0}, windows=(
+            Window("base", 1.0, default=True),
+            Window("peak", 1.0, days=(0,), hours=((60, 240),)),
+        ))
+        self.assertEqual(window_for(row, at(2026, 12, 14, 2, 0)).name, "peak")
+        self.assertEqual(window_for(row, at(2026, 12, 15, 2, 0)).name, "base")
 
     def test_a_window_without_days_or_hours_matches_and_wrap_around_hours_work(self):
         from swarmly.telegram.prices import PriceRow, Window, window_for
@@ -296,6 +378,50 @@ class ValidationAndRoundTripTests(unittest.TestCase):
                 self.assertEqual(change.key, "")
                 self.assertTrue(change.reply)
 
+    def test_plan_fee_carries_over_when_account_set_omits_it(self):
+        from swarmly.telegram.prices import account_command, load_defaults
+        change = account_command(load_defaults(),
+                                 ["set", "claude-max", "bots=Claudebot"])
+        self.assertEqual(change.key, "accounts/claude-max")
+        self.assertEqual(change.value["fee_usd_month"], 200.0)
+        self.assertEqual(change.value["source"], "https://claude.com/pricing")
+
+    def test_duplicate_default_price_rows_are_refused(self):
+        from swarmly.telegram.prices import PriceBookError, load_defaults
+        text = ("accounts:\n  team:\n    billing: metered\n    bots: [A]\n"
+                "    source: https://example.com/prices\n    as_of: 2026-12-08\n"
+                "prices:\n  - {id: x/m, adapter: x, model: m, valid_from: 2026-12-01, "
+                "usd_per_mtok: {in: 1.0, out: 2.0}, "
+                "source: https://example.com/prices, as_of: 2026-12-08}\n"
+                "  - {id: x/m, adapter: x, model: m, valid_from: 2026-12-01, "
+                "usd_per_mtok: {in: 3.0, out: 4.0}, "
+                "source: https://example.com/prices, as_of: 2026-12-08}\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "prices.yaml"
+            path.write_text(text, encoding="utf-8")
+            with self.assertRaises(PriceBookError) as caught:
+                load_defaults(path)
+        self.assertIn("duplicate", str(caught.exception))
+
+    def test_overlapping_bots_are_refused_in_defaults_and_account_set(self):
+        from swarmly.telegram.prices import PriceBookError, account_command, load_defaults
+        text = ("accounts:\n"
+                "  one:\n    billing: metered\n    bots: [Bot]\n"
+                "    source: https://example.com/prices\n    as_of: 2026-12-08\n"
+                "  two:\n    billing: metered\n    bots: [bot]\n"
+                "    source: https://example.com/prices\n    as_of: 2026-12-08\n"
+                "prices: []\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "prices.yaml"
+            path.write_text(text, encoding="utf-8")
+            with self.assertRaises(PriceBookError) as caught:
+                load_defaults(path)
+            self.assertIn("already in account", str(caught.exception))
+        changed = account_command(load_defaults(),
+                                  ["set", "team", "billing=metered", "bots=claudebot"])
+        self.assertEqual(changed.key, "")
+        self.assertIn("already in account", changed.reply)
+
     def test_an_existing_plan_can_switch_to_metered(self):
         from swarmly.telegram.prices import account_command, effective_book
         store = FakeStore({"accounts/team": {
@@ -321,7 +447,7 @@ class StoreOverlayTests(unittest.TestCase):
             "accounts/team": {
                 "id": "team", "billing": "metered", "bots": ["Alice", "Bob"],
                 "source": "https://example.com/metered", "as_of": "2026-12-10"},
-            "prices/dsh/deepseek-flash@2026-12-01": {"removed": True},
+            "prices/dsh/deepseek-flash@2026-12-14": {"removed": True},
             "prices/test/gpt-4@2026-12-05": {
                 "id": "test/gpt-4", "adapter": "test", "model": "gpt-4",
                 "valid_from": "2026-12-05", "usd_per_mtok": {"in": 1.0, "out": 2.0},
@@ -333,8 +459,8 @@ class StoreOverlayTests(unittest.TestCase):
         self.assertEqual(book.account_for("Claudebot").fee_usd_month, 250.0)
         self.assertIsNone(book.account_for("Codex"))
         self.assertEqual(book.account_for("Alice").id, "team")
-        self.assertIsNone(book.price_for("dsh", "deepseek-flash", at(2026, 12, 7)))
-        self.assertIsNotNone(book.price_for("dsh", "deepseek-v4-pro", at(2026, 12, 7)))
+        self.assertIsNone(book.price_for("dsh", "deepseek-flash", at(2026, 12, 14)))
+        self.assertIsNotNone(book.price_for("dsh", "deepseek-v4-pro", at(2026, 12, 14)))
         found = book.price_for("test", "gpt-4", at(2026, 12, 7))
         self.assertEqual((found.id, found.usd_per_mtok), ("test/gpt-4", {"in": 1.0, "out": 2.0}))
 
@@ -355,10 +481,10 @@ class CommandTests(unittest.TestCase):
         channel = self.channel()
         reply = self.say(channel, "/price@HermesBot")
         self.assertIn("Price book:", reply)
-        self.assertIn("dsh/deepseek-flash@2026-12-01", reply)
+        self.assertIn("dsh/deepseek-flash@2026-12-14", reply)
         self.assertIn("api-docs.deepseek.com", reply)
         self.assertTrue(is_command_reply(reply))
-        self.assertIn("Price row dsh/deepseek-flash@2026-12-01:",
+        self.assertIn("Price row dsh/deepseek-flash@2026-12-14:",
                       self.say(channel, "/price@HermesBot show dsh/deepseek-flash"))
 
     def test_price_set_writes_a_validated_row_and_remove_hides_a_default(self):
@@ -377,10 +503,10 @@ class CommandTests(unittest.TestCase):
         row = book.price_for("test", "gpt-4-mini", at(2026, 12, 7))
         self.assertEqual((row.id, row.usd_per_mtok),
                          ("test/row", {"in": 1.5, "cache_read": 0.15, "out": 3.0}))
-        removed = self.say(channel, "/price@HermesBot remove dsh/deepseek-flash@2026-12-01")
-        self.assertEqual(removed, "Price row dsh/deepseek-flash@2026-12-01 removed.")
+        removed = self.say(channel, "/price@HermesBot remove dsh/deepseek-flash@2026-12-14")
+        self.assertEqual(removed, "Price row dsh/deepseek-flash@2026-12-14 removed.")
         self.assertIsNone(effective_book(store).price_for("dsh", "deepseek-flash",
-                                                          at(2026, 12, 7)))
+                                                          at(2026, 12, 14)))
 
     def test_price_set_refuses_a_bad_row_without_writing(self):
         store = FakeStore()

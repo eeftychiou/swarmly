@@ -180,6 +180,9 @@ class Window:
                    hours=_hour_ranges(data.get("hours")), default=is_default)
 
     def matches(self, moment: datetime.datetime) -> bool:
+        # A wrapping range (e.g. 22:00-02:00) is checked against the moment's UTC weekday:
+        # the day it started is not consulted (a Monday night into Tuesday matches Monday
+        # only for 22:00-23:59 and any weekday for 00:00-02:00).
         if self.days and moment.weekday() not in self.days:
             return False
         if not self.hours:
@@ -412,6 +415,18 @@ class PriceBook:
         return None
 
 
+def _check_bot_overlap(accounts: Sequence[Account]) -> Optional[str]:
+    """The first bot assigned to two accounts (or None): matching must be unambiguous."""
+    seen: Dict[str, str] = {}
+    for account in accounts:
+        for bot in account.bots:
+            key = bot.strip().lower()
+            if key in seen and seen[key] != account.id:
+                return f"bot {bot} is already in account {seen[key]}"
+            seen[key] = account.id
+    return None
+
+
 def load_defaults(path: Optional[Path] = None) -> PriceBook:
     """Load the shipped defaults; every row must cite a source and as_of (§7.3)."""
     import yaml
@@ -438,6 +453,9 @@ def load_defaults(path: Optional[Path] = None) -> PriceBook:
         if not account.as_of:
             raise PriceBookError(f"default account {account.id}: missing as_of")
         accounts.append(account)
+    overlap = _check_bot_overlap(accounts)
+    if overlap:
+        raise PriceBookError(overlap)
     prices = []
     seen = set()
     for spec in raw_prices:
@@ -773,6 +791,9 @@ def account_command(book: PriceBook, args: Sequence[str]) -> Change:
             account = _account_from_args(book, args[1:])
         except PriceBookError as exc:
             return Change(f"Account: {exc}\n{ACCOUNT_USAGE}")
+        overlap = _check_bot_overlap([*book.accounts, account])
+        if overlap:
+            return Change(f"Account: {overlap}")
         return Change(f"Account {account.id} saved.", K.account(account.id),
                       account.to_dict())
     if action == "remove":
