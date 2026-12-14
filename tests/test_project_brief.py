@@ -29,10 +29,13 @@ MEMBERS = {"Reasonix": {"roles": ["coordinator"]},
            "Codex": {"roles": ["developer"]}}
 
 
-def tracking(item="651", ident="L1"):
-    return {"id": ident, "provider": "github", "kind": "issue", "role": "tracking",
+def tracking(item="651", ident="L1", status=None):
+    link = {"id": ident, "provider": "github", "kind": "issue", "role": "tracking",
             "ref": f"https://github.com/org/app/issues/{item}", "title": f"#{item} tracking",
             "added_by": "Hermes", "added_at": NOW}
+    if status is not None:
+        link["status"] = status
+    return link
 
 
 def work(item="645", phase="development", status="open", ident="L2"):
@@ -93,11 +96,12 @@ class BriefCase(unittest.TestCase):
         self.server = Clock()
         self.group = FakeGroup(self.server)
 
-    def channel(self, alias="Hermes", *, up=("Hermes",), down=("Reasonix",), members=None):
+    def channel(self, alias="Hermes", *, up=("Hermes",), down=("Reasonix",), members=None,
+                topics=(TOPIC,)):
         config = make_config(
             agent={"alias": alias},
             state={"backend": "telegram"},
-            projects={PROJECT: {"repo": "org/app", "topics": [TOPIC],
+            projects={PROJECT: {"repo": "org/app", "topics": list(topics),
                                 "members": dict(members or MEMBERS)}})
         channel = make_channel(config)
         store = TelegramStore(alias, FakeIO(self.group, alias), clock=self.server)
@@ -127,8 +131,8 @@ class BriefCase(unittest.TestCase):
         claims = channel.check_project_leases(now=self.server())
         self.assertEqual([claim.alias for claim in claims], [holder], claims)
 
-    def topic(self, store, links, thread=TOPIC, title="Project app"):
-        record = {"topic_id": thread, "chat_id": GROUP, "title": title, "status": "open",
+    def topic(self, store, links, thread=TOPIC, title="Project app", status="open"):
+        record = {"topic_id": thread, "chat_id": GROUP, "title": title, "status": status,
                   "opened_by": "Hermes", "opened_at": NOW, "links": list(links),
                   "agents": {}, "history": []}
         self.loop.run_until_complete(store.write(K.topic(thread), record, confirm=True))
@@ -242,6 +246,30 @@ class AcceptanceTests(BriefCase):
         self.assertIn("#651 (tracking)", note)
         self.assertNotIn("#646", note)
         self.assertNotIn("#647", note)
+
+    def test_a_closed_tracking_link_is_not_listed(self):
+        """#670: a closed tracking link leaves the brief; an open one stays."""
+        channel, store = self.channel()
+        self.swarm_lease(store)
+        self.project_lease(channel)
+        self.topic(store, [tracking(), tracking("652", ident="L3", status="closed")])
+        note = self.note(channel)
+        self.assertIn("#651 (tracking)", note)              # positive control
+        self.assertNotIn("#652", note)
+
+    def test_a_closed_topic_record_is_not_listed(self):
+        """#670: a closed topic's links leave the brief; an open topic's stay."""
+        other = TOPIC + 1
+        channel, store = self.channel(topics=(TOPIC, other))
+        self.swarm_lease(store)
+        self.project_lease(channel)
+        self.topic(store, [tracking("652", ident="L3"), work("645")],
+                   thread=other, title="Closed round", status="closed")
+        self.topic(store, [tracking()])
+        note = self.note(channel)
+        self.assertIn("#651 (tracking)", note)              # positive control
+        self.assertNotIn("#652", note)
+        self.assertNotIn("#645", note)
 
     def test_owed_rows_outside_the_project_are_left_out(self):
         channel, store = self.channel()
