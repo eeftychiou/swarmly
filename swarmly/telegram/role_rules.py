@@ -145,7 +145,9 @@ def coverage(members: Dict[str, Dict[str, List[str]]], up: Iterable[str], *,
     ``carry`` maps a role to the alias it was lent to earlier in this round (keyed by the
     shared round token in the channel): while that alias is still online and may hold it,
     the role stays lent there even if its regular holder has returned, until the next round
-    boundary changes the token and the carry is empty again.
+    boundary changes the token and the carry is empty again. During the carry the returning
+    regular holder's own role still reads as held as well (both briefs show it until the
+    boundary -- no mid-round swap).
     """
     order = [str(alias).strip().lstrip("@") for alias in members]
     online = [alias for alias in order if alias in {str(name).strip().lstrip("@")

@@ -8628,8 +8628,10 @@ class AgentChannel:
         returned member clears an auto-pause on the next beat. A lent role stays with its
         acting bot for the round token's life -- the live project lease's renewal boundary
         (§6.3) -- and returns when that boundary moves, never on a mid-round presence flap.
-        Empty outside a store-lease swarm (one coordinator for every project, §6.3) and for a
-        project with no members.
+        The carry lives in this process's memory keyed by that token: a restart mid-round
+        returns the role early, and the returning holder's own pulse/brief keeps its own role
+        (it does not advertise the acting bot's lent role). Empty outside a store-lease swarm
+        (one coordinator for every project, §6.3) and for a project with no members.
         """
         empty = role_rules.Coverage({}, {}, "")
         if not self.store_lease_on():
