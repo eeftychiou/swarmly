@@ -30,6 +30,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from swarmly.telegram import prices as prices_mod
+
 #: Rows kept on disk. A busy round is tens of rows; this is a fortnight of a very busy bot.
 MAX_ROWS = 2000
 
@@ -80,8 +82,10 @@ class Entry:
     turn_id: str = ""
     #: ``spend`` or ``api_equivalent``; missing stays ``None``.
     cost_kind: Optional[str] = None
-    #: Computed cost estimate and the price row that was used (§7.3).
+    #: Computed cost estimate and the price row that was used (§7.3). ``cost_est_approx``
+    #: is true when a folded/unreportable token kind was priced at its folded total.
     cost_est_usd: Optional[float] = None
+    cost_est_approx: bool = False
     price_id: str = ""
 
     def __post_init__(self) -> None:
@@ -106,7 +110,8 @@ class Entry:
                 "tokens_cache_write": self.tokens_cache_write,
                 "tokens_out": self.tokens_out, "tokens_reasoning": self.tokens_reasoning,
                 "cost_usd": self.cost_usd, "cost_kind": self.cost_kind,
-                "cost_est_usd": self.cost_est_usd, "price_id": self.price_id,
+                "cost_est_usd": self.cost_est_usd,
+                "cost_est_approx": self.cost_est_approx, "price_id": self.price_id,
                 "model": self.model, "project": self.project, "role": self.role,
                 "adapter": self.adapter, "account": self.account, "turn_id": self.turn_id,
                 "quota_left": self.quota_left, "quota_resets_at": self.quota_resets_at}
@@ -134,6 +139,7 @@ class Entry:
                    cost_usd=_money(data.get("cost_usd")),
                    cost_kind=_cost_kind(data.get("cost_kind")),
                    cost_est_usd=_money(data.get("cost_est_usd")),
+                   cost_est_approx=data.get("cost_est_approx") is True,
                    price_id=str(data.get("price_id") or ""),
                    model=str(data.get("model") or ""),
                    project=str(data.get("project") or ""),
@@ -177,6 +183,99 @@ class Entry:
             turn_id=str(meta.get("turn_id") or ""),
             quota_left=_money(meta.get("quota_left")),
             quota_resets_at=_number(meta.get("quota_resets_at")))
+
+
+#: Price rate kind for each ledger input kind (§7.3); ``tokens_reasoning`` is already
+#: inside ``tokens_out`` and is never added on top.
+_INPUT_RATES: Tuple[Tuple[str, str], ...] = (
+    ("tokens_fresh_in", "in"),
+    ("tokens_cache_read", "cache_read"),
+    ("tokens_cache_write", "cache_write"),
+)
+
+
+@dataclass(frozen=True)
+class CostEstimate:
+    """A turn's computed cost estimate, with the price row used and its approx mark."""
+
+    cost_est_usd: Optional[float] = None
+    price_id: str = ""
+    approx: bool = False
+
+
+def cost_kind_for_billing(billing: Optional[str],
+                          reported: Optional[str] = None) -> Optional[str]:
+    """What a turn's cost means, from its account's billing (§7.1/§7.2).
+
+    A plan account's turn is always ``api_equivalent`` -- even when a runtime reports a
+    dollar cost -- so it can never land in Spend; a metered account's turn is ``spend``.
+    With no account assigned the adapter-reported kind (if any) is kept.
+    """
+    mode = str(billing or "").strip().lower()
+    if mode == "plan":
+        return API_EQUIVALENT
+    if mode == "metered":
+        return SPEND
+    return _cost_kind(reported)
+
+
+def estimate_cost(entry: Entry, book: Any, *,
+                  capabilities: Optional[Iterable[str]] = None) -> CostEstimate:
+    """Cost estimate for one turn from the price book at the turn's start time (§7.3).
+
+    The price row is matched by adapter + model, latest ``valid_from`` not after the turn's
+    start; its UTC window is chosen by the turn's start. A reported positive count for a
+    kind the price row does not rate makes the whole estimate ``None`` -- never a partial
+    sum; a reported zero needs no rate. Unknown tokens (no input total, or no output) also
+    give ``None``. A kind the adapter cannot report is priced at its folded ``in`` total
+    and the estimate is marked approx, as is a folded residual in ``tokens_in``. No matching
+    row gives ``None`` with an empty ``price_id``.
+    """
+    row = book.price_for(entry.adapter, entry.model, entry.started) if book is not None else None
+    if row is None:
+        return CostEstimate()
+    if capabilities is None:
+        from swarmly.telegram.adapters import TOKEN_CAPABILITIES
+        capabilities = TOKEN_CAPABILITIES.get(str(entry.adapter or "").strip().lower(), ())
+    capable = set(capabilities)
+    rates = row.usd_per_mtok
+    window = prices_mod.window_for(row, entry.started)
+    pieces: List[Tuple[int, float]] = []
+    approx = False
+    split_total = 0
+    any_split = False
+    for kind, rate_kind in _INPUT_RATES:
+        value = getattr(entry, kind)
+        if value is not None:
+            any_split = True
+            split_total += value
+            if value > 0:
+                if rate_kind not in rates:
+                    return CostEstimate(None, row.key, False)
+                pieces.append((value, rates[rate_kind]))
+        elif kind not in capable:
+            # The adapter cannot report this kind: its tokens stay folded in tokens_in.
+            approx = True
+    if any_split:
+        residual = (entry.tokens_in - split_total
+                    if entry.tokens_in is not None and entry.tokens_in > split_total else 0)
+    else:
+        if entry.tokens_in is None:
+            return CostEstimate(None, row.key, False)
+        residual = entry.tokens_in
+    if residual > 0:
+        if "in" not in rates:
+            return CostEstimate(None, row.key, False)
+        pieces.append((residual, rates["in"]))
+        approx = True
+    if entry.tokens_out is None:
+        return CostEstimate(None, row.key, False)
+    if entry.tokens_out > 0:
+        if "out" not in rates:
+            return CostEstimate(None, row.key, False)
+        pieces.append((entry.tokens_out, rates["out"]))
+    total = sum(tokens * rate for tokens, rate in pieces) * window.multiplier / 1_000_000.0
+    return CostEstimate(total, row.key, approx)
 
 
 class Ledger:
