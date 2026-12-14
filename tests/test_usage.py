@@ -62,6 +62,69 @@ class TestARow(unittest.TestCase):
         self.assertIsNone(row.tokens_in)
         self.assertIsNone(row.cost_usd)
 
+    def test_v2_fields_round_trip(self):
+        row = us.Entry(alias="DeepSeek", started=NOW, ended=NOW + 12, topic="tg-307",
+                       outcome=us.OK, tokens_fresh_in=100, tokens_cache_read=20,
+                       tokens_cache_write=5, tokens_out=40, tokens_reasoning=7,
+                       cost_usd=0.042, cost_kind="spend", model="deepseek-v4",
+                       project="app", role="developer", adapter="dsh",
+                       account="deepseek-api", turn_id="turn-123",
+                       cost_est_usd=0.0123, price_id="dsh/deepseek-v4@2026-12-01",
+                       quota_left=10.0, quota_resets_at=NOW + 3600)
+        data = row.to_dict()
+        self.assertEqual(data["tokens_in"], 125)
+        self.assertEqual(us.Entry.from_dict(data), row)
+
+    def test_an_old_row_loads_with_v2_defaults(self):
+        old = {"alias": "DeepSeek", "started": NOW, "ended": NOW + 1, "topic": "general",
+               "outcome": "ok", "tokens_in": 50, "tokens_out": 7, "cost_usd": 0.01,
+               "model": "sonnet", "quota_left": None, "quota_resets_at": None}
+        row = us.Entry.from_dict(old)
+        self.assertEqual((row.tokens_in, row.tokens_out, row.cost_usd), (50, 7, 0.01))
+        self.assertEqual((row.project, row.role, row.adapter, row.account, row.turn_id,
+                          row.price_id), ("", "", "", "", "", ""))
+        self.assertIsNone(row.cost_kind)
+        self.assertIsNone(row.cost_est_usd)
+        for part in ("tokens_fresh_in", "tokens_cache_read", "tokens_cache_write",
+                     "tokens_reasoning"):
+            self.assertIsNone(getattr(row, part), part)
+
+    def test_tokens_in_is_the_sum_of_the_reported_input_kinds(self):
+        row = us.Entry(alias="DeepSeek", started=NOW, tokens_fresh_in=100,
+                       tokens_cache_read=20, tokens_cache_write=5, tokens_out=40,
+                       tokens_reasoning=7)
+        self.assertEqual(row.tokens_in, 125)
+        self.assertEqual((row.tokens_cache_read, row.tokens_out, row.tokens_reasoning),
+                         (20, 40, 7))
+
+    def test_a_reported_zero_stays_zero_and_an_unreported_kind_stays_none(self):
+        row = us.Entry(alias="DeepSeek", started=NOW, tokens_fresh_in=10,
+                       tokens_cache_read=0, tokens_cache_write=None)
+        self.assertEqual((row.tokens_fresh_in, row.tokens_cache_read, row.tokens_cache_write),
+                         (10, 0, None))
+        self.assertEqual(row.tokens_in, 10)
+
+    def test_a_reply_with_split_kinds_sets_tokens_in_to_their_sum(self):
+        reply = AdapterReply(text="hi", meta={
+            "tokens_fresh_in": 100, "tokens_cache_read": 20, "tokens_cache_write": 5,
+            "tokens_out": 40, "tokens_reasoning": 7, "turn_id": "turn-1",
+            "cost_kind": "api_equivalent"})
+        row = us.Entry.from_reply(alias="DeepSeek", started=NOW, ended=NOW + 1,
+                                  topic="general", reply=reply)
+        self.assertEqual(row.tokens_in, 125)
+        self.assertEqual((row.tokens_fresh_in, row.tokens_cache_read,
+                          row.tokens_cache_write, row.tokens_out, row.tokens_reasoning),
+                         (100, 20, 5, 40, 7))
+        self.assertEqual((row.turn_id, row.cost_kind), ("turn-1", "api_equivalent"))
+
+    def test_a_missing_cost_kind_stays_none(self):
+        row = us.Entry.from_reply(alias="DeepSeek", started=NOW, ended=NOW + 1,
+                                  topic="general", reply=AdapterReply(text="hi"))
+        self.assertIsNone(row.cost_kind)
+        self.assertIsNone(us.Entry.from_dict(row.to_dict()).cost_kind)
+        self.assertIsNone(us.Entry.from_dict(
+            {"alias": "DeepSeek", "started": NOW, "cost_kind": "bogus"}).cost_kind)
+
 
 class TestTheLedger(unittest.TestCase):
 
@@ -81,6 +144,24 @@ class TestTheLedger(unittest.TestCase):
             today = again.totals(NOW - 1)
             self.assertEqual((today["tokens_in"], today["tokens_out"], today["cost_usd"]),
                              (30, 5, 0.03))
+
+    def test_a_legacy_ledger_file_loads_and_tokens_in_still_sums(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "usage.json"
+            legacy = {"alias": "DeepSeek", "started": NOW, "ended": NOW + 1,
+                      "topic": "general", "outcome": "ok", "tokens_in": 50,
+                      "tokens_out": 7, "cost_usd": 0.01, "model": "sonnet"}
+            split = us.Entry(alias="DeepSeek", started=NOW + 1, ended=NOW + 2,
+                             tokens_fresh_in=10, tokens_cache_read=5,
+                             tokens_cache_write=0, tokens_out=2).to_dict()
+            path.write_text(json.dumps(legacy) + "\n" + json.dumps(split) + "\n",
+                            encoding="utf-8")
+            ledger = self.ledger(path)
+            self.assertEqual(len(ledger.entries), 2)
+            self.assertIsNone(ledger.entries[0].cost_kind)
+            self.assertEqual(ledger.entries[0].tokens_in, 50)
+            self.assertEqual(ledger.entries[1].tokens_in, 15)
+            self.assertEqual(ledger.totals(NOW - 1)["tokens_in"], 65)
 
     def test_the_file_is_capped_and_the_drop_is_counted(self):
         with tempfile.TemporaryDirectory() as tmp:
