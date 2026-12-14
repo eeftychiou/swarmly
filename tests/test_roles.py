@@ -124,9 +124,18 @@ class TestSharedRoleRules(unittest.TestCase):
     merger boundaries, WAIT line parsing, and role size bounds."""
 
     def test_builtin_role_sizes_stay_within_budget(self):
-        self.assertLessEqual(len(load_role("coordinator").instructions), 5250)
-        for name, cap in (("developer", 2784), ("reviewer", 2873),
-                          ("qa-tester", 1927), ("researcher", 1473)):
+        # Each cap is the role's current size plus about 300 characters of headroom: a fix has
+        # room, a new paragraph does not slip in silently (the text rides in every turn).
+        budget = {
+            "coordinator": 5550,          # current 5250
+            "architect": 2243,            # current 1943
+            "developer": 2784,
+            "reviewer": 2873,
+            "security-reviewer": 2337,    # current 2037
+            "qa-tester": 1927,
+            "researcher": 1473,
+        }
+        for name, cap in budget.items():
             with self.subTest(role=name):
                 self.assertLessEqual(len(load_role(name).instructions), cap)
 
