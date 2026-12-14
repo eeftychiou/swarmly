@@ -5313,10 +5313,31 @@ class AgentChannel:
                 role=str(detail.get("role") or ""),
                 adapter=str(detail.get("adapter") or ""),
                 account=str(detail.get("account") or ""))
+            entry = self._estimate_entry_cost(entry)
             return self.usage_ledger().append(entry)
         except Exception:                                  # noqa: BLE001 - accounting is a bonus
             logger.warning("usage: could not record the turn", exc_info=True)
             return None
+
+    def _estimate_entry_cost(self, entry: Any) -> Any:
+        """Attach the turn's cost estimate and cost kind from the price book (§7.3)."""
+        book = None
+        try:
+            book = prices_mod.effective_book(self.state_link.store)
+        except Exception:                                  # noqa: BLE001 - no book only blanks it
+            logger.warning("usage: could not read the price book for the estimate",
+                           exc_info=True)
+        kind = entry.cost_kind
+        if book is not None and entry.account:
+            account = next((item for item in book.accounts
+                            if item.id == entry.account), None)
+            if account is not None:
+                kind = usage_mod.cost_kind_for_billing(account.billing, entry.cost_kind)
+        estimate = (usage_mod.estimate_cost(entry, book) if book is not None
+                    else usage_mod.CostEstimate())
+        return dataclasses.replace(
+            entry, cost_kind=kind, cost_est_usd=estimate.cost_est_usd,
+            price_id=estimate.price_id, cost_est_approx=estimate.approx)
 
     def swarm_usage(self, now: Optional[float] = None) -> List[Dict[str, Any]]:
         """Today's usage per bot (UTC day): this bot's from its own ledger, every peer's from
