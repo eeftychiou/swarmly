@@ -275,8 +275,8 @@ class ClaudeAdapter(SubprocessAdapter):
             return super().parse_output(out, duration)
         meta = {key: data[key] for key in ("session_id", "total_cost_usd", "num_turns")
                 if key in data}
-        # Issue #125: the turn ledger wants the tokens, not just the money.
-        meta.update(usage_tokens(data))
+        # Issue #125 / 6.2: the turn ledger wants the split token kinds, not just the money.
+        meta.update(self.token_meta(usage_tokens(data)))
         model = reported_model(data.get("modelUsage"))
         if model:
             meta["model"] = model                         # the online notice names it

@@ -329,7 +329,7 @@ class ReasonixAdapter(SubprocessAdapter):
         meta = {key: data[key] for key in ("session_id", "total_cost_usd", "num_turns")
                 if key in data}
         # The cost was reported and the tokens dropped, so the pulse read null (live, round 5).
-        meta.update(usage_tokens(data))
+        meta.update(self.token_meta(usage_tokens(data)))
         result = str(data.get("result") or "").strip()
         if data.get("is_error"):
             reason = result or str(data.get("subtype") or "error")

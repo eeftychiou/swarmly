@@ -337,7 +337,7 @@ class DshAdapter(ReasonixAdapter):
                 steps += 1
                 for key, value in usage_tokens(event).items():
                     totals[key] = totals.get(key, 0) + value
-        meta.update(totals)
+        meta.update(self.token_meta(totals))
         if steps:
             meta["num_turns"] = steps
         reason = final.get("reason")

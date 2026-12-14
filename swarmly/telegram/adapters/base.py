@@ -244,7 +244,9 @@ _SILENT_LEAD = re.compile(r"^(?:\s*@\w+[:,]?)*\s*")
 
 
 #: The token kinds the ledger keeps apart (dashboard v2 §6.2). A kind an adapter does not
-#: report is unknown (``None``) in the ledger, never 0; a reported 0 stays 0.
+#: report is unknown (``None``) in the ledger, never 0; a reported 0 stays 0. The input kinds
+#: (fresh, cache read, cache write) are disjoint and add up to ``tokens_in``;
+#: ``tokens_reasoning`` is a detail already included in ``tokens_out``, never added on top.
 LEDGER_TOKEN_KINDS: Tuple[str, ...] = (
     "tokens_fresh_in", "tokens_cache_read", "tokens_cache_write", "tokens_out",
     "tokens_reasoning",
@@ -262,8 +264,9 @@ def usage_tokens(data: Any) -> Dict[str, int]:
     total. OpenAI/Codex-style ``input_tokens`` with ``cached_input_tokens`` or
     ``input_tokens_details`` also counts its cache inside input, so that is split the same
     way. Reasoning details (``completion_tokens_details.reasoning_tokens`` or
-    ``reasoning_output_tokens``) stay apart from ``tokens_out``. A kind that is not reported
-    is absent, so the ledger records unknown rather than zero; a reported 0 is kept.
+    ``reasoning_output_tokens``) are kept apart from ``tokens_out``, which already includes
+    them (do not add reasoning on top of output). A kind that is not reported is absent, so
+    the ledger records unknown rather than zero; a reported 0 is kept.
     """
     usage = data.get("usage") if isinstance(data, dict) else None
     if not isinstance(usage, dict):
@@ -615,6 +618,11 @@ class AgentAdapter(ABC):
     #: Which ledger token kinds this runtime can report (dashboard v2 §6.2). A kind outside
     #: this set is unknown (``None``), never 0; each adapter's recorded-JSON test pins it.
     TOKEN_KINDS: Tuple[str, ...] = ()
+
+    def token_meta(self, parts: Dict[str, int]) -> Dict[str, int]:
+        """Only the token kinds this runtime declares it can report (``TOKEN_KINDS``)."""
+        allowed = set(self.TOKEN_KINDS)
+        return {key: value for key, value in parts.items() if key in allowed}
 
     def topic_mode(self, context_id: Optional[str]) -> str:
         """See ``topic_mode`` (module level)."""

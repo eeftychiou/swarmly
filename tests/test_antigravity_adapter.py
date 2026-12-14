@@ -654,13 +654,16 @@ class TestJsonOutputTests(unittest.TestCase):
                '"duration_seconds":2.9,"num_turns":1,"usage":{"input_tokens":13182,'
                '"output_tokens":5,"thinking_tokens":7,"cache_read_tokens":100,'
                '"total_tokens":13294}}')
-        reply = self.adapter().parse_output(out, 3.0)
+        adapter = self.adapter()
+        reply = adapter.parse_output(out, 3.0)
         self.assertTrue(reply.ok)
         self.assertEqual(reply.text, "OK\n")
         self.assertEqual((reply.meta["tokens_fresh_in"], reply.meta["tokens_cache_read"],
                           reply.meta["tokens_out"], reply.meta["tokens_reasoning"]),
                          (13182, 100, 12, 7))
         self.assertNotIn("tokens_cache_write", reply.meta)
+        self.assertTrue({key for key in reply.meta if key.startswith("tokens_")}
+                        <= set(type(adapter).TOKEN_KINDS))
         self.assertEqual(reply.meta["conversation"], "818fc5b5")
 
     def test_a_total_that_counts_cache_and_thinking_inside_splits_them(self):
@@ -668,10 +671,13 @@ class TestJsonOutputTests(unittest.TestCase):
         out = ('{"status":"SUCCESS","response":"ok","usage":{"input_tokens":10522,'
                '"output_tokens":354,"thinking_tokens":329,"cache_read_tokens":8112,'
                '"total_tokens":10876}}')
-        reply = self.adapter().parse_output(out, 1.0)
+        adapter = self.adapter()
+        reply = adapter.parse_output(out, 1.0)
         self.assertEqual((reply.meta["tokens_fresh_in"], reply.meta["tokens_cache_read"],
                           reply.meta["tokens_out"], reply.meta["tokens_reasoning"]),
                          (2410, 8112, 354, 329))
+        self.assertTrue({key for key in reply.meta if key.startswith("tokens_")}
+                        <= set(type(adapter).TOKEN_KINDS))
 
     def test_the_total_decides_each_part_on_its_own(self):
         from swarmly.telegram.adapters.antigravity import _agy_tokens
@@ -686,6 +692,9 @@ class TestJsonOutputTests(unittest.TestCase):
             "tokens_fresh_in": 900, "tokens_cache_read": 600,
             "tokens_out": 80, "tokens_reasoning": 30})
         self.assertEqual(_agy_tokens({}), {})
+        from swarmly.telegram.adapters.antigravity import AntigravityAdapter
+        for parts in (_agy_tokens(thinking_apart), _agy_tokens(no_total)):
+            self.assertTrue(set(parts) <= set(AntigravityAdapter.TOKEN_KINDS))
 
     def test_a_reported_zero_stays_zero_and_an_unreported_kind_stays_out(self):
         from swarmly.telegram.adapters.antigravity import _agy_tokens
