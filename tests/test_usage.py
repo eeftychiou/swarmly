@@ -475,8 +475,8 @@ class TestTheAdapterReports(unittest.TestCase):
             self.assertFalse([key for key in reply.meta if key.startswith("tokens_")])
             self.assertTokenKinds(adapter, reply)
 
-    def test_an_undeclared_token_kind_is_dropped_from_the_meta(self):
-        # Reasonix reads Claude-named usage but does not declare cache write (§6.2).
+    def test_reasonix_reports_claude_named_cache_write(self):
+        # Reasonix reads Claude-named usage, so cache write is one of its declared kinds.
         with TemporaryDirectory() as tmp:
             from tests.test_reasonix_adapter import config
             from swarmly.telegram.adapters import build_adapter
@@ -488,8 +488,12 @@ class TestTheAdapterReports(unittest.TestCase):
             reply = adapter.parse_output(payload, 1.0)
             self.assertEqual({key: value for key, value in reply.meta.items()
                               if key.startswith("tokens_")},
-                             {"tokens_fresh_in": 10, "tokens_out": 5})
+                             {"tokens_fresh_in": 10, "tokens_cache_write": 7,
+                              "tokens_out": 5})
             self.assertTokenKinds(adapter, reply)
+            row = us.Entry.from_reply(alias="DeepSeek", started=NOW, ended=NOW + 1,
+                                      topic="general", reply=reply)
+            self.assertEqual(row.tokens_in, 17)
 
     def test_codex_output_tokens_land_in_the_meta(self):
         from swarmly.telegram.adapters.codex import codex_output_tokens
@@ -727,10 +731,10 @@ class TestTokenCapabilities(unittest.TestCase):
                        "tokens_out"},
             "claude_thread": {"tokens_fresh_in", "tokens_cache_read", "tokens_cache_write",
                               "tokens_out"},
-            "reasonix": {"tokens_fresh_in", "tokens_cache_read", "tokens_out",
-                         "tokens_reasoning"},
-            "dsh": {"tokens_fresh_in", "tokens_cache_read", "tokens_out",
-                    "tokens_reasoning"},
+            "reasonix": {"tokens_fresh_in", "tokens_cache_read", "tokens_cache_write",
+                         "tokens_out", "tokens_reasoning"},
+            "dsh": {"tokens_fresh_in", "tokens_cache_read", "tokens_cache_write",
+                    "tokens_out", "tokens_reasoning"},
             "codex": {"tokens_fresh_in", "tokens_cache_read", "tokens_out",
                       "tokens_reasoning"},
             "codex_thread": set(),

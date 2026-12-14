@@ -966,7 +966,7 @@ class AntigravityAdapter(AntigravityContextMixin, SubprocessAdapter):
         if not isinstance(data, dict) or "response" not in data:
             return super().parse_output(out, duration)
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-        meta: Dict[str, Any] = dict(self.token_meta(_agy_tokens(usage)))
+        meta: Dict[str, Any] = dict(_agy_tokens(usage))
         if data.get("conversation_id"):
             meta["conversation"] = str(data["conversation_id"])
         status = str(data.get("status") or "SUCCESS").upper()

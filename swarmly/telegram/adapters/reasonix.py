@@ -90,8 +90,8 @@ class ReasonixAdapter(SubprocessAdapter):
     """Drive Reasonix, one process per incoming message, resuming the topic's session."""
 
     TYPE = "reasonix"
-    TOKEN_KINDS = ("tokens_fresh_in", "tokens_cache_read", "tokens_out",
-                   "tokens_reasoning")
+    TOKEN_KINDS = ("tokens_fresh_in", "tokens_cache_read", "tokens_cache_write",
+                   "tokens_out", "tokens_reasoning")
     WANTS_TOPIC_RECAP = True                  # until a topic has a session of its own
     SESSIONS_STATE = "reasonix-sessions"
     #: The CLI's name in log lines, and the line it prints for a session id it does not know.
@@ -329,7 +329,7 @@ class ReasonixAdapter(SubprocessAdapter):
         meta = {key: data[key] for key in ("session_id", "total_cost_usd", "num_turns")
                 if key in data}
         # The cost was reported and the tokens dropped, so the pulse read null (live, round 5).
-        meta.update(self.token_meta(usage_tokens(data)))
+        meta.update(usage_tokens(data))
         result = str(data.get("result") or "").strip()
         if data.get("is_error"):
             reason = result or str(data.get("subtype") or "error")

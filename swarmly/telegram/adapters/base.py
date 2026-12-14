@@ -619,11 +619,6 @@ class AgentAdapter(ABC):
     #: this set is unknown (``None``), never 0; each adapter's recorded-JSON test pins it.
     TOKEN_KINDS: Tuple[str, ...] = ()
 
-    def token_meta(self, parts: Dict[str, int]) -> Dict[str, int]:
-        """Only the token kinds this runtime declares it can report (``TOKEN_KINDS``)."""
-        allowed = set(self.TOKEN_KINDS)
-        return {key: value for key, value in parts.items() if key in allowed}
-
     def topic_mode(self, context_id: Optional[str]) -> str:
         """See ``topic_mode`` (module level)."""
         if self.KEEPS_TOPIC_SESSION:

@@ -356,7 +356,7 @@ class CodexAdapter(SubprocessAdapter):
             return super().parse_output(out, duration)
         thread_id, text, error = parse_codex_events(out)
         meta: Dict[str, Any] = {"conversation": thread_id} if thread_id else {}
-        meta.update(self.token_meta(codex_tokens(out)))  # split kinds; the ledger sums input
+        meta.update(codex_tokens(out))                  # split kinds; the ledger sums input
         if error and not text:
             return AdapterReply(ok=False, error=f"{self.alias} failed: {error}",
                                 duration_seconds=duration, meta=meta)
