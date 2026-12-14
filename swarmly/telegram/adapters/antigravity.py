@@ -695,18 +695,19 @@ def _cli_conversations(gemini: Optional[Path] = None) -> Set[str]:
 
 
 def _agy_tokens(usage: Dict[str, Any]) -> Dict[str, int]:
-    """``tokens_in``/``tokens_out`` from agy's JSON ``usage``, with the cache read and the
-    thinking counted once.
+    """The token kinds agy's JSON ``usage`` reports, kept apart (dashboard v2 §6.2).
 
     Two shapes are seen: agy's headless docs show ``total_tokens = input + output`` (the cache
     read is part of the input, the thinking part of the output), while a live 1.x reply had
     ``total = input + output + thinking + cache_read``. ``total_tokens`` says which one a reply
-    is: the cache read and the thinking are added only where the total adds them. With no
-    total (or one neither shape gives) they are added, as the fields are named.
+    is: the cache read and the thinking are added only where the total adds them. Either way
+    ``tokens_cache_read`` and ``tokens_reasoning`` stay apart from ``tokens_fresh_in`` and
+    ``tokens_out``, and the input kinds still add up to the old input total.
     """
     def number(key: str) -> Optional[int]:
         value = usage.get(key)
-        return value if isinstance(value, int) and not isinstance(value, bool) else None
+        return value if isinstance(value, int) and not isinstance(value, bool) \
+            and value >= 0 else None
     inp, out = number("input_tokens"), number("output_tokens")
     think, cache, total = number("thinking_tokens"), number("cache_read_tokens"), \
         number("total_tokens")
@@ -718,10 +719,14 @@ def _agy_tokens(usage: Dict[str, Any]) -> Dict[str, int]:
                 add_cache, add_think = with_cache, with_think
                 break
     found: Dict[str, int] = {}
-    if inp is not None or cache is not None:
-        found["tokens_in"] = (inp or 0) + ((cache or 0) if add_cache else 0)
+    if cache is not None:
+        found["tokens_cache_read"] = cache
+    if inp is not None:
+        found["tokens_fresh_in"] = inp if add_cache else max(0, inp - (cache or 0))
     if out is not None or think is not None:
         found["tokens_out"] = (out or 0) + ((think or 0) if add_think else 0)
+    if think is not None:
+        found["tokens_reasoning"] = think
     return found
 
 
@@ -736,6 +741,8 @@ class AntigravityAdapter(AntigravityContextMixin, SubprocessAdapter):
     """
 
     TYPE = "antigravity"
+    TOKEN_KINDS = ("tokens_fresh_in", "tokens_cache_read", "tokens_out",
+                   "tokens_reasoning")
     WANTS_TOPIC_RECAP = True                  # until a topic has its own conversation
     SESSIONS_STATE = "antigravity-sessions"
 

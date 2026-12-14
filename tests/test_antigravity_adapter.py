@@ -657,26 +657,43 @@ class TestJsonOutputTests(unittest.TestCase):
         reply = self.adapter().parse_output(out, 3.0)
         self.assertTrue(reply.ok)
         self.assertEqual(reply.text, "OK\n")
-        self.assertEqual((reply.meta["tokens_in"], reply.meta["tokens_out"]), (13282, 12))
+        self.assertEqual((reply.meta["tokens_fresh_in"], reply.meta["tokens_cache_read"],
+                          reply.meta["tokens_out"], reply.meta["tokens_reasoning"]),
+                         (13182, 100, 12, 7))
+        self.assertNotIn("tokens_cache_write", reply.meta)
         self.assertEqual(reply.meta["conversation"], "818fc5b5")
 
-    def test_a_total_that_counts_cache_and_thinking_inside_adds_neither(self):
+    def test_a_total_that_counts_cache_and_thinking_inside_splits_them(self):
         # The shape agy's headless docs show: total = input + output (10522 + 354).
         out = ('{"status":"SUCCESS","response":"ok","usage":{"input_tokens":10522,'
                '"output_tokens":354,"thinking_tokens":329,"cache_read_tokens":8112,'
                '"total_tokens":10876}}')
         reply = self.adapter().parse_output(out, 1.0)
-        self.assertEqual((reply.meta["tokens_in"], reply.meta["tokens_out"]), (10522, 354))
+        self.assertEqual((reply.meta["tokens_fresh_in"], reply.meta["tokens_cache_read"],
+                          reply.meta["tokens_out"], reply.meta["tokens_reasoning"]),
+                         (2410, 8112, 354, 329))
 
     def test_the_total_decides_each_part_on_its_own(self):
         from swarmly.telegram.adapters.antigravity import _agy_tokens
         thinking_apart = {"input_tokens": 900, "output_tokens": 50, "thinking_tokens": 30,
                           "cache_read_tokens": 600, "total_tokens": 980}
-        self.assertEqual(_agy_tokens(thinking_apart), {"tokens_in": 900, "tokens_out": 80})
+        self.assertEqual(_agy_tokens(thinking_apart), {
+            "tokens_fresh_in": 300, "tokens_cache_read": 600,
+            "tokens_out": 80, "tokens_reasoning": 30})
         no_total = {"input_tokens": 900, "output_tokens": 50, "thinking_tokens": 30,
                     "cache_read_tokens": 600}
-        self.assertEqual(_agy_tokens(no_total), {"tokens_in": 1500, "tokens_out": 80})
+        self.assertEqual(_agy_tokens(no_total), {
+            "tokens_fresh_in": 900, "tokens_cache_read": 600,
+            "tokens_out": 80, "tokens_reasoning": 30})
         self.assertEqual(_agy_tokens({}), {})
+
+    def test_a_reported_zero_stays_zero_and_an_unreported_kind_stays_out(self):
+        from swarmly.telegram.adapters.antigravity import _agy_tokens
+        parts = _agy_tokens({"input_tokens": 100, "output_tokens": 0,
+                             "cache_read_tokens": 0})
+        self.assertEqual(parts, {"tokens_fresh_in": 100, "tokens_cache_read": 0,
+                                 "tokens_out": 0})
+        self.assertNotIn("tokens_reasoning", parts)
 
     def test_a_failed_status_is_a_failed_turn(self):
         reply = self.adapter().parse_output('{"status":"ERROR","response":"quota exceeded"}', 1)

@@ -69,6 +69,15 @@ class EchoAdapter(AgentAdapter):
         return AdapterReply(text=f"[{self.alias}] received: {message.text}")
 
 
+#: Which ledger token kinds each adapter type can report (dashboard v2 §6.2). The recorded-
+#: JSON tests pin each adapter's set; a kind outside it stays unknown (None), never 0.
+TOKEN_CAPABILITIES = {
+    kind: cls.TOKEN_KINDS
+    for kind, cls in {**ADAPTER_TYPES, "echo": EchoAdapter,
+                      "custom": SubprocessAdapter}.items()
+}
+
+
 def build_adapter(config: AgentConfig, runner: Optional[Runner] = None, *,
                   transport: bool = False) -> AgentAdapter:
     """Construct the adapter named by ``config.adapter.type``.
@@ -175,5 +184,6 @@ __all__ = [
     "DshAdapter",
     "Runner",
     "SubprocessAdapter",
+    "TOKEN_CAPABILITIES",
     "build_adapter",
 ]

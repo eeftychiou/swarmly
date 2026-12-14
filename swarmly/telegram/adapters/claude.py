@@ -161,6 +161,8 @@ class ClaudeAdapter(SubprocessAdapter):
     """Drive Claude Code in print mode, one process (and one fresh session) per message."""
 
     TYPE = "claude"
+    TOKEN_KINDS = ("tokens_fresh_in", "tokens_cache_read", "tokens_cache_write",
+                   "tokens_out")
     #: ``claude -p`` reads the prompt from stdin when none follows on the command line (#179).
     STDIN_PROMPT = True
 
