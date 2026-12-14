@@ -2,17 +2,28 @@
 
 The desk never applies a price automatically. This module parses the public shapes of
 LiteLLM's ``model_prices_and_context_window.json`` and OpenRouter's models API, normalizes
-their per-token USD figures to USD per million tokens, and diffs them against the rows in
-the effective price book. Each changed row becomes a proposal with its current and proposed
-rates, its preserved time-of-day windows, and the upstream link; only the proposals an admin
-explicitly accepts become store writes (``prices/<id>@<valid_from>``) through
-``accept_diff``. The caller performs those writes; nothing here touches the store or a
-network (tests use recorded fixtures).
+their per-token USD figures to USD per million tokens, and diffs them against the price
+rows in force in the effective price book. Each changed row becomes a proposal with its
+current and proposed rates, its preserved time-of-day windows, and the upstream link; only
+the proposals an admin explicitly accepts become store writes
+(``prices/<id>@<valid_from>``) through ``accept_diff``. The caller performs those writes;
+nothing here touches the store or a network (tests use recorded fixtures).
 
-Upstream rates are USD per token (LiteLLM numbers, OpenRouter decimal strings); a missing
-rate kind keeps the current row's rate, a value that is negative, non-numeric or not finite
-refuses the whole upstream, and a row whose current ``valid_from`` is newer than the
-upstream list is left alone rather than rewritten from stale data.
+Upstream lists contain metadata and unpriceable entries, so those are **skipped and
+reported** in the result's ``skipped`` list: LiteLLM metadata objects without rates,
+non-chat modes, entries missing input or output, and ``-1`` sentinel/variable prices on
+either list; OpenRouter ids with a ``:variant`` suffix (``:batch``, ``:tee``, ``:free``)
+are skipped instead of matching a standard row's glob. Structural problems -- bad JSON,
+the wrong top-level shape, a non-object entry or pricing -- and negative or non-finite
+rates other than the ``-1`` sentinel refuse the whole upstream.
+
+A proposal always targets the newest row of its id and only when the upstream ``as_of`` is
+strictly later than that row's ``valid_from``: superseded history rows are never diffed,
+and a same-day list never rewrites an existing row's key. A missing upstream rate kind
+keeps the current row's rate. Note that live LiteLLM lists DeepSeek mainly under
+``azure_ai/`` and ``bedrock/`` providers, which map to no adapter here (unless ``adapters=``
+adds one), so LiteLLM may propose nothing for ``dsh`` rows; OpenRouter's direct
+``deepseek/`` entries do match.
 """
 
 from __future__ import annotations
@@ -86,8 +97,12 @@ def _source_url(value: Any, label: str = "source") -> str:
     return value.strip()
 
 
-def _rate(value: Any, label: str) -> float:
-    """One non-negative finite rate from a number or a decimal string."""
+def _rate(value: Any, label: str, *, allow_sentinel: bool = False) -> Optional[float]:
+    """One non-negative finite rate from a number or decimal string.
+
+    With ``allow_sentinel`` a value of ``-1`` (number or string, the public lists' variable
+    pricing sentinel) returns ``None``; any other negative value still refuses the list.
+    """
     if isinstance(value, bool):
         raise PriceCheckError(f"{label}: expected a number, got {value!r}")
     if isinstance(value, str):
@@ -100,14 +115,19 @@ def _rate(value: Any, label: str) -> float:
         number = float(value)
     else:
         raise PriceCheckError(f"{label}: expected a number, got {value!r}")
-    if not math.isfinite(number) or number < 0:
+    if not math.isfinite(number):
+        raise PriceCheckError(f"{label}: expected a finite number, got {value!r}")
+    if number < 0:
+        if allow_sentinel and number == -1:
+            return None
         raise PriceCheckError(f"{label}: expected a non-negative number, got {value!r}")
     return number
 
 
-def _per_mtok(value: Any, label: str) -> float:
+def _per_mtok(value: Any, label: str, *, allow_sentinel: bool = False) -> Optional[float]:
     """One upstream per-token rate as USD per million tokens (rounded to 9 decimals)."""
-    return round(_rate(value, label) * 1_000_000, 9)
+    number = _rate(value, label, allow_sentinel=allow_sentinel)
+    return None if number is None else round(number * 1_000_000, 9)
 
 
 def _json_payload(payload: Any, label: str) -> Any:
@@ -152,14 +172,56 @@ class UpstreamPrice:
         for kind, value in self.usd_per_mtok.items():
             if kind not in prices_mod.RATE_KINDS:
                 raise PriceCheckError(f"upstream entry: unknown rate kind {kind!r}")
-            rates[kind] = round(_rate(value, f"upstream {self.upstream_id} {kind}"), 9)
+            number = _rate(value, f"upstream {self.upstream_id} {kind}")
+            if number is None:
+                raise PriceCheckError(f"upstream {self.upstream_id} {kind}: unpriceable")
+            rates[kind] = round(number, 9)
         if "in" not in rates or "out" not in rates:
             raise PriceCheckError(f"upstream {self.upstream_id}: needs input and output rates")
         object.__setattr__(self, "usd_per_mtok", rates)
 
 
+@dataclass(frozen=True)
+class PriceList:
+    """Parsed upstream entries plus the entries skipped as unpriceable/incomplete."""
+
+    entries: Tuple[UpstreamPrice, ...] = ()
+    skipped: Tuple[Dict[str, str], ...] = ()
+
+    def __iter__(self):
+        return iter(self.entries)
+
+    def __len__(self) -> int:
+        return len(self.entries)
+
+    def __getitem__(self, index: Any) -> Any:
+        return self.entries[index]
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    """Diff proposals plus the upstream entries skipped while parsing them."""
+
+    proposals: Tuple[Dict[str, Any], ...] = ()
+    skipped: Tuple[Dict[str, str], ...] = ()
+
+    def __iter__(self):
+        return iter(self.proposals)
+
+    def __len__(self) -> int:
+        return len(self.proposals)
+
+    def __getitem__(self, index: Any) -> Any:
+        return self.proposals[index]
+
+
+def _skip(skipped: List[Dict[str, str]], source: str, upstream_id: str,
+          reason: str) -> None:
+    skipped.append({"source": source, "upstream_id": upstream_id, "reason": reason})
+
+
 def parse_litellm(payload: Any, *, as_of: Any,
-                  source: str = SOURCE_LITELLM) -> List[UpstreamPrice]:
+                  source: str = SOURCE_LITELLM) -> PriceList:
     """Parse LiteLLM's ``model_prices_and_context_window.json`` into normalized rates."""
     data = _json_payload(payload, "litellm")
     if not isinstance(data, Mapping):
@@ -167,36 +229,53 @@ def parse_litellm(payload: Any, *, as_of: Any,
     when = _date(as_of, "litellm as_of")
     url = _source_url(source)
     entries: List[UpstreamPrice] = []
+    skipped: List[Dict[str, str]] = []
     for raw_key, spec in data.items():
         raw_id = str(raw_key).strip()
         if not isinstance(spec, Mapping):
             raise PriceCheckError(f"litellm model {raw_id!r}: expected an object")
         rates: Dict[str, float] = {}
+        sentinel = False
         for key, kind in _LITELLM_RATES:
             if key not in spec or spec.get(key) is None:
                 continue
-            rates[kind] = _per_mtok(spec[key], f"litellm {raw_id} {key}")
+            value = _per_mtok(spec[key], f"litellm {raw_id} {key}", allow_sentinel=True)
+            if value is None:
+                sentinel = True
+            else:
+                rates[kind] = value
+        if sentinel:
+            _skip(skipped, "litellm", raw_id, "unpriceable rate (-1 sentinel)")
+            continue
         if not rates:
             continue                              # metadata entry (e.g. sample_spec)
         mode = spec.get("mode")
         if isinstance(mode, str) and mode.strip().lower() not in _LITELLM_CHAT_MODES:
-            continue                              # embeddings/audio/etc, not chat token prices
+            _skip(skipped, "litellm", raw_id, f"not a chat model (mode={mode})")
+            continue
+        missing = [kind for kind in ("in", "out") if kind not in rates]
+        if missing:
+            _skip(skipped, "litellm", raw_id, "missing " + "/".join(missing) + " rate")
+            continue
         prefix, sep, rest = raw_id.partition("/")
         model = rest.strip() if sep else raw_id
         provider = spec.get("litellm_provider")
         provider = (str(provider).strip().lower()
                     if isinstance(provider, str) and provider.strip()
                     else (prefix.strip().lower() if sep else ""))
+        if not provider or not model:
+            _skip(skipped, "litellm", raw_id, "missing provider/model")
+            continue
         entries.append(UpstreamPrice(
             source_name="litellm", source_url=url, as_of=when, provider=provider,
             model=model, upstream_id=raw_id, usd_per_mtok=rates))
-    if not entries:
+    if not entries and not skipped:
         raise PriceCheckError("litellm: no priced chat models found")
-    return entries
+    return PriceList(tuple(entries), tuple(skipped))
 
 
 def parse_openrouter(payload: Any, *, as_of: Any,
-                     source: str = SOURCE_OPENROUTER) -> List[UpstreamPrice]:
+                     source: str = SOURCE_OPENROUTER) -> PriceList:
     """Parse OpenRouter's models API (``{"data": [...]}``) into normalized rates."""
     data = _json_payload(payload, "openrouter")
     if not isinstance(data, Mapping) or not isinstance(data.get("data"), list):
@@ -204,6 +283,7 @@ def parse_openrouter(payload: Any, *, as_of: Any,
     when = _date(as_of, "openrouter as_of")
     url = _source_url(source)
     entries: List[UpstreamPrice] = []
+    skipped: List[Dict[str, str]] = []
     for item in data["data"]:
         if not isinstance(item, Mapping):
             raise PriceCheckError("openrouter: every model must be an object")
@@ -211,23 +291,40 @@ def parse_openrouter(payload: Any, *, as_of: Any,
         if not isinstance(raw_id, str) or not raw_id.strip():
             raise PriceCheckError("openrouter: a model has no id")
         raw_id = raw_id.strip()
-        prefix, _sep, model = raw_id.partition("/")
+        prefix, sep, model = raw_id.partition("/")
+        if not sep or not prefix.strip() or not model.strip():
+            raise PriceCheckError(f"openrouter model {raw_id!r}: expected <provider>/<model>")
         pricing = item.get("pricing")
         if not isinstance(pricing, Mapping):
             raise PriceCheckError(f"openrouter model {raw_id!r}: pricing must be an object")
         rates: Dict[str, float] = {}
+        sentinel = False
         for key, kind in _OPENROUTER_RATES:
             if key not in pricing or pricing.get(key) is None:
                 continue
-            value = _per_mtok(pricing[key], f"openrouter {raw_id} {key}")
-            rates.setdefault(kind, value)
+            value = _per_mtok(pricing[key], f"openrouter {raw_id} {key}",
+                              allow_sentinel=True)
+            if value is None:
+                sentinel = True
+            else:
+                rates.setdefault(kind, value)
+        if ":" in model.strip():
+            _skip(skipped, "openrouter", raw_id, "variant suffix")
+            continue
+        if sentinel:
+            _skip(skipped, "openrouter", raw_id, "unpriceable rate (-1 sentinel)")
+            continue
+        missing = [kind for kind in ("in", "out") if kind not in rates]
+        if missing:
+            _skip(skipped, "openrouter", raw_id, "missing " + "/".join(missing) + " rate")
+            continue
         entries.append(UpstreamPrice(
             source_name="openrouter", source_url=url, as_of=when,
             provider=prefix.strip().lower(), model=model.strip(), upstream_id=raw_id,
             usd_per_mtok=rates))
-    if not entries:
+    if not entries and not skipped:
         raise PriceCheckError("openrouter: no priced models found")
-    return entries
+    return PriceList(tuple(entries), tuple(skipped))
 
 
 def _model_matches(pattern: str, model: str) -> bool:
@@ -243,16 +340,22 @@ def diff_prices(book: Any, upstream: Iterable[UpstreamPrice], *,
                 tolerance: float = 1e-9) -> List[Dict[str, Any]]:
     """Diff normalized upstream prices against the price book's rows, row by row.
 
-    Only rows whose rates differ become proposals; a proposal carries the current and
-    proposed rates, the changed kinds, preserved windows, and the upstream source link.
-    Kind rates an upstream list does not publish keep the current row's value, and an
-    upstream older than the row's ``valid_from`` is ignored.
+    Only the newest row of each id is diffed, and only when the upstream ``as_of`` is
+    strictly later than that row's ``valid_from`` (a superseded history row is never
+    proposed, and a same-day list never rewrites an existing row's key). Only rows whose
+    rates differ become proposals; a proposal carries the current and proposed rates, the
+    changed kinds, preserved windows, and the upstream source link. Kind rates an upstream
+    list does not publish keep the current row's value.
     """
     table = {key: tuple(value) for key, value in PROVIDER_ADAPTERS.items()}
     for key, value in (adapters or {}).items():
         table[str(key).strip().lower()] = tuple(
             str(item).strip().lower() for item in value)
-    rows = list(getattr(book, "prices", ()) or ())
+    groups: Dict[str, List[Any]] = {}
+    for current in getattr(book, "prices", ()) or ():
+        groups.setdefault(current.id, []).append(current)
+    for group in groups.values():
+        group.sort(key=lambda row: row.valid_from)
     entries: List[UpstreamPrice] = []
     for entry in upstream or []:
         if not isinstance(entry, UpstreamPrice):
@@ -261,18 +364,18 @@ def diff_prices(book: Any, upstream: Iterable[UpstreamPrice], *,
         entries.append(entry)
     entries.sort(key=lambda item: (item.source_name, item.upstream_id, item.as_of))
     proposals: List[Dict[str, Any]] = []
-    for current in rows:
-        adapter = str(current.adapter or "").strip().lower()
-        old_rates = dict(current.usd_per_mtok)
-        for entry in entries:
-            provider = entry.provider
-            allowed = {provider, *(table.get(provider) or ())}
-            if adapter not in allowed:
+    for entry in entries:
+        provider = entry.provider
+        allowed = {provider, *(table.get(provider) or ())}
+        for row_id in sorted(groups):
+            current = groups[row_id][-1]            # newest row for this id
+            if entry.as_of <= current.valid_from:
+                continue                            # stale or same-day: never rewrite
+            if str(current.adapter or "").strip().lower() not in allowed:
                 continue
             if not _model_matches(current.model, entry.model):
                 continue
-            if entry.as_of < current.valid_from:
-                continue                          # stale list never rewrites a newer row
+            old_rates = dict(current.usd_per_mtok)
             proposed_rates = dict(old_rates)
             changes: Dict[str, Dict[str, Optional[float]]] = {}
             for kind in prices_mod.RATE_KINDS:
@@ -289,7 +392,7 @@ def diff_prices(book: Any, upstream: Iterable[UpstreamPrice], *,
             valid_from = entry.as_of
             ordered_rates = {kind: proposed_rates[kind]
                              for kind in prices_mod.RATE_KINDS if kind in proposed_rates}
-            proposal = {
+            proposals.append({
                 "proposal_id": (f"{entry.source_name}:{entry.upstream_id}"
                                 f"->{current.id}@{valid_from}"),
                 "row_id": current.id,
@@ -317,8 +420,7 @@ def diff_prices(book: Any, upstream: Iterable[UpstreamPrice], *,
                     "as_of": entry.as_of,
                 },
                 "vendor_source": current.source,
-            }
-            proposals.append(proposal)
+            })
     return proposals
 
 
@@ -388,13 +490,19 @@ def check_prices(book: Any, *, litellm: Any = None, openrouter: Any = None, as_o
                  litellm_source: str = SOURCE_LITELLM,
                  openrouter_source: str = SOURCE_OPENROUTER,
                  adapters: Optional[Mapping[str, Sequence[str]]] = None,
-                 tolerance: float = 1e-9) -> List[Dict[str, Any]]:
-    """Parse the given public payloads and return the diff proposals (no writes)."""
+                 tolerance: float = 1e-9) -> CheckResult:
+    """Parse the given public payloads and return the diff proposals plus skipped entries."""
     if litellm is None and openrouter is None:
         raise PriceCheckError("check_prices: give a litellm and/or openrouter payload")
     entries: List[UpstreamPrice] = []
+    skipped: List[Dict[str, str]] = []
     if litellm is not None:
-        entries.extend(parse_litellm(litellm, as_of=as_of, source=litellm_source))
+        parsed = parse_litellm(litellm, as_of=as_of, source=litellm_source)
+        entries.extend(parsed.entries)
+        skipped.extend(parsed.skipped)
     if openrouter is not None:
-        entries.extend(parse_openrouter(openrouter, as_of=as_of, source=openrouter_source))
-    return diff_prices(book, entries, adapters=adapters, tolerance=tolerance)
+        parsed = parse_openrouter(openrouter, as_of=as_of, source=openrouter_source)
+        entries.extend(parsed.entries)
+        skipped.extend(parsed.skipped)
+    proposals = diff_prices(book, entries, adapters=adapters, tolerance=tolerance)
+    return CheckResult(tuple(proposals), tuple(skipped))

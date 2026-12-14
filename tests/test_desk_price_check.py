@@ -74,9 +74,12 @@ class ParseTests(unittest.TestCase):
         self.assertAlmostEqual(flash.usd_per_mtok["in"], 0.32, places=9)
         self.assertAlmostEqual(flash.usd_per_mtok["cache_read"], 0.007, places=9)
         self.assertAlmostEqual(flash.usd_per_mtok["out"], 1.30, places=9)
-        # the metadata entry without rates is skipped, not treated as a $0 model
+        # metadata without rates is skipped silently; a one-rate chat entry is reported
         self.assertNotIn("sample_spec", by_model)
         self.assertIn("gpt-5", by_model)
+        self.assertEqual([item["upstream_id"] for item in entries.skipped],
+                         ["twelvelabs.pegasus-1-2-v1:0"])
+        self.assertIn("missing", entries.skipped[0]["reason"])
 
     def test_openrouter_fixture_parses_string_prices_as_per_mtok(self):
         recorded = fixture(OPENROUTER_FIXTURE)
@@ -95,6 +98,14 @@ class ParseTests(unittest.TestCase):
         pro = by_model["deepseek-v4-pro"]
         self.assertAlmostEqual(pro.usd_per_mtok["in"], 1.40, places=9)
         self.assertAlmostEqual(pro.usd_per_mtok["out"], 4.00, places=9)
+        # live shapes: the -1 sentinel and a :batch variant are skipped and reported
+        self.assertEqual({item["upstream_id"] for item in entries.skipped},
+                         {"openrouter/auto",
+                          "deepseek/deepseek-v4-flash-0731:batch"})
+        reasons = {item["upstream_id"]: item["reason"] for item in entries.skipped}
+        self.assertIn("-1", reasons["openrouter/auto"])
+        self.assertIn("variant", reasons["deepseek/deepseek-v4-flash-0731:batch"])
+        self.assertNotIn("auto", by_model)
 
 
     def test_litellm_prefix_fallback_and_non_chat_modes_are_handled(self):
@@ -107,6 +118,8 @@ class ParseTests(unittest.TestCase):
         }, as_of="2026-12-16")
         self.assertEqual([(e.provider, e.model) for e in entries],
                          [("deepseek", "custom-model")])
+        self.assertEqual(len(entries.skipped), 1)
+        self.assertIn("not a chat model", entries.skipped[0]["reason"])
 
     def test_as_of_accepts_date_and_datetime_and_text_json_is_parsed(self):
         payload = ('{"deepseek/deepseek-flash": {"input_cost_per_token": 0.00000032, '
@@ -160,6 +173,9 @@ class DiffTests(unittest.TestCase):
 
     def test_only_changed_rows_are_proposed_from_the_recorded_fixtures(self):
         proposals = self.proposals()
+        self.assertEqual({item["upstream_id"] for item in proposals.skipped}, {
+            "twelvelabs.pegasus-1-2-v1:0", "openrouter/auto",
+            "deepseek/deepseek-v4-flash-0731:batch"})
         # LiteLLM: deepseek-flash (dsh+reasonix) and glob deepseek-v4-flash* (dsh+reasonix)
         # changed; deepseek-v4-pro unchanged. OpenRouter: deepseek-v4-pro (dsh+reasonix)
         # changed; deepseek-flash and deepseek-v4-flash* unchanged; gpt-5 has no book row.
@@ -392,6 +408,147 @@ class PreservationTests(unittest.TestCase):
         self.assertEqual(self.pc.diff_prices(single_book(current), upstream), [])
 
 
+    def test_only_the_newest_row_of_an_id_is_diffed(self):
+        from tests.test_desk_price_check import row as make_row
+        old = make_row(valid_from="2026-12-01",
+                       rates={"in": 0.50, "cache_write": 0.09, "out": 2.00},
+                       windows=[{"name": "old", "multiplier": 1.0}])
+        new = make_row(valid_from="2026-12-14",
+                       rates={"in": 0.30, "cache_read": 0.006, "out": 1.20},
+                       windows=[{"name": "peak", "days": "Mon-Fri",
+                                 "hours": ["01:00-04:00"], "multiplier": 1.0},
+                                {"name": "off-peak", "default": True, "multiplier": 0.5}])
+        book = prices_mod.PriceBook((), (old, new))
+        same = self.pc.parse_litellm({"deepseek/deepseek-flash": {
+            "input_cost_per_token": 0.0000003,
+            "cache_read_input_token_cost": 0.000000006,
+            "output_cost_per_token": 0.0000012,
+            "litellm_provider": "deepseek", "mode": "chat"}}, as_of="2026-12-16")
+        self.assertEqual(self.pc.diff_prices(book, same), [])
+        changed = self.pc.parse_litellm({"deepseek/deepseek-flash": {
+            "input_cost_per_token": 0.00000032,
+            "cache_read_input_token_cost": 0.000000007,
+            "output_cost_per_token": 0.0000013,
+            "litellm_provider": "deepseek", "mode": "chat"}}, as_of="2026-12-16")
+        proposals = self.pc.diff_prices(book, changed)
+        self.assertEqual(len(proposals), 1)
+        proposal = proposals[0]
+        self.assertEqual(proposal["current"]["valid_from"], "2026-12-14")
+        self.assertAlmostEqual(proposal["current"]["usd_per_mtok"]["in"], 0.30, places=9)
+        self.assertEqual(set(proposal["changes"]), {"in", "cache_read", "out"})
+        self.assertNotIn("cache_write", proposal["proposed"]["usd_per_mtok"])
+        self.assertEqual([w["name"] for w in proposal["proposed"]["windows"]],
+                         ["peak", "off-peak"])
+        accepted = self.pc.accept_diff([proposal], [proposal["proposal_id"]])
+        self.assertEqual(accepted[0]["key"],
+                         "prices/dsh/deepseek-flash@2026-12-16")
+
+    def test_a_same_day_upstream_never_rewrites_the_existing_row_key(self):
+        current = row(valid_from="2026-12-14")
+        same_day = self.pc.parse_litellm({"deepseek/deepseek-flash": {
+            "input_cost_per_token": 0.0000005,
+            "output_cost_per_token": 0.000002,
+            "litellm_provider": "deepseek", "mode": "chat"}}, as_of="2026-12-14")
+        self.assertEqual(self.pc.diff_prices(single_book(current), same_day), [])
+        next_day = self.pc.parse_litellm({"deepseek/deepseek-flash": {
+            "input_cost_per_token": 0.0000005,
+            "output_cost_per_token": 0.000002,
+            "litellm_provider": "deepseek", "mode": "chat"}}, as_of="2026-12-15")
+        proposals = self.pc.diff_prices(single_book(current), next_day)
+        self.assertEqual(len(proposals), 1)
+        self.assertGreater(proposals[0]["valid_from"], current.valid_from)
+
+    def test_openrouter_variants_are_skipped_not_matched_to_glob_rows(self):
+        current = prices_mod.PriceRow.from_dict({
+            "id": "dsh/deepseek-v4-flash", "adapter": "dsh",
+            "model": "deepseek-v4-flash*", "valid_from": "2026-12-14",
+            "usd_per_mtok": {"in": 0.30, "cache_read": 0.006, "out": 1.20},
+            "source": "https://api-docs.deepseek.com/quick_start/pricing",
+            "as_of": "2026-12-14"})
+        payload = {"data": [{
+            "id": "deepseek/deepseek-v4-flash-0731:batch",
+            "pricing": {"prompt": "0.00000015", "completion": "0.0000006"}}]}
+        parsed = self.pc.parse_openrouter(payload, as_of="2026-12-16")
+        self.assertEqual(len(parsed), 0)
+        self.assertEqual(parsed.skipped[0]["upstream_id"],
+                         "deepseek/deepseek-v4-flash-0731:batch")
+        self.assertIn("variant", parsed.skipped[0]["reason"])
+        self.assertEqual(self.pc.diff_prices(single_book(current), parsed), [])
+
+    def test_openrouter_cache_read_key_precedence(self):
+        parsed = self.pc.parse_openrouter({"data": [{
+            "id": "deepseek/deepseek-flash",
+            "pricing": {"prompt": "0.0000003", "completion": "0.0000012",
+                        "input_cache_read": "0.000000006",
+                        "cache_read": "0.000000099"}}]}, as_of="2026-12-16")
+        self.assertEqual(len(parsed), 1)
+        self.assertAlmostEqual(parsed[0].usd_per_mtok["cache_read"], 0.006, places=9)
+
+
+class SkippedEntryTests(unittest.TestCase):
+    def setUp(self):
+        self.pc = price_check_module()
+
+    def test_litellm_skips_incomplete_and_unpriceable_entries_and_keeps_the_good_ones(self):
+        payload = {
+            "sample_spec": {"litellm_provider": "example"},
+            "deepseek/good": {"input_cost_per_token": 0.0000003,
+                              "output_cost_per_token": 0.0000012,
+                              "litellm_provider": "deepseek", "mode": "chat"},
+            "twelvelabs/single": {"input_cost_per_token": 0.0000002,
+                                  "litellm_provider": "twelvelabs", "mode": "chat"},
+            "deepseek/sentinel": {"input_cost_per_token": -1,
+                                  "output_cost_per_token": 0.000001,
+                                  "litellm_provider": "deepseek", "mode": "chat"},
+            "plainmodel": {"input_cost_per_token": 0.0000001,
+                           "output_cost_per_token": 0.0000002},
+            "deepseek/": {"input_cost_per_token": 0.0000001,
+                          "output_cost_per_token": 0.0000002,
+                          "litellm_provider": "deepseek"},
+        }
+        parsed = self.pc.parse_litellm(payload, as_of="2026-12-16")
+        self.assertEqual([entry.upstream_id for entry in parsed],
+                         ["deepseek/good"])
+        skipped = {item["upstream_id"]: item["reason"] for item in parsed.skipped}
+        self.assertNotIn("sample_spec", skipped)
+        self.assertEqual(set(skipped), {"twelvelabs/single", "deepseek/sentinel",
+                                        "plainmodel", "deepseek/"})
+        self.assertIn("missing", skipped["twelvelabs/single"])
+        self.assertIn("-1", skipped["deepseek/sentinel"])
+        self.assertIn("provider/model", skipped["plainmodel"])
+        # a list where every entry is skipped is reported, not refused
+        only_skipped = self.pc.parse_litellm({
+            "twelvelabs/single": {"input_cost_per_token": 0.0000002,
+                                  "litellm_provider": "twelvelabs",
+                                  "mode": "chat"}}, as_of="2026-12-16")
+        self.assertEqual((len(only_skipped), len(only_skipped.skipped)), (0, 1))
+
+    def test_openrouter_skips_sentinel_variant_and_incomplete_entries(self):
+        payload = {"data": [
+            {"id": "deepseek/good", "pricing": {"prompt": "0.0000003",
+                                                "completion": "0.0000012"}},
+            {"id": "openrouter/auto", "pricing": {"prompt": "-1",
+                                                  "completion": "-1"}},
+            {"id": "deepseek/variant:tee",
+             "pricing": {"prompt": "0.0000001", "completion": "0.0000002"}},
+            {"id": "deepseek/incomplete", "pricing": {"prompt": "0.0000003"}},
+        ]}
+        parsed = self.pc.parse_openrouter(payload, as_of="2026-12-16")
+        self.assertEqual([entry.upstream_id for entry in parsed],
+                         ["deepseek/good"])
+        skipped = {item["upstream_id"]: item["reason"] for item in parsed.skipped}
+        self.assertEqual(set(skipped), {"openrouter/auto", "deepseek/variant:tee",
+                                        "deepseek/incomplete"})
+        self.assertIn("-1", skipped["openrouter/auto"])
+        self.assertIn("variant", skipped["deepseek/variant:tee"])
+        self.assertIn("missing", skipped["deepseek/incomplete"])
+        only_skipped = self.pc.parse_openrouter(
+            {"data": [{"id": "openrouter/auto",
+                       "pricing": {"prompt": "-1", "completion": "-1"}}]},
+            as_of="2026-12-16")
+        self.assertEqual((len(only_skipped), len(only_skipped.skipped)), (0, 1))
+
+
 class MalformedUpstreamTests(unittest.TestCase):
     def setUp(self):
         self.pc = price_check_module()
@@ -401,7 +558,7 @@ class MalformedUpstreamTests(unittest.TestCase):
             ("{not-json", "bad JSON"),
             ([], "top-level list"),
             ({"m/x": "not-an-object"}, "non-object entry"),
-            ({"m/x": {"input_cost_per_token": -1, "output_cost_per_token": 2e-6}},
+            ({"m/x": {"input_cost_per_token": -2, "output_cost_per_token": 2e-6}},
              "negative rate"),
             ({"m/x": {"input_cost_per_token": "free", "output_cost_per_token": 2e-6}},
              "non-numeric rate"),
@@ -409,16 +566,10 @@ class MalformedUpstreamTests(unittest.TestCase):
              "boolean rate"),
             ({"m/x": {"input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6,
                       "cache_read_input_token_cost": -3}}, "negative cache rate"),
-            ({"m/x": {"input_cost_per_token": 1e-6}}, "missing output rate"),
-            ({"plainmodel": {"input_cost_per_token": 1e-6,
-                             "output_cost_per_token": 2e-6}}, "missing provider"),
             ({"deepseek/good": {"input_cost_per_token": 1e-6,
                                 "output_cost_per_token": 2e-6,
                                 "litellm_provider": "deepseek"},
               "deepseek/bad": "not-an-object"}, "bad entry among valid"),
-            ({"deepseek/": {"input_cost_per_token": 1e-6,
-                            "output_cost_per_token": 2e-6,
-                            "litellm_provider": "deepseek"}}, "missing model"),
             ({"m/x": {"input_cost_per_token": float("nan"),
                       "output_cost_per_token": 2e-6}}, "non-finite rate"),
             ({"m/x": {"input_cost_per_token": [1e-6],
@@ -452,10 +603,8 @@ class MalformedUpstreamTests(unittest.TestCase):
                         "pricing": {"prompt": "free", "completion": "2"}}]},
              "non-numeric price"),
             ({"data": [{"id": "deepseek/x",
-                        "pricing": {"prompt": "-1", "completion": "2"}}]},
+                        "pricing": {"prompt": "-2", "completion": "2"}}]},
              "negative price"),
-            ({"data": [{"id": "deepseek/x", "pricing": {"prompt": "1"}}]},
-             "missing completion"),
         ]
         for payload, label in cases:
             with self.subTest(label), self.assertRaises(self.pc.PriceCheckError):
@@ -466,7 +615,7 @@ class MalformedUpstreamTests(unittest.TestCase):
             "input_cost_per_token": 0.00000032, "output_cost_per_token": 0.0000013,
             "litellm_provider": "deepseek", "mode": "chat"}}
         bad = dict(good)
-        bad["deepseek/broken"] = {"input_cost_per_token": -1,
+        bad["deepseek/broken"] = {"input_cost_per_token": -2,
                                   "output_cost_per_token": 0.000001,
                                   "litellm_provider": "deepseek"}
         with self.assertRaises(self.pc.PriceCheckError):
