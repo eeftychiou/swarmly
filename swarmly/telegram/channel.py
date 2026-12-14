@@ -129,6 +129,20 @@ from swarmly.telegram.wire import (MACHINE_NOTE_INTENTS, MACHINE_STATUS_INTENTS,
 
 logger = logging.getLogger("swarmly.telegram")
 
+
+@contextlib.contextmanager
+def _api_kind(kind: str):
+    """Label the Bot API calls made inside this block for the #704 counter."""
+    try:
+        from swarmly.telegram import api_watch
+        manager = api_watch.call_kind(kind)
+    except Exception:                              # noqa: BLE001 - watching is optional
+        yield
+        return
+    with manager:
+        yield
+
+
 #: The inbox entries one handle_event call recorded, marked done when that call returns.
 _INBOX_KEYS: "contextvars.ContextVar[List[Tuple[Any, Any]]]" = contextvars.ContextVar(
     "swarmly_inbox_keys")
@@ -2271,6 +2285,30 @@ class AgentChannel:
             return f"{mine}\n{team}" if team else mine
         return ""
 
+    def api_line(self, now: Optional[float] = None) -> str:
+        """The #704 measured Telegram API line for /status (empty before start)."""
+        watch = self.__dict__.get("_api_watch")
+        return watch.status_line(now=now) if watch is not None else "api 1h: no calls yet"
+
+    def _install_api_watch(self) -> Any:
+        """Register the #704 request middleware on this bot, once per session/alias."""
+        try:
+            from swarmly.telegram import api_watch
+        except Exception:                          # noqa: BLE001 - no aiogram, no watch
+            return None
+        watch = self.__dict__.get("_api_watch")
+        if watch is None:
+            watch = api_watch.ApiWatch(alias=self.config.identity.alias)
+            self._api_watch = watch
+        try:
+            installed = api_watch.install(self.bot, alias=watch.alias, watch=watch)
+            if installed is not None:
+                self._api_watch = installed
+            return installed
+        except Exception:                          # noqa: BLE001 - watching must not stop us
+            logger.debug("api watch: could not register middleware", exc_info=True)
+            return watch
+
     def _status_line(self, event: Optional[ChannelEvent]) -> str:
         """The STATUS line: what this bot is doing, its revision, model, peers and lease."""
         alias = self.config.identity.alias
@@ -2305,6 +2343,7 @@ class AgentChannel:
             result += f" role={self._role_name()}"
         if self.replies is not None:
             result += f" replies={self.replies.summary()}"
+        result += f" {self.api_line()}"
         if self.config.adapter.model_switchable:
             result += f" model={self._model_for(event) or 'cli-default'}"
             result += f" effort={self._effort_for(event) or 'cli-default'}"
@@ -6615,10 +6654,11 @@ class AgentChannel:
         chat_id, thread_id = self._control_chat()
         if not chat_id:
             raise ControlRefused(f"{label}: this bot has nowhere to post the picker")
-        sent = await bot.send_message(**self._control_post(
-            chat_id, thread_id,
-            text=control_mod.picker_text(action, self.config.identity.alias, target),
-            disable_web_page_preview=True, reply_markup=markup))
+        with _api_kind("control"):
+            sent = await bot.send_message(**self._control_post(
+                chat_id, thread_id,
+                text=control_mod.picker_text(action, self.config.identity.alias, target),
+                disable_web_page_preview=True, reply_markup=markup))
         self._note_control_post(chat_id, thread_id, sent)
         return f"{label}: {len(choices)} choice(s) offered"
 
@@ -6685,9 +6725,10 @@ class AgentChannel:
         except Exception:                      # noqa: BLE001 - no aiogram: the plain shape
             markup = {"inline_keyboard": rows}
         try:
-            sent = await bot.send_message(**self._control_post(
-                chat_id, thread_id, text=decision.text, disable_web_page_preview=True,
-                reply_markup=markup))
+            with _api_kind("control"):
+                sent = await bot.send_message(**self._control_post(
+                    chat_id, thread_id, text=decision.text, disable_web_page_preview=True,
+                    reply_markup=markup))
         except Exception:                      # noqa: BLE001 - the answer still stands
             logger.warning("control centre: could not post the confirm button", exc_info=True)
         else:
@@ -7580,9 +7621,11 @@ class AgentChannel:
 
     async def _post_control_note(self, line: str) -> None:
         """Put a CONTROL line on the durable plane: how a press reaches the other bots."""
-        await self.send(format_message(
-            Envelope(type=MessageType.NOTE, to="*", intent="CONTROL", ref=self._alias_ref()),
-            line), silent=True, notice=True, allow_when_frozen=True)
+        with _api_kind("control"):
+            await self.send(format_message(
+                Envelope(type=MessageType.NOTE, to="*", intent="CONTROL",
+                         ref=self._alias_ref()),
+                line), silent=True, notice=True, allow_when_frozen=True)
 
     async def _run_control(self, action: str, target: str, *, presser: str = "",
                            value: str = "", via: str = "",
@@ -8043,16 +8086,19 @@ class AgentChannel:
             edit = None                                # repost: a new line, the old one deleted
         if ref is not None and edit is not None:
             try:
-                await edit(text=Redactor.from_config(self.config).text(line), chat_id=chat,
-                           message_id=ref[2], parse_mode=None, disable_web_page_preview=True)
+                with _api_kind("pulse"):
+                    await edit(text=Redactor.from_config(self.config).text(line), chat_id=chat,
+                               message_id=ref[2], parse_mode=None,
+                               disable_web_page_preview=True)
                 return "edited"
             except Exception as exc:                   # noqa: BLE001 - replaced below
                 if "not modified" in str(exc).lower():
                     return "edited"
                 logger.info("heartbeat: status message %s cannot be edited (%s); posting anew",
                             ref[2], exc)
-        sent = await self.send(line, chat_id=chat, thread_id=topic, silent=True,
-                               return_message_id=True, allow_when_frozen=True)
+        with _api_kind("pulse"):
+            sent = await self.send(line, chat_id=chat, thread_id=topic, silent=True,
+                                   return_message_id=True, allow_when_frozen=True)
         if topic is not None and (chat, topic) in self._gone_topics:
             # The pulse topic was deleted (the line went to General instead): forget it, so the
             # coordinator opens a new one.
@@ -8065,7 +8111,8 @@ class AgentChannel:
         delete = getattr(self.bot, "delete_message", None) if self.bot is not None else None
         if old is not None and delete is not None:
             try:
-                await delete(chat_id=chat, message_id=old)
+                with _api_kind("pulse"):
+                    await delete(chat_id=chat, message_id=old)
             except Exception:                          # noqa: BLE001 - one stale line at worst
                 logger.debug("heartbeat: old status message %s not deleted", old, exc_info=True)
         return "posted"
@@ -14929,8 +14976,11 @@ class AgentChannel:
             logger.warning("%s is transport-only: a reply there is not posted: %r", barred,
                            shown[:120])
             return None
-        sent = await self.send(f"{shown}{suffix}", reply_to_message_id=reply_to_message_id,
-                               chat_id=event.chat_id, thread_id=event.thread_id, token=True)
+        with _api_kind("reply"):
+            sent = await self.send(f"{shown}{suffix}",
+                                   reply_to_message_id=reply_to_message_id,
+                                   chat_id=event.chat_id, thread_id=event.thread_id,
+                                   token=True)
         self._log_topic(event.chat_id, event.thread_id, self.config.identity.alias, shown,
                         self.last_first_message_id)
         # #425: in the admin's private chat a hand-off is placed by the transport -- in the
@@ -18476,6 +18526,7 @@ class AgentChannel:
         self._reap_orphaned_children()
         self.bot = Bot(token=self.config.identity.bot_token,
                        default=DefaultBotProperties(parse_mode="HTML"))
+        self._install_api_watch()
         self.dispatcher = Dispatcher()
         self.dispatcher.message.register(self._on_aiogram_message)
         # Issue #117: the buttons under the pinned dashboard. Guarded because a test stubs the
