@@ -8,6 +8,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **A sandboxed agent's `.venv` matches `uv.lock`.** The sandbox image had no uv, so a
+  folder's setup fell back to `pip install -e .[...]`, which picks the newest versions rather
+  than the locked ones, and once marked done it was never set up again: Codex could not run
+  the tests. The image now ships uv, the setup runs `uv sync --all-extras --frozen`, and the
+  done-marker records the lock's digest, so a changed lock or a pip-made `.venv` is synced
+  again at the next turn. Rebuild the image (`swarmly-telegram sandbox-build`) to get uv.
 - **A sandbox you stop stays stopped.** Every turn, including the automatic ones (bus
   deliveries, PR watches, wakes), started a stopped `swarmly-<alias>` container again, so
   `docker stop` or Stop in Docker Desktop lasted only until the next turn. Containers are now

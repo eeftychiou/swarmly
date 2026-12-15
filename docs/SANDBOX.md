@@ -107,12 +107,16 @@ up, inside the container, as the agent (`devenv:` in `config.yaml`, `auto` by de
 
 - a Python project (`pyproject.toml`, `setup.py` or `requirements*.txt`) gets `.venv`, with
   the project installed editable with **all** its optional extras and any
-  `requirements*.txt`; with a `uv.lock` and `uv` in the image, `uv sync --all-extras` instead;
+  `requirements*.txt`; with a `uv.lock`, `uv sync --all-extras --frozen` instead (the image
+  has uv), so `.venv` holds exactly the locked versions;
 - a `package.json` without `node_modules` gets `npm ci` (`npm install` without a lock file).
 
 The turn's prompt then says so, e.g. "run .venv/bin/python -m pytest", or, when the setup
 failed, which step failed and why, so the agent can finish it. A finished Python setup leaves
-`.venv/.swarmly-devenv-ok` and is not repeated after a restart; a failed one is retried after
+`.venv/.swarmly-devenv-ok` and is not repeated after a restart, unless `uv.lock` changed
+since (or `.venv` was installed with pip before the image had uv): then it is synced again.
+An image built before uv was added has no uv: rebuild it with `swarmly-telegram
+sandbox-build`, and each folder is synced to its lock at its next turn. A failed one is retried after
 30 minutes. `devenv.setup: "<command>"` runs your own command instead (once per folder per
 run), `projects.<key>.setup` sets it for one project, and `devenv.setup: off` turns it off.
 Without a sandbox the same setup runs on the host, as the user the agent's commands run as.
