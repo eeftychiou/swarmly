@@ -20,10 +20,9 @@ rates other than the ``-1`` sentinel refuse the whole upstream.
 A proposal always targets the newest row of its id and only when the upstream ``as_of`` is
 strictly later than that row's ``valid_from``: superseded history rows are never diffed,
 and a same-day list never rewrites an existing row's key. A missing upstream rate kind
-keeps the current row's rate. Note that live LiteLLM lists DeepSeek mainly under
-``azure_ai/`` and ``bedrock/`` providers, which map to no adapter here (unless ``adapters=``
-adds one), so LiteLLM may propose nothing for ``dsh`` rows; OpenRouter's direct
-``deepseek/`` entries do match.
+keeps the current row's rate. A glob row prefers an exact or base-model candidate from the
+same source (``deepseek-v4-flash`` for ``deepseek-v4-flash*``) over dated or vision
+snapshots, so one row is not offered several conflicting snapshot prices.
 """
 
 from __future__ import annotations
@@ -173,8 +172,6 @@ class UpstreamPrice:
             if kind not in prices_mod.RATE_KINDS:
                 raise PriceCheckError(f"upstream entry: unknown rate kind {kind!r}")
             number = _rate(value, f"upstream {self.upstream_id} {kind}")
-            if number is None:
-                raise PriceCheckError(f"upstream {self.upstream_id} {kind}: unpriceable")
             rates[kind] = round(number, 9)
         if "in" not in rates or "out" not in rates:
             raise PriceCheckError(f"upstream {self.upstream_id}: needs input and output rates")
@@ -335,6 +332,13 @@ def _model_matches(pattern: str, model: str) -> bool:
     return False
 
 
+def _preferred_model_match(pattern: str, model: str) -> bool:
+    """Whether *model* is a glob pattern's base model (``foo`` for ``foo*``)."""
+    return (pattern != model and pattern.endswith("*") and pattern != "*"
+            and not any(ch in pattern[:-1] for ch in "*?[")
+            and pattern[:-1] == model)
+
+
 def diff_prices(book: Any, upstream: Iterable[UpstreamPrice], *,
                 adapters: Optional[Mapping[str, Sequence[str]]] = None,
                 tolerance: float = 1e-9) -> List[Dict[str, Any]]:
@@ -364,63 +368,74 @@ def diff_prices(book: Any, upstream: Iterable[UpstreamPrice], *,
         entries.append(entry)
     entries.sort(key=lambda item: (item.source_name, item.upstream_id, item.as_of))
     proposals: List[Dict[str, Any]] = []
-    for entry in entries:
-        provider = entry.provider
-        allowed = {provider, *(table.get(provider) or ())}
-        for row_id in sorted(groups):
-            current = groups[row_id][-1]            # newest row for this id
+    for row_id in sorted(groups):
+        current = groups[row_id][-1]                # newest row for this id
+        adapter = str(current.adapter or "").strip().lower()
+        by_source: Dict[str, List[UpstreamPrice]] = {}
+        for entry in entries:
             if entry.as_of <= current.valid_from:
                 continue                            # stale or same-day: never rewrite
-            if str(current.adapter or "").strip().lower() not in allowed:
+            provider = entry.provider
+            allowed = {provider, *(table.get(provider) or ())}
+            if adapter not in allowed:
                 continue
             if not _model_matches(current.model, entry.model):
                 continue
-            old_rates = dict(current.usd_per_mtok)
-            proposed_rates = dict(old_rates)
-            changes: Dict[str, Dict[str, Optional[float]]] = {}
-            for kind in prices_mod.RATE_KINDS:
-                if kind not in entry.usd_per_mtok:
+            by_source.setdefault(entry.source_name, []).append(entry)
+        for source_name in sorted(by_source):
+            candidates = by_source[source_name]
+            # A glob row with an exact/base candidate from this source ignores that
+            # source's dated/vision snapshots, so one row is not offered conflicting prices.
+            preferred = [entry for entry in candidates
+                         if _preferred_model_match(current.model, entry.model)]
+            chosen = preferred if preferred else candidates
+            for entry in chosen:
+                old_rates = dict(current.usd_per_mtok)
+                proposed_rates = dict(old_rates)
+                changes: Dict[str, Dict[str, Optional[float]]] = {}
+                for kind in prices_mod.RATE_KINDS:
+                    if kind not in entry.usd_per_mtok:
+                        continue
+                    old = old_rates.get(kind)
+                    new = entry.usd_per_mtok[kind]
+                    if old is None or abs(old - new) > tolerance:
+                        proposed_rates[kind] = new
+                        changes[kind] = {"current": old, "proposed": new}
+                if not changes:
                     continue
-                old = old_rates.get(kind)
-                new = entry.usd_per_mtok[kind]
-                if old is None or abs(old - new) > tolerance:
-                    proposed_rates[kind] = new
-                    changes[kind] = {"current": old, "proposed": new}
-            if not changes:
-                continue
-            windows = [window.to_dict() for window in current.windows]
-            valid_from = entry.as_of
-            ordered_rates = {kind: proposed_rates[kind]
-                             for kind in prices_mod.RATE_KINDS if kind in proposed_rates}
-            proposals.append({
-                "proposal_id": (f"{entry.source_name}:{entry.upstream_id}"
-                                f"->{current.id}@{valid_from}"),
-                "row_id": current.id,
-                "adapter": current.adapter,
-                "model": current.model,
-                "valid_from": valid_from,
-                "current": {
-                    "usd_per_mtok": {kind: old_rates[kind]
-                                     for kind in prices_mod.RATE_KINDS if kind in old_rates},
-                    "valid_from": current.valid_from,
-                    "source": current.source,
-                    "as_of": current.as_of,
-                },
-                "proposed": {
-                    "usd_per_mtok": ordered_rates,
-                    "windows": windows,
-                    "source": entry.source_url,
-                    "as_of": entry.as_of,
-                },
-                "changes": changes,
-                "source": {
-                    "name": entry.source_name,
-                    "url": entry.source_url,
-                    "upstream_id": entry.upstream_id,
-                    "as_of": entry.as_of,
-                },
-                "vendor_source": current.source,
-            })
+                windows = [window.to_dict() for window in current.windows]
+                valid_from = entry.as_of
+                ordered_rates = {kind: proposed_rates[kind]
+                                 for kind in prices_mod.RATE_KINDS if kind in proposed_rates}
+                proposals.append({
+                    "proposal_id": (f"{entry.source_name}:{entry.upstream_id}"
+                                    f"->{current.id}@{valid_from}"),
+                    "row_id": current.id,
+                    "adapter": current.adapter,
+                    "model": current.model,
+                    "valid_from": valid_from,
+                    "current": {
+                        "usd_per_mtok": {kind: old_rates[kind] for kind in
+                                         prices_mod.RATE_KINDS if kind in old_rates},
+                        "valid_from": current.valid_from,
+                        "source": current.source,
+                        "as_of": current.as_of,
+                    },
+                    "proposed": {
+                        "usd_per_mtok": ordered_rates,
+                        "windows": windows,
+                        "source": entry.source_url,
+                        "as_of": entry.as_of,
+                    },
+                    "changes": changes,
+                    "source": {
+                        "name": entry.source_name,
+                        "url": entry.source_url,
+                        "upstream_id": entry.upstream_id,
+                        "as_of": entry.as_of,
+                    },
+                    "vendor_source": current.source,
+                })
     return proposals
 
 
