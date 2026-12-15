@@ -144,7 +144,11 @@ login, stays.
 ## How it works
 
 One container per agent, named `swarmly-<alias>`, runs `sleep infinity`. It is created on the
-first turn, or started when it was stopped. Each turn runs `docker exec` into it with the
+first turn, with Docker's `unless-stopped` restart policy, so Docker brings it back after a
+reboot or a Docker restart. A container you stop yourself (`docker stop swarmly-<alias>`, or
+Stop in Docker Desktop) stays stopped: swarmly does not start it again, and the agent's turns
+fail with a note saying so until you run `docker start swarmly-<alias>` (`sandbox-login` also
+starts it). To keep an agent from taking turns, stop its transport instead. Each turn runs `docker exec` into it with the
 adapter's usual command, in the folder the turn's working directory maps to. The turn runs
 under `setsid` with its process-group id in a file. A `/stop` or a timeout kills that group
 inside the container, because ending `docker exec` alone would leave the CLI running. When the
