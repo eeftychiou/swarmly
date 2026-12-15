@@ -5390,7 +5390,9 @@ class AgentChannel:
                     context["project"] = str(getattr(project, "key", "") or "")
                     names = self._project_roles(event.chat_id, event.thread_id)
                     if not names and self.config.identity.role:
-                        names = [self._role_name()]
+                        # The ledger groups by role: record the configured name, not the
+                        # brief's "<role> (unreadable)" warning text.
+                        names = [str(self.config.identity.role).strip()]
                     context["role"] = ",".join(names)
         except Exception:                                  # noqa: BLE001 - a missing project only blanks it
             logger.warning("usage: could not resolve the turn's project or role", exc_info=True)
