@@ -1202,8 +1202,12 @@ class AgentChannel:
             reported if isinstance(reported, str) and MODEL_NAME.fullmatch(reported) else None)
         self._outbound_request_seq = 0
         # Messages accepted for a turn and not yet answered, so a restart replays them (inbox.py).
-        from swarmly.telegram.inbox import Inbox
+        from swarmly.telegram.inbox import Inbox, PausedQueue
         self._inbox = Inbox(_state_file(config, "inbox"))
+        # Messages aimed at this bot while it is paused, delivered on resume within 24 h.
+        self._paused_queue = PausedQueue(_state_file(config, "paused-queue"),
+                                         clock=lambda: self._wall())
+        self._paused_drain_task: Optional[asyncio.Task] = None
         self._inflight: Set[Tuple[Any, Any]] = set()
         self._shutting_down = False
         # The admin's /hold (admin, 23 Oct): the swarm answers but starts nothing, and no
@@ -3938,6 +3942,7 @@ class AgentChannel:
         self._note_state(frozen=frozen, ref=ref)
         """Apply and persist the freeze flag so a restart cannot silently release it."""
         was = bool(self._frozen)
+        was_ref = self._freeze_ref
         self._frozen = frozen
         self._freeze_ref = ref if frozen else None
         self._freeze_until = until if frozen else None
@@ -3949,6 +3954,10 @@ class AgentChannel:
         self._frozen_told.clear()
         if not frozen:
             self._quota_failures = 0
+        if not frozen and was and was_ref == "pause":
+            # Leaving a pause through any door (typed /resume, a CONTROL note, a machine
+            # STATUS RESUME) delivers what was queued while paused.
+            self._drain_paused_soon()
         if was != bool(frozen):
             # A pause or a resume somebody just applied (#450): beat now, so the peers' cards
             # stop showing the state this bot has already left. Asked before the write, so a
@@ -3967,6 +3976,15 @@ class AgentChannel:
             logger.warning("freeze state could not be persisted: %s", exc)
 
     async def _restore_freeze_state(self) -> None:
+        """Re-apply a persisted freeze on startup, then drain any queue left behind.
+
+        A bot that comes up unfrozen with messages still queued (the resume was saved but the
+        drain was not) delivers them now instead of waiting for a later pause/resume."""
+        await self._apply_saved_freeze()
+        if not self._frozen and not self._pause_pending:
+            self._drain_paused_soon()
+
+    async def _apply_saved_freeze(self) -> None:
         """Re-apply a persisted freeze on startup and re-announce it once.
 
         A quota freeze whose end has passed is not restored: the quota is back. One saved
@@ -4066,21 +4084,103 @@ class AgentChannel:
                         allow_when_frozen=True, notice=True)
         return True
 
-    async def _tell_frozen(self, event: ChannelEvent) -> None:
+    async def _tell_frozen(self, event: ChannelEvent, *, queued: bool = False) -> None:
         """A person who addresses a frozen bot is told so, once per topic in a while,
-        instead of silence."""
+        instead of silence. A paused bot also says a queued message will be delivered on
+        resume."""
         if event.author_is_bot or not self._frozen or not self._may_start_turns(event):
             return
-        if not (self.mentions_me(event.text or "") or event.replies_to_bot
-                or self._direct_chat(event)):
+        if not queued and not (self.mentions_me(event.text or "") or event.replies_to_bot
+                               or self._direct_chat(event)):
             return
         key = (event.chat_id, event.thread_id)
         if self._clock() - self._frozen_told.get(key, float("-inf")) < FROZEN_REMINDER_SECONDS:
             return
         self._frozen_told[key] = self._clock()
-        await self.send(self._frozen_line(), reply_to_message_id=event.message_id,
+        text = self._frozen_line()
+        if queued:
+            hours = max(1, int(round(self._paused_queue.max_age / 3600)))
+            text += (f" Your message is queued and will be delivered when it resumes "
+                     f"(expires after {hours}h).")
+        await self.send(text, reply_to_message_id=event.message_id,
                         chat_id=event.chat_id, thread_id=event.thread_id,
                         allow_when_frozen=True, notice=True)
+
+    def _pause_queue_active(self) -> bool:
+        """Whether a pause (already frozen, or about to freeze after its last turn) is in force."""
+        return bool(self._pause_pending
+                    or (self._frozen and self._freeze_ref == "pause"))
+
+    def _queue_while_paused(self, event: ChannelEvent) -> bool:
+        """Keep a message sent while paused for delivery on resume (24 h expiry)."""
+        try:
+            kept = self._paused_queue.add(event)
+        except Exception:                                  # noqa: BLE001 - never lose the turn
+            logger.warning("paused queue: could not queue message from @%s",
+                           event.author_username, exc_info=True)
+            return False
+        if kept:
+            logger.info("paused: queued message %s from @%s for resume",
+                        event.message_id, event.author_username)
+        return bool(kept)
+
+    async def _drain_paused_queue(self) -> int:
+        """Deliver messages queued while paused, oldest first, once the pause is lifted.
+
+        Expired entries (older than the queue's 24 h window) are dropped with a log line;
+        if the bot is paused again mid-drain the remaining entries stay queued.
+        """
+        from swarmly.telegram.inbox import event_from
+        if self._frozen or self._pause_pending or self._paused_queue is None:
+            return 0
+        delivered = 0
+        while not self._frozen and not self._pause_pending:
+            entry, expired = self._paused_queue.take()
+            for gone in expired:
+                data = gone.get("event") or {}
+                logger.warning("paused queue: dropped message %s from @%s older than %s h",
+                               data.get("message_id"), data.get("author_username"),
+                               int(round(self._paused_queue.max_age / 3600)))
+            if entry is None:
+                break
+            try:
+                queued_event = event_from(entry.get("event") or {}, ChannelEvent)
+            except (TypeError, KeyError):
+                logger.warning("paused queue: could not rebuild a queued message; dropping")
+                continue
+            delivered += 1
+            try:
+                await self.handle_event(queued_event)
+            except Exception:                              # noqa: BLE001 - next item still runs
+                logger.exception("paused queue: delivery of message %s failed",
+                                 queued_event.message_id)
+        return delivered
+
+    def _drain_paused_soon(self) -> Optional[asyncio.Task]:
+        """Schedule the paused-queue drain from a synchronous resume path (a CONTROL note).
+
+        At most one drain runs at a time; a second request returns the running task."""
+        if self._frozen or self._pause_pending or len(self._paused_queue) == 0:
+            return None
+        running = self._paused_drain_task
+        if running is not None and not running.done():
+            return running
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        task = loop.create_task(self._drain_paused_queue())
+        self._paused_drain_task = task
+        self._self_tasks.add(task)
+        self._self_tasks = {t for t in self._self_tasks if not t.done()}
+        return task
+
+    async def _drain_paused_now(self) -> None:
+        """Finish a paused-queue drain before the current handler returns (if one is due)."""
+        task = self._drain_paused_soon()
+        if task is None or task is asyncio.current_task():
+            return
+        await task
 
     async def _note_adapter_failure(self, detail: str) -> None:
         """#49.E: repeated quota-signature failures freeze the channel before the ticket storm.
@@ -12546,9 +12646,11 @@ class AgentChannel:
         control_reply = await self._handle_freeze_status(envelope, event)
         if control_reply is not None:
             self.stats.handled += 1
-            return await self.send(control_reply, reply_to_message_id=event.message_id,
+            sent = await self.send(control_reply, reply_to_message_id=event.message_id,
                                    chat_id=event.chat_id, thread_id=event.thread_id,
                                    allow_when_frozen=True)
+            await self._drain_paused_now()
+            return sent
 
         # §5: a machine ACK addressed to us closes an outstanding request and never reaches the
         # adapter — handled before the routing gate, whose terminal-ack filter would drop it.
@@ -12651,17 +12753,18 @@ class AgentChannel:
 
         # /pause and /resume hold and release every bot (or one, named) for the admin.
         pause_reply = self._handle_pause(event)
-        if pause_reply == "":
-            return None
         if pause_reply is not None:
-            self.stats.handled += 1
-            sent = await self.send(pause_reply, reply_to_message_id=event.message_id,
-                                   chat_id=event.chat_id, thread_id=event.thread_id,
-                                   allow_when_frozen=True)
-            if self._announce_resumed:              # /resume ended a quota freeze
-                self._announce_resumed = False
-                await self.send(self._resumed_notice("the admin resumed it"),
-                                allow_when_frozen=True, notice=True)
+            sent = None
+            if pause_reply:
+                self.stats.handled += 1
+                sent = await self.send(pause_reply, reply_to_message_id=event.message_id,
+                                       chat_id=event.chat_id, thread_id=event.thread_id,
+                                       allow_when_frozen=True)
+                if self._announce_resumed:          # /resume ended a quota freeze
+                    self._announce_resumed = False
+                    await self.send(self._resumed_notice("the admin resumed it"),
+                                    allow_when_frozen=True, notice=True)
+            await self._drain_paused_now()
             return sent
 
         # A typed control (`ctl:confirm:ab12`) means exactly what the button means. The words
@@ -12701,9 +12804,19 @@ class AgentChannel:
                     await self.send(self._resumed_notice("switched to another model"),
                                     allow_when_frozen=True, notice=True)
                 return sent
-            logger.info("routing decision: respond=False (reason: transport frozen)")
-            await self._tell_frozen(event)
-            self.stats.ignored += 1
+            queued_paused = False
+            if (self._pause_queue_active() and not event.self_task
+                    and parse_command(event.text or "") is None):
+                decision, reason = self.should_respond(event)
+                if decision:
+                    queued_paused = self._queue_while_paused(event)
+            if queued_paused:
+                logger.info("routing decision: respond=False (reason: paused; queued for resume)")
+            else:
+                logger.info("routing decision: respond=False (reason: transport frozen)")
+            await self._tell_frozen(event, queued=queued_paused)
+            if not queued_paused:
+                self.stats.ignored += 1
             return None
 
         # /stop cancels the running turn and clears the queue; it never waits for the turn.
@@ -14095,6 +14208,9 @@ class AgentChannel:
         self._pause_pending = False
         self._pause_quiet = False
         self._set_frozen(False, None)
+        if not self._frozen:
+            # Also catches a queue left from a pending pause ([#726]): drain on every resume.
+            self._drain_paused_soon()
         return was
 
     def held(self) -> bool:

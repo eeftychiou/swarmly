@@ -471,6 +471,25 @@ class TestBusPollOnce(unittest.TestCase):
             self.assertFalse(channel._frozen)
             self.assertIsNone(channel._freeze_ref)
 
+    def test_a_bus_resume_delivers_messages_queued_while_paused(self):
+        """#726: a bus STATUS RESUME is a resume door too; it must drain the queue."""
+        with TemporaryDirectory() as tmp:
+            msgs = [bus_message("p-res", "admin", "hermes",
+                                "[A2A v1.1] STATUS to=hermes intent=RESUME ref=pause id=p-res")]
+            sender = FakeSender()
+            channel, cfg, root, _ = self._make(messages=msgs, bus_root=tmp, sender=sender)
+            channel._frozen = True
+            channel._freeze_ref = "pause"
+            channel._paused_queue.add(ChannelEvent(
+                text="@HermesBot queued while paused", chat_id=GROUP, author_id=ADMIN_ID,
+                author_username="alice", author_is_bot=False, message_id=77,
+                real_ingress=True))
+            asyncio.run(bus_poll_once(channel))
+            self.assertFalse(channel._frozen)
+            self.assertEqual(len(channel._paused_queue), 0)
+            self.assertTrue(any("queued while paused" in sent["text"] for sent in sender.sent),
+                            sender.sent)
+
     def test_freeze_defers_actionable_but_not_admin(self):
         """Frozen agent keeps FREEZE/RESUME flowing; defers actionable body messages."""
         with TemporaryDirectory() as tmp:
