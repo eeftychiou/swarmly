@@ -27,6 +27,21 @@ class TestRoleFiles(unittest.TestCase):
             with self.subTest(role=name):
                 self.assertIn(name, BUILTIN_ROLES)
 
+    def test_the_coordinator_keeps_the_living_plan_in_the_tracking_issue(self):
+        """#686: the tracking issue body is the durable plan, updated at decision points."""
+        text = " ".join(load_role("coordinator").instructions.split())
+        self.assertIn("living plan", text.lower())
+        self.assertIn("tracking issue body", text.lower())
+        self.assertIn("checklist of slices", text)
+        self.assertIn("PR and issue links", text)
+        self.assertIn("Decisions", text)
+        self.assertIn("Next", text)
+        for moment in ("assigned", "merged", "fix-first", "re-plan"):
+            with self.subTest(moment=moment):
+                self.assertIn(moment, text)
+        self.assertIn("read it before acting after a hand-over", text.lower())
+        self.assertIn("not the record", text.lower())
+
     def test_every_builtin_role_parses(self):
         for name in BUILTIN_ROLES:
             with self.subTest(role=name):
@@ -127,7 +142,7 @@ class TestSharedRoleRules(unittest.TestCase):
         # Each cap is the role's current size plus about 300 characters of headroom: a fix has
         # room, a new paragraph does not slip in silently (the text rides in every turn).
         budget = {
-            "coordinator": 5550,          # current 5250
+            "coordinator": 5893,          # current 5593 (#686 living plan)
             "architect": 2243,            # current 1943
             "developer": 2784,
             "reviewer": 2873,

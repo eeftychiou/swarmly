@@ -35,6 +35,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- **A successor coordinator is pointed at the living plan** (#686). The project hand-over post
+  and the acting coordinator's first-turn note now say `Read the plan in #N before acting.`
+  when the project has an open tracking issue, and `roles/coordinator.md` makes the tracking
+  issue body the durable plan -- a checklist of slices with PR and issue links, plus `Decisions`
+  and `Next`, updated at every decision point.
 - **A working dev environment in every topic folder** (`devenv:`, [docs/SANDBOX.md](docs/SANDBOX.md)).
   A topic's worktree used to be a bare checkout, and the sandbox's Python has only the
   standard library, so a bot asked to QA a PR could not run one test (`ModuleNotFoundError:
