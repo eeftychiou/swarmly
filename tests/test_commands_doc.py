@@ -40,6 +40,12 @@ class TheCommandsPageTests(unittest.TestCase):
                       if row.count("(") != row.count(")")]
         self.assertEqual(unbalanced, [], "these rows' parentheses do not pair up")
 
+    def test_the_desk_status_is_documented(self):
+        text = PAGE.read_text(encoding="utf-8")
+        self.assertIn("/status@<desk>", text)
+        self.assertNotIn("api 1h", text)
+        self.assertIn("api since <HH:00Z>", text)
+
     def test_every_dashboard_button_is_in_the_table(self):
         """Every button the dashboard offers (a control this build has wired; the rest of
         ``CONTROLS`` is never shown) has a row."""

@@ -402,6 +402,31 @@ class TestDeskStart(unittest.TestCase):
         self.assertEqual(app.bot.deleted_webhooks, 0)        # identity first, then any change
         self.assertFalse((Path(self._state.name) / "dashboard.token").exists())
 
+    def test_a_429_on_the_status_reply_is_logged_not_raised(self):
+        from aiogram.exceptions import TelegramRetryAfter
+        from aiogram.methods import SendMessage
+        bot = FakeBot()
+        app = self._app(bot=bot, dispatcher=FakeDispatcher())
+        asyncio.run(app.start())
+
+        async def flood(**kwargs):
+            raise TelegramRetryAfter(method=SendMessage(chat_id=HOME, text="x"),
+                                     message="Flood control exceeded", retry_after=5)
+
+        bot.send_message = flood
+        with self.assertLogs("swarmly.telegram.desk.app", level="WARNING") as captured:
+            asyncio.run(app.on_message(SimpleNamespace(
+                message_id=6, chat=SimpleNamespace(id=HOME),
+                from_user=SimpleNamespace(id=42), text="/status@SwarmDeskBot")))
+        self.assertTrue(any("could not answer" in r.getMessage()
+                            for r in captured.records), captured.output)
+
+    def test_the_message_handler_docstring_names_its_status_reply(self):
+        from swarmly.telegram.desk.app import DeskApp
+        doc = DeskApp.on_message.__doc__ or ""
+        self.assertNotIn("answers nothing", doc)
+        self.assertIn("/status", doc)
+
     def test_stop_closes_the_bot_session(self):
         bot = FakeBot()
         app = self._app(bot=bot, dispatcher=FakeDispatcher())

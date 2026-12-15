@@ -2123,7 +2123,7 @@ class TestBusyDropVisibility(unittest.TestCase):
         # a lease claim against a fake clock could fill, so the fixture clears it and keeps the
         # plain assertion. A bound that skips the token that drifts is not a bound.
         #
-        # 260, not 220: #704 added the measured `api 1h: ...` fragment to the same line (~21
+        # 260, not 220: #704 added the measured API line fragment to the same line (~30
         # characters when empty). The bound moves with the token set -- it still catches an
         # explosion, which is all it ever claimed.
         self.assertLess(len(status), 260)

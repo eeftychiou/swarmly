@@ -146,6 +146,19 @@ class WatchTests(ApiWatchCase, unittest.TestCase):
                 self.call(watch, GetUpdates(), error=error)
         self.assertIn("getupdates_gap=5.00s", records[0].getMessage())
 
+    def test_a_foreign_exception_named_like_a_watch_error_does_not_warn(self):
+        from aiogram.methods import SendMessage
+        class TelegramRetryAfter(Exception):
+            pass
+        watch = self.watch(Clock(1000.0))
+        error = TelegramRetryAfter("not aiogram's class")
+        with warnings_from_api_watch() as records:
+            with self.assertRaises(TelegramRetryAfter):
+                self.call(watch, SendMessage(chat_id=-100, text="x"), error=error)
+        self.assertEqual(records, [])
+        self.assertEqual(watch.failures(now=1000.0),
+                         {("sendMessage", "TelegramRetryAfter"): 1})
+
     def test_a_successful_call_returns_the_result_object_unchanged(self):
         from aiogram.methods import SendMessage
         sentinel = object()
@@ -201,7 +214,8 @@ class CountingTests(ApiWatchCase, unittest.TestCase):
         self.assertEqual(calls[("sendMessage", -100, 308)], 1)
         self.assertEqual(calls[("getUpdates", None, None)], 1)
         line = watch.status_line(now=1000.0)
-        self.assertIn("api 1h: 4 calls", line)
+        self.assertIn("api since 00:00Z: 4 calls", line)
+        self.assertNotIn("api 1h", line)
         self.assertIn("sendMessage 3", line)
         self.assertIn("getUpdates 1", line)
         self.assertIn("topics (", line)
@@ -236,10 +250,38 @@ class CountingTests(ApiWatchCase, unittest.TestCase):
         line = watch.status_line(now=1000.0)
         self.assertIn("429s 1", line)
         self.assertIn("conflicts 1", line)
+        self.assertIn("errors 1", line)
+
+    def test_the_status_window_names_the_clock_hour_not_a_rolling_hour(self):
+        import datetime
+        from aiogram.methods import SendMessage
+        clock = Clock(datetime.datetime(2026, 1, 1, 10, 59,
+                                        tzinfo=datetime.timezone.utc).timestamp())
+        watch = self.watch(clock)
+        self.call(watch, SendMessage(chat_id=-100, text="before the hour"), result=object())
+        clock.t = datetime.datetime(2026, 1, 1, 11, 1,
+                                   tzinfo=datetime.timezone.utc).timestamp()
+        self.call(watch, SendMessage(chat_id=-100, text="after the hour"), result=object())
+        line = watch.status_line(now=clock.t)
+        self.assertIn("api since 11:00Z: 1 calls", line)
+        self.assertNotIn("2 calls", line)
+        self.assertNotIn("api 1h", line)
+
+    def test_topics_label_a_dm_and_general_separately(self):
+        from aiogram.methods import SendMessage
+        watch = self.watch(Clock(1000.0))
+        self.call(watch, SendMessage(chat_id=42, text="dm"), result=object())
+        self.call(watch, SendMessage(chat_id=-100, text="general"), result=object())
+        self.call(watch, SendMessage(chat_id=-100, text="topic", message_thread_id=7),
+                  result=object())
+        line = watch.status_line(now=1000.0)
+        self.assertIn("dm 1", line)
+        self.assertIn("general 1", line)
+        self.assertIn("tg-7 1", line)
 
     def test_empty_status_line_says_no_calls_yet(self):
         watch = self.watch(Clock(1000.0))
-        self.assertEqual(watch.status_line(now=1000.0), "api 1h: no calls yet")
+        self.assertEqual(watch.status_line(now=1000.0), "api since 00:00Z: no calls yet")
 
     def test_hour_buckets_are_kept_for_24_hours_and_then_dropped(self):
         from aiogram.methods import SendMessage
@@ -260,7 +302,7 @@ class CountingTests(ApiWatchCase, unittest.TestCase):
         self.assertEqual(watch.calls(now=clock.t), {})
         clock.t += 24 * 3600                     # 48 h after the first call
         self.assertEqual(watch.buckets(), {})
-        self.assertEqual(watch.status_line(now=clock.t), "api 1h: no calls yet")
+        self.assertEqual(watch.status_line(now=clock.t), "api since 08:00Z: no calls yet")
 
 
 class KindLabelTests(ApiWatchCase, unittest.TestCase):
@@ -320,6 +362,64 @@ class KindLabelTests(ApiWatchCase, unittest.TestCase):
         run(app._post_control_note("note"))
         self.assertEqual(seen, ["pulse", "control"])
 
+    def test_state_link_unpin_is_labelled_state(self):
+        from swarmly.telegram import api_watch
+        from swarmly.telegram.state_link import ChannelIO
+        seen = []
+
+        class Bot:
+            async def unpin_chat_message(self, **kwargs):
+                seen.append(api_watch.current_kind())
+
+        async def pulse_topic():
+            return 7
+
+        channel = SimpleNamespace(
+            config=SimpleNamespace(identity=SimpleNamespace(home_channel_id=-100)),
+            bot=Bot(), _ensure_pulse_topic=pulse_topic)
+        run(ChannelIO(channel).unpin(42))
+        self.assertEqual(seen, ["state"])
+
+    def test_channel_pulse_delete_is_labelled_pulse(self):
+        from swarmly.telegram import api_watch
+        channel = make_channel()
+        channel._sender = None
+        seen = []
+
+        async def fake_send(text, *args, **kwargs):
+            return 99 if kwargs.get("return_message_id") else (text, None)
+
+        async def no_topic():
+            return None
+
+        async def fake_delete(**kwargs):
+            seen.append(api_watch.current_kind())
+
+        channel.send = fake_send
+        channel._ensure_pulse_topic = no_topic
+        channel._pulse_message = lambda: (GROUP, None, 55)
+        channel.bot = SimpleNamespace(edit_message_text=mock.AsyncMock(),
+                                      delete_message=fake_delete)
+        run(channel._publish_pulse_line("STATUS PULSE"))
+        self.assertEqual(seen, ["pulse"])
+
+    def test_channel_control_confirm_is_labelled_control(self):
+        from swarmly.telegram import api_watch
+        channel = make_channel()
+        seen = []
+
+        class Bot:
+            async def send_message(self, **kwargs):
+                seen.append(api_watch.current_kind())
+                return SimpleNamespace(message_id=1)
+
+        channel.bot = Bot()
+        channel._note_control_post = lambda *args, **kwargs: None
+        decision = SimpleNamespace(action="bot.pause", code="ab12", value="",
+                                   text="Confirm?")
+        run(channel._offer_confirm(decision))
+        self.assertEqual(seen, ["control"])
+
     def test_a_channel_reply_is_labelled_reply(self):
         from swarmly.telegram import api_watch
         channel = make_channel()
@@ -377,6 +477,28 @@ class RegistrationTests(ApiWatchCase, unittest.TestCase):
         self.assertEqual(len(manager), 1)
         self.assertIs(api_watch.install(bot, alias="Desk"), watch)
         self.assertEqual(len(manager), 1)
+
+    def test_install_resolves_the_watch_registered_under_the_alias(self):
+        from swarmly.telegram import api_watch
+
+        class Manager:
+            def __init__(self):
+                self.items = []
+
+            def register(self, middleware):
+                self.items.append(middleware)
+                return middleware
+
+            def __iter__(self):
+                return iter(self.items)
+
+        manager = Manager()
+        first = api_watch.ApiWatch(alias="First")
+        second = api_watch.ApiWatch(alias="Second")
+        api_watch._register(manager, first)
+        api_watch._register(manager, second)
+        bot = SimpleNamespace(token=TOKEN, session=SimpleNamespace(middleware=manager))
+        self.assertIs(api_watch.install(bot, alias="Second", watch=first), second)
 
     def test_the_channel_start_registers_the_watch_once_across_a_restart(self):
         from swarmly.telegram import api_watch
@@ -469,30 +591,32 @@ class RegistrationTests(ApiWatchCase, unittest.TestCase):
             finally:
                 run(app.stop())
             self.assertEqual(len(manager.items), 1)
-            self.assertIn("api 1h: no calls yet", app.api_line())
+            self.assertIn("api since ", app.api_line())
+            self.assertIn(": no calls yet", app.api_line())
             run(app.on_message(SimpleNamespace(
                 message_id=5, chat=SimpleNamespace(id=HOME),
                 from_user=SimpleNamespace(id=42), text="/status@SwarmDeskBot")))
             self.assertTrue(bot.sent)
             self.assertIn("STATUS SwarmDeskBot", bot.sent[-1]["text"])
-            self.assertIn("api 1h: no calls yet", bot.sent[-1]["text"])
+            self.assertIn("api since ", bot.sent[-1]["text"])
+            self.assertIn(": no calls yet", bot.sent[-1]["text"])
 
     def test_status_shows_the_counted_line_and_empty_before_start(self):
         from aiogram.methods import SendMessage
         from swarmly.telegram import api_watch
         channel = make_channel()
-        self.assertIn("api 1h: no calls yet", channel._status_line(None))
+        self.assertIn("api: no calls yet", channel._status_line(None))
         watch = api_watch.ApiWatch(alias="Hermes", token=TOKEN, clock=Clock(1000.0),
                                    hostname=HOST, pid=1, started_at=1.0)
         self.call(watch, SendMessage(chat_id=GROUP, text="x", message_thread_id=7),
                   result=object())
         channel._api_watch = watch
         line = channel._status_line(None)
-        self.assertIn("api 1h: 1 calls", line)
+        self.assertIn("api since 00:00Z: 1 calls", line)
         self.assertIn("sendMessage 1", line)
         self.assertIn("tg-7 1", line)
         status = channel._command_reply("status", event("/status@HermesBot"))
-        self.assertIn("api 1h: 1 calls", status)
+        self.assertIn("api since 00:00Z: 1 calls", status)
 
 
 if __name__ == "__main__":

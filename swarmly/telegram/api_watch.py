@@ -12,7 +12,7 @@ token fingerprint (never the token), the configured polling timeout, and the sec
 the previous ``getUpdates`` call returned. Two pollers on one token then read as two PIDs or
 hosts sharing one fingerprint.
 
-Successful calls are counted per rolling one-hour bucket (last 24 hours retained) by method,
+Successful calls are counted per UTC clock-hour bucket (last 24 hours retained) by method,
 chat/topic and optional send kind (pulse / state / control / reply / other); failed calls
 are counted by method and error class. This slice only observes: nothing is batched, dropped,
 moved or rate-limited.
@@ -72,6 +72,12 @@ def _utc_text(moment: float) -> str:
         "%Y-%m-%dT%H:%M:%SZ")
 
 
+def _hour_label(moment: float) -> str:
+    """The UTC clock hour the counts cover, e.g. ``10:00Z`` (the bucket key)."""
+    return datetime.datetime.fromtimestamp(float(moment), datetime.timezone.utc).strftime(
+        "%H:00Z")
+
+
 def _method_name(method: Any) -> str:
     name = getattr(method, "__api_method__", None)
     if isinstance(name, str) and name:
@@ -91,13 +97,8 @@ def _topic_of(method: Any) -> Tuple[Optional[Any], Optional[Any]]:
 
 
 def _is_watch_error(exc: BaseException) -> bool:
-    try:
-        from aiogram.exceptions import TelegramConflictError, TelegramRetryAfter
-        if isinstance(exc, (TelegramRetryAfter, TelegramConflictError)):
-            return True
-    except Exception:                                  # noqa: BLE001 - name fallback below
-        pass
-    return type(exc).__name__ in _WATCH_ERRORS
+    from aiogram.exceptions import TelegramConflictError, TelegramRetryAfter
+    return isinstance(exc, (TelegramRetryAfter, TelegramConflictError))
 
 
 def _top_text(counts: Dict[Any, int], *, limit: int = 6,
@@ -223,20 +224,27 @@ class ApiWatch(BaseRequestMiddleware):
         return out
 
     def status_line(self, now: Optional[float] = None) -> str:
-        """One line for /status: calls by method, topic and kind, plus 429s and conflicts."""
+        """One line for /status: current UTC clock-hour calls by method, topic and kind,
+        plus 429s and conflicts (the hour is named so it is not read as a rolling 60 min)."""
         moment = float(self._clock()) if now is None else float(now)
+        label = _hour_label(moment)
         calls = self.calls(now=moment)
         failures = self.failures(now=moment)
         if not calls and not failures:
-            return "api 1h: no calls yet"
+            return f"api since {label}: no calls yet"
         total = sum(calls.values())
         by_method: Dict[str, int] = {}
         by_topic: Dict[str, int] = {}
         for (method, chat_id, thread_id), count in calls.items():
             by_method[method] = by_method.get(method, 0) + count
             if chat_id is not None:
-                label = f"tg-{thread_id}" if thread_id is not None else "general"
-                by_topic[label] = by_topic.get(label, 0) + count
+                if chat_id > 0:
+                    topic = "dm"
+                elif thread_id is not None:
+                    topic = f"tg-{thread_id}"
+                else:
+                    topic = "general"
+                by_topic[topic] = by_topic.get(topic, 0) + count
         retries = sum(count for (method, error), count in failures.items()
                       if error == "TelegramRetryAfter")
         conflicts = sum(count for (method, error), count in failures.items()
@@ -244,7 +252,7 @@ class ApiWatch(BaseRequestMiddleware):
         others = sum(count for (method, error), count in failures.items()
                      if error not in _WATCH_ERRORS)
         parts: List[str] = []
-        head = f"api 1h: {total} calls"
+        head = f"api since {label}: {total} calls"
         methods_text = _top_text(by_method)
         if methods_text:
             head += f" ({methods_text})"
@@ -292,9 +300,6 @@ def install(bot: Any, *, alias: str = "", watch: Optional[ApiWatch] = None,
         existing = list(iterator()) if callable(iterator) else list(manager)
     except Exception:                                  # noqa: BLE001 - an odd test double
         existing = []
-    for found in existing:
-        if found is watch and watch is not None:
-            return watch
     for found in existing:
         if isinstance(found, ApiWatch) and found.alias == str(alias or ""):
             return found
