@@ -871,7 +871,8 @@ async def _sandbox_login(config: AgentConfig, shell: bool = False) -> int:
     settings = dataclasses.replace(config.sandbox, backend="docker")
     sandbox = DockerSandbox(settings, config.identity.alias)
     try:
-        await sandbox.ensure(sweep=False)      # never end a running transport's turns
+        # Never end a running transport's turns; a login by hand may start a stopped box.
+        await sandbox.ensure(sweep=False, start_stopped=True)
         argv = login_argv(sandbox, "shell" if shell else config.adapter.type,
                           config.adapter.cwd)
     except (SandboxError, OSError) as exc:
