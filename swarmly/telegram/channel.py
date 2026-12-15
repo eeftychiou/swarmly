@@ -5447,7 +5447,8 @@ class AgentChannel:
             except Exception:                          # noqa: BLE001 - only the estimate blanks
                 logger.warning("usage: could not estimate the turn's cost", exc_info=True)
                 kind = entry.cost_kind
-                estimate = usage_mod.CostEstimate()
+                # ``estimate`` is still its empty CostEstimate() default: estimate_cost was
+                # the last statement in the try, so nothing overwrote it before it raised.
         return dataclasses.replace(
             entry, cost_kind=kind, cost_est_usd=estimate.cost_est_usd,
             price_id=estimate.price_id, cost_est_approx=estimate.approx)
