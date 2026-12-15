@@ -2,7 +2,8 @@
 
 The skeleton (2.2) connects with the desk's token and reads updates; 2.3 gives it the store
 and pulse view; 2.4 serves the read-only page from that view. Every update is read and
-counted, never answered: there is no model here to prompt.
+counted; the only answer it sends is its own /status command, and there is no model here to
+prompt.
 """
 
 from __future__ import annotations
@@ -107,7 +108,7 @@ class DeskApp:
     def api_line(self, now: Optional[float] = None) -> str:
         """The measured Telegram API line for the desk's /status (#704)."""
         watch = getattr(self, "api_watch", None)
-        return watch.status_line(now=now) if watch is not None else "api 1h: no calls yet"
+        return watch.status_line(now=now) if watch is not None else "api: no calls yet"
 
     def _api_kind(self, kind: str):
         try:
@@ -344,10 +345,12 @@ class DeskApp:
 
     # -- updates -----------------------------------------------------------------------
     async def on_message(self, message: Any) -> None:
-        """Read one update. The desk answers nothing in 2.2; the store reader is 2.3.
+        """Read one update, count it, and answer the desk's own /status command.
 
         Only the home channel counts, and only metadata is kept or logged: the desk sees the
         admin's messages and every machine line, and message text has no place in its log.
+        There is no model turn here; when named with /status (or /diag, /where) it replies
+        from its own state and the measured API line.
         """
         chat = getattr(message, "chat", None)
         chat_id = getattr(chat, "id", None)
@@ -387,8 +390,11 @@ class DeskApp:
                     kwargs["reply_to_message_id"] = message.message_id
                 if getattr(message, "message_thread_id", None) is not None:
                     kwargs["message_thread_id"] = message.message_thread_id
-                with self._api_kind("reply"):
-                    await self.bot.send_message(**kwargs)
+                try:
+                    with self._api_kind("reply"):
+                        await self.bot.send_message(**kwargs)
+                except Exception as exc:           # noqa: BLE001 - one answer, not the poller
+                    logger.warning("desk: could not answer /status: %s", exc)
 
 
 async def check_telegram(config: DeskConfig, problems: List[str], notes: List[str]) -> str:

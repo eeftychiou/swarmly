@@ -2292,7 +2292,7 @@ class AgentChannel:
     def api_line(self, now: Optional[float] = None) -> str:
         """The #704 measured Telegram API line for /status (empty before start)."""
         watch = self.__dict__.get("_api_watch")
-        return watch.status_line(now=now) if watch is not None else "api 1h: no calls yet"
+        return watch.status_line(now=now) if watch is not None else "api: no calls yet"
 
     def _install_api_watch(self) -> Any:
         """Register the #704 request middleware on this bot, once per session/alias."""
