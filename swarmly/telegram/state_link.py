@@ -536,12 +536,13 @@ class StateLink:
         """The coordinator's reply in a topic: record its LINK/ASSIGN/PHASE lines (the lease
         holder only -- it alone writes topic records). The peers it names (``named``: their
         Telegram handles) are linked too: the coordinator's mention is how an agent joins a
-        topic."""
-        from swarmly.state.links import parse_lines
-        lines = parse_lines(text) if text else []
+        topic. Refused lines are reported back, never dropped quietly (#719)."""
+        from swarmly.state.links import parse_lines_with_refusals
+        lines, refused = parse_lines_with_refusals(text) if text else ([], [])
         handles = list(named or [])
         self._record_in_topic(chat_id, thread_id, lines, handles,
-                              K.norm(self.channel.config.identity.alias))
+                              K.norm(self.channel.config.identity.alias),
+                              refused=refused)
 
     def note_admin_mentions(self, chat_id: int, thread_id: Optional[int],
                             named: list, author_id: Optional[int]) -> None:
@@ -585,9 +586,12 @@ class StateLink:
         return out
 
     def _record_in_topic(self, chat_id: int, thread_id: Optional[int], lines: list,
-                         handles: list, by: str) -> None:
+                         handles: list, by: str,
+                         refused: Optional[List[Tuple[str, str]]] = None) -> None:
         store = self.store
-        if store is None or not store.ready or thread_id is None or not (lines or handles):
+        malformed = list(refused or [])
+        if store is None or not store.ready or thread_id is None \
+                or not (lines or handles or malformed):
             return
         if int(chat_id) != int(self.channel.config.identity.home_channel_id or 0):
             return
@@ -604,12 +608,13 @@ class StateLink:
                 if alias and K.norm(alias) not in have and self._bare(handle) not in have \
                         and alias not in agents:
                     agents.append(alias)
-            if not agents and not lines:
+            if not agents and not lines and not malformed:
                 return                                 # all linked already: no write
         name = self.channel.topics.name(chat_id, thread_id) or ""
 
         async def record() -> None:
             done_items: List[str] = []
+            refusals: List[Tuple[str, str]] = list(malformed)
             try:
                 async with self.topic_lock:
                     ops = self._ops(thread_id)
@@ -617,6 +622,7 @@ class StateLink:
                     topic = ops.topic(thread_id, name)
                     start = len(topic.history)
                     done = ops.apply(topic, lines, by)
+                    refusals += self._line_refusals(lines, done)
                     done += [ops.link_agent(topic, alias, by) for alias in agents]
                     saved = await ops.save(thread_id, topic)
                     if saved:
@@ -626,11 +632,70 @@ class StateLink:
             except Exception:                          # noqa: BLE001 - shadow: never fatal
                 logger.warning("registry: the reply's lines were not recorded", exc_info=True)
                 return
+            await self._report_refusals(chat_id, thread_id, refusals)
             self._settle_owed_items(done_items)
         task = asyncio.get_running_loop().create_task(record())
         self._tasks = getattr(self, "_tasks", set())
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    #: One refusal report per topic and refused line(s) in this many clock seconds: a sender
+    #: that repeats the same bad line is logged every time but not woken in a loop (#719).
+    REFUSAL_REPEAT_SECONDS = 600.0
+
+    @staticmethod
+    def _line_refusals(lines: list, done: list) -> List[Tuple[str, str]]:
+        """The ``(line, reason)`` pairs for the lines ``RegistryOps.apply`` refused."""
+        from swarmly.state.links import describe_line
+        out: List[Tuple[str, str]] = []
+        for line, said in zip(lines, done):
+            if isinstance(said, str) and said.startswith("refused:"):
+                out.append((describe_line(line), said[len("refused:"):].strip()))
+        return out
+
+    async def _report_refusals(self, chat_id: int, thread_id: Optional[int],
+                               refusals: List[Tuple[str, str]]) -> None:
+        """Log every refused control line and report it back visibly (#719).
+
+        The notice goes into the topic (visible to the admin and peers) and, once per repeat
+        window, into the sender's own token space as a transport notice so the bot that
+        emitted the line re-plans instead of assuming it was recorded. A channel double with
+        neither hook still gets the log lines; reporting never fails the record."""
+        if not refusals:
+            return
+        for line, reason in refusals:
+            logger.warning("registry: refused control line in topic %s: %s — %s",
+                           thread_id, line, reason)
+        key = (int(chat_id), thread_id, tuple(refusals))
+        told = self.__dict__.setdefault("_refusal_told", {})
+        now = float(self.clock())
+        if key in told and now - told[key] < self.REFUSAL_REPEAT_SECONDS:
+            return
+        told[key] = now
+        notice = "\n".join(f"⚠️ Registry refused: {line} — {reason}"
+                           for line, reason in refusals)
+        send = getattr(self.channel, "send", None)
+        if callable(send):
+            try:
+                await send(notice, chat_id=chat_id, thread_id=thread_id, silent=True,
+                           notice=True, allow_when_frozen=True)
+            except Exception:                          # noqa: BLE001 - shadow: never fatal
+                logger.warning("registry: could not post the refusal notice", exc_info=True)
+        own = getattr(self.channel, "_run_own_task", None)
+        if callable(own):
+            topics = getattr(self.channel, "topics", None)
+            name = (topics.name(chat_id, thread_id)
+                    if callable(getattr(topics, "name", None)) else None)
+            brief = ("[Transport notice] The transport refused your registry control line(s) "
+                     "in this topic: " + "; ".join(f"{line} — {reason}"
+                                                   for line, reason in refusals)
+                     + ". Those lines changed nothing; write them corrected in your next "
+                     "reply (for example `LINK:` a ref before `ASSIGN:`/`PHASE:` on it).")
+            try:
+                own(brief, chat_id, thread_id, name)
+            except Exception:                          # noqa: BLE001 - shadow: never fatal
+                logger.warning("registry: could not wake the sender about the refusal",
+                               exc_info=True)
 
     @staticmethod
     def _done_items(topic: Any, start: int) -> List[str]:
@@ -832,12 +897,14 @@ class StateLink:
 
         async def record() -> None:
             from swarmly.state.records import now_iso
+            refusals: List[Tuple[str, str]] = []
             try:
                 async with self.topic_lock:
                     ops = self._ops(thread_id)
                     await store.refresh()
                     topic = ops.topic(thread_id, name)
                     done = ops.apply(topic, lines, by)
+                    refusals = self._line_refusals(lines, done)
                     stamp = now_iso(self.clock)
                     for ref in refs:
                         link = ops.find(topic, ref)
@@ -849,6 +916,8 @@ class StateLink:
                     logger.info("registry: /topic in %s: %s", thread_id, "; ".join(done))
             except Exception:                          # noqa: BLE001 - shadow: never fatal
                 logger.warning("registry: /topic was not recorded", exc_info=True)
+                return
+            await self._report_refusals(chat_id, thread_id, refusals)
         self._spawn(record())
 
     def _spawn(self, work: Any) -> None:
@@ -1033,15 +1102,19 @@ class StateLink:
         topic = ops.topic(event.thread_id,
                           self.channel.topics.name(event.chat_id, event.thread_id) or "")
         by = f"admin:{event.author_id}" if event.author_id is not None else "admin"
-        from swarmly.state.links import PhaseLine, parse_lines
+        from swarmly.state.links import PhaseLine, parse_lines_with_refusals
+        from swarmly.state.records import RecordError
         start = len(topic.history)
         try:
             if command == "link" and args:
                 if args[0].startswith("@"):
                     said = ops.link_agent(topic, args[0].lstrip("@"), by)
                 else:
-                    said = "; ".join(ops.apply(topic, parse_lines("LINK: " + " ".join(args)),
-                                               by)) or "nothing to link"
+                    lines, refused = parse_lines_with_refusals("LINK: " + " ".join(args))
+                    if refused:
+                        return "Not changed: " + "; ".join(f"{line} — {reason}"
+                                                           for line, reason in refused)
+                    said = "; ".join(ops.apply(topic, lines, by)) or "nothing to link"
             elif command == "unlink" and args:
                 said = ops.unlink_agent(topic, args[0].lstrip("@"), by)
             elif command == "phase" and len(args) == 2:
@@ -1053,7 +1126,11 @@ class StateLink:
             return f"Not changed: {exc}"
         if said.startswith("refused"):
             return f"Not changed: {said}"
-        if await ops.save(event.thread_id, topic):
+        try:
+            saved = await ops.save(event.thread_id, topic)
+        except (RecordError, ValueError) as exc:
+            return f"Not changed: {exc}"
+        if saved:
             self._settle_owed_items(self._done_items(topic, start))
             return f"Recorded: {said}"
         return "The store did not take the change; try again in a moment."

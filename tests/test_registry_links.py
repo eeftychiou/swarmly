@@ -61,6 +61,40 @@ class ProseIsNotALineTests(unittest.TestCase):
         self.assertEqual(parse_lines("Example:\n```\nLINK: #99\nPHASE: #99 qa\n```\nLINK: #5"),
                          [LinkLine("#5")])
 
+    def test_malformed_and_unknown_control_lines_are_reported(self):
+        from swarmly.state import links as links_mod
+        parser = getattr(links_mod, "parse_lines_with_refusals", None)
+        self.assertIsNotNone(parser, "swarmly.state.links lacks parse_lines_with_refusals")
+        text = ("Plan for the round.\nLINK: #256 as work — slice\n"
+                "ASSIGN: @DeepSeek #256 as developer\nPHASE: L1 dreaming\n"
+                "LINK: #9 as nonsense\nASSIGN: @DeepSeek #256\nPHASE: L1\nLINK:\n"
+                "PHASE: L1 qa")
+        lines, refused = parser(text)
+        self.assertEqual(lines, [
+            LinkLine("#256", "work", "slice"),
+            AssignLine("DeepSeek", "#256", "developer"),
+            PhaseLine("L1", "qa"),
+        ])
+        self.assertEqual([line for line, _ in refused], [
+            "PHASE: L1 dreaming", "LINK: #9 as nonsense", "ASSIGN: @DeepSeek #256",
+            "PHASE: L1", "LINK:",
+        ])
+        reasons = dict(refused)
+        self.assertIn("unknown phase 'dreaming'", reasons["PHASE: L1 dreaming"])
+        self.assertIn("unknown link role 'nonsense'", reasons["LINK: #9 as nonsense"])
+        self.assertIn("malformed ASSIGN", reasons["ASSIGN: @DeepSeek #256"])
+        self.assertIn("malformed PHASE", reasons["PHASE: L1"])
+        self.assertIn("malformed LINK", reasons["LINK:"])
+
+    def test_control_lines_in_a_code_block_are_not_reported(self):
+        from swarmly.state import links as links_mod
+        parser = getattr(links_mod, "parse_lines_with_refusals", None)
+        self.assertIsNotNone(parser, "swarmly.state.links lacks parse_lines_with_refusals")
+        lines, refused = parser(
+            "Example:\n```\nPHASE: L1 dreaming\nLINK:\nASSIGN: @x #1\n```\nLINK: #5")
+        self.assertEqual(lines, [LinkLine("#5")])
+        self.assertEqual(refused, [])
+
 
 class RegistryOpsTests(unittest.TestCase):
     def setUp(self):
@@ -122,6 +156,14 @@ class RegistryOpsTests(unittest.TestCase):
         done = self.ops.apply(topic, [AssignLine("DeepSeek", "L1", "coordinator")], "claudebot")
         self.assertTrue(done[0].startswith("refused"))
 
+    def test_an_unknown_phase_is_refused_without_changing_the_link(self):
+        topic = self.ops.topic(7)
+        self.ops.apply(topic, parse_lines("LINK: #5"), "claudebot")
+        done = self.ops.apply(topic, [PhaseLine("L1", "dreaming")], "claudebot")
+        self.assertTrue(done[0].startswith("refused"), done)
+        self.assertIn("unknown phase", done[0])
+        self.assertEqual(topic.link("L1").phase, "development")
+
     def test_unlink_keeps_the_coordinator(self):
         topic = self.ops.topic(7)
         self.ops.link_agent(topic, "DeepSeek", "admin")
@@ -167,6 +209,256 @@ class LinkFlowTests(unittest.TestCase):
         link = self.link(holder=False)
         link.note_reply(-100, 55, "LINK: #12")
         self.assertFalse(getattr(link, "_tasks", None))
+
+    @staticmethod
+    def _record(link):
+        link.channel.sent = []
+        link.channel.briefs = []
+
+        async def send(text, **kwargs):
+            link.channel.sent.append((text, kwargs))
+
+        link.channel.send = send
+        link.channel._run_own_task = (
+            lambda text, chat, thread, name: link.channel.briefs.append(text))
+
+    def test_refused_coordinator_lines_are_logged_and_reported_back(self):
+        link = self.link()
+        self._record(link)
+
+        async def go():
+            link.note_reply(-100, 55,
+                            "ASSIGN: @DeepSeek #700 as developer\nPHASE: #699 done\n"
+                            "PHASE: #699 dreaming\nLINK: #9 as nonsense\n"
+                            "ASSIGN: @DeepSeek #699")
+            await asyncio.gather(*list(link._tasks))
+
+        with self.assertLogs("swarmly.telegram", level="WARNING") as captured:
+            asyncio.run(go())
+        logs = "\n".join(record.getMessage() for record in captured.records)
+        for line in ("ASSIGN: @DeepSeek #700 as developer", "PHASE: #699 done",
+                     "PHASE: #699 dreaming", "LINK: #9 as nonsense",
+                     "ASSIGN: @DeepSeek #699"):
+            self.assertIn(line, logs)
+        self.assertIn("#700 is not linked to this topic (LINK: it first)", logs)
+        self.assertIn("#699 is not linked to this topic (LINK: it first)", logs)
+        self.assertIn("unknown phase 'dreaming'", logs)
+        self.assertIn("unknown link role 'nonsense'", logs)
+        self.assertIn("malformed ASSIGN", logs)
+
+        self.assertEqual(len(link.channel.sent), 1, link.channel.sent)
+        notice, kwargs = link.channel.sent[0]
+        self.assertIn("Registry refused", notice)
+        for line in ("ASSIGN: @DeepSeek #700 as developer", "#700 is not linked to this topic",
+                     "PHASE: #699 done", "PHASE: #699 dreaming", "LINK: #9 as nonsense"):
+            self.assertIn(line, notice)
+        self.assertEqual((kwargs.get("chat_id"), kwargs.get("thread_id")), (-100, 55))
+        self.assertTrue(kwargs.get("notice"))
+        self.assertTrue(kwargs.get("silent"))
+        self.assertEqual(len(link.channel.briefs), 1)
+        brief = link.channel.briefs[0]
+        self.assertIn("[Transport notice]", brief)
+        self.assertIn("#700 is not linked to this topic", brief)
+        self.assertIn("PHASE: #699 dreaming", brief)
+        self.assertIn("changed nothing", brief)
+        data = link.store.read("topic/55") or {}
+        self.assertEqual(data.get("links", []), [])
+
+    def test_a_repeated_refusal_is_logged_every_time_but_reported_once(self):
+        link = self.link()
+        self._record(link)
+
+        async def go():
+            for _ in range(2):
+                link.note_reply(-100, 55, "PHASE: #700 done")
+                await asyncio.gather(*list(link._tasks))
+
+        with self.assertLogs("swarmly.telegram", level="WARNING") as captured:
+            asyncio.run(go())
+        refused_logs = [r.getMessage() for r in captured.records
+                        if "refused control line" in r.getMessage()]
+        self.assertEqual(len(refused_logs), 2, refused_logs)
+        self.assertEqual(len(link.channel.sent), 1)
+        self.assertEqual(len(link.channel.briefs), 1)
+        link.clock.t += link.REFUSAL_REPEAT_SECONDS
+
+        async def again():
+            link.note_reply(-100, 55, "PHASE: #700 done")
+            await asyncio.gather(*list(link._tasks))
+
+        with self.assertLogs("swarmly.telegram", level="WARNING"):
+            asyncio.run(again())
+        self.assertEqual(len(link.channel.sent), 2)
+        self.assertEqual(len(link.channel.briefs), 2)
+
+    def test_a_failed_notice_send_still_wakes_the_sender(self):
+        link = self.link()
+        briefs = []
+        link.channel.briefs = briefs
+
+        async def fail(*args, **kwargs):
+            raise RuntimeError("telegram down")
+
+        link.channel.send = fail
+        link.channel._run_own_task = (
+            lambda text, chat, thread, name: briefs.append(text))
+
+        async def go():
+            link.note_reply(-100, 55, "ASSIGN: @DeepSeek #700 as developer")
+            await asyncio.gather(*list(link._tasks))
+
+        with self.assertLogs("swarmly.telegram", level="WARNING") as captured:
+            asyncio.run(go())
+        logs = "\n".join(record.getMessage() for record in captured.records)
+        self.assertIn("refused control line", logs)
+        self.assertIn("could not post the refusal notice", logs)
+        self.assertEqual(len(briefs), 1)
+        self.assertIn("#700 is not linked to this topic", briefs[0])
+
+    def test_a_failed_sender_wake_is_logged_and_the_notice_still_goes_out(self):
+        link = self.link()
+        self._record(link)
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("no loop")
+
+        link.channel._run_own_task = boom
+
+        async def go():
+            link.note_reply(-100, 55, "ASSIGN: @DeepSeek #700 as developer")
+            await asyncio.gather(*list(link._tasks))
+
+        with self.assertLogs("swarmly.telegram", level="WARNING") as captured:
+            asyncio.run(go())
+        logs = "\n".join(record.getMessage() for record in captured.records)
+        self.assertIn("could not wake the sender", logs)
+        self.assertEqual(len(link.channel.sent), 1)
+
+    def test_a_channel_without_notice_hooks_still_logs_the_refusal(self):
+        link = self.link(holder=True)
+        self.assertFalse(hasattr(link.channel, "send"))
+        self.assertFalse(hasattr(link.channel, "_run_own_task"))
+
+        async def go():
+            link.note_reply(-100, 55, "PHASE: #700 done")
+            await asyncio.gather(*list(link._tasks))
+
+        with self.assertLogs("swarmly.telegram", level="WARNING") as captured:
+            asyncio.run(go())
+        self.assertTrue(any("PHASE: #700 done" in record.getMessage()
+                            and "#700 is not linked" in record.getMessage()
+                            for record in captured.records), captured.output)
+
+    def test_accepted_lines_are_recorded_without_a_refusal_notice(self):
+        link = self.link()
+        self._record(link)
+
+        async def go():
+            link.note_reply(-100, 55,
+                            "LINK: #12\nASSIGN: @DeepSeek #12 as developer\n"
+                            "PHASE: #12 research")
+            await asyncio.gather(*list(link._tasks))
+
+        asyncio.run(go())
+        self.assertEqual(link.channel.sent, [])
+        self.assertEqual(link.channel.briefs, [])
+        topic = Topic.from_dict(link.store.read("topic/55"))
+        self.assertEqual((topic.link("L1").title, topic.link("L1").phase), ("#12", "research"))
+        self.assertEqual([(a.agent, a.role) for a in topic.link("L1").assignees],
+                         [("DeepSeek", "developer")])
+
+    def test_a_reply_with_only_a_malformed_line_is_still_reported(self):
+        link = self.link()
+        self._record(link)
+
+        async def go():
+            link.note_reply(-100, 55, "PHASE: #700 dreaming")
+            await asyncio.gather(*list(link._tasks))
+
+        with self.assertLogs("swarmly.telegram", level="WARNING") as captured:
+            asyncio.run(go())
+        logs = "\n".join(record.getMessage() for record in captured.records)
+        self.assertIn("PHASE: #700 dreaming", logs)
+        self.assertIn("unknown phase 'dreaming'", logs)
+        self.assertEqual(len(link.channel.sent), 1)
+        self.assertIn("PHASE: #700 dreaming", link.channel.sent[0][0])
+        self.assertEqual(len(link.channel.briefs), 1)
+        self.assertIn("unknown phase 'dreaming'", link.channel.briefs[0])
+
+    def test_a_malformed_line_is_reported_when_every_named_peer_is_linked(self):
+        link = self.link()
+        self._record(link)
+        link.channel.config.peer_alias_for = (
+            lambda handle, uid=None: "DeepSeek" if handle == "deepseekbot" else None)
+
+        async def go():
+            link.note_reply(-100, 55, "LINK: #12\n@DeepSeek take it", ["deepseekbot"])
+            await asyncio.gather(*list(link._tasks))
+
+        asyncio.run(go())
+        self.assertEqual(link.channel.sent, [])
+        self.assertEqual(link.channel.briefs, [])
+        topic = Topic.from_dict(link.store.read("topic/55"))
+        self.assertIn("DeepSeek", topic.agents)
+
+        async def again():
+            link.note_reply(-100, 55, "PHASE: #12 dreaming\n@DeepSeek again", ["deepseekbot"])
+            await asyncio.gather(*list(link._tasks))
+
+        with self.assertLogs("swarmly.telegram", level="WARNING") as captured:
+            asyncio.run(again())
+        self.assertIn("PHASE: #12 dreaming",
+                      "\n".join(record.getMessage() for record in captured.records))
+        self.assertEqual(len(link.channel.sent), 1)
+        self.assertEqual(len(link.channel.briefs), 1)
+
+    def test_a_refused_pin_is_logged_and_reported(self):
+        link = self.link()
+        link.channel.config.projects = {}
+        self._record(link)
+
+        async def go():
+            link.note_pin(-100, 55, ["#12"], 1)
+            await asyncio.gather(*list(link._tasks))
+
+        with self.assertLogs("swarmly.telegram", level="WARNING") as captured:
+            asyncio.run(go())
+        logs = "\n".join(record.getMessage() for record in captured.records)
+        self.assertIn("LINK: #12", logs)
+        self.assertIn("names no repository", logs)
+        self.assertEqual(len(link.channel.sent), 1)
+        self.assertIn("names no repository", link.channel.sent[0][0])
+        self.assertEqual(len(link.channel.briefs), 1)
+
+    def test_a_wrong_phase_command_is_refused_and_reported(self):
+        link = self.link()
+
+        def command(text):
+            return asyncio.run(link.registry_command(SimpleNamespace(
+                text=text, author_id=1, author_is_bot=False, chat_id=-100,
+                thread_id=55)))
+
+        self.assertIn("Recorded", command("/link #12 as work"))
+        reply = command("/phase L1 dreaming")
+        self.assertIn("Not changed", reply)
+        self.assertIn("unknown phase", reply)
+        reply = command("/link #12 as nonsense")
+        self.assertIn("Not changed", reply)
+        self.assertIn("unknown link role", reply)
+        topic = Topic.from_dict(link.store.read("topic/55"))
+        self.assertEqual(topic.link("L1").phase, "development")
+
+    def test_a_store_refusal_on_a_command_is_reported_to_the_admin(self):
+        from unittest import mock
+        from swarmly.state.records import RecordError
+        from swarmly.telegram.registry_ops import RegistryOps
+        link = self.link()
+        with mock.patch.object(RegistryOps, "save", side_effect=RecordError("bad record")):
+            reply = asyncio.run(link.registry_command(SimpleNamespace(
+                text="/link #12 as work", author_id=1, author_is_bot=False,
+                chat_id=-100, thread_id=55)))
+        self.assertIn("Not changed", reply)
+        self.assertIn("bad record", reply)
 
     def test_a_beat_and_a_recorded_line_do_not_lose_each_others_change(self):
         """Review: both rebuilt topic/<id> from one read; the later write dropped the link."""
