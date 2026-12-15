@@ -106,6 +106,12 @@ class TurnContextTests(unittest.TestCase):
         row = self.turn(channel)
         self.assertEqual((row.project, row.role), ("app", "coordinator"))
 
+    def test_a_readable_role_records_the_loaded_name_not_the_configured_casing(self):
+        channel, _ = self.channel(members={}, role="Reviewer")
+        self.assertEqual(channel._role_name(), "reviewer")
+        row = self.turn(channel)
+        self.assertEqual((row.project, row.role), ("app", "reviewer"))
+
     def test_an_unreadable_role_file_records_the_configured_role_name(self):
         channel, _ = self.channel(members={}, role="ghost-role")
         self.assertEqual(channel._role_name(), "ghost-role (unreadable)")
