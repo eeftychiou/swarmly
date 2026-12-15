@@ -241,8 +241,13 @@ class TestTypingAndStop(unittest.TestCase):
         run(channel.handle_event(human("/resume@HermesBot", message_id=5)))
         self.assertFalse(channel._frozen)
         adapter.release.set()
+        # #726: messages sent while paused are queued and delivered on resume, in order
+        self.assertEqual(adapter.calls, 3, "both paused messages delivered on resume")
+        texts = [sent["text"] for sent in channel.bot.sent]
+        self.assertTrue(any("new work" in text for text in texts), texts)
+        self.assertTrue(any("still there?" in text for text in texts), texts)
         run(channel.handle_event(human("@HermesBot go on", message_id=6)))
-        self.assertEqual(adapter.calls, 2)
+        self.assertEqual(adapter.calls, 4)
 
     def test_a_bare_pause_holds_every_bot_and_only_the_coordinator_says_so(self):
         """One answer per command (the admin, 25 Oct): every bot applies a bare /pause, and
