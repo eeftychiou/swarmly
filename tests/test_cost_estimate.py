@@ -212,9 +212,17 @@ class CostChannelTests(unittest.TestCase):
         })
         channel = self.channel(alias="Claudebot", adapter_type="claude",
                                model="claude-sonnet-4-5", store=store)
-        row = self.row(channel, {
+        # Feed the meta ClaudeThreadAdapter._turn_cost really leaves on a reply: this turn's
+        # share in cost_usd, the session total in session_cost_usd, and no reported cost_kind.
+        from swarmly.telegram.adapters.claude import ClaudeThreadAdapter
+        reply = AdapterReply(text="ok", meta={
             "model": "claude-sonnet-4-5", "tokens_fresh_in": 1_000_000,
-            "tokens_out": 100_000, "total_cost_usd": 0.9, "cost_kind": "spend"})
+            "tokens_out": 100_000, "total_cost_usd": 0.9})
+        ClaudeThreadAdapter("Claudebot")._turn_cost("s-1", reply, created=True)
+        self.assertEqual(reply.meta["cost_usd"], 0.9)
+        self.assertEqual(reply.meta["session_cost_usd"], 0.9)
+        self.assertNotIn("cost_kind", reply.meta)
+        row = self.row(channel, reply.meta)
         self.assertEqual(row.cost_kind, "api_equivalent")
         self.assertEqual(row.account, "claude-max")
         self.assertAlmostEqual(row.cost_usd, 0.9, places=9)
