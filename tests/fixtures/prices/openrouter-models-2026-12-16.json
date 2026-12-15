@@ -1,0 +1,60 @@
+{
+  "source": "https://openrouter.ai/api/v1/models",
+  "fetched": "2026-12-16",
+  "note": "recorded excerpt in OpenRouter's public models API shape; prices are USD per token strings; includes the -1 variable-pricing sentinel and a :batch variant; no live fetch",
+  "payload": {
+    "data": [
+      {
+        "id": "deepseek/deepseek-flash",
+        "name": "DeepSeek: DeepSeek Flash",
+        "pricing": {
+          "prompt": "0.0000003",
+          "completion": "0.0000012",
+          "input_cache_read": "0.000000006"
+        }
+      },
+      {
+        "id": "deepseek/deepseek-v4-pro",
+        "name": "DeepSeek: DeepSeek V4 Pro",
+        "pricing": {
+          "prompt": "0.0000014",
+          "completion": "0.000004",
+          "input_cache_read": "0.000000046"
+        }
+      },
+      {
+        "id": "deepseek/deepseek-v4-flash-0614",
+        "name": "DeepSeek: DeepSeek V4 Flash 0614",
+        "pricing": {
+          "prompt": "0.0000003",
+          "completion": "0.0000012",
+          "input_cache_read": "0.000000006"
+        }
+      },
+      {
+        "id": "openai/gpt-5",
+        "name": "OpenAI: GPT-5",
+        "pricing": {
+          "prompt": "0.00000125",
+          "completion": "0.00001"
+        }
+      },
+      {
+        "id": "openrouter/auto",
+        "name": "Auto Router",
+        "pricing": {
+          "prompt": "-1",
+          "completion": "-1"
+        }
+      },
+      {
+        "id": "deepseek/deepseek-v4-flash-0731:batch",
+        "name": "DeepSeek: Flash (batch)",
+        "pricing": {
+          "prompt": "0.00000015",
+          "completion": "0.0000006"
+        }
+      }
+    ]
+  }
+}
