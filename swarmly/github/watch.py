@@ -613,11 +613,10 @@ class GitHubWatcher:
         (:func:`tracking_item_refs`) the round-end refusal uses. The parent close passes the
         narrow one (:func:`listed_item_refs`), because closing acts on what a body *states*.
 
-        One ``gh api`` call per item answers for an issue *or* a pull request at once, so the
-        parent check costs one call per slice rather than the two a ``pr view`` that falls
-        back to ``issue view`` costs — it runs once per poll for every open parent (#227).
-        ``closed`` is the one ambiguous word (a closed issue is done, a closed pull request
-        never landed), and only that word pays for a second call to learn which it is.
+        One ``gh api`` call per item answers for an issue *or* a pull request at once, the
+        same call saying which it is (``ref_kind_state``): a closed issue is done and a closed
+        pull request never landed, with no second ``pr view`` that fails with GraphQL
+        "Could not resolve to a PullRequest" on every issue number (#227, #721).
         """
         states: List[Tuple[int, Optional[str]]] = []
         if refs is None:
@@ -625,12 +624,13 @@ class GitHubWatcher:
                                       int(getattr(issue, "number", 0) or 0))
         for number in refs:
             try:
-                state = str(self.client.ref_state(repo, number) or "")
-                if state.lower() == "closed":
-                    is_pr = self.client.pr_view(repo, number) is not None
-                    states.append((number, item_blocker("CLOSED", is_pr=is_pr)))
+                answer = self.client.ref_kind_state(repo, number)
+                if answer is None:
+                    states.append((number, "unchecked"))
                     continue
-                states.append((number, item_blocker(state.upper())))
+                state, is_pr = answer
+                states.append((number, item_blocker(str(state or "").upper(),
+                                                    is_pr=bool(is_pr))))
             except GitHubError as exc:
                 logger.warning("could not read item #%s of %s: %s", number, repo, exc)
                 states.append((number, "unchecked"))
@@ -1439,8 +1439,39 @@ class GitHubWatcher:
                 dropped.add(key)
                 changed = True
                 continue
+            repo, number = str(watch["repo"]), int(watch["number"])
+            if watch.get("pr") is not True:
+                # A watch registered from a bare #N may name an issue; resolve the kind first
+                # so an issue number is dropped quietly instead of becoming a GraphQL
+                # "Could not resolve to a PullRequest" warning on every poll (#721).
+                classify = getattr(self.client, "ref_kind_state", None)
+                if callable(classify):
+                    try:
+                        kind = classify(repo, number)
+                    except Exception as exc:             # a poll must never die on one watch
+                        outcome.errors.append(f"CI watch {key}: {exc}")
+                        logger.warning("CI watch %s could not be classified: %s", key, exc)
+                        continue
+                    if kind is None:
+                        logger.info("stopped watching %s for CI: GitHub could not say whether "
+                                    "it is a pull request", key)
+                        self.ci_state.drop(key)
+                        dropped.add(key)
+                        changed = True
+                        continue
+                    if isinstance(kind, tuple) and len(kind) == 2:
+                        _state, is_pr = kind
+                        if not is_pr:
+                            logger.debug("stopped watching %s for CI: #%s is an issue, not a "
+                                         "pull request", key, number)
+                            self.ci_state.drop(key)
+                            dropped.add(key)
+                            changed = True
+                            continue
+                        watch["pr"] = True
+                        changed = True
             try:
-                checks = self.client.pr_checks(str(watch["repo"]), int(watch["number"]))
+                checks = self.client.pr_checks(repo, number)
             except Exception as exc:                     # a poll must never die on one PR
                 outcome.errors.append(f"CI watch {key}: {exc}")
                 logger.warning("CI watch %s could not be polled: %s", key, exc)

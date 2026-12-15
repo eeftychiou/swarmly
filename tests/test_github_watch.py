@@ -935,10 +935,30 @@ class TestARoundEndsOnlyWhenEveryItemIsDone(unittest.IsolatedAsyncioTestCase):
             word = str(state).strip().lower()
             return "merged" if kind == "pr" and word == "merged" else word
 
+        def ref_kind_state(repo, number):
+            kind, state = items.get(int(number), ("issue", "CLOSED"))
+            word = str(state).strip().lower()
+            return (("merged" if kind == "pr" and word == "merged" else word),
+                    kind == "pr")
+
         client.issue_view.side_effect = issue_view
         client.pr_view.side_effect = pr_view
         client.ref_state.side_effect = ref_state
+        client.ref_kind_state.side_effect = ref_kind_state
         return client
+
+    async def test_a_closed_issue_item_is_resolved_without_pr_view(self):
+        """#721: a closed issue is done by the one issue/PR kind call; never a pr_view that
+        fails with GraphQL 'Could not resolve to a PullRequest' on every poll."""
+        items = {65: ("issue", "CLOSED"), 68: ("issue", "CLOSED"), 71: ("pr", "MERGED")}
+        with TemporaryDirectory() as tmp:
+            client = self.client("OPEN", "CLOSED", "CLOSED", items=items)
+            ch = self.channel()
+            for _ in range(3):
+                await self.watcher(tmp, client, ch).poll_once()
+        client.pr_view.assert_not_called()
+        self.assertTrue(any("post the round report now" in m.text
+                            for m in ch._adapter_for.return_value.received))
 
     async def test_a_close_with_an_open_item_gets_no_report_and_names_the_item(self):
         items = {65: ("issue", "CLOSED"), 68: ("issue", "OPEN"), 71: ("pr", "MERGED")}
@@ -1001,6 +1021,8 @@ class TestARoundEndsOnlyWhenEveryItemIsDone(unittest.IsolatedAsyncioTestCase):
         client.pr_view.return_value = None
         client.ref_state.side_effect = None
         client.ref_state.return_value = None          # gh could not answer for the item
+        client.ref_kind_state.side_effect = None
+        client.ref_kind_state.return_value = None
         with TemporaryDirectory() as tmp:
             ch = self.channel()
             await self.watcher(tmp, client, ch).poll_once()
@@ -1025,6 +1047,10 @@ class TestARoundEndsOnlyWhenEveryItemIsDone(unittest.IsolatedAsyncioTestCase):
                 client.ref_state.side_effect = (
                     lambda repo, number, items=items:
                     items.get(int(number), ("issue", "CLOSED"))[1].lower())
+                client.ref_kind_state.side_effect = (
+                    lambda repo, number, items=items:
+                    (items.get(int(number), ("issue", "CLOSED"))[1].lower(),
+                     items.get(int(number), ("issue", "CLOSED"))[0] == "pr"))
                 await self.watcher(tmp, client, ch).poll_once()
         sent = ch._adapter_for.return_value.received
         self.assertEqual(len(sent), 2)
@@ -1069,7 +1095,14 @@ class TestAParentClosesWithItsLastSlice(unittest.IsolatedAsyncioTestCase):
             word = str(state).strip().lower()
             return "merged" if kind == "pr" and word == "merged" else word
 
+        def ref_kind_state(repo, number):
+            kind, state = items.get(int(number), ("issue", "CLOSED"))
+            word = str(state).strip().lower()
+            return (("merged" if kind == "pr" and word == "merged" else word),
+                    kind == "pr")
+
         client.ref_state.side_effect = ref_state
+        client.ref_kind_state.side_effect = ref_kind_state
         client.pr_view.side_effect = lambda repo, number: (
             PR(number=int(number), title="", body="", author="claude",
                state=items[int(number)][1])
@@ -1078,6 +1111,29 @@ class TestAParentClosesWithItsLastSlice(unittest.IsolatedAsyncioTestCase):
             number=int(number), title="", body="", author="claude",
             state=items.get(int(number), ("issue", "CLOSED"))[1])
         return client
+
+    async def test_an_item_read_error_counts_as_unchecked(self):
+        with TemporaryDirectory() as tmp:
+            client = self.client(["OPEN", "CLOSED"], {})
+            client.ref_kind_state.side_effect = GitHubError("HTTP 500")
+            ch = self.channel()
+            with self.assertLogs("swarmly.github.watch", level="WARNING") as captured:
+                await self.watcher(tmp, client, ch).poll_once()
+                await self.watcher(tmp, client, ch).poll_once()
+        self.assertIn("#65 unchecked", ch._adapter_for.return_value.received[0].text)
+        self.assertTrue(any("could not read item #65" in r.getMessage()
+                            for r in captured.records), captured.output)
+
+    async def test_checking_a_closed_slice_does_not_call_pr_view(self):
+        """#721: the parent check asks the one issue/PR kind call per slice, not pr_view on
+        closed issue numbers."""
+        items = {65: ("issue", "CLOSED"), 68: ("pr", "MERGED")}
+        with TemporaryDirectory() as tmp:
+            client = self.client(["OPEN"], items)
+            ch = self.channel()
+            await self.watcher(tmp, client, ch).poll_once()
+        client.close_issue.assert_called_once()
+        client.pr_view.assert_not_called()
 
     async def test_a_parent_whose_slices_all_merged_closes_itself(self):
         items = {65: ("pr", "MERGED"), 68: ("issue", "CLOSED")}
@@ -1126,6 +1182,8 @@ class TestAParentClosesWithItsLastSlice(unittest.IsolatedAsyncioTestCase):
             client = self.client(["OPEN"], {})
             client.ref_state.side_effect = None
             client.ref_state.return_value = None        # no answer is not "landed"
+            client.ref_kind_state.side_effect = None
+            client.ref_kind_state.return_value = None
             ch = self.channel()
             await self.watcher(tmp, client, ch).poll_once()
         client.close_issue.assert_not_called()

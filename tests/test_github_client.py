@@ -58,6 +58,41 @@ class TestGitHubClient(unittest.TestCase):
         with patch.object(self.client, "_run", return_value=(1, "", "HTTP 404")):
             self.assertIsNone(self.client.ref_state("o/r", 63))
 
+    def test_ref_kind_state_reports_kind_and_merged(self):
+        cases = [
+            ("open\t\tissue\n", ("open", False)),
+            ("closed\t\tissue\n", ("closed", False)),
+            ("closed\t2026-10-21T20:17:48Z\tpr\n", ("merged", True)),
+            ("closed\t\tpr\n", ("closed", True)),
+            ("weird\t\tpr\n", None),
+        ]
+        for out, want in cases:
+            with patch.object(self.client, "_run", return_value=(0, out, "")) as run:
+                self.assertEqual(self.client.ref_kind_state("o/r", 63), want)
+                self.assertIn("repos/o/r/issues/63", run.call_args[0][0])
+
+    def test_pr_view_and_pr_checks_treat_an_issue_number_as_not_a_pr(self):
+        """#721: gh answers an issue number with a GraphQL 'Could not resolve to a
+        PullRequest' error; that is expected for an issue ref and must not be a warning."""
+        graphql = "GraphQL: Could not resolve to a PullRequest with the number of 670."
+        for method in (self.client.pr_view, self.client.pr_checks):
+            for message in (graphql, "no pull requests found for the branch",
+                            "not a pull request"):
+                with patch.object(self.client, "_run", return_value=(1, "", message)), \
+                        patch("swarmly.github.client.logger.warning") as warned:
+                    self.assertIsNone(method("eeftychiou/swarmly", 670))
+                warned.assert_not_called()
+
+    def test_pr_view_and_pr_checks_still_warn_on_real_failures(self):
+        for method, label in ((self.client.pr_view, "pr_view"),
+                              (self.client.pr_checks, "pr_checks")):
+            with patch.object(self.client, "_run",
+                              return_value=(1, "", "HTTP 401: Bad credentials")), \
+                    patch("swarmly.github.client.logger.warning") as warned:
+                self.assertIsNone(method("eeftychiou/swarmly", 20))
+            warned.assert_called_once()
+            self.assertIn(label, warned.call_args[0][0])
+
     def test_client_pr_view_parses_json(self):
         fake_data = {
             "number": 174,
