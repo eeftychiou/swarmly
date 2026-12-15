@@ -1,0 +1,327 @@
+"""Messages sent while the swarm is paused wait for /resume within a 24h expiry (#726).
+
+A paused bot is reachable on Telegram but takes no turns. An addressed message must not
+vanish: it is queued (durably) with its arrival time, delivered oldest-first when the pause
+is lifted, and dropped only when older than the queue's 24-hour window.
+"""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from swarmly.telegram import inbox as inbox_mod
+from tests.aio import run
+from tests.test_telegram_channel import ADMIN_ID, event, make_channel, make_config
+from tests.test_transport_enforcement import Recording
+
+NOW = 1_800_000_000.0
+QUOTA_ERROR = "Quota exceeded for this model. Please retry in 2h."
+
+
+class ChannelCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.wall = {"t": NOW}
+
+    def channel(self, recording=None, **overrides):
+        config = make_config(**overrides)
+        config.source_path = Path(self.tmp.name) / "config.yaml"
+        config.bus.repo = str(self.tmp.name)
+        rec = recording or Recording("on it")
+        channel = make_channel(config, adapter=rec)
+        channel._wall = lambda: self.wall["t"]
+        return channel, rec
+
+    def admin_says(self, channel, text, message_id=10, thread_id=None):
+        run(channel.handle_event(event(text, author_id=ADMIN_ID, username="alice",
+                                       is_bot=False, message_id=message_id,
+                                       thread_id=thread_id)))
+
+
+class PauseQueueDeliveryTests(ChannelCase):
+    def test_a_paused_message_reaches_the_adapter_after_resume(self):
+        channel, adapter = self.channel()
+        self.admin_says(channel, "/pause@HermesBot", message_id=10)
+        self.admin_says(channel, "@HermesBot left while paused", message_id=11)
+        self.assertEqual(adapter.prompts, [])
+        self.admin_says(channel, "/resume@HermesBot", message_id=12)
+        self.assertEqual(len(adapter.prompts), 1)
+        self.assertIn("left while paused", adapter.prompts[0])
+
+    def test_a_message_sent_while_paused_is_delivered_on_resume(self):
+        channel, adapter = self.channel()
+        self.admin_says(channel, "/pause@HermesBot", message_id=10)
+        self.assertTrue(channel._frozen)
+        self.admin_says(channel, "@HermesBot hello while paused", message_id=11)
+        self.assertEqual(adapter.prompts, [])              # no turn while paused
+        self.assertEqual(len(channel._paused_queue), 1)
+        notices = [sent["text"] for sent in channel._test_sender.sent]
+        self.assertTrue(any("queued" in text and "expires after 24h" in text
+                            for text in notices), notices)
+        self.admin_says(channel, "/resume@HermesBot", message_id=12)
+        self.assertFalse(channel._frozen)
+        self.assertEqual(len(channel._paused_queue), 0)
+        self.assertEqual(len(adapter.prompts), 1)
+        self.assertIn("hello while paused", adapter.prompts[0])
+        self.assertTrue(any("on it" in sent["text"] for sent in channel._test_sender.sent))
+
+    def test_bare_resume_delivers_queued_messages_for_a_non_coordinator(self):
+        channel, adapter = self.channel()
+        self.admin_says(channel, "/pause", message_id=10)
+        self.assertTrue(channel._frozen)
+        self.admin_says(channel, "@HermesBot are you there?", message_id=11)
+        self.assertEqual(len(channel._paused_queue), 1)
+        self.admin_says(channel, "/resume", message_id=12)
+        self.assertFalse(channel._frozen)
+        self.assertEqual(len(channel._paused_queue), 0)
+        self.assertEqual(len(adapter.prompts), 1)
+        self.assertIn("are you there", adapter.prompts[0])
+
+    def test_queued_messages_deliver_in_arrival_order(self):
+        channel, adapter = self.channel()
+        self.admin_says(channel, "/pause@HermesBot", message_id=10)
+        self.admin_says(channel, "@HermesBot first request", message_id=11)
+        self.admin_says(channel, "@HermesBot second request", message_id=12)
+        self.assertEqual(len(channel._paused_queue), 2)
+        self.admin_says(channel, "/resume@HermesBot", message_id=13)
+        self.assertEqual(len(adapter.prompts), 2)
+        self.assertIn("first request", adapter.prompts[0])
+        self.assertIn("second request", adapter.prompts[1])
+
+    def test_a_message_queued_while_pause_is_pending_delivers_on_resume(self):
+        channel, adapter = self.channel()
+        channel._pause_pending = True
+        self.admin_says(channel, "@HermesBot held while pausing", message_id=11)
+        self.assertEqual(adapter.prompts, [])
+        self.assertEqual(len(channel._paused_queue), 1)
+        self.admin_says(channel, "/resume@HermesBot", message_id=12)
+        self.assertFalse(channel._pause_pending)
+        self.assertEqual(len(adapter.prompts), 1)
+        self.assertIn("held while pausing", adapter.prompts[0])
+
+    def test_a_command_is_not_queued_as_a_turn_while_paused(self):
+        channel, adapter = self.channel()
+        self.admin_says(channel, "/pause@HermesBot", message_id=10)
+        self.admin_says(channel, "/stop@HermesBot", message_id=11)
+        self.assertEqual(len(channel._paused_queue), 0)
+        self.admin_says(channel, "/resume@HermesBot", message_id=12)
+        self.assertEqual(adapter.prompts, [])
+
+    def test_an_unaddressed_message_is_not_queued(self):
+        channel, adapter = self.channel()
+        self.admin_says(channel, "/pause@HermesBot", message_id=10)
+        self.admin_says(channel, "just chatting with the group", message_id=11)
+        self.assertEqual(len(channel._paused_queue), 0)
+        self.admin_says(channel, "/resume@HermesBot", message_id=12)
+        self.assertEqual(adapter.prompts, [])
+
+    def test_a_peer_bot_message_is_queued_and_delivered(self):
+        channel, adapter = self.channel()
+        self.admin_says(channel, "/pause@HermesBot", message_id=10)
+        run(channel.handle_event(event("@HermesBot please review this", username="CodexBot",
+                                       is_bot=True, message_id=11)))
+        self.assertEqual(len(channel._paused_queue), 1)
+        self.admin_says(channel, "/resume@HermesBot", message_id=12)
+        self.assertEqual(len(adapter.prompts), 1)
+        self.assertIn("please review this", adapter.prompts[0])
+
+    def test_a_queue_storage_failure_does_not_fail_the_update(self):
+        channel, adapter = self.channel()
+        self.admin_says(channel, "/pause@HermesBot", message_id=10)
+        with mock.patch.object(channel._paused_queue, "add",
+                               side_effect=RuntimeError("disk full")):
+            self.admin_says(channel, "@HermesBot could not be queued", message_id=11)
+        self.assertEqual(len(channel._paused_queue), 0)
+        self.assertEqual(adapter.prompts, [])
+        self.admin_says(channel, "/resume@HermesBot", message_id=12)
+        self.assertEqual(adapter.prompts, [])
+
+    def test_a_malformed_queued_event_is_skipped_and_the_next_is_delivered(self):
+        channel, adapter = self.channel()
+        self.admin_says(channel, "/pause@HermesBot", message_id=10)
+        self.admin_says(channel, "@HermesBot good queued message", message_id=11)
+        channel._paused_queue._entries.insert(
+            0, {"at": NOW - 1, "event": {"text": "missing ids"}})
+        self.admin_says(channel, "/resume@HermesBot", message_id=12)
+        self.assertEqual(len(channel._paused_queue), 0)
+        self.assertEqual(len(adapter.prompts), 1)
+        self.assertIn("good queued message", adapter.prompts[0])
+
+    def test_a_pause_during_delivery_keeps_the_rest_queued(self):
+        class FreezeOnFirst(Recording):
+            def __init__(self):
+                super().__init__("on it")
+                self.channel = None
+
+            async def respond(self, message):
+                reply = await super().respond(message)
+                if self.channel is not None:
+                    self.channel._set_frozen(True, "pause")
+                return reply
+
+        adapter = FreezeOnFirst()
+        channel, _ = self.channel(recording=adapter)
+        adapter.channel = channel
+        self.admin_says(channel, "/pause@HermesBot", message_id=10)
+        self.admin_says(channel, "@HermesBot first queued", message_id=11)
+        self.admin_says(channel, "@HermesBot second queued", message_id=12)
+        self.admin_says(channel, "/resume@HermesBot", message_id=13)
+        self.assertEqual(len(adapter.prompts), 1)
+        self.assertIn("first queued", adapter.prompts[0])
+        self.assertEqual(len(channel._paused_queue), 1)
+        channel._set_frozen(False, None)
+        run(channel._drain_paused_queue())
+        self.assertEqual(len(adapter.prompts), 2)
+        self.assertIn("second queued", adapter.prompts[1])
+
+    def test_draining_while_still_paused_delivers_nothing(self):
+        channel, adapter = self.channel()
+        self.admin_says(channel, "/pause@HermesBot", message_id=10)
+        self.admin_says(channel, "@HermesBot stays queued", message_id=11)
+        run(channel._drain_paused_queue())
+        self.assertEqual(adapter.prompts, [])
+        self.assertEqual(len(channel._paused_queue), 1)
+
+    def test_a_control_note_resume_delivers_the_queue(self):
+        import asyncio
+
+        async def scenario():
+            channel, adapter = self.channel()
+            await channel.handle_event(event("/pause@HermesBot", author_id=ADMIN_ID,
+                                             username="alice", is_bot=False, message_id=10))
+            await channel.handle_event(event("@HermesBot after control resume",
+                                             author_id=ADMIN_ID, username="alice",
+                                             is_bot=False, message_id=11))
+            channel._run_control_now("bot.resume")
+            for _ in range(30):
+                await asyncio.sleep(0)
+            return adapter.prompts
+
+        prompts = run(scenario())
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("after control resume", prompts[0])
+
+    def test_queued_message_survives_a_restart_while_paused(self):
+        channel, adapter = self.channel()
+        self.admin_says(channel, "/pause@HermesBot", message_id=10)
+        self.admin_says(channel, "@HermesBot survives restart", message_id=11)
+        self.assertEqual(len(channel._paused_queue), 1)
+        again, adapter2 = self.channel()
+        run(again._restore_freeze_state())
+        self.assertTrue(again._frozen)
+        self.assertEqual(len(again._paused_queue), 1)
+        self.admin_says(again, "/resume@HermesBot", message_id=12)
+        self.assertEqual(len(adapter2.prompts), 1)
+        self.assertIn("survives restart", adapter2.prompts[0])
+        self.assertEqual(len(again._paused_queue), 0)
+        third, adapter3 = self.channel()
+        run(third._restore_freeze_state())
+        self.assertFalse(third._frozen)
+        self.assertEqual(len(third._paused_queue), 0)
+
+
+class PauseQueueExpiryTests(ChannelCase):
+    def test_a_message_within_the_window_is_delivered_at_exactly_24_hours(self):
+        channel, adapter = self.channel()
+        self.admin_says(channel, "/pause@HermesBot", message_id=10)
+        self.admin_says(channel, "@HermesBot exactly at the window edge", message_id=11)
+        self.wall["t"] += inbox_mod.PAUSE_MAX_AGE_SECONDS
+        self.admin_says(channel, "/resume@HermesBot", message_id=12)
+        self.assertEqual(len(adapter.prompts), 1)
+        self.assertIn("window edge", adapter.prompts[0])
+
+    def test_a_message_older_than_the_window_is_dropped_on_resume(self):
+        channel, adapter = self.channel()
+        self.admin_says(channel, "/pause@HermesBot", message_id=10)
+        self.admin_says(channel, "@HermesBot too old to deliver", message_id=11)
+        self.wall["t"] += inbox_mod.PAUSE_MAX_AGE_SECONDS + 1
+        with self.assertLogs("swarmly.telegram", level="WARNING") as captured:
+            self.admin_says(channel, "/resume@HermesBot", message_id=12)
+        self.assertEqual(adapter.prompts, [])
+        self.assertEqual(len(channel._paused_queue), 0)
+        self.assertTrue(any("older than 24 h" in record.getMessage()
+                            for record in captured.records), captured.output)
+
+
+class NonPauseFreezeTests(ChannelCase):
+    def test_a_quota_freeze_does_not_queue_messages(self):
+        channel, adapter = self.channel(adapter={"type": "claude"})
+        for _ in range(channel.config.limits.quota_freeze_threshold):
+            run(channel._note_adapter_failure(QUOTA_ERROR))
+        self.assertTrue(channel._frozen)
+        self.assertEqual(channel._freeze_ref, "quota")
+        self.admin_says(channel, "@HermesBot during quota freeze", message_id=11)
+        self.assertEqual(len(channel._paused_queue), 0)
+        self.assertEqual(adapter.prompts, [])
+
+    def test_a_security_stop_does_not_queue_messages(self):
+        channel, adapter = self.channel()
+        channel._set_frozen(True, "honeytoken")
+        self.admin_says(channel, "@HermesBot during security stop", message_id=11)
+        self.assertEqual(len(channel._paused_queue), 0)
+        self.assertEqual(adapter.prompts, [])
+
+
+class PausedQueueUnitTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.wall = {"t": NOW}
+        self.path = Path(self.tmp.name) / "paused-queue.json"
+        self.queue = inbox_mod.PausedQueue(self.path, clock=lambda: self.wall["t"])
+
+    def ev(self, text, message_id, **extra):
+        return event(text, author_id=ADMIN_ID, username="alice", is_bot=False,
+                     message_id=message_id, **extra)
+
+    def test_add_take_dedupes_message_id_and_persists_across_loads(self):
+        self.assertTrue(self.queue.add(self.ev("one", 1)))
+        self.assertTrue(self.queue.add(self.ev("one again", 1)))   # same message id
+        self.assertEqual(len(self.queue), 1)
+        again = inbox_mod.PausedQueue(self.path, clock=lambda: self.wall["t"])
+        self.assertEqual(len(again), 1)
+        entry, expired = again.take()
+        self.assertEqual(expired, [])
+        rebuilt = inbox_mod.event_from(entry["event"], type(self.ev("x", 1)))
+        self.assertEqual((rebuilt.text, rebuilt.message_id), ("one", 1))
+        self.assertEqual(len(again), 0)
+        self.assertFalse(self.path.exists())
+
+    def test_max_entries_keeps_the_newest_entries(self):
+        queue = inbox_mod.PausedQueue(self.path, clock=lambda: self.wall["t"], max_entries=2)
+        for index in (1, 2, 3):
+            queue.add(self.ev(f"message {index}", index))
+            self.wall["t"] += 1
+        self.assertEqual(len(queue), 2)
+        first, _ = queue.take()
+        second, _ = queue.take()
+        self.assertEqual((first["event"]["text"], second["event"]["text"]),
+                         ("message 2", "message 3"))
+
+    def test_attachments_and_fields_round_trip_and_clear_removes_the_file(self):
+        with_attachment = self.ev("with file", 9, thread_id=7,
+                                  attachments=[{"name": "a.txt", "file_id": "f1"}])
+        self.queue.add(with_attachment)
+        entry, _ = self.queue.take()
+        rebuilt = inbox_mod.event_from(entry["event"], type(with_attachment))
+        self.assertEqual(rebuilt.thread_id, 7)
+        self.assertEqual(rebuilt.attachments, [{"name": "a.txt", "file_id": "f1"}])
+        self.queue.add(self.ev("left", 10))
+        self.queue.clear()
+        self.assertEqual(len(self.queue), 0)
+        self.assertFalse(self.path.exists())
+
+    def test_a_malformed_queue_file_is_ignored(self):
+        self.path.write_text("{not-json", encoding="utf-8")
+        self.assertEqual(len(inbox_mod.PausedQueue(self.path)), 0)
+        self.path.write_text('{"entries": [{"at": 1, "event": "bad"}, {"at": 5, '
+                             '"event": {"text": "ok", "chat_id": 1}}]}', encoding="utf-8")
+        self.assertEqual(len(inbox_mod.PausedQueue(self.path)), 1)
+
+
+if __name__ == "__main__":      # pragma: no cover
+    unittest.main()
