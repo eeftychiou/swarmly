@@ -106,6 +106,26 @@ class TurnContextTests(unittest.TestCase):
         row = self.turn(channel)
         self.assertEqual((row.project, row.role), ("app", "coordinator"))
 
+    def test_a_readable_role_records_the_loaded_name_not_the_configured_casing(self):
+        channel, _ = self.channel(members={}, role="Reviewer")
+        self.assertEqual(channel._role_name(), "reviewer")
+        row = self.turn(channel)
+        self.assertEqual((row.project, row.role), ("app", "reviewer"))
+
+    def test_an_unreadable_role_file_records_the_configured_role_name(self):
+        channel, _ = self.channel(members={}, role="ghost-role")
+        self.assertEqual(channel._role_name(), "ghost-role (unreadable)")
+        row = self.turn(channel)
+        self.assertEqual((row.project, row.role), ("app", "ghost-role"))
+
+    def test_a_bot_the_project_does_not_list_keeps_the_agent_role(self):
+        channel, _ = self.channel(
+            members={"OtherBot": {"roles": ["developer"]}}, role="qa-tester")
+        context = channel._turn_context(event(
+            "@DeepSeekBot hi", author_id=ADMIN_ID, username="admin", is_bot=False,
+            thread_id=TOPIC))
+        self.assertEqual((context["project"], context["role"]), ("app", "qa-tester"))
+
     def test_a_raised_turn_records_the_context_captured_at_turn_start(self):
         holder = {}
 
