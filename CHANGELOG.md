@@ -8,6 +8,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **A sandboxed agent's `.venv` matches `uv.lock`.** The sandbox image had no uv, so a
+  folder's setup fell back to `pip install -e .[...]`, which picks the newest versions rather
+  than the locked ones, and once marked done it was never set up again: Codex could not run
+  the tests. The image now ships uv, the setup runs `uv sync --all-extras --frozen`, and the
+  done-marker records the lock's digest, so a changed lock or a pip-made `.venv` is synced
+  again at the next turn. Rebuild the image (`swarmly-telegram sandbox-build`) to get uv.
 - **A resumed Claude session's cost is no longer counted again on every turn.** Claude Code
   restores a session's running `total_cost_usd` on `--resume`, and the ledger summed it as if
   it were the turn's: the coordinator showed $1,552 "today" for 72 turns that cost about $18.

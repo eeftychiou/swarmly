@@ -97,9 +97,60 @@ class TestAutoPlan(unittest.TestCase):
         self.assertEqual(plan.steps[2][-1], ".")                  # no pyproject: no extras
 
     def test_uv_lock_with_uv_syncs(self):
-        root = folder(**{"pyproject.toml": PYPROJECT, "uv.lock": ""})
+        root = folder(**{"pyproject.toml": PYPROJECT, "uv.lock": "lock"})
         plan = dv.auto_plan(root, posix=True, python="python3", has_uv=True)
-        self.assertEqual(plan.steps[0][:3], ["uv", "sync", "--all-extras"])
+        self.assertEqual(plan.steps[0][:2], ["uv", "venv"])
+        self.assertIn(dv.STARTED, plan.steps[1][-1])
+        self.assertEqual(plan.steps[2], ["uv", "sync", "--all-extras", "--frozen", "--quiet"])
+        self.assertFalse(any("pip" in step for step in plan.steps))
+        self.assertIn(f"uv {dv._lock_digest(root)}", plan.steps[-1][-1])
+
+    def test_a_uv_synced_venv_is_not_synced_again(self):
+        root = folder(**{"pyproject.toml": PYPROJECT, "uv.lock": "lock"})
+        (root / ".venv").mkdir()
+        (root / ".venv" / dv.MARKER).write_text(f"uv {dv._lock_digest(root)}\n")
+        for has_uv in (True, False):
+            self.assertEqual(dv.auto_plan(root, posix=True, python="python3",
+                                          has_uv=has_uv).steps, [])
+
+    def test_a_changed_lock_is_synced_again(self):
+        root = folder(**{"pyproject.toml": PYPROJECT, "uv.lock": "lock",
+                         ".venv__pyvenv.cfg": "home = /usr", f".venv__{dv.STARTED}": ""})
+        (root / ".venv" / dv.MARKER).write_text(f"uv {dv._lock_digest(root)}\n")
+        (root / "uv.lock").write_text("a newer lock")
+        plan = dv.auto_plan(root, posix=True, python="python3", has_uv=True)
+        self.assertIn(["uv", "sync", "--all-extras", "--frozen", "--quiet"], plan.steps)
+        self.assertNotIn("venv", plan.steps[0])                    # the venv is reused
+
+    def test_a_pip_venv_is_synced_once_uv_is_there(self):
+        """Live, 15 Dec: Codex's .venv was a pip install (the image had no uv) with other
+        versions than uv.lock's, marked done, so it was never set up again."""
+        for marker in ("ok", None):
+            root = folder(**{"pyproject.toml": PYPROJECT, "uv.lock": "lock",
+                             ".venv__pyvenv.cfg": "home = /usr", f".venv__{dv.STARTED}": ""})
+            (root / ".venv" / dv.MARKER).write_text(
+                (marker or f"pip {dv._lock_digest(root)}") + "\n")
+            plan = dv.auto_plan(root, posix=True, python="python3", has_uv=True)
+            self.assertIn(["uv", "sync", "--all-extras", "--frozen", "--quiet"], plan.steps)
+
+    def test_without_uv_a_pip_install_of_the_lock_stands_and_says_so(self):
+        root = folder(**{"pyproject.toml": PYPROJECT, "uv.lock": "lock"})
+        plan = dv.auto_plan(root, posix=True, python="python3", has_uv=False)
+        self.assertIn(f"pip {dv._lock_digest(root)}", plan.steps[-1][-1])
+        (root / ".venv").mkdir()
+        (root / ".venv" / dv.MARKER).write_text(f"pip {dv._lock_digest(root)}\n")
+        plan = dv.auto_plan(root, posix=True, python="python3", has_uv=False)
+        self.assertEqual(plan.steps, [])
+        self.assertIn("uv is not installed", plan.ready)
+
+    def test_the_manager_asks_for_uv_only_when_a_sync_is_due(self):
+        root = folder(**{"pyproject.toml": PYPROJECT, "uv.lock": "lock"})
+        (root / ".venv").mkdir()
+        (root / ".venv" / dv.MARKER).write_text(f"uv {dv._lock_digest(root)}\n")
+        runner = FakeRunner()
+        manager = dv.DevenvManager(dv.DevenvSettings(), runner, posix=True, python="python3")
+        self.assertIn("ready", manager.ensure(str(root)))
+        self.assertEqual(runner.calls, [])
 
     def test_a_finished_setup_is_not_run_again(self):
         root = folder(**{"pyproject.toml": PYPROJECT, f".venv__{dv.MARKER}": "ok"})

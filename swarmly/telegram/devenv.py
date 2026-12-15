@@ -10,7 +10,8 @@ So before a turn runs in a folder, the transport makes sure the folder has its d
 installed, once, and tells the turn where they are:
 
 - ``devenv.setup: auto`` (the default) looks at the folder: a ``uv.lock`` with ``uv`` on the
-  path runs ``uv sync --all-extras``; otherwise a ``pyproject.toml``/``setup.py`` gets a
+  path runs ``uv sync --all-extras --frozen``, so the ``.venv`` holds exactly the locked
+  versions (the sandbox image has uv); otherwise a ``pyproject.toml``/``setup.py`` gets a
   ``.venv`` with the project installed editable with **all** its extras (the swarm develops
   the project, so its test and optional dependencies are wanted), plus any
   ``requirements*.txt``; a ``package.json`` without ``node_modules`` gets ``npm ci`` (or
@@ -22,12 +23,15 @@ installed, once, and tells the turn where they are:
 A sandboxed agent's setup runs inside its container, as the agent, like every other command
 of its turns; an unsandboxed one runs on the host as the transport's user, which is who the
 agent's own commands run as. A finished Python setup leaves ``.venv/.swarmly-devenv-ok``, so
-a restart does not reinstall; a failed one is retried after :data:`RETRY_SECONDS`. A failed
+a restart does not reinstall. In a folder with a ``uv.lock`` the marker names the lock's
+digest and how it was installed: a changed lock (a pull, a rebased worktree), or uv being
+there now where pip was used before, sets the folder up again; a failed one is retried after :data:`RETRY_SECONDS`. A failed
 or slow setup never stops the turn: the turn is told what failed and can finish it itself.
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
@@ -139,6 +143,39 @@ def _extras(folder: Path) -> List[str]:
         return []
 
 
+def _lock_digest(folder: Path) -> Optional[str]:
+    """A short digest of ``uv.lock``, or None when the folder has none (or it is unreadable)."""
+    try:
+        return hashlib.sha256((folder / "uv.lock").read_bytes()).hexdigest()[:16]
+    except OSError:
+        return None
+
+
+def _marker_text(folder: Path) -> Optional[str]:
+    try:
+        return (folder / ".venv" / MARKER).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+
+
+def synced_with_uv(folder: Path) -> bool:
+    """The ``.venv`` was synced by uv to the ``uv.lock`` the folder has now."""
+    digest = _lock_digest(folder)
+    return digest is not None and _marker_text(folder) == f"uv {digest}"
+
+
+def _setup_current(folder: Path, has_uv: bool) -> bool:
+    """A finished setup that still fits the folder: any finished one without a ``uv.lock``;
+    with one, a uv sync of this very lock, or a pip install of it while uv is not there."""
+    marker = _marker_text(folder)
+    if marker is None:
+        return False
+    digest = _lock_digest(folder)
+    if digest is None:
+        return True
+    return marker == f"uv {digest}" or (not has_uv and marker == f"pip {digest}")
+
+
 def _foreign_venv(folder: Path) -> bool:
     """A ``.venv`` the transport did not make: the operator's own, or the one this very
     process runs from. Its packages are its owner's business, so auto setup leaves it be."""
@@ -164,17 +201,22 @@ def auto_plan(folder: Path, *, posix: bool, python: str, has_uv: bool) -> Option
     requirements = [name for name in REQUIREMENT_FILES if (folder / name).is_file()]
     python_project = pyproject or setup_py or bool(requirements)
     foreign = python_project and _foreign_venv(folder)
-    if python_project and not foreign and not (folder / ".venv" / MARKER).is_file():
-        if has_uv and (folder / "uv.lock").is_file():
-            plan.steps.append(["uv", "sync", "--all-extras", "--quiet"])
+    digest = _lock_digest(folder)
+    with_uv = has_uv and digest is not None
+    if python_project and not foreign and not _setup_current(folder, has_uv):
+        if not (folder / ".venv" / "pyvenv.cfg").is_file():
+            plan.steps.append(["uv", "venv", "--quiet", ".venv"] if with_uv
+                              else [python, "-m", "venv", ".venv"])
+        # Claimed at once, so a setup cut short is finished next time, not taken for
+        # the operator's own venv.
+        plan.steps.append([venv_py, "-c",
+                           f"import pathlib; (pathlib.Path('.venv') / '{STARTED}')"
+                           ".write_text('')"])
+        if with_uv:
+            # --frozen: install the lock as it is, never rewrite uv.lock in the checkout.
+            # A sync is exact, so packages a pip install left that the lock does not name go.
+            plan.steps.append(["uv", "sync", "--all-extras", "--frozen", "--quiet"])
         else:
-            if not (folder / ".venv" / "pyvenv.cfg").is_file():
-                plan.steps.append([python, "-m", "venv", ".venv"])
-            # Claimed at once, so a setup cut short is finished next time, not taken for
-            # the operator's own venv.
-            plan.steps.append([venv_py, "-c",
-                               f"import pathlib; (pathlib.Path('.venv') / '{STARTED}')"
-                               ".write_text('')"])
             if pyproject or setup_py:
                 extras = _extras(folder)
                 target = f".[{','.join(extras)}]" if extras else "."
@@ -183,13 +225,14 @@ def auto_plan(folder: Path, *, posix: bool, python: str, has_uv: bool) -> Option
             for name in requirements:
                 plan.steps.append([venv_py, "-m", "pip", "install", "--quiet",
                                    "--disable-pip-version-check", "-r", name])
+        stamp = "ok" if digest is None else f"{'uv' if with_uv else 'pip'} {digest}"
         # The marker, and a .gitignore so the venv never shows in `git status` (Python 3.13's
         # venv writes one itself; older ones do not). Written by the venv's own Python, in
         # the same place the steps ran, so a sandboxed setup writes nothing from the host.
         plan.steps.append([venv_py, "-c",
                            "import pathlib; d = pathlib.Path('.venv'); "
                            "g = d / '.gitignore'; g.exists() or g.write_text('*\\n'); "
-                           f"(d / '{MARKER}').write_text('ok\\n')"])
+                           f"(d / '{MARKER}').write_text('{stamp}\\n')"])
         plan.marked = True
     if foreign:
         notes.append(f"this folder has its own .venv (not set up by the transport): run "
@@ -197,6 +240,9 @@ def auto_plan(folder: Path, *, posix: bool, python: str, has_uv: bool) -> Option
     elif python_project:
         notes.append(f"Python deps are installed in .venv: run {venv_py} -m pytest "
                      f"(or {venv_py} -m <tool>), not the system python")
+        if digest is not None and not has_uv and not synced_with_uv(folder):
+            notes.append("uv is not installed here, so .venv was installed with pip and may "
+                         "not match uv.lock's versions (rebuild the sandbox image to get uv)")
     if (folder / "package.json").is_file():
         if not (folder / "node_modules").is_dir():
             lock = (folder / "package-lock.json").is_file() or \
@@ -285,7 +331,7 @@ class DevenvManager:
             return None
         if setup.lower() != "auto":
             return custom_plan(setup, posix=self.posix)
-        needs_uv = (folder / "uv.lock").is_file() and not (folder / ".venv" / MARKER).is_file()
+        needs_uv = (folder / "uv.lock").is_file() and not synced_with_uv(folder)
         return auto_plan(folder, posix=self.posix, python=self.python,
                          has_uv=needs_uv and self._uv(str(folder)))
 
