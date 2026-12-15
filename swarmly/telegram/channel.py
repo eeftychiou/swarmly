@@ -18699,13 +18699,18 @@ class AgentChannel:
         return f"topic “{name}” (#{thread_id})" if name else f"topic #{thread_id}"
 
     def _project_handover_text(self, project: Any, state: str = "", *,
-                               label: str = "this topic") -> str:
-        """What the hand-over post says: who now coordinates, the brief, the last round."""
+                               label: str = "this topic", brief: Any = None) -> str:
+        """What the hand-over post says: who now coordinates, the plan, the brief, the round."""
+        if brief is None:
+            brief = project_brief.build(self, project)
         parts = [f"🔄 Project {project.key}: {self.config.identity.alias} now holds the "
                  f"coordinator lease."]
-        brief = project_brief.render(project_brief.build(self, project))
-        if brief:
-            parts.append(brief)
+        pointer = project_brief.plan_pointer(brief)
+        if pointer:
+            parts.append(pointer)
+        rendered = project_brief.render(brief)
+        if rendered:
+            parts.append(rendered)
         if state:
             parts.append(f"Last round in {label}, from the transport:\n" + state)
         return "\n\n".join(parts)
@@ -18727,10 +18732,17 @@ class AgentChannel:
             chat_id, thread_id = destination
             label = self._topic_label(chat_id, thread_id)
             state = self._topic_memory.round_state(chat_id, thread_id)
+            brief = project_brief.build(self, project)
+            pending = []
+            pointer = project_brief.plan_pointer(brief)
+            if pointer:
+                pending.append(pointer)
             if state:
-                self._handover_pending[str(project.key)] = (
-                    f"Last round in {label}, from the transport:\n{state}")
-            await self.send(self._project_handover_text(project, state, label=label),
+                pending.append(f"Last round in {label}, from the transport:\n{state}")
+            if pending:
+                self._handover_pending[str(project.key)] = "\n".join(pending)
+            await self.send(self._project_handover_text(project, state, label=label,
+                                                        brief=brief),
                             chat_id=chat_id, thread_id=thread_id, silent=True,
                             notice=True, address_peers=False)
             logger.info("lease: %s now coordinates project %s; the hand-over is in topic %s",

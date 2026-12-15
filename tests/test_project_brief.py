@@ -430,6 +430,27 @@ class RenderTests(unittest.TestCase):
         from swarmly.telegram.project_brief import BRIEF_CAP
         self.assertEqual(BRIEF_CAP, 1500)
 
+    def test_plan_pointer_names_the_open_tracking_issue(self):
+        """#686: the brief's open tracking issue is the project's living plan."""
+        pointer = self.plan_pointer(self.brief(open_items=("#651 (tracking)",)))
+        self.assertEqual(pointer, "Read the plan in #651 before acting.")
+
+    def plan_pointer(self, brief):
+        from swarmly.telegram import project_brief
+        self.assertTrue(callable(getattr(project_brief, "plan_pointer", None)),
+                        "project_brief has no plan pointer")
+        return project_brief.plan_pointer(brief)
+
+    def test_plan_pointer_names_each_tracking_issue_in_order(self):
+        brief = self.brief(open_items=("#651 (tracking)", "#700 (development)",
+                                       "#652 (tracking)"))
+        self.assertEqual(self.plan_pointer(brief),
+                         "Read the plan in #651, #652 before acting.")
+
+    def test_plan_pointer_is_empty_without_a_tracking_issue(self):
+        self.assertEqual(self.plan_pointer(self.brief(open_items=("#700 (development)",))), "")
+        self.assertEqual(self.plan_pointer(self.brief(open_items=())), "")
+
 
 class SessionKeyTests(unittest.TestCase):
     """Which turns are their own session, so the channel knows whether it may cache."""
