@@ -5434,13 +5434,20 @@ class AgentChannel:
             logger.warning("usage: could not read the price book for the estimate",
                            exc_info=True)
         kind = entry.cost_kind
-        if book is not None and entry.account:
-            account = next((item for item in book.accounts
-                            if item.id == entry.account), None)
-            if account is not None:
-                kind = usage_mod.cost_kind_for_billing(account.billing, entry.cost_kind)
-        estimate = (usage_mod.estimate_cost(entry, book) if book is not None
-                    else usage_mod.CostEstimate())
+        estimate = usage_mod.CostEstimate()
+        if book is not None:
+            try:
+                if entry.account:
+                    account = next((item for item in book.accounts
+                                    if item.id == entry.account), None)
+                    if account is not None:
+                        kind = usage_mod.cost_kind_for_billing(account.billing,
+                                                               entry.cost_kind)
+                estimate = usage_mod.estimate_cost(entry, book)
+            except Exception:                          # noqa: BLE001 - only the estimate blanks
+                logger.warning("usage: could not estimate the turn's cost", exc_info=True)
+                kind = entry.cost_kind
+                estimate = usage_mod.CostEstimate()
         return dataclasses.replace(
             entry, cost_kind=kind, cost_est_usd=estimate.cost_est_usd,
             price_id=estimate.price_id, cost_est_approx=estimate.approx)

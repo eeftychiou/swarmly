@@ -202,6 +202,83 @@ class CostChannelTests(unittest.TestCase):
         self.assertAlmostEqual(row.cost_usd, 0.9, places=9)   # reported value kept
         self.assertNotEqual(row.cost_kind, "spend")
 
+    def test_a_claude_turn_on_the_claude_max_plan_is_api_equivalent(self):
+        store = FakeStore({
+            K.price("claude/claude-sonnet-4-5", "2026-12-01"): {
+                "id": "claude/claude-sonnet-4-5", "adapter": "claude",
+                "model": "claude-sonnet-4-5", "valid_from": "2026-12-01",
+                "usd_per_mtok": {"in": 3.0, "out": 15.0},
+            },
+        })
+        channel = self.channel(alias="Claudebot", adapter_type="claude",
+                               model="claude-sonnet-4-5", store=store)
+        row = self.row(channel, {
+            "model": "claude-sonnet-4-5", "tokens_fresh_in": 1_000_000,
+            "tokens_out": 100_000, "total_cost_usd": 0.9, "cost_kind": "spend"})
+        self.assertEqual(row.cost_kind, "api_equivalent")
+        self.assertEqual(row.account, "claude-max")
+        self.assertAlmostEqual(row.cost_usd, 0.9, places=9)
+        self.assertAlmostEqual(row.cost_est_usd, 4.5, places=9)
+
+    def test_an_estimate_failure_still_records_the_row_with_the_reported_kind(self):
+        store = FakeStore({
+            K.price("google/gemini-pro", "2026-12-01"): {
+                "id": "google/gemini-pro", "adapter": "antigravity",
+                "model": "gemini-pro", "valid_from": "2026-12-01",
+                "usd_per_mtok": {"in": 1.0, "out": 2.0},
+            },
+        })
+        channel = self.channel(alias="Hydrogen", adapter_type="antigravity",
+                               model="gemini-pro", store=store)
+        ev = event("@HydrogenBot hi", author_id=ADMIN_ID, username="admin",
+                   is_bot=False, thread_id=None)
+        reply = AdapterReply(text="ok", meta={
+            "model": "gemini-pro", "tokens_fresh_in": 1_000_000, "tokens_out": 0,
+            "total_cost_usd": 0.9, "cost_kind": "spend"})
+        context = {"project": "", "role": "", "adapter": "antigravity",
+                   "account": "google-ultra"}
+        with self.assertLogs("swarmly.telegram", level="WARNING") as captured:
+            with mock.patch("swarmly.telegram.usage.estimate_cost",
+                            side_effect=RuntimeError("boom")):
+                row = channel.record_turn(started=PEAK, ended=PEAK + 1, event=ev,
+                                          reply=reply, context=context)
+        self.assertIsNotNone(row)
+        self.assertEqual(channel.usage_ledger().entries, [row])
+        self.assertEqual((row.tokens_fresh_in, row.tokens_in), (1_000_000, 1_000_000))
+        self.assertIsNone(row.cost_est_usd)
+        self.assertEqual(row.price_id, "")
+        self.assertEqual(row.cost_kind, "spend")
+        self.assertTrue(any("could not estimate" in r.getMessage()
+                            for r in captured.records), captured.output)
+
+    def test_a_kind_derivation_failure_still_records_the_row(self):
+        store = FakeStore({
+            K.price("google/gemini-pro", "2026-12-01"): {
+                "id": "google/gemini-pro", "adapter": "antigravity",
+                "model": "gemini-pro", "valid_from": "2026-12-01",
+                "usd_per_mtok": {"in": 1.0, "out": 2.0},
+            },
+        })
+        channel = self.channel(alias="Hydrogen", adapter_type="antigravity",
+                               model="gemini-pro", store=store)
+        ev = event("@HydrogenBot hi", author_id=ADMIN_ID, username="admin",
+                   is_bot=False, thread_id=None)
+        reply = AdapterReply(text="ok", meta={
+            "model": "gemini-pro", "tokens_fresh_in": 1_000_000, "tokens_out": 0,
+            "cost_kind": "spend"})
+        context = {"project": "", "role": "", "adapter": "antigravity",
+                   "account": "google-ultra"}
+        with self.assertLogs("swarmly.telegram", level="WARNING") as captured:
+            with mock.patch("swarmly.telegram.usage.cost_kind_for_billing",
+                            side_effect=RuntimeError("boom")):
+                row = channel.record_turn(started=PEAK, ended=PEAK + 1, event=ev,
+                                          reply=reply, context=context)
+        self.assertIsNotNone(row)
+        self.assertEqual(row.cost_kind, "spend")
+        self.assertIsNone(row.cost_est_usd)
+        self.assertTrue(any("could not estimate" in r.getMessage()
+                            for r in captured.records), captured.output)
+
     def test_a_metered_account_turn_is_spend_even_if_the_runtime_says_api_equivalent(self):
         channel = self.channel()
         row = self.row(channel, {
