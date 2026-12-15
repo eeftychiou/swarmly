@@ -8620,18 +8620,19 @@ class AgentChannel:
 
         *root* is the local checkout the poller works from: the gitbus repository for
         ``git``, and the home of local state (locks, ledgers, caches) for every transport.
+        With ``bus.transport: telegram`` there is no envelope transport (the Telegram store
+        is the bus): ``None``, so no local helper builds a ``GitTransport`` on the state
+        directory and fetches its stale remote (#715).
         """
         from swarmly.transports import build_transport
+        bus = self.config.bus
+        if bus.transport == "telegram":
+            return None
         key = str(root)
         cache = self.__dict__.setdefault("_bus_transports", {})
         if key not in cache:
-            bus = self.config.bus
-            # With the Telegram store as the bus there is no envelope transport: the local
-            # helpers that still read files (the round store) get the plain local checkout,
-            # exactly as with no bus section at all (live, 25 Oct: the sweep raised).
-            kind = None if bus.transport == "telegram" else bus.transport
             cache[key] = build_transport(
-                kind, repo=Path(root), ref=self.config.fallback.gitbus_ref,
+                bus.transport, repo=Path(root), ref=self.config.fallback.gitbus_ref,
                 folder=bus.folder, gdrive=bus.gdrive,
                 state_dir=Path(root) / ".agents" / "state",
                 identity=tuple(self.config.identity.git_identity))
@@ -11825,10 +11826,14 @@ class AgentChannel:
             logger.warning("owed: could not close the hand-off to %s", peer, exc_info=True)
 
     def _default_bus_pull(self, root: Path) -> None:
-        self.bus_transport(root).refresh()
+        transport = self.bus_transport(root)
+        if transport is not None:
+            transport.refresh()
 
     def _default_bus_read(self, root: Path) -> List[Any]:
         transport = self.bus_transport(root)
+        if transport is None:
+            return []
         return read_transport_messages(transport, bus_keys(root, transport))
 
     def _save_gitbus_seen(self, root: Path, seen: dict) -> None:
@@ -11877,6 +11882,8 @@ class AgentChannel:
         adapter-disabled, same skip-when-poll-minutes-zero, same skip-when-prev-poll-still-
         draining, and the return value is still the list of delivered message ids.
         """
+        if self.config.bus.transport == "telegram":
+            return []                       # the Telegram store is the bus; no gitbus to poll
         if self._gitbus_busy:
             logger.info("gitbus: previous poll still draining; skipping this tick")
             return []
@@ -12191,6 +12198,8 @@ class AgentChannel:
 
     async def _bus_tick(self) -> None:
         """Periodic durable-bus poll; interval from ``fallback.gitbus_poll_minutes``."""
+        if self.config.bus.transport == "telegram":
+            return                          # no gitbus tick under the Telegram-bus transport
         interval = max(60.0, float(self.config.fallback.gitbus_poll_minutes) * 60.0)
         logger.info("gitbus: polling %s every %d min", self.config.bus.repo,
                     self.config.fallback.gitbus_poll_minutes)

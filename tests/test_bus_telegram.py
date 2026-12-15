@@ -1,5 +1,6 @@
 """``bus.transport: telegram``: the Telegram store is the bus, said in one setting (25 Oct)."""
 
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -62,3 +63,100 @@ class LocalHelpersTests(unittest.TestCase):
                                              state={"backend": "telegram", "dir": tmp}))
             channel = AgentChannel(cfg)
             self.assertIsNotNone(channel.round_store())
+
+
+class TelegramBusDoesNotFetchGitTests(unittest.TestCase):
+    """#715: with bus.transport: telegram nothing runs the legacy gitbus fetch.
+
+    The local helpers (rounds, the heartbeat's owed sweep) still work from the state dir,
+    but no GitTransport is built on it and no git fetch subprocess runs."""
+
+    def channel(self, tmp):
+        from swarmly.telegram.channel import AgentChannel
+        cfg = AgentConfig.from_dict(dict(
+            BASE,
+            bus={"transport": "telegram", "repo": "/old/bus", "poll_minutes": 5},
+            state={"backend": "telegram", "dir": tmp}))
+        return AgentChannel(cfg)
+
+    def test_the_config_clears_gitbus_polling(self):
+        cfg = config({"transport": "telegram", "repo": "/old/bus", "poll_minutes": 5},
+                     {"backend": "telegram"})
+        self.assertEqual(cfg.fallback.gitbus_poll_minutes, 0)
+        self.assertFalse(cfg.bus.enabled)
+
+    def test_no_helper_runs_a_gitbus_fetch_or_read(self):
+        import asyncio
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            root = Path(tmp)
+
+            async def go():
+                with mock.patch("swarmly.transports.git.GitTransport.refresh") as refresh, \
+                        mock.patch("swarmly.transports.git.subprocess.run") as run:
+                    self.assertEqual(await channel.check_gitbus(), [])
+                    channel._default_bus_pull(root)
+                    self.assertEqual(channel._default_bus_read(root), [])
+                    self.assertEqual(channel.round_store().rounds(), [])
+                    self.assertIsNone(channel.control_round())
+                    refresh.assert_not_called()
+                    run.assert_not_called()
+
+            asyncio.run(go())
+
+    def test_check_gitbus_stays_inert_even_if_the_flags_are_forced_on(self):
+        import asyncio
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            channel.config.bus.enabled = True
+            channel.config.bus.poll_minutes = 10
+            channel.config.fallback.gitbus_poll_minutes = 10
+            channel.config.bus.repo = tmp
+            with mock.patch.object(channel, "_gitbus_pull") as pull, \
+                    mock.patch.object(channel, "_gitbus_read") as reader:
+                delivered = asyncio.run(channel.check_gitbus())
+            self.assertEqual(delivered, [])
+            pull.assert_not_called()
+            reader.assert_not_called()
+
+    def test_the_bus_tick_returns_without_sleeping_or_polling(self):
+        import asyncio
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+
+            async def sleeper(_seconds):
+                raise AssertionError("the telegram-bus tick must not loop")
+
+            channel._sleep = sleeper
+            with mock.patch.object(channel, "check_gitbus") as check, \
+                    self.assertNoLogs("swarmly.telegram", level="DEBUG"):
+                asyncio.run(channel._bus_tick())
+            check.assert_not_called()
+
+    def test_a_round_store_works_locally_with_no_git_transport(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            with mock.patch("swarmly.transports.git.GitTransport.refresh") as refresh, \
+                    mock.patch("swarmly.transports.git.subprocess.run") as run:
+                store = channel.round_store()
+                self.assertIsNone(store.transport)
+                self.assertEqual(store.rounds(), [])
+                refresh.assert_not_called()
+                run.assert_not_called()
+
+    def test_the_git_bus_still_refreshes(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            from swarmly.telegram.channel import AgentChannel
+            cfg = AgentConfig.from_dict(dict(
+                BASE, bus={"transport": "git", "repo": tmp, "poll_minutes": 10},
+                fallback={"gitbus_ref": "main"}))
+            channel = AgentChannel(cfg)
+            self.assertIsNotNone(channel.bus_transport(Path(tmp)))
+            with mock.patch("swarmly.transports.git.GitTransport.refresh") as refresh:
+                channel._default_bus_pull(Path(tmp))
+            refresh.assert_called_once()
