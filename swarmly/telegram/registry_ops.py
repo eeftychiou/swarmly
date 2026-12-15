@@ -14,8 +14,8 @@ from typing import TYPE_CHECKING, Any, List, Optional
 
 from swarmly.state import keys as K
 from swarmly.state.links import AssignLine, LinkLine, PhaseLine, parse_ref
-from swarmly.state.records import (Assignment, Binding, Change, Link, RecordError, Topic,
-                                   now_iso)
+from swarmly.state.records import (PHASES, Assignment, Binding, Change, Link, RecordError,
+                                   Topic, now_iso)
 
 if TYPE_CHECKING:  # pragma: no cover
     from swarmly.state.store import StateStore
@@ -159,6 +159,9 @@ class RegistryOps:
         return f"{agent} on {link.id} as {line.role}"
 
     def _phase(self, topic: Topic, ref: str, phase: str, by: str) -> str:
+        if phase not in PHASES:
+            raise ValueError(f"unknown phase {phase!r}; expected one of: "
+                             f"{', '.join(PHASES)}")
         link = self._work(topic, ref)
         if link.phase == phase:
             return f"{link.id} already {phase}"
