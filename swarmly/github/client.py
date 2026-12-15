@@ -14,6 +14,15 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 logger = logging.getLogger("swarmly.github.client")
 
 
+def _not_a_pull_request_error(err: str) -> bool:
+    """gh's GraphQL answer when a number names an issue (or no PR exists): expected, not a
+    failure to warn about (#721). Auth, network and rate-limit errors do not match."""
+    text = str(err or "").lower()
+    return ("could not resolve to a pullrequest" in text
+            or "not a pull request" in text
+            or "no pull requests found" in text)
+
+
 class GitHubError(Exception):
     """A gh call that could not answer (missing CLI, not logged in, rate limit, bad JSON).
     Raised where an empty answer would read as "nothing to do"."""
@@ -333,7 +342,12 @@ class GitHubClient:
                   "mergeable,comments")
         code, out, err = self._run(["pr", "view", str(number), "--repo", repo, "--json", fields])
         if code != 0:
-            logger.warning("pr_view(%s, %s) failed (code %d): %s", repo, number, code, err.strip())
+            if _not_a_pull_request_error(err):
+                logger.debug("pr_view(%s, %s): not a pull request: %s", repo, number,
+                             err.strip())
+            else:
+                logger.warning("pr_view(%s, %s) failed (code %d): %s", repo, number, code,
+                               err.strip())
             return None
         try:
             data = json.loads(out)
@@ -391,7 +405,12 @@ class GitHubClient:
         fields = "number,title,url,headRefOid,statusCheckRollup,state"
         code, out, err = self._run(["pr", "view", str(number), "--repo", repo, "--json", fields])
         if code != 0:
-            logger.warning("pr_checks(%s, %s) failed (code %d): %s", repo, number, code, err.strip())
+            if _not_a_pull_request_error(err):
+                logger.debug("pr_checks(%s, %s): not a pull request: %s", repo, number,
+                             err.strip())
+            else:
+                logger.warning("pr_checks(%s, %s) failed (code %d): %s", repo, number, code,
+                               err.strip())
             return None
         try:
             data = json.loads(out)
