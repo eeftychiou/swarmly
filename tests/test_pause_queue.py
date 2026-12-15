@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -110,6 +111,49 @@ class PauseQueueDeliveryTests(ChannelCase):
         self.assertEqual(len(channel._paused_queue), 0)
         self.admin_says(channel, "/resume@HermesBot", message_id=12)
         self.assertEqual(adapter.prompts, [])
+
+    def test_the_bots_own_self_task_is_not_queued_while_paused(self):
+        channel, adapter = self.channel()
+        self.admin_says(channel, "/pause@HermesBot", message_id=10)
+        brief = replace(event("@HermesBot a brief the bot gave itself", author_id=ADMIN_ID,
+                              username="alice", is_bot=False, message_id=11),
+                        self_task=True)
+        run(channel.handle_event(brief))
+        self.assertEqual(len(channel._paused_queue), 0)
+        self.admin_says(channel, "/resume@HermesBot", message_id=12)
+        self.assertEqual(adapter.prompts, [])
+
+    def test_a_machine_status_resume_delivers_queued_messages(self):
+        channel, adapter = self.channel()
+        self.admin_says(channel, "/pause@HermesBot", message_id=10)
+        self.admin_says(channel, "@HermesBot queued before machine resume", message_id=11)
+        self.assertEqual(len(channel._paused_queue), 1)
+        run(channel.handle_event(event(
+            "[A2A v1.1] STATUS to=Hermes intent=RESUME ref=pause", message_id=12)))
+        self.assertFalse(channel._frozen)
+        self.assertEqual(len(channel._paused_queue), 0)
+        self.assertEqual(len(adapter.prompts), 1)
+        self.assertIn("queued before machine resume", adapter.prompts[0])
+
+    def test_a_restart_that_comes_up_unfrozen_delivers_the_queue(self):
+        channel, adapter = self.channel()
+        self.admin_says(channel, "/pause@HermesBot", message_id=10)
+        self.admin_says(channel, "@HermesBot queued before an unfrozen restart", message_id=11)
+        self.assertEqual(len(channel._paused_queue), 1)
+        channel._freeze_state_path().unlink()        # freeze gone, queue file left behind
+        again, adapter2 = self.channel()
+
+        async def scenario():
+            import asyncio
+            await again._restore_freeze_state()
+            for _ in range(30):
+                await asyncio.sleep(0)
+
+        run(scenario())
+        self.assertFalse(again._frozen)
+        self.assertEqual(len(again._paused_queue), 0)
+        self.assertEqual(len(adapter2.prompts), 1)
+        self.assertIn("queued before an unfrozen restart", adapter2.prompts[0])
 
     def test_an_unaddressed_message_is_not_queued(self):
         channel, adapter = self.channel()

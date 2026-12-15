@@ -1642,6 +1642,9 @@ async def bus_poll_once(channel: Any, *,
                 else:
                     if hasattr(channel, "_set_frozen"):
                         channel._set_frozen(False, envelope.ref)
+                        drain_now = getattr(channel, "_drain_paused_now", None)
+                        if drain_now is not None:
+                            await drain_now()
                 outcome.delivered.append(message_id)
                 seen[message_id] = None
                 continue

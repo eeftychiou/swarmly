@@ -1207,6 +1207,7 @@ class AgentChannel:
         # Messages aimed at this bot while it is paused, delivered on resume within 24 h.
         self._paused_queue = PausedQueue(_state_file(config, "paused-queue"),
                                          clock=lambda: self._wall())
+        self._paused_drain_task: Optional[asyncio.Task] = None
         self._inflight: Set[Tuple[Any, Any]] = set()
         self._shutting_down = False
         # The admin's /hold (admin, 23 Oct): the swarm answers but starts nothing, and no
@@ -3941,6 +3942,7 @@ class AgentChannel:
         self._note_state(frozen=frozen, ref=ref)
         """Apply and persist the freeze flag so a restart cannot silently release it."""
         was = bool(self._frozen)
+        was_ref = self._freeze_ref
         self._frozen = frozen
         self._freeze_ref = ref if frozen else None
         self._freeze_until = until if frozen else None
@@ -3952,6 +3954,10 @@ class AgentChannel:
         self._frozen_told.clear()
         if not frozen:
             self._quota_failures = 0
+        if not frozen and was and was_ref == "pause":
+            # Leaving a pause through any door (typed /resume, a CONTROL note, a machine
+            # STATUS RESUME) delivers what was queued while paused.
+            self._drain_paused_soon()
         if was != bool(frozen):
             # A pause or a resume somebody just applied (#450): beat now, so the peers' cards
             # stop showing the state this bot has already left. Asked before the write, so a
@@ -3970,6 +3976,15 @@ class AgentChannel:
             logger.warning("freeze state could not be persisted: %s", exc)
 
     async def _restore_freeze_state(self) -> None:
+        """Re-apply a persisted freeze on startup, then drain any queue left behind.
+
+        A bot that comes up unfrozen with messages still queued (the resume was saved but the
+        drain was not) delivers them now instead of waiting for a later pause/resume."""
+        await self._apply_saved_freeze()
+        if not self._frozen and not self._pause_pending:
+            self._drain_paused_soon()
+
+    async def _apply_saved_freeze(self) -> None:
         """Re-apply a persisted freeze on startup and re-announce it once.
 
         A quota freeze whose end has passed is not restored: the quota is back. One saved
@@ -4141,17 +4156,31 @@ class AgentChannel:
                                  queued_event.message_id)
         return delivered
 
-    def _drain_paused_soon(self) -> None:
-        """Schedule the paused-queue drain from a synchronous resume path (a CONTROL note)."""
+    def _drain_paused_soon(self) -> Optional[asyncio.Task]:
+        """Schedule the paused-queue drain from a synchronous resume path (a CONTROL note).
+
+        At most one drain runs at a time; a second request returns the running task."""
         if self._frozen or self._pause_pending or len(self._paused_queue) == 0:
-            return
+            return None
+        running = self._paused_drain_task
+        if running is not None and not running.done():
+            return running
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            return
+            return None
         task = loop.create_task(self._drain_paused_queue())
+        self._paused_drain_task = task
         self._self_tasks.add(task)
         self._self_tasks = {t for t in self._self_tasks if not t.done()}
+        return task
+
+    async def _drain_paused_now(self) -> None:
+        """Finish a paused-queue drain before the current handler returns (if one is due)."""
+        task = self._drain_paused_soon()
+        if task is None or task is asyncio.current_task():
+            return
+        await task
 
     async def _note_adapter_failure(self, detail: str) -> None:
         """#49.E: repeated quota-signature failures freeze the channel before the ticket storm.
@@ -6394,7 +6423,6 @@ class AgentChannel:
                 self._notice_soon(format_message(Envelope(
                     type=MessageType.STATUS, to="*", intent="RESUMED", ref="pause",
                     rev=self._running_revision), f"▶ {self.config.identity.alias} resumed."))
-                self._drain_paused_soon()
         elif action == "bot.restart":
             # Asked for, not carried out: the shutdown takes this bot's own connection with
             # it, so a press that restarted here could not send its CONTROL note or answer
@@ -12618,9 +12646,11 @@ class AgentChannel:
         control_reply = await self._handle_freeze_status(envelope, event)
         if control_reply is not None:
             self.stats.handled += 1
-            return await self.send(control_reply, reply_to_message_id=event.message_id,
+            sent = await self.send(control_reply, reply_to_message_id=event.message_id,
                                    chat_id=event.chat_id, thread_id=event.thread_id,
                                    allow_when_frozen=True)
+            await self._drain_paused_now()
+            return sent
 
         # §5: a machine ACK addressed to us closes an outstanding request and never reaches the
         # adapter — handled before the routing gate, whose terminal-ack filter would drop it.
@@ -12734,8 +12764,7 @@ class AgentChannel:
                     self._announce_resumed = False
                     await self.send(self._resumed_notice("the admin resumed it"),
                                     allow_when_frozen=True, notice=True)
-            if not self._frozen and not self._pause_pending:
-                await self._drain_paused_queue()
+            await self._drain_paused_now()
             return sent
 
         # A typed control (`ctl:confirm:ab12`) means exactly what the button means. The words
@@ -14179,6 +14208,9 @@ class AgentChannel:
         self._pause_pending = False
         self._pause_quiet = False
         self._set_frozen(False, None)
+        if not self._frozen:
+            # Also catches a queue left from a pending pause ([#726]): drain on every resume.
+            self._drain_paused_soon()
         return was
 
     def held(self) -> bool:
