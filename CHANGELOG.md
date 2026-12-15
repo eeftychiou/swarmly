@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **Agents repair their own `.venv`.** Every turn's "Dev environment" line, and the QA role,
+  now say the environment is the agent's to manage: a missing package or a version off
+  `uv.lock` is fixed in `.venv` (`uv sync --frozen --all-extras`), not asked of the operator.
 - **A sandboxed agent's `.venv` matches `uv.lock`.** The sandbox image had no uv, so a
   folder's setup fell back to `pip install -e .[...]`, which picks the newest versions rather
   than the locked ones, and once marked done it was never set up again: Codex could not run

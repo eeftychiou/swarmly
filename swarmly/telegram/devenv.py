@@ -54,6 +54,13 @@ STARTED = ".swarmly-devenv-started"
 #: The default limit for a folder's whole setup (an editable install with all extras, or
 #: ``uv sync``). It holds the topic's turn, so it is one budget for all steps, not per step.
 DEFAULT_TIMEOUT = 900.0
+#: Said after every "Dev environment" line (#747): the environment is the agent's to fix. Live,
+#: 15 Dec: Codex found .venv's versions off uv.lock and asked the operator to fix its env.
+SELF_REPAIR = ("The environment is yours to manage: if an import fails or a version is not "
+               "the locked one, repair .venv yourself (with a uv.lock: uv sync --frozen "
+               "--all-extras, or .venv/bin/python -m pip install uv first if uv is missing; "
+               "otherwise .venv/bin/python -m pip install ...) and carry on. Do not ask the "
+               "operator to fix it, and never install outside .venv.")
 #: How long a failed setup waits before the next turn in that folder tries again.
 RETRY_SECONDS = 1800.0
 #: The requirement files a Python setup installs when they are present.
@@ -359,7 +366,7 @@ class DevenvManager:
                 self._done[key] = ("", True, self._clock())
                 return ""
             if not plan.steps:
-                line = f"Dev environment: ready ({plan.ready})."
+                line = f"Dev environment: ready ({plan.ready}). {SELF_REPAIR}"
                 self._done[key] = (line, True, self._clock())
                 return line
             started = self._clock()
@@ -377,12 +384,13 @@ class DevenvManager:
                                    shown, reason)
                     line = (f"Dev environment: the transport's setup failed at `{shown}` "
                             f"({reason}). Finish it yourself before running tests, e.g. "
-                            "create .venv and install the project with its test extras.")
+                            "create .venv and install the project with its test extras. "
+                            f"{SELF_REPAIR}")
                     self._done[key] = (line, False, self._clock())
                     return line
             logger.info("dev environment in %s is ready (%.0fs)", key,
                         self._clock() - started)
-            line = f"Dev environment: ready ({plan.ready})."
+            line = f"Dev environment: ready ({plan.ready}). {SELF_REPAIR}"
             self._done[key] = (line, True, self._clock())
             return line
 
