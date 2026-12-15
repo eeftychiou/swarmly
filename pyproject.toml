@@ -17,7 +17,7 @@ requires-python = ">=3.10"
 # A plain `pip install swarmly` runs everything the quickstart uses: the Telegram transport,
 # Ed25519 signing (swarmly-keygen) and the swarm kernel. Only Google Drive is an extra.
 dependencies = [
-    "aiogram>=3.13.0",
+    "aiogram>=3.13.0,<3.32",
     "pyyaml>=6.0",
     "cryptography>=42.0.0",
     "tomli>=1.1.0; python_version < '3.11'",
@@ -55,7 +55,7 @@ a2a-keygen = "swarmly._aliases:a2a_keygen"
 # `pip install "swarmly[telegram,crypto]"` lines keep working.
 [project.optional-dependencies]
 crypto = ["cryptography>=42.0.0"]
-telegram = ["aiogram>=3.13.0", "pyyaml>=6.0"]
+telegram = ["aiogram>=3.13.0,<3.32", "pyyaml>=6.0"]
 gdrive = ["google-api-python-client>=2.100.0", "google-auth>=2.23.0"]
 swarm = ["cryptography>=42.0.0", "pyyaml>=6.0", "tomli>=1.1.0; python_version < '3.11'"]
 test = ["coverage>=7.4", "pytest>=8.0,<9", "pytest-xdist>=3.5", "pytest-cov>=5.0"]
@@ -72,6 +72,12 @@ include = ["swarmly*"]
 "swarmly.telegram" = ["prices.yaml", "templates/*.yaml", "templates/*.json",
                       "sandbox_image/Dockerfile", "web/*.html", "web/*.js", "web/*.css"]
 "swarmly.telegram.roles" = ["*.md"]
+
+[tool.pytest.ini_options]
+# aiogram 3.33+ ships a pytest11 autoload plugin; pytest imports aiogram before conftest, so
+# the collection guard in tests/__init__.py could not turn a broken FailFast import into its
+# clear message. The suite never uses aiogram's pytest toolkit, so turn autoload off (#743).
+addopts = "-p no:aiogram"
 
 [tool.ruff]
 target-version = "py310"
