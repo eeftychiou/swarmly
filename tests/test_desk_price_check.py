@@ -442,6 +442,12 @@ class PreservationTests(unittest.TestCase):
         accepted = self.pc.accept_diff([proposal], [proposal["proposal_id"]])
         self.assertEqual(accepted[0]["key"],
                          "prices/dsh/deepseek-flash@2026-12-16")
+        # the book need not deliver its rows sorted: newest still wins
+        unsorted = prices_mod.PriceBook((), (new, old))
+        self.assertEqual(self.pc.diff_prices(unsorted, same), [])
+        unsorted_proposals = self.pc.diff_prices(unsorted, changed)
+        self.assertEqual(len(unsorted_proposals), 1)
+        self.assertEqual(unsorted_proposals[0]["current"]["valid_from"], "2026-12-14")
 
     def test_a_same_day_upstream_never_rewrites_the_existing_row_key(self):
         current = row(valid_from="2026-12-14")
@@ -483,6 +489,44 @@ class PreservationTests(unittest.TestCase):
                         "cache_read": "0.000000099"}}]}, as_of="2026-12-16")
         self.assertEqual(len(parsed), 1)
         self.assertAlmostEqual(parsed[0].usd_per_mtok["cache_read"], 0.006, places=9)
+
+
+    def test_a_glob_row_prefers_the_source_base_model_over_dated_snapshots(self):
+        current = prices_mod.PriceRow.from_dict({
+            "id": "dsh/deepseek-v4-flash", "adapter": "dsh",
+            "model": "deepseek-v4-flash*", "valid_from": "2026-12-14",
+            "usd_per_mtok": {"in": 0.30, "cache_read": 0.006, "out": 1.20},
+            "source": "https://api-docs.deepseek.com/quick_start/pricing",
+            "as_of": "2026-12-14"})
+        payload = {"data": [
+            {"id": "deepseek/deepseek-v4-flash",
+             "pricing": {"prompt": "0.0000003", "completion": "0.0000012",
+                         "input_cache_read": "0.000000006"}},
+            {"id": "deepseek/deepseek-v4-flash-0731",
+             "pricing": {"prompt": "0.00000009", "completion": "0.00000036"}},
+            {"id": "deepseek/deepseek-v4-flash-vision-exp",
+             "pricing": {"prompt": "0.0000002156", "completion": "0.0000008"}},
+        ]}
+        parsed = self.pc.parse_openrouter(payload, as_of="2026-12-16")
+        self.assertEqual(len(parsed), 3)
+        # base model matches the current rates: no snapshot proposal is offered
+        self.assertEqual(self.pc.diff_prices(single_book(current), parsed), [])
+        # a changed base model yields exactly one proposal with the base rate
+        changed_payload = {"data": [
+            {"id": "deepseek/deepseek-v4-flash",
+             "pricing": {"prompt": "0.0000004", "completion": "0.0000015"}},
+            {"id": "deepseek/deepseek-v4-flash-0731",
+             "pricing": {"prompt": "0.00000009", "completion": "0.00000036"}},
+            {"id": "deepseek/deepseek-v4-flash-vision-exp",
+             "pricing": {"prompt": "0.0000002156", "completion": "0.0000008"}},
+        ]}
+        changed = self.pc.parse_openrouter(changed_payload, as_of="2026-12-16")
+        proposals = self.pc.diff_prices(single_book(current), changed)
+        self.assertEqual(len(proposals), 1)
+        self.assertEqual(proposals[0]["source"]["upstream_id"],
+                         "deepseek/deepseek-v4-flash")
+        self.assertAlmostEqual(proposals[0]["proposed"]["usd_per_mtok"]["in"], 0.4,
+                               places=9)
 
 
 class SkippedEntryTests(unittest.TestCase):
@@ -609,6 +653,13 @@ class MalformedUpstreamTests(unittest.TestCase):
         for payload, label in cases:
             with self.subTest(label), self.assertRaises(self.pc.PriceCheckError):
                 self.pc.parse_openrouter(payload, as_of="2026-12-16")
+        for bad_id in ("no-slash", "deepseek/"):
+            with self.subTest(id=bad_id), self.assertRaisesRegex(
+                    self.pc.PriceCheckError, r"expected <provider>/<model>"):
+                self.pc.parse_openrouter(
+                    {"data": [{"id": bad_id,
+                               "pricing": {"prompt": "1", "completion": "2"}}]},
+                    as_of="2026-12-16")
 
     def test_one_bad_entry_refuses_the_whole_upstream(self):
         good = {"deepseek/deepseek-flash": {
