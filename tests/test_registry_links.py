@@ -255,6 +255,7 @@ class LinkFlowTests(unittest.TestCase):
         self.assertEqual((kwargs.get("chat_id"), kwargs.get("thread_id")), (-100, 55))
         self.assertTrue(kwargs.get("notice"))
         self.assertTrue(kwargs.get("silent"))
+        self.assertIs(kwargs.get("address_peers"), False)
         self.assertEqual(len(link.channel.briefs), 1)
         brief = link.channel.briefs[0]
         self.assertIn("[Transport notice]", brief)
@@ -412,7 +413,7 @@ class LinkFlowTests(unittest.TestCase):
         self.assertEqual(len(link.channel.sent), 1)
         self.assertEqual(len(link.channel.briefs), 1)
 
-    def test_a_refused_pin_is_logged_and_reported(self):
+    def test_a_refused_pin_is_logged_and_reported_without_waking_the_coordinator(self):
         link = self.link()
         link.channel.config.projects = {}
         self._record(link)
@@ -428,7 +429,42 @@ class LinkFlowTests(unittest.TestCase):
         self.assertIn("names no repository", logs)
         self.assertEqual(len(link.channel.sent), 1)
         self.assertIn("names no repository", link.channel.sent[0][0])
+        self.assertEqual(link.channel.briefs, [])
+
+    def test_a_new_refusal_line_in_one_topic_posts_a_notice_but_wakes_once_per_window(self):
+        link = self.link()
+        self._record(link)
+
+        async def go():
+            link.note_reply(-100, 55, "PHASE: #700 done")
+            await asyncio.gather(*list(link._tasks))
+            link.clock.t += 1
+            link.note_reply(-100, 55, "PHASE: #701 done")
+            await asyncio.gather(*list(link._tasks))
+
+        with self.assertLogs("swarmly.telegram", level="WARNING") as captured:
+            asyncio.run(go())
+        logs = "\n".join(record.getMessage() for record in captured.records)
+        self.assertIn("PHASE: #700 done", logs)
+        self.assertIn("PHASE: #701 done", logs)
+        self.assertEqual(len(link.channel.sent), 2)
         self.assertEqual(len(link.channel.briefs), 1)
+        self.assertIn("#700 is not linked", link.channel.briefs[0])
+        self.assertEqual(len(link._refusal_told), 2)
+        self.assertEqual(len(link._refusal_wake_told), 1)
+
+        link.clock.t += link.REFUSAL_REPEAT_SECONDS
+
+        async def third():
+            link.note_reply(-100, 55, "PHASE: #702 done")
+            await asyncio.gather(*list(link._tasks))
+
+        with self.assertLogs("swarmly.telegram", level="WARNING"):
+            asyncio.run(third())
+        self.assertEqual(len(link.channel.sent), 3)
+        self.assertEqual(len(link.channel.briefs), 2)
+        self.assertEqual(len(link._refusal_told), 1)
+        self.assertEqual(len(link._refusal_wake_told), 1)
 
     def test_a_wrong_phase_command_is_refused_and_reported(self):
         link = self.link()
