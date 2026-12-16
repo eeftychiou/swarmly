@@ -4088,7 +4088,8 @@ class AgentChannel:
         """A person who addresses a frozen bot is told so, once per topic in a while,
         instead of silence. A paused bot also says a queued message will be delivered on
         resume."""
-        if event.author_is_bot or not self._frozen or not self._may_start_turns(event):
+        if event.author_is_bot or not (self._frozen or self._pause_pending) \
+                or not self._may_start_turns(event):
             return
         if not queued and not (self.mentions_me(event.text or "") or event.replies_to_bot
                                or self._direct_chat(event)):
@@ -4097,7 +4098,12 @@ class AgentChannel:
         if self._clock() - self._frozen_told.get(key, float("-inf")) < FROZEN_REMINDER_SECONDS:
             return
         self._frozen_told[key] = self._clock()
-        text = self._frozen_line()
+        if self._frozen:
+            text = self._frozen_line()
+        else:
+            text = (f"⏸ {self.config.identity.alias} is pausing: it finishes the turn it is "
+                    f"running, then holds. The admin can "
+                    f"/resume@{self.config.identity.name}.")
         if queued:
             hours = max(1, int(round(self._paused_queue.max_age / 3600)))
             text += (f" Your message is queued and will be delivered when it resumes "
@@ -4125,17 +4131,38 @@ class AgentChannel:
         return bool(kept)
 
     async def _drain_paused_queue(self) -> int:
-        """Deliver messages queued while paused, oldest first, once the pause is lifted.
+        """Deliver messages queued while paused, one worker per topic, oldest first.
 
-        Expired entries (older than the queue's 24 h window) are dropped with a log line;
-        if the bot is paused again mid-drain the remaining entries stay queued.
+        Each topic's worker takes its next entry only after the previous turn ended, so a
+        topic's later entries stay on disk until their turn starts while different topics run
+        concurrently. Expired entries are dropped with a log line; a pause mid-drain leaves
+        the rest on disk for the next resume.
         """
-        from swarmly.telegram.inbox import event_from
         if self._frozen or self._pause_pending or self._paused_queue is None:
             return 0
+        loop = asyncio.get_running_loop()
         delivered = 0
         while not self._frozen and not self._pause_pending:
-            entry, expired = self._paused_queue.take()
+            topics = self._paused_queue.topics()
+            if not topics:
+                break
+            workers = [loop.create_task(self._drain_paused_topic(chat_id, thread_id))
+                       for chat_id, thread_id in topics]
+            for task in workers:
+                self._self_tasks.add(task)
+            self._self_tasks = {t for t in self._self_tasks if not t.done()}
+            results = await asyncio.gather(*workers, return_exceptions=True)
+            delivered += sum(result for result in results if isinstance(result, int))
+            if self._frozen or self._pause_pending or not self._paused_queue.topics():
+                break
+        return delivered
+
+    async def _drain_paused_topic(self, chat_id: Any, thread_id: Any) -> int:
+        """Deliver one topic's queued entries in arrival order, leaving the rest on disk."""
+        from swarmly.telegram.inbox import event_from
+        delivered = 0
+        while not self._frozen and not self._pause_pending:
+            entry, expired = self._paused_queue.take_for(chat_id, thread_id)
             for gone in expired:
                 data = gone.get("event") or {}
                 logger.warning("paused queue: dropped message %s from @%s older than %s h",
@@ -4148,6 +4175,7 @@ class AgentChannel:
             except (TypeError, KeyError):
                 logger.warning("paused queue: could not rebuild a queued message; dropping")
                 continue
+            queued_event.paused_queue_entry = entry
             delivered += 1
             try:
                 await self.handle_event(queued_event)
@@ -4159,7 +4187,8 @@ class AgentChannel:
     def _drain_paused_soon(self) -> Optional[asyncio.Task]:
         """Schedule the paused-queue drain from a synchronous resume path (a CONTROL note).
 
-        At most one drain runs at a time; a second request returns the running task."""
+        At most one drain runs at a time; a second request returns the running task, and its
+        loop picks up any entries left on disk after the workers finish."""
         if self._frozen or self._pause_pending or len(self._paused_queue) == 0:
             return None
         running = self._paused_drain_task
@@ -12851,7 +12880,16 @@ class AgentChannel:
                                     allow_when_frozen=True, notice=True)
                 return sent
             queued_paused = False
-            if (self._pause_queue_active() and not event.self_task
+            restored = False
+            entry = getattr(event, "paused_queue_entry", None)
+            if self._pause_queue_active() and entry is not None:
+                logger.info("paused queue: keeping message %s for the next resume "
+                            "(paused before its turn started)", event.message_id)
+                self._paused_queue.restore(entry)
+                queued_paused = True
+                restored = True
+            elif (self._pause_queue_active() and not event.self_task
+                    and not event.author_is_bot
                     and parse_command(event.text or "") is None):
                 decision, reason = self.should_respond(event)
                 if decision:
@@ -12860,7 +12898,7 @@ class AgentChannel:
                 logger.info("routing decision: respond=False (reason: paused; queued for resume)")
             else:
                 logger.info("routing decision: respond=False (reason: transport frozen)")
-            await self._tell_frozen(event, queued=queued_paused)
+            await self._tell_frozen(event, queued=queued_paused and not restored)
             if not queued_paused:
                 self.stats.ignored += 1
             return None
@@ -13193,6 +13231,12 @@ class AgentChannel:
             if stopped():
                 return None
             if self._frozen or self._pause_pending:
+                entry = getattr(event, "paused_queue_entry", None)
+                if entry is not None:
+                    logger.info("paused queue: keeping message %s for the next resume "
+                                "(paused before its turn started)", event.message_id)
+                    self._paused_queue.restore(entry)
+                    return None
                 logger.info("dropping a message held before /pause (from @%s)",
                             event.author_username)
                 self.stats.ignored += 1
