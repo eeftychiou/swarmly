@@ -3,8 +3,14 @@
 The offline guard refuses a push that changes protected paths and reports it on the drift
 inbox; the transport turns that report into one card in the bot's topic. The card has to be
 readable **without a commit id**: the branch, the commit subject, the files and why approval
-is needed, plus the short head for the record. The Approve button binds the exact sha the
-guard held, so a re-push needs a fresh card.
+is needed, plus the short head for the record.
+
+Why protected-path merges are two-step: the bots' gates (review, Security, QA, CI) verify the
+change, and the admin's sign-off on the exact head sha is recorded independently -- no bot can
+approve a protected path alone. The card carries one decision pair, ✅ Approve and ✖️ Dismiss;
+the View PR link is only there to open the PR for inspection. Approval stays two-tap (the
+second tap confirms the head the admin saw), and its confirmation stays valid while the head
+is unchanged, across restarts, rather than timing out (#674, #758).
 
 Pure rendering and bookkeeping: the channel posts the card, `PressPolicy` decides the press,
 and `governance` stores the approval -- all three use this module's values.
@@ -23,9 +29,15 @@ ACTION = "approval"
 #: How many changed protected files a card names before it says how many more.
 SHOW_FILES = 5
 
-#: The two button labels: the approve press carries the bound commit, the link opens the PR.
+#: The decision pair, and the secondary link that only opens the PR for inspection.
 APPROVE_LABEL = "\u2705 Approve"
-OPEN_LABEL = "\U0001f517 Open PR"
+DISMISS_LABEL = "\u2716\ufe0f Dismiss"
+VIEW_LABEL = "\U0001f517 View PR on GitHub"
+#: Kept as an alias for older callers; it is the secondary view link, never a decision.
+OPEN_LABEL = VIEW_LABEL
+
+#: The callback action for dismissing one card without approving it (#758).
+DISMISS_ACTION = "approval_dismiss"
 
 
 @dataclass(frozen=True)
@@ -81,6 +93,7 @@ class Card:
     message_id: Optional[int] = None
     posted_at: float = 0.0
     stale: bool = False
+    dismissed: bool = False
     extra: Dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -115,12 +128,18 @@ def render(request: Request) -> str:
     if title:
         lines.append(f"“{title}”" + (f" — {request.author}" if request.author else ""))
     lines.append("Touches protected paths: " + _files(request.files) + ".")
-    lines.append("Why: the push changes governance files, so it needs the admin's approval "
-                 "for this exact commit.")
+    lines.append("Why: the push changes governance files; the bots' gates verify the change "
+                 "and the admin's sign-off on this exact commit is separate, so no bot can "
+                 "approve protected paths alone.")
     record = f"Commit `{request.short}` on `{request.branch}`" if request.branch \
         else f"Commit `{request.short}`"
     lines.append(record + (f" — asked by {request.asked_by}" if request.asked_by else "") + ".")
-    if not request.number:
+    lines.append(f"{APPROVE_LABEL} asks a second tap to confirm; {DISMISS_LABEL} closes the "
+                 "card without approving.")
+    if request.number:
+        lines.append("🔗 View PR only opens the PR on GitHub to inspect it; it records "
+                     "nothing.")
+    else:
         lines.append("No pull request for this commit yet: the approval binds the commit "
                      "itself (the same commit pushed later keeps this card).")
     return "\n".join(lines)
@@ -146,6 +165,28 @@ def parse_callback(data: str) -> Optional[str]:
     prefix = f"ctl:{ACTION}:"
     text = str(data or "")
     return text[len(prefix):] or None if text.startswith(prefix) else None
+
+
+def dismiss_callback_data(request: Request) -> str:
+    """``ctl:approval_dismiss:<16-hex key>`` for the Dismiss button (#758)."""
+    return f"ctl:{DISMISS_ACTION}:{callback_key(request.repo, request.head)}"
+
+
+def parse_dismiss_callback(data: str) -> Optional[str]:
+    """The card key a dismiss callback names, or None when it is not one."""
+    prefix = f"ctl:{DISMISS_ACTION}:"
+    text = str(data or "")
+    return text[len(prefix):] or None if text.startswith(prefix) else None
+
+
+def confirm_code(card_key: str) -> str:
+    """The durable confirm code for one card, the same across a restart while it is live.
+
+    A normal control's second-tap code lives for seconds in memory; the approval card's
+    request lives for hours and across restarts, so its second tap is bound to the card key
+    instead of a minted code (#758). Only a live, unapproved, undismissed card registers it.
+    """
+    return f"ap{str(card_key or '').strip().lower()}"
 
 
 def fallback_line(request: Request) -> str:
@@ -179,19 +220,24 @@ def request_from_report(data: Any) -> Optional[Request]:
 
 
 def keyboard(request: Request, *, stale: bool = False,
-             approved: bool = False) -> List[List[Dict[str, str]]]:
-    """The card's buttons: the bound approve press, and the PR link when there is one.
+             approved: bool = False, dismissed: bool = False
+             ) -> List[List[Dict[str, str]]]:
+    """The card's buttons: the Approve/Dismiss decision row and a secondary View PR link.
 
-    A stale or already-approved card keeps its Open PR link but loses the Approve button: a
-    button that can only refuse is not worth offering. A local-only request (no PR yet) has
-    no link to open, so the card is prose and one button.
+    Approve and Dismiss are the two decisions; the URL link to the PR sits on its own row
+    below them so it does not read as a second choice (#758). A stale, approved or dismissed
+    card loses both decision buttons but keeps the View PR link when there is one. A
+    local-only request (no PR yet) has no link to open.
     """
-    row: List[Dict[str, str]] = []
-    if not (stale or approved):
-        row.append({"text": APPROVE_LABEL, "callback_data": callback_data(request)})
+    rows: List[List[Dict[str, str]]] = []
+    if not (stale or approved or dismissed):
+        rows.append([
+            {"text": APPROVE_LABEL, "callback_data": callback_data(request)},
+            {"text": DISMISS_LABEL, "callback_data": dismiss_callback_data(request)},
+        ])
     if request.number:
-        row.append({"text": OPEN_LABEL, "url": request.url})
-    return [row] if row else []
+        rows.append([{"text": VIEW_LABEL, "url": request.url}])
+    return rows
 
 
 def summary(request: Request) -> str:
@@ -229,6 +275,7 @@ def card_to_dict(card: Card) -> Dict[str, Any]:
     return {"request": request_to_dict(card.request), "chat_id": int(card.chat_id or 0),
             "thread_id": card.thread_id, "message_id": card.message_id,
             "posted_at": float(card.posted_at or 0.0), "stale": bool(card.stale),
+            "dismissed": bool(card.dismissed),
             "extra": dict(card.extra or {})}
 
 
@@ -247,6 +294,7 @@ def card_from_dict(row: Any) -> Optional[Card]:
             thread_id=int(thread) if thread is not None else None,
             message_id=int(message) if message is not None else None,
             posted_at=float(row.get("posted_at") or 0.0), stale=bool(row.get("stale")),
+            dismissed=bool(row.get("dismissed")),
             extra=dict(row.get("extra") or {}))
     except (TypeError, ValueError):
         return None

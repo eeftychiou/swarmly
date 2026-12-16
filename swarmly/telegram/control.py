@@ -153,6 +153,9 @@ CONTROLS: Tuple[Control, ...] = (
     # the same governance entry `/approve` writes for the commit the card binds.
     Control("approval", "approve this commit", confirm=True, card_only=True,
             note="records the admin's approval for exactly the commit on that card"),
+    # #758: the other half of the card's decision pair -- close it without approving.
+    Control("approval_dismiss", "dismiss this approval request", card_only=True,
+            note="closes the card without approving it"),
 )
 
 _CONTROLS = {control.action: control for control in CONTROLS}
@@ -357,9 +360,10 @@ MENU_COVERAGE: Tuple[Coverage, ...] = (
         "that topic.")),
     Coverage("approve", why=(
         "the card's Approve button is the request (#674): it names the PR and binds the "
-        "exact commit, and its second tap writes the same entry `/approve` does. The card is "
-        "posted in the bot's topic, not on this page, so the control is card-only; /approve "
-        "stays typed for scripting and when no button can be delivered.")),
+        "exact commit, and its second tap writes the same entry `/approve` does. The card "
+        "also asks for Dismiss; its View PR link only opens the PR for inspection. The card "
+        "is posted in the bot's topic, not on this page, so the controls are card-only; "
+        "/approve stays typed for scripting and when no button can be delivered.")),
     Coverage("project", why=(
         "/project add/bind/unbind act on the Telegram topic they are typed in (a dashboard "
         "page never carries raw topic thread ids), and add/remove/import manage swarm-wide "

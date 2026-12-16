@@ -206,7 +206,8 @@ class _Pending:
     action: str
     target: str
     code: str
-    expires: float
+    #: ``None`` for a durable confirmation that stays valid until its owner drops it (#758).
+    expires: Optional[float]
     actor: str = ""
     #: The value the press picked, carried through the second tap so the confirmed action runs
     #: with exactly what the first tap chose (#153).
@@ -301,7 +302,7 @@ class PressPolicy:
         if pending is None:
             return Decision(REFUSED, command=command, reason=EXPIRED,
                             text="That confirmation expired or was already used.")
-        if pending.expires < moment:
+        if pending.expires is not None and pending.expires < moment:
             return Decision(REFUSED, command=command, reason=EXPIRED,
                             text="That confirmation expired before it was used.")
         if pending.actor and str(press.user_id) != pending.actor:
@@ -330,9 +331,23 @@ class PressPolicy:
                                        actor=str(actor or ""), value=command.value)
         return code
 
+    def remember(self, code: str, action: str, target: str = "", *,
+                 actor: str = "") -> None:
+        """Register a durable confirmation that does not expire with time (#758).
+
+        Control codes are one-use and short-lived; an approval card's confirmation stays
+        valid while the card is live (head unchanged, unapproved, undismissed), across
+        restarts, and its owner drops or re-registers it with the card state.
+        """
+        key = str(code or "").strip().lower()
+        if not key:
+            return
+        self._pending[key] = _Pending(action=str(action), target=str(target or ""),
+                                      code=key, expires=None, actor=str(actor or ""))
+
     def _expire(self, moment: float) -> None:
         for code, pending in list(self._pending.items()):
-            if pending.expires < moment:
+            if pending.expires is not None and pending.expires < moment:
                 self._pending.pop(code, None)
 
     def drop(self, code: str) -> bool:

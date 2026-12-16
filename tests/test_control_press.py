@@ -125,6 +125,16 @@ class TestTheSecondTap(unittest.TestCase):
         self.assertEqual(late.verdict, cp.REFUSED)
         self.assertEqual(late.reason, cp.EXPIRED)
 
+    def test_a_remembered_confirmation_does_not_expire(self):
+        row = policy()
+        self.assertTrue(callable(getattr(row, "remember", None)),
+                        "PressPolicy has no durable remember()")
+        row.remember("ap0123456789abcdef", "approval", "cardkey", actor=str(ADMIN_ID))
+        late = row.decide(press("ctl:confirm:ap0123456789abcdef", at=NOW + 30 * 86400))
+        self.assertEqual(late.verdict, cp.RUN)
+        self.assertEqual(late.action, "approval")
+        self.assertEqual(late.target, "cardkey")
+
     def test_dropping_a_code_nobody_minted_says_so(self):
         self.assertFalse(policy().drop("ffff"))
         self.assertFalse(policy().drop(""))

@@ -42,8 +42,8 @@ def request(**kw):
     return ac.Request(**data)
 
 
-def press(data: str, user: int = ADMIN_ID) -> cp.Press:
-    return cp.Press(user_id=user, data=data, at=1000.0)
+def press(data: str, user: int = ADMIN_ID, at: float = 1000.0) -> cp.Press:
+    return cp.Press(user_id=user, data=data, at=at)
 
 
 def approve(channel, req):
@@ -88,10 +88,14 @@ class CardTests(unittest.TestCase):
         self.assertNotIn(HEAD, text)                        # never the full sha to read or type
         self.assertIn("swarmly/telegram/roles/qa-tester.md", text)
         self.assertIn("asked by DeepSeek", text)
+        rows = buttons(channel.bot.sent[0]["reply_markup"])
         found = flat(channel.bot.sent[0]["reply_markup"])
         self.assertIn(("✅ Approve", "ctl:approval:" + request().key, None), found)
-        self.assertIn(("🔗 Open PR", None, "https://github.com/eeftychiou/swarmly/pull/671"),
-                      found)
+        self.assertIn(("✖️ Dismiss", "ctl:approval_dismiss:" + request().key, None), found)
+        self.assertIn(("🔗 View PR on GitHub", None,
+                       "https://github.com/eeftychiou/swarmly/pull/671"), found)
+        self.assertEqual([b[0] for b in rows[0]], ["✅ Approve", "✖️ Dismiss"])
+        self.assertEqual([b[0] for b in rows[1]], ["🔗 View PR on GitHub"])
 
     def test_a_local_only_card_offers_no_dead_pr_button(self):
         channel = self.channel()
@@ -99,7 +103,7 @@ class CardTests(unittest.TestCase):
         text = channel.bot.sent[0]["text"]
         self.assertIn("No pull request", text)
         self.assertEqual([b[0] for b in flat(channel.bot.sent[0]["reply_markup"])],
-                         ["✅ Approve"])
+                         ["✅ Approve", "✖️ Dismiss"])
 
     def test_a_new_head_marks_the_old_card_stale_and_posts_a_fresh_one(self):
         channel = self.channel()
@@ -291,6 +295,117 @@ class PressTests(unittest.TestCase):
         self.assertIn("95de3e0", reply)
         self.assertIn("2m", reply)
         self.assertIn("live card", reply)
+
+
+class ApprovalDelayAndDismissTests(unittest.TestCase):
+    def channel(self, config=None):
+        config = config or make_config(control={"chat_id": GROUP, "topic_id": 307})
+        channel = make_channel(config)
+        channel.bot = FakeBot(shared_pin=True)
+        channel.control_round = lambda: None
+        return channel
+
+    def test_a_card_approved_after_a_long_delay_is_recorded(self):
+        channel = self.channel()
+        run(channel._post_approval_card(request(), now=1000.0))
+        asked = {}
+        text = run(channel.handle_control_press(
+            press(ac.callback_data(request()), at=1000.0 + 6 * 3600), observed=asked))
+        self.assertEqual(asked.get("verdict"), cp.CONFIRM)
+        self.assertNotIn("minute", text)                     # no short expiry promise
+        done = {}
+        reply = run(channel.handle_control_press(
+            press("ctl:confirm:" + asked["code"], at=1000.0 + 12 * 3600), observed=done))
+        self.assertEqual(done.get("verdict"), cp.RUN, reply)
+        self.assertIn("Approved", reply)
+        self.assertIn("eeftychiou/swarmly#671", channel._approvals)
+
+    def test_a_pending_confirmation_survives_a_restart(self):
+        with TemporaryDirectory() as tmp:
+            config = make_config(control={"chat_id": GROUP, "topic_id": 307})
+            config.source_path = Path(tmp) / "config.yaml"
+            config.state.dir = tmp
+            channel = self.channel(config)
+            run(channel._post_approval_card(request(), now=1000.0))
+            asked = {}
+            run(channel.handle_control_press(press(ac.callback_data(request())),
+                                             observed=asked))
+            self.assertEqual(asked.get("verdict"), cp.CONFIRM)
+
+            restarted = make_config(control={"chat_id": GROUP, "topic_id": 307})
+            restarted.source_path = config.source_path
+            restarted.state.dir = tmp
+            again = self.channel(restarted)
+            done = {}
+            reply = run(again.handle_control_press(
+                press("ctl:confirm:" + asked["code"], at=1000.0 + 86400.0),
+                observed=done))
+            self.assertEqual(done.get("verdict"), cp.RUN, reply)
+            self.assertIn("eeftychiou/swarmly#671", again._approvals)
+
+    def test_a_card_is_still_actionable_after_a_restart(self):
+        with TemporaryDirectory() as tmp:
+            config = make_config(control={"chat_id": GROUP, "topic_id": 307})
+            config.source_path = Path(tmp) / "config.yaml"
+            config.state.dir = tmp
+            channel = self.channel(config)
+            run(channel._post_approval_card(request(), now=1000.0))
+
+            restarted = make_config(control={"chat_id": GROUP, "topic_id": 307})
+            restarted.source_path = config.source_path
+            restarted.state.dir = tmp
+            again = self.channel(restarted)
+            asked, done = {}, {}
+            run(again.handle_control_press(press(ac.callback_data(request())),
+                                           observed=asked))
+            self.assertEqual(asked.get("verdict"), cp.CONFIRM)
+            reply = run(again.handle_control_press(
+                press("ctl:confirm:" + asked["code"], at=1000.0 + 86400.0),
+                observed=done))
+            self.assertEqual(done.get("verdict"), cp.RUN, reply)
+            self.assertIn("eeftychiou/swarmly#671", again._approvals)
+
+    def test_a_moved_head_invalidates_an_earlier_second_tap(self):
+        channel = self.channel()
+        run(channel._post_approval_card(request()))
+        asked = {}
+        run(channel.handle_control_press(press(ac.callback_data(request())),
+                                         observed=asked))
+        self.assertEqual(asked.get("verdict"), cp.CONFIRM)
+        run(channel._post_approval_card(request(head=NEW)))
+        done = {}
+        run(channel.handle_control_press(press("ctl:confirm:" + asked["code"]),
+                                         observed=done))
+        self.assertEqual(done.get("verdict"), cp.REFUSED)
+        self.assertEqual(channel._approvals, {})
+
+    def test_dismiss_closes_the_card_without_approving(self):
+        channel = self.channel()
+        run(channel._post_approval_card(request()))
+        dismissed = {}
+        reply = run(channel.handle_control_press(
+            press("ctl:approval_dismiss:" + request().key), observed=dismissed))
+        self.assertEqual(dismissed.get("verdict"), cp.RUN, reply)
+        self.assertIn("Dismissed", reply)
+        self.assertIn("dismissed", channel._approval_refusal(request().key).lower())
+        self.assertEqual(channel._approvals, {})
+        self.assertIn("Dismissed", channel.bot.edits[-1]["text"])
+        shown = [b[1] for b in flat(channel.bot.edits[-1]["reply_markup"])]
+        self.assertFalse([data for data in shown if str(data or "").startswith("ctl:approval")])
+        observed = {}
+        run(channel.handle_control_press(press(ac.callback_data(request())),
+                                         observed=observed))
+        self.assertEqual(observed.get("verdict"), cp.REFUSED)
+        self.assertEqual(channel._approvals, {})
+
+    def test_a_dismissed_card_is_not_revived_by_a_replayed_report(self):
+        channel = self.channel()
+        run(channel._post_approval_card(request(), report_at=1000.0))
+        run(channel.handle_control_press(
+            press("ctl:approval_dismiss:" + request().key)))
+        run(channel._post_approval_card(request(), report_at=1000.0))
+        self.assertIn("dismissed",
+                      channel._approval_refusal(request().key).lower())
 
 
 class DriftReportTests(unittest.TestCase):

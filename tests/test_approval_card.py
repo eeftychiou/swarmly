@@ -63,6 +63,40 @@ class ButtonTests(unittest.TestCase):
         self.assertIn("/approve eeftychiou/swarmly#<N> 95de3e0", line)
 
 
+class KeyboardTests(unittest.TestCase):
+    def test_approve_and_dismiss_are_the_decision_row_and_view_pr_is_secondary(self):
+        rows = ac.keyboard(request())
+        self.assertEqual(len(rows), 2, rows)
+        self.assertEqual([button["text"] for button in rows[0]],
+                         ["\u2705 Approve", "\u2716\ufe0f Dismiss"])
+        self.assertEqual(rows[0][0]["callback_data"], ac.callback_data(request()))
+        self.assertEqual(rows[0][1]["callback_data"],
+                         "ctl:approval_dismiss:" + request().key)
+        self.assertEqual(rows[1], [{"text": "\U0001f517 View PR on GitHub",
+                                    "url": "https://github.com/eeftychiou/swarmly/pull/671"}])
+
+    def test_a_local_only_card_offers_approve_and_dismiss_without_a_dead_link(self):
+        rows = ac.keyboard(request(number=0, title=""))
+        self.assertEqual([button["text"] for button in rows[0]],
+                         ["\u2705 Approve", "\u2716\ufe0f Dismiss"])
+        self.assertEqual(len(rows), 1)
+
+    def test_inactive_cards_lose_both_decisions_but_keep_the_view_link(self):
+        for flag in ({"stale": True}, {"approved": True}, {"dismissed": True}):
+            with self.subTest(flag=flag):
+                rows = ac.keyboard(request(), **flag)
+                callbacks = [button.get("callback_data")
+                             for row in rows for button in row]
+                self.assertEqual(callbacks, [None])          # only the URL button remains
+                self.assertEqual(rows[0][0]["url"],
+                                 "https://github.com/eeftychiou/swarmly/pull/671")
+
+    def test_a_dismissed_card_round_trips_through_its_file_form(self):
+        card = ac.Card(request=request(), dismissed=True)
+        again = ac.card_from_dict(ac.card_to_dict(card))
+        self.assertTrue(again.dismissed)
+
+
 class StaleTests(unittest.TestCase):
     def test_a_moved_head_makes_the_card_stale(self):
         card = ac.Card(request=request())
