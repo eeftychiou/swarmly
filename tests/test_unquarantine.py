@@ -569,6 +569,19 @@ class TestSignedReleases(unittest.TestCase):
         ch.state_link.quarantine_releases["g:2"] = tampered
         self.assertIn("codex", ch._quarantine_view())
 
+
+    def test_typed_approve_release_without_code_uses_the_live_card(self):
+        from swarmly.telegram import admin_release
+        private, public = admin_release.generate_keypair()
+        ch = self.signed_channel(public, private)
+        quarantined(ch, "codex")
+        card(ch)
+        reply = run(ch.handle_event(admin(f"/approve@HermesBot release {EVENT}")))
+        self.assertIn("released codex", reply)
+        record = ch.state_link.quarantine_releases[EVENT]
+        self.assertTrue(admin_release.verify_release(record, EVENT, public, alias="codex"))
+        self.assertNotIn("codex", ch._quarantine_view())
+
     def test_typed_approve_release_takes_the_same_signing_path(self):
         from swarmly.telegram import admin_release
         private, public = admin_release.generate_keypair()
@@ -588,3 +601,51 @@ class TestSignedReleases(unittest.TestCase):
         self.assertIn("not valid for that event", reply)
         self.assertIn("codex", other._quarantine_view())
         self.assertNotIn("g:2", other.state_link.quarantine_releases)
+
+    def test_the_release_card_approve_button_mints_the_signed_record(self):
+        from swarmly.telegram import admin_release
+        from swarmly.telegram import control_press as cp
+        from tests.test_control_center import FakeBot
+        from tests.test_quarantine import _bot
+        from tests.test_telegram_channel import ADMIN_ID
+        private, public = admin_release.generate_keypair()
+        with mock.patch.dict(os.environ, {"TEST_ADMIN_RELEASE_KEY": private}):
+            ch = _bot("Antigravity", "AntigravityBot",
+                      {"Hermes": "HermesBot", "Codex": "CodexBot"})
+            ch.config.security.admin_public_key = public
+            ch.config.security.admin_signing_key_env = "TEST_ADMIN_RELEASE_KEY"
+            ch.bot = FakeBot(shared_pin=True)
+            quarantined(ch, "codex")
+            run(ch._maybe_post_release_card(now=time.time()))
+            self.assertEqual(len(ch.bot.sent), 1)
+            sent = ch.bot.sent[-1]
+            self.assertIn("RELEASE event=", sent["text"])
+            markup = sent.get("reply_markup")
+            self.assertIsNotNone(markup, "release card carries an Approve button")
+            rows = markup["inline_keyboard"] if isinstance(markup, dict) \
+                else markup.inline_keyboard
+            callback = None
+            for row in rows:
+                for button in row:
+                    text = button["text"] if isinstance(button, dict) \
+                        else getattr(button, "text", "")
+                    data = button.get("callback_data") if isinstance(button, dict) \
+                        else getattr(button, "callback_data", None)
+                    if "Approve" in str(text):
+                        callback = data
+            self.assertTrue(callback)
+            asked = {}
+            first = run(ch.handle_control_press(
+                cp.Press(user_id=ADMIN_ID, data=callback, at=time.time()),
+                observed=asked))
+            self.assertEqual(asked.get("verdict"), cp.CONFIRM)
+            done = {}
+            reply = run(ch.handle_control_press(
+                cp.Press(user_id=ADMIN_ID, data=f"ctl:confirm:{asked['code']}",
+                         at=time.time()), observed=done))
+            self.assertEqual(done.get("verdict"), cp.RUN)
+            self.assertIn("Released", reply)
+            record = ch.state_link.quarantine_releases[EVENT]
+            self.assertTrue(admin_release.verify_release(record, EVENT, public,
+                                                         alias="codex"))
+            self.assertNotIn("codex", ch._quarantine_view())

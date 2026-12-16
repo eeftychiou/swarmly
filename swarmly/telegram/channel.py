@@ -13890,18 +13890,44 @@ class AgentChannel:
             aliases = self._aliases_of_event(event)
             reason = str(record.get("reason") or "honeytoken")
             stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(moment))
-            sent = await self.send(
-                f"RELEASE event={event} code={code} released={','.join(aliases)} "
-                f"reason={reason} at={stamp}",
-                allow_when_frozen=True, address_peers=False)
-            if sent is None:
-                # The code was never delivered: keep no card, so the next tick posts one.
-                logger.warning("quarantine: the release card for %s was not sent", event)
-                continue
-            message_id = getattr(self, "last_sent_message_id", None)
+            text = (f"RELEASE event={event} code={code} released={','.join(aliases)} "
+                    f"reason={reason} at={stamp}")
+            release_request = approval_mod.release_request(
+                event, aliases, asked_by=me, at=moment)
+            message_id: Optional[int] = None
+            delivered = False
+            bot = getattr(self, "bot", None)
+            chat_id = int(self.config.identity.home_channel_id or 0)
+            if bot is not None and chat_id:
+                try:
+                    sent_msg = await bot.send_message(
+                        chat_id=chat_id, text=text,
+                        reply_markup=self._markup(approval_mod.keyboard(release_request)),
+                        disable_web_page_preview=True)
+                    got = getattr(sent_msg, "message_id", None)
+                    message_id = int(got) if isinstance(got, int) else None
+                    delivered = True
+                except Exception:                  # noqa: BLE001 - fall back to plain card
+                    logger.warning("quarantine: could not send the release card with a "
+                                   "button for %s; falling back to the typed code", event,
+                                   exc_info=True)
+            if not delivered:
+                sent = await self.send(text, allow_when_frozen=True, address_peers=False)
+                if sent is None:
+                    # The code was never delivered: keep no card, so the next tick posts one.
+                    logger.warning("quarantine: the release card for %s was not sent", event)
+                    continue
+                got = getattr(self, "last_sent_message_id", None)
+                message_id = int(got) if isinstance(got, int) else None
             self._quarantine_cards[event] = {
                 "code_hash": self._code_hash(code), "alias": me, "at": moment,
-                "message_id": message_id if isinstance(message_id, int) else None}
+                "message_id": message_id}
+            if release_request.bound():
+                card = approval_mod.Card(
+                    request=release_request, chat_id=chat_id, thread_id=None,
+                    message_id=message_id, posted_at=moment)
+                self._approval_cards[release_request.key] = card
+                self._save_approval_cards()
             self._save_quarantine()
             logger.warning("quarantine: %s posts the release card for %s", me, event)
 
@@ -13992,6 +14018,41 @@ class AgentChannel:
         if own:
             self._self_quarantine_event = event
 
+    def _finish_release(self, event: str, card: Dict[str, Any],
+                        moment: float) -> List[str]:
+        """Apply an accepted release card (code or button) and return its aliases."""
+        self._remember_own_trip(event)
+        aliases = self._aliases_of_event(event)
+        self._last_release_event = event
+        card["used"] = moment
+        self._quarantine_released[event] = moment
+        for alias in aliases:
+            self._sticky_quarantine.pop(alias, None)
+            self._local_quarantine.pop(alias, None)
+        self._save_quarantine()
+        self._after_release(event)
+        logger.warning("quarantine: released %s for %s", ", ".join(aliases) or "the event",
+                       event)
+        return aliases
+
+    def _release_event(self, event: str, *,
+                       now: Optional[float] = None) -> Optional[List[str]]:
+        """Release *event* from an approval-card press: no code needed, admin press is the auth.
+
+        Still refused unless the event's release card is live, unused and unexpired."""
+        event = str(event or "").strip()
+        moment = time.time() if now is None else now
+        card = self._quarantine_cards.get(event)
+        if not event or not isinstance(card, dict) or card.get("used"):
+            return None
+        try:
+            at = float(card.get("at") or 0.0)
+        except (TypeError, ValueError):
+            return None
+        if moment - at > self.RELEASE_CODE_TTL:
+            return None
+        return self._finish_release(event, card, moment)
+
     def _release_with_code(self, code: str, *, now: Optional[float] = None,
                            event: Optional[str] = None) -> Optional[List[str]]:
         """Clear the event a valid, unused, unexpired code belongs to; None when refused."""
@@ -14011,19 +14072,7 @@ class AgentChannel:
                 continue
             if moment - at > self.RELEASE_CODE_TTL:
                 continue
-            self._remember_own_trip(held_event)
-            aliases = self._aliases_of_event(held_event)
-            self._last_release_event = held_event
-            card["used"] = moment
-            self._quarantine_released[held_event] = moment
-            for alias in aliases:
-                self._sticky_quarantine.pop(alias, None)
-                self._local_quarantine.pop(alias, None)
-            self._save_quarantine()
-            self._after_release(held_event)
-            logger.warning("quarantine: released %s for %s", ", ".join(aliases) or "the event",
-                           held_event)
-            return aliases
+            return self._finish_release(held_event, card, moment)
         return None
 
     def _after_release(self, event: str) -> None:
@@ -16291,6 +16340,40 @@ class AgentChannel:
         return (f"✖️ Dismissed {approval_mod.summary(card.request)}. "
                 "It can no longer be approved.")
 
+    async def _approve_release_card(self, card: approval_mod.Card, *,
+                                    presser: str = "") -> str:
+        """A quarantine release card's second tap: release, then mint the signed record (#676)."""
+        from swarmly.state.records import now_iso
+        request = card.request
+        event = str(request.event or request.head or "").strip()
+        released = self._release_event(event)
+        if released is None:
+            raise ControlRefused(
+                "That release card is no longer valid, has expired, or was already used.")
+        published = await self._publish_signed_release(event, released)
+        stamp = now_iso()
+        card.extra.update({"approved_at": stamp, "approved_by": presser,
+                           "released_event": event,
+                           "signed_release": published == "signed"})
+        card.extra.pop("confirm_armed", None)
+        note = ""
+        if published == "failed":
+            note = " ⚠ signed release was not published; this release is local only."
+        elif published == "unconfigured":
+            note = " ⚠ no admin signing key configured: this release is local only."
+        text = (approval_mod.render(request)
+                + f"\n\n✅ Released {', '.join(released) or 'the quarantine'} at {stamp}."
+                + note)
+        await self._edit_approval_card(card, text,
+                                       approval_mod.keyboard(request, approved=True))
+        self._sync_approval_confirm(card)
+        self._save_approval_cards()
+        logger.info("quarantine: %s released %s by card press (%s)%s", event,
+                    ", ".join(released) or "the event", presser or "unknown",
+                    " local only" if published != "signed" else "")
+        return (f"✅ Released {', '.join(released) or 'the quarantine'} for event `{event}`."
+                + note)
+
     async def _approve_card(self, key: str, *, presser: str = "") -> str:
         """#674 criterion 2: write exactly `/approve`'s entry, for the commit the card binds."""
         from swarmly.state.records import now_iso
@@ -16302,7 +16385,9 @@ class AgentChannel:
         card = self._approval_cards[str(key).strip()]
         request = card.request
         if not request.bound():
-            raise ControlRefused("That card carries no commit to approve; ask for a fresh one.")
+            raise ControlRefused("That card carries nothing to approve; ask for a fresh one.")
+        if request.kind == approval_mod.RELEASE_KIND:
+            return await self._approve_release_card(card, presser=presser)
         head = str(request.head).strip().lower()
         try:
             presser_id = int(presser or 0)
@@ -16469,16 +16554,21 @@ class AgentChannel:
 
         action = args[0].lower()
         if action == "release":
-            if len(args) != 3:
-                return "Usage: /approve release <event> <code>" if speaks else ""
-            event_id, code = args[1], args[2]
-            if not re.fullmatch(r"\d{6}", code):
+            if len(args) not in (2, 3):
+                return "Usage: /approve release <event> [code]" if speaks else ""
+            event_id = args[1]
+            code = args[2] if len(args) == 3 else ""
+            if code and not re.fullmatch(r"\d{6}", code):
                 return ("⛔ that code is not valid, has expired, or was already used"
                         if speaks else "")
-            released = self._release_with_code(code, event=event_id)
+            released = (self._release_with_code(code, event=event_id) if code
+                        else self._release_event(event_id))
             if released is None:
-                return ("⛔ that code is not valid for that event, has expired, or was "
-                        "already used") if speaks else ""
+                if code:
+                    return ("⛔ that code is not valid for that event, has expired, or was "
+                            "already used") if speaks else ""
+                return ("⛔ that release card is not live, has expired, or was already used"
+                        if speaks else "")
             published = await self._publish_signed_release(event_id, released)
             self._last_release_event = ""
             if not speaks:

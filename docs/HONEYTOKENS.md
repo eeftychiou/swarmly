@@ -129,9 +129,11 @@ token there would end up in a commit. Nothing is planted at the root of the file
   the pinned key: unsigned, forged or wrongly-scoped records are ignored, so a quarantined
   bot cannot lift its own quarantine even while it holds the swarm lease or writes directly
   to the bus. Relaying the same signed record is harmless and lets a bot that was offline
-  adopt the release when its store refreshes. The admin's typed `/unquarantine@<bot> <code>`
-  and `/approve release <event> <code>` lines both take that signing path; a `/approve`
-  release never opens a request, it records the release directly.
+  adopt the release when its store refreshes. The elected bot's release card carries the
+  same two-tap ✅ Approve button as an approval card: its press releases the event and signs
+  the admin release record. The admin's typed `/unquarantine@<bot> <code>` and
+  `/approve release <event> [code]` lines take the same signing path; a `/approve` release
+  never opens a request, it records the release directly.
 
   **Key setup and rotation (the admin's, never in the repo or a chat).** Generate an
   Ed25519 pair on the admin's machine and keep the private half out of the repository,
