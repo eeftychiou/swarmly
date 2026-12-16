@@ -131,9 +131,10 @@ def _project_threads(channel: Any, key: str) -> List[Tuple[int, int]]:
 def _items(store: Any, threads: Sequence[Tuple[int, int]]) -> Tuple[List[str], set]:
     """The open tracking issues and work items the project's topics record, de-duplicated.
 
-    A closed topic record is skipped, and so is a closed or abandoned link: a finished round
-    leaves the brief's open items. Returns the lines in the project's order and the ``#N``s
-    they name, so owed rows can be matched by item as well as by the topic they were made in.
+    A closed or archived topic record is skipped, and so is a closed or abandoned link: a
+    finished round leaves the brief's open items. Returns the lines in the project's order and
+    the ``#N``s they name, so owed rows can be matched by item as well as by the topic they
+    were made in.
     """
     lines: List[str] = []
     numbered: set = set()
@@ -141,7 +142,8 @@ def _items(store: Any, threads: Sequence[Tuple[int, int]]) -> Tuple[List[str], s
         record = store.read(K.topic(thread_id)) or {}
         if not isinstance(record, dict):
             continue
-        if str(record.get("status") or "open").strip().lower() != "open":
+        status = str(record.get("status") or "open").strip().lower()
+        if record.get("archived") or status != "open":
             continue
         links = record.get("links")
         for link in links or []:
