@@ -44,8 +44,8 @@ import dataclasses
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import (Any, Callable, Dict, Iterable, List, Mapping, MutableMapping,
-                    NamedTuple, Optional, Sequence, Set, Tuple, Union)
+from typing import (TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Mapping,
+                    MutableMapping, NamedTuple, Optional, Sequence, Set, Tuple, Union)
 
 from swarmly.telegram.acks import AckTracker, parse_ttl
 from swarmly.telegram.adapters import AgentAdapter, IncomingMessage, build_adapter
@@ -73,6 +73,9 @@ from swarmly.telegram.config import (EFFORT_LEVELS, MAX_PARALLEL_TURNS, MAX_REPL
 from swarmly.telegram import native as native_cli
 from swarmly.telegram import topic_filter
 from swarmly.telegram.poll import bus_poll_once
+
+if TYPE_CHECKING:  # pragma: no cover
+    from swarmly.transports.base import BusTransport
 from swarmly.telegram.presence import Presence, Pulse, hold_action
 
 from swarmly.telegram import approval_card as approval_mod
@@ -8681,8 +8684,8 @@ class AgentChannel:
                 self._gitbus_seen = {}
         return self._gitbus_seen
 
-    def bus_transport(self, root: Path) -> Any:
-        """The durable-plane transport this agent polls (``bus.transport``; gitbus by default).
+    def bus_transport(self, root: Path) -> Optional[BusTransport]:
+        """The durable-plane transport this agent polls, or ``None`` with ``bus.transport: telegram``.
 
         *root* is the local checkout the poller works from: the gitbus repository for
         ``git``, and the home of local state (locks, ledgers, caches) for every transport.
