@@ -89,6 +89,7 @@ class PauseQueueDeliveryTests(ChannelCase):
         channel, adapter = self.channel()
         self.admin_says(channel, "/pause@HermesBot", message_id=10)
         self.admin_says(channel, "@HermesBot first request", message_id=11)
+        self.wall["t"] += 1
         self.admin_says(channel, "@HermesBot second request", message_id=12)
         self.assertEqual(len(channel._paused_queue), 2)
         self.admin_says(channel, "/resume@HermesBot", message_id=13)
@@ -215,6 +216,7 @@ class PauseQueueDeliveryTests(ChannelCase):
         channel, _adapter = self.channel()
         self.admin_says(channel, "/pause@HermesBot", message_id=10)
         self.admin_says(channel, "@HermesBot first same topic", message_id=11, thread_id=101)
+        self.wall["t"] += 1
         self.admin_says(channel, "@HermesBot second same topic", message_id=12, thread_id=101)
         real_handle = channel.handle_event
         started = []
@@ -239,6 +241,43 @@ class PauseQueueDeliveryTests(ChannelCase):
         self.assertEqual(len(started), 2)
         self.assertIn("first same topic", started[0])
         self.assertIn("second same topic", started[1])
+
+    def test_uneven_topics_drain_without_two_turns_in_one_topic(self):
+        import asyncio
+        channel, _adapter = self.channel()
+        self.admin_says(channel, "/pause@HermesBot", message_id=10)
+        self.admin_says(channel, "@HermesBot a first", message_id=11, thread_id=101)
+        self.wall["t"] += 1
+        self.admin_says(channel, "@HermesBot a second", message_id=12, thread_id=101)
+        self.wall["t"] += 1
+        self.admin_says(channel, "@HermesBot b only", message_id=13, thread_id=102)
+        real_handle = channel.handle_event
+        started = []
+        active = {101: 0, 102: 0}
+        peak = {101: 0, 102: 0}
+
+        async def fake_handle(queued):
+            topic = queued.thread_id
+            active[topic] += 1
+            peak[topic] = max(peak[topic], active[topic])
+            started.append((topic, queued.text))
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            active[topic] -= 1
+
+        channel.handle_event = fake_handle
+
+        async def scenario():
+            await real_handle(event("/resume@HermesBot", author_id=ADMIN_ID, username="alice",
+                                    is_bot=False, message_id=14))
+
+        run(scenario())
+        self.assertEqual(peak, {101: 1, 102: 1})
+        self.assertEqual(len(started), 3)
+        topic_101 = [text for topic, text in started if topic == 101]
+        self.assertIn("a first", topic_101[0])
+        self.assertIn("a second", topic_101[1])
+        self.assertIn("b only", [text for topic, text in started if topic == 102][0])
 
     def test_a_queue_storage_failure_does_not_fail_the_update(self):
         channel, adapter = self.channel()
@@ -324,6 +363,7 @@ class PauseQueueDeliveryTests(ChannelCase):
         self.admin_says(channel, "/pause@HermesBot", message_id=10)
         self.admin_says(channel, "@HermesBot resumed but paused again", message_id=11)
         original_at = channel._paused_queue._entries[0]["at"]
+        before = len(channel._test_sender.sent)
 
         async def freeze_on_route(queued):
             if not (queued.text or "").startswith("/"):
@@ -331,11 +371,13 @@ class PauseQueueDeliveryTests(ChannelCase):
             return False, None
 
         channel._absorb_split = freeze_on_route
-        self.wall["t"] += 5
+        self.wall["t"] += 700
         self.admin_says(channel, "/resume@HermesBot", message_id=12)
         self.assertEqual(adapter.prompts, [])
         self.assertEqual(len(channel._paused_queue), 1)
         self.assertEqual(channel._paused_queue._entries[0]["at"], original_at)
+        after = [sent["text"] for sent in channel._test_sender.sent[before:]]
+        self.assertFalse(any("Your message is queued" in text for text in after), after)
 
     def test_a_pause_and_resume_during_delivery_still_delivers_the_rest(self):
         import asyncio
@@ -548,6 +590,27 @@ class PausedQueueUnitTests(unittest.TestCase):
         self.path.write_text('{"entries": [{"at": 1, "event": "bad"}, {"at": 5, '
                              '"event": {"text": "ok", "chat_id": 1}}]}', encoding="utf-8")
         self.assertEqual(len(inbox_mod.PausedQueue(self.path)), 1)
+
+    def test_take_for_takes_only_its_own_topic_oldest_entry(self):
+        self.queue.add(self.ev("other chat oldest", 1, chat_id=9002, thread_id=7))
+        self.wall["t"] += 1
+        self.queue.add(self.ev("other thread", 2, chat_id=9001, thread_id=8))
+        self.wall["t"] += 1
+        self.queue.add(self.ev("own topic oldest", 3, chat_id=9001, thread_id=7))
+        self.wall["t"] += 1
+        self.queue.add(self.ev("own topic newer", 4, chat_id=9001, thread_id=7))
+        self.wall["t"] += 1
+        self.queue.add(self.ev("other thread newer", 5, chat_id=9001, thread_id=8))
+        entry, expired = self.queue.take_for(9001, 7)
+        self.assertEqual(expired, [])
+        self.assertEqual(entry["event"]["text"], "own topic oldest")
+        second, _ = self.queue.take_for(9001, 7)
+        self.assertEqual(second["event"]["text"], "own topic newer")
+        self.assertEqual(len(self.queue), 3)
+        other, _ = self.queue.take_for(9001, 8)
+        self.assertEqual(other["event"]["text"], "other thread")
+        last, _ = self.queue.take_for(9002, 7)
+        self.assertEqual(last["event"]["text"], "other chat oldest")
 
     def test_restore_keeps_the_entry_place_and_original_expiry(self):
         self.queue.add(self.ev("first", 1))
