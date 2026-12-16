@@ -359,6 +359,11 @@ class DevenvManager:
         picks up the finished line. Blocking: worker threads only."""
         key = self._key(folder)
         with self._lock:
+            # A folder already set up (or failed, inside its retry window) answers at once:
+            # no thread, so even a zero wait gets the real line, not "still setting up".
+            done = self._done.get(key)
+            if done is not None and (done[1] or self._clock() - done[2] < RETRY_SECONDS):
+                return done[0]
             job = self._jobs.get(key)
             if job is None or not job[0].is_alive():
                 thread = threading.Thread(target=self._job, args=(folder,), daemon=True,
