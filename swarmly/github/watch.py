@@ -1453,13 +1453,12 @@ class GitHubWatcher:
                         logger.warning("CI watch %s could not be classified: %s", key, exc)
                         continue
                     if kind is None:
-                        logger.info("stopped watching %s for CI: GitHub could not say whether "
-                                    "it is a pull request", key)
-                        self.ci_state.drop(key)
-                        dropped.add(key)
-                        changed = True
-                        continue
-                    if isinstance(kind, tuple) and len(kind) == 2:
+                        # A gh hiccup (timeout, rate limit, missing gh) is not proof it is an
+                        # issue: fall through to pr_checks, which drops a real issue quietly
+                        # and still polls a real PR (#735).
+                        logger.debug("CI watch %s: could not classify #%s; trying pr_checks",
+                                     key, number)
+                    elif isinstance(kind, tuple) and len(kind) == 2:
                         _state, is_pr = kind
                         if not is_pr:
                             logger.debug("stopped watching %s for CI: #%s is an issue, not a "

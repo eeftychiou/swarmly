@@ -255,8 +255,8 @@ class TestCIWake(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(client.kind_calls, [(REPO, 20)])   # cached as a PR
             self.assertEqual(len(adapter.received), 1)
 
-    async def test_an_unclassifiable_watch_is_not_called_a_pr(self):
-        """A watch GitHub cannot classify is dropped instead of guessing pr_checks."""
+    async def test_an_unclassifiable_pr_watch_is_still_polled_and_wakes(self):
+        """#735: a gh failure classifying the kind must not drop a real PR's CI watch."""
         class NoKind(FakeGitHub):
             def ref_kind_state(self, repo, number):
                 self.kind_calls.append((repo, int(number)))
@@ -268,10 +268,33 @@ class TestCIWake(unittest.IsolatedAsyncioTestCase):
             watcher = watcher_for(tmp, client, channel)
             watch_pr(watcher)
             outcome = await watcher.poll_once()
-            self.assertEqual(client.calls, [])
+            self.assertEqual(client.kind_calls, [(REPO, 20)])
+            self.assertEqual(client.calls, [(REPO, 20)])
+            self.assertEqual(outcome.errors, [])
+            self.assertEqual(outcome.ci_wakes, 1)
+            self.assertEqual(len(adapter.received), 1)
+            self.assertEqual(list(CIWatchState.load(watcher.ci_state_path).watches), [])
+
+    async def test_an_unclassifiable_issue_watch_falls_through_to_missing_checks(self):
+        class NoKind(FakeGitHub):
+            def ref_kind_state(self, repo, number):
+                self.kind_calls.append((repo, int(number)))
+                return None
+
+        with TemporaryDirectory() as tmp:
+            client = NoKind([])                      # pr_checks returns None: not a PR
+            channel, adapter = fake_channel()
+            watcher = watcher_for(tmp, client, channel)
+            watch_pr(watcher)
+            with self.assertLogs("swarmly.github.watch", level="INFO") as captured:
+                outcome = await watcher.poll_once()
+            self.assertEqual(client.kind_calls, [(REPO, 20)])
+            self.assertEqual(client.calls, [(REPO, 20)])
             self.assertEqual(outcome.errors, [])
             self.assertEqual(adapter.received, [])
             self.assertEqual(list(CIWatchState.load(watcher.ci_state_path).watches), [])
+            self.assertTrue(any("gh has no checks for it" in r.getMessage()
+                                for r in captured.records), captured.output)
 
     async def test_a_classification_error_is_recorded_and_the_watch_kept(self):
         class BrokenKind(FakeGitHub):
@@ -319,6 +342,27 @@ class TestCIWake(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(outcome.ci_wakes, 1)
             self.assertEqual(client.calls, [(REPO, 20)])
             self.assertEqual(len(adapter.received), 1)
+
+    async def test_a_wrong_length_kind_tuple_falls_back_to_checks(self):
+        class WrongTuple(FakeGitHub):
+            def __init__(self, checks, kind):
+                super().__init__(checks)
+                self.kind = kind
+
+            def ref_kind_state(self, repo, number):
+                self.kind_calls.append((repo, int(number)))
+                return self.kind
+
+        for kind in (("open",), ("open", True, "extra")):
+            with self.subTest(kind=kind), TemporaryDirectory() as tmp:
+                client = WrongTuple([passed()], kind)
+                channel, adapter = fake_channel()
+                watcher = watcher_for(tmp, client, channel)
+                watch_pr(watcher)
+                outcome = await watcher.poll_once()
+                self.assertEqual(client.calls, [(REPO, 20)])
+                self.assertEqual(outcome.ci_wakes, 1)
+                self.assertEqual(len(adapter.received), 1)
 
     async def test_the_terminal_run_wakes_the_agent_once(self):
         with TemporaryDirectory() as tmp:
