@@ -1428,10 +1428,12 @@ class GitHubWatcher:
                                router: Optional[ProjectRouter] = None) -> None:
         """Wake each waiting agent once when its PR's checks reach a terminal state (#24).
 
-        A watch is dropped when it fires, when its PR is gone, or after ``CI_WATCH_TTL_SECONDS``
-        — so a PR with no CI stops costing polls instead of waking a bot forever. The result
-        it fired for is recorded (``<sha>:<state>``) before the turn runs: a restart in the
-        middle of a wake repeats it at most once more, and never for a run already reported.
+        A watch is dropped when it fires, when its PR is gone or is not a pull request, or
+        after ``CI_WATCH_TTL_SECONDS`` — so a PR with no CI stops costing polls instead of
+        waking a bot forever. A gh failure keeps the watch for a later poll until the TTL
+        expires (#768). The result it fired for is recorded (``<sha>:<state>``) before the
+        turn runs: a restart in the middle of a wake repeats it at most once more, and never
+        for a run already reported.
         """
         self._router = router
         # A channel reply registers watches by writing the file directly (another writer,
@@ -1487,8 +1489,8 @@ class GitHubWatcher:
                 logger.warning("CI watch %s could not be polled: %s", key, exc)
                 continue
             if checks is None:
-                # Not a PR (an issue number the agent named), deleted, or gh cannot say: the
-                # watch is not worth keeping.
+                # Gh answered "not a pull request" (an issue number the agent named) or it is
+                # gone: the watch is not worth keeping. A gh failure raised above instead.
                 logger.info("stopped watching %s for CI: gh has no checks for it", key)
                 self.ci_state.drop(key)
                 dropped.add(key)
