@@ -512,6 +512,28 @@ class TestCIWake(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any("HTTP 503" in err for err in outcome.errors),
                             outcome.errors)
 
+    async def test_an_outage_logs_only_the_watchers_warning(self):
+        """#792: during a gh outage, the watcher logs the single WARNING; client logs debug."""
+        from swarmly.github.client import GitHubClient
+        from swarmly.github.watch import GitHubPollOutcome
+        with TemporaryDirectory() as tmp:
+            client = GitHubClient()
+            watcher = watcher_for(tmp, client, fake_channel()[0])
+            watch_pr(watcher)
+            watcher.ci_state.watches[f"{REPO}#20"]["pr"] = True
+            outcome = GitHubPollOutcome()
+            with self.assertLogs("swarmly.github", level="DEBUG") as logs, \
+                    patch.object(client, "_run", return_value=(1, "", "HTTP 503")):
+                await watcher._poll_ci_watches(outcome)
+            warnings = [rec for rec in logs.records if rec.levelname == "WARNING"]
+            self.assertEqual(len(warnings), 1, warnings)
+            self.assertEqual(warnings[0].name, "swarmly.github.watch")
+            self.assertIn("could not be polled", warnings[0].getMessage())
+            self.assertTrue(any(rec.levelname == "DEBUG"
+                                and rec.name == "swarmly.github.client"
+                                and "pr_checks" in rec.getMessage()
+                                for rec in logs.records), logs.records)
+
     async def test_a_gh_failure_keeps_the_watch_and_a_later_poll_wakes(self):
         from swarmly.github.client import GitHubError
 
