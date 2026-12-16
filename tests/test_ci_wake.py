@@ -513,26 +513,33 @@ class TestCIWake(unittest.IsolatedAsyncioTestCase):
                             outcome.errors)
 
     async def test_an_outage_logs_only_the_watchers_warning(self):
-        """#792: during a gh outage, the watcher logs the single WARNING; client logs debug."""
+        """#792/#797: during a gh outage or unreadable reply, only the watcher logs WARNING."""
         from swarmly.github.client import GitHubClient
         from swarmly.github.watch import GitHubPollOutcome
-        with TemporaryDirectory() as tmp:
-            client = GitHubClient()
-            watcher = watcher_for(tmp, client, fake_channel()[0])
-            watch_pr(watcher)
-            watcher.ci_state.watches[f"{REPO}#20"]["pr"] = True
-            outcome = GitHubPollOutcome()
-            with self.assertLogs("swarmly.github", level="DEBUG") as logs, \
-                    patch.object(client, "_run", return_value=(1, "", "HTTP 503")):
-                await watcher._poll_ci_watches(outcome)
-            warnings = [rec for rec in logs.records if rec.levelname == "WARNING"]
-            self.assertEqual(len(warnings), 1, warnings)
-            self.assertEqual(warnings[0].name, "swarmly.github.watch")
-            self.assertIn("could not be polled", warnings[0].getMessage())
-            self.assertTrue(any(rec.levelname == "DEBUG"
-                                and rec.name == "swarmly.github.client"
-                                and "pr_checks" in rec.getMessage()
-                                for rec in logs.records), logs.records)
+        cases = [
+            ((1, "", "HTTP 503"), "pr_checks"),
+            ((0, "not json", ""), "failed to parse pr_checks json"),
+            ((0, "[]", ""), "failed to parse pr_checks json: expected an object"),
+            ((0, '{"number": "x"}', ""), "failed to parse pr_checks json"),
+        ]
+        for reply, debug_text in cases:
+            with self.subTest(reply=reply), TemporaryDirectory() as tmp:
+                client = GitHubClient()
+                watcher = watcher_for(tmp, client, fake_channel()[0])
+                watch_pr(watcher)
+                watcher.ci_state.watches[f"{REPO}#20"]["pr"] = True
+                outcome = GitHubPollOutcome()
+                with self.assertLogs("swarmly.github", level="DEBUG") as logs, \
+                        patch.object(client, "_run", return_value=reply):
+                    await watcher._poll_ci_watches(outcome)
+                warnings = [rec for rec in logs.records if rec.levelname == "WARNING"]
+                self.assertEqual(len(warnings), 1, warnings)
+                self.assertEqual(warnings[0].name, "swarmly.github.watch")
+                self.assertIn("could not be polled", warnings[0].getMessage())
+                self.assertTrue(any(rec.levelname == "DEBUG"
+                                    and rec.name == "swarmly.github.client"
+                                    and debug_text in rec.getMessage()
+                                    for rec in logs.records), logs.records)
 
     async def test_a_gh_failure_keeps_the_watch_and_a_later_poll_wakes(self):
         from swarmly.github.client import GitHubError
