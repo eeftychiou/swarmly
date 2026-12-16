@@ -9236,11 +9236,16 @@ class AgentChannel:
         """The store for this bot's round state: the bus it already polls.
 
         A fresh store per call on purpose: a cached one keeps the ref it first fetched, and
-        ``/round`` on a bot that has just started must see what the bus holds now.
+        ``/round`` on a bot that has just started must see what the bus holds now. With no
+        bus transport (``bus.transport: telegram``) it is a local-only store over the state
+        directory: no ``GitTransport`` is built, reads and writes stay local (#715, #770).
         """
         from swarmly.telegram.rounds import RoundStore
         root = self._gitbus_root()
-        return RoundStore(self.bus_transport(root), root=root, clock=time.time,
+        transport = self.bus_transport(root)
+        if transport is None:
+            logger.debug("rounds: no bus transport (bus.transport: telegram); local store only")
+        return RoundStore(transport, root=root, clock=time.time,
                           alias=self.config.identity.alias,
                           authority=self.round_authority())
 
