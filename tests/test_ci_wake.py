@@ -497,6 +497,54 @@ class TestCIWake(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(adapter.received, [])
             self.assertEqual(list(CIWatchState.load(watcher.ci_state_path).watches), [])
 
+    async def test_a_real_gh_outage_keeps_the_watch_for_a_later_poll(self):
+        from swarmly.github.client import GitHubClient
+        from swarmly.github.watch import GitHubPollOutcome
+        with TemporaryDirectory() as tmp:
+            client = GitHubClient()
+            watcher = watcher_for(tmp, client, fake_channel()[0])
+            watch_pr(watcher)
+            outcome = GitHubPollOutcome()
+            with patch.object(client, "_run", return_value=(1, "", "HTTP 503")):
+                await watcher._poll_ci_watches(outcome)
+            self.assertIn(f"{REPO}#20",
+                          list(CIWatchState.load(watcher.ci_state_path).watches))
+            self.assertTrue(any("HTTP 503" in err for err in outcome.errors),
+                            outcome.errors)
+
+    async def test_a_gh_failure_keeps_the_watch_and_a_later_poll_wakes(self):
+        from swarmly.github.client import GitHubError
+
+        class FlakyChecks(FakeGitHub):
+            def __init__(self, checks):
+                super().__init__(checks)
+                self.failures = 1
+
+            def pr_checks(self, repo, number):
+                self.calls.append((repo, number))
+                if self.failures:
+                    self.failures -= 1
+                    raise GitHubError("HTTP 503: Service Unavailable")
+                return super().pr_checks(repo, number)
+
+        with TemporaryDirectory() as tmp:
+            client = FlakyChecks([passed()])
+            channel, adapter = fake_channel()
+            watcher = watcher_for(tmp, client, channel)
+            watch_pr(watcher)
+            outcome = await watcher.poll_once()
+            self.assertEqual(outcome.ci_wakes, 0)
+            self.assertTrue(any("Service Unavailable" in err for err in outcome.errors),
+                            outcome.errors)
+            self.assertIn(f"{REPO}#20",
+                          list(CIWatchState.load(watcher.ci_state_path).watches))
+
+            again = watcher_for(tmp, client, channel, state_path=watcher.state_path)
+            outcome = await again.poll_once()
+            self.assertEqual(outcome.ci_wakes, 1)
+            self.assertEqual(len(adapter.received), 1)
+            self.assertEqual(list(CIWatchState.load(again.ci_state_path).watches), [])
+
     async def test_a_watch_that_never_finishes_is_dropped_after_its_ttl(self):
         with TemporaryDirectory() as tmp:
             client = FakeGitHub([pending(), pending()])

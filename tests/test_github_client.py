@@ -83,15 +83,30 @@ class TestGitHubClient(unittest.TestCase):
                     self.assertIsNone(method("eeftychiou/swarmly", 670))
                 warned.assert_not_called()
 
-    def test_pr_view_and_pr_checks_still_warn_on_real_failures(self):
-        for method, label in ((self.client.pr_view, "pr_view"),
-                              (self.client.pr_checks, "pr_checks")):
-            with patch.object(self.client, "_run",
-                              return_value=(1, "", "HTTP 401: Bad credentials")), \
-                    patch("swarmly.github.client.logger.warning") as warned:
-                self.assertIsNone(method("eeftychiou/swarmly", 20))
-            warned.assert_called_once()
-            self.assertIn(label, warned.call_args[0][0])
+    def test_pr_view_still_warns_and_returns_none_on_a_real_failure(self):
+        with patch.object(self.client, "_run",
+                          return_value=(1, "", "HTTP 401: Bad credentials")), \
+                patch("swarmly.github.client.logger.warning") as warned:
+            self.assertIsNone(self.client.pr_view("eeftychiou/swarmly", 20))
+        warned.assert_called_once()
+        self.assertIn("pr_view", warned.call_args[0][0])
+
+    def test_pr_checks_raises_and_warns_on_a_real_failure(self):
+        with patch.object(self.client, "_run",
+                          return_value=(1, "", "HTTP 401: Bad credentials")), \
+                patch("swarmly.github.client.logger.warning") as warned:
+            with self.assertRaises(GitHubError):
+                self.client.pr_checks("eeftychiou/swarmly", 20)
+        warned.assert_called_once()
+        self.assertIn("pr_checks", warned.call_args[0][0])
+
+    def test_pr_checks_raises_on_an_unreadable_answer(self):
+        for out in ("not json", "[]"):
+            with self.subTest(out=out), \
+                    patch.object(self.client, "_run", return_value=(0, out, "")), \
+                    patch("swarmly.github.client.logger.warning"):
+                with self.assertRaises(GitHubError):
+                    self.client.pr_checks("eeftychiou/swarmly", 20)
 
     def test_client_pr_view_parses_json(self):
         fake_data = {

@@ -406,7 +406,8 @@ class GitHubClient:
             return None
 
     def pr_checks(self, repo: str, number: int) -> Optional[PRChecks]:
-        """The check runs of a pull request's current head, or ``None`` when gh cannot say.
+        """The check runs of a pull request's current head, or ``None`` when the number is
+        not a pull request; raises :class:`GitHubError` when gh itself cannot answer.
 
         One call (``gh pr view --json headRefOid,statusCheckRollup,state``) gives the head sha,
         every check on it, and whether the PR is still open, which is what an agent waiting on
@@ -419,14 +420,21 @@ class GitHubClient:
             if _not_a_pull_request_error(err):
                 logger.debug("pr_checks(%s, %s): not a pull request: %s", repo, number,
                              err.strip())
-            else:
-                logger.warning("pr_checks(%s, %s) failed (code %d): %s", repo, number, code,
-                               err.strip())
-            return None
+                return None
+            logger.warning("pr_checks(%s, %s) failed (code %d): %s", repo, number, code,
+                           err.strip())
+            raise GitHubError(
+                f"pr_checks({repo}, {number}) failed (code {code}): {err.strip()}")
         try:
             data = json.loads(out)
-            if not isinstance(data, dict):
-                return None
+        except Exception as exc:
+            logger.warning("failed to parse pr_checks json: %s", exc)
+            raise GitHubError(
+                f"pr_checks({repo}, {number}): unreadable answer ({exc})") from exc
+        if not isinstance(data, dict):
+            logger.warning("failed to parse pr_checks json: expected an object")
+            raise GitHubError(f"pr_checks({repo}, {number}): unreadable answer")
+        try:
             return checks_from_rollup(
                 number=int(data.get("number") or number),
                 head_sha=str(data.get("headRefOid") or ""),
@@ -437,7 +445,8 @@ class GitHubClient:
             )
         except Exception as exc:
             logger.warning("failed to parse pr_checks json: %s", exc)
-            return None
+            raise GitHubError(
+                f"pr_checks({repo}, {number}): unreadable answer ({exc})") from exc
 
     def open_pr_checks(self, repo: str, limit: int = 30) -> Optional[List[PRChecks]]:
         """The checks of every open pull request's head in *repo*, in one call, or ``None``
