@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime
+import inspect
 import json
 import logging
 import os
@@ -1362,6 +1363,16 @@ class GitHubWatcher:
         changed = False
         for pr in prs:
             number, head = int(pr["number"]), str(pr.get("headRefOid") or "")
+            if self.channel is not None:
+                hook = getattr(self.channel, "_approval_check_pr", None)
+                if callable(hook):
+                    try:
+                        result = hook(repo, number, view=pr, client=self.client)
+                        if inspect.isawaitable(result):
+                            await result
+                    except Exception:                 # noqa: BLE001 - a card never fails the poll
+                        logger.warning("PR approval card for %s#%s failed", repo, number,
+                                       exc_info=True)
             key = f"check:{_ci_key(repo, number)}"
             if not head or self.ci_state.reported_result(key) == head:
                 continue

@@ -12763,6 +12763,7 @@ class AgentChannel:
             return None
         if pin_reply is not None:
             self.stats.handled += 1
+            self._watch_ci(event.text or "", event.chat_id, event.thread_id)
             return await self.send(pin_reply, reply_to_message_id=event.message_id,
                                    chat_id=event.chat_id, thread_id=event.thread_id,
                                    allow_when_frozen=True)
@@ -12784,6 +12785,7 @@ class AgentChannel:
             return None
         if registry_reply is not None:
             self.stats.handled += 1
+            self._watch_ci(event.text or "", event.chat_id, event.thread_id)
             return await self.send(registry_reply, reply_to_message_id=event.message_id,
                                    chat_id=event.chat_id, thread_id=event.thread_id,
                                    allow_when_frozen=True)
@@ -15695,6 +15697,120 @@ class AgentChannel:
             author=str(found.get("author") or request.author),
             branch=str(found.get("branch") or request.branch))
 
+    @staticmethod
+    def _approval_pr_meta(view: Any) -> Dict[str, Any]:
+        """Normalize a PR view (``PR`` dataclass or ``gh pr list`` row) for a card (#774)."""
+        if view is None:
+            return {}
+        if isinstance(view, Mapping):
+            author = view.get("author")
+            if isinstance(author, Mapping):
+                author = author.get("login") or author.get("name") or ""
+            raw_files = view.get("files")
+            files: Optional[List[str]] = None
+            if isinstance(raw_files, (list, tuple)):
+                files = []
+                for item in raw_files:
+                    path = (item.get("path") or item.get("filename")
+                            if isinstance(item, Mapping) else item)
+                    if path:
+                        files.append(str(path))
+            head = view.get("head") or view.get("headRefOid") or ""
+            state = view.get("state")
+            if not state and view.get("headRefOid"):
+                state = "OPEN"                    # open_prs lists open PRs only
+            return {"head": str(head or ""), "files": files,
+                    "title": str(view.get("title") or ""),
+                    "author": str(author or ""),
+                    "branch": str(view.get("headRefName") or view.get("branch") or ""),
+                    "state": str(state or ""), "url": str(view.get("url") or "")}
+        raw_files = getattr(view, "files", None)
+        files = ([str(f) for f in raw_files if f]
+                 if isinstance(raw_files, (list, tuple, set)) else None)
+        return {"head": str(getattr(view, "head", "") or ""), "files": files,
+                "title": str(getattr(view, "title", "") or ""),
+                "author": str(getattr(view, "author", "") or ""),
+                "branch": str(getattr(view, "head_ref", "") or ""),
+                "state": str(getattr(view, "state", "") or ""),
+                "url": str(getattr(view, "url", "") or "")}
+
+    async def _approval_check_pr(self, repo: str, number: int, *,
+                                 view: Any = None,
+                                 place: Optional[Tuple[int, Optional[int]]] = None,
+                                 asked_by: str = "",
+                                 now: Optional[float] = None,
+                                 client: Any = None) -> Optional[approval_mod.Card]:
+        """Post the approval card for an open protected-path PR without a refused merge (#774).
+
+        The head must be known (from *view* or one GitHub read); a PR whose files do not hit
+        ``governance.protected_paths``, a closed/merged one, and a head already approved yield
+        None. A dismissed card for the same head stays dismissed."""
+        from swarmly.telegram import governance as gov
+        repo = str(repo or "").strip()
+        try:
+            number = int(number)
+        except (TypeError, ValueError):
+            return None
+        protected = [str(p) for p in (self.config.governance.protected_paths or ())
+                     if str(p).strip()]
+        if not repo or number <= 0 or not protected:
+            return None
+        meta = self._approval_pr_meta(view)
+        if not meta.get("head") or meta.get("files") is None:
+            reader = client if client is not None else self._github_client()
+            fetched = await asyncio.to_thread(reader.pr_view, repo, number)
+            meta = self._approval_pr_meta(fetched)
+        head = str(meta.get("head") or "").strip()
+        if not head or str(meta.get("state") or "").upper() in ("CLOSED", "MERGED"):
+            return None
+        hit = gov.matching_protected_paths(list(meta.get("files") or []), protected)
+        if not hit:
+            return None
+        if gov.has_approval(self._approvals, head, pr_repo=repo, pr_number=number):
+            return None
+        if place is None:
+            finder = getattr(self, "topic_for_text", None)
+            if callable(finder):
+                try:
+                    found = finder(f"#{number}")
+                    if isinstance(found, tuple) and len(found) == 2:
+                        place = (int(found[0]), found[1])
+                except Exception:                  # noqa: BLE001 - a card, not the lookup
+                    place = None
+        moment = self._clock() if now is None else float(now)
+        request = approval_mod.Request(
+            repo=repo, head=head, branch=str(meta.get("branch") or ""),
+            files=tuple(hit), number=number, title=str(meta.get("title") or ""),
+            author=str(meta.get("author") or ""), asked_by=asked_by, at=moment)
+        if not request.bound():
+            return None
+        existing = self._approval_cards.get(request.key)
+        if existing is not None and getattr(existing, "dismissed", False):
+            return existing
+        return await self._post_approval_card(request, now=moment, report_at=moment,
+                                              place=place)
+
+    def _spawn_approval_check(self, repo: str, number: int, chat_id: int,
+                              thread_id: Optional[int]) -> None:
+        """Check a named PR for a protected-path approval card in the background (#774)."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def check() -> None:
+            try:
+                await self._approval_check_pr(
+                    repo, number,
+                    place=(int(chat_id), thread_id) if thread_id is not None else None)
+            except Exception:                          # noqa: BLE001 - a send never fails over it
+                logger.warning("approval cards: the check for %s#%s failed",
+                               repo, number, exc_info=True)
+
+        task = loop.create_task(check())
+        self._self_tasks.add(task)
+        self._self_tasks = {t for t in self._self_tasks if not t.done()}
+
     async def _approvals_tick(self, *, now: Optional[float] = None) -> int:
         """Turn every protected-push report on the drift ledger into one live card.
 
@@ -15738,7 +15854,8 @@ class AgentChannel:
 
     async def _post_approval_card(self, request: approval_mod.Request, *,
                                   now: Optional[float] = None,
-                                  report_at: Optional[float] = None
+                                  report_at: Optional[float] = None,
+                                  place: Optional[Tuple[int, Optional[int]]] = None
                                   ) -> Optional[approval_mod.Card]:
         """Post, or update in place, the one card for the commit *request* binds.
 
@@ -15794,7 +15911,7 @@ class AgentChannel:
                 continue
             if self._same_approval_request(card.request, request):
                 await self._stale_card(card, request.head, now=moment)
-        chat_id, thread_id = self._approval_place()
+        chat_id, thread_id = place if place is not None else self._approval_place()
         card = approval_mod.Card(request=request, chat_id=chat_id, thread_id=thread_id,
                                  posted_at=moment)
         await self._send_approval_card(card)
@@ -18155,6 +18272,7 @@ class AgentChannel:
                                  project=project.key if project is not None else None)
             except Exception:                              # a send never fails over a watch
                 logger.warning("could not watch %s#%s for CI", repo, number, exc_info=True)
+            self._spawn_approval_check(repo, number, chat_id, thread_id)
 
     # ----------------------------------------------------------------------------------
     # Split replies (issue #29)

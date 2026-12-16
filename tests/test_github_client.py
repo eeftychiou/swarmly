@@ -104,6 +104,9 @@ class TestGitHubClient(unittest.TestCase):
             "reviewRequests": [{"login": "codex"}],
             "headRefName": "agents/antigravity/routing",
             "mergeable": "MERGEABLE",
+            "headRefOid": "abc123def456",
+            "files": [{"path": "docs/ROLES.md"}, {"path": "swarmly/x.py"}],
+            "url": "https://github.com/eeftychiou/swarmly/pull/174",
         }
         with patch.object(self.client, "_run", return_value=(0, json.dumps(fake_data), "")):
             pr = self.client.pr_view("eeftychiou/swarmly", 174)
@@ -118,6 +121,18 @@ class TestGitHubClient(unittest.TestCase):
             self.assertEqual(pr.reviewers, ["codex"])
             self.assertEqual(pr.head_ref, "agents/antigravity/routing")
             self.assertEqual(pr.mergeable, "MERGEABLE")
+            self.assertEqual(pr.head, "abc123def456")
+            self.assertEqual(pr.files, ("docs/ROLES.md", "swarmly/x.py"))
+            self.assertEqual(pr.url, "https://github.com/eeftychiou/swarmly/pull/174")
+
+    def test_open_prs_requests_head_branch_author_files_and_url(self):
+        with patch.object(self.client, "_run", return_value=(0, "[]", "")) as run:
+            self.assertEqual(self.client.open_prs("o/r"), [])
+        args = run.call_args[0][0]
+        self.assertEqual(args[:4], ["pr", "list", "--repo", "o/r"])
+        fields = args[args.index("--json") + 1]
+        for name in ("headRefOid", "headRefName", "author", "files", "url"):
+            self.assertIn(name, fields)
 
     def test_client_notifications_parses_json(self):
         fake_data = [

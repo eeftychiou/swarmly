@@ -890,7 +890,10 @@ cross-role rules so every turn's prompt stays compact:
 A protected-path push is refused inside the offline `gh`/`git` wrapper, which cannot ask the
 admin a question. It reports the refusal on the drift inbox with structured detail (`repo`,
 `branch`, the exact offending head, the files, the subject, who pushed); the transport's beat
-posts **one card** in the reporting bot's topic:
+posts **one card** in the reporting bot's topic. The same card also posts as soon as an open
+PR touching a protected path is seen with its head known (a GitHub poll, or a bot naming or
+linking the PR in a topic), so a coordinator that correctly waits for approval does not need a
+refused merge first (#774). The card carries:
 
 - the card reads without a commit id: repo#PR and PR title, author, the protected files, who
   asked, and the head **short** (7) for the record only;
