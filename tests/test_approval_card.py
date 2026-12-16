@@ -134,6 +134,25 @@ class StaleTests(unittest.TestCase):
         self.assertIsNone(ac.card_from_dict({"request": {"repo": "x/y"}}))
 
 
+class ReleaseCardTests(unittest.TestCase):
+    def test_a_release_card_round_trips_through_its_file_form(self):
+        release = ac.release_request("g:1", ["codex", "hermes"], asked_by="Hermes",
+                                     at=1000.0)
+        card = ac.Card(request=release, chat_id=-1001234567890, message_id=501,
+                       posted_at=1000.0)
+        again = ac.card_from_dict(ac.card_to_dict(card))
+        self.assertIsNotNone(again)
+        self.assertEqual(again.request.kind, ac.RELEASE_KIND)
+        self.assertEqual(again.request.event, "g:1")
+        self.assertEqual(again.request.aliases, ("codex", "hermes"))
+        self.assertEqual(again.request, release)
+
+    def test_a_release_request_is_bound_only_with_an_event_and_aliases(self):
+        self.assertTrue(ac.release_request("g:1", ["codex"]).bound())
+        self.assertFalse(ac.release_request("", ["codex"]).bound())
+        self.assertFalse(ac.release_request("g:1", []).bound())
+
+
 class PushCheckReportTests(unittest.TestCase):
     def test_a_protected_refusal_fills_the_report(self):
         from swarmly.telegram import push_checks as pc
