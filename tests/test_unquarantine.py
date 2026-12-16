@@ -425,6 +425,13 @@ class TestSignedReleases(unittest.TestCase):
             self.addCleanup(self._env.stop)
         return ch
 
+    def release_approval_card(self, ch, aliases=("codex",)):
+        from swarmly.telegram import approval_card as ac
+        request = ac.release_request(EVENT, aliases, asked_by="hermes", at=1.0)
+        ch._approval_cards[request.key] = ac.Card(
+            request=request, chat_id=GROUP, message_id=1)
+        return request
+
     def test_an_admin_release_with_a_signing_key_publishes_a_release_record(self):
         from swarmly.crypto import KeyPair
         pair = KeyPair.generate_ed25519("admin")
@@ -649,3 +656,105 @@ class TestSignedReleases(unittest.TestCase):
             self.assertTrue(admin_release.verify_release(record, EVENT, public,
                                                          alias="codex"))
             self.assertNotIn("codex", ch._quarantine_view())
+
+    def test_no_admin_public_key_warns_and_returns_failed(self):
+        from swarmly.telegram import admin_release
+        private, _public = admin_release.generate_keypair()
+        cfg = make_config(security={"admin_signing_key_env": "TEST_ADMIN_RELEASE_KEY"})
+        ch = channel(config=cfg)
+        with mock.patch.dict(os.environ, {"TEST_ADMIN_RELEASE_KEY": private}):
+            with self.assertLogs("swarmly.telegram", level="WARNING") as logs:
+                result = run(ch._publish_signed_release(EVENT, ["codex"]))
+        self.assertEqual(result, "failed")
+        self.assertTrue(any("admin_public_key" in line and "local only" in line
+                            for line in logs.output), logs.output)
+        self.assertEqual(getattr(ch.state_link, "quarantine_releases", {}), {})
+
+    def test_typed_approve_release_reports_local_only_for_an_unusable_key(self):
+        from swarmly.crypto import KeyPair
+        pair = KeyPair.generate_ed25519("admin")
+        ch = self.signed_channel(pair.public_key, "not-a-valid-private-key")
+        quarantined(ch, "codex")
+        card(ch)
+        with self.assertLogs("swarmly.telegram", level="WARNING") as logs:
+            reply = run(ch.handle_event(admin(f"/approve@HermesBot release {EVENT}")))
+        self.assertIn("released codex", reply)
+        self.assertIn("local only", reply)
+        self.assertTrue(any("local only" in line for line in logs.output), logs.output)
+        self.assertNotIn(EVENT, ch.state_link.quarantine_releases)
+
+    def test_typed_approve_release_refuses_an_expired_release_card(self):
+        from swarmly.telegram import admin_release
+        private, public = admin_release.generate_keypair()
+        ch = self.signed_channel(public, private)
+        quarantined(ch, "codex")
+        card(ch, age=ch.RELEASE_CODE_TTL + 5)
+        reply = run(ch.handle_event(admin(f"/approve@HermesBot release {EVENT}")))
+        self.assertIn("not live", reply)
+        self.assertIn("codex", ch._quarantine_view())
+        self.assertNotIn(EVENT, ch.state_link.quarantine_releases)
+
+    def test_typed_approve_release_refuses_an_already_used_release_card(self):
+        from swarmly.telegram import admin_release
+        private, public = admin_release.generate_keypair()
+        ch = self.signed_channel(public, private)
+        quarantined(ch, "codex")
+        card(ch)
+        ch._quarantine_cards[EVENT]["used"] = time.time() - 1
+        reply = run(ch.handle_event(admin(f"/approve@HermesBot release {EVENT}")))
+        self.assertIn("not live", reply)
+        self.assertIn("codex", ch._quarantine_view())
+        self.assertNotIn(EVENT, ch.state_link.quarantine_releases)
+
+    def test_a_second_press_on_an_approved_release_card_is_refused(self):
+        from swarmly.telegram import admin_release
+        from swarmly.telegram import approval_card as ac
+        from swarmly.telegram import control_press as cp
+        private, public = admin_release.generate_keypair()
+        ch = self.signed_channel(public, private)
+        quarantined(ch, "codex")
+        card(ch)
+        request = self.release_approval_card(ch)
+        approve_press = cp.Press(user_id=ADMIN_ID, data=ac.callback_data(request),
+                                 at=time.time())
+        asked = {}
+        run(ch.handle_control_press(approve_press, observed=asked))
+        self.assertEqual(asked.get("verdict"), cp.CONFIRM)
+        done = {}
+        reply = run(ch.handle_control_press(
+            cp.Press(user_id=ADMIN_ID, data=f"ctl:confirm:{asked['code']}",
+                     at=time.time()), observed=done))
+        self.assertEqual(done.get("verdict"), cp.RUN, reply)
+        self.assertIn("Released", reply)
+        record = dict(ch.state_link.quarantine_releases[EVENT])
+        self.assertNotIn("codex", ch._quarantine_view())
+        again = {}
+        refused = run(ch.handle_control_press(approve_press, observed=again))
+        self.assertEqual(again.get("verdict"), cp.REFUSED, refused)
+        self.assertIn("already approved", refused)
+        self.assertEqual(ch.state_link.quarantine_releases[EVENT], record)
+
+    def test_a_card_press_on_a_used_release_card_is_refused(self):
+        from swarmly.telegram import admin_release
+        from swarmly.telegram import approval_card as ac
+        from swarmly.telegram import control_press as cp
+        private, public = admin_release.generate_keypair()
+        ch = self.signed_channel(public, private)
+        quarantined(ch, "codex")
+        card(ch)
+        ch._quarantine_cards[EVENT]["used"] = time.time() - 1
+        request = self.release_approval_card(ch)
+        approve_press = cp.Press(user_id=ADMIN_ID, data=ac.callback_data(request),
+                                 at=time.time())
+        asked = {}
+        run(ch.handle_control_press(approve_press, observed=asked))
+        self.assertEqual(asked.get("verdict"), cp.CONFIRM)
+        done = {}
+        refused = run(ch.handle_control_press(
+            cp.Press(user_id=ADMIN_ID, data=f"ctl:confirm:{asked['code']}",
+                     at=time.time()), observed=done))
+        self.assertEqual(done.get("verdict"), cp.REFUSED, refused)
+        self.assertIn("no longer valid", refused)
+        self.assertIn("codex", ch._quarantine_view())
+        self.assertNotIn(EVENT, ch.state_link.quarantine_releases)
+        self.assertNotIn("approved_at", ch._approval_cards[request.key].extra)
