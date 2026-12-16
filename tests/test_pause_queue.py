@@ -31,7 +31,10 @@ class ChannelCase(unittest.TestCase):
     def channel(self, recording=None, **overrides):
         config = make_config(**overrides)
         config.source_path = Path(self.tmp.name) / "config.yaml"
-        config.bus.repo = str(self.tmp.name)
+        # Per-test state under tmp without turning the gitbus on: a freeze yields the lease in a
+        # worker thread, and on Windows a git child still touching the folder made the
+        # TemporaryDirectory cleanup fail with WinError 32 (CI, PR #753).
+        config.state.dir = self.tmp.name
         rec = recording or Recording("on it")
         channel = make_channel(config, adapter=rec)
         channel._wall = lambda: self.wall["t"]
