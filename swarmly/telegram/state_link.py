@@ -241,6 +241,9 @@ class StateLink:
         #: The store's quarantine records: alias -> record (#559). A local overlay (a DM-borne
         #: hit) lives on the channel, not here.
         self.quarantine: Dict[str, Dict[str, Any]] = {}
+        #: Admin-signed release records by event (#676): only valid signatures for the key's
+        #: own event are kept; every reader's quarantine fold ignores the rest.
+        self.quarantine_releases: Dict[str, Dict[str, Any]] = {}
         self.error = ""
         self._last_beat = float("-inf")
         #: When this bot last rebuilt itself from the pin because a peer disagreed (#477).
@@ -322,6 +325,9 @@ class StateLink:
         if store is None:
             return
         try:
+            from swarmly.telegram import admin_release
+            public_key = str(getattr(getattr(self.channel.config, "security", None),
+                                     "admin_public_key", "") or "").strip()
             records: Dict[str, Dict[str, Any]] = {}
             for key in store.keys("quarantine/"):
                 alias = K.quarantined_alias(key)
@@ -331,6 +337,16 @@ class StateLink:
                     records[alias.lower()] = {**dict(value),
                                               "_writer": str(entry.writer or "").lower()}
             self.quarantine = records
+            releases: Dict[str, Dict[str, Any]] = {}
+            for key in store.keys("release/"):
+                event = K.release_event(key)
+                entry = store.log.get(key)
+                value = entry.value if entry is not None else None
+                if event and isinstance(value, dict) \
+                        and admin_release.verify_release(value, event, public_key):
+                    releases[event] = {**dict(value),
+                                       "_writer": str(entry.writer or "").lower()}
+            self.quarantine_releases = releases
         except Exception:                              # noqa: BLE001 - never kill a beat
             logger.warning("state: could not read the quarantine records", exc_info=True)
             return
@@ -403,6 +419,23 @@ class StateLink:
             return False
         if result.applied:
             self.quarantine[str(alias).lower()] = {
+                **dict(record),
+                "_writer": str(getattr(self.channel.config.identity, "alias", "")).lower()}
+        return bool(result.applied)
+
+    async def write_quarantine_release(self, event: str,
+                                       record: Dict[str, Any]) -> bool:
+        """Write an admin-signed release record under ``release/<event>`` (#676)."""
+        store = self.store
+        if store is None or not store.ready or not event or not isinstance(record, dict):
+            return False
+        try:
+            result = await store.write(K.quarantine_release(event), record)
+        except Exception:                              # noqa: BLE001 - the caller falls back
+            logger.warning("state: quarantine release write failed", exc_info=True)
+            return False
+        if result.applied:
+            self.quarantine_releases[str(event)] = {
                 **dict(record),
                 "_writer": str(getattr(self.channel.config.identity, "alias", "")).lower()}
         return bool(result.applied)

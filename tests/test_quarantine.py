@@ -39,6 +39,7 @@ class FakeLink:
 
     def __init__(self) -> None:
         self.quarantine = {}
+        self.quarantine_releases = {}
         self.on_machine_calls = 0
         self.writes = 0
 
@@ -47,6 +48,11 @@ class FakeLink:
     async def write_quarantine(self, alias, record):
         self.writes += 1
         self.quarantine[str(alias).lower()] = {**dict(record), "_writer": self.writer}
+        return True
+
+    async def write_quarantine_release(self, event, record):
+        self.writes += 1
+        self.quarantine_releases[str(event)] = dict(record)
         return True
 
     def on_machine(self, envelope, event):

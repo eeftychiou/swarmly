@@ -34,6 +34,10 @@ security:
   # inert and the transport warns at start.
   # quarantine_host: true
   # host_secret: "..."        # one secret per host, never global
+  # Signed quarantine releases (#676): the admin's Ed25519 public key (base64) pinned on
+  # every bot, and the environment variable on the transport that holds the private key.
+  # admin_public_key: "<base64 public key>"
+  # admin_signing_key_env: SWARMLY_ADMIN_SIGNING_KEY
 ```
 
 ```bash
@@ -119,6 +123,38 @@ token there would end up in a commit. Nothing is planted at the root of the file
   stop, and a page Resume or a CONTROL note is refused too. Before releasing, look at what
   the bot was doing. Start a fresh session for the topic if the bot should not remember the
   decoy.
+- **Signed release records (#676).** With `security.admin_public_key` set, an admin release
+  also mints an Ed25519-signed record in the shared store (`release/<event>`) over the event
+  id, the released aliases and the timestamp. Every bot's quarantine fold verifies it against
+  the pinned key: unsigned, forged or wrongly-scoped records are ignored, so a quarantined
+  bot cannot lift its own quarantine even while it holds the swarm lease or writes directly
+  to the bus. Relaying the same signed record is harmless and lets a bot that was offline
+  adopt the release when its store refreshes. The elected bot's release card carries the
+  same two-tap ✅ Approve button as an approval card: its press releases the event and signs
+  the admin release record. The admin's typed `/unquarantine@<bot> <code>` and
+  `/approve release <event> [code]` lines take the same signing path; a `/approve` release
+  never opens a request, it records the release directly.
+
+  **Key setup and rotation (the admin's, never in the repo or a chat).** Generate an
+  Ed25519 pair on the admin's machine and keep the private half out of the repository,
+  `config.yaml` and Telegram:
+
+  ```bash
+  python -c 'from swarmly.telegram.admin_release import generate_keypair; \
+  private, public = generate_keypair(); print("public:", public); print("private:", private)'
+  ```
+
+  Put the **public** key in every bot's `config.yaml` as `security.admin_public_key` and
+  restart them. Export the **private** key in the environment of the transport that handles
+  the admin's Telegram release command, under the variable named by
+  `security.admin_signing_key_env` (default `SWARMLY_ADMIN_SIGNING_KEY`); the bot adapter
+  strips that name from every runtime environment (even if listed in `adapter.pass_env`),
+  `check` refuses it in `adapter.pass_env`, and names containing `SIGNING_KEY` or
+  `PRIVATE_KEY` are denied too. A release that cannot be signed or published is reported
+  as local only in the admin reply and logged as a warning. To rotate, generate a new pair,
+  set the new public key on every bot
+  (old records then fail verification), restart them, then replace the private key in the
+  environment and release any event that is still quarantined with a fresh release card.
 - Same-host quarantine groups bots by an HMAC of the lower-cased hostname, under the
   per-host `security.host_secret`: a trip on one host also stops every bot on it. The first
   fingerprint seen for a peer is pinned in `.agents/state/host-fingerprints-<alias>.json`

@@ -97,6 +97,45 @@ class TestRuntimeEnvironment(unittest.TestCase):
             with self.assertRaises(ConfigError, msg=bad):
                 AdapterSettings(type="codex", pass_env=bad)
 
+    def test_the_admin_signing_key_never_reaches_the_runtime(self):
+        from swarmly.telegram.adapters import build_adapter
+        from swarmly.telegram.adapters.base import is_secret_env
+        from tests.test_telegram_channel import make_config
+        key_env = {**PARENT, "SWARMLY_ADMIN_SIGNING_KEY": "admin-private",
+                   "CUSTOM_SIGNING_KEY": "custom-private"}
+        adapter = Adapter("Codex", AdapterSettings(type="codex"))
+        with mock.patch.dict(os.environ, key_env, clear=True):
+            env = adapter.environment()
+        self.assertNotIn("SWARMLY_ADMIN_SIGNING_KEY", env)
+        self.assertTrue(is_secret_env("SWARMLY_ADMIN_SIGNING_KEY"))
+        self.assertTrue(is_secret_env("CUSTOM_PRIVATE_KEY"))
+        # A custom name is stripped because the adapter was told what to drop, even when
+        # it looks innocuous and adapter.pass_env tries to hand it over.
+        adapter.admin_signing_key_env = "CUSTOM_SIGNING_KEY"
+        with mock.patch.dict(os.environ, key_env, clear=True):
+            env = adapter.environment()
+        self.assertNotIn("CUSTOM_SIGNING_KEY", env)
+        adapter.settings = AdapterSettings(type="codex", pass_env=["CUSTOM_SIGNING_KEY"])
+        with mock.patch.dict(os.environ, key_env, clear=True):
+            env = adapter.environment()
+        self.assertNotIn("CUSTOM_SIGNING_KEY", env)
+        config = make_config(adapter={"type": "codex"},
+                             security={"admin_signing_key_env": "CUSTOM_SIGNING_KEY"})
+        built = build_adapter(config)
+        built.settings = AdapterSettings(type="codex", pass_env=["CUSTOM_SIGNING_KEY"])
+        with mock.patch.dict(os.environ, key_env, clear=True):
+            env = built.environment()
+        self.assertNotIn("CUSTOM_SIGNING_KEY", env)
+
+    def test_check_refuses_the_admin_signing_key_in_pass_env(self):
+        from tests.test_telegram_channel import make_config
+        for env_name in ("SWARMLY_ADMIN_SIGNING_KEY", "CUSTOM_SIGNING_KEY"):
+            config = make_config(adapter={"type": "codex", "pass_env": [env_name]},
+                                 security={"admin_signing_key_env": env_name})
+            problems = config.validate(require_token=False)
+            self.assertTrue(any("admin_signing_key_env" in item for item in problems),
+                            (env_name, problems))
+
 
 class TestNoImplicitDotEnv(unittest.TestCase):
 

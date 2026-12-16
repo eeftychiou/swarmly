@@ -33,6 +33,7 @@ no second authentication layer to configure. The alias is the name everyone else
 
 from __future__ import annotations
 
+import base64
 import difflib
 import logging
 import math
@@ -257,7 +258,7 @@ KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
     "owed": ("adopt_max_age_hours", "unreachable_checks", "max_age_days", "max_lifetime_wakes"),
     "governance": ("protected_paths",),
     "security": ("honeytokens", "honeytokens_file", "quarantine_host", "host_secret",
-                 "review_paths"),
+                 "review_paths", "admin_public_key", "admin_signing_key_env"),
     "sandbox": ("backend", "image", "home", "mounts", "env", "docker", "network", "memory",
                 "cpus", "pids_limit", "ports", "user"),
     "github": ("login", "token_env", "poll_minutes", "mark_read", "tracking_label",
@@ -1385,6 +1386,12 @@ class SecuritySettings:
     #: host's fingerprint. Without it no fingerprint is published and same-host grouping is
     #: unavailable (never guessed). Never logged; must match on every bot of a host.
     host_secret: Optional[str] = field(default=None, repr=False)
+    #: The admin's Ed25519 public key (base64) that verifies signed quarantine-release
+    #: records (#676). Pinned on every bot; never the private key.
+    admin_public_key: Optional[str] = field(default=None, repr=False)
+    #: The environment variable holding the admin's Ed25519 private key. Read only when the
+    #: admin releases a quarantine; the key itself is never in config.yaml, the repo or a chat.
+    admin_signing_key_env: str = "SWARMLY_ADMIN_SIGNING_KEY"
 
 
 @dataclass
@@ -1892,6 +1899,13 @@ class AgentConfig:
             secret_raw = security_raw.get("host_secret")
             if secret_raw is not None and not isinstance(secret_raw, str):
                 raise ConfigError("security.host_secret must be a string")
+            public_raw = security_raw.get("admin_public_key")
+            if public_raw is not None and not isinstance(public_raw, str):
+                raise ConfigError("security.admin_public_key must be a string")
+            signing_env_raw = security_raw.get("admin_signing_key_env",
+                                               "SWARMLY_ADMIN_SIGNING_KEY")
+            if not isinstance(signing_env_raw, str) or not signing_env_raw.strip():
+                raise ConfigError("security.admin_signing_key_env must be a non-empty string")
             review_raw = security_raw.get("review_paths")
             review_paths = list(DEFAULT_SECURITY_REVIEW_PATHS)
             if review_raw is not None:
@@ -1908,7 +1922,9 @@ class AgentConfig:
                     "security.quarantine_host",
                     security_raw.get("quarantine_host", True)),
                 review_paths=review_paths,
-                host_secret=(str(secret_raw).strip() or None) if secret_raw else None)
+                host_secret=(str(secret_raw).strip() or None) if secret_raw else None,
+                admin_public_key=(str(public_raw).strip() or None) if public_raw else None,
+                admin_signing_key_env=str(signing_env_raw).strip())
         elif security_raw is not None:
             raise ConfigError("'security' must be a mapping")
 
@@ -2018,6 +2034,21 @@ class AgentConfig:
             problems.append(
                 f"no bot token: set agent.bot_token, agent.bot_token_env, or "
                 f"A2A_TELEGRAM_BOT_TOKEN_{self.identity.alias.upper()} in the environment")
+        if self.security.admin_public_key:
+            try:
+                raw_key = base64.b64decode(
+                    self.security.admin_public_key.encode("ascii"), validate=True)
+                valid_key = len(raw_key) == 32
+            except Exception:                          # noqa: BLE001 - reported as invalid
+                valid_key = False
+            if not valid_key:
+                problems.append(
+                    "security.admin_public_key must be a base64 Ed25519 public key")
+        signing_env = str(getattr(self.security, "admin_signing_key_env", "") or "").strip()
+        if signing_env and signing_env in self.adapter.pass_env:
+            problems.append(
+                f"adapter.pass_env must not include security.admin_signing_key_env "
+                f"({signing_env}): the admin signing key never reaches the agent runtime")
         if self.adapter.enabled and self.adapter.type in ("codex_thread", "antigravity_thread"):
             if self.adapter.type == "codex_thread" and self.adapter.reply_timeout_seconds <= 0:
                 problems.append("adapter.reply_timeout_seconds must be positive")

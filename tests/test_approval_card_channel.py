@@ -7,6 +7,7 @@ sends it -- one structured row on the drift inbox.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
@@ -589,6 +590,264 @@ class DriftReportTests(unittest.TestCase):
             run(channel.handle_control_press(press(ac.callback_data(request())),
                                              observed=observed))
             self.assertEqual(observed.get("verdict"), cp.REFUSED)
+
+
+class ProactiveCardTests(unittest.TestCase):
+    """#774: a protected-path PR gets its card when opened/linked, not only after a refusal."""
+
+    def channel(self, tmp):
+        config = make_config(control={"chat_id": GROUP, "topic_id": 307},
+                             github={"login": "bot", "poll_minutes": 5})
+        config.source_path = Path(tmp) / "config.yaml"
+        config.state.dir = tmp
+        channel = make_channel(config)
+        channel.bot = FakeBot(shared_pin=True)
+        channel.control_round = lambda: None
+        channel.is_coordinator = lambda *args, **kwargs: True
+        return channel
+
+    @staticmethod
+    def view(head=HEAD, files=("docs/ROLES.md",), state="OPEN", title="docs"):
+        return {"number": PR, "title": title, "author": {"login": "DeepSeek"},
+                "state": state, "headRefOid": head, "headRefName": "deepseek/671-gate",
+                "files": [{"path": path} for path in files],
+                "url": f"https://github.com/eeftychiou/swarmly/pull/{PR}"}
+
+    def test_an_open_protected_pr_gets_one_card_without_a_refused_merge(self):
+        from swarmly.github.watch import GitHubPollOutcome, GitHubWatcher
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            client = mock.MagicMock()
+            row = {"number": PR, "headRefOid": HEAD, "body": "Closes #757",
+                   "title": "docs: hand-over wording", "author": {"login": "DeepSeek"},
+                   "headRefName": "deepseek/671-gate",
+                   "url": f"https://github.com/eeftychiou/swarmly/pull/{PR}",
+                   "files": [{"path": "docs/ROLES.md"}]}
+            client.open_prs.return_value = [row]
+            client.pr_diff.return_value = ""
+            watcher = GitHubWatcher(channel.config, client=client,
+                                    state_path=Path(tmp) / "gh.json", channel=channel)
+            project = SimpleNamespace(repo="eeftychiou/swarmly", key="webapp")
+            run(watcher._check_new_prs(project, None, GitHubPollOutcome()))
+            self.assertEqual(channel.drift.rows, [])
+            self.assertEqual(len(channel.bot.sent), 1)
+            text = channel.bot.sent[0]["text"]
+            self.assertIn("eeftychiou/swarmly#671", text)
+            self.assertIn("`95de3e0`", text)
+            self.assertIn("docs/ROLES.md", text)
+            self.assertEqual(channel.bot.sent[0]["chat_id"], GROUP)
+            self.assertEqual(channel.bot.sent[0]["message_thread_id"], 307)
+            card = channel._approval_cards[request(head=HEAD).key]
+            self.assertEqual((card.request.head, card.request.number, card.request.files),
+                             (HEAD, PR, ("docs/ROLES.md",)))
+            self.assertFalse(card.stale)
+            buttons_text = [b[0] for b in flat(channel.bot.sent[0]["reply_markup"])]
+            self.assertIn("✅ Approve", buttons_text)
+            # the next poll of the same open head edits nothing and posts no second card,
+            # even after the clock moves past the view cache (#777 review)
+            channel._test_clock["t"] += 300
+            run(watcher._check_new_prs(project, None, GitHubPollOutcome()))
+            self.assertEqual(len(channel.bot.sent), 1)
+            self.assertEqual(channel.bot.edits, [])
+            # a mention of the same head also leaves the live card untouched
+            channel._test_clock["t"] += 300
+            channel._gh_client = SimpleNamespace(pr_view=lambda repo, number: row)
+
+            async def mention():
+                await channel.send(
+                    f"Still open: https://github.com/eeftychiou/swarmly/pull/{PR}",
+                    chat_id=GROUP, thread_id=309)
+                pending = [t for t in list(channel._self_tasks) if not t.done()]
+                if pending:
+                    await asyncio.gather(*pending)
+
+            run(mention())
+            self.assertEqual(len(channel.bot.sent), 1)
+            self.assertEqual(channel.bot.edits, [])
+
+    def test_a_named_protected_pr_posts_its_card_and_a_new_head_supersedes_it(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            current = {"pr": self.view(head=HEAD, title="docs: hand-over wording")}
+            channel._gh_client = SimpleNamespace(
+                pr_view=lambda repo, number: current["pr"])
+
+            async def announce():
+                await channel.send(
+                    f"Opened https://github.com/eeftychiou/swarmly/pull/{PR}",
+                    chat_id=GROUP, thread_id=309)
+                pending = [t for t in list(channel._self_tasks) if not t.done()]
+                if pending:
+                    await asyncio.gather(*pending)
+
+            run(announce())
+            self.assertEqual(len(channel.bot.sent), 1)
+            self.assertEqual(channel.bot.sent[0]["message_thread_id"], 309)
+            old = channel._approval_cards[request(head=HEAD).key]
+            self.assertFalse(old.stale)
+            current["pr"] = self.view(head=NEW, title="docs: hand-over wording")
+            channel._test_clock["t"] += 60
+            run(announce())
+            self.assertEqual(len(channel.bot.sent), 2)
+            fresh = channel._approval_cards[request(head=NEW).key]
+            self.assertTrue(old.stale)
+            self.assertFalse(fresh.stale)
+            self.assertEqual(fresh.request.head, NEW)
+            self.assertIn("Superseded", channel.bot.edits[-1]["text"])
+
+    def test_a_link_command_for_a_protected_pr_posts_its_card(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            channel.is_coordinator = lambda *args, **kwargs: True
+            channel._gh_client = SimpleNamespace(
+                pr_view=lambda repo, number: self.view(title="docs: hand-over wording"))
+            url = f"https://github.com/eeftychiou/swarmly/pull/{PR}"
+
+            async def go():
+                await channel.handle_event(event(
+                    f"/link {url} as work", author_id=ADMIN_ID, username="admin",
+                    is_bot=False, thread_id=307, message_id=9))
+                pending = [t for t in list(channel._self_tasks) if not t.done()]
+                if pending:
+                    await asyncio.gather(*pending)
+
+            run(go())
+            self.assertEqual(channel.drift.rows, [])
+            self.assertEqual(len(channel.bot.sent), 1)
+            self.assertIn("eeftychiou/swarmly#671", channel.bot.sent[0]["text"])
+            self.assertIn("`95de3e0`", channel.bot.sent[0]["text"])
+            self.assertEqual(channel.bot.sent[0]["message_thread_id"], 307)
+
+    def test_a_topic_command_for_a_protected_pr_posts_its_card(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            channel._gh_client = SimpleNamespace(
+                pr_view=lambda repo, number: self.view(title="docs: hand-over wording"))
+            url = f"https://github.com/eeftychiou/swarmly/pull/{PR}"
+
+            async def go():
+                await channel.handle_event(event(
+                    f"/topic {url}", author_id=ADMIN_ID, username="admin",
+                    is_bot=False, thread_id=307, message_id=9))
+                pending = [t for t in list(channel._self_tasks) if not t.done()]
+                if pending:
+                    await asyncio.gather(*pending)
+
+            run(go())
+            self.assertEqual(len(channel.bot.sent), 1)
+            self.assertIn("eeftychiou/swarmly#671", channel.bot.sent[0]["text"])
+            self.assertEqual(channel.bot.sent[0]["message_thread_id"], 307)
+
+    def test_link_and_topic_do_not_register_ci_watches(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            channel._gh_client = SimpleNamespace(
+                pr_view=lambda repo, number: self.view(title="docs: hand-over wording"))
+            url = f"https://github.com/eeftychiou/swarmly/pull/{PR}"
+
+            async def go():
+                for text in (f"/link {url} as work", f"/topic {url}"):
+                    await channel.handle_event(event(
+                        text, author_id=ADMIN_ID, username="admin",
+                        is_bot=False, thread_id=307, message_id=9))
+                    pending = [t for t in list(channel._self_tasks) if not t.done()]
+                    if pending:
+                        await asyncio.gather(*pending)
+
+            with mock.patch("swarmly.github.watch.register_ci_watch") as watch:
+                run(go())
+            self.assertFalse(watch.called)
+            self.assertEqual(len(channel.bot.sent), 1)
+
+    def test_a_non_coordinator_mention_posts_no_card_and_reads_no_pr(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            channel.is_coordinator = lambda *args, **kwargs: False
+            reads = []
+            channel._gh_client = SimpleNamespace(
+                pr_view=lambda repo, number: reads.append((repo, number)) or self.view())
+
+            async def announce():
+                await channel.send(
+                    f"Opened https://github.com/eeftychiou/swarmly/pull/{PR}",
+                    chat_id=GROUP, thread_id=309)
+                pending = [t for t in list(channel._self_tasks) if not t.done()]
+                if pending:
+                    await asyncio.gather(*pending)
+
+            run(announce())
+            self.assertEqual(channel.bot.sent, [])
+            self.assertEqual(reads, [])
+
+    def test_repeated_mentions_use_the_short_pr_view_cache(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            reads = []
+
+            def view(repo, number):
+                reads.append((repo, number))
+                return self.view(title="docs: hand-over wording")
+
+            channel._gh_client = SimpleNamespace(pr_view=view)
+
+            async def announce():
+                await channel.send(
+                    f"Opened https://github.com/eeftychiou/swarmly/pull/{PR}",
+                    chat_id=GROUP, thread_id=309)
+                pending = [t for t in list(channel._self_tasks) if not t.done()]
+                if pending:
+                    await asyncio.gather(*pending)
+
+            run(announce())
+            channel._test_clock["t"] += 5
+            run(announce())
+            self.assertEqual(len(reads), 1)
+            self.assertEqual(len(channel.bot.sent), 1)
+            self.assertEqual(channel.bot.edits, [])
+            channel._test_clock["t"] += 60
+            run(announce())
+            self.assertEqual(len(reads), 2)
+            self.assertEqual(channel.bot.edits, [])
+
+    def test_a_non_protected_or_already_approved_pr_gets_no_proactive_card(self):
+        from swarmly.github.client import PR as PRView
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            channel._gh_client = SimpleNamespace(pr_view=lambda repo, number: PRView(
+                number=PR, title="code", body="", author="DeepSeek", state="OPEN",
+                head_ref="deepseek/671-gate", head=HEAD,
+                files=("swarmly/telegram/owed.py",)))
+            run(channel._approval_check_pr("eeftychiou/swarmly", PR))
+            self.assertEqual(channel.bot.sent, [])
+            channel._gh_client = SimpleNamespace(pr_view=lambda repo, number: PRView(
+                number=PR, title="docs", body="", author="DeepSeek", state="OPEN",
+                head_ref="deepseek/671-gate", head=HEAD,
+                files=("docs/ROLES.md",)))
+            channel._approvals = {
+                f"eeftychiou/swarmly#{PR}": {"repo": "eeftychiou/swarmly", "number": PR,
+                                             "head": HEAD, "approved_by": ADMIN_ID}}
+            run(channel._approval_check_pr("eeftychiou/swarmly", PR))
+            self.assertEqual(channel.bot.sent, [])
+            channel._approvals = {}
+            channel._gh_client = SimpleNamespace(pr_view=lambda repo, number: PRView(
+                number=PR, title="docs", body="", author="DeepSeek", state="MERGED",
+                head_ref="deepseek/671-gate", head=HEAD,
+                files=("docs/ROLES.md",)))
+            run(channel._approval_check_pr("eeftychiou/swarmly", PR))
+            self.assertEqual(channel.bot.sent, [])
+
+    def test_a_dismissed_head_is_not_revived_by_a_proactive_check(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            channel._gh_client = SimpleNamespace(
+                pr_view=lambda repo, number: self.view())
+            run(channel._approval_check_pr("eeftychiou/swarmly", PR))
+            self.assertEqual(len(channel.bot.sent), 1)
+            run(channel.handle_control_press(press("ctl:approval_dismiss:" + request().key)))
+            channel._test_clock["t"] += 5
+            run(channel._approval_check_pr("eeftychiou/swarmly", PR))
+            self.assertEqual(len(channel.bot.sent), 1)
+            self.assertTrue(channel._approval_cards[request().key].dismissed)
 
 
 class MergeReportTests(unittest.TestCase):

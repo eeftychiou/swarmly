@@ -14,7 +14,9 @@ typed confirm before the first tap is refused), and once armed the confirmation 
 while the head is unchanged, across restarts, rather than timing out (#674, #758, #760).
 
 Pure rendering and bookkeeping: the channel posts the card, `PressPolicy` decides the press,
-and `governance` stores the approval -- all three use this module's values.
+and `governance` stores the approval -- all three use this module's values. A quarantine
+release (#676) is a second request kind on the same card/button path: its press signs the
+admin release record instead of recording a governance approval.
 """
 
 from __future__ import annotations
@@ -40,6 +42,11 @@ OPEN_LABEL = VIEW_LABEL
 #: The callback action for dismissing one card without approving it (#758).
 DISMISS_ACTION = "approval_dismiss"
 
+#: A quarantine-release approval card (#676): the same Approve/Dismiss button path as a
+#: protected-path card, but its press mints the admin-signed release record instead of a
+#: protected-path approval.
+RELEASE_KIND = "quarantine_release"
+
 
 @dataclass(frozen=True)
 class Request:
@@ -56,6 +63,11 @@ class Request:
     author: str = ""
     asked_by: str = ""
     at: float = 0.0
+    #: Empty for a protected-path approval; RELEASE_KIND for a quarantine release.
+    kind: str = ""
+    #: Quarantine event id / aliases for a release card (empty on a protected-path card).
+    event: str = ""
+    aliases: Tuple[str, ...] = ()
 
     @property
     def binding(self) -> str:
@@ -73,14 +85,21 @@ class Request:
 
     @property
     def short(self) -> str:
+        if self.kind == RELEASE_KIND:
+            return str(self.event or self.head or "")
         return str(self.head or "")[:7]
 
     @property
     def url(self) -> str:
+        if self.kind == RELEASE_KIND:
+            return ""
         return f"https://github.com/{self.repo}/pull/{self.number}" if self.number else ""
 
     def bound(self) -> bool:
-        """Whether the card can record an approval: a full commit sha is the one requirement."""
+        """Whether the card can record a decision: a commit sha, or a release event + aliases."""
+        if self.kind == RELEASE_KIND:
+            return bool(str(self.event or self.head or "").strip()
+                        and tuple(self.aliases or ()))
         return len(str(self.head or "").strip()) >= 7
 
 
@@ -120,8 +139,28 @@ def callback_key(repo: str, head: str) -> str:
     return hashlib.sha256(f"{repo.lower()}@{str(head).lower()}".encode("utf-8")).hexdigest()[:16]
 
 
+def release_request(event: str, aliases: Sequence[str], *, asked_by: str = "",
+                    at: float = 0.0) -> Request:
+    """A quarantine-release request on the same Approve/Dismiss card path (#676)."""
+    names = tuple(sorted({str(alias).strip().lower() for alias in aliases or ()
+                          if str(alias).strip()}))
+    event_id = str(event or "").strip()
+    return Request(repo="quarantine", head=event_id, kind=RELEASE_KIND, event=event_id,
+                   aliases=names, asked_by=asked_by, at=at)
+
+
 def render(request: Request) -> str:
     """The card body: branch, subject, files and why -- readable without a commit id."""
+    if request.kind == RELEASE_KIND:
+        names = ", ".join(f"`{alias}`" for alias in request.aliases) or "the quarantined bots"
+        return "\n".join([
+            f"🔓 Quarantine release — event `{request.event or request.short}`",
+            f"Releases: {names}.",
+            "Why: a honeytoken or quarantine stop is lifted only by the admin; this card's "
+            "approval signs the admin release record for this exact event and its aliases.",
+            f"{APPROVE_LABEL} asks a second tap to confirm; {DISMISS_LABEL} closes the card "
+            "without releasing.",
+            "Typed `/approve release <event> <code>` takes the same signing path."])
     where = (f"{request.repo}#{request.number}" if request.number
              else f"{request.repo} branch `{request.branch or '?'}`")
     lines = [f"🔐 Approval needed — {where}"]
@@ -192,6 +231,8 @@ def confirm_code(card_key: str) -> str:
 
 def fallback_line(request: Request) -> str:
     """The literal line to paste when the button cannot be delivered (#674 criterion 6)."""
+    if request.kind == RELEASE_KIND:
+        return f"/approve release {request.event or request.short} <code>"
     if request.number:
         return f"/approve {request.repo}#{request.number} {request.short}"
     return (f"no button could be delivered for {request.repo} `{request.branch}`: this commit "
@@ -243,6 +284,9 @@ def keyboard(request: Request, *, stale: bool = False,
 
 def summary(request: Request) -> str:
     """A one-line name for the request, used in answers and the list."""
+    if request.kind == RELEASE_KIND:
+        names = ", ".join(request.aliases) or "all aliases"
+        return f"quarantine event `{request.event or request.short}` for {names}"
     where = (f"{request.repo}#{request.number}" if request.number
              else f"{request.repo} `{request.branch or '?'}`")
     return f"{where} at `{request.short}`"
@@ -252,6 +296,7 @@ def request_to_dict(request: Request) -> Dict[str, Any]:
     """The request as JSON-safe data, for the card file a restart reads."""
     row = dataclasses.asdict(request)
     row["files"] = list(request.files)
+    row["aliases"] = list(request.aliases)
     return row
 
 
@@ -266,7 +311,9 @@ def request_from_dict(row: Any) -> Optional[Request]:
             files=tuple(str(f) for f in (row.get("files") or ())),
             number=max(0, int(row.get("number") or 0)),
             title=str(row.get("title") or ""), author=str(row.get("author") or ""),
-            asked_by=str(row.get("asked_by") or ""), at=float(row.get("at") or 0.0))
+            asked_by=str(row.get("asked_by") or ""), at=float(row.get("at") or 0.0),
+            kind=str(row.get("kind") or ""), event=str(row.get("event") or ""),
+            aliases=tuple(str(a) for a in (row.get("aliases") or ())))
     except (TypeError, ValueError):
         return None
 

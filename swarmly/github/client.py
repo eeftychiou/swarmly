@@ -62,6 +62,10 @@ class PR:
     #: commenter, not its author -- the author opened it once, and every later notification
     #: about it is somebody else speaking.
     comments: List["IssueComment"] = field(default_factory=list)
+    #: The head commit, changed paths and URL an approval card binds/show (#774).
+    head: str = ""
+    files: Tuple[str, ...] = ()
+    url: str = ""
 
 
 @dataclass
@@ -339,7 +343,7 @@ class GitHubClient:
     def pr_view(self, repo: str, number: int) -> Optional[PR]:
         """Get details of a pull request."""
         fields = ("number,title,body,author,state,labels,reviewRequests,headRefName,"
-                  "mergeable,comments")
+                  "mergeable,comments,headRefOid,files,url")
         code, out, err = self._run(["pr", "view", str(number), "--repo", repo, "--json", fields])
         if code != 0:
             if _not_a_pull_request_error(err):
@@ -378,6 +382,10 @@ class GitHubClient:
                 comments.append(IssueComment(
                     author=c_login, body=str(c.get("body") or ""),
                     created_at=str(c.get("createdAt") or c.get("created_at") or "")))
+            raw_files = data.get("files") or []
+            files = tuple(
+                str(item.get("path") or "") if isinstance(item, dict) else str(item or "")
+                for item in raw_files if item)
             return PR(
                 number=int(data.get("number") or number),
                 title=str(data.get("title") or ""),
@@ -389,6 +397,9 @@ class GitHubClient:
                 head_ref=str(data.get("headRefName") or data.get("head_ref") or ""),
                 mergeable=str(data.get("mergeable") or "UNKNOWN"),
                 comments=comments,
+                head=str(data.get("headRefOid") or ""),
+                files=tuple(path for path in files if path),
+                url=str(data.get("url") or ""),
             )
         except Exception as exc:
             logger.warning("failed to parse pr_view json: %s", exc)
@@ -453,10 +464,11 @@ class GitHubClient:
         return found
 
     def open_prs(self, repo: str, limit: int = 30) -> Optional[List[Dict[str, Any]]]:
-        """Open pull requests with ``number``, ``body`` and ``headRefOid``, or None."""
+        """Open pull requests with number, body, head, branch, author, files and url, or None."""
         code, out, err = self._run(["pr", "list", "--repo", repo, "--state", "open",
                                     "--limit", str(int(limit)), "--json",
-                                    "number,body,headRefOid,title"])
+                                    "number,body,headRefOid,headRefName,author,title,"
+                                    "files,url"])
         if code != 0:
             logger.warning("open_prs(%s) failed (code %d): %s", repo, code, err.strip())
             return None
