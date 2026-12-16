@@ -262,58 +262,80 @@ class PauseQueueDeliveryTests(ChannelCase):
         self.assertEqual(len(adapter.prompts), 1)
         self.assertIn("good queued message", adapter.prompts[0])
 
-    def test_a_delivery_still_paused_restores_without_calling_handle_event(self):
+    def test_resume_keeps_later_same_topic_entries_on_disk_while_the_first_turn_runs(self):
         import asyncio
         channel, _adapter = self.channel()
         self.admin_says(channel, "/pause@HermesBot", message_id=10)
-        self.admin_says(channel, "@HermesBot keep while still paused", message_id=11)
-        entry, _ = channel._paused_queue.take()
-        queued_event = inbox_mod.event_from(entry["event"], type(event("x", 1)))
-        called = []
+        for message_id, text in ((11, "first on disk"), (12, "second on disk"),
+                                 (13, "third on disk")):
+            self.admin_says(channel, f"@HermesBot {text}", message_id=message_id, thread_id=101)
+        real_handle = channel.handle_event
+        started = []
+        gate = asyncio.Event()
 
         async def fake_handle(queued):
-            called.append(queued)
+            started.append(queued.text)
+            await gate.wait()
 
         channel.handle_event = fake_handle
-        run(channel._deliver_queued(queued_event, entry, asyncio.Lock()))
-        self.assertEqual(called, [])
-        self.assertEqual(len(channel._paused_queue), 1)
-        self.assertEqual(channel._paused_queue._entries[0]["at"], entry["at"])
+        on_disk = []
+
+        async def scenario():
+            resume = asyncio.ensure_future(real_handle(event(
+                "/resume@HermesBot", author_id=ADMIN_ID, username="alice", is_bot=False,
+                message_id=14)))
+            for _ in range(100):
+                if started:
+                    break
+                await asyncio.sleep(0)
+            disk = inbox_mod.PausedQueue(channel._paused_queue.path)
+            on_disk.extend(entry["event"]["text"] for entry in disk._entries)
+            gate.set()
+            await resume
+
+        run(scenario())
+        self.assertEqual(len(on_disk), 2)
+        self.assertTrue(any("second on disk" in text for text in on_disk), on_disk)
+        self.assertTrue(any("third on disk" in text for text in on_disk), on_disk)
+        self.assertEqual(len(started), 3)
+        self.assertIn("first on disk", started[0])
+        self.assertIn("second on disk", started[1])
+        self.assertIn("third on disk", started[2])
 
     def test_a_delivery_paused_before_its_turn_restores_and_does_not_reply(self):
-        import asyncio
         channel, adapter = self.channel()
         self.admin_says(channel, "/pause@HermesBot", message_id=10)
         self.admin_says(channel, "@HermesBot paused while waiting", message_id=11)
-        entry, _ = channel._paused_queue.take()
-        queued_event = inbox_mod.event_from(entry["event"], type(event("x", 1)))
-        queued_event.paused_queue_entry = entry
-        channel._frozen = False
-        channel._freeze_ref = None
+        original_at = channel._paused_queue._entries[0]["at"]
 
         async def freeze_on_take(lock):
             await lock.acquire()
             channel._set_frozen(True, "pause")
 
         channel._take_turn = freeze_on_take
-        run(channel.handle_event(queued_event))
+        self.wall["t"] += 5
+        self.admin_says(channel, "/resume@HermesBot", message_id=12)
         self.assertEqual(adapter.prompts, [])
         self.assertEqual(len(channel._paused_queue), 1)
-        self.assertEqual(channel._paused_queue._entries[0]["at"], entry["at"])
+        self.assertEqual(channel._paused_queue._entries[0]["at"], original_at)
 
-    def test_a_queued_entry_paused_before_its_turn_goes_back_to_the_queue(self):
+    def test_a_queued_turn_paused_before_its_turn_goes_back_to_the_queue(self):
         channel, adapter = self.channel()
         self.admin_says(channel, "/pause@HermesBot", message_id=10)
         self.admin_says(channel, "@HermesBot resumed but paused again", message_id=11)
-        entry, expired = channel._paused_queue.take()
-        self.assertEqual(expired, [])
-        queued_event = inbox_mod.event_from(entry["event"], type(event("x", 1)))
-        queued_event.paused_queue_entry = entry
+        original_at = channel._paused_queue._entries[0]["at"]
+
+        async def freeze_on_route(queued):
+            if not (queued.text or "").startswith("/"):
+                channel._set_frozen(True, "pause")
+            return False, None
+
+        channel._absorb_split = freeze_on_route
         self.wall["t"] += 5
-        run(channel.handle_event(queued_event))
+        self.admin_says(channel, "/resume@HermesBot", message_id=12)
         self.assertEqual(adapter.prompts, [])
         self.assertEqual(len(channel._paused_queue), 1)
-        self.assertEqual(channel._paused_queue._entries[0]["at"], entry["at"])
+        self.assertEqual(channel._paused_queue._entries[0]["at"], original_at)
 
     def test_a_pause_and_resume_during_delivery_still_delivers_the_rest(self):
         import asyncio

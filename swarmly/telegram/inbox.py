@@ -318,8 +318,42 @@ class PausedQueue:
             self._save()
         return None, expired
 
+    def topics(self) -> List[Tuple[Any, Any]]:
+        """``(chat_id, thread_id)`` of each topic with queued entries, oldest first."""
+        oldest: Dict[Tuple[Any, Any], float] = {}
+        for entry in self._entries:
+            data = entry.get("event") or {}
+            key = (data.get("chat_id"), data.get("thread_id"))
+            at = float(entry.get("at", 0) or 0)
+            if key not in oldest or at < oldest[key]:
+                oldest[key] = at
+        return [topic for topic, _ in sorted(oldest.items(), key=lambda item: item[1])]
+
+    def take_for(self, chat_id: Any, thread_id: Any, *, now: Optional[float] = None
+                 ) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Pop the oldest fresh entry of one topic; drop its entries older than max_age."""
+        moment = self.clock() if now is None else float(now)
+        expired: List[Dict[str, Any]] = []
+        while self._entries:
+            matches = [index for index, item in enumerate(self._entries)
+                       if (item.get("event") or {}).get("chat_id") == chat_id
+                       and (item.get("event") or {}).get("thread_id") == thread_id]
+            if not matches:
+                break
+            oldest = min(matches, key=lambda index: float(
+                self._entries[index].get("at", 0) or 0))
+            entry = self._entries.pop(oldest)
+            if moment - float(entry.get("at", 0) or 0) > self.max_age:
+                expired.append(entry)
+                continue
+            self._save()
+            return entry, expired
+        if expired:
+            self._save()
+        return None, expired
+
     def restore(self, entry: Mapping[str, Any]) -> None:
-        """Put an entry from :meth:`take` back, keeping its arrival time and place.
+        """Put an entry from :meth:`take`/``take_for`` back, keeping its arrival time and place.
 
         A drain interrupted by another pause returns the entries whose turns had not started
         yet, so the 24 h window and the oldest-first order do not change."""
