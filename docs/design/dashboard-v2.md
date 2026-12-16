@@ -284,8 +284,8 @@ updated_at}` (#551). Extend it:
   clone). The fallback when `workspace.root` is unset must never resolve inside a git work tree.
 - #744, revised 17 Dec (admin): a project created with `/project add` stores only its folder
   *name* (`folder: <key>`) on the record, never a path. Each bot keeps its own checkout at
-  `<its root>/<key>`: `workspace.root` when set, else `adapter.cwd` itself when it is a plain
-  folder, else the folder that holds it. No two bots share one checkout, and no bot gets another
+  `<its root>/<key>`: `workspace.root` when set, else `adapter.cwd` (CWD/PROJECTNAME). Each
+  bot's `cwd` is its own plain folder, set in its config. No two bots share one checkout, and no bot gets another
   host's path. A record from #805 that stored an absolute `cwd` keeps only its last part.
   `projects.<key>.cwd` stays a local override.
 - For projects without a stored `cwd`, a bot clones on the first beat after it is assigned, never

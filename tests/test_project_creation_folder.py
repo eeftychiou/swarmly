@@ -4,7 +4,7 @@ Acceptance: adding a project automatically creates a folder named after the proj
 under the bot's workspace and clones the repo there. The record stores the folder's *name*
 only, never a path: every bot resolves ``<its own root>/<name>`` on its own host (admin, 17
 Dec), so no two bots share one checkout and no bot gets another host's path. A bot with no
-``workspace.root`` keeps it under a plain ``adapter.cwd``, or beside an adapter checkout;
+``workspace.root`` keeps it at ``adapter.cwd/<name>`` (admin: CWD/PROJECTNAME);
 explicit ``projects.<key>.cwd`` bindings keep winning.
 """
 
@@ -111,7 +111,7 @@ class TestAddCreatesProjectFolder(unittest.TestCase):
             run(go())
             self.assertTrue((Path(ws1) / "app" / ".git").is_dir())
 
-    def test_without_workspace_root_the_folder_is_beside_the_adapter_checkout(self):
+    def test_without_workspace_root_the_folder_is_under_adapter_cwd(self):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as d1:
             home = Path(tmp) / "swarmly"
             (home / ".git").mkdir(parents=True)
@@ -139,7 +139,7 @@ class TestAddCreatesProjectFolder(unittest.TestCase):
             run(go())
             record = channel.state_link.store.read(K.project("presshub"))
             self.assertEqual(record.get("folder"), "presshub")
-            self.assertTrue((Path(tmp) / "presshub" / ".git").is_dir())
+            self.assertTrue((home / "presshub" / ".git").is_dir())
 
 
 class TestCloneFailureFallback(unittest.TestCase):

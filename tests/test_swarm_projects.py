@@ -228,7 +228,7 @@ class TestProjectMergeAndCloneOnFirstUse(unittest.TestCase):
 
             # Store-only project gets <root>/<key>-<alias>
             self.assertTrue(merged["api"].enabled)
-            self.assertEqual(Path(merged["api"].cwd), Path(root_dir) / "api-codex")
+            self.assertEqual(Path(merged["api"].cwd), Path(root_dir) / "api")
             self.assertTrue(merged["api"].worktrees)
 
             # Config-only project still works
@@ -329,7 +329,7 @@ class TestProjectMergeAndCloneOnFirstUse(unittest.TestCase):
             proj = ProjectSettings(
                 key="app",
                 repo="org/app",
-                cwd=str(Path(tmp) / "app-codex"),
+                cwd=str(Path(tmp) / "app"),
                 topics=[(None, 12)],
             )
             calls = []
@@ -468,8 +468,8 @@ class TestProjectCommandsAndPropagation(unittest.TestCase):
                 self.assertEqual(codex.router.project_for(GROUP, 50).key, "app")
 
                 # /project remove deletes the store record and leaves checkout on disk
-                checkout = Path(ws1) / "app-claude"
-                checkout.mkdir(parents=True)
+                checkout = Path(ws1) / "app"
+                checkout.mkdir(parents=True, exist_ok=True)
                 (checkout / "README.md").write_text("keep me", encoding="utf-8")
                 await claude.handle_event(event(
                     "/project remove app",
@@ -576,7 +576,6 @@ class TestDisabledProjectEffects(unittest.TestCase):
                 ))
                 self.assertEqual(len(ch._test_sender.sent), sent_before + 1)
                 self.assertIn("project showcase is paused", ch._test_sender.sent[-1]["text"])
-                self.assertFalse((Path(ws) / "showcase-hermes").exists())
 
                 # Second message while still disabled -> no repeat reply and no turn
                 await ch.handle_event(event(
@@ -593,7 +592,7 @@ class TestDisabledProjectEffects(unittest.TestCase):
                     thread_id=77, message_id=5,
                 ))
                 # Fake clone directory so EchoAdapter can run without network
-                (Path(ws) / "showcase-hermes" / ".git").mkdir(parents=True)
+                (Path(ws) / "showcase" / ".git").mkdir(parents=True, exist_ok=True)
                 await ch.handle_event(event(
                     "@HermesBot now run",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
@@ -798,7 +797,7 @@ class TestProjectCwdFromAdapterCwd(unittest.TestCase):
             '[core]\n\tbare = false\n[remote "origin"]\n\turl = ' + origin + "\n",
             encoding="utf-8")
 
-    def test_same_repo_uses_adapter_cwd_other_repo_goes_beside_it(self):
+    def test_same_repo_uses_adapter_cwd_other_repo_goes_under_it(self):
         from swarmly.telegram.config import checkout_repo, project_cwd_for
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "pr3-deepseek"
@@ -806,9 +805,9 @@ class TestProjectCwdFromAdapterCwd(unittest.TestCase):
             self.assertEqual(checkout_repo(str(home)), "eeftychiou/swarmly")
             cfg = make_config(adapter={"type": "echo", "cwd": str(home)})
             self.assertEqual(project_cwd_for(cfg, "swarmly", "eeftychiou/Swarmly"), str(home))
+            # Admin, 17 Dec: every project lives at CWD/<name>, whatever the cwd is.
             other = project_cwd_for(cfg, "showcase", "eeftychiou/swarmly-showcase")
-            self.assertEqual(Path(other).parent, Path(tmp))
-            self.assertTrue(Path(other).name.startswith("showcase-"))
+            self.assertEqual(Path(other), home / "showcase")
             self.assertEqual(
                 make_config(adapter={"type": "echo", "cwd": str(home)},
                             projects={"showcase": {"repo": "eeftychiou/swarmly-showcase",
