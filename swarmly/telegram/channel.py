@@ -19282,12 +19282,14 @@ class AgentChannel:
         return "\n\n".join(parts)
 
     async def _post_project_handovers(self, keys: Iterable[str]) -> None:
-        """Post each fresh project claim into its topic, with the plan, brief and last round.
+        """Post each fresh project claim into its topic: the brief, the last round when the
+        topic has recorded round state, and, when the project has an open tracking issue, a
+        pointer to its living plan in that issue.
 
         §6.3's hand-over, slice 5.5: the coordinator that replaces another starts with the
-        same context. The same block (the tracking-issue plan pointer and the last-round
-        state) is kept for that coordinator's first turn, because a session-resuming runtime
-        does not read its own post back out of the recap.
+        same context. The same block (the plan pointer and the last-round state, each when
+        present) is kept for that coordinator's first turn, because a session-resuming
+        runtime does not read its own post back out of the recap.
         """
         for key in keys:
             project = self.effective_projects().get(str(key))

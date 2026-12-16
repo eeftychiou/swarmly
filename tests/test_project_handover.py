@@ -1,10 +1,11 @@
 """The hand-over post and per-project lessons (dashboard v2 §6.3, slice 5.5 #646).
 
-When a project's lease moves, the transport posts the brief plus the topic's last round state
-into the project's topic (with a pointer to the living plan in the tracking issue), and the
-acting coordinator's first turn carries the plan pointer and that round state, so it starts
-with the same context the coordinator that was already running had. A project's lessons are
-kept in their own files (§6.3: project memory is per project).
+When a project's lease moves, the transport posts the brief into the project's topic, the last
+round when the topic has recorded round state, and, when the project has an open tracking
+issue, a pointer to its living plan in that issue; the acting coordinator's first turn carries
+the same plan pointer and round state, so it starts with the same context the coordinator that
+was already running had. A project's lessons are kept in their own files (§6.3: project
+memory is per project).
 """
 
 from __future__ import annotations
