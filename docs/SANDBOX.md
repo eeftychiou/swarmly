@@ -112,11 +112,12 @@ up, inside the container, as the agent (`devenv:` in `config.yaml`, `auto` by de
 - a `package.json` without `node_modules` gets `npm ci` (`npm install` without a lock file).
 
 The turn's prompt then says so, e.g. "run .venv/bin/python -m pytest", or, when the setup
-failed, which step failed and why, so the agent can finish it. A turn waits at most
-`devenv.wait` seconds (20 by default) for the setup: a first install takes minutes, so past
-that the turn starts anyway, the setup goes on in the background, and the prompt says it is
-not ready yet and which file to wait for before running tests. A new topic answers at once
-instead of after its install. A finished Python setup leaves
+failed, which step failed and why, so the agent can finish it. A turn waits up to 30 seconds
+(`PLAN_WAIT`) for the quick plan check (so a folder with nothing to install says nothing even
+with `wait: 0`), and at most `devenv.wait` seconds (20 by default) for the install itself: a
+first install takes minutes, so past that the turn starts anyway, the setup goes on in the
+background, and the prompt says it is not ready yet and (for a Python auto setup) which file
+to wait for before running tests. A new topic answers at once instead of after its install. A finished Python setup leaves
 `.venv/.swarmly-devenv-ok` and is not repeated after a restart, unless `uv.lock` changed
 since (or `.venv` was installed with pip before the image had uv): then it is synced again.
 An image built before uv was added has no uv: rebuild it with `swarmly-telegram
