@@ -7,6 +7,7 @@ standard library (``ModuleNotFoundError: yaml``), so not one test could run.
 
 import asyncio
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -312,6 +313,9 @@ class TestNotHeldBySetup(unittest.TestCase):
         self.assertIn(dv.MARKER, line)
         # A second turn meanwhile joins the same setup, it does not start another one.
         self.assertIn("still setting up", manager.ensure_within(str(root), 0.05))
+        setups = [t for t in threading.enumerate()
+                  if t.name == f"devenv-{root.resolve().name}" and t.is_alive()]
+        self.assertEqual(len(setups), 1)
         gate.set()
         line = manager.ensure_within(str(root), 5)
         self.assertIn("Dev environment: ready", line)
@@ -322,6 +326,46 @@ class TestNotHeldBySetup(unittest.TestCase):
         manager = dv.DevenvManager(dv.DevenvSettings(), runner, posix=True, python="python3")
         self.assertIn("Dev environment: ready", manager.ensure_within(str(root), 5))
         self.assertEqual(manager.ensure_within(str(root), 0), manager.ensure(str(root)))
+
+    def test_a_resync_removes_the_old_marker_before_it_installs(self):
+        """A re-sync (a changed uv.lock) kept the old marker until its last step, so a turn
+        told to wait for the file saw it at once and ran tests against a half-synced venv."""
+        root = folder(**{"pyproject.toml": PYPROJECT, "uv.lock": "lock",
+                         ".venv__pyvenv.cfg": "home = /usr", f".venv__{dv.STARTED}": ""})
+        (root / ".venv" / dv.MARKER).write_text(f"uv {dv._lock_digest(root)}\n")
+        (root / "uv.lock").write_text("a newer lock")
+        plan = dv.auto_plan(root, posix=True, python="python3", has_uv=True)
+        sync = plan.steps.index(["uv", "sync", "--all-extras", "--frozen", "--quiet"])
+        for step in plan.steps[:sync]:                  # run what comes before the install
+            subprocess.run([sys.executable, *step[1:]], cwd=root, check=True)
+        self.assertFalse((root / ".venv" / dv.MARKER).exists())
+        self.assertTrue((root / ".venv" / dv.STARTED).exists())
+
+    def _slow(self, setup, root):
+        gate = threading.Event()
+
+        def runner(where, argv, timeout):
+            if argv[:1] != ["uv"]:
+                gate.wait(10)
+            return (127, "") if argv[:1] == ["uv"] else (0, "")
+        manager = dv.DevenvManager(dv.DevenvSettings(setup=setup), runner, posix=True,
+                                   python="python3")
+        try:
+            return manager.ensure_within(str(root), 0.2)
+        finally:
+            gate.set()
+
+    def test_a_setup_that_writes_no_marker_does_not_promise_one(self):
+        for setup, root in (("make dev", folder()),
+                            ("auto", folder(**{"package.json": "{}"}))):
+            line = self._slow(setup, root)
+            self.assertIn("still setting up", line)
+            self.assertNotIn(dv.MARKER, line)
+            self.assertNotIn("pytest", line)
+
+    def test_a_python_setup_names_its_marker(self):
+        line = self._slow("auto", folder(**{"pyproject.toml": PYPROJECT}))
+        self.assertIn(f".venv/{dv.MARKER}", line)
 
     def test_nothing_to_set_up_says_nothing(self):
         manager = dv.DevenvManager(dv.DevenvSettings(), FakeRunner(), posix=True,

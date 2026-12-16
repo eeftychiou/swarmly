@@ -234,10 +234,12 @@ def auto_plan(folder: Path, *, posix: bool, python: str, has_uv: bool) -> Option
             plan.steps.append(["uv", "venv", "--quiet", ".venv"] if with_uv
                               else [python, "-m", "venv", ".venv"])
         # Claimed at once, so a setup cut short is finished next time, not taken for
-        # the operator's own venv.
+        # the operator's own venv. A re-sync's old marker goes too: a turn that started while
+        # the setup runs is told to wait for that file, so it must mean *this* setup is done.
         plan.steps.append([venv_py, "-c",
-                           f"import pathlib; (pathlib.Path('.venv') / '{STARTED}')"
-                           ".write_text('')"])
+                           f"import pathlib; d = pathlib.Path('.venv'); "
+                           f"(d / '{STARTED}').write_text(''); "
+                           f"m = d / '{MARKER}'; m.exists() and m.unlink()"])
         if with_uv:
             # --frozen: install the lock as it is, never rewrite uv.lock in the checkout.
             # A sync is exact, so packages a pip install left that the lock does not name go.
@@ -341,6 +343,9 @@ class DevenvManager:
         self._has_uv: Optional[bool] = None
         #: folder -> (the thread setting it up, when it started), for :meth:`ensure_within`.
         self._jobs: Dict[str, Tuple[threading.Thread, float]] = {}
+        #: folder -> whether the setup running there ends by writing MARKER (a Python auto
+        #: setup) -- what a turn that does not wait for it can be told to look for.
+        self._marked: Dict[str, bool] = {}
 
     @staticmethod
     def _key(folder: str) -> str:
@@ -379,7 +384,9 @@ class DevenvManager:
         elapsed = max(self._clock() - started, 0.0)
         logger.info("dev environment in %s is still being set up (%.0fs so far); the turn "
                     "starts without waiting for it", key, elapsed)
-        return pending_line(self.posix, elapsed, self.settings.timeout)
+        with self._lock:
+            marked = self._marked.get(key, False)
+        return pending_line(self.posix, elapsed, self.settings.timeout, marked=marked)
 
     def _job(self, folder: str) -> None:
         try:
@@ -432,6 +439,8 @@ class DevenvManager:
                 line = f"Dev environment: ready ({plan.ready}). {SELF_REPAIR}"
                 self._done[key] = (line, True, self._clock())
                 return line
+            with self._lock:
+                self._marked[key] = plan.marked
             started = self._clock()
             logger.info("setting up the dev environment in %s (%d step(s))", key,
                         len(plan.steps))
@@ -458,16 +467,25 @@ class DevenvManager:
             return line
 
 
-def pending_line(posix: bool, elapsed: float, timeout: float) -> str:
-    """What a turn is told while its folder's setup is still running in the background."""
+def pending_line(posix: bool, elapsed: float, timeout: float, *, marked: bool) -> str:
+    """What a turn is told while its folder's setup is still running in the background.
+
+    *marked*: the setup ends by writing ``.venv/MARKER`` (a Python auto setup, which removes
+    any old one first), so the turn can wait for that file. A custom command or ``npm`` writes
+    none: the turn is told to leave the project's tools alone until a later turn says ready."""
+    head = (f"Dev environment: the transport is still setting up this folder in the "
+            f"background (started {elapsed:.0f}s ago; a first setup takes a few minutes). "
+            f"You do not need it to read, plan or edit code. ")
+    if not marked:
+        return head + ("Until a later turn's prompt says it is ready, do not run the "
+                       "project's install yourself (it would race the setup), and expect "
+                       "its tests and tools to be missing or incomplete.")
     venv_py = _venv_python(posix)
-    return (f"Dev environment: the transport is still setting up this folder in the "
-            f"background (started {elapsed:.0f}s ago; a first setup takes a few minutes). It "
-            f"is ready when .venv/{MARKER} exists. You do not need it to read, plan or edit "
-            f"code; before running tests or tools from .venv, wait for that file (e.g. check "
-            f"every 30s) rather than installing into .venv yourself, which would race the "
-            f"setup. If it is still missing after {timeout:.0f}s, the setup failed: then "
-            f"create .venv and install the project yourself and run {venv_py} -m pytest.")
+    return head + (f"It is ready when .venv/{MARKER} exists. Before running tests or tools "
+                   f"from .venv, wait for that file (e.g. check every 30s) rather than "
+                   f"installing into .venv yourself, which would race the setup. If it is "
+                   f"still missing after {timeout:.0f}s, the setup failed: then create .venv "
+                   f"and install the project yourself and run {venv_py} -m pytest.")
 
 
 def default_python(sandboxed: bool) -> str:
