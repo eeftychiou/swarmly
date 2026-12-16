@@ -11,7 +11,6 @@ from pathlib import Path
 from unittest import mock
 from types import SimpleNamespace as NS
 
-from swarmly.crypto import HAS_ED25519
 from tests.test_quarantine import GROUP, PEER_ID, channel, inbound  # noqa: F401 - fixtures
 from tests.test_telegram_channel import ADMIN_ID, event, make_config, run
 
@@ -412,7 +411,6 @@ class TestTwoPostersWithDifferentViews(unittest.TestCase):
                              ch._code_hash("222222"))
 
 
-@unittest.skipUnless(HAS_ED25519, "needs the cryptography package")
 class TestSignedReleases(unittest.TestCase):
     """#676: admin-signed, event-scoped release records verified by every quarantine fold."""
 

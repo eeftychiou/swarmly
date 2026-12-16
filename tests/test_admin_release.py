@@ -6,7 +6,6 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
 
-from swarmly.crypto import HAS_ED25519
 from swarmly.state import keys as K
 from swarmly.telegram import admin_release as ar
 from swarmly.telegram.config import ConfigError
@@ -17,7 +16,6 @@ ROOT = Path(__file__).resolve().parent.parent
 EVENT = "g:1"
 
 
-@unittest.skipUnless(HAS_ED25519, "needs the cryptography package")
 class SignatureTests(unittest.TestCase):
     def setUp(self):
         self.private, self.public = ar.generate_keypair()
@@ -59,7 +57,6 @@ class SignatureTests(unittest.TestCase):
         self.assertIsNone(ar.sign_release(EVENT, ["  "], self.private))
 
 
-@unittest.skipUnless(HAS_ED25519, "needs the cryptography package")
 class StoreFoldTests(unittest.TestCase):
     def channel(self, public_key):
         ch = make_channel(make_config(security={"admin_public_key": public_key}))
