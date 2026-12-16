@@ -68,8 +68,9 @@ from swarmly.telegram.commands import (
 )
 from swarmly.telegram.config import (EFFORT_LEVELS, MAX_PARALLEL_TURNS, MAX_REPLY_PARTS,
                                      OWED_SETTING_KEYS, AgentConfig, MODEL_NAME, MODEL_TYPES,
-                                     OwedSettings, ProjectSettings, effort_problem,
-                                     model_problem, owed_setting_problem, parallel_problem)
+                                     OwedSettings, ProjectSettings, created_project_cwd,
+                                     effort_problem, model_problem, owed_setting_problem,
+                                     parallel_problem)
 from swarmly.telegram import native as native_cli
 from swarmly.telegram import topic_filter
 from swarmly.telegram.poll import bus_poll_once
@@ -17019,6 +17020,10 @@ class AgentChannel:
         duplicate = self._project_duplicate(pkey, repo)
         if duplicate:
             return duplicate
+        folder = created_project_cwd(self.config, pkey, repo)
+        if not folder:
+            return (f"Cannot add project '{pkey}': set workspace.root so its folder "
+                    "can be created.")
         if getattr(self.config, "github", None) and self.config.github.login:
             # §5.4: the account that will poll and clone the repo must be able to read it.
             # A 15 s gh call; off the loop so a slow GitHub does not hold the transport.
@@ -17059,15 +17064,34 @@ class AgentChannel:
                 "members": {},
                 "worktrees": False,
                 "reply_chars": None,
+                # #744: the shared folder created for this project, so every bot resolves
+                # the same checkout.
+                "cwd": folder,
                 "updated_by": self.config.identity.alias,
                 "updated_at": now_iso(),
             }
             suffix = f", bound topic {event.thread_id}" if bind_here else ""
-            return True, payload, f"Project '{pkey}' added (repo={repo}, state=active{suffix})."
+            return True, payload, f"Project '{pkey}' added (repo={repo}, state=active{suffix})"
 
         async with self._project_add_lock:
             _ok, reply = await self._project_cas_write(store, pkey, build_add)
-        return reply
+        if not _ok:
+            return reply
+        added = await self._ensure_project_folder(
+            ProjectSettings(key=pkey, repo=repo, cwd=folder, topics=[]))
+        if added:
+            return f"{reply[:-1]}, folder={folder})."
+        return (f"{reply}; cloning into {folder} failed — it will retry on first "
+                "use.")
+
+    async def _ensure_project_folder(self, project: ProjectSettings) -> bool:
+        """Create and clone a project's folder off the event loop (#744)."""
+        if not project.cwd:
+            return False
+        result = await asyncio.to_thread(
+            ensure_project_checkout, project, create=True,
+            git=self._sandbox_git(), env=self._clone_env())
+        return result is not None
 
     async def _project_bind(self, call: _ProjectCall) -> str:
         """``/project bind|unbind``: move one topic binding on the record."""

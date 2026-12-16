@@ -53,6 +53,7 @@ def _make_store_channel(
     projects: dict | None = None,
     workspace: dict | None = None,
     extra: dict | None = None,
+    fake_add_clone: bool = True,
 ):
     overrides: dict = {
         "agent": {
@@ -85,6 +86,17 @@ def _make_store_channel(
         channel.state_link.store = TelegramStore(alias, FakeIO(group, alias), clock=clock)
         channel.state_link.store.CONFIRM_SECONDS = 0.0
         group.stores[alias] = channel.state_link.store
+    if fake_add_clone:
+        # #744: /project add creates and clones the project folder. Tests that do not
+        # exercise the clone itself answer it locally instead of running git over the net.
+        async def _fake_ensure(project):
+            if not project.cwd:
+                return False
+            target = Path(project.cwd).expanduser()
+            target.mkdir(parents=True, exist_ok=True)
+            (target / ".git").mkdir(exist_ok=True)
+            return True
+        channel._ensure_project_folder = _fake_ensure
     return channel
 
 
@@ -236,7 +248,7 @@ class TestProjectMergeAndCloneOnFirstUse(unittest.TestCase):
             self.assertEqual(list(merged_off.keys()), ["webapp"])
             self.assertTrue(merged_off["webapp"].enabled)
 
-    def test_clone_on_first_use_under_guard_and_not_on_status(self):
+    def test_clone_at_add_under_guard_and_not_on_status(self):
         with tempfile.TemporaryDirectory() as tmp:
             root_dir = Path(tmp) / "swarm"
             d1 = Path(tmp) / "state"
@@ -250,9 +262,10 @@ class TestProjectMergeAndCloneOnFirstUse(unittest.TestCase):
                 role="developer",
                 group=group,
                 workspace={"root": str(root_dir)},
+                fake_add_clone=False,
             )
 
-            expected_cwd = (root_dir / "myapp-hermes").resolve()
+            expected_cwd = (root_dir / "myapp").resolve()
             calls = []
             real_run = subprocess.run
 
@@ -267,32 +280,12 @@ class TestProjectMergeAndCloneOnFirstUse(unittest.TestCase):
 
             async def go():
                 await ch.state_link.store.start()
-                await ch.handle_event(event(
-                    "/project add myapp org/myapp here",
-                    author_id=ADMIN_ID, username="admin", is_bot=False,
-                    thread_id=77, message_id=10,
-                ))
                 with mock.patch("swarmly.telegram.projects.subprocess.run", side_effect=fake_run):
-                    # /status and /project list must NOT clone
+                    # #744: /project add itself creates and clones the project folder.
                     await ch.handle_event(event(
-                        "/status@HermesBot",
+                        "/project add myapp org/myapp here",
                         author_id=ADMIN_ID, username="admin", is_bot=False,
-                        thread_id=77, message_id=11,
-                    ))
-                    await ch.handle_event(event(
-                        "/project list",
-                        author_id=ADMIN_ID, username="admin", is_bot=False,
-                        thread_id=77, message_id=12,
-                    ))
-                    self.assertEqual(calls, [])
-                    self.assertFalse(expected_cwd.exists())
-
-                    # First real turn in topic 77 clones https://github.com/org/myapp
-                    ch.topics.remember(GROUP, 77, "MyApp")
-                    await ch.handle_event(event(
-                        "@HermesBot build feature",
-                        author_id=ADMIN_ID, username="admin", is_bot=False,
-                        thread_id=77, message_id=13,
+                        thread_id=77, message_id=10,
                     ))
                     self.assertEqual(len(calls), 1)
                     cmd, env = calls[0]
@@ -303,8 +296,25 @@ class TestProjectMergeAndCloneOnFirstUse(unittest.TestCase):
                     self.assertEqual(env.get("GIT_TERMINAL_PROMPT"), "0")
                     if env.get("SWARMLY_REAL_GIT"):
                         self.assertTrue(any("guard.py" in part for part in cmd))
+                    self.assertTrue((expected_cwd / ".git").is_dir())
 
-                    # Second turn does NOT clone again
+                    # /status, /project list and later turns must NOT clone again
+                    await ch.handle_event(event(
+                        "/status@HermesBot",
+                        author_id=ADMIN_ID, username="admin", is_bot=False,
+                        thread_id=77, message_id=11,
+                    ))
+                    await ch.handle_event(event(
+                        "/project list",
+                        author_id=ADMIN_ID, username="admin", is_bot=False,
+                        thread_id=77, message_id=12,
+                    ))
+                    ch.topics.remember(GROUP, 77, "MyApp")
+                    await ch.handle_event(event(
+                        "@HermesBot build feature",
+                        author_id=ADMIN_ID, username="admin", is_bot=False,
+                        thread_id=77, message_id=13,
+                    ))
                     await ch.handle_event(event(
                         "@HermesBot follow up",
                         author_id=ADMIN_ID, username="admin", is_bot=False,
@@ -397,15 +407,16 @@ class TestProjectCommandsAndPropagation(unittest.TestCase):
                 self.assertEqual(rec["updated_by"], "Claude")
                 self.assertTrue(rec["updated_at"])
 
-                # Peer picks it up on next heartbeat with no restart
+                # Peer picks it up on next heartbeat with no restart, in the shared folder
+                # /project add created (#744).
                 self.assertIsNone(codex.router.project_for(GROUP, 50))
                 await codex.state_link.beat()
                 codex_proj = codex.router.project_for(GROUP, 50)
                 self.assertIsNotNone(codex_proj)
                 self.assertEqual(codex_proj.key, "app")
-                self.assertEqual(Path(codex_proj.cwd), Path(ws2) / "app-codex")
+                self.assertEqual(Path(codex_proj.cwd), Path(ws1) / "app")
 
-                # Targeted /project@CodexBot list shows Codex's own cwd
+                # Targeted /project@CodexBot list shows the shared project folder
                 await codex.handle_event(event(
                     "/project@CodexBot list",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
@@ -413,7 +424,7 @@ class TestProjectCommandsAndPropagation(unittest.TestCase):
                 ))
                 listed = codex._test_sender.sent[-1]["text"]
                 self.assertIn("app: repo=org/app enabled topics=[50]", listed)
-                self.assertIn(str(Path(ws2) / "app-codex"), listed)
+                self.assertIn(str(Path(ws1) / "app"), listed)
                 self.assertTrue(is_command_reply(listed))
 
                 # /project@CodexBot bind & unbind in another topic (any bot may write)

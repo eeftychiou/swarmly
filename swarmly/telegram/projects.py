@@ -465,7 +465,9 @@ def merge_projects(
     is the only source (backward compatible). Otherwise the effective list is the store's
     records overlaid with local ``projects.<key>.cwd`` / ``projects.<key>.worktrees``
     overrides, plus any config-only projects. A store record with ``enabled: false`` wins
-    over config, and missing local ``cwd`` defaults to ``<workspace.root>/<key>-<alias>``.
+    over config. A local ``projects.<key>.cwd`` override wins; otherwise the record's
+    ``cwd`` (the shared folder ``/project add`` created, #744) is used; with neither, the
+    derived default is ``<workspace.root>/<key>-<alias>`` for assigned bots.
     """
     state_backend = str(getattr(getattr(config, "state", None), "backend", "off") or "off").lower()
     use_store = state_backend == "telegram" and store_records is not None
@@ -490,9 +492,11 @@ def merge_projects(
             project_state_ = project_record_state(
                 rec, fallback_enabled=bool(local.enabled) if local else True)
             enabled = project_state_ == "active"
-            # §5.3: only an assigned bot gets the derived checkout; a local override is
-            # the admin's own decision and stands either way.
-            cwd = (local.cwd if local and local.cwd else "") or (
+            # §5.3/#744: a local override stands for every bot; else the shared folder the
+            # record was created with (#744); else only an assigned bot gets the derived
+            # per-bot checkout.
+            record_cwd = str(rec.get("cwd") or "").strip()
+            cwd = (local.cwd if local and local.cwd else "") or record_cwd or (
                 project_cwd_for(config, pkey, repo)
                 if project_assigns(rec, alias) else "")
             if local is not None and local._worktrees_explicit is not None:
