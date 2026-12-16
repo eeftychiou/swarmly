@@ -1163,6 +1163,24 @@ def _inside_git_work_tree(path: Path) -> bool:
         current = parent
 
 
+def _project_workspace_root(config: Any, adapter_cwd: str) -> Optional[str]:
+    """The swarm workspace root this bot uses for project folders, or ``None``.
+
+    ``workspace.root`` when set; otherwise the folder that holds ``adapter.cwd`` stands in
+    for it on a bot that is not sandboxed, provided it is not inside a git work tree (a
+    container mounts only its configured roots, so a sandboxed bot needs ``workspace.root``).
+    """
+    root = getattr(getattr(config, "workspace", None), "root", None)
+    sandboxed = bool(getattr(getattr(config, "sandbox", None), "enabled", False))
+    if not root and adapter_cwd and not sandboxed:
+        candidate = Path(adapter_cwd).expanduser().parent
+        # §5.3: the fallback must never resolve inside a git work tree -- a topic worktree
+        # or a sub-folder of a checkout does not stand in for a workspace root.
+        if not _inside_git_work_tree(candidate):
+            root = str(candidate)
+    return str(root) if root else None
+
+
 def project_cwd_for(config: Any, key: str, repo: str) -> str:
     """Where this bot keeps project *key* when config.yaml names no ``projects.<key>.cwd``.
 
@@ -1175,17 +1193,24 @@ def project_cwd_for(config: Any, key: str, repo: str) -> str:
     alias = str(getattr(getattr(config, "identity", None), "alias", "") or "")
     if adapter_cwd and repo and checkout_repo(adapter_cwd) == str(repo).strip().lower():
         return adapter_cwd
-    root = getattr(getattr(config, "workspace", None), "root", None)
-    sandboxed = bool(getattr(getattr(config, "sandbox", None), "enabled", False))
-    if not root and adapter_cwd and not sandboxed:
-        # A container mounts only its configured roots, so a sandboxed bot never gets the
-        # parent folder (it holds the other bots' checkouts): it needs workspace.root.
-        candidate = Path(adapter_cwd).expanduser().parent
-        # §5.3: the fallback must never resolve inside a git work tree -- a topic worktree
-        # or a sub-folder of a checkout does not stand in for a workspace root.
-        if not _inside_git_work_tree(candidate):
-            root = str(candidate)
+    root = _project_workspace_root(config, adapter_cwd)
     return default_project_cwd(root, key, alias)
+
+
+def created_project_cwd(config: Any, key: str, repo: str) -> str:
+    """Shared folder for a project created with ``/project add`` (#744): ``<root>/<key>``.
+
+    Named after the project key under the swarm workspace root (``workspace.root``, or the
+    folder holding ``adapter.cwd`` when not sandboxed) so the repo is cloned once when the
+    project is created, not once per bot. Reuses ``adapter.cwd`` when it already is *repo*.
+    Returns ``""`` when no workspace root can be derived."""
+    adapter_cwd = str(getattr(getattr(config, "adapter", None), "cwd", None) or "").strip()
+    if adapter_cwd and repo and checkout_repo(adapter_cwd) == str(repo).strip().lower():
+        return adapter_cwd
+    root = _project_workspace_root(config, adapter_cwd)
+    if not root:
+        return ""
+    return str(Path(root).expanduser() / str(key).strip())
 
 
 @dataclass

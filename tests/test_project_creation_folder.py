@@ -1,0 +1,178 @@
+"""Creating a project with ``/project add`` creates its folder and clones the repo (#744).
+
+Acceptance: adding a project automatically creates a folder named after the project key
+under the swarm workspace and clones the repo there; the folder is recorded on the project
+record so every bot resolves the same shared checkout; a bot with no ``workspace.root``
+derives the folder beside its adapter checkout; explicit ``projects.<key>.cwd`` bindings
+keep winning.
+"""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from swarmly.state import keys as K
+from tests.aio import run
+from tests.test_state_store import Clock as StoreClock, FakeGroup
+from tests.test_swarm_projects import _make_store_channel
+from tests.test_telegram_channel import ADMIN_ID, GROUP, event, make_config
+
+
+def _fake_git(calls):
+    def git(path, *args, **kwargs):
+        calls.append((path, args, kwargs))
+        if args and args[0] == "clone":
+            target = Path(path) / args[-1]
+            target.mkdir(parents=True, exist_ok=True)
+            (target / ".git").mkdir(exist_ok=True)
+        return 0, ""
+    return git
+
+
+class TestAddCreatesProjectFolder(unittest.TestCase):
+    def test_add_creates_the_key_folder_and_clones_the_repo(self):
+        with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as ws:
+            clock = StoreClock()
+            channel = _make_store_channel(
+                tmp_dir=Path(d1), alias="Hermes", bot_name="HermesBot",
+                role="developer", group=FakeGroup(clock),
+                workspace={"root": ws}, fake_add_clone=False,
+            )
+            channel.is_coordinator = lambda **_kw: True
+            calls = []
+            channel._sandbox_git = lambda: _fake_git(calls)
+
+            async def go():
+                await channel.state_link.store.start()
+                await channel.handle_event(event(
+                    "/project add eeftychiou/presshub",
+                    author_id=ADMIN_ID, username="admin", is_bot=False,
+                    thread_id=50, message_id=1,
+                ))
+
+            run(go())
+            folder = Path(ws) / "presshub"
+            self.assertTrue((folder / ".git").is_dir(), "project folder was not cloned")
+            self.assertEqual(len(calls), 1)
+            path, args, _kwargs = calls[0]
+            self.assertEqual(Path(path), Path(ws))
+            self.assertEqual(args, ("clone", "https://github.com/eeftychiou/presshub",
+                                    "presshub"))
+            record = channel.state_link.store.read(K.project("presshub"))
+            self.assertEqual(Path(record.get("cwd", "")), folder)
+            reply = channel._test_sender.sent[-1]["text"]
+            self.assertIn("Project 'presshub' added", reply)
+            self.assertIn(str(folder), reply)
+
+    def test_shared_folder_is_resolved_by_another_bot(self):
+        with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as d2, \
+                tempfile.TemporaryDirectory() as ws1, tempfile.TemporaryDirectory() as ws2:
+            clock = StoreClock()
+            group = FakeGroup(clock)
+            claude = _make_store_channel(
+                tmp_dir=Path(d1), alias="Claude", bot_name="ClaudeBot",
+                role="coordinator", group=group, workspace={"root": ws1},
+                fake_add_clone=False,
+            )
+            codex = _make_store_channel(
+                tmp_dir=Path(d2), alias="Codex", bot_name="CodexBot",
+                role="developer", group=group, workspace={"root": ws2},
+            )
+            claude.is_coordinator = lambda **_kw: True
+            codex.is_coordinator = lambda **_kw: False
+            calls = []
+            claude._sandbox_git = lambda: _fake_git(calls)
+
+            async def go():
+                await claude.state_link.store.start()
+                await codex.state_link.store.start()
+                await claude.handle_event(event(
+                    "/project add app org/app here",
+                    author_id=ADMIN_ID, username="admin", is_bot=False,
+                    thread_id=50, message_id=1,
+                ))
+                await codex.state_link.beat()
+                project = codex.router.project_for(GROUP, 50)
+                self.assertIsNotNone(project)
+                self.assertEqual(Path(project.cwd), Path(ws1) / "app")
+
+            run(go())
+            self.assertTrue((Path(ws1) / "app" / ".git").is_dir())
+
+    def test_without_workspace_root_the_folder_is_beside_the_adapter_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as d1:
+            home = Path(tmp) / "swarmly"
+            (home / ".git").mkdir(parents=True)
+            (home / ".git" / "config").write_text(
+                '[core]\n\tbare = false\n[remote "origin"]\n\turl = '
+                'https://github.com/eeftychiou/swarmly.git\n', encoding="utf-8")
+            clock = StoreClock()
+            channel = _make_store_channel(
+                tmp_dir=Path(d1), alias="Hermes", bot_name="HermesBot",
+                role="developer", group=FakeGroup(clock), fake_add_clone=False,
+            )
+            channel.is_coordinator = lambda **_kw: True
+            channel.config.adapter.cwd = str(home)
+            calls = []
+            channel._sandbox_git = lambda: _fake_git(calls)
+
+            async def go():
+                await channel.state_link.store.start()
+                await channel.handle_event(event(
+                    "/project add owner/presshub",
+                    author_id=ADMIN_ID, username="admin", is_bot=False,
+                    thread_id=50, message_id=1,
+                ))
+
+            run(go())
+            record = channel.state_link.store.read(K.project("presshub"))
+            self.assertEqual(Path(record.get("cwd", "")), Path(tmp) / "presshub")
+            self.assertTrue((Path(tmp) / "presshub" / ".git").is_dir())
+
+
+class TestNoWorkspaceRoot(unittest.TestCase):
+    def test_add_refuses_clearly_when_no_folder_can_be_derived(self):
+        from swarmly.telegram.commands import is_command_reply
+        with tempfile.TemporaryDirectory() as d1:
+            clock = StoreClock()
+            channel = _make_store_channel(
+                tmp_dir=Path(d1), alias="Hermes", bot_name="HermesBot",
+                role="developer", group=FakeGroup(clock),
+            )
+            channel.is_coordinator = lambda **_kw: True
+
+            async def go():
+                await channel.state_link.store.start()
+                await channel.handle_event(event(
+                    "/project add owner/presshub",
+                    author_id=ADMIN_ID, username="admin", is_bot=False,
+                    thread_id=50, message_id=1,
+                ))
+
+            run(go())
+            self.assertIsNone(channel.state_link.store.read(K.project("presshub")))
+            reply = channel._test_sender.sent[-1]["text"]
+            self.assertIn("Cannot add project 'presshub'", reply)
+            self.assertIn("workspace.root", reply)
+            self.assertTrue(is_command_reply(reply))
+
+
+class TestExplicitBindingsUnchanged(unittest.TestCase):
+    def test_local_projects_cwd_override_still_wins_over_the_record_folder(self):
+        from swarmly.telegram.projects import merge_projects
+        with tempfile.TemporaryDirectory() as tmp:
+            override = Path(tmp) / "chosen"
+            cfg = make_config(
+                agent={"alias": "Hermes"},
+                workspace={"root": str(Path(tmp) / "swarm")},
+                state={"backend": "telegram"},
+                projects={"app": {"repo": "org/app", "cwd": str(override),
+                                  "topics": [12]}},
+            )
+            record = {"repo": "org/app", "topics": [12], "state": "active",
+                      "cwd": str(Path(tmp) / "swarm" / "app"),
+                      "members": {"Codex": {"roles": ["developer"]}}}
+            merged = merge_projects(cfg, {"app": record})
+            self.assertEqual(Path(merged["app"].cwd), override)
