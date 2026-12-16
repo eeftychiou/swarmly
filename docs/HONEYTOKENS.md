@@ -146,7 +146,11 @@ token there would end up in a commit. Nothing is planted at the root of the file
   restart them. Export the **private** key in the environment of the transport that handles
   the admin's Telegram release command, under the variable named by
   `security.admin_signing_key_env` (default `SWARMLY_ADMIN_SIGNING_KEY`); the bot adapter
-  never receives it. To rotate, generate a new pair, set the new public key on every bot
+  strips that name from every runtime environment (even if listed in `adapter.pass_env`),
+  `check` refuses it in `adapter.pass_env`, and names containing `SIGNING_KEY` or
+  `PRIVATE_KEY` are denied too. A release that cannot be signed or published is reported
+  as local only in the admin reply and logged as a warning. To rotate, generate a new pair,
+  set the new public key on every bot
   (old records then fail verification), restart them, then replace the private key in the
   environment and release any event that is still quarantined with a fresh release card.
 - Same-host quarantine groups bots by an HMAC of the lower-cased hostname, under the

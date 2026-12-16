@@ -113,6 +113,10 @@ def build_adapter(config: AgentConfig, runner: Optional[Runner] = None, *,
     github = getattr(config, "github", None)
     if github is not None and github.token_env:
         adapter.github_token_env = github.token_env
+    security = getattr(config, "security", None)
+    signing_env = str(getattr(security, "admin_signing_key_env", "") or "").strip()
+    if signing_env:
+        adapter.admin_signing_key_env = signing_env
     if transport:
         arm = getattr(adapter, "arm_transport_failfast", None)
         if callable(arm):

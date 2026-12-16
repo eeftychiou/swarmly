@@ -457,6 +457,9 @@ class TestSignedReleases(unittest.TestCase):
         peer._local_quarantine["codex"] = dict(ch._local_quarantine.get("codex") or {
             "seen_by": "Hermes", "event": EVENT, "message_id": 1, "since": 1.0})
         peer.state_link.quarantine_releases[EVENT] = record
+        # The signed record alone already filters the alias from the view (no local mark).
+        self.assertNotIn("codex", peer._quarantine_view())
+        self.assertNotIn(EVENT, peer._quarantine_released)
         peer._enforce_self_quarantine()
         self.assertNotIn("codex", peer._quarantine_view())
         self.assertNotIn("codex", peer._local_quarantine)
@@ -469,6 +472,7 @@ class TestSignedReleases(unittest.TestCase):
         ch = self.signed_channel(public)
         ch.is_coordinator = lambda **kwargs: True
         quarantined(ch, "codex")
+        ch._sticky_quarantine["codex"] = dict(ch._local_quarantine["codex"])
         unsigned = {"kind": admin_release.KIND, "schema": admin_release.SCHEMA,
                     "event": EVENT, "aliases": ["codex"], "at": 1000.0}
         wrong_key = admin_release.sign_release(EVENT, ["codex"], other_private, at=1000.0)
@@ -476,6 +480,77 @@ class TestSignedReleases(unittest.TestCase):
             ch.state_link.quarantine_releases[EVENT] = record
             self.assertIn("codex", ch._quarantine_view())
             self.assertFalse(ch._signed_release_covers(EVENT, "codex"))
+            # Adoption runs in _enforce_self_quarantine; it must not trust the record.
+            ch._enforce_self_quarantine()
+            self.assertIn("codex", ch._quarantine_view())
+            self.assertIn("codex", ch._local_quarantine)
+            self.assertIn("codex", ch._sticky_quarantine)
+            self.assertNotIn(EVENT, ch._quarantine_released)
+
+    def test_a_signed_release_adopts_only_its_signed_aliases(self):
+        from swarmly.telegram import admin_release
+        private, public = admin_release.generate_keypair()
+        ch = self.signed_channel(public)
+        ch._local_quarantine["codex"] = {
+            "seen_by": "Hermes", "event": EVENT, "message_id": 1, "since": 1.0}
+        ch._local_quarantine["deepseek"] = {
+            "seen_by": "Hermes", "event": EVENT, "message_id": 1, "since": 1.0}
+        ch._sticky_quarantine["codex"] = dict(ch._local_quarantine["codex"])
+        ch._sticky_quarantine["deepseek"] = dict(ch._local_quarantine["deepseek"])
+        ch.state_link.quarantine_releases[EVENT] = admin_release.sign_release(
+            EVENT, ["codex"], private, at=1000.0)
+        self.assertEqual(sorted(ch._quarantine_view()), ["deepseek"])
+        self.assertFalse(ch._signed_release_covers(EVENT, "deepseek"))
+        ch._enforce_self_quarantine()
+        self.assertEqual(sorted(ch._quarantine_view()), ["deepseek"])
+        self.assertNotIn("codex", ch._local_quarantine)
+        self.assertNotIn("codex", ch._sticky_quarantine)
+        self.assertIn("deepseek", ch._local_quarantine)
+        self.assertIn("deepseek", ch._sticky_quarantine)
+        self.assertNotIn(EVENT, ch._quarantine_released)
+
+    def test_a_marked_released_honeytoken_trip_unfreezes(self):
+        ch = channel()
+        ch._set_frozen(True, "honeytoken")
+        ch._self_quarantine_event = EVENT
+        ch._quarantine_released[EVENT] = time.time()
+        ch._enforce_self_quarantine()
+        self.assertFalse(ch._frozen)
+        self.assertIsNone(ch._freeze_ref)
+
+    def test_restart_recognizes_a_signed_release_without_a_local_mark(self):
+        from swarmly.telegram import admin_release
+        with tempfile.TemporaryDirectory() as tmp:
+            private, public = admin_release.generate_keypair()
+            cfg = make_config(state={"dir": tmp},
+                              security={"admin_public_key": public,
+                                        "admin_signing_key_env": "TEST_ADMIN_RELEASE_KEY"})
+            cfg.source_path = Path(tmp) / "config.yaml"
+            first = channel(config=cfg)
+            first._set_frozen(True, "honeytoken")
+            first._self_quarantine_event = EVENT
+            first._save_quarantine()
+            me = first.config.identity.alias.lower()
+            second = channel(config=cfg)
+            second.state_link.quarantine_releases[EVENT] = admin_release.sign_release(
+                EVENT, [me], private, at=time.time())
+            run(second._restore_freeze_state())
+            self.assertFalse(second._frozen)
+            self.assertIsNone(second._freeze_ref)
+
+    def test_an_unusable_signing_key_reports_local_only(self):
+        from swarmly.crypto import KeyPair
+        pair = KeyPair.generate_ed25519("admin")
+        ch = self.signed_channel(pair.public_key, "not-a-valid-private-key")
+        quarantined(ch, "codex")
+        card(ch)
+        with self.assertLogs("swarmly.telegram", level="WARNING") as logs:
+            reply = command(ch)
+        self.assertIn("released codex", reply)
+        self.assertIn("local only", reply)
+        self.assertTrue(any("not-a-valid-private-key" not in line and "local only" in line
+                            for line in logs.output), logs.output)
+        self.assertNotIn(EVENT, ch.state_link.quarantine_releases)
 
     def test_a_signed_record_replayed_for_another_event_is_ignored(self):
         from swarmly.telegram import admin_release

@@ -41,6 +41,7 @@ from swarmly.telegram.sandbox import SandboxError
 #: whose name matches none of these (docs/telegram-channel.md, "What a runtime inherits").
 SECRET_ENV = re.compile(
     r"TOKEN|SECRET|PASSWORD|PASSWD|^A2A_KEY_|CREDENTIALS|_PAT$|_PASS$|_PWD$"
+    r"|SIGNING_KEY|PRIVATE_KEY"
     r"|^SWARMLY_GH_AUTH$", re.I)    # the dsh adapter's copy of GH_TOKEN (adapters/dsh.py)
 
 #: Names SECRET_ENV matches that are not secrets: A2A_KEY_DIR is the key folder's path.
@@ -644,6 +645,9 @@ class AgentAdapter(ABC):
         # github.token_env: the agent's own GitHub token, handed to its runtime as GH_TOKEN
         # so `gh` (and git over HTTPS through gh) acts as the agent, not as the host owner.
         self.github_token_env: Optional[str] = None
+        # security.admin_signing_key_env: the admin's quarantine-release signing key must
+        # never reach the agent runtime (#777 review), under the default or a custom name.
+        self.admin_signing_key_env: str = "SWARMLY_ADMIN_SIGNING_KEY"
         # agent.role, rendered (roles/): rides with the channel rules into every turn.
         self.role_text: str = ""
         self.role_name: str = ""                    # agent.role, for the role guard
@@ -683,10 +687,13 @@ class AgentAdapter(ABC):
         """
         source = base if base is not None else os.environ
         # Review P0-6: the runtime runs whatever a message talks it into; it must not be
-        # able to print the bot tokens or bus keys this process holds.
-        env = {k: v for k, v in source.items() if not is_secret_env(k)}
+        # able to print the bot tokens or bus keys this process holds. The admin's release
+        # signing key is dropped even when its configured env name looks innocuous.
+        denied = {self.admin_signing_key_env} if self.admin_signing_key_env else set()
+        env = {k: v for k, v in source.items()
+               if k not in denied and not is_secret_env(k)}
         for name in self.settings.pass_env:
-            if name in source:
+            if name in source and name not in denied:
                 env[name] = source[name]
         if self.github_token_env and source.get(self.github_token_env):
             # Deliberate exception to the secret filter: this token IS the agent's identity

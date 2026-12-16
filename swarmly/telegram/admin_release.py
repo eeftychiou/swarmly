@@ -10,7 +10,9 @@ own writes, even while it holds the swarm lease.
 The admin's private key is never in this repository or in a chat: it lives in the transport's
 environment under the variable named by ``security.admin_signing_key_env`` (default
 ``SWARMLY_ADMIN_SIGNING_KEY``), read only when the admin's own Telegram action (the release
-card's code or the approval-card press) mints a record. Rotation is the admin's: generate a
+card's code via ``/unquarantine`` or typed ``/approve release <event> <code>``) mints a
+record; the quarantine approval-card press signing path is a recorded scope cut (#776).
+Rotation is the admin's: generate a
 new key pair, put the new public key in every bot's config, restart them, then replace the
 private key in the environment. Old records fail verification under the new key and a fresh
 release is required for any event still quarantined.

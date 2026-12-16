@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -42,6 +43,9 @@ class SignatureTests(unittest.TestCase):
         tampered = dict(self.record, event="g:2")
         self.assertFalse(ar.verify_release(tampered, EVENT, self.public))
         self.assertFalse(ar.verify_release(tampered, "g:2", self.public))
+        # A valid signature under the wrong record kind/schema is still refused.
+        self.assertFalse(ar.verify_release(dict(self.record, kind="other"), EVENT, self.public))
+        self.assertFalse(ar.verify_release(dict(self.record, schema=2), EVENT, self.public))
 
     def test_a_signed_record_cannot_be_replayed_for_another_event(self):
         # The record was minted for g:1; a reader checking g:2 refuses it even if stored at
@@ -111,6 +115,11 @@ class StoreFoldTests(unittest.TestCase):
         bad = make_config(security={"admin_public_key": "not-a-key"})
         self.assertTrue(any("admin_public_key" in item
                             for item in bad.validate(require_token=False)))
+        # Valid base64 of the wrong length must be refused too (length check pinned).
+        short = base64.b64encode(b"short").decode("ascii")
+        bad_len = make_config(security={"admin_public_key": short})
+        self.assertTrue(any("admin_public_key" in item
+                            for item in bad_len.validate(require_token=False)), short)
 
     def test_key_setup_and_rotation_are_documented(self):
         text = (ROOT / "docs" / "HONEYTOKENS.md").read_text(encoding="utf-8")

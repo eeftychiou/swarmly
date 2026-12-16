@@ -2044,6 +2044,11 @@ class AgentConfig:
             if not valid_key:
                 problems.append(
                     "security.admin_public_key must be a base64 Ed25519 public key")
+        signing_env = str(getattr(self.security, "admin_signing_key_env", "") or "").strip()
+        if signing_env and signing_env in self.adapter.pass_env:
+            problems.append(
+                f"adapter.pass_env must not include security.admin_signing_key_env "
+                f"({signing_env}): the admin signing key never reaches the agent runtime")
         if self.adapter.enabled and self.adapter.type in ("codex_thread", "antigravity_thread"):
             if self.adapter.type == "codex_thread" and self.adapter.reply_timeout_seconds <= 0:
                 problems.append("adapter.reply_timeout_seconds must be positive")

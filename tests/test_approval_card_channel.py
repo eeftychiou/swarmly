@@ -738,6 +738,27 @@ class ProactiveCardTests(unittest.TestCase):
             self.assertIn("eeftychiou/swarmly#671", channel.bot.sent[0]["text"])
             self.assertEqual(channel.bot.sent[0]["message_thread_id"], 307)
 
+    def test_link_and_topic_do_not_register_ci_watches(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            channel._gh_client = SimpleNamespace(
+                pr_view=lambda repo, number: self.view(title="docs: hand-over wording"))
+            url = f"https://github.com/eeftychiou/swarmly/pull/{PR}"
+
+            async def go():
+                for text in (f"/link {url} as work", f"/topic {url}"):
+                    await channel.handle_event(event(
+                        text, author_id=ADMIN_ID, username="admin",
+                        is_bot=False, thread_id=307, message_id=9))
+                    pending = [t for t in list(channel._self_tasks) if not t.done()]
+                    if pending:
+                        await asyncio.gather(*pending)
+
+            with mock.patch("swarmly.github.watch.register_ci_watch") as watch:
+                run(go())
+            self.assertFalse(watch.called)
+            self.assertEqual(len(channel.bot.sent), 1)
+
     def test_a_non_coordinator_mention_posts_no_card_and_reads_no_pr(self):
         with TemporaryDirectory() as tmp:
             channel = self.channel(tmp)

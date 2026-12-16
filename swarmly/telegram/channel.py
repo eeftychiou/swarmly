@@ -13724,23 +13724,66 @@ class AgentChannel:
         from swarmly.telegram import admin_release
         return admin_release.sign_release(event, names, private_key, at=self._wall())
 
-    async def _publish_signed_release(self, event: str, aliases: List[str]) -> None:
-        """Store the signed release record so every peer's quarantine fold honors it."""
+    async def _publish_signed_release(self, event: str, aliases: List[str]) -> str:
+        """Store the signed release record so every peer's quarantine fold honors it.
+
+        Returns ``"signed"`` when a valid record was written, ``"unconfigured"`` when no
+        signing-key env is set (the local release path, as before), or ``"failed"`` when a
+        key is configured but signing/publication failed -- the caller then tells the admin
+        this release is local only (#777 review)."""
+        security = getattr(self.config, "security", None)
+        env_name = str(getattr(security, "admin_signing_key_env", "") or "").strip()
+        private_key = os.environ.get(env_name, "").strip() if env_name else ""
         record = self._signed_release_record(event, aliases)
         if record is None:
-            return
+            if private_key:
+                logger.warning("quarantine: the admin signing key in %s could not sign the "
+                               "release for %s; this release is local only", env_name, event)
+                return "failed"
+            return "unconfigured"
+        if not self._admin_release_public_key():
+            logger.warning("quarantine: security.admin_public_key is not configured, so "
+                           "peers cannot verify the release for %s; this release is local "
+                           "only", event)
+            return "failed"
         link = getattr(self, "state_link", None)
         wrote = getattr(link, "write_quarantine_release", None)
         if not callable(wrote):
-            return
+            logger.warning("quarantine: no state store to publish the signed release for "
+                           "%s; this release is local only", event)
+            return "failed"
         try:
-            await wrote(event, record)
+            ok = await wrote(event, record)
         except Exception:                              # noqa: BLE001 - release still local
-            logger.warning("quarantine: could not publish the signed release for %s",
-                           event, exc_info=True)
+            logger.warning("quarantine: could not publish the signed release for %s; this "
+                           "release is local only", event, exc_info=True)
+            return "failed"
+        if not ok:
+            logger.warning("quarantine: the signed release for %s was not stored; this "
+                           "release is local only", event)
+            return "failed"
+        return "signed"
+
+    def _event_aliases_raw(self, event: str) -> set:
+        """Every alias held under *event* in the shared/sticky/local state, before release."""
+        aliases = set()
+        link = getattr(self, "state_link", None)
+        sources = [getattr(link, "quarantine", None) or {},
+                   self._sticky_quarantine, self._local_quarantine]
+        for source in sources:
+            if not isinstance(source, Mapping):
+                continue
+            for alias, record in source.items():
+                if self._quarantine_event(record) == event:
+                    aliases.add(str(alias).strip().lower())
+        return aliases
 
     def _adopt_signed_releases(self) -> None:
-        """Apply shared admin-signed releases to this bot's own quarantine state (#676)."""
+        """Apply shared admin-signed releases to this bot's own quarantine state (#676).
+
+        A signature covers named aliases, not the whole event: only those aliases are cleared;
+        the event is recorded released only when the record covers every alias held for it
+        (#777 review)."""
         link = getattr(self, "state_link", None)
         releases = getattr(link, "quarantine_releases", None) or {}
         if not isinstance(releases, Mapping) or not releases:
@@ -13749,22 +13792,32 @@ class AgentChannel:
         public_key = self._admin_release_public_key()
         changed = False
         for event, record in list(releases.items()):
-            if not admin_release.verify_release(record, event, public_key):
-                continue
             if event in self._quarantine_released:
                 continue
-            aliases = [alias for alias, held in self._quarantine_view().items()
-                       if self._quarantine_event(held) == event]
-            signed_aliases = [str(item) for item in (
+            signed_aliases = [str(item).strip().lower() for item in (
                 record.get("aliases") if isinstance(record, Mapping)
                 and isinstance(record.get("aliases"), list) else [])]
+            covered = [alias for alias in signed_aliases
+                       if admin_release.verify_release(record, event, public_key,
+                                                       alias=alias)]
+            if not covered:
+                continue
+            event_aliases = self._event_aliases_raw(event)
             self._remember_own_trip(event)
-            self._quarantine_released[event] = self._wall()
-            for alias in set(aliases) | set(signed_aliases):
-                self._sticky_quarantine.pop(str(alias).lower(), None)
-                self._local_quarantine.pop(str(alias).lower(), None)
-            changed = True
-            self._after_release(event)
+            for alias in covered:
+                if alias in self._sticky_quarantine:
+                    self._sticky_quarantine.pop(alias, None)
+                    changed = True
+                if alias in self._local_quarantine:
+                    self._local_quarantine.pop(alias, None)
+                    changed = True
+            if event_aliases and event_aliases <= set(covered):
+                self._quarantine_released[event] = self._wall()
+                changed = True
+            # If only some aliases were signed, the rest stay quarantined and the event is
+            # NOT marked released; _quarantine_view keeps filtering only the signed alias.
+            if covered:
+                self._after_release(event)
         if changed:
             self._save_quarantine()
 
@@ -14555,13 +14608,17 @@ class AgentChannel:
             return ("⛔ that code is not valid, has expired, or was already used"
                     if named else "")
         released_event = str(getattr(self, "_last_release_event", "") or "")
+        published = "unconfigured"
         if released_event:
-            await self._publish_signed_release(released_event, released)
+            published = await self._publish_signed_release(released_event, released)
             self._last_release_event = ""
         if not named:
             return ""
-        return (f"▶ released {', '.join(released)}." if released
-                else "▶ released the quarantine.")
+        reply = (f"▶ released {', '.join(released)}." if released
+                 else "▶ released the quarantine.")
+        if published == "failed":
+            reply += " ⚠ signed release was not published; this release is local only."
+        return reply
 
     def _handle_pause(self, event: ChannelEvent) -> Optional[str]:
         """``/pause`` and ``/resume`` from the admin. ``/pause@bot`` (or ``/pause @bot``)
@@ -16422,12 +16479,15 @@ class AgentChannel:
             if released is None:
                 return ("⛔ that code is not valid for that event, has expired, or was "
                         "already used") if speaks else ""
-            await self._publish_signed_release(event_id, released)
+            published = await self._publish_signed_release(event_id, released)
             self._last_release_event = ""
             if not speaks:
                 return ""
-            return (f"▶ released {', '.join(released)}." if released
-                    else "▶ released the quarantine.")
+            reply = (f"▶ released {', '.join(released)}." if released
+                     else "▶ released the quarantine.")
+            if published == "failed":
+                reply += " ⚠ signed release was not published; this release is local only."
+            return reply
         if action == "revoke":
             if len(args) != 2:
                 return "Usage: /approve revoke owner/repo#N" if speaks else ""
