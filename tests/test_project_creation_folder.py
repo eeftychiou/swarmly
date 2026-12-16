@@ -57,11 +57,11 @@ class TestAddCreatesProjectFolder(unittest.TestCase):
             self.assertTrue((folder / ".git").is_dir(), "project folder was not cloned")
             self.assertEqual(len(calls), 1)
             path, args, _kwargs = calls[0]
-            self.assertEqual(Path(path), Path(ws))
+            self.assertEqual(Path(path).resolve(), Path(ws).resolve())
             self.assertEqual(args, ("clone", "https://github.com/eeftychiou/presshub",
                                     "presshub"))
             record = channel.state_link.store.read(K.project("presshub"))
-            self.assertEqual(Path(record.get("cwd", "")), folder)
+            self.assertEqual(Path(record.get("cwd", "")).resolve(), folder.resolve())
             reply = channel._test_sender.sent[-1]["text"]
             self.assertIn("Project 'presshub' added", reply)
             self.assertIn(str(folder), reply)
@@ -96,7 +96,8 @@ class TestAddCreatesProjectFolder(unittest.TestCase):
                 await codex.state_link.beat()
                 project = codex.router.project_for(GROUP, 50)
                 self.assertIsNotNone(project)
-                self.assertEqual(Path(project.cwd), Path(ws1) / "app")
+                self.assertEqual(Path(project.cwd).resolve(),
+                                 (Path(ws1) / "app").resolve())
 
             run(go())
             self.assertTrue((Path(ws1) / "app" / ".git").is_dir())
@@ -128,8 +129,67 @@ class TestAddCreatesProjectFolder(unittest.TestCase):
 
             run(go())
             record = channel.state_link.store.read(K.project("presshub"))
-            self.assertEqual(Path(record.get("cwd", "")), Path(tmp) / "presshub")
+            self.assertEqual(Path(record.get("cwd", "")).resolve(),
+                             (Path(tmp) / "presshub").resolve())
             self.assertTrue((Path(tmp) / "presshub" / ".git").is_dir())
+
+
+class TestCloneFailureFallback(unittest.TestCase):
+    def test_clone_failure_keeps_the_record_and_retries_on_first_use(self):
+        with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as ws:
+            clock = StoreClock()
+            group = FakeGroup(clock)
+            channel = _make_store_channel(
+                tmp_dir=Path(d1), alias="Hermes", bot_name="HermesBot",
+                role="developer", group=group, workspace={"root": ws},
+                fake_add_clone=False,
+            )
+            channel.is_coordinator = lambda **_kw: True
+            folder = Path(ws) / "app"
+            state = {"ok": False}
+            calls = []
+
+            def git(path, *args, **kwargs):
+                calls.append((path, args))
+                if args and args[0] == "clone" and state["ok"]:
+                    target = Path(path) / args[-1]
+                    target.mkdir(parents=True, exist_ok=True)
+                    (target / ".git").mkdir(exist_ok=True)
+                    return 0, ""
+                return 1, "fatal: unable to access repository"
+
+            channel._sandbox_git = lambda: git
+
+            async def go():
+                await channel.state_link.store.start()
+                await channel.handle_event(event(
+                    "/project add app org/app here",
+                    author_id=ADMIN_ID, username="admin", is_bot=False,
+                    thread_id=50, message_id=1,
+                ))
+                reply = channel._test_sender.sent[-1]["text"]
+                self.assertIn("Project 'app' added", reply)
+                self.assertIn("cloning into", reply)
+                self.assertIn("retry on first use", reply)
+                record = channel.state_link.store.read(K.project("app"))
+                self.assertEqual(Path(record.get("cwd", "")).resolve(), folder.resolve())
+                self.assertFalse(folder.exists())
+                self.assertEqual(len(calls), 1)
+
+                # First real turn retries the clone now that the repo is reachable.
+                state["ok"] = True
+                channel.topics.remember(GROUP, 50, "App")
+                await channel.handle_event(event(
+                    "@HermesBot hello",
+                    author_id=ADMIN_ID, username="admin", is_bot=False,
+                    thread_id=50, message_id=2,
+                ))
+                self.assertEqual(len(calls), 2)
+                self.assertTrue((folder / ".git").is_dir())
+                self.assertIn("received: @HermesBot hello",
+                              channel._test_sender.sent[-1]["text"])
+
+            run(go())
 
 
 class TestNoWorkspaceRoot(unittest.TestCase):
