@@ -528,14 +528,15 @@ class PreservationTests(unittest.TestCase):
         self.assertAlmostEqual(proposals[0]["proposed"]["usd_per_mtok"]["in"], 0.4,
                                places=9)
 
-    def test_preferred_model_match_only_accepts_a_plain_trailing_star_base(self):
+    def test_preferred_model_match_accepts_only_the_exact_base_before_a_trailing_star(self):
         cases = [
             ("foo*", "foo", True),
             ("foo*", "foo-0731", False),
             ("foo*", "foo*", False),
             ("*", "foo", False),
             ("claude-*-sonnet", "claude-3-5-sonnet", False),
-            ("claude-*-sonnet*", "claude-3-5-sonnet", False),
+            # a literal wildcard model id is still the exact base of a trailing-star pattern
+            ("claude-*-sonnet*", "claude-*-sonnet", True),
             ("foo?", "foo", False),
             ("foox", "foo", False),
             ("foo", "foo", False),
