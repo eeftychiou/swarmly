@@ -341,13 +341,58 @@ class TestNotHeldBySetup(unittest.TestCase):
         self.assertFalse((root / ".venv" / dv.MARKER).exists())
         self.assertTrue((root / ".venv" / dv.STARTED).exists())
 
+    def test_pending_line_never_names_a_stale_marker_before_the_claim_runs(self):
+        """#809: while the claim step has not yet unlinked the old marker, pending_line must
+        not tell the turn to wait for .venv/MARKER (it would see the stale file at once)."""
+        root = folder(**{"pyproject.toml": PYPROJECT, "uv.lock": "lock",
+                         ".venv__pyvenv.cfg": "home = /usr", f".venv__{dv.STARTED}": ""})
+        (root / ".venv" / dv.MARKER).write_text(f"uv {dv._lock_digest(root)}\n")
+        (root / "uv.lock").write_text("a newer lock")
+        claim_gate = threading.Event()
+        claim_done = threading.Event()
+        sync_gate = threading.Event()
+
+        def runner(where, argv, timeout):
+            if argv[:1] == ["uv"] and argv[1:2] == ["--version"]:
+                return 0, "uv 0.5.0"
+            if len(argv) >= 2 and argv[1] == "-c":
+                claim_gate.wait(10)
+                subprocess.run([sys.executable, *argv[1:]], cwd=where, check=True)
+                return 0, ""
+            if argv[:2] == ["uv", "sync"]:
+                claim_done.set()
+                sync_gate.wait(10)
+                return 0, ""
+            return 0, ""
+
+        manager = dv.DevenvManager(dv.DevenvSettings(), runner, posix=True, python="python3")
+        try:
+            started = time.monotonic()
+            before_claim = manager.ensure_within(str(root), 0)
+            self.assertLess(time.monotonic() - started, 1.0)
+            self.assertIn("still setting up", before_claim)
+            self.assertTrue((root / ".venv" / dv.MARKER).is_file())
+            self.assertNotIn(dv.MARKER, before_claim)
+
+            claim_gate.set()
+            self.assertTrue(claim_done.wait(5))
+            after_claim = manager.ensure_within(str(root), 0)
+            self.assertFalse((root / ".venv" / dv.MARKER).exists())
+            self.assertIn(f".venv/{dv.MARKER}", after_claim)
+        finally:
+            claim_gate.set()
+            sync_gate.set()
+
     def _slow(self, setup, root):
         gate = threading.Event()
 
         def runner(where, argv, timeout):
-            if argv[:1] != ["uv"]:
+            if argv[:1] == ["uv"]:
+                return 127, ""
+            if argv[1:3] != ["-m", "venv"] and not (
+                    argv[0].endswith(("python", "python3", "python.exe")) and "-c" in argv):
                 gate.wait(10)
-            return (127, "") if argv[:1] == ["uv"] else (0, "")
+            return 0, ""
         manager = dv.DevenvManager(dv.DevenvSettings(setup=setup), runner, posix=True,
                                    python="python3")
         try:

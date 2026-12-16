@@ -148,6 +148,8 @@ class Plan:
     ready: str = ""
     #: True when a marker records a finished setup (Python), so a restart skips it.
     marked: bool = False
+    #: Index in ``steps`` of the claim step that removes any stale marker before installing.
+    claim_step: Optional[int] = None
 
 
 def _venv_python(posix: bool) -> str:
@@ -244,6 +246,7 @@ def auto_plan(folder: Path, *, posix: bool, python: str, has_uv: bool) -> Option
                            f"import pathlib; d = pathlib.Path('.venv'); "
                            f"(d / '{STARTED}').write_text(''); "
                            f"m = d / '{MARKER}'; m.exists() and m.unlink()"])
+        plan.claim_step = len(plan.steps) - 1
         if with_uv:
             # --frozen: install the lock as it is, never rewrite uv.lock in the checkout.
             # A sync is exact, so packages a pip install left that the lock does not name go.
@@ -455,15 +458,16 @@ class DevenvManager:
                 line = f"Dev environment: ready ({plan.ready}). {SELF_REPAIR}"
                 self._done[key] = (line, True, self._clock())
                 return line
+            claim_step = plan.claim_step
             with self._lock:
-                self._marked[key] = plan.marked
+                self._marked[key] = plan.marked and claim_step is None
             if decided is not None:
                 decided.set()
             started = self._clock()
             logger.info("setting up the dev environment in %s (%d step(s))", key,
                         len(plan.steps))
             deadline = started + self.settings.timeout
-            for argv in plan.steps:
+            for idx, argv in enumerate(plan.steps):
                 left = deadline - self._clock()
                 code, out = self.runner(key, argv, left) if left > 0 else \
                     (124, f"the setup ran out of its {self.settings.timeout:.0f}s budget")
@@ -478,6 +482,9 @@ class DevenvManager:
                             f"{SELF_REPAIR}")
                     self._done[key] = (line, False, self._clock())
                     return line
+                if claim_step is not None and idx == claim_step:
+                    with self._lock:
+                        self._marked[key] = plan.marked
             logger.info("dev environment in %s is ready (%.0fs)", key,
                         self._clock() - started)
             line = f"Dev environment: ready ({plan.ready}). {SELF_REPAIR}"
