@@ -279,6 +279,13 @@ class PressTests(unittest.TestCase):
         self.assertIn("Revoked", reply)
         card = channel._approval_cards[request().key]
         self.assertNotIn("approved_at", card.extra)
+        # #760 blocker 2: revoking does not re-arm the confirmation; a typed confirm before
+        # a fresh first tap must be refused.
+        unarmed = {}
+        unarmed_reply = run(channel.handle_control_press(
+            press("ctl:confirm:" + ac.confirm_code(request().key)), observed=unarmed))
+        self.assertEqual(unarmed.get("verdict"), cp.REFUSED, unarmed_reply)
+        self.assertNotIn("eeftychiou/swarmly#671", channel._approvals)
         asked_again = {}
         run(channel.handle_control_press(press(ac.callback_data(request())),
                                          observed=asked_again))
@@ -343,6 +350,35 @@ class ApprovalDelayAndDismissTests(unittest.TestCase):
             self.assertEqual(done.get("verdict"), cp.RUN, reply)
             self.assertIn("eeftychiou/swarmly#671", again._approvals)
 
+    def test_a_restart_leaves_the_confirmation_unarmed(self):
+        """#760 blocker 1: a restart must not arm a card whose first tap never happened."""
+        with TemporaryDirectory() as tmp:
+            config = make_config(control={"chat_id": GROUP, "topic_id": 307})
+            config.source_path = Path(tmp) / "config.yaml"
+            config.state.dir = tmp
+            channel = self.channel(config)
+            run(channel._post_approval_card(request(), now=1000.0))
+
+            restarted = make_config(control={"chat_id": GROUP, "topic_id": 307})
+            restarted.source_path = config.source_path
+            restarted.state.dir = tmp
+            again = self.channel(restarted)
+            unarmed = {}
+            reply = run(again.handle_control_press(
+                press("ctl:confirm:" + ac.confirm_code(request().key)),
+                observed=unarmed))
+            self.assertEqual(unarmed.get("verdict"), cp.REFUSED, reply)
+            self.assertEqual(again._approvals, {})
+            # Positive control: the first tap still arms a fresh confirmation.
+            asked, done = {}, {}
+            run(again.handle_control_press(press(ac.callback_data(request())),
+                                           observed=asked))
+            self.assertEqual(asked.get("verdict"), cp.CONFIRM)
+            reply = run(again.handle_control_press(
+                press("ctl:confirm:" + asked["code"]), observed=done))
+            self.assertEqual(done.get("verdict"), cp.RUN, reply)
+            self.assertIn("eeftychiou/swarmly#671", again._approvals)
+
     def test_a_card_is_still_actionable_after_a_restart(self):
         with TemporaryDirectory() as tmp:
             config = make_config(control={"chat_id": GROUP, "topic_id": 307})
@@ -401,6 +437,10 @@ class ApprovalDelayAndDismissTests(unittest.TestCase):
     def test_a_newer_push_brings_back_a_dismissed_card(self):
         channel = self.channel()
         run(channel._post_approval_card(request(), report_at=1000.0))
+        armed = {}
+        run(channel.handle_control_press(press(ac.callback_data(request())),
+                                         observed=armed))
+        self.assertEqual(armed.get("verdict"), cp.CONFIRM)
         run(channel.handle_control_press(
             press("ctl:approval_dismiss:" + request().key)))
         self.assertIn("dismissed", channel._approval_refusal(request().key).lower())
@@ -412,10 +452,42 @@ class ApprovalDelayAndDismissTests(unittest.TestCase):
         callbacks = [b[1] for row in rows for b in row]
         self.assertIn("ctl:approval:" + request().key, callbacks)
         self.assertIn("ctl:approval_dismiss:" + request().key, callbacks)
+        # #760 should-fix 3: reviving a dismissed card does not carry the old arming over.
+        unarmed = {}
+        reply = run(channel.handle_control_press(
+            press("ctl:confirm:" + ac.confirm_code(request().key)), observed=unarmed))
+        self.assertEqual(unarmed.get("verdict"), cp.REFUSED, reply)
+        self.assertEqual(channel._approvals, {})
         asked = {}
         run(channel.handle_control_press(press(ac.callback_data(request())),
                                          observed=asked))
         self.assertEqual(asked.get("verdict"), cp.CONFIRM)
+
+    def test_a_re_pushed_older_head_rearms_nothing_until_the_first_tap(self):
+        """#760 should-fix 3: A/B/A unstaling A clears the armed flag."""
+        channel = self.channel()
+        run(channel._post_approval_card(request(head=HEAD), report_at=1000.0))
+        asked = {}
+        run(channel.handle_control_press(press(ac.callback_data(request(head=HEAD))),
+                                         observed=asked))
+        self.assertEqual(asked.get("verdict"), cp.CONFIRM)
+        run(channel._post_approval_card(request(head=NEW), report_at=1500.0))
+        run(channel._post_approval_card(request(head=HEAD), report_at=2000.0))
+        card = channel._approval_cards[request(head=HEAD).key]
+        self.assertFalse(card.stale)
+        unarmed = {}
+        reply = run(channel.handle_control_press(
+            press("ctl:confirm:" + ac.confirm_code(card.key)), observed=unarmed))
+        self.assertEqual(unarmed.get("verdict"), cp.REFUSED, reply)
+        self.assertEqual(channel._approvals, {})
+        asked_again, done = {}, {}
+        run(channel.handle_control_press(press(ac.callback_data(request(head=HEAD))),
+                                         observed=asked_again))
+        self.assertEqual(asked_again.get("verdict"), cp.CONFIRM)
+        reply = run(channel.handle_control_press(
+            press("ctl:confirm:" + asked_again["code"]), observed=done))
+        self.assertEqual(done.get("verdict"), cp.RUN, reply)
+        self.assertIn("eeftychiou/swarmly#671", channel._approvals)
 
     def test_a_stale_head_drops_the_armed_confirmation(self):
         channel = self.channel()
