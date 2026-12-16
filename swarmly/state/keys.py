@@ -9,11 +9,17 @@ value it does not own, whatever it posts.
 key                        only writer
 =========================  =====================================================
 ``lease``                  any bot may claim; the fold picks one winner per term
+``lease/<key>``            any bot may claim; the key's compare-and-set picks one winner
+``governance/approvals``   any bot that saw the admin's ``/approve`` command
+``project/<key>``          any bot that executes an admin ``/project`` command
+``accounts/<id>``          any bot that executes an admin ``/account`` command
+``prices/<id>@<from>``     any bot that executes an admin ``/price`` command
 ``topic/<id>``             the lease holder of the current term
 ``owed``                   the lease holder of the current term
 ``topic/<id>/agent/<a>``   agent ``<a>``'s own transport
 ``agent/<a>/<anything>``   agent ``<a>``'s own transport
 ``probe/<a>/<anything>``   agent ``<a>`` (shadow-mode heartbeats, store tests)
+``release/<event>``        any bot recording the admin's signed quarantine release (#676)
 =========================  =====================================================
 """
 
@@ -24,11 +30,18 @@ from typing import Optional, Tuple
 
 LEASE = "lease"
 OWED = "owed"
+GOVERNANCE_APPROVALS = "governance/approvals"
 
 _TOPIC = re.compile(r"^topic/(-?\d+)$")
 _TOPIC_AGENT = re.compile(r"^topic/(-?\d+)/agent/([A-Za-z0-9_.-]+)$")
 _AGENT = re.compile(r"^agent/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
 _PROBE = re.compile(r"^probe/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
+_PROJECT = re.compile(r"^project/([A-Za-z0-9_.-]+)$")
+_ACCOUNT = re.compile(r"^accounts/([A-Za-z0-9_.-]+)$")
+_PRICE = re.compile(r"^prices/([A-Za-z0-9_./-]+)@(\d{4}-\d{2}-\d{2})$")
+_LEASE_KEY = re.compile(r"^lease/([A-Za-z0-9_.-]+)$")
+_QUARANTINE = re.compile(r"^quarantine/([A-Za-z0-9_.-]+)$")
+_QUARANTINE_RELEASE = re.compile(r"^release/([A-Za-z0-9_.:-]+)$")
 
 #: What ``owner`` returns for a key the lease holder writes.
 HOLDER = "@lease-holder"
@@ -60,9 +73,77 @@ def probe(alias: str, part: str) -> str:
     return f"probe/{norm(alias)}/{part}"
 
 
+def project(key: str) -> str:
+    return f"project/{str(key or '').strip()}"
+
+
+def account(account_id: str) -> str:
+    """A billing account's store key: ``accounts/<id>`` (§7.3)."""
+    return f"accounts/{str(account_id or '').strip()}"
+
+
+def account_of(key: str) -> Optional[str]:
+    """Account id for an ``accounts/<id>`` store key, else None."""
+    found = _ACCOUNT.match(str(key or ""))
+    return found.group(1) if found else None
+
+
+def price(price_id: str, valid_from: str) -> str:
+    """One price row's store key: ``prices/<id>@<valid_from>`` (§7.3)."""
+    return f"prices/{str(price_id or '').strip()}@{str(valid_from or '').strip()}"
+
+
+def price_of(key: str) -> Optional[Tuple[str, str]]:
+    """``(price id, valid_from)`` for a ``prices/<id>@<YYYY-MM-DD>`` store key, else None."""
+    found = _PRICE.match(str(key or ""))
+    return (found.group(1), found.group(2)) if found else None
+
+
+def lease(key: str) -> str:
+    """A project's lease key: ``lease/<key>``, any bot may claim it (#642)."""
+    return f"lease/{str(key or '').strip()}"
+
+
+def lease_of(key: str) -> Optional[str]:
+    """Project key for a ``lease/<key>`` store key, else None."""
+    found = _LEASE_KEY.match(str(key or ""))
+    return found.group(1) if found else None
+
+
+def quarantine(alias: str) -> str:
+    """The swarm-wide quarantine record for *alias* (any bot may write it; evidence-bound)."""
+    return f"quarantine/{norm(alias)}"
+
+
+def quarantined_alias(key: str) -> Optional[str]:
+    """Alias for a ``quarantine/<alias>`` store key, else None."""
+    found = _QUARANTINE.match(str(key or ""))
+    return found.group(1) if found else None
+
+
+def quarantine_release(event: str) -> str:
+    """The shared admin-signed release record for quarantine *event* (#676)."""
+    return f"release/{str(event or '').strip()}"
+
+
+def release_event(key: str) -> Optional[str]:
+    """Event id for a ``release/<event>`` store key, else None."""
+    found = _QUARANTINE_RELEASE.match(str(key or ""))
+    return found.group(1) if found else None
+
+
+def project_of(key: str) -> Optional[str]:
+    """Project key for a ``project/<key>`` store key, else None."""
+    found = _PROJECT.match(str(key or ""))
+    return found.group(1) if found else None
+
+
 def owner(key: str) -> str:
     """``HOLDER``, ``ANYONE`` or the (lower-case) alias that alone may write ``key``."""
-    if key == LEASE:
+    if key in (LEASE, GOVERNANCE_APPROVALS) or _PROJECT.match(key) \
+            or _ACCOUNT.match(key) or _PRICE.match(key) \
+            or _LEASE_KEY.match(key) or _QUARANTINE.match(key) \
+            or _QUARANTINE_RELEASE.match(key):
         return ANYONE
     if key == OWED or _TOPIC.match(key):
         return HOLDER

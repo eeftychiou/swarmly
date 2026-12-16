@@ -14,9 +14,53 @@ All notable changes to this project are documented here. The format follows
   GIT_CONFIG_KEY_0" (exit 128). The dsh adapter now moves the set to `SWARMLY_GIT_CFG_*` and
   a `git` wrapper beside its `gh` one restores it (POSIX host without the sandbox; the
   sandbox gets no guard settings).
+- **Dependencies stay on the known-good aiogram/pydantic pair.** aiogram 3.33+ builds its
+  `RichTextUnion` with pydantic's unhashable `FailFast`, so `import aiogram` raises
+  `TypeError: unhashable type: 'FailFast'` and test collection dies on a fresh pip env while
+  the lock was fine. `pyproject.toml` bounds aiogram to `<3.33`: the lock keeps aiogram
+  3.31.0 + pydantic 2.13.5, while a fresh pip install resolves aiogram 3.32.0 + pydantic
+  2.14.4 (both verified). Pytest disables aiogram's autoload plugin, and collection fails
+  with a clear dependency-mismatch message naming the fix (`uv sync --frozen` or a clean
+  bounded install). (#743, #754)
+- **A sandboxed agent's `.venv` matches `uv.lock`.** The sandbox image had no uv, so a
+  folder's setup fell back to `pip install -e .[...]`, which picks the newest versions rather
+  than the locked ones, and once marked done it was never set up again: Codex could not run
+  the tests. The image now ships uv, the setup runs `uv sync --all-extras --frozen`, and the
+  done-marker records the lock's digest, so a changed lock or a pip-made `.venv` is synced
+  again at the next turn. Rebuild the image (`swarmly-telegram sandbox-build`) to get uv.
+- **A sandbox you stop stays stopped.** Every turn, including the automatic ones (bus
+  deliveries, PR watches, wakes), started a stopped `swarmly-<alias>` container again, so
+  `docker stop` or Stop in Docker Desktop lasted only until the next turn. Containers are now
+  made with Docker's `unless-stopped` policy: Docker brings them back after a reboot, and one
+  stopped by hand is left stopped; its turns fail with a note to run `docker start`.
+  `sandbox-login` still starts it. Existing containers are replaced once, at their next turn.
+- **A resumed Claude session's cost is no longer counted again on every turn.** Claude Code
+  restores a session's running `total_cost_usd` on `--resume`, and the ledger summed it as if
+  it were the turn's: the coordinator showed $1,552 "today" for 72 turns that cost about $18.
+  `claude_thread` now records each turn's share (the difference from the session's last total,
+  kept across restarts), and unknown for a session whose earlier total it never saw. Rows
+  already in the ledger keep their old figures.
+- **The coordinator's Claude turns cost less.** Every turn re-reads its whole topic session from
+  the prompt cache, so the session's size is the price of each turn, even a NO_REPLY. A
+  `claude_thread` session now compacts near 200k tokens instead of the 1M model's default (it
+  reached 360k), an unchanged lessons block is not re-sent with every message of a resumed
+  session, and the swarm usage table rides only on messages about usage. Together these were
+  about two thirds of what each message added to the session.
 
 ### Added
 
+- **A successor coordinator is pointed at the living plan** (#686). The project hand-over post
+  and the acting coordinator's first-turn note now say `Read the plan in #N before acting.`
+  when the project has an open tracking issue, and `roles/coordinator.md` makes the tracking
+  issue body the durable plan -- a checklist of slices with PR and issue links, plus `Decisions`
+  and `Next`, updated at every decision point.
+- **A working dev environment in every topic folder** (`devenv:`, [docs/SANDBOX.md](docs/SANDBOX.md)).
+  A topic's worktree used to be a bare checkout, and the sandbox's Python has only the
+  standard library, so a bot asked to QA a PR could not run one test (`ModuleNotFoundError:
+  yaml`). Before the first turn in a folder the transport now creates `.venv` with the project
+  installed editable with all its extras (or `uv sync`, or `npm ci`), inside the container
+  when there is one, and tells the turn how to run it. `devenv.setup` takes `auto` (default),
+  `off` or your own command; `projects.<key>.setup` overrides it per project.
 - **A GitHub account for the swarm** ([docs/PROJECTS.md](docs/PROJECTS.md) §6): why the bots
   share one machine account rather than the owner's login or one account each, and the setup
   steps: invite it as a collaborator, a classic token with minimal scopes, `.env` and
@@ -28,6 +72,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **No more "finished the turn without a reply" noise.** The notice was posted whenever a
+  silent turn's message named the bot, so every peer "Thanks, noted", "Merged: #563" or report
+  back drew one (25 in one round). A peer's message now owes an answer only when an `ASSIGN:`
+  line hands this bot work; the owed table already chases everything else. An admin's message
+  still never ends in silence. A reply made only of machine lines (`MEMORY:`, `WAIT`, ...) no
+  longer counts as silence either.
 - **dsh bots can use `gh` with the swarm's token.** DeepSeek Harness strips every variable
   named `*TOKEN*` from its shell, so `GH_TOKEN` never reached `gh`, which fell back to the
   machine's own login or to none. The dsh adapter now also passes it as `SWARMLY_GH_AUTH`,

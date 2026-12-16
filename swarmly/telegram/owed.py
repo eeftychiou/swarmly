@@ -104,6 +104,63 @@ _ROLE_WORDS = {
 
 _SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 
+#: An item as a person writes it in a command or a link title (``#601``, ``601``), and as a
+#: link's URL carries it (``/pull/601``): both name the row's ``#601`` (#603).
+_ITEM_TEXT = re.compile(r"^#?0*(\d+)$")
+_ITEM_URL = re.compile(r"/(?:issues|pull|merge_requests)/(\d+)(?:\D|$)", re.I)
+
+
+def item_of(value: Any) -> str:
+    """The item a ref, a link title or a link URL names, as rows compare it: ``#N`` or ``""``.
+
+    ``#601``, ``601`` and ``https://github.com/o/r/pull/601`` all name one item (#603). A
+    value that names no item (a bot's name, a folder link, prose) returns ``""``, so a caller
+    never guesses one.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    found = _ITEM_TEXT.match(text)
+    if found:
+        return f"#{int(found.group(1))}"
+    found = _ITEM_URL.search(text)
+    return f"#{int(found.group(1))}" if found else ""
+
+
+#: GitHub's closing keywords (#622): ``Closes #N``, ``fixed: #N``, ``Resolves #N``. A ref in
+#: another repo (``owner/repo#N``) and ``Part of #N`` are not this repo's item closing.
+_CLOSING_REF = re.compile(
+    r"(?<![\w/])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*#(\d+)\b", re.I)
+
+#: The kinds of row a merged PR settles on the item it closes (#622): the work it owed, the
+#: hand-offs about it and its CI. A verdict or a merge debt is bound to a head, not the issue.
+MERGE_CLOSES_KINDS = ("progress", "handoff", "ci")
+
+
+_REVERT_REF = re.compile(r"\breverts\s+(?:([\w.-]+/[\w.-]+))?#(\d+)\b", re.I)
+
+
+def reverted_prs(body: Any, repo: str) -> List[str]:
+    """The PRs in *repo* a revert PR's body undoes (GitHub's ``Reverts owner/repo#M``, #622)."""
+    found: List[str] = []
+    for match in _REVERT_REF.finditer(str(body or "")):
+        if match.group(1) and match.group(1).lower() != str(repo or "").lower():
+            continue
+        item = f"#{int(match.group(2))}"
+        if item not in found:
+            found.append(item)
+    return found
+
+
+def closing_refs(body: Any) -> List[str]:
+    """The items (``#N``) a PR body closes by GitHub's keywords, in order, once each (#622)."""
+    found: List[str] = []
+    for match in _CLOSING_REF.finditer(str(body or "")):
+        item = f"#{int(match.group(1))}"
+        if item not in found:
+            found.append(item)
+    return found
+
 
 def normalize_verdict(value: Any, kind: str = "") -> str:
     """A verdict, in the one vocabulary the rows are written in ("" when it is not one).
@@ -164,6 +221,9 @@ class Row:
     opened_by: str = ""             # the fact that opened it
     observed: str = ""              # the last value seen, for #163's delta
     head: str = ""                  # the head this debt is bound to, when it is
+    #: For a ``ci`` row (W2, #623): the check the wait names (``py3.11``), when it is known.
+    #: A CI result on the row's head answers the row whatever check it names.
+    check: str = ""
     topic: str = ""                 # the discussion it belongs to (a tg- token)
     deadline: float = 0.0           # absolute; 0 means "no deadline"
     state: str = OPEN
@@ -172,6 +232,8 @@ class Row:
     #: the row carries what it already told someone, and how often it has.
     woken: str = ""
     wakes: int = 0
+    #: Total wakes across the row's entire lifetime: never reset by adoption or news.
+    lifetime_wakes: int = 0
     #: When the last wake went out, so a wake that nobody acted on can be told from one whose
     #: turn is still running (#163 review: an ignored wake never escalated).
     woken_at: float = 0.0
@@ -211,6 +273,7 @@ class Row:
             raise OwedError(f"a {self.kind} row must name the head it is bound to")
         self.woken = str(self.woken or "").strip()
         self.wakes = int(self.wakes or 0)
+        self.lifetime_wakes = int(self.lifetime_wakes or 0)
         try:
             self.woken_at = float(self.woken_at or 0.0)
         except (TypeError, ValueError) as exc:
@@ -283,8 +346,10 @@ class Row:
             "version": self.version, "kind": self.kind, "item": self.item,
             "debtor": self.debtor, "owes": self.owes, "waiting_on": self.waiting_on,
             "opened_by": self.opened_by, "observed": self.observed, "head": self.head,
+            "check": self.check,
             "topic": self.topic, "key_extra": self.key_extra, "flag": self.flag,
             "woken": self.woken, "wakes": int(self.wakes),
+            "lifetime_wakes": int(self.lifetime_wakes),
             "woken_at": float(self.woken_at), "escalated": bool(self.escalated),
             "stalls": int(self.stalls),
             "deadline": self.deadline, "state": self.state,
@@ -307,9 +372,11 @@ class Row:
             waiting_on=str(data.get("waiting_on") or ""),
             opened_by=str(data.get("opened_by") or ""),
             observed=str(data.get("observed") or ""), head=str(data.get("head") or ""),
+            check=str(data.get("check") or ""),
             topic=str(data.get("topic") or ""), key_extra=str(data.get("key_extra") or ""),
             flag=str(data.get("flag") or ""),
             woken=str(data.get("woken") or ""), wakes=int(data.get("wakes") or 0),
+            lifetime_wakes=int(data.get("lifetime_wakes") or 0),
             woken_at=data.get("woken_at") or 0.0,
             escalated=bool(data.get("escalated")), stalls=int(data.get("stalls") or 0),
             deadline=data.get("deadline") or 0.0,
@@ -499,12 +566,14 @@ class Fact:
     """Something that happened, which may answer one or more rows. Never prose.
 
     ``kind`` is one of ``ci``, ``merge``, ``head``, ``verdict``, ``reply``, ``close``,
-    ``finished``, ``dismiss``; a fact about an item carries its ``item``, and the facts bound to
-    one carry the ``head`` they are about. ``finished`` and ``dismiss`` are about a discussion:
-    their ``item`` is its place (the topic token, or the digest of an untokened one), and a
-    ``finished`` carries ``at``, when the discussion's work finished. A row is closed by the fact
-    that answers *it* -- which is why the same fact closes a CI row and leaves a progress row
-    alone.
+    ``finished``, ``item_done``, ``dismiss``, ``dismiss_item``, ``dismiss_all``; a fact about
+    an item carries its ``item``, and the facts bound to one carry the ``head`` they are about.
+    ``finished``, ``dismiss`` and ``dismiss_all`` are about a discussion: their ``item`` is its
+    place (the topic token, or the digest of an untokened one), and a ``finished`` carries
+    ``at``, when the discussion's work finished. ``item_done`` and ``dismiss_item`` name one
+    item (``#N``): the first settles the work it owes, the second the admin closing it. A row
+    is closed by the fact that answers *it* -- which is why the same fact closes a CI row and
+    leaves a progress row alone.
     """
 
     kind: str
@@ -517,8 +586,21 @@ class Fact:
 
     def __post_init__(self) -> None:
         if self.kind not in ("ci", "merge", "head", "verdict", "reply", "close",
-                             "finished", "dismiss"):
+                             "finished", "item_done", "dismiss", "dismiss_item",
+                             "dismiss_all"):
             raise OwedError(f"unknown fact {self.kind!r}")
+
+
+def _same_head(one: object, two: object) -> bool:
+    left = str(one or "").strip().lower()
+    right = str(two or "").strip().lower()
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    if len(left) >= 7 and right.startswith(left):
+        return True
+    return len(right) >= 7 and left.startswith(right)
 
 
 def closes(row: Row, fact: Fact) -> Optional[str]:
@@ -533,6 +615,17 @@ def closes(row: Row, fact: Fact) -> Optional[str]:
     except OwedError:
         return None                  # not a sha: it cannot be the head a debt is bound to
     same_head = (not head or not row.head or head == row.head)
+    if fact.kind == "item_done":
+        # #603: an authorized PHASE: #N done ends that item's own work -- the progress it owed
+        # and any hand-off made about it -- and nothing else in the discussion.
+        if same_item and row.kind in ("progress", "handoff"):
+            return f"{item} done"
+        return None
+    if fact.kind == "dismiss_item":
+        # #603: /owed close #N -- the admin closes one item's rows, whatever their kind.
+        if same_item and (not who or who.lower() == row.debtor.lower()):
+            return "dismissed by the admin"
+        return None
     if fact.kind == "ci":
         # CI's own result on this head answers the CI row for it, and nothing else: a result
         # is not a review verdict, and a result on older code is not a result on this head.
@@ -550,11 +643,14 @@ def closes(row: Row, fact: Fact) -> Optional[str]:
         # A new head answers the debts bound to the head it *replaced* -- and only those. The
         # new head opens new rows and closes none of them: a fix row for this head is still
         # owed while the head is this one (#175 review: the sweep's own head fact closed the
-        # fix-first row it had just opened).
-        if not (same_item and head and row.head and row.head != head):
+        # fix-first row it had just opened). Superseded merge and ci rows also close so old
+        # heads do not linger beside the new one.
+        if not (same_item and head and row.head and not _same_head(row.head, head)):
             return None
         if row.kind in ("verdict", "fix"):
             return f"new head {head}"
+        if row.kind in ("merge", "ci"):
+            return f"superseded by {head}"
         return None
     if fact.kind == "verdict":
         if not same_item or row.kind != "verdict" or not head:
@@ -585,7 +681,7 @@ def closes(row: Row, fact: Fact) -> Optional[str]:
             return "the admin answered"
         return None
     if fact.kind == "close":
-        if same_item and row.kind in ("progress", "verdict", "handoff"):
+        if same_item and row.kind in ("progress", "verdict", "handoff", "merge", "ci", "fix"):
             return f"{item} closed"
         return None
     here = (item or "").lower()
@@ -600,8 +696,15 @@ def closes(row: Row, fact: Fact) -> Optional[str]:
             return "the topic's work is done"
         return None
     if fact.kind == "dismiss":
-        # The admin's word: the decision the stall ladder's last rung asks for. Any open row
-        # placed in the discussion it was given in, or only the named debtor's.
+        # The admin's word, scoped (#603): a *bare* /owed close closes the discussion's own
+        # rows -- a debt not tied to an item -- and never an item's, so one command cannot
+        # wipe a live CI or progress row.
+        if in_place and not row.item and (not who or who.lower() == row.debtor.lower()):
+            return "dismissed by the admin"
+        return None
+    if fact.kind == "dismiss_all":
+        # #603: /owed close --all -- the whole discussion. Rows whose item it links are settled
+        # by a dismiss_item fact per item, so this one covers what carries the place itself.
         if in_place and (not who or who.lower() == row.debtor.lower()):
             return "dismissed by the admin"
         return None
@@ -618,6 +721,24 @@ def settle(rows: Sequence[Row], fact: Fact, *, now: Optional[float] = None) -> L
             continue
         row.state, row.closed_by, row.updated_at = CLOSED, reason, moment
         closed.append(row)
+    return closed
+
+
+def expire(rows: Sequence[Row], *, now: Optional[float] = None,
+           max_age_days: float = 7.0) -> List[Row]:
+    """Close open rows whose ``updated_at`` is older than *max_age_days*."""
+    if max_age_days <= 0:
+        return []
+    moment = time.time() if now is None else float(now)
+    cutoff = float(max_age_days) * 86400.0
+    closed: List[Row] = []
+    for row in rows:
+        if not row.is_open:
+            continue
+        stamp = float(row.updated_at or row.created_at or 0.0)
+        if stamp and moment - stamp > cutoff:
+            row.state, row.closed_by, row.updated_at = CLOSED, "expired", moment
+            closed.append(row)
     return closed
 
 

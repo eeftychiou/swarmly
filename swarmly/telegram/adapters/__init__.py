@@ -69,6 +69,15 @@ class EchoAdapter(AgentAdapter):
         return AdapterReply(text=f"[{self.alias}] received: {message.text}")
 
 
+#: Which ledger token kinds each adapter type can report (dashboard v2 §6.2). The recorded-
+#: JSON tests pin each adapter's set; a kind outside it stays unknown (None), never 0.
+TOKEN_CAPABILITIES = {
+    kind: cls.TOKEN_KINDS
+    for kind, cls in {**ADAPTER_TYPES, "echo": EchoAdapter,
+                      "custom": SubprocessAdapter}.items()
+}
+
+
 def build_adapter(config: AgentConfig, runner: Optional[Runner] = None, *,
                   transport: bool = False) -> AgentAdapter:
     """Construct the adapter named by ``config.adapter.type``.
@@ -104,6 +113,10 @@ def build_adapter(config: AgentConfig, runner: Optional[Runner] = None, *,
     github = getattr(config, "github", None)
     if github is not None and github.token_env:
         adapter.github_token_env = github.token_env
+    security = getattr(config, "security", None)
+    signing_env = str(getattr(security, "admin_signing_key_env", "") or "").strip()
+    if signing_env:
+        adapter.admin_signing_key_env = signing_env
     if transport:
         arm = getattr(adapter, "arm_transport_failfast", None)
         if callable(arm):
@@ -129,12 +142,26 @@ def apply_role(adapter: AgentAdapter, config: AgentConfig) -> None:
     if role is not None:
         adapter.role_text = role.prompt(getattr(config, "peer_roles", None))
         adapter.role_name = role.name
-        if getattr(config, "source_path", None) is not None:
+        has_state_home = (
+            getattr(config, "source_path", None) is not None
+            or bool(getattr(getattr(config, "state", None), "dir", None))
+        )
+        if has_state_home:
             try:
                 from swarmly.telegram.poll import state_dir
                 adapter.guard_dir = state_dir(config) / f"guard-{adapter.alias.lower()}"
             except Exception:                               # noqa: BLE001 - runs unguarded
                 log.warning("role guard disabled: no state folder", exc_info=True)
+    gov_cfg = getattr(config, "governance", None)
+    if gov_cfg is not None and hasattr(gov_cfg, "protected_paths"):
+        adapter.protected_paths = list(gov_cfg.protected_paths)
+    try:
+        from swarmly.telegram.governance import approvals_file
+        ap = approvals_file(config)
+        if ap is not None:
+            adapter.approvals_path = str(ap)
+    except Exception:                                   # noqa: BLE001 - optional
+        pass
     runtime = _RUNTIME_NAMES.get(kind)
     if runtime and not settings.command:
         # Seen live: a DeepSeek agent called itself "Claude-based" when asked its model.
@@ -161,5 +188,6 @@ __all__ = [
     "DshAdapter",
     "Runner",
     "SubprocessAdapter",
+    "TOKEN_CAPABILITIES",
     "build_adapter",
 ]

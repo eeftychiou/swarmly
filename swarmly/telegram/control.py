@@ -97,6 +97,11 @@ class Control:
     #: setting a model took two presses. A settings form starts nothing and stops nothing, so
     #: it is one tap, with the same durable CONTROL line.
     one_tap: bool = False
+    #: A control that exists only on a message of its own -- the approval card (#674): its
+    #: `target` is a card key, which the dashboard and the chat keypad cannot mint. It is
+    #: deliberately absent from `control_actions()`, so no pin, page or CONTROL note carries
+    #: it; the card's Approve button is the only way to press it.
+    card_only: bool = False
 
 
 CONTROLS: Tuple[Control, ...] = (
@@ -115,6 +120,10 @@ CONTROLS: Tuple[Control, ...] = (
     Control("bot.model", "Model", report=True),
     Control("bot.effort", "Effort", report=True),
     Control("bot.parallel", "Parallel turns", report=True),
+    Control("bot.adopt_max_age_hours", "Adopt max age", report=True),
+    Control("bot.unreachable_checks", "Unreachable checks", report=True),
+    Control("bot.max_age_days", "Owed max age", report=True),
+    Control("bot.max_lifetime_wakes", "Max lifetime wakes", report=True),
     # #451: the whole settings form as one press. Only the fields that changed are in the
     # value, so one Apply is one line -- and no second tap: setting a model or an effort
     # starts nothing, and the admin's complaint was that it took two presses.
@@ -140,6 +149,13 @@ CONTROLS: Tuple[Control, ...] = (
     Control("swarm.remove", "Remove", confirm=True,
             note="takes the bot out of this roster"),
     Control("item.nudge", "Nudge", note="costs the owner a turn"),
+    # #674: the approval card's own button. Its target is the card key, and the press records
+    # the same governance entry `/approve` writes for the commit the card binds.
+    Control("approval", "approve this commit", confirm=True, card_only=True,
+            note="records the admin's approval for exactly the commit on that card"),
+    # #758: the other half of the card's decision pair -- close it without approving.
+    Control("approval_dismiss", "dismiss this approval request", card_only=True,
+            note="closes the card without approving it"),
 )
 
 _CONTROLS = {control.action: control for control in CONTROLS}
@@ -173,7 +189,11 @@ def typed(action: str) -> str:
 #: takes effect -- see docs/telegram/COMMANDS.md.
 SETTING_ACTIONS: Tuple[Tuple[str, str], ...] = (("model", "bot.model"),
                                                 ("effort", "bot.effort"),
-                                                ("max_parallel_turns", "bot.parallel"))
+                                                ("max_parallel_turns", "bot.parallel"),
+                                                ("adopt_max_age_hours", "bot.adopt_max_age_hours"),
+                                                ("unreachable_checks", "bot.unreachable_checks"),
+                                                ("max_age_days", "bot.max_age_days"),
+                                                ("max_lifetime_wakes", "bot.max_lifetime_wakes"))
 
 SETTING_KEYS: Tuple[str, ...] = tuple(key for key, _ in SETTING_ACTIONS)
 
@@ -255,7 +275,10 @@ def peer_self_only(action: str, target: str, alias: str) -> str:
 #: ``/reasoning`` rules (its adapter's allowed list, its own per-topic scope). So the answer
 #: says *sent*, and the bot's card shows the new value only once its own beat reports it: a
 #: forward is not a setting, and a page that claimed otherwise would be guessing.
-REMOTE_PICKS: Tuple[str, ...] = ("bot.model", "bot.effort", "bot.parallel", "bot.settings")
+REMOTE_PICKS: Tuple[str, ...] = ("bot.model", "bot.effort", "bot.parallel",
+                                    "bot.adopt_max_age_hours", "bot.unreachable_checks",
+                                    "bot.max_age_days", "bot.max_lifetime_wakes",
+                                    "bot.settings")
 
 
 def remote_pick(action: str) -> bool:
@@ -269,7 +292,7 @@ def page_actions() -> Tuple[str, ...]:
     The page draws what is here, so a control that is added to :data:`CONTROLS` and forgotten
     nowhere else is a button; what keeps the *commands* in step is :data:`MENU_COVERAGE`.
     """
-    return tuple(row.action for row in CONTROLS)
+    return tuple(row.action for row in CONTROLS if not row.card_only)
 
 
 # ------------------------------------------------------------------------------------
@@ -313,6 +336,10 @@ MENU_COVERAGE: Tuple[Coverage, ...] = (
     Coverage("model", actions=("bot.model",)),
     Coverage("reasoning", actions=("bot.effort",)),
     Coverage("parallel", actions=("bot.parallel",)),
+    Coverage("adopt_max_age_hours", actions=("bot.adopt_max_age_hours",)),
+    Coverage("unreachable_checks", actions=("bot.unreachable_checks",)),
+    Coverage("max_age_days", actions=("bot.max_age_days",)),
+    Coverage("max_lifetime_wakes", actions=("bot.max_lifetime_wakes",)),
     Coverage("memory", actions=("bot.memory",)),
     Coverage("role", actions=("swarm.role",)),
     Coverage("stop", actions=("bot.stop_turn",)),
@@ -331,6 +358,22 @@ MENU_COVERAGE: Tuple[Coverage, ...] = (
         "topic's thread id -- the one identifier a record may not carry -- so a press made "
         "from it could not name the topic it would bind. It stays a command typed inside "
         "that topic.")),
+    Coverage("approve", why=(
+        "the card's Approve button is the request (#674): it names the PR and binds the "
+        "exact commit, and its second tap writes the same entry `/approve` does. The card "
+        "also asks for Dismiss; its View PR link only opens the PR for inspection. The card "
+        "is posted in the bot's topic, not on this page, so the controls are card-only; "
+        "/approve stays typed for scripting and when no button can be delivered.")),
+    Coverage("project", why=(
+        "/project add/bind/unbind act on the Telegram topic they are typed in (a dashboard "
+        "page never carries raw topic thread ids), and add/remove/import manage swarm-wide "
+        "project records in the state store.")),
+    Coverage("price", why=(
+        "the price book is edited from chat in slice 6.4; its rows, windows and source check "
+        "reach the page with the Turns & costs panel in Phase 7 (#545).")),
+    Coverage("account", why=(
+        "billing accounts and plan fees are edited from chat in slice 6.4; their controls "
+        "reach the page with the Turns & costs panel in Phase 7 (#545).")),
 )
 
 _COVERAGE: Dict[str, Coverage] = {row.command: row for row in MENU_COVERAGE}
@@ -397,8 +440,8 @@ def keyboard(actions: Iterable[str]) -> List[List[Dict[str, str]]]:
     buttons = []
     for action in actions:
         found = control(action)
-        if found is None or found.page_only:
-            continue                          # a form, not a keypad: the page draws it (#451)
+        if found is None or found.page_only or found.card_only:
+            continue      # a form for the page, or a card's own button (#451, #674)
         buttons.append({"text": found.label, "callback_data": callback_data(action)})
     return [buttons[index:index + PER_ROW] for index in range(0, len(buttons), PER_ROW)]
 
@@ -406,8 +449,10 @@ def keyboard(actions: Iterable[str]) -> List[List[Dict[str, str]]]:
 #: The controls that take a **picked value**: pressing one with no value offers the choices,
 #: pressing one with a value sets it after the second tap (#153). The list is short on purpose
 #: -- a control joins it when its choices can actually be read in code, with no model turn.
-PICKERS: Tuple[str, ...] = ("bot.model", "bot.effort", "bot.parallel", "swarm.role",
-                           "swarm.lease")
+PICKERS: Tuple[str, ...] = ("bot.model", "bot.effort", "bot.parallel",
+                           "bot.adopt_max_age_hours", "bot.unreachable_checks",
+                           "bot.max_age_days", "bot.max_lifetime_wakes",
+                           "swarm.role", "swarm.lease")
 
 
 def is_picker(action: str) -> bool:

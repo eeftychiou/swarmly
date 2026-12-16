@@ -41,6 +41,7 @@ from swarmly.telegram.sandbox import SandboxError
 #: whose name matches none of these (docs/telegram-channel.md, "What a runtime inherits").
 SECRET_ENV = re.compile(
     r"TOKEN|SECRET|PASSWORD|PASSWD|^A2A_KEY_|CREDENTIALS|_PAT$|_PASS$|_PWD$"
+    r"|SIGNING_KEY|PRIVATE_KEY"
     r"|^SWARMLY_GH_AUTH$", re.I)    # the dsh adapter's copy of GH_TOKEN (adapters/dsh.py)
 
 #: Names SECRET_ENV matches that are not secrets: A2A_KEY_DIR is the key folder's path.
@@ -243,13 +244,30 @@ NO_REPLY = "NO_REPLY"
 _SILENT_LEAD = re.compile(r"^(?:\s*@\w+[:,]?)*\s*")
 
 
+#: The token kinds the ledger keeps apart (dashboard v2 §6.2). A kind an adapter does not
+#: report is unknown (``None``) in the ledger, never 0; a reported 0 stays 0. The input kinds
+#: (fresh, cache read, cache write) are disjoint and add up to ``tokens_in``;
+#: ``tokens_reasoning`` is a detail already included in ``tokens_out``, never added on top.
+LEDGER_TOKEN_KINDS: Tuple[str, ...] = (
+    "tokens_fresh_in", "tokens_cache_read", "tokens_cache_write", "tokens_out",
+    "tokens_reasoning",
+)
+
+
 def usage_tokens(data: Any) -> Dict[str, int]:
-    """``tokens_in``/``tokens_out`` from a result's ``usage`` block, or nothing (issue #125).
+    """The token kinds a result's ``usage`` block reports, kept apart (§6.2), or nothing.
 
     Two shapes are read. Claude's ``input_tokens`` leaves the prompt cache out, so the cache
-    reads and writes are added back (live: 192 tokens for 17 turns that cost $4.60). The
-    OpenAI/DeepSeek shape's ``prompt_tokens`` already counts its cache hits. A count that is
-    not reported stays out, so the ledger records unknown rather than zero.
+    read and write are separate kinds and ``tokens_fresh_in`` is the input itself (live: 192
+    tokens for 17 turns that cost $4.60). The OpenAI/DeepSeek shape's ``prompt_tokens``
+    already counts its cache hits, so the hit count is split out of it
+    (``tokens_fresh_in = prompt_tokens - cached``) and the parts still add up to the old
+    total. OpenAI/Codex-style ``input_tokens`` with ``cached_input_tokens`` or
+    ``input_tokens_details`` also counts its cache inside input, so that is split the same
+    way. Reasoning details (``completion_tokens_details.reasoning_tokens`` or
+    ``reasoning_output_tokens``) are kept apart from ``tokens_out``, which already includes
+    them (do not add reasoning on top of output). A kind that is not reported is absent, so
+    the ledger records unknown rather than zero; a reported 0 is kept.
     """
     usage = data.get("usage") if isinstance(data, dict) else None
     if not isinstance(usage, dict):
@@ -268,19 +286,61 @@ def usage_tokens(data: Any) -> Dict[str, int]:
                 return value
         return None
 
+    def nested(*paths: Tuple[str, str]) -> Optional[int]:
+        for outer, inner in paths:
+            block = usage.get(outer)
+            if isinstance(block, dict):
+                value = block.get(inner)
+                if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                    return value
+        return None
+
     found: Dict[str, int] = {}
-    fresh = count("input_tokens", "inputTokens")
-    if fresh is not None:
-        found["tokens_in"] = fresh + sum(
-            count(source) or 0 for source in (
-                "cache_creation_input_tokens", "cache_read_input_tokens",
-                "cacheCreationInputTokens", "cacheReadInputTokens",
-            ))
-    elif count("prompt_tokens", "promptTokens") is not None:
-        found["tokens_in"] = count("prompt_tokens", "promptTokens") or 0
+    separate_cache = count("cache_read_input_tokens", "cacheReadInputTokens",
+                           "cache_read_tokens", "cacheReadTokens")
+    input_details_cache = nested(("input_tokens_details", "cached_tokens"),
+                                 ("inputTokensDetails", "cachedTokens"))
+    cached_input = count("cached_input_tokens", "cachedInputTokens")
+    cache_read = separate_cache
+    for value in (count("prompt_cache_hit_tokens", "promptCacheHitTokens"),
+                  nested(("prompt_tokens_details", "cached_tokens"),
+                         ("promptTokensDetails", "cachedTokens")),
+                  input_details_cache, cached_input):
+        if cache_read is None:
+            cache_read = value
+    cache_write = count("cache_creation_input_tokens", "cacheCreationInputTokens",
+                        "cache_write_tokens", "cacheWriteTokens")
+    inp = count("input_tokens", "inputTokens")
+    prompt = count("prompt_tokens", "promptTokens")
+    if inp is not None:
+        inside_input = separate_cache is None and (
+            input_details_cache is not None or cached_input is not None)
+        if inside_input and cache_read is not None:
+            found["tokens_fresh_in"] = max(0, inp - cache_read)
+        else:
+            found["tokens_fresh_in"] = inp
+    elif prompt is not None:
+        found["tokens_fresh_in"] = max(0, prompt - (cache_read or 0))
+    else:
+        miss = count("prompt_cache_miss_tokens", "promptCacheMissTokens")
+        if miss is not None:
+            found["tokens_fresh_in"] = miss
+    if cache_read is not None:
+        found["tokens_cache_read"] = cache_read
+    if cache_write is not None:
+        found["tokens_cache_write"] = cache_write
     out = count("output_tokens", "outputTokens", "completion_tokens", "completionTokens")
     if out is not None:
         found["tokens_out"] = out
+    reasoning = count("reasoning_tokens", "reasoningTokens",
+                      "reasoning_output_tokens", "reasoningOutputTokens")
+    if reasoning is None:
+        reasoning = nested(("completion_tokens_details", "reasoning_tokens"),
+                           ("completionTokensDetails", "reasoningTokens"),
+                           ("output_tokens_details", "reasoning_tokens"),
+                           ("outputTokensDetails", "reasoningTokens"))
+    if reasoning is not None:
+        found["tokens_reasoning"] = reasoning
     return found
 
 
@@ -319,6 +379,10 @@ def is_silent_reply(text: str) -> bool:
 #: Issue #31: the channel's reply budget when nothing says otherwise. ``limits.reply_chars``
 #: overrides it, and ``projects.<key>.reply_chars`` overrides that for one project's topics.
 DEFAULT_REPLY_CHARS = 500
+
+#: A project turn can carry several roles (§6.1), so its brief is allowed more room than
+#: one role's line in the turn card.
+ROLE_BRIEF_CHARS = 320
 
 _LEAD_RULES = [
     "- The transport selected this message for you. Preserve its original addressing; a message addressed to several peers also addresses you.",
@@ -506,7 +570,7 @@ def turn_card(message: Any) -> str:
     at the start of a long session and lose weight as it grows (live test: agents drifted to
     the wrong topic and forgot the bus). The transport enforces placement and the bus
     itself; this keeps the model from fighting it."""
-    role = plain(getattr(message, "role_brief", None) or "", limit=160)
+    role = plain(getattr(message, "role_brief", None) or "", limit=ROLE_BRIEF_CHARS)
     limit = getattr(message, "reply_chars", None) or DEFAULT_REPLY_CHARS
     if getattr(message, "private_chat", False):
         # #425: the admin's own chat with this bot. Peers never see a reply here, so a
@@ -552,6 +616,9 @@ class AgentAdapter(ABC):
     WANTS_TOPIC_RECAP = False
     #: Resumes one session per discussion, so it remembers its own turns there.
     KEEPS_TOPIC_SESSION = False
+    #: Which ledger token kinds this runtime can report (dashboard v2 §6.2). A kind outside
+    #: this set is unknown (``None``), never 0; each adapter's recorded-JSON test pins it.
+    TOKEN_KINDS: Tuple[str, ...] = ()
 
     def topic_mode(self, context_id: Optional[str]) -> str:
         """See ``topic_mode`` (module level)."""
@@ -578,11 +645,18 @@ class AgentAdapter(ABC):
         # github.token_env: the agent's own GitHub token, handed to its runtime as GH_TOKEN
         # so `gh` (and git over HTTPS through gh) acts as the agent, not as the host owner.
         self.github_token_env: Optional[str] = None
+        # security.admin_signing_key_env: the admin's quarantine-release signing key must
+        # never reach the agent runtime (#777 review), under the default or a custom name.
+        self.admin_signing_key_env: str = "SWARMLY_ADMIN_SIGNING_KEY"
         # agent.role, rendered (roles/): rides with the channel rules into every turn.
         self.role_text: str = ""
         self.role_name: str = ""                    # agent.role, for the role guard
         self.acting_coordinator: bool = False       # holds the lease: guarded as coordinator
         self.drift_path: str = ""                   # the drift ledger the guard reports to
+        self.approvals_path: str = ""               # <state.dir>/approvals.json for the guard
+        self.eligible_path: str = ""                # online members/roles for the merge gate
+        self.protected_paths: Optional[List[str]] = None  # governance.protected_paths
+        self.security_paths: Optional[List[str]] = None  # security.review_paths (#648)
         self.lease_term: int = 0                    # the term that lease is at (#228)
         self.guard_dir: Optional[Path] = None       # where guard.py's wrappers go
         # security.honeytokens: the channel hands its scanner over; a run that prints a
@@ -613,10 +687,13 @@ class AgentAdapter(ABC):
         """
         source = base if base is not None else os.environ
         # Review P0-6: the runtime runs whatever a message talks it into; it must not be
-        # able to print the bot tokens or bus keys this process holds.
-        env = {k: v for k, v in source.items() if not is_secret_env(k)}
+        # able to print the bot tokens or bus keys this process holds. The admin's release
+        # signing key is dropped even when its configured env name looks innocuous.
+        denied = {self.admin_signing_key_env} if self.admin_signing_key_env else set()
+        env = {k: v for k, v in source.items()
+               if k not in denied and not is_secret_env(k)}
         for name in self.settings.pass_env:
-            if name in source:
+            if name in source and name not in denied:
                 env[name] = source[name]
         if self.github_token_env and source.get(self.github_token_env):
             # Deliberate exception to the secret filter: this token IS the agent's identity
@@ -633,7 +710,10 @@ class AgentAdapter(ABC):
             from swarmly.telegram.guard import prepare
             role = "coordinator" if self.acting_coordinator else self.role_name
             env = prepare(self.guard_dir, role, env, alias=self.alias, term=self.lease_term,
-                          drift=self.drift_path)
+                          drift=self.drift_path, approvals=self.approvals_path,
+                          eligible=self.eligible_path,
+                          protected_paths=self.protected_paths,
+                          security_paths=self.security_paths)
         return env
 
     def transcript_roots(self) -> List[Path]:

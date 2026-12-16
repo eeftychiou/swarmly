@@ -871,6 +871,13 @@ is configured). Session ids are kept under the transport's state folder, one fil
 and survive restarts. A DeepSeek Harness or Reasonix topic session is retired after `adapter.session_turn_limit`
 turns (default 150; `0` never rotates): every turn re-reads the whole session, so a long
 topic gets slower and dearer.
+A `claude_thread` topic session auto-compacts when it nears 200,000 tokens
+(`CLAUDE_CODE_AUTO_COMPACT_WINDOW`, set by the adapter; `adapter.extra_env` can set another size of
+at least 100000, or `auto` for the model's own window). Without it a 1M-token model let the
+coordinator's session reach 360k tokens, all of it re-read from the cache on every turn, NO_REPLY
+included. In a resumed session an unchanged lessons block is sent once and then replaced by one
+line for up to ten turns (it is sent in full again when it changes, on a memory update turn and
+on a new session), and the coordinator's swarm usage table rides only on a message about usage.
 
 **Session handover.** A retired session never leaves its successor blank. Before the
 transport drops it, the old session takes one more turn (not posted) and writes a handover
@@ -1764,14 +1771,17 @@ turns it into a row — no timer, no check, nothing the model has to remember:
 
 ```
 WAIT review #133 head 38f1977 from Reasonix
-WAIT ci #173 head 9fb2f21
+WAIT ci #173 head 9fb2f21 check py3.11
 WAIT merge #173 head b40f3ae from Claudebot
 WAIT progress #166 from Antigravity
 WAIT answer on the Drive credentials
 ```
 
 `review` and `qa` are verdict rows on that head, `ci` is the transport's own, `merge` the
-coordinator's, `progress` an owner's, and `answer` the admin's. A head-bound kind without a
+coordinator's, `progress` an owner's, and `answer` the admin's. A `ci` row may name its check
+(`check py3.11`) and waits quietly for `CI_WAIT_MINUTES` (60) before one coordinator alert says
+`ci py3.11 @<sha>`: a matrix run is a predictable wait, not a bot stall, and the alert never
+authorizes the merge. A head-bound kind without a
 `head <sha>` is refused, a verdict/merge/progress without `from <alias>` is refused, `ci` may
 not name a bot as its debtor, **a bot that cannot act now is refused as a debtor** (paused,
 out of quota, or DOWN — "Antigravity is paused: name a peer who can act"), and an unknown kind
@@ -1842,9 +1852,13 @@ multi-recipient case that missed DeepSeek on 22 Oct), in the discussion it was m
 peer's reply **in that discussion** closes it, and a reply anywhere else does not. So does the
 end of the work it was about: when every work item the topic registry links to that topic has
 merged or closed **after** the hand-off, the hand-off closes as moot (one made after that is new
-work and stays). And the admin's `/owed close [alias]` in a discussion closes the rows placed
-there, or only the named debtor's: it is the decision the stall ladder's last rung asks for. A
-sweep on
+work and stays). A `PHASE: #N done` — the coordinator's line, or the admin's `/phase` — closes
+that item's `progress` and hand-off rows at once, without waiting for the discussion's other
+items. And the admin's `/owed close` in a discussion is the decision the stall ladder's last
+rung asks for, scoped so it cannot wipe live work: bare it closes only the discussion's own
+rows (never an item's), `/owed close #N` closes that item's rows, and `/owed close --all` the
+whole discussion; a named debtor (or `@alias`) narrows any of them, and each reply says what it
+closed. A sweep on
 the heartbeat tick reads the round's items and opens the rest, each bound to the fact that
 opened it: a new head (CI owes a result, the reviewer and QA owe verdicts on **that** head), a
 fix-first or QA fail (the developer owes a new head), CI green with a merge verdict and a QA

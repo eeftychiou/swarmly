@@ -33,6 +33,7 @@ no second authentication layer to configure. The alias is the name everyone else
 
 from __future__ import annotations
 
+import base64
 import difflib
 import logging
 import math
@@ -44,6 +45,9 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
+from swarmly.telegram.devenv import DevenvSettings
+from swarmly.telegram.devenv import parse_settings as parse_devenv
+from swarmly.telegram.governance import DEFAULT_PROTECTED_PATHS, DEFAULT_SECURITY_REVIEW_PATHS
 from swarmly.telegram.sandbox import UNSANDBOXABLE_TYPES, SandboxSettings
 from swarmly.telegram.sandbox import parse_settings as parse_sandbox
 
@@ -191,13 +195,51 @@ def _parse_float(where: str, value: Any, default: float) -> float:
         raise ConfigError(f"{where} must be a number (got {value!r})") from None
 
 
+def _project_setup(key: Any, value: Any) -> Optional[str]:
+    """``projects.<key>.setup``: auto, off or a shell command; None when unset."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return "auto" if value else "off"
+    if not isinstance(value, str):
+        raise ConfigError(f"projects.{key}.setup must be auto, off or a shell command")
+    return value.strip() or "off"
+
+
+#: Dashboard v2 §5.1: a project record's three states.
+PROJECT_STATES: Tuple[str, ...] = ("active", "paused", "archived")
+
+
+def _project_members(key: Any, value: Any) -> Dict[str, Dict[str, List[str]]]:
+    """``projects.<key>.members``: alias -> ``{"roles": [...]}``, or ``{}`` when unset."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ConfigError(f"projects.{key}.members must be a mapping of bot -> {{roles: [...]}}")
+    members: Dict[str, Dict[str, List[str]]] = {}
+    for alias, spec in value.items():
+        name = str(alias or "").strip().lstrip("@")
+        if not name:
+            raise ConfigError(f"projects.{key}.members has an empty bot name")
+        raw_roles = spec.get("roles") if isinstance(spec, dict) else None
+        if isinstance(raw_roles, str):
+            raw_roles = [raw_roles]
+        if not isinstance(raw_roles, list) or not all(isinstance(r, str) for r in raw_roles) \
+                or not [r for r in raw_roles if str(r).strip()]:
+            raise ConfigError(
+                f"projects.{key}.members.{name}.roles must be a list of role names")
+        members[name] = {"roles": [str(r).strip() for r in raw_roles if str(r).strip()]}
+    return members
+
+
 #: Review P1-7: the keys each section of the transport config is read for. Anything else
 #: is reported by :func:`unknown_keys` (and ``swarmly-telegram check``) instead of being
 #: ignored without a word. ``peers`` maps free-form aliases and ``limits`` is checked
 #: against :class:`ChannelLimits`.
 KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
-    "": ("agent", "peers", "adapter", "limits", "fallback", "bus", "projects", "github",
-         "control", "web", "public_redactions", "swarm", "state", "security", "sandbox"),
+    "": ("agent", "peers", "adapter", "limits", "fallback", "bus", "projects", "workspace",
+         "github", "control", "desk", "web", "public_redactions", "swarm", "state", "security",
+         "sandbox", "owed", "governance", "devenv"),
     "agent": ("name", "alias", "bot_token", "bot_token_env", "home_channel_id",
               "admin_user_id", "maintainer_username", "allowed_users", "git_name",
               "git_email", "role"),
@@ -209,14 +251,22 @@ KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
             "folder", "gdrive", "swarm", "swarm_agent", "allow_unsigned", "senders",
             "mirror_handoffs"),
     "fallback": ("gitbus_root", "gitbus_ref", "gitbus_poll_minutes"),
-    "projects": ("repo", "cwd", "topics", "worktrees", "reply_chars"),
-    "security": ("honeytokens", "honeytokens_file"),
+    "projects": ("repo", "cwd", "topics", "worktrees", "reply_chars", "enabled", "state",
+                 "members", "setup"),
+    "devenv": ("setup", "timeout"),
+    "workspace": ("root",),
+    "owed": ("adopt_max_age_hours", "unreachable_checks", "max_age_days", "max_lifetime_wakes"),
+    "governance": ("protected_paths",),
+    "security": ("honeytokens", "honeytokens_file", "quarantine_host", "host_secret",
+                 "review_paths", "admin_public_key", "admin_signing_key_env"),
     "sandbox": ("backend", "image", "home", "mounts", "env", "docker", "network", "memory",
                 "cpus", "pids_limit", "ports", "user"),
     "github": ("login", "token_env", "poll_minutes", "mark_read", "tracking_label",
                "backlog_hours"),
     # issue #117: where the pinned dashboard lives -- it rides the heartbeat, so no interval
     "control": ("chat_id", "topic_id"),
+    # dashboard v2 §3.3: the standalone desk's Telegram identity
+    "desk": ("user_id",),
     # issue #240: the local read-only web page, off unless the operator turns it on
     "web": ("enabled", "port", "public_host", "init_max_age", "read_max_age"),
     "swarm": ("succession",),
@@ -243,8 +293,8 @@ def unknown_keys(data: Dict[str, Any]) -> List[str]:
             found.append(f"{where}: unknown key, ignored{hint}")
 
     report("", data, KNOWN_KEYS[""])
-    for section in ("agent", "adapter", "bus", "fallback", "github", "swarm", "security",
-                    "sandbox"):
+    for section in ("agent", "adapter", "bus", "fallback", "workspace", "github", "swarm",
+                    "security", "sandbox", "owed", "governance", "desk"):
         raw = data.get(section)
         if isinstance(raw, dict):
             report(section, raw, KNOWN_KEYS[section])
@@ -1048,6 +1098,97 @@ class BusSettings:
 
 
 @dataclass
+class WorkspaceSettings:
+    """Per-bot local workspace defaults for swarm-managed projects."""
+
+    root: Optional[str] = None
+
+
+def default_project_cwd(root: Optional[str], key: str, alias: str) -> str:
+    """Default local checkout path for project *key* on this bot: ``<root>/<key>-<alias>``."""
+    if not root:
+        return ""
+    slug = re.sub(r"[^a-z0-9_.-]+", "-", str(alias or "").strip().lower()).strip("-._") or "agent"
+    return str(Path(root).expanduser() / f"{key}-{slug}")
+
+
+_ORIGIN_REPO = re.compile(r"github\.com[:/]+([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$")
+
+
+def checkout_repo(path: Optional[str]) -> str:
+    """``owner/name`` of the GitHub ``origin`` of the checkout at *path*, or "" (lower case).
+
+    Reads ``.git/config`` directly (a worktree's ``.git`` file is followed to its common
+    dir), so it needs no git binary and never runs anything in the folder."""
+    if not path:
+        return ""
+    try:
+        git = Path(path).expanduser() / ".git"
+        if git.is_file():
+            text = git.read_text(encoding="utf-8", errors="replace").strip()
+            if not text.startswith("gitdir:"):
+                return ""
+            gitdir = Path(text.split(":", 1)[1].strip())
+            if not gitdir.is_absolute():
+                gitdir = (git.parent / gitdir).resolve()
+            common = gitdir / "commondir"
+            if common.is_file():
+                gitdir = (gitdir / common.read_text(encoding="utf-8").strip()).resolve()
+            git = gitdir
+        config_text = (git / "config").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    section = ""
+    for raw in config_text.splitlines():
+        line = raw.strip()
+        if line.startswith("["):
+            section = line.lower().replace(" ", "")
+            continue
+        if section == '[remote"origin"]' and line.lower().startswith("url"):
+            url = line.split("=", 1)[1].strip() if "=" in line else ""
+            found = _ORIGIN_REPO.search(url)
+            return found.group(1).lower() if found else ""
+    return ""
+
+
+def _inside_git_work_tree(path: Path) -> bool:
+    """Whether *path* is a git work tree, or lies inside one (a ``.git`` entry above it)."""
+    current = path.expanduser()
+    while True:
+        if (current / ".git").exists():
+            return True
+        parent = current.parent
+        if parent == current:               # the filesystem root: nothing above it
+            return False
+        current = parent
+
+
+def project_cwd_for(config: Any, key: str, repo: str) -> str:
+    """Where this bot keeps project *key* when config.yaml names no ``projects.<key>.cwd``.
+
+    The bot's own ``adapter.cwd`` when that checkout is already *repo* (no second clone of
+    the repo the bot works in); else ``<workspace.root>/<key>-<alias>``; and with no
+    ``workspace.root``, the folder that holds ``adapter.cwd`` stands in for it on a bot that
+    is not sandboxed, so a project added with ``/project add`` needs no config edit there
+    (admin, 8 Dec)."""
+    adapter_cwd = str(getattr(getattr(config, "adapter", None), "cwd", None) or "").strip()
+    alias = str(getattr(getattr(config, "identity", None), "alias", "") or "")
+    if adapter_cwd and repo and checkout_repo(adapter_cwd) == str(repo).strip().lower():
+        return adapter_cwd
+    root = getattr(getattr(config, "workspace", None), "root", None)
+    sandboxed = bool(getattr(getattr(config, "sandbox", None), "enabled", False))
+    if not root and adapter_cwd and not sandboxed:
+        # A container mounts only its configured roots, so a sandboxed bot never gets the
+        # parent folder (it holds the other bots' checkouts): it needs workspace.root.
+        candidate = Path(adapter_cwd).expanduser().parent
+        # §5.3: the fallback must never resolve inside a git work tree -- a topic worktree
+        # or a sub-folder of a checkout does not stand in for a workspace root.
+        if not _inside_git_work_tree(candidate):
+            root = str(candidate)
+    return default_project_cwd(root, key, alias)
+
+
+@dataclass
 class ProjectSettings:
     key: str
     repo: str                       # "owner/name"
@@ -1057,6 +1198,69 @@ class ProjectSettings:
     #: Issue #31: this project's topics get this reply budget instead of ``limits.reply_chars``.
     #: None (the default) keeps the global one, so a config without it behaves as before.
     reply_chars: Optional[int] = None
+    enabled: bool = True
+    #: Dashboard v2 §5.1: the record's state. Empty derives it from ``enabled`` (active or
+    #: paused), so a config without it behaves exactly as before; a store record's own
+    #: ``state`` wins over both (``projects.project_record_state``).
+    state: str = ""
+    #: alias -> ``{"roles": [...]}``, in coordinator-succession order (§5.1/§6.3).
+    members: Dict[str, Dict[str, List[str]]] = field(default_factory=dict)
+    #: ``devenv.setup`` for this project's folders only (auto, off or a shell command);
+    #: None keeps the global one. Config-only, like ``devenv``.
+    setup: Optional[str] = None
+    _worktrees_explicit: Optional[bool] = field(default=None, repr=False, compare=False)
+
+
+OWED_SETTING_KEYS: Tuple[str, ...] = (
+    "adopt_max_age_hours", "unreachable_checks", "max_age_days", "max_lifetime_wakes",
+)
+
+
+def owed_setting_problem(key: str, value: Any) -> Optional[str]:
+    """Why *value* cannot be used as ``owed.<key>``, or None when it is valid."""
+    if key not in OWED_SETTING_KEYS:
+        return f"unknown owed setting {key!r}"
+    if isinstance(value, bool):
+        kind = "a whole number" if key in ("unreachable_checks", "max_lifetime_wakes") else "a number"
+        return f"owed.{key} must be {kind} (got {value!r})"
+    if key in ("unreachable_checks", "max_lifetime_wakes"):
+        try:
+            text = str(value).strip()
+            if not text or (isinstance(value, float) and not value.is_integer()):
+                raise ValueError(key)
+            val = int(value) if isinstance(value, int) else int(text)
+        except (TypeError, ValueError):
+            return f"owed.{key} must be a whole number (got {value!r})"
+        if val < 1:
+            return f"owed.{key} must be at least 1 (got {val!r})"
+        return None
+    try:
+        val_f = float(value)
+    except (TypeError, ValueError):
+        return f"owed.{key} must be a number (got {value!r})"
+    if not math.isfinite(val_f) or val_f < 0:
+        return f"owed.{key} must be a non-negative number (got {value!r})"
+    return None
+
+
+@dataclass
+class OwedSettings:
+    """Bounds on owed-row adoption, unreachable parking, expiry, and lifetime wakes."""
+
+    adopt_max_age_hours: float = 24.0
+    unreachable_checks: int = 3
+    max_age_days: float = 7.0
+    max_lifetime_wakes: int = 3
+
+    def __post_init__(self) -> None:
+        for key in OWED_SETTING_KEYS:
+            problem = owed_setting_problem(key, getattr(self, key))
+            if problem:
+                raise ConfigError(problem)
+        self.adopt_max_age_hours = float(self.adopt_max_age_hours)
+        self.unreachable_checks = int(self.unreachable_checks)
+        self.max_age_days = float(self.max_age_days)
+        self.max_lifetime_wakes = int(self.max_lifetime_wakes)
 
 
 @dataclass
@@ -1091,6 +1295,17 @@ class ControlSettings:
     #: ``topic_id: pulse``: the swarm's own 📡 Swarm pulse topic, whatever its id -- so a pulse
     #: topic the admin deleted and the coordinator reopened needs no config change.
     follow_pulse: bool = False
+
+
+@dataclass
+class DeskSettings:
+    """The standalone desk's Telegram identity (dashboard v2 §3.3, #558).
+
+    ``desk.user_id`` is the desk bot's Telegram user id: a CONTROL note from it may carry
+    tiers 0 to 2, never a security release. Unset means no desk authority at all.
+    """
+
+    user_id: Optional[int] = None
 
 
 @dataclass
@@ -1159,6 +1374,34 @@ class SecuritySettings:
     honeytokens: bool = False
     #: Where the token store is (default ``~/.swarmly/honeytokens.json``).
     honeytokens_file: Optional[str] = None
+    #: Same-host quarantine (design v2 §4.3): a trip also stops every bot whose pulse carries
+    #: the same host fingerprint. Config-only, on by default.
+    quarantine_host: bool = True
+    #: Paths that need a ``Security: pass`` in the merge gate (#648), as globs. Config-only:
+    #: a boundary a chat could switch off is no boundary.
+    review_paths: List[str] = field(
+        default_factory=lambda: list(DEFAULT_SECURITY_REVIEW_PATHS))
+    #: The secret every bot on one host shares, used to HMAC the hostname. One secret per
+    #: host, never global: a shared global secret lets a bot on one host claim another
+    #: host's fingerprint. Without it no fingerprint is published and same-host grouping is
+    #: unavailable (never guessed). Never logged; must match on every bot of a host.
+    host_secret: Optional[str] = field(default=None, repr=False)
+    #: The admin's Ed25519 public key (base64) that verifies signed quarantine-release
+    #: records (#676). Pinned on every bot; never the private key.
+    admin_public_key: Optional[str] = field(default=None, repr=False)
+    #: The environment variable holding the admin's Ed25519 private key. Read only when the
+    #: admin releases a quarantine; the key itself is never in config.yaml, the repo or a chat.
+    admin_signing_key_env: str = "SWARMLY_ADMIN_SIGNING_KEY"
+
+
+@dataclass
+class GovernanceSettings:
+    """Paths requiring admin approval (a card's button, or ``/approve``) on a PR or push to main/master.
+
+    Config-only (AGENTS.md §6): bots cannot widen or clear it from a chat.
+    """
+
+    protected_paths: List[str] = field(default_factory=lambda: list(DEFAULT_PROTECTED_PATHS))
 
 
 @dataclass
@@ -1173,9 +1416,12 @@ class AgentConfig:
     fallback: FallbackSettings = field(default_factory=FallbackSettings)
     bus: BusSettings = field(default_factory=BusSettings)
     projects: Dict[str, ProjectSettings] = field(default_factory=dict)
+    workspace: WorkspaceSettings = field(default_factory=WorkspaceSettings)
     github: Optional[GitHubSettings] = None
     #: Issue #117: the pinned dashboard's home, when the operator wants one.
     control: Optional[ControlSettings] = None
+    #: Dashboard v2 §3.3: the standalone desk's Telegram identity, when one runs.
+    desk: DeskSettings = field(default_factory=DeskSettings)
     #: Issue #240: the local web page, when the operator wants one.
     web: Optional[WebSettings] = None
     #: The topic registry's shared state store (off by default).
@@ -1185,6 +1431,12 @@ class AgentConfig:
     #: Run the agent's CLI in a container (``sandbox.backend: docker``; off by default).
     #: Config-only, like ``security``: a boundary a chat could switch off is no boundary.
     sandbox: SandboxSettings = field(default_factory=SandboxSettings)
+    owed: OwedSettings = field(default_factory=OwedSettings)
+    #: Paths whose edits require admin approval before merging or pushing to main/master.
+    governance: GovernanceSettings = field(default_factory=GovernanceSettings)
+    #: A working dev environment in every folder a turn runs in (``devenv:``; auto by default).
+    #: Config-only, like ``sandbox``: it names a command the transport runs.
+    devenv: DevenvSettings = field(default_factory=DevenvSettings)
     #: Issue #22: literal -> replacement, applied to everything that leaves the host (bus
     #: payloads and GitHub-facing text). Empty by default: nothing is redacted until the
     #: operator names what is sensitive on this machine.
@@ -1449,7 +1701,16 @@ class AgentConfig:
                 repo = str(pval.get("repo") or "").strip()
                 cwd_raw = pval.get("cwd")
                 cwd = str(cwd_raw).strip() if cwd_raw is not None else ""
-                worktrees = _parse_bool(f"projects.{pkey}.worktrees", pval.get("worktrees", False))
+                worktrees_explicit = (
+                    _parse_bool(f"projects.{pkey}.worktrees", pval["worktrees"])
+                    if "worktrees" in pval and pval["worktrees"] is not None else None
+                )
+                worktrees = bool(worktrees_explicit) if worktrees_explicit is not None else False
+                enabled = _parse_bool(f"projects.{pkey}.enabled", pval.get("enabled", True))
+                state = str(pval.get("state") or "").strip().lower()
+                if state and state not in PROJECT_STATES:
+                    raise ConfigError(
+                        f"projects.{pkey}.state must be one of {', '.join(PROJECT_STATES)}")
                 reply_chars = None
                 if pval.get("reply_chars") is not None and pval.get("reply_chars") != "":
                     reply_chars = _parse_int(f"projects.{pkey}.reply_chars",
@@ -1491,7 +1752,23 @@ class AgentConfig:
                     topics=parsed_topics,  # type: ignore[arg-type]
                     worktrees=bool(worktrees),
                     reply_chars=reply_chars,
+                    enabled=bool(enabled),
+                    state=state,
+                    members=_project_members(pkey, pval.get("members")),
+                    setup=_project_setup(pkey, pval.get("setup")),
+                    _worktrees_explicit=worktrees_explicit,
                 )
+
+        workspace_raw = data.get("workspace")
+        workspace = WorkspaceSettings()
+        if isinstance(workspace_raw, dict):
+            root_val = workspace_raw.get("root")
+            if root_val is not None and not isinstance(root_val, str):
+                raise ConfigError("workspace.root must be a string path")
+            root_str = str(root_val).strip() if root_val is not None else ""
+            workspace = WorkspaceSettings(root=root_str or None)
+        elif workspace_raw is not None:
+            raise ConfigError("'workspace' must be a mapping")
 
         github_raw = data.get("github")
         github: Optional[GitHubSettings] = None
@@ -1530,6 +1807,14 @@ class AgentConfig:
             )
         elif control_raw is not None:
             raise ConfigError("'control' must be a mapping")
+
+        # Dashboard v2 §3.3: the standalone desk's identity. No section, no desk authority.
+        desk_raw = data.get("desk")
+        desk = DeskSettings()
+        if isinstance(desk_raw, dict):
+            desk = DeskSettings(user_id=_as_int(desk_raw.get("user_id")))
+        elif desk_raw is not None:
+            raise ConfigError("'desk' must be a mapping")
 
         # The topic registry's shared state store: off unless the operator turns it on.
         state_raw = data.get("state")
@@ -1611,17 +1896,43 @@ class AgentConfig:
         security = SecuritySettings()
         if isinstance(security_raw, dict):
             file_raw = str(security_raw.get("honeytokens_file") or "").strip()
+            secret_raw = security_raw.get("host_secret")
+            if secret_raw is not None and not isinstance(secret_raw, str):
+                raise ConfigError("security.host_secret must be a string")
+            public_raw = security_raw.get("admin_public_key")
+            if public_raw is not None and not isinstance(public_raw, str):
+                raise ConfigError("security.admin_public_key must be a string")
+            signing_env_raw = security_raw.get("admin_signing_key_env",
+                                               "SWARMLY_ADMIN_SIGNING_KEY")
+            if not isinstance(signing_env_raw, str) or not signing_env_raw.strip():
+                raise ConfigError("security.admin_signing_key_env must be a non-empty string")
+            review_raw = security_raw.get("review_paths")
+            review_paths = list(DEFAULT_SECURITY_REVIEW_PATHS)
+            if review_raw is not None:
+                if (not isinstance(review_raw, list)
+                        or not all(isinstance(item, str) for item in review_raw)):
+                    raise ConfigError(
+                        "security.review_paths must be a list of glob strings")
+                review_paths = [item.strip() for item in review_raw if item.strip()]
             security = SecuritySettings(
                 honeytokens=_parse_bool("security.honeytokens",
                                         security_raw.get("honeytokens", False)),
-                honeytokens_file=file_raw or None)
+                honeytokens_file=file_raw or None,
+                quarantine_host=_parse_bool(
+                    "security.quarantine_host",
+                    security_raw.get("quarantine_host", True)),
+                review_paths=review_paths,
+                host_secret=(str(secret_raw).strip() or None) if secret_raw else None,
+                admin_public_key=(str(public_raw).strip() or None) if public_raw else None,
+                admin_signing_key_env=str(signing_env_raw).strip())
         elif security_raw is not None:
             raise ConfigError("'security' must be a mapping")
 
         try:
             sandbox = parse_sandbox(
                 data.get("sandbox"),
-                roots=[adapter.cwd, *(p.cwd for p in projects_dict.values())])
+                roots=[adapter.cwd, *(p.cwd for p in projects_dict.values()),
+                       *([workspace.root] if workspace.root else [])])
         except ValueError as exc:
             raise ConfigError(str(exc)) from None
         if sandbox.enabled and adapter.type in UNSANDBOXABLE_TYPES:
@@ -1629,6 +1940,45 @@ class AgentConfig:
                 f"sandbox.backend: docker cannot run adapter.type {adapter.type}: it drives a "
                 "desktop app's live session, not a CLI; use "
                 f"{adapter.type.replace('_thread', '')} instead")
+
+        owed_raw = data.get("owed")
+        owed_coerced: Dict[str, Any] = {}
+        if owed_raw is not None:
+            if not isinstance(owed_raw, dict):
+                raise ConfigError("'owed' must be a mapping")
+            _owed_defaults = OwedSettings()
+            for key in OWED_SETTING_KEYS:
+                if key not in owed_raw:
+                    continue
+                val = owed_raw[key]
+                problem = owed_setting_problem(key, val)
+                if problem:
+                    raise ConfigError(problem)
+                default = getattr(_owed_defaults, key)
+                owed_coerced[key] = int(val) if isinstance(default, int) else float(val)
+        owed = OwedSettings(**owed_coerced)
+
+        governance_raw = data.get("governance")
+        governance = GovernanceSettings()
+        if isinstance(governance_raw, dict):
+            if "protected_paths" in governance_raw and governance_raw["protected_paths"] is not None:
+                raw_paths = governance_raw["protected_paths"]
+                if not isinstance(raw_paths, list) or not all(
+                    isinstance(p, str) and p.strip() for p in raw_paths
+                ):
+                    raise ConfigError(
+                        "governance.protected_paths must be a list of path patterns"
+                    )
+                governance = GovernanceSettings(
+                    protected_paths=[p.strip() for p in raw_paths]
+                )
+        elif governance_raw is not None:
+            raise ConfigError("'governance' must be a mapping")
+
+        try:
+            devenv = parse_devenv(data.get("devenv"))
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from None
 
         unknown = unknown_keys(data)
         # Review P1-8: only numeric user ids authorise a person.
@@ -1640,8 +1990,10 @@ class AgentConfig:
         swarm_raw = data.get("swarm") or {}
         swarm = dict(swarm_raw) if isinstance(swarm_raw, dict) else {}
         return cls(identity=identity, peers=peers, peer_roles=peer_roles, adapter=adapter, limits=limits,
-                   fallback=fallback, bus=bus, projects=projects_dict, github=github,
-                   control=control, web=web, state=state, security=security, sandbox=sandbox,
+                   fallback=fallback, bus=bus, projects=projects_dict, workspace=workspace,
+                   github=github, control=control, web=web, state=state, security=security,
+                   sandbox=sandbox, owed=owed, governance=governance, devenv=devenv,
+                   desk=desk,
                    public_redactions=public_redactions, swarm=swarm, source_path=source_path,
                    _bus_poll_minutes_explicit=bool(bus_poll_explicit),
                    unknown_keys=unknown)
@@ -1682,6 +2034,21 @@ class AgentConfig:
             problems.append(
                 f"no bot token: set agent.bot_token, agent.bot_token_env, or "
                 f"A2A_TELEGRAM_BOT_TOKEN_{self.identity.alias.upper()} in the environment")
+        if self.security.admin_public_key:
+            try:
+                raw_key = base64.b64decode(
+                    self.security.admin_public_key.encode("ascii"), validate=True)
+                valid_key = len(raw_key) == 32
+            except Exception:                          # noqa: BLE001 - reported as invalid
+                valid_key = False
+            if not valid_key:
+                problems.append(
+                    "security.admin_public_key must be a base64 Ed25519 public key")
+        signing_env = str(getattr(self.security, "admin_signing_key_env", "") or "").strip()
+        if signing_env and signing_env in self.adapter.pass_env:
+            problems.append(
+                f"adapter.pass_env must not include security.admin_signing_key_env "
+                f"({signing_env}): the admin signing key never reaches the agent runtime")
         if self.adapter.enabled and self.adapter.type in ("codex_thread", "antigravity_thread"):
             if self.adapter.type == "codex_thread" and self.adapter.reply_timeout_seconds <= 0:
                 problems.append("adapter.reply_timeout_seconds must be positive")
@@ -1743,6 +2110,11 @@ class AgentConfig:
         elif self.bus.transport == "gdrive" and not (self.bus.gdrive or {}).get("folder_id"):
             problems.append("bus.gdrive.folder_id is required when bus.transport is 'gdrive'")
 
+        if self.workspace.root:
+            w_root = Path(self.workspace.root).expanduser()
+            if w_root.exists() and not w_root.is_dir():
+                problems.append(f"workspace.root is not a directory: {self.workspace.root}")
+
         _REPO_RE = re.compile(r"^[\w.-]+/[\w.-]+$")
         seen_topics: Dict[Tuple[Optional[int], int], str] = {}
         for pkey, proj in self.projects.items():
@@ -1755,7 +2127,8 @@ class AgentConfig:
             elif not _REPO_RE.fullmatch(proj.repo):
                 problems.append(f"projects.{pkey}.repo must match 'owner/name' (got {proj.repo!r})")
             if not proj.cwd:
-                problems.append(f"projects.{pkey}.cwd is required")
+                if not project_cwd_for(self, pkey, proj.repo):
+                    problems.append(f"projects.{pkey}.cwd is required")
             else:
                 p_cwd = Path(proj.cwd).expanduser()
                 if not p_cwd.exists():
@@ -1845,11 +2218,21 @@ class AgentConfig:
         Only the bus checkout is searched: like the signing-key registry, it is a tree swarmly
         never moves forward on its own, whereas agents edit their working directories and
         check out pull-request branches there, which must not rewrite a reviewer's role."""
-        if not self.identity.role:
+        return self.role_named(self.identity.role)
+
+    def role_named(self, name: Optional[str]) -> Optional["Role"]:
+        """One role by name, resolved exactly like :meth:`role` (dashboard v2 §6.1).
+
+        A turn in a project topic carries the roles the project assigned this bot, so the
+        channel loads each by name here; the source path and bus checkout are the same ones
+        ``agent.role`` uses, so a project role reads the same file the role command shows.
+        """
+        spec = str(name or "").strip()
+        if not spec:
             return None
         from swarmly.telegram.roles import load_role, role_dirs
         base = self.source_path.parent if self.source_path else None
-        return load_role(self.identity.role, role_dirs(self.bus.repo), base=base)
+        return load_role(spec, role_dirs(self.bus.repo), base=base)
 
     def roles_share_a_working_tree(self) -> Optional[str]:
         """The bus checkout, when it has project roles and is also the adapter's or a

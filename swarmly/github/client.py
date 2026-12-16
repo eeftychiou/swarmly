@@ -14,6 +14,15 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 logger = logging.getLogger("swarmly.github.client")
 
 
+def _not_a_pull_request_error(err: str) -> bool:
+    """gh's GraphQL answer when a number names an issue (or no PR exists): expected, not a
+    failure to warn about (#721). Auth, network and rate-limit errors do not match."""
+    text = str(err or "").lower()
+    return ("could not resolve to a pullrequest" in text
+            or "not a pull request" in text
+            or "no pull requests found" in text)
+
+
 class GitHubError(Exception):
     """A gh call that could not answer (missing CLI, not logged in, rate limit, bad JSON).
     Raised where an empty answer would read as "nothing to do"."""
@@ -53,6 +62,10 @@ class PR:
     #: commenter, not its author -- the author opened it once, and every later notification
     #: about it is somebody else speaking.
     comments: List["IssueComment"] = field(default_factory=list)
+    #: The head commit, changed paths and URL an approval card binds/show (#774).
+    head: str = ""
+    files: Tuple[str, ...] = ()
+    url: str = ""
 
 
 @dataclass
@@ -212,6 +225,24 @@ class GitHubClient:
             logger.warning("gh execution failed: %s", exc)
             return 1, "", str(exc)
 
+    def ref_state_or_404(self, repo: str, number: int) -> Optional[str]:
+        """Like :meth:`ref_state`, but returns ``"404"`` when GitHub answers HTTP 404."""
+        code, out, err = self._run(
+            ["api", f"repos/{repo}/issues/{int(number)}",
+             "--jq", '[.state, (.pull_request.merged_at // "")] | @tsv'], timeout=20.0)
+        if code != 0:
+            logger.warning("ref_state(%s, %s) failed (code %d): %s", repo, number, code,
+                           err.strip())
+            lowered = err.lower()
+            if "404" in lowered or "not found" in lowered:
+                return "404"
+            return None
+        state, _, merged = out.strip().partition("\t")
+        state = state.strip().lower()
+        if merged.strip():
+            return "merged"
+        return state if state in ("open", "closed") else None
+
     def ref_state(self, repo: str, number: int) -> Optional[str]:
         """``open``, ``closed`` or ``merged`` for an issue *or* a PR, in one call; None if unknown.
 
@@ -219,18 +250,24 @@ class GitHubClient:
         /cleanup asked ``pr view`` first and fell back to ``issue view``: two calls for every
         issue, one after another, and a dry run took most of a minute (live, 2026-10-22).
         """
-        code, out, err = self._run(
-            ["api", f"repos/{repo}/issues/{int(number)}",
-             "--jq", '[.state, (.pull_request.merged_at // "")] | @tsv'], timeout=20.0)
-        if code != 0:
-            logger.warning("ref_state(%s, %s) failed (code %d): %s", repo, number, code,
-                           err.strip())
-            return None
-        state, _, merged = out.strip().partition("\t")
-        state = state.strip().lower()
-        if merged.strip():
-            return "merged"
-        return state if state in ("open", "closed") else None
+        state = self.ref_state_or_404(repo, number)
+        return None if state == "404" else state
+
+    def repo_readable(self, repo: str) -> Tuple[bool, str]:
+        """Whether this client's token can read *repo*; ``(False, why)`` with GitHub's words.
+
+        One ``gh api repos/<repo>`` call. A 404 comes back as the tag ``not-found``: it is
+        both "no such repo" and "a private repo this token cannot see", so the caller names
+        the account instead of guessing which (#606).
+        """
+        code, out, err = self._run(["api", f"repos/{repo}", "--jq", ".full_name"],
+                                   timeout=15.0)
+        if code == 0:
+            return True, ""
+        text = (err or out or "").strip()
+        if "404" in text or "not found" in text.lower():
+            return False, "not-found"
+        return False, text.splitlines()[-1].strip() if text else f"gh exited {code}"
 
     def ref_kind_state(self, repo: str, number: int) -> Optional[Tuple[str, bool]]:
         """(``open`` | ``closed`` | ``merged``, is a pull request) in one call; None if unknown.
@@ -306,10 +343,15 @@ class GitHubClient:
     def pr_view(self, repo: str, number: int) -> Optional[PR]:
         """Get details of a pull request."""
         fields = ("number,title,body,author,state,labels,reviewRequests,headRefName,"
-                  "mergeable,comments")
+                  "mergeable,comments,headRefOid,files,url")
         code, out, err = self._run(["pr", "view", str(number), "--repo", repo, "--json", fields])
         if code != 0:
-            logger.warning("pr_view(%s, %s) failed (code %d): %s", repo, number, code, err.strip())
+            if _not_a_pull_request_error(err):
+                logger.debug("pr_view(%s, %s): not a pull request: %s", repo, number,
+                             err.strip())
+            else:
+                logger.warning("pr_view(%s, %s) failed (code %d): %s", repo, number, code,
+                               err.strip())
             return None
         try:
             data = json.loads(out)
@@ -340,6 +382,10 @@ class GitHubClient:
                 comments.append(IssueComment(
                     author=c_login, body=str(c.get("body") or ""),
                     created_at=str(c.get("createdAt") or c.get("created_at") or "")))
+            raw_files = data.get("files") or []
+            files = tuple(
+                str(item.get("path") or "") if isinstance(item, dict) else str(item or "")
+                for item in raw_files if item)
             return PR(
                 number=int(data.get("number") or number),
                 title=str(data.get("title") or ""),
@@ -351,13 +397,17 @@ class GitHubClient:
                 head_ref=str(data.get("headRefName") or data.get("head_ref") or ""),
                 mergeable=str(data.get("mergeable") or "UNKNOWN"),
                 comments=comments,
+                head=str(data.get("headRefOid") or ""),
+                files=tuple(path for path in files if path),
+                url=str(data.get("url") or ""),
             )
         except Exception as exc:
             logger.warning("failed to parse pr_view json: %s", exc)
             return None
 
     def pr_checks(self, repo: str, number: int) -> Optional[PRChecks]:
-        """The check runs of a pull request's current head, or ``None`` when gh cannot say.
+        """The check runs of a pull request's current head, or ``None`` when the number is
+        not a pull request; raises :class:`GitHubError` when gh itself cannot answer.
 
         One call (``gh pr view --json headRefOid,statusCheckRollup,state``) gives the head sha,
         every check on it, and whether the PR is still open, which is what an agent waiting on
@@ -367,12 +417,24 @@ class GitHubClient:
         fields = "number,title,url,headRefOid,statusCheckRollup,state"
         code, out, err = self._run(["pr", "view", str(number), "--repo", repo, "--json", fields])
         if code != 0:
-            logger.warning("pr_checks(%s, %s) failed (code %d): %s", repo, number, code, err.strip())
-            return None
+            if _not_a_pull_request_error(err):
+                logger.debug("pr_checks(%s, %s): not a pull request: %s", repo, number,
+                             err.strip())
+                return None
+            logger.debug("pr_checks(%s, %s) failed (code %d): %s", repo, number, code,
+                         err.strip())
+            raise GitHubError(
+                f"pr_checks({repo}, {number}) failed (code {code}): {err.strip()}")
         try:
             data = json.loads(out)
-            if not isinstance(data, dict):
-                return None
+        except Exception as exc:
+            logger.debug("failed to parse pr_checks json: %s", exc)
+            raise GitHubError(
+                f"pr_checks({repo}, {number}): unreadable answer ({exc})") from exc
+        if not isinstance(data, dict):
+            logger.debug("failed to parse pr_checks json: expected an object")
+            raise GitHubError(f"pr_checks({repo}, {number}): unreadable answer")
+        try:
             return checks_from_rollup(
                 number=int(data.get("number") or number),
                 head_sha=str(data.get("headRefOid") or ""),
@@ -382,8 +444,9 @@ class GitHubClient:
                 pr_state=str(data.get("state") or ""),
             )
         except Exception as exc:
-            logger.warning("failed to parse pr_checks json: %s", exc)
-            return None
+            logger.debug("failed to parse pr_checks json: %s", exc)
+            raise GitHubError(
+                f"pr_checks({repo}, {number}): unreadable answer ({exc})") from exc
 
     def open_pr_checks(self, repo: str, limit: int = 30) -> Optional[List[PRChecks]]:
         """The checks of every open pull request's head in *repo*, in one call, or ``None``
@@ -410,12 +473,29 @@ class GitHubClient:
         return found
 
     def open_prs(self, repo: str, limit: int = 30) -> Optional[List[Dict[str, Any]]]:
-        """Open pull requests with ``number``, ``body`` and ``headRefOid``, or None."""
+        """Open pull requests with number, body, head, branch, author, files and url, or None."""
         code, out, err = self._run(["pr", "list", "--repo", repo, "--state", "open",
                                     "--limit", str(int(limit)), "--json",
-                                    "number,body,headRefOid,title"])
+                                    "number,body,headRefOid,headRefName,author,title,"
+                                    "files,url"])
         if code != 0:
             logger.warning("open_prs(%s) failed (code %d): %s", repo, code, err.strip())
+            return None
+        try:
+            data = json.loads(out)
+        except ValueError:
+            return None
+        return [d for d in data if isinstance(d, dict) and d.get("number")] \
+            if isinstance(data, list) else None
+
+    def merged_reverts(self, repo: str, limit: int = 20) -> Optional[List[Dict[str, Any]]]:
+        """Merged PRs whose body says ``Reverts``, newest first, with ``number``, ``body`` and
+        ``mergedAt``; None when gh cannot say (#622)."""
+        code, out, err = self._run(["pr", "list", "--repo", repo, "--state", "merged",
+                                    "--search", "Reverts in:body sort:updated-desc",
+                                    "--limit", str(int(limit)), "--json", "number,body,mergedAt"])
+        if code != 0:
+            logger.warning("merged_reverts(%s) failed (code %d): %s", repo, code, err.strip())
             return None
         try:
             data = json.loads(out)

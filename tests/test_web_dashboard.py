@@ -30,6 +30,7 @@ from urllib.parse import urlencode, urlsplit
 from swarmly.state import keys as K
 from swarmly.state.records import (AgentInTopic, Assignment, Binding, Link, Profile, Topic)
 from swarmly.telegram import webui
+from tests.webpage import page_source
 from swarmly.telegram.config import ChannelLimits
 from swarmly.telegram.rounds import RoundState
 from swarmly.telegram.snapshot import BUSY, DOWN, FROZEN, IDLE, PAUSED, STUCK, Snapshot
@@ -272,7 +273,7 @@ class TestNoLeaks(unittest.TestCase):
             self.assertNotIn(secret, payload)
 
     def test_the_page_carries_no_identifier_either(self):
-        page = webui.page_html(title="Swarm")
+        page = page_source(title="Swarm")
         for secret in ("1001234567890", "123456:AAH", "exampleuser"):
             self.assertNotIn(secret, page)
 
@@ -283,12 +284,15 @@ class TestNoLeaks(unittest.TestCase):
 
 class TestThePage(unittest.TestCase):
     def page(self) -> str:
-        return webui.page_html(title="Swarm <test>")
+        return page_source(title="Swarm <test>")
 
     def test_it_fetches_nothing_from_anywhere_else(self):
         page = self.page()
-        for marker in ("http://", "https://", "//cdn", "<script src", "<link rel=\"stylesheet\""):
+        for marker in ("http://", "https://", "//cdn"):
             self.assertNotIn(marker, page)
+        # The two files it loads are its own, from this server (#576).
+        self.assertEqual(re.findall(r'<script[^>]*src="([^"]+)"', page), ["/app.js"])
+        self.assertEqual(re.findall(r'<link[^>]*href="([^"]+)"', page), ["/style.css"])
 
     def test_it_follows_the_system_light_and_dark_and_fits_a_phone(self):
         page = self.page()
@@ -495,7 +499,7 @@ class TestTheTopicsPanel(unittest.TestCase):
         self.assertIsNone(webui.watch_state(now=NOW)["registry"])
 
     def test_the_page_shows_the_panel_and_says_so_when_it_is_not_ready(self):
-        page = webui.page_html(title="Swarm")
+        page = page_source(title="Swarm")
         for marker in ('id="topics"', "topicCard(", "registry not ready", "no open topics yet",
                        "rotation due"):
             self.assertIn(marker, page)
@@ -567,6 +571,23 @@ class TestTheLeaseHoldersTransportServesIt(unittest.TestCase):
         finally:
             if getattr(old, "_web_server", None) is not None:
                 old._web_server.stop()
+
+    def test_the_holder_serves_read_only_and_offers_no_controls(self):
+        """3.2: the worker-served page is read-only everywhere; the desk does the presses."""
+        channel = self.channel()
+        channel.is_coordinator = lambda now=None: True
+        self.assertTrue(channel._sync_web_dashboard().startswith("serving"))
+        try:
+            self.assertIsNone(channel.web_state()["controls"])
+            url = f"http://127.0.0.1:{channel._web_server.port}{webui.ACTION_PATH}"
+            request = urllib.request.Request(url, data=b"{}", method="POST",
+                                             headers={"Content-Type": "application/json"})
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(request, timeout=5)
+            self.assertEqual(caught.exception.code, 405)
+        finally:
+            channel._web_server.stop()
+            channel._web_server = None
 
     def test_the_lease_holder_serves_the_page_and_losing_the_lease_closes_it(self):
         channel = self.channel()
@@ -962,6 +983,7 @@ class TestTheTwoLoginWindows(unittest.TestCase):
                 page = response.read().decode("utf-8")
         finally:
             server.stop()
+        page += "\n" + webui.APP_JS        # the markup the server sent, and its script
         self.assertIn('id="expired" role="alert" hidden', page)
         self.assertIn(webui.EXPIRED_TEXT, page)
         self.assertIn('answer.refused === "expired"', page)
@@ -1092,7 +1114,7 @@ class TestTheLookAndLayout(unittest.TestCase):
                 "memory", "controls")
 
     def page(self) -> str:
-        return webui.page_html(title="Swarm")
+        return page_source()
 
     def blocks(self) -> Tuple[str, str]:
         """The base token block and the ``prefers-color-scheme`` dark one."""
@@ -1202,7 +1224,7 @@ class TestTheLookAndLayout(unittest.TestCase):
         # The chat's own colours go on top of that palette, as inline overrides.
         self.assertIn("--bg", page)
         self.assertIn("style.setProperty(token, THEME_PARAMS[key])", page)
-        for marker in ("http://", "https://", "<script src", "<link rel=\"stylesheet\""):
+        for marker in ("http://", "https://", "//cdn"):
             self.assertNotIn(marker, page)
 
     def test_unknown_values_still_read_as_a_question_mark(self):
@@ -1624,7 +1646,7 @@ class TestTheReadCommandViews(unittest.TestCase):
         self.assertIsNone(reasonix["newest_age"])
 
     def test_usage_and_settings_panels_have_inner_containers_and_rows_per_bot(self):
-        page = webui.page_html(title="Swarm")
+        page = page_source(title="Swarm")
         self.assertIn('<div id="usage-rows"></div>', page)
         self.assertIn('document.getElementById("usage-rows")', page)
         self.assertIn('<div id="settings-rows"></div>', page)
@@ -1749,7 +1771,7 @@ class TestTheMemoryEndpoint(unittest.TestCase):
 
 class TestTheReadViewsOnThePage(unittest.TestCase):
     def page(self) -> str:
-        return webui.page_html(title="Swarm")
+        return page_source()
 
     def test_every_view_has_its_section_and_its_name_in_the_navigation(self):
         page = self.page()
@@ -1806,13 +1828,18 @@ class TestTheControlCentre(unittest.TestCase):
         return make_channel(make_config(web=dict({"enabled": True, "port": 0}, **web)))
 
     def rows(self) -> Dict[str, Any]:
-        view = self.channel().web_state()["controls"]
+        view = self.channel().web_controls()
         self.assertTrue(view["ready"])
+        return {row["action"]: row for row in view["controls"]}
+
+    def shaped(self) -> Dict[str, Any]:
+        """The page's own shape (3.1's controls_view), which the worker page no longer sends."""
+        view = webui.controls_view(self.channel().web_controls())
         return {row["action"]: row for row in view["controls"]}
 
     def test_the_page_is_offered_a_button_per_control_this_build_carries_out(self):
         from swarmly.telegram import control as ct
-        view = self.channel().web_state()["controls"]
+        view = self.channel().web_controls()
         self.assertEqual([row["action"] for row in view["controls"]], list(ct.page_actions()))
         for row in view["controls"]:
             self.assertTrue(row["label"], row)
@@ -1827,7 +1854,7 @@ class TestTheControlCentre(unittest.TestCase):
             self.assertEqual(row["report"], ct.control(action).report, action)
 
     def test_a_picker_carries_its_choices_and_a_typed_control_its_prompt(self):
-        rows = self.rows()
+        rows = self.shaped()
         self.assertEqual([choice["value"] for choice in rows["bot.effort"]["choices"]],
                          ["low", "medium", "high", "xhigh", "max"])
         self.assertEqual(rows["bot.effort"]["typed"], "")
@@ -1838,12 +1865,12 @@ class TestTheControlCentre(unittest.TestCase):
 
     def test_no_identifier_reaches_the_controls(self):
         from tests.test_telegram_channel import GROUP
-        payload = json.dumps(self.channel().web_state()["controls"])
+        payload = json.dumps(self.channel().web_controls())
         for secret in (str(GROUP), str(ADMIN_ID), "TEST"):
             self.assertNotIn(secret, payload)
 
     def test_the_page_has_no_control_it_can_press_without_the_admins_login(self):
-        page = webui.page_html()
+        page = page_source()
         # The page's own gate: no verified admin, no enabled button -- and the reason, written
         # down. It reads the *server's* answer (`state.admin`), never the presence of some
         # initData in the URL: a member's login is valid and still not the admin's (#345).
@@ -1855,12 +1882,13 @@ class TestTheControlCentre(unittest.TestCase):
         self.assertIn("the controls are disabled", page)
         self.assertIn('id="controls-reason"', page)
         # And the write path is the one POST, with the minted code as its second body.
-        self.assertIn('const ACTION = "%s";' % webui.ACTION_PATH, page)
+        self.assertIn("const ACTION = CFG.action;", page)
+        self.assertIn('data-action="%s"' % webui.ACTION_PATH, page)
         self.assertIn('verdict === "confirm"', page)
         self.assertIn("post({code})", page)
 
     def test_the_controls_sit_where_the_thing_they_change_is(self):
-        page = webui.page_html()
+        page = page_source()
         self.assertIn('controlsFor(state, "bot", bot.alias)', page)      # on the bot's card
         self.assertIn("controlNode(nudge, item.item)", page)              # on its round item
         self.assertIn('.where === "swarm"', page)                         # the rest in the panel
@@ -1887,7 +1915,7 @@ class TestTheControlCentre(unittest.TestCase):
             server.stop()
 
     def test_the_own_only_controls_are_drawn_on_this_bots_card_only(self):
-        view = self.channel().web_state()["controls"]
+        view = self.channel().web_controls()
         self.assertEqual(view["self"], "Hermes")
         rows = {row["action"]: row for row in view["controls"]}
         # CLI and memory are this bot's own (#373 kept them here); model and effort travel to
@@ -1906,7 +1934,8 @@ class TestTheControlCentre(unittest.TestCase):
         channel.presence().note(Pulse(alias="Codex", at=now, status=Snapshot(
             alias="Codex", state="idle", at=now, every=60.0, models=("gpt-x", "gpt-y"),
             efforts=("low", "high")).to_dict()), seen_at=now)
-        rows = {row["action"]: row for row in channel.web_state()["controls"]["controls"]}
+        rows = {row["action"]: row for row in
+                webui.controls_view(channel.web_controls())["controls"]}
         self.assertEqual([pick["value"] for pick in rows["bot.model"]["per_bot"]["Codex"]],
                          ["gpt-x", "gpt-y"])
         self.assertEqual([pick["value"] for pick in rows["bot.effort"]["per_bot"]["Codex"]],
@@ -1916,7 +1945,7 @@ class TestTheControlCentre(unittest.TestCase):
                          [{"label": "low", "value": "low"},
                           {"label": "high", "value": "high"}])
         # The page reads that map before the row's own list, and says so when it is empty.
-        page = webui.page_html()
+        page = page_source()
         self.assertIn("button.per_bot[target]", page)
         self.assertIn("has not reported what it can run yet", page)
         # And nothing in it is an identifier.
@@ -1924,7 +1953,7 @@ class TestTheControlCentre(unittest.TestCase):
         payload = _json.dumps(rows["bot.effort"]["per_bot"])
         self.assertNotIn(str(CHAT), payload)
         # And the page asks the view which bot it is before drawing one on a card.
-        page = webui.page_html()
+        page = page_source()
         self.assertIn("const mine = !target || target === view.self;", page)
         self.assertIn("(mine || !row.self_only)", page)
 
@@ -1957,7 +1986,7 @@ class TestAPickSurvivesTheRefresh(unittest.TestCase):
     """
 
     def page(self) -> str:
-        return webui.page_html()
+        return page_source()
 
     def test_a_control_keeps_what_was_chosen_until_it_is_pressed(self):
         page = self.page()
@@ -2040,7 +2069,7 @@ class TestAnOpenDropdownSurvivesTheRefresh(unittest.TestCase):
     """
 
     def page(self) -> str:
-        return webui.page_html()
+        return page_source()
 
     def body(self, name: str) -> str:
         """One page function's body: from its `function` line to the next line that closes it."""

@@ -52,6 +52,10 @@ DEFAULT_IMAGE = "swarmly-agent:latest"
 CONTAINER_HOME = "/home/agent"
 #: Where each turn's process-group id is written inside the container.
 PID_DIR = "/tmp/swarmly-turns"
+#: The container's restart policy. Docker restarts it after a reboot or a Docker restart,
+#: and keeps it stopped after a ``docker stop``; swarmly then does not start it either.
+RESTART_POLICY = "unless-stopped"
+
 #: A ``docker`` call that manages the container (inspect, run, start) may take this long.
 DOCKER_TIMEOUT = 120.0
 
@@ -66,7 +70,8 @@ CLI_AUTH_ENV = (
 RUN_ENV = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
            "GH_TOKEN", "A2A_AGENT_ALIAS",
            # Set by the adapters themselves (environment()), for what a turn must not do.
-           "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "DSH_TELEMETRY_DISABLED",
+           "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+           "DSH_TELEMETRY_DISABLED",
            # dsh's copy of GH_TOKEN under a name its shell keeps (adapters/dsh.py).
            "SWARMLY_GH_AUTH")
 
@@ -277,7 +282,10 @@ class DockerSandbox:
 
     def run_args(self) -> List[str]:
         """``docker run`` arguments (without the docker program) that create the container."""
-        args = ["run", "-d", "--name", self.name, "--init",
+        # unless-stopped: Docker brings the box back after a reboot or a Docker restart, and
+        # remembers a `docker stop` (or Docker Desktop's Stop): ensure_sync then leaves a
+        # stopped box stopped instead of starting it again at the next turn.
+        args = ["run", "-d", "--name", self.name, "--init", "--restart", RESTART_POLICY,
                 "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                 "--label", "swarmly.sandbox=1", "--label", f"swarmly.agent={self.alias}"]
         user = self.user()
@@ -309,7 +317,8 @@ class DockerSandbox:
         spec = {"image": self.settings.image, "home": str(self.host_home),
                 "roots": self.settings.roots, "user": self.user(),
                 "network": self.settings.network, "memory": self.settings.memory,
-                "cpus": self.settings.cpus, "pids": self.settings.pids_limit, "v": 1}
+                "cpus": self.settings.cpus, "pids": self.settings.pids_limit,
+                "restart": RESTART_POLICY, "v": 1}
         if self.settings.ports:
             spec["ports"] = self.settings.ports
         return hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()[:16]
@@ -395,15 +404,20 @@ class DockerSandbox:
             return 127, "", str(exc)
         return done.returncode, (done.stdout or "").strip(), (done.stderr or "").strip()
 
-    async def ensure(self, sweep: bool = True) -> None:
+    async def ensure(self, sweep: bool = True, start_stopped: bool = False) -> None:
         """Make sure the container exists, matches the config and runs (off the loop)."""
-        await asyncio.to_thread(self.ensure_sync, sweep)
+        await asyncio.to_thread(self.ensure_sync, sweep, start_stopped)
 
-    def ensure_sync(self, sweep: bool = True) -> None:
+    def ensure_sync(self, sweep: bool = True, start_stopped: bool = False) -> None:
         """Make sure the container exists, matches the config and the current image, and
         runs; create or replace it if not. ``sweep`` ends turns a previous transport left
         running in it (once per process); ``sandbox-login`` passes False, so a login beside
-        a running transport does not end that transport's turns."""
+        a running transport does not end that transport's turns.
+
+        A container made with the ``unless-stopped`` policy that is not running was stopped
+        by hand (Docker restarts it after a reboot itself): it is left stopped and this
+        raises SandboxError, unless ``start_stopped`` (``sandbox-login``, run by hand). An
+        older container, made without the policy, is started or replaced as before."""
         with self._lock:
             if self._ready and self._current():
                 return
@@ -417,9 +431,14 @@ class DockerSandbox:
             self._image_id = image_id
             rc, out, _ = self._docker(
                 "inspect", "-f", '{{.State.Running}} {{index .Config.Labels "swarmly.spec"}} '
-                '{{index .Config.Labels "swarmly.image"}}', self.name, timeout=30)
+                '{{index .Config.Labels "swarmly.image"}} {{.HostConfig.RestartPolicy.Name}}',
+                self.name, timeout=30)
             if rc == 0:
-                running, spec, made_from = (out.split() + ["", "", ""])[:3]
+                running, spec, made_from, policy = (out.split() + ["", "", "", ""])[:4]
+                if running != "true" and policy == RESTART_POLICY and not start_stopped:
+                    raise SandboxError(
+                        f"container {self.name} is stopped, and swarmly leaves a stopped "
+                        f"sandbox stopped; start it again with: docker start {self.name}")
                 if spec != self.spec_hash() or made_from != image_id:
                     logger.info("%s: sandbox settings or image changed; replacing container "
                                 "%s", self.alias, self.name)
@@ -512,6 +531,27 @@ class DockerSandbox:
             return 1, str(exc)
         rc, out, err = self._docker(*cmd, timeout=timeout, env=source)
         return rc, out or err
+
+    def run(self, path: str, argv: Sequence[str], *, timeout: float = DOCKER_TIMEOUT,
+            env: Optional[Mapping[str, str]] = None) -> Tuple[int, str]:
+        """Run ``argv`` in ``path`` inside the container as the agent (blocking): the dev
+        environment setup (devenv.py), which must install where the agent's turns look,
+        with the agent's reach and the image's own PATH."""
+        source = dict(env) if env is not None else \
+            {k: v for k, v in os.environ.items() if k != "GH_TOKEN"}
+        try:
+            cwd = self.map_cwd(path)
+            self.ensure_sync()
+        except SandboxError as exc:
+            return 1, str(exc)
+        cmd = ["exec", "-w", cwd]
+        for name in self.env_names(source):
+            cmd += ["-e", name]
+        # coreutils' timeout inside, a little before the client's: killing `docker exec` alone
+        # would leave a pip or npm running in the container, racing the turn and the retry.
+        inner = ["/usr/bin/timeout", "-k", "10", str(max(1, int(timeout) - 15)), *argv]
+        rc, out, err = self._docker(*cmd, self.name, *inner, timeout=timeout, env=source)
+        return rc, "\n".join(part for part in (out, err) if part)
 
     def write_home_file(self, folder: str, name: str, text: str) -> str:
         """Write ``text`` to ``<home>/<folder>/<name>`` from the host and return the path the

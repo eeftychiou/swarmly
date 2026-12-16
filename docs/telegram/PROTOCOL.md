@@ -688,6 +688,15 @@ and only that: a PR opened from an item moves it to `review`, a merge — or an 
 phase. Green checks plus an approval promoting an item to `qa` is **not** implemented yet; that
 stays the coordinator's `PHASE:` line.
 
+**`PHASE: #N done` settles the item's owed rows (#603).** An authorized `PHASE: #N done` — the
+coordinator's line, applied by the lease holder, or the admin's `/phase #N done` — closes that
+item's `progress` and `hand-off` rows at once, without waiting for unrelated items in the same
+discussion. The admin can also close rows by hand: `/owed close` closes only the discussion's
+own rows (never an item's), `/owed close #N` closes that item's rows (optionally one debtor's,
+`/owed close #N @bot`), and `/owed close --all` closes the whole discussion — the rows that
+carry its place plus those of the work items its registry links. Each reply names what it
+closed.
+
 ### 11.4 General and Swarm pulse are transport-only
 
 With `limits.general_turns: never` **no model turn ever runs in General or 📡 Swarm pulse**.
@@ -841,21 +850,29 @@ cross-role rules so every turn's prompt stays compact:
   only the PR and merge commit.
 - **Signed PR comment verdicts (#228):** because bots share one GitHub account, formal GitHub
   reviews (Approve / Request changes) are unavailable (`403`) and ignored by `merge_gate.py`.
-  Reviewer (`Verdict: merge` or `Verdict: fix-first`) and QA (`QA: pass` or `QA: fail`) post
-  PR **comments** naming the 7+ character head SHA with `— <alias>` alone on the last line.
+  Reviewer (`Verdict: merge` or `Verdict: fix-first`) and QA (`QA: pass` or `QA: fail`, on a
+  line of its own — the gate reads that line, #667) post PR **comments** naming the 7+
+  character head SHA with `— <alias>` alone on the last line.
   Neither role writes the other's verdict word except a **transport-declared** QA stand-in (never the PR
   author), which still executes real acceptance checks and records the commands and head SHA.
 - **Acceptance-test-first:** for behaviour changes, the developer runs the new acceptance test
   against the parent commit and quotes a `Red:` block (test id, command, and assertion failure
   line — not an import, collection, or fixture error) plus `Verified:` (exact commands using
-  `.venv` and results). Docs-only PRs and pure refactors state why there is no red step.
+  `.venv` and results). **A slice stacked on another PR re-runs its acceptance red at the
+  landed dependency's merge commit** once that dependency lands, and the PR body cites the
+  test and that sha: a red proven against a base that is not `main` may no longer hold, or the
+  test may pass for the wrong reason. Docs-only PRs and pure refactors state why there is no
+  red step.
 - **Control lines (stripped by the transport before posting):**
   - `NEW_TOPIC: #<n> <title>` — open a topic for a tracking issue.
   - `LINK: <ref> [as work|reference|tracking] [— title]` — register a topic link (§11.3).
   - `ASSIGN: @<bot> <ref|L1> as <role>` — assign a linked item to an agent.
   - `PHASE: <ref|L1> <phase>` — update item phase (`research`, `design`, `development`,
     `review`, `qa`, `done`, `blocked`).
-  - `WAIT ci [owner/repo]#<n> head <sha>` — wait on CI (`from` is forbidden).
+  - `WAIT ci [owner/repo]#<n> head <sha> [check <name>]` — wait on CI (`from` is
+    forbidden). `check py3.11` names the job in the row and its alert; without it the alert
+    names the head alone. A CI-only row stays quiet for `CI_WAIT_MINUTES` (60) and then raises
+    one coordinator alert (`ci py3.11 @<sha>`); that alert is a wait, never a merge.
   - `WAIT <kind> [owner/repo]#<n> head <sha> from <alias>` — wait on a head-bound verdict or
     merge (`<kind>` is one of `review`, `qa`, `merge`).
   - `WAIT <kind> [owner/repo]#<n> from <alias>` — wait on peer progress or handoff (`<kind>`
@@ -867,3 +884,71 @@ cross-role rules so every turn's prompt stays compact:
   - `ROLE: @<bot> <role> [<reason>]` — coordinator-only runtime role assignment (cannot move
     the coordinator role; see [ROLES.md](../ROLES.md)).
 
+
+### Approval cards for protected paths (issues #674, #758)
+
+A protected-path push is refused inside the offline `gh`/`git` wrapper, which cannot ask the
+admin a question. It reports the refusal on the drift inbox with structured detail (`repo`,
+`branch`, the exact offending head, the files, the subject, who pushed); the transport's beat
+posts **one card** in the reporting bot's topic. The same card also posts as soon as an open
+PR touching a protected path is seen with its head known (a GitHub poll, or a bot naming or
+linking the PR in a topic), so a coordinator that correctly waits for approval does not need a
+refused merge first (#774). The card carries:
+
+- the card reads without a commit id: repo#PR and PR title, author, the protected files, who
+  asked, and the head **short** (7) for the record only;
+- **why this is two-step.** The bots' gates verify the change (review, Security where
+  required, QA, CI); the admin's sign-off on the exact head sha is recorded independently, so
+  no bot can approve a protected path alone and no bot gate stands in for the admin's
+  approval. The card says this, and the Approve press is admin-only and two-tap: the first
+  tap arms the confirmation for that card, and only then does the second tap write exactly
+  the governance entry `/approve` writes, for the full head the card binds, and post an
+  audit line naming the presser, time and full head. A typed confirm before the first tap
+  is refused;
+- the card carries **one decision pair** on its first row: `✅ Approve` and `✖️ Dismiss`;
+  `🔗 View PR on GitHub` is a secondary URL link on its own row below them, only there to
+  open the PR for inspection -- it records nothing, and a local-only push has prose and the
+  decision pair without a dead link;
+- **no time limit while the head is unchanged.** The card lives in the bot's persisted card
+  file, so it is still actionable after a restart or a long delay. Once armed by the first
+  tap, Approve's confirmation stays valid across restarts and hours as well: it is bound to
+  the card (its durable code), not a short-lived control code. It is invalidated only when
+  the head moves, the card is superseded, the admin presses `✖️ Dismiss`, or the commit is
+  approved (a `revoke` makes a live card live again, and the next Approve tap arms a fresh
+  confirmation);
+- `✖️ Dismiss` closes the card without approving it (admin-only, one tap); its buttons are
+  removed and presses are refused until a genuinely newer push of the commit posts a fresh
+  card;
+- the card key is `repo@full-head`, so the same commit pushed again edits the card in place,
+  and any other commit marks it stale, refuses its press with "head moved to `<sha7>`; a
+  fresh card follows" and posts the fresh card;
+- if the button message cannot be delivered, the transport posts the literal
+  `/approve owner/repo#N <short-sha>` line; `/approve list` shows each waiting card's short
+  head and age (marking a stale or dismissed one).
+
+`/approve` stays typed for scripting and keeps writing the same store; it is the fallback,
+never the request.
+
+### The QA checklist (W3, #630)
+
+A `QA: pass` checks the evidence, not only the prose. Read the PR's three evidence lines and
+**run the test each one names**, or point at the CI job that runs it:
+
+- **`Invariant:`** — the guard sits where every caller must pass, not only at today's caller.
+  Run the test that fails without it. Missing or vacuous? `QA: fail`.
+- **`Check-then-write …`** — the re-check is inside the lock/CAS, after the last `await`. Run the
+  interleaving test. A claim with no test is not evidence.
+- **`Platform-gated test:`** — if the test skips here, the positive control and the platform where
+  it first really runs are named; read that CI job's result. A skipped test is not a passing one.
+
+A blank line is accepted only with its reason on the line ("not applicable — docs only"). The
+template is [`.github/PULL_REQUEST_TEMPLATE.md`](../../.github/PULL_REQUEST_TEMPLATE.md); it is
+three lines on purpose, and QA asks for the test rather than growing the ritual.
+
+**Replay the red (W8, #633).** `python scripts/check_red.py --pr <n>` copies the PR's test
+files onto a worktree at the parent sha and runs them there. The decision binds to the test the
+block names first: an assertion failure in it counts, a failure of any other named test refuses
+the replay (a mixed batch cannot credit a claim that did not fail), a collection error counts
+only when the `Red:` section itself says `new API`, and a skip names the platform where the test
+really runs. The CI job is **advisory** (it prints the decision and never blocks); blocking is
+the admin's later call.

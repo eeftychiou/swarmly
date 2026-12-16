@@ -22,13 +22,14 @@ guard.py``) and stay fast.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 #: Branches only the coordinator updates directly (others push a branch and open a PR).
 PROTECTED = ("main", "master")
@@ -120,7 +121,7 @@ def refusal(role: str, tool: str, args: Sequence[str],
         return ("the researcher does not open pull requests; post the findings on the issue "
                 "and hand the build to a developer")
     if tool == "git" and words[:1] == ["push"]:
-        if role in ("reviewer", "researcher"):
+        if role in ("reviewer", "researcher", "security-reviewer"):
             return (f"the {role} does not push; leave the change to the author or a "
                     "developer")
         if _push_targets_protected(args[1:], current_branch):
@@ -155,13 +156,20 @@ def _merge_pr(args: Sequence[str]) -> str:
     return ""
 
 
-def attribution(alias: str, term: int, sha: str) -> str:
+def attribution(alias: str, term: int, sha: str, single_verifier: str = "") -> str:
     """The one comment a merge leaves behind: who merged, at which lease term, at which
-    commit (#228). A term or SHA the transport could not read is left out, never guessed."""
+    commit (#228). A term or SHA the transport could not read is left out, never guessed.
+
+    *single_verifier* is the bot that gave both the review and the QA when fewer than three
+    eligible bots were up (#647): the merge line says so, so the admin can see the PR had only
+    one checker.
+    """
     who = alias.strip() or "an unnamed bot"
     lease = f" (lease term {int(term)})" if int(term) > 0 else ""
     at = f" at {sha.strip()}" if sha.strip() else ""
-    return f"Merged by {who}{lease}{at}"
+    one = (f" — single verifier ({single_verifier.strip()}: review + QA)"
+           if single_verifier.strip() else "")
+    return f"Merged by {who}{lease}{at}{one}"
 
 
 def merge_sha(real: str, pr: str, run: "Runner",
@@ -178,7 +186,8 @@ def merge_sha(real: str, pr: str, run: "Runner",
 
 
 def comment_merge(real: str, args: Sequence[str], env: Mapping[str, str],
-                  run: "Runner", *, global_options: Sequence[str] = ()) -> Optional[str]:
+                  run: "Runner", *, global_options: Sequence[str] = (),
+                  single_verifier: str = "") -> Optional[str]:
     """Post the attribution comment after a merge this guard ran, or None when there is
     nobody to attribute it to (an unguarded run) or no PR to comment on.
 
@@ -202,13 +211,88 @@ def comment_merge(real: str, args: Sequence[str], env: Mapping[str, str],
         term = int(str(env.get(TERM_ENV) or "0").strip() or 0)
     except ValueError:
         term = 0
-    body = attribution(alias, term, merge_sha(real, pr, run, global_options))
+    body = attribution(alias, term, merge_sha(real, pr, run, global_options),
+                       single_verifier=single_verifier)
     code, out = run([real, *global_options, "pr", "comment", pr, "--body", body])
     if code != 0:
         print(f"swarmly guard: merged, but the attribution comment on #{pr} failed: "
               f"{out.strip()[:200]}", file=sys.stderr)
         return None
     return body
+
+
+#: The flags a ``gh pr comment`` takes a value for, so the PR itself is found (#647).
+_COMMENT_VALUE_OPTIONS = ("-b", "--body", "-F", "--body-file", "-R", "--repo")
+
+
+def _comment_pr(args: Sequence[str]) -> str:
+    """The PR a ``gh pr comment`` names: its first argument that is not a flag or value."""
+    rest = list(args)[2:]                       # drop ``pr comment``
+    idx = 0
+    while idx < len(rest):
+        word = rest[idx]
+        if word.startswith("-"):
+            idx += 2 if word in _COMMENT_VALUE_OPTIONS else 1
+            continue
+        return word
+    return ""
+
+
+def _repo_entry(args: Sequence[str]) -> Sequence[str]:
+    """The ``--repo`` a command names, in the form a following gh call accepts."""
+    for idx, word in enumerate(args):
+        if word in ("-R", "--repo") and idx + 1 < len(args):
+            return ["--repo", args[idx + 1]]
+        if word.startswith("--repo="):
+            return [word]
+    return []
+
+
+def _comment_body(args: Sequence[str]) -> str:
+    """The body a ``gh pr comment`` writes, read from ``-b/--body`` or ``-F/--body-file``."""
+    words = list(args)
+    for idx, word in enumerate(words):
+        if word in ("-b", "--body") and idx + 1 < len(words):
+            return words[idx + 1]
+        if word.startswith("--body="):
+            return word.split("=", 1)[1]
+        if word in ("-F", "--body-file") and idx + 1 < len(words):
+            try:
+                return Path(words[idx + 1]).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return ""
+    return ""
+
+
+def _freeze_eligibility(real: str, args: Sequence[str], body: str, gate: Any) -> bool:
+    """Post the frozen eligible set on the PR at its first verdict (#647).
+
+    The record rides the PR itself, not this bot's state folder: the reviewer and the merger
+    are different bots, and a per-bot ledger is invisible to the other one (#681 review).
+    """
+    pr = _comment_pr(split_gh(args)[1])
+    if not pr:
+        return False
+    repo = _repo_entry(args)
+    code, out = _gh_run([real, *repo, "pr", "view", pr, "--json", "headRefOid,comments"])
+    if code != 0:
+        return False
+    try:
+        view = json.loads(out)
+    except ValueError:
+        return False
+    if not isinstance(view, dict):
+        return False
+    head = str(view.get("headRefOid") or "")
+    named = gate.head_in_body(body, head)
+    if not named or gate.eligibility_from_view(view, named, authors=gate._authors(view)):
+        return False                            # not this head, or already frozen: first wins
+    bots = gate.load_eligibility(dict(os.environ))
+    if not bots:
+        return False
+    record = gate.eligibility_record(named, bots)
+    code, _out = _gh_run([real, *repo, "pr", "comment", pr, "--body", record])
+    return code == 0
 
 
 def _gh_run(argv: Sequence[str]) -> "tuple[int, str]":
@@ -229,7 +313,7 @@ def push_refusal(role: str, refs: Sequence[str]) -> Optional[str]:
     targets = [line.split()[2] for line in refs if len(line.split()) >= 4]
     if not targets:
         return None
-    if role in ("reviewer", "researcher"):
+    if role in ("reviewer", "researcher", "security-reviewer"):
         return f"the {role} does not push; leave the change to the author or a developer"
     for ref in targets:
         if ref.removeprefix("refs/heads/") in PROTECTED:
@@ -268,17 +352,26 @@ def _pre_push(args: Sequence[str]) -> int:
         # The rulebook's push rules (admin, 24 Oct): no secrets, no force over another
         # agent's branch, and a coordinator pushes merges only.
         sys.path.insert(0, str(Path(__file__).resolve().parent))
+        report: Dict[str, Any] = {}
         try:
+            from governance import load_approvals, parse_protected_paths_env
             from push_checks import check as push_check, default_git
+            approvals = load_approvals(os.environ.get("SWARMLY_APPROVALS_FILE"))
+            protected = parse_protected_paths_env(os.environ.get("SWARMLY_PROTECTED_PATHS"))
             found = push_check(lines, os.environ.get("SWARMLY_ROLE", ""),
                                os.environ.get("GIT_AUTHOR_NAME", ""),
-                               default_git(os.environ.get("SWARMLY_REAL_GIT") or "git"))
+                               default_git(os.environ.get("SWARMLY_REAL_GIT") or "git"),
+                               approvals=approvals, protected_paths=protected,
+                               data=report)
         except Exception:                              # noqa: BLE001 - a partial install
             found = None                               # must not block every push
             print("swarmly guard: the push checks could not run", file=sys.stderr)
         if found:
             kind, why = found
-            _drift(os.environ.get("SWARMLY_DRIFT_FILE", ""), kind, why)
+            _drift(os.environ.get("SWARMLY_DRIFT_FILE", ""), kind, why,
+                   data=_report_data(
+                       kind, report, args[1] if len(args) > 1 else "",
+                       os.environ.get("SWARMLY_REAL_GIT") or "git"))
     if why:
         print(f"swarmly guard: refused the push: {why}.", file=sys.stderr)
         return REFUSED
@@ -290,14 +383,54 @@ def _pre_push(args: Sequence[str]) -> int:
                           text=True).returncode
 
 
-def _drift(ledger: str, kind: str, evidence: str) -> None:
+def _repo_slug(url: str) -> str:
+    """``owner/name`` from a GitHub remote, or "" -- the card's PR identity needs a repo."""
+    found = re.search(r"github\.com[:/]+([^/]+/[^/\s]+?)(?:\.git)?/?$", str(url or ""))
+    return found.group(1) if found else ""
+
+
+def _report_data(kind: str, report: Mapping[str, Any], url: str,
+                 git: str) -> Dict[str, Any]:
+    """The structured detail a report carries: a protected push or merge (#674), else {}.
+
+    ``push_checks`` fills branch, head and files; this adds what only the wrapper knows: the
+    repository the remote names, the commit subject, and the bot whose push was refused. The
+    transport needs all of it to write a card in prose and bind the exact commit.
+    """
+    if kind not in ("protected_path_unapproved", "merge_gate_refused") or not report:
+        return {}
+    data = dict(report)
+    repo = _repo_slug(url)
+    if repo:
+        data.setdefault("repo", repo)
+    head = str(data.get("head") or "")
+    if head:
+        subject = _git_line(git, "log", "-1", "--format=%s", head)
+        if subject:
+            data.setdefault("subject", subject)
+    asked = os.environ.get(ALIAS_ENV, "").strip()
+    if asked:
+        data.setdefault("asked_by", asked)
+    return data
+
+
+def _git_line(git: str, *args: str) -> str:
+    try:
+        done = subprocess.run([git, *args], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return done.stdout.strip()[:200]
+
+
+def _drift(ledger: str, kind: str, evidence: str,
+           data: Optional[Dict[str, Any]] = None) -> None:
     """One violation into the transport's drift ledger (drift.py), from this process."""
     if not ledger:
         return
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     try:
         from drift import append_inbox
-        append_inbox(ledger, kind, evidence)
+        append_inbox(ledger, kind, evidence, data=data)
     except Exception:                                  # noqa: BLE001 - never block on it
         pass
 
@@ -318,6 +451,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     git = os.environ.get("SWARMLY_REAL_GIT") or "git"
     branch = _current_branch(git, split_git(args)[0]) if tool == "git" else None
     why = refusal(os.environ.get("SWARMLY_ROLE", ""), tool, args, branch)
+    merge_gate: Any = None
+    outcome: Dict[str, Any] = {}
     if not why and tool == "gh":
         # The merge gate (admin, 24 Oct): review merge + QA pass + green CI on the head.
         sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -327,16 +462,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             merge_gate = None                          # must not break every gh call
             print("swarmly guard: the merge gate could not load", file=sys.stderr)
         if merge_gate is not None:
-            why = merge_gate.check(real, args, dict(os.environ))
+            report: Dict[str, Any] = {}
+            why = merge_gate.check(real, args, dict(os.environ), report=report,
+                                   outcome=outcome)
             ledger = os.environ.get("SWARMLY_DRIFT_FILE", "")
             if why:
-                _drift(ledger, "merge_gate_refused", f"gh {' '.join(args)}: {why}")
+                _drift(ledger, "merge_gate_refused", f"gh {' '.join(args)}: {why}",
+                       data=_report_data(
+                           "merge_gate_refused", report, "",
+                           os.environ.get("SWARMLY_REAL_GIT") or "git"))
             elif merge_gate.bypassed(args, os.environ):
                 _drift(ledger, "merge_gate_bypassed", f"gh {' '.join(args)}")
     if why:
         print(f"swarmly guard: refused `{tool} {' '.join(args)}`: {why}.", file=sys.stderr)
         return REFUSED
     code = subprocess.call([real, *args])
+    if code == 0 and tool == "gh" and merge_gate is not None:
+        sub = [word.lower() for word in _words(split_gh(args)[1])]
+        if sub[:2] == ["pr", "comment"]:
+            # #647: a verdict comment is the "first review" moment; freeze who was eligible
+            # then, so a peer going offline before the merge cannot change the result.
+            body = _comment_body(split_gh(args)[1])
+            if merge_gate.verdict_comment(body):
+                try:
+                    _freeze_eligibility(real, args, body, merge_gate)
+                except Exception:                  # noqa: BLE001 - the comment already posted
+                    print("swarmly guard: the eligibility record failed; the gate falls "
+                          "back to the live role-holders", file=sys.stderr)
     # `gh -R owner/repo pr merge 5` merges just as `gh pr merge 5` does, so the comment goes
     # by the subcommand found after the global options -- and repeats that prefix on its own
     # calls, or the SHA and the comment would name this checkout's repository instead (#232).
@@ -345,7 +497,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         # A merge this guard ran leaves one comment saying who merged it, at which term and
         # commit (#228). After the merge, and never in place of its exit code.
         try:
-            comment_merge(real, tail, os.environ, _gh_run, global_options=prefix)
+            comment_merge(real, tail, os.environ, _gh_run, global_options=prefix,
+                          single_verifier=(str(outcome.get("who") or "")
+                                           if outcome.get("single_verifier") else ""))
         except Exception:                          # noqa: BLE001 - the merge stands
             print("swarmly guard: the attribution comment failed", file=sys.stderr)
     return code
@@ -428,7 +582,9 @@ def _gh_wrapper_cmd(run: str, alias: str, term: int) -> str:
 
 
 def prepare(folder: Path, role: str, env: Dict[str, str], *, alias: str = "",
-            term: int = 0, drift: str = "") -> Dict[str, str]:
+            term: int = 0, drift: str = "", approvals: str = "", eligible: str = "",
+            protected_paths: Optional[Sequence[str]] = None,
+            security_paths: Optional[Sequence[str]] = None) -> Dict[str, str]:
     """Write the gh wrapper and the git hooks into ``folder`` and return ``env`` with them in
     force, or ``env`` unchanged when they cannot be written.
 
@@ -472,6 +628,30 @@ def prepare(folder: Path, role: str, env: Dict[str, str], *, alias: str = "",
     out["SWARMLY_ROLE"] = role
     if drift:
         out["SWARMLY_DRIFT_FILE"] = drift
+    if approvals:
+        out["SWARMLY_APPROVALS_FILE"] = approvals
+    elif "SWARMLY_APPROVALS_FILE" not in out:
+        safe_alias = re.sub(r"[^a-z0-9_.-]+", "_", str(alias or "").lower()).strip("._")
+        out["SWARMLY_APPROVALS_FILE"] = str(
+            (folder.parent / f"approvals-{safe_alias}.json")
+            if safe_alias
+            else (folder / "approvals.json")
+        )
+    if eligible:
+        out["SWARMLY_MERGE_ELIGIBLE_FILE"] = eligible
+    if "SWARMLY_QUARANTINE_FILE" not in out:
+        # #560: the transport writes the active quarantine set beside the approvals file; the
+        # offline merge gate reads it through this env, exactly as it reads approvals.
+        safe_alias = re.sub(r"[^a-z0-9_.-]+", "_", str(alias or "").lower()).strip("._")
+        out["SWARMLY_QUARANTINE_FILE"] = str(
+            (folder.parent / f"quarantine-gate-{safe_alias}.json")
+            if safe_alias
+            else (folder / "quarantine-gate.json")
+        )
+    if protected_paths is not None:
+        out["SWARMLY_PROTECTED_PATHS"] = json.dumps(list(protected_paths))
+    if security_paths is not None:
+        out["SWARMLY_SECURITY_REVIEW_PATHS"] = json.dumps(list(security_paths))
     # #228: who the guard speaks for, so a merge it runs can say so on the PR. Written even
     # when empty: an empty alias is what keeps an unguarded merge from being attributed.
     # #232: and written into the wrapper too (`_gh_wrapper`), because this half is only the

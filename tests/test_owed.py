@@ -377,14 +377,22 @@ class TestClosingOnFacts(unittest.TestCase):
         # The hand-off and the admin question are not answered by a merge.
         self.assertEqual([row.kind for row in rows if row.is_open], ["admin", "handoff"])
 
-    def test_a_new_head_answers_the_old_head_s_verdicts_and_nothing_else(self):
-        rows = ow.head_rows(item="#170", head="22e68c5",
-                            roles={"review": "Reasonix", "qa": "Antigravity"}, at=1000.0)
+    def test_a_new_head_answers_the_old_head_s_verdicts_and_superseded_ci_and_merge(self):
+        rows = [
+            *ow.head_rows(item="#170", head="22e68c5",
+                          roles={"review": "Reasonix", "qa": "Antigravity"}, at=1000.0),
+            ow.Row(kind="merge", item="#170", head="22e68c5", debtor="Claudebot",
+                   owes="a merge of #170", at=1000.0) if False else
+            ow.Row(kind="merge", item="#170", head="22e68c5", debtor="Claudebot",
+                   owes="a merge of #170", created_at=1000.0, updated_at=1000.0),
+        ]
         closed = ow.settle(rows, ow.Fact(kind="head", item="#170", head="9f9f9f9"))
-        self.assertEqual(sorted(row.kind for row in closed), ["verdict", "verdict"])
+        self.assertEqual(sorted(row.kind for row in closed), ["ci", "merge", "verdict", "verdict"])
         self.assertTrue(all(row.head == "22e68c5" for row in closed))
         ci = next(row for row in rows if row.kind == "ci")
-        self.assertTrue(ci.is_open)          # the old head's CI row is still its own debt
+        merge = next(row for row in rows if row.kind == "merge")
+        self.assertEqual(ci.closed_by, "superseded by 9f9f9f9")
+        self.assertEqual(merge.closed_by, "superseded by 9f9f9f9")
 
     def test_a_verdict_closes_only_its_own_debtor_and_head(self):
         rows = ow.head_rows(item="#170", head="22e68c5",

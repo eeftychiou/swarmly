@@ -434,6 +434,105 @@ class TestBusPollOnce(unittest.TestCase):
             self.assertIn("fr-1", outcome.delivered)
             self.assertIn("fr-2", outcome.delivered)
 
+    def test_a_bus_resume_cannot_lift_a_honeytoken_stop(self):
+        """#564: a bus STATUS RESUME to=<bot> must not release a security stop."""
+        with TemporaryDirectory() as tmp:
+            msgs = [bus_message("ht-res", "codex", "hermes",
+                                "[A2A v1.1] STATUS to=hermes intent=RESUME id=ht-res")]
+            channel, cfg, root, _ = self._make(messages=msgs, bus_root=tmp)
+            channel._frozen = True
+            channel._freeze_ref = "honeytoken"
+            outcome = asyncio.run(bus_poll_once(channel))
+            self.assertTrue(channel._frozen)
+            self.assertEqual(channel._freeze_ref, "honeytoken")
+            self.assertIn("ht-res", outcome.machine_events)
+
+    def test_a_bus_freeze_cannot_weaken_a_honeytoken_ref(self):
+        """#564: a FREEZE ref=pause must not replace the security ref a resume could lift."""
+        with TemporaryDirectory() as tmp:
+            msgs = [bus_message("ht-fr", "codex", "hermes",
+                                "[A2A v1.1] STATUS to=hermes intent=FREEZE ref=pause id=ht-fr")]
+            channel, cfg, root, _ = self._make(messages=msgs, bus_root=tmp)
+            channel._frozen = True
+            channel._freeze_ref = "honeytoken"
+            asyncio.run(bus_poll_once(channel))
+            self.assertTrue(channel._frozen)
+            self.assertEqual(channel._freeze_ref, "honeytoken")
+
+    def test_a_bus_resume_still_lifts_a_pause(self):
+        """#564: only security stops changed; a pause still resumes on the bus."""
+        with TemporaryDirectory() as tmp:
+            msgs = [bus_message("p-res", "codex", "hermes",
+                                "[A2A v1.1] STATUS to=hermes intent=RESUME ref=pause id=p-res")]
+            channel, cfg, root, _ = self._make(messages=msgs, bus_root=tmp)
+            channel._frozen = True
+            channel._freeze_ref = "pause"
+            asyncio.run(bus_poll_once(channel))
+            self.assertFalse(channel._frozen)
+            self.assertIsNone(channel._freeze_ref)
+
+    def test_a_bus_resume_delivers_messages_queued_while_paused(self):
+        """#726: a bus STATUS RESUME is a resume door too; it must drain the queue."""
+        with TemporaryDirectory() as tmp:
+            msgs = [bus_message("p-res", "admin", "hermes",
+                                "[A2A v1.1] STATUS to=hermes intent=RESUME ref=pause id=p-res")]
+            sender = FakeSender()
+            channel, cfg, root, _ = self._make(messages=msgs, bus_root=tmp, sender=sender)
+            channel._frozen = True
+            channel._freeze_ref = "pause"
+            channel._paused_queue.add(ChannelEvent(
+                text="@HermesBot queued while paused", chat_id=GROUP, author_id=ADMIN_ID,
+                author_username="alice", author_is_bot=False, message_id=77,
+                real_ingress=True))
+
+            async def scenario():
+                await bus_poll_once(channel)
+                drain = getattr(channel, "_paused_drain_task", None)
+                if drain is not None:
+                    await drain
+
+            asyncio.run(scenario())
+            self.assertFalse(channel._frozen)
+            self.assertEqual(len(channel._paused_queue), 0)
+            self.assertTrue(any("queued while paused" in sent["text"] for sent in sender.sent),
+                            sender.sent)
+
+    def test_a_bus_resume_does_not_wait_for_queued_turns(self):
+        """#731: the poller only schedules the drain; queued turns must not hold up polling."""
+        with TemporaryDirectory() as tmp:
+            msgs = [bus_message("p-res", "admin", "hermes",
+                                "[A2A v1.1] STATUS to=hermes intent=RESUME ref=pause id=p-res")]
+            channel, cfg, root, _ = self._make(messages=msgs, bus_root=tmp)
+            channel._frozen = True
+            channel._freeze_ref = "pause"
+            channel._paused_queue.add(ChannelEvent(
+                text="@HermesBot held turn", chat_id=GROUP, author_id=ADMIN_ID,
+                author_username="alice", author_is_bot=False, message_id=77,
+                real_ingress=True))
+            release = asyncio.Event()
+            started = []
+
+            async def blocked_handle(queued):
+                started.append(queued.message_id)
+                await release.wait()
+
+            channel.handle_event = blocked_handle
+
+            async def scenario():
+                await asyncio.wait_for(bus_poll_once(channel), timeout=1.0)
+                for _ in range(20):
+                    if started:
+                        break
+                    await asyncio.sleep(0)
+                release.set()
+                drain = getattr(channel, "_paused_drain_task", None)
+                if drain is not None:
+                    await drain
+
+            asyncio.run(scenario())
+            self.assertFalse(channel._frozen)
+            self.assertEqual(started, [77])
+
     def test_freeze_defers_actionable_but_not_admin(self):
         """Frozen agent keeps FREEZE/RESUME flowing; defers actionable body messages."""
         with TemporaryDirectory() as tmp:
@@ -980,6 +1079,19 @@ class TestBusPollOnce(unittest.TestCase):
             outcome = asyncio.run(bus_poll_once(channel))
             self.assertNotIn("a1", outcome.delivered)
             self.assertIn("a1", outcome.deferred)
+
+    def test_a_persisted_honeytoken_freeze_survives_a_bus_resume(self):
+        """#564 review S1: the one-shot CLI restores the ref before the poll sees a RESUME."""
+        with TemporaryDirectory() as tmp:
+            msgs = [bus_message("ht-res", "codex", "hermes",
+                                "[A2A v1.1] STATUS to=hermes intent=RESUME id=ht-res")]
+            channel, cfg, root, _ = self._make(messages=msgs, bus_root=tmp)
+            freeze_file = Path(tmp) / "freeze.json"
+            freeze_file.write_text(json.dumps({"frozen": True, "ref": "honeytoken"}))
+            channel._freeze_state_path = lambda: freeze_file
+            asyncio.run(bus_poll_once(channel))
+            self.assertTrue(channel._frozen)
+            self.assertEqual(channel._freeze_ref, "honeytoken")
 
     def test_lock_ttl_derives_from_adapter_timeout(self):
         """Review B6: the lock TTL must outlive a legitimate (slow) injection."""
@@ -1615,3 +1727,103 @@ class HeartbeatTransportBlockTests(unittest.TestCase):
 
                 self._write_beat(tmp, {"at": now, "alias": "Hermes"})   # legacy
                 self.assertEqual(_heartbeat_check(cfg, args), 0)
+
+
+@patch("swarmly.telegram.poll._needs_baseline", new=lambda *_args: False)
+class TestBusQuarantineDrop(unittest.TestCase):
+    """1.3b: a quarantined bot's bus traffic is dropped before any side effect (#560)."""
+
+    def _make(self, *, messages, bus_root):
+        cfg = make_config(bus={"poll_minutes": 10, "repo": bus_root})
+        return AgentChannel(
+            cfg,
+            adapter=EchoAdapter("Hermes"),
+            sender=FakeSender(),
+            gitbus_pull=lambda _root: None,
+            gitbus_read=lambda _root: [(m, True, "ok") for m in messages],
+        )
+
+    def test_a_quarantined_bots_message_is_not_run(self):
+        with TemporaryDirectory() as tmp:
+            channel = self._make(
+                messages=[bus_message("q1", "codex", "hermes", "please do this")],
+                bus_root=tmp)
+            channel._local_quarantine["codex"] = {"seen_by": "Hermes", "message_id": 1}
+            outcome = asyncio.run(bus_poll_once(channel))
+            self.assertEqual(outcome.delivered, [])
+            self.assertEqual(outcome.adapter_replies, [])
+            self.assertIn("q1", outcome.machine_events)
+
+    def test_a_quarantined_bots_assign_is_not_acted_on(self):
+        with TemporaryDirectory() as tmp:
+            channel = self._make(
+                messages=[bus_message("qa", "codex", "hermes",
+                                      "ASSIGN: @Hermes #560 please take this")],
+                bus_root=tmp)
+            channel._local_quarantine["codex"] = {"seen_by": "Hermes", "message_id": 1}
+            outcome = asyncio.run(bus_poll_once(channel))
+            self.assertEqual(outcome.delivered, [])
+            self.assertEqual(outcome.adapter_replies, [])
+            self.assertIn("qa", outcome.machine_events)
+
+    def test_a_deferred_message_from_a_now_quarantined_bot_is_dropped(self):
+        with TemporaryDirectory() as tmp:
+            channel = self._make(messages=[], bus_root=tmp)
+            channel._local_quarantine["codex"] = {"seen_by": "Hermes", "message_id": 1}
+            deferred_path = Path(tmp) / ".agents" / "state" / "deferred-hermes.json"
+            deferred_path.parent.mkdir(parents=True, exist_ok=True)
+            deferred_path.write_text(json.dumps({"deferred": [
+                {"id": "gone-2", "text": "quarantined since", "sender": "codex",
+                 "accepted": True}]}), encoding="utf-8")
+            outcome = asyncio.run(bus_poll_once(channel))
+            self.assertNotIn("gone-2", outcome.delivered)
+            self.assertIn("gone-2", outcome.machine_events)
+            self.assertFalse(deferred_path.exists())
+
+    def test_a_quarantined_bots_freeze_and_resume_do_nothing(self):
+        with TemporaryDirectory() as tmp:
+            msgs = [bus_message("qfr", "codex", "hermes",
+                                "[A2A v1.1] STATUS to=hermes intent=FREEZE id=qfr")]
+            channel = self._make(messages=msgs, bus_root=tmp)
+            channel._local_quarantine["codex"] = {"seen_by": "Hermes", "message_id": 1}
+            outcome = asyncio.run(bus_poll_once(channel))
+            self.assertFalse(channel._frozen)
+            self.assertIn("qfr", outcome.machine_events)
+
+    def test_a_clean_peers_freeze_still_applies(self):
+        with TemporaryDirectory() as tmp:
+            msgs = [bus_message("cfr", "codex", "hermes",
+                                "[A2A v1.1] STATUS to=hermes intent=FREEZE id=cfr")]
+            channel = self._make(messages=msgs, bus_root=tmp)
+            asyncio.run(bus_poll_once(channel))
+            self.assertTrue(channel._frozen)
+
+
+class TestSwarmLaneQuarantineDrop(unittest.TestCase):
+    """1.3b: a2a/2 lane mail from a quarantined bot never reaches the adapter (#572)."""
+
+    def test_a_lane_envelope_from_a_quarantined_bot_is_dropped(self):
+        from types import SimpleNamespace as NS
+        from swarmly.telegram.poll import _swarm_lane_step
+        with TemporaryDirectory() as tmp:
+            cfg = make_config(bus={"poll_minutes": 10, "repo": tmp,
+                                   "swarm": str(Path(tmp) / "swarm.json")})
+            channel = AgentChannel(cfg, adapter=EchoAdapter("Hermes"), sender=FakeSender())
+            channel._local_quarantine["codex"] = {"seen_by": "Hermes", "message_id": 1}
+            envelope = NS(id="env1", lane="main", seq=1, sender="codex", intent="TASK",
+                          task_id=None, to_dict=lambda: {}, digest=lambda: "d1")
+            batch = NS(deliver=[envelope], quarantined=[], bad={}, next_info={})
+            cursor = NS(catch_up_pending=False, failures={}, unpaged=[], delivered={},
+                        held={}, digests={}, save=lambda: True, path=Path(tmp) / "c.json")
+            outcome = PollOutcome()
+            async def verify(*args, **kwargs):
+                return True
+            with patch("swarmly.swarm.inbox.read_lanes", return_value=batch), \
+                    patch("swarmly.swarm.inbox.LaneCursor.load", return_value=cursor), \
+                    patch("swarmly.swarm.inbox.render_prompt", return_value="brief"):
+                asyncio.run(_swarm_lane_step(
+                    channel, cfg, Path(tmp), outcome, frozen=False, verify=verify))
+            self.assertEqual(outcome.lane_delivered, [])
+            self.assertEqual(outcome.lane_quarantined,
+                             [{"id": "env1", "lane": "main",
+                               "errors": ["sender is quarantined"]}])

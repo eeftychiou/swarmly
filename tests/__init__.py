@@ -4,7 +4,10 @@ Swarmly Test Suite.
 
 import os
 
-from . import gitenv
+from . import deps, gitenv
+
+# Fail at collection with a clear message if aiogram 3.33+ drifted in (unhashable FailFast, #743).
+deps.check_aiogram()
 
 # The CLIs write a rotating debug log; keep test runs from filling ~/.a2a/logs.
 # Tests that check the log file set their own A2A_LOG_DIR.
@@ -38,3 +41,8 @@ os.environ["SWARMLY_STATE_ROOT"] = _state_dir = tempfile.mkdtemp(prefix="swarmly
 # Both folders are this process's own; leave nothing behind in the temp directory.
 for _throwaway in (_redaction_dir, _state_dir):
     atexit.register(shutil.rmtree, _throwaway, True)
+
+# A test channel must never set up a dev environment (devenv.py) in the checkout or temp
+# folder it runs in: that would pip-install into the suite's own .venv. Tests of devenv
+# build their manager directly, or clear this.
+os.environ.setdefault("SWARMLY_DEVENV", "off")

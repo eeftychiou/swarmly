@@ -18,8 +18,9 @@ a LAN with no route out, and nothing in it can call home.
 
 **One write, and only while this bot holds the lease.** The server answers ``GET``/``HEAD``
 for the page and its state, and one ``POST`` -- ``/api/action``, the control centre's write
-path (#342) -- which is refused unless it carries a verified admin Mini App ``initData``, the
-loopback included. Everything else is a ``404`` or a ``405``. It binds ``127.0.0.1``, so
+path (#342) -- which is refused unless it carries a verified admin Mini App ``initData``, or,
+when the desk wires its own ``authorize`` hook, that desk's loopback token (§9). Everything
+else is a ``404`` or a ``405``. It binds ``127.0.0.1``, so
 nothing off the host can reach it; slice 2 (a Telegram Mini App over HTTPS) is where an
 address becomes a decision, and that decision is the admin's.
 
@@ -39,10 +40,12 @@ import hmac
 import inspect
 import json
 import logging
+import re
 import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import parse_qsl, urlsplit
 
@@ -50,6 +53,7 @@ from swarmly.state import keys as K
 from swarmly.telegram import topic_filter
 from swarmly.state.records import Profile, RecordError, Topic, as_dict
 from swarmly.telegram.drift import RESET_AT as DRIFT_RESET_AT
+from swarmly.telegram.projects import project_members
 from swarmly.telegram.snapshot import (BUSY, DOWN, FROZEN, IDLE, PAUSED, STUCK, Snapshot)
 
 #: One word per state, and the colour class the page paints it with (#241's vocabulary).
@@ -60,6 +64,9 @@ BADGES: Dict[str, str] = {
 
 #: The paths the server knows. Anything else is a 404, and no other method is allowed.
 PAGE_PATH = "/"
+#: The page's own two files (#576). Same origin only: the page loads nothing from elsewhere.
+STYLE_PATH = "/style.css"
+SCRIPT_PATH = "/app.js"
 STATE_PATH = "/state.json"
 
 #: The one path that *writes* (#342): ``POST`` with ``{action, target?, value?, code?}``, sent
@@ -577,6 +584,102 @@ def _since(stamp: Any, moment: float) -> Optional[float]:
     return None if at is None else max(0.0, moment - at)
 
 
+#: A topic whose last activity is older than this is collapsed by default on the page --
+#: never hidden (#593 slice 1). Thirty days, as the proposal draws it.
+STALE_TOPIC_DAYS = 30.0
+STALE_TOPIC_SECONDS = STALE_TOPIC_DAYS * 86400.0
+
+
+def _ref_tokens(value: Any) -> set:
+    """The strings an owed row's ``item`` can match for one link: the ref, title, id and the
+    trailing number of a URL or ``#N``. Empty for nothing usable."""
+    text = str(value or "").strip().lstrip("#").casefold()
+    if not text:
+        return set()
+    found = {text}
+    tail = re.search(r"(\d+)$", text)
+    if tail:
+        found.add(tail.group(1))
+    return found
+
+
+def _link_tokens(raw_link: Any) -> set:
+    data = as_dict(raw_link)
+    found: set = set()
+    for field in ("ref", "name", "title", "id"):
+        found |= _ref_tokens(data.get(field))
+    return found
+
+
+def _owed_for_links(raw_links: Sequence[Any], owed: Sequence[Any]) -> int:
+    """How many open owed rows name a work item linked in this topic (#596).
+
+    The owed table records an ``item`` (``#592``); a link may carry that as its ref, title or
+    id, or as the last segment of a GitHub URL. That is the only shared token, so it is what
+    the page expands a stale topic on. A row with no such token stays in the debt table; it
+    does not make every topic active.
+    """
+    if not owed:
+        return 0
+    tokens: set = set()
+    for raw in raw_links:
+        tokens |= _link_tokens(raw)
+    if not tokens:
+        return 0
+    count = 0
+    for row in owed:
+        item = row.get("item") if isinstance(row, Mapping) else getattr(row, "item", None)
+        if _ref_tokens(item) & tokens:
+            count += 1
+    return count
+
+
+def _project_for(chat_id: Any, thread_id: Any, projects: Optional[Sequence[Mapping[str, Any]]],
+                 home_chat_id: Optional[int]) -> Optional[str]:
+    """The project key a topic belongs to, or ``None`` for Other / unassigned.
+
+    Bindings are ``(chat_id|None, thread_id)``; ``None`` means the home group. The project
+    sequence is already in display order, so a topic bound twice lands once, under the first.
+    """
+    if not projects or thread_id is None:
+        return None
+    try:
+        thread = int(thread_id)
+    except (TypeError, ValueError):
+        return None
+    chat = None if chat_id is None else int(chat_id)
+    for project in projects:
+        for pair in project.get("topics") or ():
+            try:
+                bound_chat, bound_thread = pair
+                if int(bound_thread) != thread:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            if bound_chat is None:
+                if home_chat_id is None or chat == int(home_chat_id):
+                    return str(project.get("key") or "") or None
+            else:
+                try:
+                    if chat == int(bound_chat):
+                        return str(project.get("key") or "") or None
+                except (TypeError, ValueError):
+                    continue
+    return None
+
+
+def _public_project(project: Mapping[str, Any]) -> Dict[str, Any]:
+    """A project row as the wire may carry it: no binding ids, no checkout path."""
+    return {
+        "key": str(project.get("key") or ""),
+        "repo": str(project.get("repo") or ""),
+        "state": str(project.get("state") or ""),
+        "enabled": bool(project.get("enabled", True)),
+        # 4.4: members are page data (aliases + roles only; never a chat id or a path).
+        "members": project_members(project),
+    }
+
+
 def link_cards(links: Sequence[Any] = (), *, now: float,
                stall_seconds: float = STALL_SECONDS) -> List[Dict[str, Any]]:
     """One topic's links, read by name: the ref, its status, its phase, who is on it.
@@ -697,7 +800,10 @@ def topic_cards(*, now: float, topics: Sequence[Any] = (),
                 profiles: Optional[Mapping[str, Mapping[str, Any]]] = None,
                 drift: Optional[Mapping[Any, Mapping[str, Any]]] = None,
                 stall_seconds: float = STALL_SECONDS,
-                filters: Optional[Any] = None) -> List[Dict[str, Any]]:
+                filters: Optional[Any] = None,
+                projects: Optional[Sequence[Mapping[str, Any]]] = None,
+                home_chat_id: Optional[int] = None,
+                owed: Sequence[Any] = ()) -> List[Dict[str, Any]]:
     """One card per topic the filters keep, most recently active first (#332, #438).
 
     The default view is the admin's: open topics that still have something to do. A closed
@@ -714,16 +820,37 @@ def topic_cards(*, now: float, topics: Sequence[Any] = (),
     for raw in topics:
         data = as_dict(raw)
         status = str(data.get("status") or "open").strip().lower()
-        if status not in chosen.topic_states:
-            continue                                    # closed topics carry no live work
+        archived = bool(data.get("archived")) or status == "archived"
+        if archived and not chosen.show_closed:
+            continue
+        if not (archived and chosen.show_closed and not chosen.states):
+            if status not in chosen.topic_states:
+                continue                                # closed topics carry no live work
         thread = data.get("topic_id")
         links = link_cards(data.get("links") or (), now=moment, stall_seconds=stall_seconds)
         bindings = binding_cards(data.get("agents") or {}, thread=thread, sessions=sessions,
                                  profiles=profiles, drift=drift, now=moment)
+        age = _since(data.get("last_activity"), moment)
+        age_days = None if age is None else age / 86400.0
+        stale = bool(age is not None and age > STALE_TOPIC_SECONDS)
+        owing = _owed_for_links(data.get("links") or (), owed)
+        open_assigned = any(
+            link.get("role") == "work" and link.get("status") == "open"
+            and bool(link.get("assignees")) for link in links)
+        active_work = bool(owing or open_assigned)
         cards.append({
             "topic": str(data.get("title") or "").strip() or None,
             "status": status,
-            "updated": _since(data.get("last_activity"), moment),
+            "archived": archived,
+            "updated": age,
+            # #596: the grouping and the stale-topic rule, in one place. A stale topic with
+            # owed or open assigned work stays expanded; an unknown age is visible and open.
+            "project": _project_for(data.get("chat_id"), thread, projects, home_chat_id),
+            "age_days": (round(age_days, 1) if age_days is not None else None),
+            "stale": stale,
+            "active_work": active_work,
+            "owed": owing,
+            "collapsed": bool(stale and not active_work),
             "stalled": any(link.get("stalled") for link in links),
             "links": links,
             "bindings": bindings,
@@ -737,7 +864,10 @@ def topic_cards(*, now: float, topics: Sequence[Any] = (),
 def registry_panel(*, now: float, store: Any = None,
                    drift: Optional[Mapping[Any, Mapping[str, Any]]] = None,
                    stall_seconds: float = STALL_SECONDS,
-                   filters: Optional[Any] = None) -> Dict[str, Any]:
+                   filters: Optional[Any] = None,
+                   projects: Optional[Sequence[Mapping[str, Any]]] = None,
+                   home_chat_id: Optional[int] = None,
+                   owed: Sequence[Any] = ()) -> Dict[str, Any]:
     """The Topics panel from the store's registry -- the same records ``/topics`` reads.
 
     A store that is not started, or not yet ``ready``, is reported as such: an empty panel
@@ -774,20 +904,50 @@ def registry_panel(*, now: float, store: Any = None,
                 logger.warning("web dashboard: %s is unreadable; no limits from it", key)
     chosen = topic_filter.DEFAULT if filters is None else filters
     cards = topic_cards(now=now, topics=topics, sessions=sessions, profiles=profiles,
-                        drift=drift, stall_seconds=stall_seconds, filters=chosen)
-    return {"ready": True,
-            "topics": cards,
-            # What the filters did, so the panel can say "3 hidden" rather than look empty
-            # (#438). Counted the way `/topics` counts it: a record the *filters* left out,
-            # not every closed record the view never asked for (#438 review).
-            "hidden": sum(
-                1 for raw in topics
-                if str(as_dict(raw).get("status") or "open").strip().lower()
-                in chosen.topic_states
-                and not chosen.topic_ok(
-                    str(as_dict(raw).get("status") or "open").strip().lower(),
-                    list(as_dict(raw).get("links") or ()))),
-            "filters": filters_view(chosen)}
+                        drift=drift, stall_seconds=stall_seconds, filters=chosen,
+                        projects=projects, home_chat_id=home_chat_id, owed=owed)
+
+    def _topic_hidden(raw: Any) -> bool:
+        data = as_dict(raw)
+        status = str(data.get("status") or "open").strip().lower()
+        archived = bool(data.get("archived")) or status == "archived"
+        if archived and not chosen.show_closed:
+            return False
+        if not (archived and chosen.show_closed and not chosen.states):
+            if status not in chosen.topic_states:
+                return False
+        links = list(data.get("links") or ())
+        return not (chosen.topic_ok(status, links, archived=archived) and chosen.search_ok(data))
+
+    panel: Dict[str, Any] = {"ready": True,
+                             "topics": cards,
+                             # What the filters did, so the panel can say "3 hidden" rather
+                             # than look empty (#438). Counted the way `/topics` counts it: a
+                             # record the *filters* left out, not every closed/archived record
+                             # the view never asked for (#438 review, #597).
+                             "hidden": sum(1 for raw in topics if _topic_hidden(raw)),
+                             "filters": filters_view(chosen)}
+    if projects is not None:
+        # #596: projects first, their topics inside; anything unmatched lands in Other /
+        # unassigned once. A project with no visible topic keeps its section (and its count
+        # says zero) -- an empty section is information, an absent project is not.
+        groups: List[Dict[str, Any]] = []
+        by_key: Dict[str, Dict[str, Any]] = {}
+        for project in projects:
+            group = _public_project(project)
+            group.update({"topics": [], "count": 0, "stale": 0})
+            groups.append(group)
+            by_key[group["key"]] = group
+        unassigned: List[Dict[str, Any]] = []
+        for card in cards:
+            group = by_key.get(str(card.get("project") or ""))
+            (group["topics"] if group is not None else unassigned).append(card)
+        for group in groups:
+            group["count"] = len(group["topics"])
+            group["stale"] = sum(1 for card in group["topics"] if card.get("stale"))
+        panel["projects"] = groups
+        panel["unassigned"] = unassigned
+    return panel
 
 
 def filters_view(filters: Any = None) -> Dict[str, Any]:
@@ -829,7 +989,9 @@ def watch_state(*, now: float, snapshots: Sequence[Snapshot] = (),
                 owed: Sequence[Any] = (), registry: Optional[Mapping[str, Any]] = None,
                 peers: Sequence[Any] = (), drift: Optional[Mapping[str, Any]] = None,
                 store: Optional[Mapping[str, Any]] = None,
-                controls: Optional[Mapping[str, Any]] = None
+                controls: Optional[Mapping[str, Any]] = None,
+                desk: Optional[Mapping[str, Any]] = None,
+                projects: Optional[Sequence[Mapping[str, Any]]] = None
                 ) -> Dict[str, Any]:
     """The JSON the page polls: the same records the pinned card is built from, in full.
 
@@ -870,12 +1032,26 @@ def watch_state(*, now: float, snapshots: Sequence[Snapshot] = (),
                       "topics": list(registry.get("topics") or ()),
                       # #438: what the filters left out, and which ones the page drew with.
                       "hidden": int(registry.get("hidden") or 0),
-                      "filters": dict(registry.get("filters") or filters_view())}),
+                      "filters": dict(registry.get("filters") or filters_view()),
+                      # #596: projects first, when the caller collected them. A worker or the
+                      # desk always passes the list (empty is a real "no projects"), so the
+                      # page can draw Other / unassigned; a caller that did not collect them
+                      # gets no key and the page keeps the flat list.
+                      **({"projects": list(registry.get("projects") or ()),
+                          "unassigned": list(registry.get("unassigned") or ())}
+                         if "projects" in registry else {})}),
+        # #596: the effective project records, without their binding ids (the page groups by
+        # the registry's own groups; this is the API's read-only project list).
+        "projects": (None if projects is None
+                     else [_public_project(project) for project in projects]),
         # The read commands' own views (#344). Each is ``None`` when the caller did not collect
         # it -- a view nobody read is not an empty one.
         "roster": roster_view(cards=cards, peers=peers or (), coordinator=holder),
         "drift": (None if drift is None else _enrich_drift(dict(drift), snapshots=snapshots, cards=cards, now=moment)),
         "store": (None if store is None else dict(store)),
+        # The desk's health (#581): ``None`` when this bot does not know of a desk. The page
+        # draws its "Desk is down: read-only view from …" banner from ``up``/``served_by``.
+        "desk": (None if desk is None else dict(desk)),
         # The controls the page may press (#345). ``None`` when the caller did not collect
         # them, exactly like the views above: a page nobody wired must not draw buttons.
         "controls": controls_view(controls),
@@ -886,6 +1062,26 @@ def watch_state(*, now: float, snapshots: Sequence[Snapshot] = (),
                                    topics=(None if registry is None
                                            else (registry.get("topics") or ())))),
     }
+
+
+def desk_state(*, now: float, snapshots: Sequence[Snapshot] = (),
+               usage: Optional[Mapping[str, Mapping[str, Any]]] = None,
+               roles: Optional[Mapping[str, str]] = None, lease: Optional[Any] = None,
+               owed: Sequence[Any] = (), registry: Optional[Mapping[str, Any]] = None,
+               store: Optional[Mapping[str, Any]] = None,
+               controls: Optional[Mapping[str, Any]] = None,
+               projects: Optional[Sequence[Mapping[str, Any]]] = None) -> Dict[str, Any]:
+    """The desk's page JSON (2.4): the same board, with no round or drift.
+
+    Every input comes from the desk's read-only view (2.3): the peers' pulse snapshots, the
+    store's lease/owed/registry. Since 3.1 the desk may carry the admin's presses as its own
+    CONTROL notes (``controls`` from :mod:`swarmly.telegram.desk.actions`); a desk that wires
+    none keeps ``POST`` a 405 exactly as before.
+    """
+    return watch_state(now=now, snapshots=snapshots, usage=usage, roles=roles,
+                       coordinator=str(getattr(lease, "holder", "") or ""),
+                       lease=lease, owed=owed, registry=registry, store=store,
+                       controls=controls, projects=projects)
 
 
 def _round_items(round_state: Optional[Any]) -> List[Dict[str, Any]]:
@@ -981,7 +1177,8 @@ def verify_init_data(raw: str, *, bot_token: str, admin_id: Any = 0,
 
 
 def page_html(*, title: str = "Swarm", every: float = 3.0) -> str:
-    """The whole page: styles, markup and script inline, nothing fetched from anywhere else."""
+    """The markup: it links the stylesheet and script served beside it (#576), and pulls
+    nothing from another origin."""
     return (_PAGE
             .replace("__TITLE__", _escape(title))
             .replace("__EVERY_MS__", str(int(max(1.0, float(every)) * 1000)))
@@ -995,1297 +1192,12 @@ def _escape(text: str) -> str:
             .replace('"', "&quot;"))
 
 
-_PAGE = """<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
-<title>__TITLE__</title>
-<style>
-/* The design system (#343). Every colour is a token here, and the dark block defines every
-   one of those names again, so no part of the page is left unstyled in either scheme. Spacing
-   and type are tokens too, but they never change with the scheme. Contrast is WCAG AA or
-   better against the surface each token is used on. */
-:root {
-  --bg: #f4f6f9; --card: #ffffff; --ink: #10151c; --dim: #4b5563; --line: #d7dde6;
-  --accent: #1f5fd1; --ok: #14683f; --warn: #7a4f00; --bad: #b3261e; --frozen: #4c3aa8;
-  --shadow: 0 1px 2px rgba(16, 21, 28, .07);
-  --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px; --space-5: 24px;
-  --radius: 12px; --pill: 999px; --wrap: 1180px;
-  --font: 15px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  --font-small: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  --font-tiny: 12px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  --font-title: 600 19px/1.2 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  --font-head: 600 13px/1.3 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-}
-/* Two palettes, and three ways to be in one of them: the phone's own preference, what the
-   Mini App's chat says (the data-theme attribute), and the chat's own colours (#347 review).
-   An attribute is a *whole* palette, not a hint: an explicit one wins over the system's, so
-   no token is ever left over from the other scheme. */
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #0d1117; --card: #161b22; --ink: #eef2f7; --dim: #a7b2c0; --line: #29313c;
-    --accent: #8fbaff; --ok: #5ad597; --warn: #f0b429; --bad: #ff9a94; --frozen: #b8a9ff;
-    --shadow: 0 1px 2px rgba(0, 0, 0, .5);
-  }
-}
-:root[data-theme="dark"] {
-  --bg: #0d1117; --card: #161b22; --ink: #eef2f7; --dim: #a7b2c0; --line: #29313c;
-  --accent: #8fbaff; --ok: #5ad597; --warn: #f0b429; --bad: #ff9a94; --frozen: #b8a9ff;
-  --shadow: 0 1px 2px rgba(0, 0, 0, .5);
-}
-:root[data-theme="light"] {
-  --bg: #f4f6f9; --card: #ffffff; --ink: #10151c; --dim: #4b5563; --line: #d7dde6;
-  --accent: #1f5fd1; --ok: #14683f; --warn: #7a4f00; --bad: #b3261e; --frozen: #4c3aa8;
-  --shadow: 0 1px 2px rgba(16, 21, 28, .07);
-}
-* { box-sizing: border-box; }
-html { -webkit-text-size-adjust: 100%; }
-body { margin: 0; padding: var(--space-3); background: var(--bg); color: var(--ink);
-  font: var(--font); overflow-wrap: anywhere; }
-.wrap { max-width: var(--wrap); margin: 0 auto; }
-
-/* The header: the round, who coordinates, the lease, how the bots stand, what it costs. */
-header.top { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
-  box-shadow: var(--shadow); padding: var(--space-3); margin-bottom: var(--space-3); }
-.title { display: flex; align-items: baseline; gap: var(--space-2); flex-wrap: wrap; }
-h1 { font: var(--font-title); margin: 0; }
-.sub { color: var(--dim); font: var(--font-small); }
-nav.tabs { display: flex; flex-wrap: wrap; gap: var(--space-1); margin-top: var(--space-3); }
-nav.tabs a { text-decoration: none; color: var(--ink); border: 1px solid var(--line);
-  border-radius: var(--pill); padding: 3px 10px; font: var(--font-small); }
-nav.tabs a:hover, nav.tabs a:focus-visible { border-color: var(--accent); color: var(--accent); }
-.health { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-2);
-  margin-top: var(--space-3); }
-.pill { font: var(--font-small); color: var(--dim); border: 1px solid var(--line);
-  border-radius: var(--pill); padding: 2px 9px; }
-.pill b { color: var(--ink); font-weight: 600; }
-.pill.bad { color: var(--bad); border-color: currentColor; }
-
-main { display: grid; gap: var(--space-3); }
-section.panel { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
-  box-shadow: var(--shadow); padding: var(--space-3); scroll-margin-top: var(--space-3); }
-h2 { font: var(--font-head); text-transform: uppercase; letter-spacing: .05em; color: var(--dim);
-  margin: 0 0 var(--space-2); }
-.note { font: var(--font-small); color: var(--dim); margin: 0; }
-/* The Topics panel's filters (#438): chips that toggle, and one "reset" that clears them.
-   A selected chip is the accent, so a filtered view is never mistaken for the whole registry. */
-.filters { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 10px; }
-.chip { font: var(--font-small); color: var(--dim); background: transparent; cursor: pointer;
-  border: 1px solid var(--line); border-radius: var(--pill); padding: 2px 10px; }
-.chip.on { color: var(--accent); border-color: var(--accent); font-weight: 600; }
-.card { border: 1px solid var(--line); border-radius: var(--radius); padding: var(--space-2)
-  var(--space-3); margin-bottom: var(--space-2); }
-.card:last-child { margin-bottom: 0; }
-.card .top { display: flex; align-items: baseline; gap: var(--space-2); flex-wrap: wrap; }
-.alias { font-weight: 600; }
-.badge { font: var(--font-tiny); font-weight: 600; padding: 1px 8px; border-radius: var(--pill);
-  border: 1px solid currentColor; }
-.badge.working { color: var(--accent); } .badge.idle { color: var(--ok); }
-.badge.paused { color: var(--dim); } .badge.frozen { color: var(--frozen); }
-.badge.stuck, .badge.due { color: var(--warn); } .badge.down { color: var(--bad); }
-.card .doing { margin-top: var(--space-1); font: var(--font); }
-.card .meta, .line, .binding { margin-top: var(--space-1); color: var(--dim);
-  font: var(--font-small); display: flex; flex-wrap: wrap; gap: 2px var(--space-2); }
-.line { margin-top: 0; padding: var(--space-1) 0; border-top: 1px solid var(--line); }
-.line:first-of-type { border-top: 0; }
-.ref { font-weight: 600; color: var(--ink); }
-table { width: 100%; border-collapse: collapse; font: var(--font-small); }
-th, td { text-align: right; padding: 5px 4px; border-top: 1px solid var(--line); }
-th:first-child, td:first-child { text-align: left; }
-thead th { border-top: 0; color: var(--dim); font: var(--font-tiny); text-transform: uppercase;
-  letter-spacing: .04em; }
-tfoot td { font-weight: 600; color: var(--ink); }
-pre.memory { margin: var(--space-1) 0; padding: var(--space-2); background: var(--bg);
-  border: 1px solid var(--line); border-radius: var(--radius); font: var(--font-small);
-  white-space: pre-wrap; overflow-wrap: anywhere; }
-footer { color: var(--dim); font: var(--font-tiny); text-align: center;
-  padding: var(--space-4) 0 var(--space-2); }
-
-/* The control centre (#345): one control per admin command, where the thing it changes is.
-   The buttons are the page's only write path, so their disabled state is drawn, not implied. */
-.controls { display: flex; flex-wrap: wrap; gap: var(--space-1); margin-top: var(--space-2); }
-.control { display: inline-flex; align-items: center; gap: var(--space-1); flex-wrap: wrap; }
-.controls button, .controls select, .controls input { font: var(--font-small);
-  color: var(--ink); background: var(--card); border: 1px solid var(--line);
-  border-radius: var(--pill); padding: 3px 10px; max-width: 15rem; }
-.controls button { cursor: pointer; }
-.controls button:hover:enabled, .controls button:focus-visible:enabled {
-  border-color: var(--accent); color: var(--accent); }
-.controls button.danger:enabled { color: var(--bad); border-color: currentColor; }
-.controls button:disabled, .controls select:disabled, .controls input:disabled {
-  opacity: .55; cursor: not-allowed; }
-/* Without the admin's verified login nothing is pressable: the whole row is drawn disabled,
-   and the panel says why, rather than a button that looks live and answers 403. */
-body[data-admin="0"] .controls button, body[data-admin="0"] .controls select,
-body[data-admin="0"] .controls input { opacity: .55; cursor: not-allowed; }
-/* The second tap: exactly what will happen, and the two answers to it. */
-.veil { position: fixed; inset: 0; background: rgba(16, 21, 28, .45); display: flex;
-  align-items: center; justify-content: center; padding: var(--space-3); z-index: 20; }
-.veil[hidden] { display: none; }
-.sheet { background: var(--card); color: var(--ink); border: 1px solid var(--line);
-  border-radius: var(--radius); box-shadow: var(--shadow); padding: var(--space-3);
-  max-width: 26rem; }
-.sheet h3 { font: var(--font-head); margin: 0 0 var(--space-2); }
-.sheet p { margin: 0 0 var(--space-3); font: var(--font-small); }
-.sheet .row { display: flex; gap: var(--space-2); justify-content: flex-end; }
-.sheet button { font: var(--font-small); color: var(--ink); background: var(--card);
-  border: 1px solid var(--line); border-radius: var(--pill); padding: 3px 12px;
-  cursor: pointer; }
-.sheet button#veil-go { color: var(--bad); border-color: currentColor; }
-/* What a press answered, until the next press. */
-#toast { position: fixed; left: 50%; bottom: var(--space-4); transform: translateX(-50%);
-  max-width: min(92vw, 32rem); background: var(--card); color: var(--ink);
-  border: 1px solid var(--line); border-left: 4px solid var(--accent);
-  border-radius: var(--radius); box-shadow: var(--shadow);
-  padding: var(--space-2) var(--space-3); font: var(--font-small); z-index: 30; }
-#toast[hidden] { display: none; }
-#toast.ok { border-left-color: var(--ok); }
-#toast.bad { border-left-color: var(--bad); }
-/* #445: the login the poll carries has expired. A banner, not a frozen page: it says what
-   happened and what to do, and the poll stops until the dashboard is reopened. */
-#expired { margin: 0 0 var(--space-3); padding: var(--space-2) var(--space-3);
-  background: var(--card); color: var(--ink); border: 1px solid var(--bad);
-  border-left: 4px solid var(--bad); border-radius: var(--radius);
-  font: var(--font-small); }
-#expired[hidden] { display: none; }
-@media (min-width: 760px) {
-  body { padding: var(--space-5); }
-  /* Two columns from tablet up: the swarm beside everything else. */
-  main { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; }
-  #swarm { grid-row: span 2; }
-  #bots { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    gap: var(--space-2); }
-  #bots .card { margin-bottom: 0; }
-}
-</style>
-</head>
-<body>
-<div class="wrap">
-<header class="top">
-  <div class="title">
-    <h1>Swarm</h1>
-    <span class="sub" id="stamp">loading&hellip;</span>
-  </div>
-  <nav class="tabs" id="tabs">
-    <a href="#swarm">Swarm</a>
-    <a href="#round">Round &amp; owed</a>
-    <a href="#topics">Topics</a>
-    <a href="#usage">Usage</a>
-    <a href="#settings">Settings</a>
-    <a href="#drift">Drift</a>
-    <a href="#state">State</a>
-    <a href="#memory">Memory</a>
-    <a href="#controls">Controls</a>
-  </nav>
-  <div class="health" id="health"></div>
-</header>
-
-<div id="expired" role="alert" hidden></div>
-
-<main>
-  <section class="panel" id="swarm">
-    <h2>Swarm</h2>
-    <div id="bots"></div>
-  </section>
-
-  <section class="panel" id="round">
-    <h2>Round &amp; owed</h2>
-    <div class="health" id="round-strip"></div>
-    <div id="owed-rows"></div>
-  </section>
-
-  <section class="panel" id="topics">
-    <h2>Topics</h2>
-    <div class="filters" id="topic-filters"></div>
-    <div id="topic-cards"></div>
-  </section>
-
-  <section class="panel" id="usage">
-    <h2>Usage</h2>
-    <div id="usage-rows"></div>
-  </section>
-
-  <section class="panel" id="settings">
-    <h2>Settings</h2>
-    <div id="settings-rows"></div>
-  </section>
-
-  <section class="panel" id="drift">
-    <h2>Drift</h2>
-    <div id="drift-table"></div>
-  </section>
-
-  <section class="panel" id="state">
-    <h2>State</h2>
-    <div id="state-rows"></div>
-  </section>
-
-  <section class="panel" id="memory">
-    <h2>Memory</h2>
-    <div id="memory-rows"></div>
-  </section>
-
-  <section class="panel" id="controls">
-    <h2>Controls</h2>
-    <p class="note" id="controls-note">Every press needs the admin's verified Mini App login,
-      and one that stops or changes something asks again before it runs. A press writes the
-      same CONTROL line a Telegram button does, so who pressed what is on the record.</p>
-    <p class="note" id="controls-reason" hidden></p>
-    <div id="controls-rows"></div>
-    <p class="note" id="controls-where"></p>
-  </section>
-</main>
-
-<footer>refreshes every <span id="every"></span>s &middot; the controls need the admin's
-  login</footer>
-</div>
-
-<div class="veil" id="veil" hidden>
-  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="veil-title">
-    <h3 id="veil-title">Confirm</h3>
-    <p id="veil-text"></p>
-    <div class="row">
-      <button type="button" id="veil-cancel">Cancel</button>
-      <button type="button" id="veil-go">Confirm</button>
-    </div>
-  </div>
-</div>
-<div id="toast" role="status" hidden></div>
-<script>
-const STATE = "__STATE_PATH__";
-const MEMORY = "__MEMORY_PATH__";
-const EVERY = __EVERY_MS__;
-const EXPIRED_TEXT = "Session expired: close and reopen the dashboard";
-let TIMER = 0;
-const el = (tag, cls, text) => {
-  const node = document.createElement(tag);
-  if (cls) node.className = cls;
-  if (text !== undefined && text !== null) node.textContent = String(text);
-  return node;
-};
-const num = (value) => (value === null || value === undefined) ? "?" : String(value);
-const compact = (value) => {
-  if (value === null || value === undefined) return "?";
-  if (value >= 1e6) return (value / 1e6).toFixed(1) + "M";
-  if (value >= 1e3) return (value / 1e3).toFixed(1) + "k";
-  return String(Math.round(value));
-};
-const ago = (seconds) => {
-  if (seconds === null || seconds === undefined) return "?";
-  const s = Math.max(0, seconds);
-  if (s < 90) return Math.round(s) + "s";
-  if (s < 5400) return Math.round(s / 60) + "m";
-  if (s < 172800) return (s / 3600).toFixed(1) + "h";
-  return (s / 86400).toFixed(1) + "d";
-};
-const money = (value) => (value === null || value === undefined)
-  ? "?" : "$" + Number(value).toFixed(2);
-
-// One chip: a quiet label and its value in the ink colour.
-function pill(label, value, cls) {
-  const node = el("span", "pill" + (cls ? " " + cls : ""));
-  if (label) node.append(el("span", "", label + " "));
-  node.append(el("b", "", value));
-  return node;
-}
-
-function health(state) {
-  const box = document.getElementById("health");
-  box.replaceChildren();
-  box.append(pill("round", state.round
-    ? (state.round.name || "?") + " " + state.round.done + "/" + state.round.total
-    : "none"));
-  box.append(pill("coordinator", state.coordinator || "none"));
-  box.append(state.lease && state.lease.term
-    ? pill("lease", "term " + state.lease.term +
-        (state.lease.expires_in === null || state.lease.expires_in === undefined
-          ? "" : ", " + ago(state.lease.expires_in) + " left"))
-    : pill("lease", "no term"));
-  const counts = {};
-  (state.bots || []).forEach((bot) => {
-    counts[bot.badge] = (counts[bot.badge] || 0) + 1;
-  });
-  const stand = ["working", "idle", "paused", "frozen", "stuck", "down"]
-    .filter((name) => counts[name]).map((name) => name + " " + counts[name]);
-  box.append(pill("bots", stand.length ? stand.join(" · ") : "none",
-    counts.down ? "bad" : ""));
-  const total = state.total || {};
-  box.append(pill("today", num(total.turns) + " turns · " +
-    compact(total.tokens_in) + "/" + compact(total.tokens_out) + " tok · " +
-    money(total.cost)));
-}
-
-function card(bot, state) {
-  const box = el("article", "card");
-  const top = el("div", "top");
-  top.append(el("span", "alias", bot.alias));
-  top.append(el("span", "badge " + bot.badge, bot.badge));
-  if (bot.role) top.append(el("span", "sub", bot.role));
-  box.append(top);
-  // A busy bot's state is "busy" and its badge "working" (BADGES): the badge is the test.
-  const working = bot.badge === "working" || bot.state === "stuck";
-  if (working) {
-    const cap = bot.turn_timeout === null ? "" : " / " + ago(bot.turn_timeout);
-    // #488: a row per running turn; an older record without the list draws its single one.
-    const turns = (bot.running && bot.running.length) ? bot.running
-      : [{topic: bot.topic, seconds: bot.turn_seconds, silent: null}];
-    turns.forEach((turn) => {
-      const took = turn.seconds === null || turn.seconds === undefined ? "?" : ago(turn.seconds);
-      const quiet = turn.silent ? " · silent " + ago(turn.silent) : "";
-      box.append(el("div", "doing",
-        "working on " + (turn.topic || "?") + " for " + took + cap + quiet));
-    });
-    if (bot.queue) box.append(el("div", "doing", bot.queue + " queued behind them"));
-  } else {
-    box.append(el("div", "doing", bot.badge + " for " + ago(bot.since)));
-  }
-  const meta = el("div", "meta");
-  const model = bot.model ? (bot.model + (bot.effort ? "/" + bot.effort : "")) : "?";
-  meta.append(el("span", "", "runtime " + model));
-  if (bot.max_parallel_turns) meta.append(el("span", "", "parallel " + bot.max_parallel_turns));
-  if (bot.rev) meta.append(el("span", "", "rev " + bot.rev));
-  meta.append(el("span", "", "pulse " + ago(bot.pulse_age) + " ago"));
-  meta.append(el("span", "", "today " + num(bot.turns) + " turns"));
-  meta.append(el("span", "", compact(bot.tokens_in) + "/" + compact(bot.tokens_out) + " tok"));
-  meta.append(el("span", "", money(bot.cost)));
-  // The queue sits right under the turn rows while working (#488), in the meta otherwise.
-  if (bot.queue && !working) meta.append(el("span", "", "queue " + bot.queue));
-  box.append(meta);
-  const own = controlsFor(state, "bot", bot.alias);
-  if (own.children.length) box.append(own);
-  return box;
-}
-
-function topicCard(topic) {
-  const box = el("article", "card");
-  const top = el("div", "top");
-  top.append(el("span", "alias", topic.topic || "?"));
-  // A closed record is only on the page when `state=closed` (or `all`) asked for it, and it
-  // must not draw as open (#438 review): the badge says what the record is.
-  const closed = topic.status === "closed";
-  top.append(el("span", "badge " + (closed ? "paused" : (topic.stalled ? "stuck" : "idle")),
-    closed ? "closed" : (topic.stalled ? "stalled" : "open")));
-  if (topic.updated !== null && topic.updated !== undefined)
-    top.append(el("span", "sub", "active " + ago(topic.updated) + " ago"));
-  box.append(top);
-  (topic.links || []).forEach((link) => {
-    const line = el("div", "line");
-    line.append(el("span", "ref", link.ref || link.name || link.id || "?"));
-    // The title is shown beside a ref, but never twice: a link titled "#342" and reffed
-    // "#342" is one thing, not two.
-    if (link.name && link.name !== link.ref && link.name !== link.id)
-      line.append(el("span", "sub", link.name));
-    if (link.kind) line.append(el("span", "sub", link.kind));
-    // A work item's status is on the card beside its phase: closed work must not read open.
-    if (link.status) line.append(el("span", "badge " + (link.status === "open"
-      ? "idle" : "paused"), link.status));
-    if (link.phase) line.append(el("span", "badge " + (link.stalled ? "stuck" : "idle"),
-      link.phase));
-    if (link.stalled) line.append(el("span", "sub",
-      "no phase change for " + ago(link.phase_age)));
-    const who = (link.assignees || []).filter((a) => a.agent)
-      .map((a) => a.agent + (a.as ? " " + a.as : ""));
-    if (who.length) line.append(el("span", "sub", who.join(", ")));
-    box.append(line);
-  });
-  (topic.bindings || []).forEach((binding) => {
-    const line = el("div", "binding");
-    line.append(el("span", "", binding.agent + (binding.role ? " " + binding.role : "")));
-    line.append(el("span", "", "turns " + num(binding.turns)));
-    if (binding.drift !== null && binding.drift !== undefined)
-      line.append(el("span", "", "drift " + binding.drift));
-    if (binding.rotation_due)
-      line.append(el("span", "badge due", "rotation due: " + binding.rotation_due));
-    box.append(line);
-  });
-  return box;
-}
-
-// What the swarm spent today, a row per bot and a total: the /usage answer, on the page.
-function usage(state) {
-  const box = document.getElementById("usage-rows");
-  box.replaceChildren();
-  const bots = state.bots || [];
-  if (!bots.length) {
-    box.append(el("p", "note", "no bot has reported yet"));
-    return;
-  }
-  const table = el("table", "");
-  const head = el("thead", "");
-  const headRow = el("tr", "");
-  ["Bot", "Turns", "Tokens in", "Tokens out", "Cost"].forEach((name) => {
-    headRow.append(el("th", "", name));
-  });
-  head.append(headRow);
-  table.append(head);
-  const body = el("tbody", "");
-  bots.forEach((bot) => {
-    const row = el("tr", "");
-    row.append(el("td", "", bot.alias));
-    row.append(el("td", "", num(bot.turns)));
-    row.append(el("td", "", compact(bot.tokens_in)));
-    row.append(el("td", "", compact(bot.tokens_out)));
-    row.append(el("td", "", money(bot.cost)));
-    body.append(row);
-  });
-  table.append(body);
-  const total = state.total || {};
-  const foot = el("tfoot", "");
-  const footRow = el("tr", "");
-  footRow.append(el("td", "", "swarm"));
-  footRow.append(el("td", "", num(total.turns)));
-  footRow.append(el("td", "", compact(total.tokens_in)));
-  footRow.append(el("td", "", compact(total.tokens_out)));
-  footRow.append(el("td", "", money(total.cost)));
-  foot.append(footRow);
-  table.append(foot);
-  box.append(table);
-}
-
-function roundBoard(state) {
-  const row = document.getElementById("round-strip");
-  row.replaceChildren();
-  if (state.round) {
-    row.append(pill("round", (state.round.name || "?") + ": " +
-      state.round.done + "/" + state.round.total + " done"));
-    const nudge = control(state, "item.nudge");
-    (state.round.items || []).forEach((item) => {
-      row.append(pill(item.item, (item.state || "?") +
-        (item.owner ? " · " + item.owner : "")));
-      // The nudge belongs under the item it nudges, and the item's own key is its target.
-      if (nudge) row.append(controlNode(nudge, item.item));
-    });
-  } else {
-    row.append(el("span", "note", "no round in flight"));
-  }
-  const rows = document.getElementById("owed-rows");
-  rows.replaceChildren();
-  if (!(state.owed || []).length) {
-    rows.append(el("p", "note", "nothing owed"));
-    return;
-  }
-  state.owed.forEach((debt) => {
-    const line = el("div", "line");
-    line.textContent = (debt.debtor || "?") + " owes " + (debt.owes || "?") +
-      (debt.item ? " on " + debt.item : "") +
-      (debt.waiting_on ? " (waiting: " + debt.waiting_on + ")" : "") +
-      " · open " + ago(debt.open_seconds) +
-      (debt.stalls ? " · stall " + debt.stalls : "");
-    rows.append(line);
-  });
-}
-
-// /model, /reasoning and /role: what each bot runs, and what a topic overrides (slice 3).
-function settings(state) {
-  const box = document.getElementById("settings-rows");
-  box.replaceChildren();
-  const view = state.settings;
-  if (!view || !view.ready) {
-    box.append(el("p", "note", "settings are not being read on this bot"));
-    return;
-  }
-  (view.bots || []).forEach((bot) => {
-    const line = el("div", "line");
-    line.append(el("span", "ref", bot.alias || "?"));
-    if (bot.role) line.append(el("span", "sub", bot.role));
-    line.append(el("span", "sub", "model " + (bot.model || "?")));
-    line.append(el("span", "sub", "effort " + (bot.effort || "?")));
-    box.append(line);
-  });
-  if (view.topics === null || view.topics === undefined)
-    box.append(el("p", "note", "the registry is not read here, so no topic override is known"));
-  (view.topics || []).forEach((row) => {
-    const line = el("div", "line");
-    line.append(el("span", "ref", row.topic || "?"));
-    line.append(el("span", "sub", (row.agent || "?") + (row.role ? " " + row.role : "")));
-    line.append(el("span", "sub", "model " + (row.model || "?")));
-    line.append(el("span", "sub", "effort " + (row.effort || "?")));
-    line.append(el("span", "sub", "in this topic"));
-    box.append(line);
-  });
-  if (!(view.bots || []).length && !(view.topics || []).length)
-    box.append(el("p", "note", "no bot has reported a setting yet"));
-}
-
-// /drift: a table of all bots -- score, hard, resets today, standing, newest violation kind and age (#452).
-function drift(state) {
-  const box = document.getElementById("drift-table");
-  box.replaceChildren();
-  const view = state.drift;
-  if (!view || !view.ready) {
-    box.append(el("p", "note", (view && view.text) || "the drift ledger is not read here"));
-    return;
-  }
-  let bots = view.bots || [];
-  if (!bots.length && view.score !== undefined) {
-    bots = [{
-      alias: view.alias || "serving",
-      reported: true,
-      score: view.score,
-      hard: view.hard,
-      resets_today: view.resets_today,
-      standing: view.reset ? "a reset is due"
-        : (view.remind ? "a reminder rides the next turn" : "nothing due"),
-      newest_kind: (view.recent && view.recent.length ? view.recent[view.recent.length - 1].kind : null),
-      newest_age: (view.recent && view.recent.length ? view.recent[view.recent.length - 1].age : null),
-    }];
-  }
-  if (!bots.length) {
-    box.append(el("p", "note", "no bot has reported drift yet"));
-    return;
-  }
-  const table = el("table", "");
-  const head = el("thead", "");
-  const headRow = el("tr", "");
-  ["Bot", "Score", "Hard", "Resets today", "Standing", "Newest violation"].forEach((name) => {
-    headRow.append(el("th", "", name));
-  });
-  head.append(headRow);
-  table.append(head);
-  const body = el("tbody", "");
-  bots.forEach((bot) => {
-    const row = el("tr", "");
-    row.append(el("td", "", bot.alias || "?"));
-    if (!bot.reported) {
-      const cell = el("td", "sub", "not reported");
-      cell.colSpan = 5;
-      row.append(cell);
-    } else {
-      row.append(el("td", "", bot.score !== null && bot.score !== undefined ? num(bot.score) : "not reported"));
-      row.append(el("td", "", bot.hard !== null && bot.hard !== undefined ? num(bot.hard) : "not reported"));
-      row.append(el("td", "", bot.resets_today !== null && bot.resets_today !== undefined ? num(bot.resets_today) : "not reported"));
-      row.append(el("td", "", bot.standing || "nothing due"));
-      let newest = "none";
-      if (bot.newest_kind) {
-        newest = bot.newest_kind + (bot.newest_age !== null && bot.newest_age !== undefined
-          ? " (" + ago(bot.newest_age) + " ago)" : "");
-      }
-      row.append(el("td", "", newest));
-    }
-    body.append(row);
-  });
-  table.append(body);
-  box.append(table);
-}
-
-// /state: which backend, which mode, and whether it is readable.
-function storeState(state) {
-  const box = document.getElementById("state-rows");
-  box.replaceChildren();
-  const view = state.store;
-  if (!view) {
-    box.append(el("p", "note", "the state store is not read here"));
-    return;
-  }
-  const head = el("div", "health");
-  head.append(pill("backend", view.backend || "off"));
-  head.append(pill("mode", view.mode || "?"));
-  head.append(pill("store", view.enabled ? (view.ready ? "ready" : "not ready") : "off",
-    view.enabled && !view.ready ? "bad" : ""));
-  box.append(head);
-  if (view.note) box.append(el("p", "note", view.note));
-}
-
-// /memory: this bot's own notes. It is a separate, admin-only request -- opened without the
-// Mini App's login it says so instead of showing anything.
-async function memory() {
-  const box = document.getElementById("memory-rows");
-  box.replaceChildren();
-  if (!INIT) {
-    box.append(el("p", "note", "the admin's login is needed to read a bot's memory"));
-    return;
-  }
-  try {
-    const response = await fetch(MEMORY, {cache: "no-store",
-                                          headers: {"X-Telegram-Init-Data": INIT}});
-    if (!response.ok) throw new Error("status " + response.status);
-    const view = await response.json();
-    if (!view.ready) {
-      box.append(el("p", "note", "this bot keeps no memory yet"));
-      return;
-    }
-    const pre = el("pre", "memory", view.text);
-    box.append(pre);
-    box.append(el("p", "note", num(view.bytes) + " bytes"));
-  } catch (err) {
-    box.append(el("p", "note", "memory unavailable: " + err.message));
-  }
-}
-
-// ---- The control centre (#345) -----------------------------------------------------
-// One POST is one press, and the server runs the same policy a Telegram button does: a
-// control that stops or changes something answers `confirm` with a one-use code, and only
-// that code runs it. Nothing here decides what a control may do -- it draws what the bot
-// says is wired, and shows what the policy answered.
-function control(state, action) {
-  const view = state.controls;
-  if (!view || !view.ready) return null;
-  return (view.controls || []).find((row) => row.action === action) || null;
-}
-
-// A half-done press belongs to its control, not to the drawing (#449). The page redraws every
-// few seconds, so a value chosen but not yet sent would be wiped before Set could be pressed.
-// It is kept here instead -- keyed by the card's target and the control's `data-for`, so two
-// cards' picks never mix -- and put back by picker() and the typed input on the next render.
-// It goes when it is pressed, when it is cleared, or when the choice stops being offered.
-const PENDING = {};
-//: Where the caret was in each typed control, by its key: the value is kept across a redraw
-//: (#449), and so is the place in it, so editing in the middle does not jump to the end.
-const CARET = {};
-//: The control that had the keyboard, so a re-render does not take it away mid-typing.
-let FOCUS = "";
-//: The dropdown the admin is picking in (#481). A native `<select>` cannot be replaced without
-//: closing its list, so while one is open the page holds the redraw instead of dropping it.
-let PICKING = "";
-//: The state a held redraw was fetched with: drawn as soon as the pick is done, so a refresh
-//: that was held back is late at worst, never lost.
-let HELD = null;
-//: Set while the page puts the keyboard back itself: that focus is not the admin opening a list.
-let SILENT = false;
-
-function pendingKey(target, forAction) {
-  return (target || "") + "|" + forAction;
-}
-
-function pendingGet(key) {
-  return Object.prototype.hasOwnProperty.call(PENDING, key) ? PENDING[key] : null;
-}
-
-function pendingSet(key, value) {
-  if (value) PENDING[key] = value;
-  else delete PENDING[key];
-}
-
-// The one control the keyboard was in, remembered by its own key rather than by node: the
-// node it was in does not survive the redraw.
-function rememberFocus(key) {
-  FOCUS = key || "";
-}
-
-function restoreFocus() {
-  if (!FOCUS) return;
-  // Only when the page itself lost the keyboard -- which is what a redraw does, by replacing
-  // the node that had it. If something else holds it now -- the Set button, the memory box,
-  // anywhere a *keyboard* user tabbed to -- that is their choice, and a page that pulled the
-  // keyboard back every 3 s would be a trap (review, #449).
-  const active = document.activeElement;
-  if (active && active !== document.body
-      && !(active.closest && active.closest("[data-pending]"))) {
-    FOCUS = "";
-    return;
-  }
-  const nodes = document.querySelectorAll("[data-pending]");
-  for (let at = 0; at < nodes.length; at += 1) {
-    if (nodes[at].dataset.pending !== FOCUS) continue;
-    SILENT = true;                 // the page's own focus, not the admin opening a list (#481)
-    try { nodes[at].focus(); } catch (err) { /* a disabled control cannot take it back */ }
-    SILENT = false;
-    // And where the caret was, when it takes one: a redraw that keeps the text and moves the
-    // caret to the end still edits the wrong place (review, #451).
-    const caret = CARET[FOCUS];
-    if (caret !== undefined && typeof nodes[at].setSelectionRange === "function") {
-      try { nodes[at].setSelectionRange(caret, caret); } catch (err) { /* not a text field */ }
-    }
-    return;
-  }
-  FOCUS = "";                        // the control is gone: nothing to give the keyboard to
-}
-
-// A dropdown is the one control a redraw cannot simply replace: the browser owns its open list,
-// and it closes the moment the node goes. So while one is being picked in the page holds the
-// picture -- the stamp says it is holding -- and draws the state that arrived meanwhile once
-// the pick is done (#481).
-function holdFor(select) {
-  if (!select || select.tagName !== "SELECT") return;
-  PICKING = select.dataset.pending || "";
-}
-
-function heldStamp() {
-  const stamp = document.getElementById("stamp");
-  const text = stamp.textContent || "";
-  // Only the time of a picture is marked as held: an "unavailable" line is already honest
-  // about why nothing was drawn, and a picker's marker on it would be a lie (review, #481).
-  if (text.indexOf("refreshed ") !== 0) return;
-  // The stamp keeps the time of the picture on screen, which is now older than the poll: it is
-  // marked as held rather than made to read as current.
-  if (text.indexOf(" · held while you pick") < 0)
-    stamp.textContent = text + " · held while you pick";
-}
-
-// The pick is done, or the list was dismissed: draw what the held ticks fetched. On the next
-// task, so the tap that ended it has moved the keyboard first, and only if nothing is open now.
-// `from` is the dropdown the event belongs to: a tap that moves the keyboard from one dropdown
-// to another ends the first one's hold, never the second one's.
-function releaseHold(from) {
-  if (from && PICKING && PICKING !== (from.dataset.pending || "")) return;
-  PICKING = "";
-  const state = HELD;
-  HELD = null;
-  if (!state) return;
-  setTimeout(() => { if (!PICKING) render(state); }, 0);
-}
-
-// A dropdown's own events: the pick is kept (#449), the keyboard is remembered, and while the
-// list is open the redraw is held (#481) -- by the mouse, or from the keyboard on a select that
-// already had the keyboard and so never fires another `focus`.
-function watchPick(select, key) {
-  select.addEventListener("change", () => {
-    pendingSet(key, select.value);
-    rememberFocus(key);
-    releaseHold(select);
-  });
-  select.addEventListener("focus", () => {
-    rememberFocus(key);
-    if (!SILENT) holdFor(select);
-  });
-  select.addEventListener("pointerdown", () => holdFor(select));
-  select.addEventListener("keydown", (event) => {
-    // Escape closes a list nobody picked from, as a tap elsewhere does; every other key may
-    // have opened one or moved inside it, so the redraw keeps waiting.
-    if (event.key === "Escape") releaseHold(select);
-    else holdFor(select);
-  });
-  select.addEventListener("blur", () => releaseHold(select));
-}
-
-function picker(forAction, choices, first, key) {
-  const select = el("select", "");
-  select.dataset.for = forAction;
-  select.dataset.pending = key;
-  select.disabled = !ADMIN;
-  const blank = el("option", "", first);
-  blank.value = "";
-  select.append(blank);
-  (choices || []).forEach((choice) => {
-    const option = el("option", "", choice.label);
-    option.value = choice.value;
-    select.append(option);
-  });
-  // A kept pick is put back only while it is still one of the choices: a bot that stopped
-  // offering an effort does not get it pressed with a stale value.
-  const kept = pendingGet(key);
-  if (kept !== null) {
-    if ((choices || []).some((choice) => choice.value === kept)) select.value = kept;
-    else pendingSet(key, "");
-  }
-  watchPick(select, key);
-  return select;
-}
-
-// One control, drawn where the thing it changes is: what it needs to know, then its button.
-// One bot's settings as one press (#451): a dropdown per setting, prefilled with what that bot
-// runs right now, and one Apply. Only the fields the admin changed are sent -- re-sending a
-// value that is already set is the press that used to answer "done" and change nothing (#450).
-// A kept pick (#449) survives the 3 s redraw here too, and goes once the bot reports it.
-function settingsForm(button, target, fields, box) {
-  const reads = fields.map((field) => {
-    const key = pendingKey(target, button.action + ":" + field.key);
-    box.append(el("span", "sub", field.label));
-    if (!(field.choices || []).length) {
-      // A bot that has not reported what it can run gets no dropdown for it (#461): a select
-      // with only its own value in it looks usable and cannot be used. Said plainly, the way
-      // the Drift table says "not reported", rather than drawn as a choice that is not there.
-      // What it *runs* is still shown, because that is a fact its beat did report: it is the
-      // list of choices that is missing, not the setting (review, #461).
-      box.append(el("span", "note", "not reported yet"));
-      if (field.value) box.append(el("span", "sub", "runs " + field.value));
-      return null;
-    }
-    const select = el("select", "");
-    select.dataset.for = button.action + ":" + field.key;
-    select.dataset.pending = key;
-    select.setAttribute("aria-label", field.label + " for " + (target || "this bot"));
-    select.disabled = !ADMIN;
-    // The bot's own value stands first, and it is not a choice: a dropdown that opened on the
-    // first available model looked like a pick nobody made -- and Apply on an untouched form
-    // then sent it (review, #451). The blank carries what the bot runs now.
-    const now = el("option", "", field.value || "not set");
-    now.value = "";
-    select.append(now);
-    (field.choices || []).forEach((choice) => {
-      const option = el("option", "", choice.label);
-      option.value = choice.value;
-      select.append(option);
-    });
-    let kept = pendingGet(key);
-    if (kept !== null && kept === field.value) kept = null;
-    if (kept !== null) pendingSet(key, kept);
-    else pendingSet(key, "");            // the bot runs it now: nothing left to send
-    if (kept !== null) select.value = kept;
-    watchPick(select, key);
-    box.append(select);
-    return {field, key, select};
-  }).filter((read) => read);        // a field with nothing to pick from drew no dropdown
-  const go = el("button", "", button.label || "Apply");
-  go.type = "button";
-  go.disabled = !ADMIN;
-  if (button.note) go.title = button.note;
-  go.addEventListener("click", () => {
-    // Only a field the admin actually picked a new value for is sent: what the dropdown shows
-    // untouched is the bot's own value, not a choice (#451).
-    const changed = [];
-    reads.forEach((read) => {
-      const kept = pendingGet(read.key);
-      if (kept && kept !== read.field.value) changed.push(read.field.key + "=" + kept);
-    });
-    if (!changed.length) {
-      toast("nothing changed: pick a new value first", "bad");
-      return;
-    }
-    press(button.action, target || "", changed.join(";"));
-  });
-  box.append(go);
-  return box;
-}
-
-function controlNode(button, target) {
-  const box = el("span", "control");
-  box.dataset.action = button.action;
-  // One form for one bot's settings (#451): its own dropdowns, prefilled with what that bot
-  // says it runs, and one Apply. Drawn instead of a picker, never beside one.
-  const fields = (button.settings || {})[target || ""];
-  if (fields && fields.length) return settingsForm(button, target, fields, box);
-  let pick = null, then = null, typed = null;
-  // A pick for *this* card's bot uses that bot's own list (#373): the page never offers one
-  // bot's models or efforts for another, and a bot that has not reported any offers none.
-  const mine = button.per_bot && target ? (button.per_bot[target] || []) : null;
-  const choices = mine === null ? (button.choices || []) : mine;
-  const empty = mine !== null && !mine.length;
-  if (choices.length) {
-    pick = picker(button.action + ":pick", choices,
-      button.then ? "which bot: pick one" : button.label + ": pick one",
-      pendingKey(target, button.action + ":pick"));
-    box.append(pick);
-  }
-  if ((button.then || []).length) {
-    then = picker(button.action + ":then", button.then, "which role: pick one",
-      pendingKey(target, button.action + ":then"));
-    box.append(then);
-  }
-  if (button.typed) {
-    typed = el("input", "");
-    typed.type = "text";
-    typed.placeholder = button.typed;
-    typed.setAttribute("aria-label", button.label + ": " + button.typed);
-    typed.dataset.pending = pendingKey(target, button.action + ":typed");
-    typed.disabled = !ADMIN;
-    typed.value = pendingGet(typed.dataset.pending) || "";
-    typed.addEventListener("input", () => {
-      // Kept raw, trimmed only when the press reads it: a trailing space eaten every 3 s, or a
-      // caret that jumps to the end mid-edit, is the redraw showing through (review, #449).
-      pendingSet(typed.dataset.pending, typed.value);
-      CARET[typed.dataset.pending] = typed.selectionStart;
-      rememberFocus(typed.dataset.pending);
-    });
-    typed.addEventListener("focus", () => rememberFocus(typed.dataset.pending));
-    box.append(typed);
-  }
-  const go = el("button", button.confirm ? "danger" : "", button.label);
-  go.type = "button";
-  go.disabled = !ADMIN || empty;
-  if (empty) {
-    // Nothing to pick from is said, not hidden: the card still says the control exists.
-    go.title = "it has not reported what it can run yet";
-  } else if (button.note) {
-    go.title = button.note;
-  }
-  go.addEventListener("click", () => {
-    let who = target || "";
-    let value = "";
-    if (then) { who = pick ? pick.value : ""; value = then.value; }
-    else if (pick) value = pick.value;
-    else if (typed) value = typed.value.trim();
-    if (pick && !pick.value) {
-      toast((button.then ? "a bot" : button.label) + " is needed first", "bad");
-      return;
-    }
-    if (then && !then.value) { toast("a role is needed first", "bad"); return; }
-    if (typed && !value) { toast(button.typed + " is needed first", "bad"); return; }
-    // The value is in this press now, so the control goes back to blank (#449): a kept pick
-    // that has been sent must not be pressed a second time by the next redraw.
-    [pick, then, typed].forEach((node) => {
-      if (!node) return;
-      pendingSet(node.dataset.pending, "");
-      node.value = "";
-    });
-    press(button.action, who, value);
-  });
-  box.append(go);
-  return box;
-}
-
-// Every control the bot offers for one place: on a bot's card, on its round item, or in the
-// panel for the swarm.
-function controlsFor(state, where, target) {
-  const box = el("div", "controls");
-  const view = state.controls;
-  if (view && view.ready) {
-    const mine = !target || target === view.self;
-    // What the card's one form already carries is not drawn beside it (#451): a Model picker
-    // next to a Model dropdown is the two-step the admin asked to be rid of.
-    const form = (view.controls || []).find((row) => row.settings);
-    // A form field is not always "bot." + key: max_parallel_turns is carried by bot.parallel
-    // (#491), and the old push-after-the-map left a dead bot.max_parallel_turns entry.
-    const carriedFor = { model: "bot.model", effort: "bot.effort", max_parallel_turns: "bot.parallel" };
-    const carried = form
-      ? (form.settings[target || ""] || []).map((field) => carriedFor[field.key] || ("bot." + field.key))
-      : [];
-
-    (view.controls || [])
-      // Model, effort, CLI and memory are this bot's own: drawn on its card, never on a
-      // peer's, because a pick is applied by the bot the press lands on (review, #345).
-      .filter((row) => row.where === where && (mine || !row.self_only))
-      .filter((row) => !carried.includes(row.action))
-      .forEach((row) => box.append(controlNode(row, target)));
-  }
-  return box;
-}
-
-function controlsPanel(state) {
-  const box = document.getElementById("controls-rows");
-  const reason = document.getElementById("controls-reason");
-  const where = document.getElementById("controls-where");
-  box.replaceChildren();
-  reason.hidden = ADMIN;
-  // Without the admin's verified login there is nothing to press, and the page says so
-  // instead of drawing a button that answers 403.
-  if (!ADMIN) {
-    reason.textContent = "the controls are disabled: this page needs the admin's verified " +
-      "Mini App login and this request did not carry one (open the dashboard from Telegram " +
-      "as the admin).";
-  }
-  const view = state.controls;
-  if (!view || !view.ready) {
-    box.append(el("p", "note", (view && view.text) || "the controls are not read on this bot"));
-    where.textContent = "";
-    return;
-  }
-  const row = el("div", "controls");
-  (view.controls || []).filter((item) => item.where === "swarm")
-    .forEach((item) => row.append(controlNode(item, "")));
-  if (row.children.length) box.append(row);
-  else box.append(el("p", "note", "no swarm control is wired on this bot"));
-  where.textContent = "the per-bot controls sit on each card -- a model or an effort " +
-    "offered there is that bot's own list, and the card shows the new value once its next " +
-    "beat reports it -- and the nudge on its round item";
-}
-
-function toast(text, cls) {
-  const box = document.getElementById("toast");
-  box.textContent = text || "done";
-  box.className = cls || "";
-  box.hidden = false;
-  clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => { box.hidden = true; }, 15000);
-}
-
-// One press, one POST. The answer is the policy's own words, which are what a Telegram
-// presser reads for the same control.
-async function post(body) {
-  try {
-    const headers = {"Content-Type": "application/json"};
-    if (INIT) headers["X-Telegram-Init-Data"] = INIT;
-    const response = await fetch(ACTION, {method: "POST", cache: "no-store", headers,
-                                          body: JSON.stringify(body)});
-    const answer = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      return {ok: false,
-              text: answer.text || answer.error ||
-                ("the press was refused (status " + response.status + ")")};
-    }
-    return answer;
-  } catch (err) {
-    return {ok: false, text: "the press failed: " + err.message};
-  }
-}
-
-async function press(action, target, value) {
-  if (!ADMIN) { toast("the admin's verified Mini App login is needed", "bad"); return; }
-  const body = {action};
-  if (target) body.target = target;
-  if (value) body.value = value;
-  const answer = await post(body);
-  if (answer.verdict === "confirm") { askSecond(answer); return; }
-  showAnswer(answer);
-  if (answer.ok) tick();                     // the card that changed is redrawn at once
-}
-
-// What a press answered: its words in the toast, and the expired banner when the login the
-// write was checked against is too old (#445) -- the same reason a read would be refused.
-function showAnswer(answer) {
-  toast(answer.text, answer.ok ? "ok" : "bad");
-  if (!answer.ok && answer.refused === "expired") expiredBanner(answer.text);
-}
-
-// The second tap: exactly what it will do, and the only two answers to it.
-function askSecond(answer) {
-  const veil = document.getElementById("veil");
-  document.getElementById("veil-text").textContent =
-    answer.text || "Tap Confirm to carry it out.";
-  veil.dataset.code = answer.confirm || "";
-  veil.hidden = false;
-  document.getElementById("veil-go").focus();
-}
-
-async function confirmPress() {
-  const veil = document.getElementById("veil");
-  const code = veil.dataset.code || "";
-  veil.dataset.code = "";
-  veil.hidden = true;
-  if (!code) { toast("that confirmation expired", "bad"); return; }
-  const answer = await post({code});
-  showAnswer(answer);
-  if (answer.ok) tick();
-}
-
-function render(state) {
-  // #481: an open dropdown cannot be redrawn without closing it, so the redraw waits for the
-  // pick. The state the tick fetched is kept and drawn on release: held, not skipped.
-  if (PICKING) {
-    HELD = state;
-    heldStamp();
-    return;
-  }
-  HELD = null;
-  ADMIN = Boolean(state.admin);
-  document.body.dataset.admin = ADMIN ? "1" : "0";
-  document.getElementById("stamp").textContent =
-    "refreshed " + state.refreshed +
-    (state.coordinator ? " · coordinator " + state.coordinator : " · no coordinator");
-  health(state);
-
-  const bots = document.getElementById("bots");
-  bots.replaceChildren();
-  (state.bots || []).forEach((bot) => bots.append(card(bot, state)));
-
-  roundBoard(state);
-
-  const cards = document.getElementById("topic-cards");
-  cards.replaceChildren();
-  if (!state.registry) {
-    cards.append(el("p", "note", "the registry is not read on this bot"));
-  } else if (!state.registry.ready) {
-    cards.append(el("p", "note", "registry not ready"));
-  } else if (!(state.registry.topics || []).length) {
-    const hidden = (state.registry.hidden || 0);
-    cards.append(el("p", "note", hidden
-      ? "nothing matches these filters (" + hidden + " hidden)"
-      : "no open topics yet"));
-  } else {
-    state.registry.topics.forEach((topic) => cards.append(topicCard(topic)));
-  }
-  filterBar(state.registry || {});
-
-  usage(state);
-  settings(state);
-  drift(state);
-  storeState(state);
-  controlsPanel(state);
-  // Last, once the controls are all drawn: give the keyboard back to the control that had it,
-  // so a redraw in the middle of a pick does not take the focus away (#449).
-  restoreFocus();
-}
-
-// A tap anywhere that is not a control is the page's own: the keyboard went there on purpose,
-// and the next redraw must not pull it back. It is also how a list is dismissed when the select
-// itself never hears it -- Android Back, a Mini App overlay that swallows the blur -- so the
-// hold ends here too, or one dismissed picker would freeze the page for good (review, #481).
-// The select's own handler sees the tap first (it bubbles up from the target), so opening a
-// list is not cut short by this.
-document.addEventListener("pointerdown", (event) => {
-  const target = event.target;
-  if (!target || !target.closest || !target.closest("[data-pending]")) {
-    FOCUS = "";
-    releaseHold();
-  }
-});
-
-// And a page that went away in the middle of a pick comes back with no list open: the hold
-// ends there too, rather than waiting for a tap that may not come (review, #481).
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden) releaseHold();
-});
-
-// And the same for the keyboard: a focus that moved to something that is not a control -- the
-// Set button, the memory box, the page around them -- is the reader's move, not a redraw's
-// loss, so the next render must not take the keyboard back (review, #449).
-document.addEventListener("focusin", (event) => {
-  const target = event.target;
-  if (!target || !target.closest || !target.closest("[data-pending]")) FOCUS = "";
-});
-
-// Opened as a Telegram Mini App, the page arrives with initData in its URL hash. It is sent
-// back on every poll so the server can check it; opened locally there is none, and none is
-// asked for. Nothing here loads Telegram's script: the page stays self-contained (#242).
-const INIT = (() => {
-  const match = location.hash.match(/tgWebAppData=([^&]*)/);
-  return match ? decodeURIComponent(match[1]) : "";
-})();
-
-// The write path, and whether this page has the admin's verified login to use it. That is
-// the server's answer (`state.admin`), not the mere presence of some initData in the URL: a
-// member's login is a valid one and still not the admin's. A page opened locally has none
-// either way, so its controls are drawn disabled -- and the server refuses the POST anyway.
-const ACTION = "__ACTION_PATH__";
-let ADMIN = false;
-
-// A Mini App also hands its chat's theme in the hash: which scheme it is, and some of its
-// colours. Nothing is loaded to read them.
-//
-// The scheme becomes the data-theme attribute, which is a *whole* palette in the stylesheet --
-// the six tokens the chat does not send (line, ok, warn, bad, frozen, shadow) come from that
-// palette, so a status badge never ends up in the other scheme's colours (review, #347). The
-// colours the chat does send are set on top, as inline overrides.
-const THEME_PARAMS = (() => {
-  const match = location.hash.match(/tgWebAppThemeParams=([^&]*)/);
-  if (!match) return {};
-  try {
-    return JSON.parse(decodeURIComponent(match[1])) || {};
-  } catch (err) {
-    return {};
-  }
-})();
-
-// #rrggbb -> how light it is, so a chat that sends colours but no scheme still gets the right
-// palette. A colour that is not 6-digit hex says nothing, and the system's preference stands.
-function luma(color) {
-  const hex = String(color || "").trim().replace("#", "");
-  if (hex.length !== 6) return null;
-  const parts = [0, 2, 4].map((at) => parseInt(hex.slice(at, at + 2), 16) / 255);
-  if (parts.some((part) => Number.isNaN(part))) return null;
-  return 0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2];
-}
-
-const SCHEME = (() => {
-  const named = (location.hash.match(/tgWebAppColorScheme=(dark|light)/) || [])[1];
-  if (named) return named;
-  const light = luma(THEME_PARAMS.bg_color);
-  return light === null ? "" : (light < 0.45 ? "dark" : "light");
-})();
-document.documentElement.dataset.theme = SCHEME;
-[["bg_color", "--bg"], ["secondary_bg_color", "--card"], ["text_color", "--ink"],
- ["hint_color", "--dim"], ["button_color", "--accent"]].forEach(([key, token]) => {
-  if (THEME_PARAMS[key]) document.documentElement.style.setProperty(token, THEME_PARAMS[key]);
-});
-
-// -- the Topics filters (#438) -------------------------------------------------------
-// The page keeps them in its own URL query (`?type=issue&state=open&stage=review`), so a
-// view can be bookmarked, reloaded and shared, and the server reads the same words the
-// transport's `/topics` arguments parse -- one filter function, two readers.
-function filterQuery() {
-  const query = location.search.replace(/^[?]/, "");
-  return query ? "?" + query : "";
-}
-
-function filterSet(key, value) {
-  // The open state chip is the default view (#512): it is drawn selected with no query at
-  // all, so pressing it there would write state=open and quietly stop hiding the finished
-  // items. "all" is how the first view is widened, so the press does nothing.
-  if (key === "state" && value === "open" && !location.search) return;
-  const params = new URLSearchParams(location.search);
-  const now = (params.get(key) || "").split(",").filter(Boolean);
-  const next = now.includes(value) ? now.filter((word) => word !== value)
-                                   : now.concat([value]);
-  if (next.length) params.set(key, next.join(",")); else params.delete(key);
-  const text = params.toString();
-  history.replaceState(null, "", text ? "?" + text : location.pathname);
-  tick();
-}
-
-function filterAll() {
-  const params = new URLSearchParams(location.search);
-  if (params.get("all")) params.delete("all"); else params.set("all", "1");
-  const text = params.toString();
-  history.replaceState(null, "", text ? "?" + text : location.pathname);
-  tick();
-}
-
-function filterChip(label, active, press) {
-  const chip = el("button", "chip" + (active ? " on" : ""), label);
-  chip.type = "button";
-  chip.addEventListener("click", press);
-  return chip;
-}
-
-function filterBar(registry) {
-  const bar = document.getElementById("topic-filters");
-  bar.replaceChildren();
-  const view = registry.filters;
-  if (!view || !view.choices) return;
-  const selected = (key) => (view.selected || {})[key] || "";
-  // The default view reads as state=open on purpose (#512): no query at all *is* the open
-  // filter, so the chip is drawn selected and the first screen never looks unfiltered.
-  const chosen = (key, word) => selected(key).split(",").filter(Boolean).includes(word)
-    || (Boolean(view.default) && key === "state" && word === "open");
-  (view.choices.type || []).forEach((word) =>
-    bar.append(filterChip(word, chosen("type", word), () => filterSet("type", word))));
-  (view.choices.state || []).forEach((word) =>
-    bar.append(filterChip(word, chosen("state", word), () => filterSet("state", word))));
-  (view.choices.stage || []).forEach((word) =>
-    bar.append(filterChip(word, chosen("stage", word), () => filterSet("stage", word))));
-  bar.append(filterChip("all", Boolean(selected("all")), filterAll));
-  if (view.asked || Object.keys(view.selected || {}).length)
-    bar.append(filterChip("reset", false, () => {
-      history.replaceState(null, "", location.pathname);
-      tick();
-    }));
-  if ((view.unknown || []).length)
-    bar.append(el("span", "note", "unknown filter: " + view.unknown.join(" ")));
-}
-
-async function tick() {
-  try {
-    const headers = INIT ? {"X-Telegram-Init-Data": INIT} : {};
-    const response = await fetch(STATE + filterQuery(), {cache: "no-store", headers});
-    if (!response.ok) {
-      const answer = await response.json().catch(() => ({}));
-      if (answer.refused === "expired") { expiredBanner(answer.text); return; }
-      throw new Error("status " + response.status);
-    }
-    render(await response.json());
-  } catch (err) {
-    document.getElementById("stamp").textContent = "dashboard unavailable: " + err.message;
-  }
-}
-
-// #445: the login Telegram stamped when the app opened is older than the read window. The
-// page cannot get a new one, so say so and stop polling; reopening the dashboard does.
-function expiredBanner(text) {
-  const box = document.getElementById("expired");
-  box.textContent = text || EXPIRED_TEXT;
-  box.hidden = false;
-  if (TIMER) { clearInterval(TIMER); TIMER = 0; }
-}
-
-document.getElementById("veil-cancel").addEventListener("click", () => {
-  const veil = document.getElementById("veil");
-  veil.dataset.code = "";
-  veil.hidden = true;
-  toast("cancelled: nothing ran", "");
-});
-document.getElementById("veil-go").addEventListener("click", confirmPress);
-document.getElementById("veil").addEventListener("click", (event) => {
-  if (event.target.id === "veil") {                 // a tap on the veil cancels too
-    document.getElementById("veil").dataset.code = "";
-    document.getElementById("veil").hidden = true;
-  }
-});
-
-document.getElementById("every").textContent = String(EVERY / 1000);
-tick();
-TIMER = setInterval(tick, EVERY);
-// The memory is read once, and again only when its section is opened: it never changes on a
-// 3 s beat, and a large memory.md must not be fetched forty times a heartbeat (review, #349).
-memory();
-window.addEventListener("hashchange", () => {
-  if (location.hash === "#memory") memory();
-});
-</script>
-</body>
-</html>
-"""
+_WEB_DIR = Path(__file__).with_name("web")
+#: The page is markup only: it links the two files below, so the desk can serve the same
+#: three from disk and the script is not rebuilt on every request (#576).
+_PAGE = (_WEB_DIR / "index.html").read_text(encoding="utf-8")
+APP_JS = (_WEB_DIR / "app.js").read_text(encoding="utf-8")
+STYLE_CSS = (_WEB_DIR / "style.css").read_text(encoding="utf-8")
 
 
 # ------------------------------------------------------------------------------------
@@ -2361,6 +1273,11 @@ class DashboardServer:
     ``action`` is the one write path (#342). It is a plain callable -- the transport hands the
     request to its own dispatch -- so this module stays free of asyncio, and a server without
     one is read-only exactly as before.
+
+    ``authorize`` is the desk's loopback token (§9, 2.5): ``(peer, host, origin,
+    authorization, write) -> (principal, why not)``. With one wired, the loopback page is the
+    admin's and a request without the token is a 403; a public name still needs the Mini App's
+    ``initData``. ``None`` keeps the plain dashboard exactly as it was.
     """
 
     def __init__(self, provider: Callable[[], Mapping[str, Any]], *, port: int = 0,
@@ -2369,7 +1286,9 @@ class DashboardServer:
                  init_max_age: float = INIT_MAX_AGE,
                  read_max_age: float = READ_MAX_AGE,
                  action: Optional[Callable[[Mapping[str, Any]], Mapping[str, Any]]] = None,
-                 memory: Optional[Callable[[], Optional[str]]] = None) -> None:
+                 memory: Optional[Callable[[], Optional[str]]] = None,
+                 authorize: Optional[Callable[..., Tuple[Optional[Any], str]]] = None
+                 ) -> None:
         self.provider = provider
         #: Whether the provider takes this request's topic filters (#438). A provider that
         #: does is called with them; one that does not (a test's ``lambda: {...}``) is called
@@ -2396,6 +1315,11 @@ class DashboardServer:
         #: ``/memory``'s text (#344), served only to a verified admin login. ``None`` means this
         #: page has no memory to show, and that path stays a 404.
         self.memory = memory
+        #: The loopback page's own door (§9, 2.5): the desk's ``authorize_local``, which reads
+        #: ``<state_dir>/dashboard.token`` on each call (so a rotation applies without a
+        #: restart). ``None`` means no local token is wired and the loopback is open, as on a
+        #: transport's own dashboard.
+        self.authorize = authorize
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
 
@@ -2507,10 +1431,10 @@ class DashboardServer:
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
-                # The page is self-contained, so nothing but itself may be loaded.
+                # The page loads only its own two files (#576): same origin, nothing else.
                 self.send_header("Content-Security-Policy",
-                                 "default-src 'none'; style-src 'unsafe-inline'; "
-                                 "script-src 'unsafe-inline'; connect-src 'self'")
+                                 "default-src 'none'; style-src 'self'; "
+                                 "script-src 'self'; connect-src 'self'")
                 self.end_headers()
                 if self.command != "HEAD":
                     self.wfile.write(body)
@@ -2569,14 +1493,53 @@ class DashboardServer:
                     logger.info("web dashboard: refused %s (%s)", what, why)
                 return ok
 
-            def _init_ok(self, query: str) -> Tuple[bool, str]:
-                """``(ok, why not)`` for a read's Mini App ``initData``.
+            def _local(self, *, write: bool) -> Tuple[bool, str, Optional[Any]]:
+                """``(ok, why not, principal)`` for the loopback page's own token (§9, 2.5).
 
-                Reads use ``read_max_age`` (#445): Telegram stamps the payload once, when the
-                Mini App opens, and the page polls with it for as long as it stays open.
+                With no ``authorize`` hook this is the plain dashboard: a loopback request is
+                the operator's, exactly as before. With the desk's hook, the token is the door,
+                and the hook itself refuses a remote peer or a rewritten ``Host`` (and, for a
+                write, a cross-origin ``Origin``) -- so the token is never the only check.
+                """
+                if server.authorize is None:
+                    return True, "ok", None
+                peer = str(self.client_address[0]) if self.client_address else ""
+                try:
+                    principal, why = server.authorize(
+                        peer=peer, host=str(self.headers.get("Host", "") or ""),
+                        origin=str(self.headers.get("Origin", "") or ""),
+                        authorization=str(self.headers.get("Authorization", "") or ""),
+                        write=write)
+                except Exception:                       # noqa: BLE001 - never on the wire
+                    logger.warning("web dashboard: the local token check failed",
+                                   exc_info=True)
+                    return False, "the local token could not be checked", None
+                return principal is not None, why, principal
+
+            def _init_ok(self, query: str) -> Tuple[bool, str, Optional[Any], bool]:
+                """``(ok, why not, local principal, local door)`` for a read.
+
+                The loopback page is answered by the desk's own token when one is wired (§9);
+                a public name still needs the Mini App's ``initData`` -- and a local token
+                *presented* there is refused, never silently ignored, so a proxy that rewrote
+                ``Host`` cannot fall back to an open loopback read. Reads use ``read_max_age``
+                (#445): Telegram stamps the payload once, when the Mini App opens, and the page
+                polls with it for as long as it stays open.
                 """
                 if not server.needs_init(self.headers.get("Host", "")):
-                    return True, "ok"
+                    ok, why, principal = self._local(write=False)
+                    if not ok:
+                        logger.info("web dashboard: refused a local read (%s)", why)
+                    return ok, why, principal, True
+                if server.authorize is not None and self.headers.get("Authorization"):
+                    # §9: the token is accepted only when the TCP peer is loopback *and* Host
+                    # is a loopback name. Let the hook answer, so the refusal says which rule
+                    # failed instead of the token being quietly dropped for an initData check.
+                    _ok, why, _principal = self._local(write=False)
+                    if not _ok:
+                        logger.info("web dashboard: refused a local token under Host %s (%s)",
+                                    self.headers.get("Host", "?"), why)
+                        return False, why, None, True
                 raw = str(self.headers.get(INIT_HEADER, "") or "")
                 if not raw:
                     for key, value in parse_qsl(query, keep_blank_values=True):
@@ -2588,7 +1551,7 @@ class DashboardServer:
                 if not ok:
                     logger.info("web dashboard: refused a request from %s (%s)",
                                 self.headers.get("Host", "?"), why)
-                return ok, why
+                return ok, why, None, False
 
             def do_GET(self) -> None:                       # noqa: N802 - http.server's name
                 path, _, query = self.path.partition("?")
@@ -2598,6 +1561,13 @@ class DashboardServer:
                 if path in (PAGE_PATH, "/index.html"):
                     body = page_html(title=server.title, every=server.every)
                     self._send(200, body.encode("utf-8"), "text/html; charset=utf-8")
+                    return
+                if path == SCRIPT_PATH:
+                    self._send(200, APP_JS.encode("utf-8"),
+                               "text/javascript; charset=utf-8")
+                    return
+                if path == STYLE_PATH:
+                    self._send(200, STYLE_CSS.encode("utf-8"), "text/css; charset=utf-8")
                     return
                 if path == MEMORY_PATH:
                     # Always behind the login, loopback included (#344): a bot's own notes are
@@ -2624,13 +1594,17 @@ class DashboardServer:
                     self._send(200, body.encode("utf-8"), "application/json")
                     return
                 if path == STATE_PATH:
-                    ok, why = self._init_ok(query)
+                    ok, why, local, local_door = self._init_ok(query)
                     if not ok:
                         refused: Dict[str, Any] = {"error": "not the admin"}
                         if why.startswith("the payload is older than"):
                             # The page can still read; it only lost its login (#445). Say so,
                             # so the page shows the expired banner instead of freezing.
                             refused.update(refused="expired", text=EXPIRED_TEXT)
+                        elif local_door:
+                            # The local token's own words: they say whether it is missing, or
+                            # the request is not from the loopback page (§9).
+                            refused.update(refused="auth", text=why)
                         self._send(403, json.dumps(refused).encode("utf-8"),
                                    "application/json")
                         return
@@ -2642,8 +1616,10 @@ class DashboardServer:
                         # Whether this very request carries the admin's verified login: the
                         # page draws its controls enabled from *this*, never from the mere
                         # presence of some initData in its URL -- a member's login is valid
-                        # and still not the admin's (review, #345).
-                        payload["admin"] = self._admin_ok("a state read")
+                        # and still not the admin's (review, #345). The desk's local token
+                        # (§9) is the admin on this host, so it answers the same question.
+                        payload["admin"] = local is not None or self._admin_ok(
+                            "a state read")
                     except Exception:                       # noqa: BLE001 - never on the wire
                         self._send(503, b'{"error":"unavailable"}', "application/json")
                         return
@@ -2694,21 +1670,23 @@ class DashboardServer:
                     self._write(403, {"ok": False, "refused": "origin",
                                       "text": "that origin may not write here"})
                     return
-                # Every write needs a verified admin Mini App login -- the loopback included
-                # (#342). The plain local page stays read-only, and a write is never weaker
-                # than the state read the same page already has to pass.
-                if server.init_max_age <= 0:
+                # A write needs the admin's login -- the loopback included (#342). Where the
+                # desk wired its local token (§9, 2.5) the loopback page answers with that
+                # token (and the hook refuses a cross-origin Origin); a public name still
+                # needs the Mini App's initData, and a write is never weaker than the state
+                # read the same page already has to pass.
+                if server.authorize is not None \
+                        and not server.needs_init(self.headers.get("Host", "")):
+                    ok, why, _ = self._local(write=True)
+                elif server.init_max_age <= 0:
                     # A write fails closed: the age check is what makes a captured payload
                     # useless, and config refuses a window of 0 anyway (review, #347).
-                    logger.info("web dashboard: refused a write (no init_max_age window)")
-                    self._drain()
-                    self._write(403, {"ok": False, "refused": "auth",
-                                      "text": "this page has no initData window to check"})
-                    return
-                ok, why = verify_init_data(str(self.headers.get(INIT_HEADER, "") or ""),
-                                          bot_token=server.bot_token,
-                                          admin_id=server.admin_id,
-                                          now=time.time(), max_age=server.init_max_age)
+                    ok, why = False, "this page has no initData window to check"
+                else:
+                    ok, why = verify_init_data(str(self.headers.get(INIT_HEADER, "") or ""),
+                                               bot_token=server.bot_token,
+                                               admin_id=server.admin_id,
+                                               now=time.time(), max_age=server.init_max_age)
                 if not ok:
                     logger.info("web dashboard: refused a write (%s)", why)
                     self._drain()

@@ -17,7 +17,12 @@ from __future__ import annotations
 
 import re
 import subprocess
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+try:
+    from . import governance as gov
+except ImportError:
+    import governance as gov
 
 ZERO = "0" * 40
 PROTECTED = ("main", "master")
@@ -64,7 +69,94 @@ def _added_lines(git: Git, local: str, remote: str) -> str:
                      if line.startswith("+") and not line.startswith("+++"))
 
 
-def check(lines: Sequence[str], role: str, me: str, git: Git) -> Optional[Tuple[str, str]]:
+def _base_ref(git: Git, local: str, remote: str) -> str:
+    return remote if remote != ZERO else (
+        git("merge-base", local, "origin/main").strip()
+        or git("merge-base", local, "origin/master").strip()
+    )
+
+
+def _changed_files(git: Git, local: str, remote: str) -> List[str]:
+    """Files touched by the new commits in ``remote..local`` (or merge-base when creating)."""
+    base = _base_ref(git, local, remote)
+    if not base:
+        return []
+    span = f"{base}..{local}"
+    files = set()
+    for cmd in (
+        ("diff", "--no-renames", "--name-only", base, local),
+        ("log", "--no-renames", "--name-only", "--format=", span),
+    ):
+        for line in git(*cmd).splitlines():
+            path = line.strip()
+            if path:
+                files.add(path)
+    return sorted(files)
+
+
+def _unapproved_protected(
+    git: Git,
+    commit: str,
+    base: str,
+    hit: List[str],
+    approvals: Any,
+    protected_paths: Optional[Sequence[str]],
+    seen: Optional[set] = None,
+) -> Optional[Tuple[List[str], str]]:
+    """Return ``(hit_files, head_hint)`` if *commit* carries unapproved protected-path changes."""
+    if gov.has_approval(approvals, commit):
+        return None
+    seen = set() if seen is None else seen
+    if commit in seen:
+        return (hit, commit)
+    seen.add(commit)
+    parents = git("rev-list", "--parents", "-n", "1", commit).split()
+    if len(parents) < 3:
+        return (hit, commit)
+    first_parent, merged_heads = parents[1], parents[2:]
+    for head in merged_heads:
+        if gov.has_approval(approvals, head):
+            continue
+        # Only a merged head that itself changes protected files needs an approval: merging an
+        # ordinary PR on top of an earlier, approved governance merge must not be refused.
+        fork = git("merge-base", first_parent, head).strip()
+        own = gov.matching_protected_paths(
+            _changed_files(git, head, fork) if fork else hit, protected_paths)
+        if own:
+            return (own, head)
+    merge_edits = gov.matching_protected_paths(
+        [
+            line.strip()
+            for line in git(
+                "diff-tree", "--no-commit-id", "--no-renames", "--cc", "--name-only", "-r", commit
+            ).splitlines()
+            if line.strip()
+        ],
+        protected_paths,
+    )
+    if merge_edits:
+        return (merge_edits, commit)
+    if base and first_parent.lower() != base.lower():
+        earlier_hit = gov.matching_protected_paths(
+            _changed_files(git, first_parent, base), protected_paths
+        )
+        if earlier_hit:
+            return _unapproved_protected(
+                git, first_parent, base, earlier_hit, approvals, protected_paths, seen
+            )
+    return None
+
+
+def check(
+    lines: Sequence[str],
+    role: str,
+    me: str,
+    git: Git,
+    *,
+    approvals: Any = None,
+    protected_paths: Optional[Sequence[str]] = None,
+    data: Optional[Dict[str, Any]] = None,
+) -> Optional[Tuple[str, str]]:
     """``(drift kind, why)`` for the first rule these pre-push lines break, or None.
 
     ``lines`` are git's ``<local ref> <local sha> <remote ref> <remote sha>``; ``me`` is the
@@ -99,6 +191,33 @@ def check(lines: Sequence[str], role: str, me: str, git: Git) -> Optional[Tuple[
             if remote != ZERO and len(parents) < 3:
                 return ("coordinator_code_push", f"the coordinator pushes merges only; the tip "
                         f"of this push to {branch} is not a merge commit")
+        if branch in PROTECTED:
+            base = _base_ref(git, local, remote)
+            hit = gov.matching_protected_paths(
+                _changed_files(git, local, remote), protected_paths
+            )
+            if hit:
+                bad = _unapproved_protected(
+                    git, local, base, hit, approvals, protected_paths
+                )
+                if bad is not None:
+                    bad_files, head_hint = bad
+                    shown = ", ".join(bad_files[:5]) + (
+                        f" (+{len(bad_files) - 5} more)" if len(bad_files) > 5 else ""
+                    )
+                    if isinstance(data, dict):
+                        # #674: the transport turns this into an approval card. The head is
+                        # the exact commit whose protected changes the guard refused -- a
+                        # merged PR's head, not the push tip -- so the approval binds what
+                        # the review saw and what `/approve` would name.
+                        data.update({"branch": branch, "head": head_hint,
+                                     "files": list(bad_files)})
+                    return (
+                        "protected_path_unapproved",
+                        f"the push to {branch} changes protected file(s) ({shown}) without "
+                        f"an admin approval for {head_hint[:7]}; an approval card is waiting "
+                        f"above (or ask the admin for `/approve`)",
+                    )
     return None
 
 

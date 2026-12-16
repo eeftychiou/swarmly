@@ -117,7 +117,11 @@ class RegistryShadow:
             if repo:
                 return str(repo)
         repos: Dict[str, str] = {}
-        for project in (getattr(self.channel.config, "projects", None) or {}).values():
+        eff = getattr(self.channel, "effective_projects", None)
+        projects = eff() if callable(eff) else (getattr(self.channel.config, "projects", None) or {})
+        for project in projects.values():
+            if not getattr(project, "enabled", True):
+                continue
             repo = getattr(project, "repo", None)
             if repo:
                 repos.setdefault(str(repo).lower(), str(repo))
@@ -298,7 +302,7 @@ class RegistryShadow:
         if show_all and filters is not None:
             chosen = topic_filter.Filters(types=filters.types, states=filters.states,
                                           stages=filters.stages, show_closed=True,
-                                          unknown=filters.unknown)
+                                          search=filters.search, unknown=filters.unknown)
         records, closed = [], 0
         for key in store.keys("topic/"):
             place = K.topic_of(key)
@@ -306,18 +310,23 @@ class RegistryShadow:
                 continue
             data = store.read(key) or {}
             status = str(data.get("status") or "open").strip().lower()
-            if status != "open":
+            archived = bool(data.get("archived")) or status == "archived"
+            if status != "open" or archived:
                 closed += 1
-            records.append((place[0], status, data))
+            records.append((place[0], status, archived, data))
         lines, hidden = [], 0
         working = self._working_by_topic()
-        for thread, status, data in records:
-            is_open = status == "open"
+        for thread, status, archived, data in records:
+            is_open = status == "open" and not archived
             links = list(data.get("links") or ())
-            if not chosen.topic_ok(status, links):
-                # Counted only when the state rule would have listed it: a closed record the
-                # admin did not ask for is the "+N closed" line, not a filter's doing.
-                if status in chosen.topic_states:
+            if not (chosen.topic_ok(status, links, archived=archived) and chosen.search_ok(data)):
+                # Counted only when the state rule would have listed it: a closed/archived
+                # record the admin did not ask for is the "+N closed" line, not a filter's doing.
+                in_state = (not archived or chosen.show_closed) and (
+                    (archived and chosen.show_closed and not chosen.states)
+                    or status in chosen.topic_states
+                )
+                if in_state:
                     hidden += 1
                 continue
             place = (thread, None)
@@ -328,7 +337,7 @@ class RegistryShadow:
             links = ", ".join(self._link_text(link) for link in data.get("links") or [])
             busy = working.get(f"tg-{place[0]}") or []
             lines.append(f"• {data.get('title')} ({place[0]})"
-                         + ("" if is_open else " closed")
+                         + ("" if is_open else (" archived" if archived else " closed"))
                          + (f" — {links}" if links else "")
                          + (f" — working: {', '.join(busy)}" if busy else "")
                          + ("".join(f"\n    {a}" for a in agents)))

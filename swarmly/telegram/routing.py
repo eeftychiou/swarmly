@@ -29,6 +29,15 @@ class Facts:
     linked: FrozenSet[str]                   # linked agents' aliases *and* handles, lower case
     coordinator_handle: Optional[str] = None  # its Telegram username (profile), lower case
     me_handle: Optional[str] = None          # this bot's Telegram username, lower case
+    #: Aliases this bot has quarantined (#559): their traffic is ignored before any rule.
+    quarantined: FrozenSet[str] = frozenset()
+    #: The topic project's member aliases, normalised (design §6.4). ``None`` means
+    #: membership is not enforced here: the topic has no project, or its record carries no
+    #: members (a config-only project, or one older than 4.4), which keeps every bot bound
+    #: to its topics working in it.
+    members: Optional[FrozenSet[str]] = None
+    #: The project key the topic is bound to, for the non-member notice ("" when none).
+    project: str = ""
 
     def is_me(self, name: Optional[str]) -> bool:
         return name is not None and name in (self.me, self.me_handle)
@@ -43,6 +52,14 @@ class Facts:
     def i_am_linked(self) -> bool:
         return self.me in self.linked or (self.me_handle is not None
                                           and self.me_handle in self.linked)
+
+    @property
+    def i_am_member(self) -> bool:
+        """Whether this bot may act in the topic's project (§6.4); True without members."""
+        if self.members is None:
+            return True
+        return self.me in self.members or (self.me_handle is not None
+                                           and self.me_handle in self.members)
 
 
 @dataclass(frozen=True)
@@ -68,9 +85,18 @@ class Route:
     respond: bool
     reason: str
     refuse_unlinked: bool = False            # post the "isn't linked" notice
+    nonmember: str = ""                      # the project a non-member was kept out of
 
 
 def decide(facts: Facts, message: Message) -> Route:
+    if not facts.i_am_member:
+        # §6.4: outside the project's members the topic is ignored whoever wrote the message
+        # -- a peer, the project's coordinator or an ASSIGN line. Transport only, zero tokens.
+        return Route(False, f"registry: not a member of project {facts.project}",
+                     nonmember=facts.project)
+    if message.author is not None and message.author in facts.quarantined:
+        # A quarantined bot's traffic is dropped before routing, whatever it says (#559).
+        return Route(False, "quarantined")
     addressed = message.names_me or message.replies_to_me or message.handed_to_me
     named_me = (message.names_me if message.names_me_explicitly is None
                 else message.names_me_explicitly)

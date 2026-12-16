@@ -20,6 +20,11 @@ class TestRefusal(unittest.TestCase):
         self.assertIn("push a branch", push_refusal("developer", [line.format("main")]))
         self.assertIsNone(push_refusal("developer", [line.format("issue-7")]))
         self.assertIn("does not push", push_refusal("reviewer", [line.format("fix")]))
+        blocked = push_refusal("security-reviewer", [line.format("fix")])
+        self.assertIsNotNone(blocked, "the security-reviewer may push a PR branch")
+        self.assertIn("does not push", blocked)
+        # 5.9/§6.1: the architect pushes its design-doc branch, so it keeps developer limits.
+        self.assertIsNone(push_refusal("architect", [line.format("design-doc")]))
         self.assertIsNone(push_refusal("coordinator", [line.format("main")]))
 
     def test_only_the_coordinator_merges(self):
@@ -38,6 +43,11 @@ class TestRefusal(unittest.TestCase):
         self.assertIn("push a branch",
                       refusal("qa-tester", "git", ["push"], current_branch="master"))
         self.assertIn("does not push", refusal("reviewer", "git", ["push", "origin", "fix"]))
+        blocked = refusal("security-reviewer", "git", ["push", "origin", "fix"])
+        self.assertIsNotNone(blocked, "the security-reviewer may push a PR branch")
+        self.assertIn("does not push", blocked)
+        self.assertIsNone(
+            refusal("architect", "git", ["push", "origin", "design-doc"]))
         self.assertIsNone(refusal("coordinator", "git", ["push", "origin", "main"]))
         self.assertIn("push a branch",
                       refusal("developer", "git", ["-C", "repo", "push", "origin", "main"]))
@@ -216,12 +226,12 @@ class TestTheMergeGateThroughTheGuard(unittest.TestCase):
         self.assertNotIn("merged", done.stdout)
 
     def test_the_developers_own_verdict_is_refused(self):
-        done = self.merge("8", comments=["0636b79 Verdict: merge. QA: pass.\n— Codex"])
+        done = self.merge("8", comments=["0636b79 Verdict: merge.\nQA: pass at 0636b79.\n— Codex"])
         self.assertEqual(done.returncode, REFUSED)
         self.assertIn("own authors", done.stderr)
 
     def test_a_signed_reviewer_verdict_merges(self):
-        done = self.merge("8", comments=["0636b79 Verdict: merge. QA: pass.\n— Reasonix"])
+        done = self.merge("8", comments=["0636b79 Verdict: merge.\nQA: pass at 0636b79.\n— Reasonix"])
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("merged", done.stdout)
 

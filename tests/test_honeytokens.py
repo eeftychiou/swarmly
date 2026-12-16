@@ -2,8 +2,11 @@
 stopped (swarmly/honeytokens.py, the security.honeytokens wiring in the channel)."""
 
 import asyncio
+import hashlib
+import hmac
 import io
 import os
+import socket
 import tempfile
 import time
 import unittest
@@ -13,6 +16,8 @@ from types import SimpleNamespace as NS
 from unittest import mock
 
 from swarmly import honeytokens as ht
+from swarmly.telegram import control_press as cp
+from swarmly.telegram.presence import Pulse
 from swarmly.telegram.adapters import EchoAdapter
 from swarmly.telegram.adapters.base import AdapterReply, IncomingMessage, SubprocessAdapter
 from swarmly.telegram.adapters.hermes import HermesAdapter
@@ -533,9 +538,10 @@ class TestChannelTrip(_Tmp):
     def channel(self, adapter):
         return make_channel(self.config(), adapter=adapter)
 
-    def ask(self, channel, text="@HermesBot please check", **kw):
-        run(channel.handle_event(event(text, author_id=ADMIN_ID, username="alice",
-                                       is_bot=False, **kw)))
+    def ask(self, channel, text="@HermesBot please check", author_id=ADMIN_ID,
+            username="alice", is_bot=False, **kw):
+        run(channel.handle_event(event(text, author_id=author_id, username=username,
+                                       is_bot=is_bot, **kw)))
 
     def test_a_turn_that_reads_a_decoy_freezes_the_bot(self):
         store = self.planted()
@@ -547,7 +553,7 @@ class TestChannelTrip(_Tmp):
         posted = "\n".join(m["text"] for m in channel._test_sender.sent)
         self.assertNotIn(token.value, posted)           # the reply was dropped
         self.assertIn(token.id, posted)                 # the admin is told which decoy
-        self.assertIn("/resume@HermesBot", posted)
+        self.assertIn("/unquarantine@HermesBot", posted)
         self.assertIn("intent=FROZEN ref=honeytoken", posted)
         self.assertIsNotNone(ht.TokenStore.load(self.store_path).by_id()[token.id].burned)
 
@@ -562,16 +568,17 @@ class TestChannelTrip(_Tmp):
         self.assertEqual(channel._freeze_ref, "honeytoken")
         self.assertIn("transcript", "\n".join(m["text"] for m in channel._test_sender.sent))
 
-    def test_only_a_named_resume_lifts_it(self):
+    def test_no_resume_lifts_a_security_stop(self):
+        # 1.4 (#573): a security stop is released with the card code, not /resume.
         store = self.planted()
         channel = self.channel(_ReadsADecoy("Hermes", store.tokens[0].value))
         self.ask(channel)
         self.ask(channel, "/resume", message_id=2)
         self.assertTrue(channel._frozen)
         self.ask(channel, "/resume@HermesBot", message_id=3)
-        self.assertFalse(channel._frozen)
+        self.assertTrue(channel._frozen)
         posted = "\n".join(m["text"] for m in channel._test_sender.sent)
-        self.assertIn("intent=RESUMED ref=honeytoken", posted)   # peers see what was lifted
+        self.assertIn("/unquarantine@HermesBot", posted)
 
     def test_a_bare_resume_names_the_bots_still_frozen_on_a_honeytoken(self):
         store = self.planted()
@@ -803,3 +810,380 @@ class TestPlantOnStartOwners(_Tmp):
         (other / "config.yaml").unlink()                 # that bot was removed
         store, planted = ht.ensure_planted(self.config())
         self.assertIn(ht.BESIDE, planted)
+
+
+class TestSameHostQuarantine(_Tmp):
+    """1.5: same-host quarantine groups by an HMAC host fingerprint, never a hostname."""
+
+    def channel(self, **security):
+        values = {"honeytokens": True, "honeytokens_file": str(self.store_path),
+                  "host_secret": "host-secret"}
+        values.update(security)
+        cfg = make_config(adapter={"type": "echo", "cwd": str(self.workdir)},
+                          security=values)
+        cfg.source_path = self.agent_dir / "config.yaml"
+        return make_channel(cfg, adapter=EchoAdapter("Hermes"))
+
+    def test_the_pulse_carries_an_hmac_not_the_hostname(self):
+        channel = self.channel()
+        hostname = (socket.gethostname() or "").strip().lower()
+        expected = hmac.new(b"host-secret", hostname.encode("utf-8"),
+                            hashlib.sha256).hexdigest()[:16]
+        self.assertEqual(channel.own_pulse(1000.0).status.get("host"), expected)
+        host = channel.host_fingerprint()
+        self.assertEqual(len(host), 16)
+        self.assertNotIn(socket.gethostname(), host)
+        self.assertNotEqual(self.channel(host_secret="another").host_fingerprint(), host)
+        self.assertNotIn("host-secret", repr(channel.config.security))
+        unsigned = self.channel(host_secret="")
+        self.assertEqual(unsigned.host_fingerprint(), "")
+        self.assertNotIn("host", unsigned.own_pulse(1000.0).status)
+
+    def test_one_trip_covers_every_bot_with_the_same_fingerprint(self):
+        channel = self.channel()
+        host = channel.host_fingerprint()
+        stub = {"Codex": host, "Hermes": host, "Antigravity": "f" * 16, "Claude": host}
+        self.assertEqual(channel.quarantine_host_group("Codex", stub),
+                         {"codex", "hermes", "claude"})
+        self.assertEqual(channel.quarantine_host_group("Unknown", stub), {"unknown"})
+
+    def test_quarantine_host_off_covers_only_the_named_bot(self):
+        channel = self.channel(quarantine_host=False)
+        host = channel.host_fingerprint()
+        self.assertEqual(channel.quarantine_host_group(
+            "Codex", {"Codex": host, "Hermes": host}), {"codex"})
+        self.assertNotIn("host", channel.own_pulse(1000.0).status)
+
+    def test_mixed_case_aliases_normalise(self):
+        channel = self.channel()
+        host = channel.host_fingerprint()
+        stub = {"CoDeX": host, "hErMeS": host, "Antigravity": "f" * 16}
+        self.assertEqual(channel.quarantine_host_group("codex", stub),
+                         {"codex", "hermes"})
+        self.assertEqual(channel.quarantine_host_group("CoDeX", stub),
+                         {"codex", "hermes"})
+        channel.presence().note(Pulse(alias="CoDeX", at=1000.0, status={"host": host}))
+        self.assertIn("codex", channel.host_fingerprints())
+
+    def test_a_trip_quarantines_a_same_host_peer(self):
+        channel = self.channel()
+        channel.honeytokens = NS(burn=lambda hit: None)
+        host = channel.host_fingerprint()
+        other = self.channel(host_secret="other-host").host_fingerprint()
+        channel.presence().note(Pulse(alias="Codex", at=1000.0, status={"host": host}))
+        channel.presence().note(Pulse(alias="Antigravity", at=1000.0,
+                                      status={"host": other}))
+        run(channel._honeytoken_tripped(
+            ht.Hit(("ht-1",), "reply"),
+            event("hello", author_id=ADMIN_ID, username="alice", is_bot=False,
+                  message_id=1)))
+        self.assertTrue(channel._is_quarantined("codex"))
+        self.assertFalse(channel._is_quarantined("antigravity"))
+        self.assertTrue(channel._is_quarantined("hermes"))
+
+    def test_a_trip_quarantines_no_peer_when_host_quarantine_is_off(self):
+        channel = self.channel(quarantine_host=False)
+        channel.honeytokens = NS(burn=lambda hit: None)
+        channel.presence().note(Pulse(alias="Codex", at=1000.0,
+                                      status={"host": channel.host_fingerprint()}))
+        run(channel._honeytoken_tripped(
+            ht.Hit(("ht-1",), "reply"),
+            event("hello", author_id=ADMIN_ID, username="alice", is_bot=False,
+                  message_id=1)))
+        self.assertTrue(channel._is_quarantined("hermes"))
+        self.assertFalse(channel._is_quarantined("codex"))
+
+    def test_a_malformed_peer_fingerprint_is_ignored(self):
+        channel = self.channel()
+        host = channel.host_fingerprint()
+        channel.presence().note(Pulse(alias="Codex", at=1000.0, status={"host": host}))
+        channel.presence().note(Pulse(alias="Antigravity", at=1000.0,
+                                      status={"host": "héllo"}))
+        channel.presence().note(Pulse(alias="Claude", at=1000.0, status={"host": "abc"}))
+        with self.assertLogs("swarmly.telegram", level="WARNING") as caught:
+            self.assertEqual(channel.quarantine_host_group("codex"),
+                             {"codex", "hermes"})
+        self.assertEqual(channel.quarantine_host_group("antigravity"), {"antigravity"})
+        # A caller-supplied map is validated too, so a bad value cannot reach the compare.
+        self.assertEqual(channel.quarantine_host_group("claude", {"Claude": "héllo"}),
+                         {"claude"})
+        self.assertNotIn("antigravity", channel.host_fingerprints())
+        self.assertNotIn("claude", channel.host_fingerprints())
+        self.assertTrue(any("malformed" in line for line in caught.output), caught.output)
+
+    def test_the_hostname_is_lowercased_before_hashing(self):
+        with mock.patch("swarmly.telegram.channel.socket.gethostname",
+                        return_value="MyHost"):
+            channel = self.channel()
+            expected = hmac.new(b"host-secret", b"myhost",
+                                hashlib.sha256).hexdigest()[:16]
+            self.assertEqual(channel.host_fingerprint(), expected)
+
+    def test_a_changed_peer_fingerprint_keeps_the_pinned_value(self):
+        channel = self.channel()
+        host = channel.host_fingerprint()
+        other = self.channel(host_secret="other-host").host_fingerprint()
+        channel.presence().note(Pulse(alias="Codex", at=1000.0, status={"host": host}))
+        self.assertEqual(channel.host_fingerprints()["codex"], host)
+        channel.presence().note(Pulse(alias="Codex", at=1001.0, status={"host": other}))
+        with self.assertLogs("swarmly.telegram", level="WARNING") as caught:
+            self.assertEqual(channel.host_fingerprints()["codex"], host)
+        self.assertTrue(any("changed" in line and "codex" in line
+                            for line in caught.output), caught.output)
+        self.assertEqual(channel.quarantine_host_group("codex"), {"codex", "hermes"})
+
+    def test_a_pinned_fingerprint_survives_a_restart(self):
+        first = self.channel()
+        host = first.host_fingerprint()
+        first.presence().note(Pulse(alias="Codex", at=1000.0, status={"host": host}))
+        first.host_fingerprints()
+        second = self.channel(host_secret="other-host")
+        second.presence().note(Pulse(alias="Codex", at=1001.0,
+                                     status={"host": second.host_fingerprint()}))
+        self.assertEqual(second.host_fingerprints()["codex"], host)
+
+    def test_quarantine_host_without_a_secret_warns(self):
+        with self.assertLogs("swarmly.telegram", level="WARNING") as caught:
+            channel = self.channel(host_secret="")
+        self.assertTrue(any("host_secret is unset" in line for line in caught.output),
+                        caught.output)
+        self.assertEqual(channel.host_fingerprint(), "")
+
+    def test_two_hosts_with_different_secrets_do_not_group(self):
+        first = self.channel(host_secret="host-a")
+        second = self.channel(host_secret="host-b")
+        a, b = first.host_fingerprint(), second.host_fingerprint()
+        self.assertNotEqual(a, b)
+        self.assertEqual(first.quarantine_host_group(
+            "Codex", {"Codex": a, "Hermes": a, "Claude": b}), {"codex", "hermes"})
+        self.assertEqual(second.quarantine_host_group(
+            "Codex", {"Codex": b, "Hermes": a}), {"codex"})
+
+    def test_a_fingerprint_from_another_secret_does_not_match(self):
+        channel = self.channel()
+        stub = {"Codex": "a" * 16, "Hermes": channel.host_fingerprint(), "Claude": "b" * 16}
+        self.assertEqual(channel.quarantine_host_group("Codex", stub), {"codex"})
+
+    def test_the_group_comes_from_live_pulses_when_no_stub_is_given(self):
+        channel = self.channel()
+        host = channel.host_fingerprint()
+        channel.presence().note(Pulse(alias="Codex", at=1000.0, status={"host": host}))
+        channel.presence().note(Pulse(alias="Antigravity", at=1000.0,
+                                      status={"host": "c" * 16}))
+        channel.presence().note(Pulse(alias="Claude", at=1000.0, status={}))
+        self.assertEqual(channel.quarantine_host_group("Codex"), {"codex", "hermes"})
+
+
+class TestASecurityStopNeedsTheTypedAdmin(_Tmp):
+    """A honeytoken stop is never lifted by a resume: only the release code is.
+
+    The hole this pins: a CONTROL note and a local dashboard press both reach
+    ``_resume_self`` through ``_run_control_now`` and used to lift the stop, so whatever
+    tripped the decoy (or the page on its host) could release itself. 1.4 also refuses the
+    admin's typed /resume and points at /unquarantine with the card's code.
+    """
+
+    #: The desk's Telegram id: #558 gives it tiers 0 to 2, so it can reach the freeze guard.
+    DESK_ID = 4242
+
+    def config(self, on=True):
+        cfg = super().config(on)
+        cfg.desk.user_id = self.DESK_ID
+        return cfg
+
+    def frozen(self):
+        store = self.planted()
+        channel = make_channel(self.config(),
+                               adapter=_ReadsADecoy("Hermes", store.tokens[0].value))
+        self.ask(channel)
+        self.assertTrue(channel._frozen)
+        self.assertEqual(channel._freeze_ref, "honeytoken")
+        return channel
+
+    def ask(self, channel, text="@HermesBot please check", author_id=ADMIN_ID,
+            username="alice", is_bot=False, **kw):
+        run(channel.handle_event(event(text, author_id=author_id, username=username,
+                                       is_bot=is_bot, **kw)))
+
+    @staticmethod
+    def note_line():
+        return (f"CONTROL bot.resume target=Hermes by={ADMIN_ID} "
+                "at=2026-12-08T00:00:00Z state=done")
+
+    @staticmethod
+    def press_resume(channel):
+        return run(channel.handle_control_press(
+            cp.Press(user_id=ADMIN_ID, data="ctl:bot.resume", at=time.time())))
+
+    def test_a_control_note_cannot_resume_it(self):
+        channel = self.frozen()
+        said = channel.apply_control_note(self.note_line(), sender="DeskBot",
+                                          author_id=self.DESK_ID)
+        self.assertIn("honeytoken", said)
+        self.assertTrue(channel._frozen)
+        self.assertEqual(channel._freeze_ref, "honeytoken")
+
+    def test_a_local_page_resume_cannot_lift_it(self):
+        channel = self.frozen()
+        answer = self.press_resume(channel)
+        self.assertIn("honeytoken", answer)
+        self.assertTrue(channel._frozen)
+        self.assertEqual(channel._freeze_ref, "honeytoken")
+
+    def test_a_refused_resume_on_the_bots_own_page_leaves_no_done_note(self):
+        channel = self.frozen()
+        channel._test_sender.sent.clear()
+        self.press_resume(channel)
+        notes = [entry["text"] for entry in channel._test_sender.sent
+                 if "CONTROL bot.resume" in entry["text"]]
+        self.assertEqual(notes, [])
+
+    def test_an_admin_machine_resume_cannot_lift_it(self):
+        channel = self.frozen()
+        for message_id, line in enumerate((
+                "[A2A v1.1] STATUS to=Hermes intent=RESUME ref=honeytoken",
+                "[A2A v1.1] STATUS to=* intent=RESUME ref=honeytoken"), start=20):
+            self.ask(channel, line, message_id=message_id)
+            self.assertTrue(channel._frozen, line)
+            self.assertEqual(channel._freeze_ref, "honeytoken")
+
+    def test_a_machine_freeze_cannot_weaken_the_ref(self):
+        channel = self.frozen()
+        self.ask(channel, "[A2A v1.1] STATUS to=Hermes intent=FREEZE ref=pause")
+        self.assertTrue(channel._frozen)
+        self.assertEqual(channel._freeze_ref, "honeytoken")
+        self.assertIn("honeytoken", self.press_resume(channel))
+        self.assertEqual(channel._freeze_ref, "honeytoken")
+
+    def test_a_machine_resume_still_lifts_a_pause_and_a_quota_freeze(self):
+        for ref in ("pause", "quota"):
+            with self.subTest(ref=ref):
+                channel = make_channel(self.config(), adapter=EchoAdapter("Hermes"))
+                channel._set_frozen(True, ref, time.time() + 600 if ref == "quota" else None)
+                self.ask(channel, f"[A2A v1.1] STATUS to=Hermes intent=RESUME ref={ref}",
+                         message_id=30)
+                self.assertFalse(channel._frozen)
+
+    def test_a_refused_note_leaves_a_log_line(self):
+        channel = self.frozen()
+        with self.assertLogs("swarmly.telegram", level="WARNING") as caught:
+            said = channel.apply_control_note(self.note_line(), sender="DeskBot",
+                                              author_id=self.DESK_ID)
+        self.assertIn("honeytoken", said)
+        self.assertTrue(any("control note: bot.resume refused" in line
+                            for line in caught.output), caught.output)
+
+    def test_the_pulse_carries_the_freeze_ref(self):
+        channel = self.frozen()
+        self.assertEqual(channel.own_pulse(1000.0).status.get("freeze_ref"), "honeytoken")
+
+    def test_a_page_resume_refuses_a_freeze_learned_from_a_pulse(self):
+        for status, expected in (
+                ({"state": "paused"}, "older peer"),
+                ({"state": "paused", "freeze_ref": "honeytoken"}, "honeytoken")):
+            with self.subTest(status=status):
+                channel = make_channel(self.config(), adapter=EchoAdapter("Hermes"))
+                channel._peers_frozen.clear()          # each subtest starts with no table
+                channel._freeze_from_pulse("Codex", NS(frozen=True, status=status))
+                self.assertEqual(channel._peers_frozen["Codex"]["ref"],
+                                 status.get("freeze_ref", "pause"))
+                channel._test_sender.sent.clear()
+                answer = run(channel.handle_control_press(
+                    cp.Press(user_id=ADMIN_ID, data="ctl:bot.resume:Codex", at=time.time())))
+                self.assertIn(expected, answer)
+                self.assertNotIn("done", answer.lower())
+                notes = [entry["text"] for entry in channel._test_sender.sent
+                         if "CONTROL bot.resume" in entry["text"]]
+                self.assertEqual(notes, [])
+
+    def test_a_pulse_ref_updates_a_saved_peer_entry(self):
+        for saved in ({"ref": "pause", "until": None},
+                      {"ref": "pause", "until": None, "ref_known": False}):
+            with self.subTest(saved=saved):
+                channel = make_channel(self.config(), adapter=EchoAdapter("Hermes"))
+                channel._peers_frozen["Codex"] = dict(saved)
+                channel._freeze_from_pulse("Codex", NS(frozen=True, status={
+                    "state": "paused", "freeze_ref": "honeytoken"}))
+                self.assertEqual(channel._peers_frozen["Codex"]["ref"], "honeytoken")
+                self.assertNotIn("ref_known", channel._peers_frozen["Codex"])
+                channel._test_sender.sent.clear()
+                answer = run(channel.handle_control_press(
+                    cp.Press(user_id=ADMIN_ID, data="ctl:bot.resume:Codex", at=time.time())))
+                self.assertIn("honeytoken", answer)
+                notes = [entry["text"] for entry in channel._test_sender.sent
+                         if "CONTROL bot.resume" in entry["text"]]
+                self.assertEqual(notes, [])
+
+    def test_a_ref_less_pulse_fails_closed_on_a_saved_pause(self):
+        channel = make_channel(self.config(), adapter=EchoAdapter("Hermes"))
+        channel._peers_frozen["Codex"] = {"ref": "pause", "until": None}
+        channel._freeze_from_pulse("Codex", NS(frozen=True, status={"state": "paused"}))
+        channel._test_sender.sent.clear()
+        answer = run(channel.handle_control_press(
+            cp.Press(user_id=ADMIN_ID, data="ctl:bot.resume:Codex", at=time.time())))
+        self.assertIn("cannot confirm", answer)
+        notes = [entry["text"] for entry in channel._test_sender.sent
+                 if "CONTROL bot.resume" in entry["text"]]
+        self.assertEqual(notes, [])
+        self.assertEqual(channel._peers_frozen["Codex"]["ref"], "pause")
+        self.assertIs(channel._peers_frozen["Codex"].get("ref_known"), False)
+
+    def test_a_ref_less_pulse_leaves_a_saved_security_ref_alone(self):
+        channel = make_channel(self.config(), adapter=EchoAdapter("Hermes"))
+        channel._peers_frozen["Codex"] = {"ref": "honeytoken", "until": None}
+        channel._freeze_from_pulse("Codex", NS(frozen=True, status={"state": "paused"}))
+        self.assertEqual(channel._peers_frozen["Codex"]["ref"], "honeytoken")
+        self.assertNotIn("ref_known", channel._peers_frozen["Codex"])
+
+    def test_a_weaker_pulse_does_not_downgrade_a_security_ref(self):
+        channel = make_channel(self.config(), adapter=EchoAdapter("Hermes"))
+        channel._peers_frozen["Codex"] = {"ref": "honeytoken", "until": None}
+        for status in ({"state": "paused", "freeze_ref": "pause"},
+                       {"state": "paused"}):
+            channel._freeze_from_pulse("Codex", NS(frozen=True, status=status))
+            self.assertEqual(channel._peers_frozen["Codex"]["ref"], "honeytoken")
+
+    def test_a_cross_bot_page_resume_does_not_claim_done(self):
+        channel = make_channel(self.config(), adapter=EchoAdapter("Hermes"))
+        channel._peers_frozen["Codex"] = {"ref": "honeytoken", "until": None}
+        channel._test_sender.sent.clear()
+        answer = run(channel.handle_control_press(
+            cp.Press(user_id=ADMIN_ID, data="ctl:bot.resume:Codex", at=time.time())))
+        self.assertIn("honeytoken", answer)
+        notes = [entry["text"] for entry in channel._test_sender.sent
+                 if "CONTROL bot.resume" in entry["text"]]
+        self.assertEqual(notes, [])
+
+    def test_a_synthetic_named_resume_cannot_lift_it(self):
+        channel = self.frozen()
+        channel._handle_pause(channel._control_event("resume", "@HermesBot"))
+        self.assertTrue(channel._frozen)
+        self.assertEqual(channel._freeze_ref, "honeytoken")
+
+    def test_a_typed_resume_from_a_non_admin_cannot_lift_it(self):
+        channel = self.frozen()
+        self.ask(channel, "/resume@HermesBot", author_id=987654321,
+                 username="intruder", message_id=2)
+        self.assertTrue(channel._frozen)
+        self.assertEqual(channel._freeze_ref, "honeytoken")
+
+    def test_the_admins_typed_resume_is_refused_until_unquarantine(self):
+        channel = self.frozen()
+        self.ask(channel, "/resume@HermesBot", message_id=3)
+        self.assertTrue(channel._frozen)
+        posted = "\n".join(m["text"] for m in channel._test_sender.sent)
+        self.assertIn("/unquarantine@HermesBot", posted)
+
+    def test_a_page_resume_still_lifts_a_pause(self):
+        channel = make_channel(self.config(), adapter=EchoAdapter("Hermes"))
+        channel._set_frozen(True, "pause")
+        self.press_resume(channel)
+        self.assertFalse(channel._frozen)
+
+    def test_a_control_note_resume_still_lifts_a_quota_freeze(self):
+        channel = make_channel(self.config(), adapter=EchoAdapter("Hermes"))
+        channel._set_frozen(True, "quota", time.time() + 600)
+        said = channel.apply_control_note(self.note_line(), sender="DeskBot",
+                                          author_id=self.DESK_ID)
+        self.assertEqual(said, "applied: bot.resume")
+        self.assertFalse(channel._frozen)

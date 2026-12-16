@@ -17,6 +17,7 @@ at all keeps the gitbus paths, which is what ``state.backend: off`` means.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import logging
 import time
@@ -31,6 +32,20 @@ if TYPE_CHECKING:  # pragma: no cover
 
 logger = logging.getLogger("swarmly.telegram.state_link")
 
+
+@contextlib.contextmanager
+def _api_kind(kind: str):
+    """Label the Bot API calls made inside this block for the #704 counter."""
+    try:
+        from swarmly.telegram import api_watch
+        manager = api_watch.call_kind(kind)
+    except Exception:                              # noqa: BLE001 - watching is optional
+        yield
+        return
+    with manager:
+        yield
+
+
 #: The store lease's time to live, as today's lease.
 LEASE_TTL_SECONDS = 600.0
 #: A new snapshot at most this often, unless many writes piled up since the last one: each
@@ -39,6 +54,15 @@ SNAPSHOT_EVERY_SECONDS = 900.0
 SNAPSHOT_AFTER_OPS = 25
 #: Telegram's flood control: wait what it asks, this many times, before giving up.
 RETRIES = 3
+
+def _item_of_link(link: Any) -> str:
+    """The ``#N`` a work link names, or "" (a folder, a task or an unnumbered link names none).
+
+    An owed row is keyed by the item, so a phase becomes a row fact only when the link can be
+    named; the identity rules live in one place, :func:`swarmly.telegram.owed.item_of`.
+    """
+    from swarmly.telegram.owed import item_of
+    return item_of(getattr(link, "title", "")) or item_of(getattr(link, "ref", ""))
 
 
 def _date(message: Any) -> float:
@@ -58,12 +82,44 @@ def _note_pulse(channel: Any, chat: int, message_id: int, topic: Any) -> None:
         note(chat, message_id, topic)
 
 
+class ReadOnlyStoreError(RuntimeError):
+    """A read-only reader (the desk) tried to write the store."""
+
+
 class ChannelIO(TelegramIO):
     """Swarm pulse, reached through the transport's bot. Store lines are sent directly, not
-    through the paced reply path: they are small, rare, and their message date is needed."""
+    through the paced reply path: they are small, rare, and their message date is needed.
 
-    def __init__(self, channel: "AgentChannel") -> None:
+    ``read_only`` is the desk's mode: reads (the pin) work, every write refuses loudly rather
+    than half-writing the swarm's record.
+    """
+
+    def __init__(self, channel: "AgentChannel", *, read_only: bool = False) -> None:
         self.channel = channel
+        self.read_only = read_only
+        #: >0 only inside :meth:`writable` -- the desk's one admin-action write (4.6).
+        self._writer = 0
+        self._write_gate = asyncio.Lock()
+
+    def _write_guard(self) -> None:
+        if self.read_only and not self._writer:
+            raise ReadOnlyStoreError("this reader is read-only: the desk never writes the store")
+
+    @contextlib.asynccontextmanager
+    async def writable(self):
+        """Open the write guard for one admin action (4.6), then close it again.
+
+        Only :meth:`StateLink.admin_write` uses this, and only for ``project/`` keys. The
+        gate serialises those writes, so a first action cannot still be inside it while a
+        second one starts, and nothing else the desk does -- its beat, its reads -- can ride
+        the window.
+        """
+        async with self._write_gate:
+            self._writer += 1
+            try:
+                yield
+            finally:
+                self._writer -= 1
 
     async def _place(self) -> Any:
         chat = int(self.channel.config.identity.home_channel_id or 0)
@@ -92,7 +148,9 @@ class ChannelIO(TelegramIO):
 
     async def _post(self, method: Any, chat: int, topic: int, **kwargs: Any) -> Any:
         try:
-            return await self._call(method, chat_id=chat, message_thread_id=topic, **kwargs)
+            with _api_kind("state"):
+                return await self._call(method, chat_id=chat, message_thread_id=topic,
+                                        **kwargs)
         except Exception as exc:                       # noqa: BLE001 - re-raised
             if "thread not found" in str(exc).lower():
                 gone = getattr(self.channel, "pulse_topic_gone", None)
@@ -101,6 +159,7 @@ class ChannelIO(TelegramIO):
             raise
 
     async def post_line(self, text: str) -> Posted:
+        self._write_guard()
         chat, topic = await self._pulse_place()
         sent = await self._post(self.channel.bot.send_message, chat, topic, text=text,
                                 disable_notification=True, disable_web_page_preview=True,
@@ -109,6 +168,7 @@ class ChannelIO(TelegramIO):
         return Posted(int(sent.message_id), _date(sent))
 
     async def post_file(self, name: str, data: bytes, caption: str) -> Posted:
+        self._write_guard()
         from aiogram.types import BufferedInputFile
         chat, topic = await self._pulse_place()
         sent = await self._post(self.channel.bot.send_document, chat, topic,
@@ -119,13 +179,17 @@ class ChannelIO(TelegramIO):
         return Posted(int(sent.message_id), _date(sent))
 
     async def pin(self, message_id: int) -> None:
+        self._write_guard()
         chat, _ = await self._place()
-        await self.channel.bot.pin_chat_message(chat_id=chat, message_id=message_id,
-                                                disable_notification=True)
+        with _api_kind("state"):
+            await self.channel.bot.pin_chat_message(chat_id=chat, message_id=message_id,
+                                                    disable_notification=True)
 
     async def unpin(self, message_id: int) -> None:
+        self._write_guard()
         chat, _ = await self._place()
-        await self.channel.bot.unpin_chat_message(chat_id=chat, message_id=message_id)
+        with _api_kind("state"):
+            await self.channel.bot.unpin_chat_message(chat_id=chat, message_id=message_id)
 
     async def pinned(self) -> Optional[Pinned]:
         chat, _ = await self._place()
@@ -146,11 +210,14 @@ class ChannelIO(TelegramIO):
 
 
 class StateLink:
-    """One bot's store, in shadow."""
+    """One bot's store, or -- with ``read_only`` -- the desk's read of the same store."""
 
-    def __init__(self, channel: "AgentChannel", *, clock: Any = time.time) -> None:
+    def __init__(self, channel: "AgentChannel", *, clock: Any = time.time,
+                 read_only: bool = False) -> None:
         self.channel = channel
         self.clock = clock
+        #: The desk's mode: the store is read, never written (no beat, no pin, no snapshot).
+        self.read_only = read_only
         settings = getattr(channel.config, "state", None)
         self.backend = str(getattr(settings, "backend", "off") or "off").lower()
         self.mode = str(getattr(settings, "mode", "shadow") or "shadow").lower()
@@ -171,6 +238,12 @@ class StateLink:
         #: message is seen there again (a closed topic can be reopened).
         self._closed: Set[int] = set()
         self.store: Optional[TelegramStore] = None
+        #: The store's quarantine records: alias -> record (#559). A local overlay (a DM-borne
+        #: hit) lives on the channel, not here.
+        self.quarantine: Dict[str, Dict[str, Any]] = {}
+        #: Admin-signed release records by event (#676): only valid signatures for the key's
+        #: own event are kept; every reader's quarantine fold ignores the rest.
+        self.quarantine_releases: Dict[str, Dict[str, Any]] = {}
         self.error = ""
         self._last_beat = float("-inf")
         #: When this bot last rebuilt itself from the pin because a peer disagreed (#477).
@@ -197,16 +270,29 @@ class StateLink:
         if not self.enabled or self.store is not None:
             return
         from swarmly.telegram.channel import _state_file
-        self.store = TelegramStore(self.channel.config.identity.alias, ChannelIO(self.channel),
+        self.store = TelegramStore(self.channel.config.identity.alias,
+                                   ChannelIO(self.channel, read_only=self.read_only),
                                    clock=self.clock, cache=_state_file(self.channel.config,
                                                                        "state"))
         self._starting = asyncio.get_running_loop().create_task(self._start())
+
+    async def wait_started(self) -> None:
+        """Wait for the background ``start()`` read; a no-op for an injected store."""
+        task = self._starting
+        if task is not None:
+            await task
 
     async def _start(self) -> None:
         assert self.store is not None
         try:
             await self.store.start()
             self.error = ""
+            if not self.read_only:
+                # These two put the store's record into this bot's local files/router; a
+                # reader (the desk) has neither and must not write either (#588 review).
+                self.sync_approvals(self.store)
+                self.sync_projects(self.store)
+            self.refresh_quarantine()
             logger.info("state: ready at position %s, hash %s", self.store.log.last_pos,
                         self.store.state_hash())
         except Exception as exc:                       # noqa: BLE001 - shadow: never fatal
@@ -227,9 +313,132 @@ class StateLink:
             async def read() -> bytes:
                 buffer = await bot.download(document.file_id, destination=io.BytesIO())
                 return buffer.getvalue()
-        return self.store.ingest(message_id=int(event.message_id or 0), date=_date(raw),
+        took = self.store.ingest(message_id=int(event.message_id or 0), date=_date(raw),
                                  author=self.channel._alias_for(event),
                                  text=event.text or "", read_file=read)
+        self.refresh_quarantine()
+        return took
+
+    def refresh_quarantine(self) -> None:
+        """Rebuild the quarantine view from the store's ``quarantine/<alias>`` keys (#559)."""
+        store = self.store
+        if store is None:
+            return
+        try:
+            from swarmly.telegram import admin_release
+            public_key = str(getattr(getattr(self.channel.config, "security", None),
+                                     "admin_public_key", "") or "").strip()
+            records: Dict[str, Dict[str, Any]] = {}
+            for key in store.keys("quarantine/"):
+                alias = K.quarantined_alias(key)
+                entry = store.log.get(key)
+                value = entry.value if entry is not None else None
+                if alias and isinstance(value, dict):
+                    records[alias.lower()] = {**dict(value),
+                                              "_writer": str(entry.writer or "").lower()}
+            self.quarantine = records
+            releases: Dict[str, Dict[str, Any]] = {}
+            for key in store.keys("release/"):
+                event = K.release_event(key)
+                entry = store.log.get(key)
+                value = entry.value if entry is not None else None
+                if event and isinstance(value, dict) \
+                        and admin_release.verify_release(value, event, public_key):
+                    releases[event] = {**dict(value),
+                                       "_writer": str(entry.writer or "").lower()}
+            self.quarantine_releases = releases
+        except Exception:                              # noqa: BLE001 - never kill a beat
+            logger.warning("state: could not read the quarantine records", exc_info=True)
+            return
+        # A record that another bot wrote and then deleted before the next view would never
+        # become sticky on this bot: hand the channel every value the log held, oldest first
+        # (#570 review).
+        remember = getattr(self.channel, "_remember_quarantine_history", None)
+        if callable(remember):
+            try:
+                remember(self.quarantine_history())
+            except Exception:                          # noqa: BLE001 - never kill a beat
+                logger.warning("state: could not hand over the quarantine history",
+                               exc_info=True)
+
+    def quarantine_history(self) -> List[Tuple[str, Dict[str, Any], str]]:
+        """Every ``quarantine/<alias>`` value this log has held, oldest first (#570 review)."""
+        store = self.store
+        log = getattr(store, "log", None) if store is not None else None
+        if log is None:
+            return []
+        history: List[Tuple[str, Dict[str, Any], str]] = []
+        try:
+            for key, entry in (getattr(log, "base", None) or {}).items():
+                alias = K.quarantined_alias(key)
+                if alias and isinstance(entry.value, dict):
+                    history.append((alias, entry.value, str(entry.writer or "")))
+            for op in getattr(log, "ops", None) or ():
+                alias = K.quarantined_alias(op.key)
+                if alias and isinstance(op.value, dict):
+                    history.append((alias, op.value, str(op.writer or "")))
+        except Exception:                              # noqa: BLE001 - a log is not the beat
+            logger.warning("state: could not read the quarantine history", exc_info=True)
+            return []
+        return history
+
+    async def admin_write(self, key: str, value: Optional[Dict[str, Any]]) -> Any:
+        """The desk's one write path (§10, 4.6): a project record, nothing else.
+
+        The desk is a read-only reader by design (2.3). An admin's project action needs the
+        store written, so this narrow door exists: ``project/<key>`` with one non-empty key
+        segment only -- never another prefix and never a second path segment -- one write at
+        a time, through the same CAS the workers use. Every other write still raises
+        :class:`ReadOnlyStoreError`.
+        """
+        store = self.store
+        if store is None or not getattr(store, "ready", False):
+            raise ReadOnlyStoreError("the store is not ready")
+        text = str(key or "")
+        segment = text[len("project/"):] if text.startswith("project/") else ""
+        if not segment or "/" in segment:
+            raise ReadOnlyStoreError(f"the desk may only write a project record, not {key}")
+        if not self.read_only:
+            return await store.write(key, value)
+        io = getattr(store, "io", None)
+        writable = getattr(io, "writable", None)
+        if callable(writable):
+            async with writable():
+                return await store.write(key, value)
+        return await store.write(key, value)     # an injected IO with no read-only guard
+
+    async def write_quarantine(self, alias: str, record: Dict[str, Any]) -> bool:
+        """Write ``quarantine/<alias>``. False when the store is off or the write lost."""
+        store = self.store
+        if store is None or not store.ready:
+            return False
+        try:
+            result = await store.write(K.quarantine(alias), record)
+        except Exception:                              # noqa: BLE001 - the caller falls back
+            logger.warning("state: quarantine write failed", exc_info=True)
+            return False
+        if result.applied:
+            self.quarantine[str(alias).lower()] = {
+                **dict(record),
+                "_writer": str(getattr(self.channel.config.identity, "alias", "")).lower()}
+        return bool(result.applied)
+
+    async def write_quarantine_release(self, event: str,
+                                       record: Dict[str, Any]) -> bool:
+        """Write an admin-signed release record under ``release/<event>`` (#676)."""
+        store = self.store
+        if store is None or not store.ready or not event or not isinstance(record, dict):
+            return False
+        try:
+            result = await store.write(K.quarantine_release(event), record)
+        except Exception:                              # noqa: BLE001 - the caller falls back
+            logger.warning("state: quarantine release write failed", exc_info=True)
+            return False
+        if result.applied:
+            self.quarantine_releases[str(event)] = {
+                **dict(record),
+                "_writer": str(getattr(self.channel.config.identity, "alias", "")).lower()}
+        return bool(result.applied)
 
     # -- the beat --------------------------------------------------------------------------
     #: How often a diverged bot may rebuild from the pin (#477): a beat is a minute apart, and
@@ -238,6 +447,8 @@ class StateLink:
 
     async def beat(self, *, now: Optional[float] = None) -> str:
         """Called from the heartbeat. Returns what it did, for the log and a test."""
+        if self.read_only:
+            return "read-only"
         store = self.store
         if store is None:
             return "off"
@@ -249,6 +460,11 @@ class StateLink:
         done = []
         try:
             await store.refresh()
+            self.refresh_quarantine()
+            if self.sync_approvals(store):
+                done.append("approvals")
+            if self.sync_projects(store):
+                done.append("projects")
             holder_beat = False
             if self.lease_mode == "store" and store.holds_lease():
                 holder_beat = True                      # check_lease renews the lease itself
@@ -297,6 +513,8 @@ class StateLink:
                 healed = await self._resync_if_diverged(store, moment)
                 if healed:
                     done.append(healed)
+                    self.sync_approvals(store)
+                    self.sync_projects(store)
             # The table itself: published every heartbeat, as gitbus pushed each row at once
             # -- a debt must not wait out the state cadence to be seen.
             await self._owed_beat(store, moment, done)
@@ -351,12 +569,13 @@ class StateLink:
         """The coordinator's reply in a topic: record its LINK/ASSIGN/PHASE lines (the lease
         holder only -- it alone writes topic records). The peers it names (``named``: their
         Telegram handles) are linked too: the coordinator's mention is how an agent joins a
-        topic."""
-        from swarmly.state.links import parse_lines
-        lines = parse_lines(text) if text else []
+        topic. Refused lines are reported back, never dropped quietly (#719)."""
+        from swarmly.state.links import parse_lines_with_refusals
+        lines, refused = parse_lines_with_refusals(text) if text else ([], [])
         handles = list(named or [])
         self._record_in_topic(chat_id, thread_id, lines, handles,
-                              K.norm(self.channel.config.identity.alias))
+                              K.norm(self.channel.config.identity.alias),
+                              refused=refused)
 
     def note_admin_mentions(self, chat_id: int, thread_id: Optional[int],
                             named: list, author_id: Optional[int]) -> None:
@@ -400,9 +619,12 @@ class StateLink:
         return out
 
     def _record_in_topic(self, chat_id: int, thread_id: Optional[int], lines: list,
-                         handles: list, by: str) -> None:
+                         handles: list, by: str,
+                         refused: Optional[List[Tuple[str, str]]] = None) -> None:
         store = self.store
-        if store is None or not store.ready or thread_id is None or not (lines or handles):
+        malformed = list(refused or [])
+        if store is None or not store.ready or thread_id is None \
+                or not (lines or handles or malformed):
             return
         if int(chat_id) != int(self.channel.config.identity.home_channel_id or 0):
             return
@@ -419,27 +641,146 @@ class StateLink:
                 if alias and K.norm(alias) not in have and self._bare(handle) not in have \
                         and alias not in agents:
                     agents.append(alias)
-            if not agents and not lines:
+            if not agents and not lines and not malformed:
                 return                                 # all linked already: no write
         name = self.channel.topics.name(chat_id, thread_id) or ""
 
         async def record() -> None:
+            done_items: List[str] = []
+            refusals: List[Tuple[str, str]] = list(malformed)
             try:
                 async with self.topic_lock:
                     ops = self._ops(thread_id)
                     await store.refresh()
                     topic = ops.topic(thread_id, name)
+                    start = len(topic.history)
                     done = ops.apply(topic, lines, by)
+                    refusals += self._line_refusals(lines, done)
                     done += [ops.link_agent(topic, alias, by) for alias in agents]
                     saved = await ops.save(thread_id, topic)
+                    if saved:
+                        done_items = self._done_items(topic, start)
                 if saved:
                     logger.info("registry: topic %s: %s", thread_id, "; ".join(done))
             except Exception:                          # noqa: BLE001 - shadow: never fatal
                 logger.warning("registry: the reply's lines were not recorded", exc_info=True)
+                return
+            await self._report_refusals(chat_id, thread_id, refusals)
+            self._settle_owed_items(done_items)
         task = asyncio.get_running_loop().create_task(record())
         self._tasks = getattr(self, "_tasks", set())
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    #: One refusal notice per topic and refused line(s), and one sender wake per topic, in
+    #: this many clock seconds: a sender that repeats the same bad line is logged every time
+    #: but not woken in a loop (#719, #732 review).
+    REFUSAL_REPEAT_SECONDS = 600.0
+
+    @staticmethod
+    def _line_refusals(lines: list, done: list) -> List[Tuple[str, str]]:
+        """The ``(line, reason)`` pairs for the lines ``RegistryOps.apply`` refused."""
+        from swarmly.state.links import describe_line
+        out: List[Tuple[str, str]] = []
+        for line, said in zip(lines, done):
+            if isinstance(said, str) and said.startswith("refused:"):
+                out.append((describe_line(line), said[len("refused:"):].strip()))
+        return out
+
+    async def _report_refusals(self, chat_id: int, thread_id: Optional[int],
+                               refusals: List[Tuple[str, str]], *,
+                               wake: bool = True) -> None:
+        """Log every refused control line and report it back visibly (#719).
+
+        The notice goes into the topic (visible to the admin and peers) and, once per repeat
+        window, into the sender's own token space as a transport notice so the bot that
+        emitted the line re-plans instead of assuming it was recorded. The sender wake is
+        throttled once per topic per window (a corrected line that is still wrong in a new
+        way gets a notice but no new model turn); the notice keeps its per-line key. *wake*
+        is false for the admin's own ``/topic`` pin, which the coordinator did not write.
+        A channel double with neither hook still gets the log lines; reporting never fails
+        the record."""
+        if not refusals:
+            return
+        for line, reason in refusals:
+            logger.warning("registry: refused control line in topic %s: %s — %s",
+                           thread_id, line, reason)
+        now = float(self.clock())
+        told = self.__dict__.setdefault("_refusal_told", {})
+        woke = self.__dict__.setdefault("_refusal_wake_told", {})
+        for table in (told, woke):
+            for stale in [key for key, at in table.items()
+                          if now - float(at or 0) >= self.REFUSAL_REPEAT_SECONDS]:
+                table.pop(stale, None)
+        key = (int(chat_id), thread_id, tuple(refusals))
+        send_notice = key not in told
+        if send_notice:
+            told[key] = now
+        topic_key = (int(chat_id), thread_id)
+        wake_sender = wake and topic_key not in woke
+        if wake_sender:
+            woke[topic_key] = now
+        notice = "\n".join(f"⚠️ Registry refused: {line} — {reason}"
+                           for line, reason in refusals)
+        send = getattr(self.channel, "send", None)
+        if send_notice and callable(send):
+            try:
+                await send(notice, chat_id=chat_id, thread_id=thread_id, silent=True,
+                           notice=True, allow_when_frozen=True, address_peers=False)
+            except Exception:                          # noqa: BLE001 - shadow: never fatal
+                logger.warning("registry: could not post the refusal notice", exc_info=True)
+        own = getattr(self.channel, "_run_own_task", None)
+        if wake_sender and callable(own):
+            topics = getattr(self.channel, "topics", None)
+            name = (topics.name(chat_id, thread_id)
+                    if callable(getattr(topics, "name", None)) else None)
+            brief = ("[Transport notice] The transport refused your registry control line(s) "
+                     "in this topic: " + "; ".join(f"{line} — {reason}"
+                                                   for line, reason in refusals)
+                     + ". Those lines changed nothing; write them corrected in your next "
+                     "reply (for example `LINK:` a ref before `ASSIGN:`/`PHASE:` on it).")
+            try:
+                own(brief, chat_id, thread_id, name)
+            except Exception:                          # noqa: BLE001 - shadow: never fatal
+                logger.warning("registry: could not wake the sender about the refusal",
+                               exc_info=True)
+
+    @staticmethod
+    def _done_items(topic: Any, start: int) -> List[str]:
+        """The items whose phase this change moved to ``done``, from the registry's history.
+
+        Reading the history, not the lines, is what makes "authorized" and "applied" the same
+        thing: ``_phase`` records a change only when the phase actually moved, so a repeated
+        ``PHASE: #N done`` (already done) settles nothing and cannot close a newer row (#603).
+        """
+        found: List[str] = []
+        for change in topic.history[start:]:
+            if str(getattr(change, "field", "") or "") != "phase" \
+                    or str(getattr(change, "to", "") or "") != "done":
+                continue
+            link = topic.link(str(getattr(change, "link", "") or ""))
+            item = _item_of_link(link) if link is not None else ""
+            if item and item not in found:
+                found.append(item)
+        return found
+
+    def _settle_owed_items(self, items: List[str]) -> None:
+        """Close the owed rows of the items whose phase just became done (#603).
+
+        The registry write has landed; a settlement that fails is logged and never undoes it.
+        A channel without the owed table (a shadow/test double) simply settles nothing.
+        """
+        settle = getattr(self.channel, "owed_settle_item_done", None)
+        if not callable(settle):
+            return
+        for item in items:
+            try:
+                closed = settle(item)
+            except Exception:                      # noqa: BLE001 - the registry write stands
+                logger.warning("owed: could not settle the rows for %s", item, exc_info=True)
+                continue
+            if closed:
+                logger.info("owed: PHASE done on %s closed %d row(s)", item, len(closed))
 
     def route_facts(self, chat_id: int, thread_id: Optional[int]) -> Optional[Any]:
         """The registry's facts for routing a message in this topic, or None when routing
@@ -459,7 +800,11 @@ class StateLink:
         pulse = getattr(self.channel, "_pulse_topic", None)
         if callable(pulse) and pulse() == thread_id:
             return None                        # transport-only: nothing there is routed
-        holder = store.holder()
+        chooser = getattr(self.channel, "routing_coordinator", None)
+        found = chooser(chat_id, thread_id) if callable(chooser) else None
+        # §6.3: a project topic routes by its project's lease; General and unbound topics by
+        # the swarm's (5.3c). A non-string answer (a stubbed channel) keeps the swarm holder.
+        holder = str(found).strip() if isinstance(found, str) else store.holder()
         data = store.read(K.topic(thread_id))
         if not holder or (data and data.get("status") == "closed"):
             return None
@@ -600,12 +945,14 @@ class StateLink:
 
         async def record() -> None:
             from swarmly.state.records import now_iso
+            refusals: List[Tuple[str, str]] = []
             try:
                 async with self.topic_lock:
                     ops = self._ops(thread_id)
                     await store.refresh()
                     topic = ops.topic(thread_id, name)
                     done = ops.apply(topic, lines, by)
+                    refusals = self._line_refusals(lines, done)
                     stamp = now_iso(self.clock)
                     for ref in refs:
                         link = ops.find(topic, ref)
@@ -617,6 +964,8 @@ class StateLink:
                     logger.info("registry: /topic in %s: %s", thread_id, "; ".join(done))
             except Exception:                          # noqa: BLE001 - shadow: never fatal
                 logger.warning("registry: /topic was not recorded", exc_info=True)
+                return
+            await self._report_refusals(chat_id, thread_id, refusals, wake=False)
         self._spawn(record())
 
     def _spawn(self, work: Any) -> None:
@@ -801,14 +1150,19 @@ class StateLink:
         topic = ops.topic(event.thread_id,
                           self.channel.topics.name(event.chat_id, event.thread_id) or "")
         by = f"admin:{event.author_id}" if event.author_id is not None else "admin"
-        from swarmly.state.links import PhaseLine, parse_lines
+        from swarmly.state.links import PhaseLine, parse_lines_with_refusals
+        from swarmly.state.records import RecordError
+        start = len(topic.history)
         try:
             if command == "link" and args:
                 if args[0].startswith("@"):
                     said = ops.link_agent(topic, args[0].lstrip("@"), by)
                 else:
-                    said = "; ".join(ops.apply(topic, parse_lines("LINK: " + " ".join(args)),
-                                               by)) or "nothing to link"
+                    lines, refused = parse_lines_with_refusals("LINK: " + " ".join(args))
+                    if refused:
+                        return "Not changed: " + "; ".join(f"{line} — {reason}"
+                                                           for line, reason in refused)
+                    said = "; ".join(ops.apply(topic, lines, by)) or "nothing to link"
             elif command == "unlink" and args:
                 said = ops.unlink_agent(topic, args[0].lstrip("@"), by)
             elif command == "phase" and len(args) == 2:
@@ -820,7 +1174,12 @@ class StateLink:
             return f"Not changed: {exc}"
         if said.startswith("refused"):
             return f"Not changed: {said}"
-        if await ops.save(event.thread_id, topic):
+        try:
+            saved = await ops.save(event.thread_id, topic)
+        except (RecordError, ValueError) as exc:
+            return f"Not changed: {exc}"
+        if saved:
+            self._settle_owed_items(self._done_items(topic, start))
             return f"Recorded: {said}"
         return "The store did not take the change; try again in a moment."
 
@@ -876,6 +1235,31 @@ class StateLink:
         if store is None or not store.ready:
             return
         await store.write(K.agent(store.alias, "dashboard"), {"message_id": int(message_id)})
+
+    # -- governance approvals (protected paths) ----------------------------------------
+    def sync_approvals(self, store: Any) -> bool:
+        """Mirror ``governance/approvals`` from the store to ``<state.dir>/approvals.json``."""
+        if store is None or not store.ready:
+            return False
+        raw = store.read(K.GOVERNANCE_APPROVALS)
+        if not isinstance(raw, dict):
+            return False
+        from swarmly.telegram.governance import normalize_approvals
+        cleaned = normalize_approvals(raw)
+        mirror = getattr(self.channel, "_mirror_approvals", None)
+        if callable(mirror):
+            return bool(mirror(cleaned))
+        return False
+
+    # -- swarm-managed projects ----------------------------------------------------------
+    def sync_projects(self, store: Any) -> bool:
+        """Rebuild the channel's ProjectRouter when store ``project/<key>`` records change."""
+        if store is None or not store.ready:
+            return False
+        rebuild = getattr(self.channel, "_rebuild_router", None)
+        if callable(rebuild):
+            return bool(rebuild())
+        return False
 
     # -- agent stats and drift (phase 8) -------------------------------------------------------
     def agent_stats(self) -> dict:

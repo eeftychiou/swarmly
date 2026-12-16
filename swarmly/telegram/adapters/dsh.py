@@ -187,6 +187,8 @@ class DshAdapter(ReasonixAdapter):
     session. The session bookkeeping (resume, hand-over, lost sessions) is Reasonix's."""
 
     TYPE = "dsh"
+    TOKEN_KINDS = ("tokens_fresh_in", "tokens_cache_read", "tokens_cache_write",
+                   "tokens_out", "tokens_reasoning")
     SESSIONS_STATE = "dsh-sessions"
     RUNTIME = "DeepSeek Harness"
     LOST_SESSION = "omit --session-id to start a new Session"

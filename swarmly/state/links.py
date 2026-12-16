@@ -108,21 +108,74 @@ _PHASE_LINE = re.compile(r"^[ \t]*PHASE:[ \t]*(\S+)[ \t]+(\w+)[ \t]*$", re.M)
 _FENCE = re.compile(r"```.*?(?:```|\Z)", re.S)
 
 
+def describe_line(line: object) -> str:
+    """A registry line as it was written in a reply, for a refusal log or notice."""
+    if isinstance(line, LinkLine):
+        text = f"LINK: {line.ref}"
+        if line.role != "work":
+            text += f" as {line.role}"
+        if line.title:
+            text += f" — {line.title}"
+        return text
+    if isinstance(line, AssignLine):
+        return f"ASSIGN: @{str(line.agent).lstrip('@')} {line.ref} as {line.role}"
+    if isinstance(line, PhaseLine):
+        return f"PHASE: {line.ref} {line.phase}"
+    return str(line)
+
+
+_LINK_SYNTAX = "LINK: <ref> [as work|tracking|reference] [— title]"
+_ASSIGN_SYNTAX = "ASSIGN: @<bot> <ref|L1> as <role>"
+_PHASE_SYNTAX = "PHASE: <ref|L1> <phase>"
+
+
+def parse_lines_with_refusals(text: str) -> Tuple[List[object], List[Tuple[str, str]]]:
+    """The LINK/ASSIGN/PHASE lines of a reply, and the control lines refused as malformed.
+
+    Anything in a fenced code block (an example the bot is explaining) is skipped silently.
+    A line that starts as a control line but names an unknown link role or phase, or does
+    not match the line syntax, is returned as ``(line, reason)`` so the caller can report it
+    back instead of dropping it quietly (#719)."""
+    cleaned = _FENCE.sub(lambda m: "\n" * m.group(0).count("\n"), text or "")
+    lines: List[object] = []
+    refused: List[Tuple[str, str]] = []
+    for raw in cleaned.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("LINK:"):
+            match = _LINK_LINE.match(line)
+            if match is None or match.end() != len(line):
+                refused.append((line, f"malformed {_LINK_SYNTAX}"))
+                continue
+            role = (match.group(2) or "work").lower()
+            if role not in LINK_ROLES:
+                refused.append((line, f"unknown link role {role!r}; expected one of: "
+                                      f"{', '.join(LINK_ROLES)}"))
+                continue
+            lines.append(LinkLine(match.group(1), role, (match.group(3) or "").strip()))
+        elif line.startswith("ASSIGN:"):
+            match = _ASSIGN_LINE.match(line)
+            if match is None or match.end() != len(line):
+                refused.append((line, f"malformed {_ASSIGN_SYNTAX}"))
+                continue
+            lines.append(AssignLine(match.group(1), match.group(2),
+                                    match.group(3).lower()))
+        elif line.startswith("PHASE:"):
+            match = _PHASE_LINE.match(line)
+            if match is None or match.end() != len(line):
+                refused.append((line, f"malformed {_PHASE_SYNTAX}"))
+                continue
+            phase = match.group(2).lower()
+            if phase not in PHASES:
+                refused.append((line, f"unknown phase {phase!r}; expected one of: "
+                                      f"{', '.join(PHASES)}"))
+                continue
+            lines.append(PhaseLine(match.group(1), phase))
+    return lines, refused
+
+
 def parse_lines(text: str) -> List[object]:
     """The LINK/ASSIGN/PHASE lines of a reply, in order. Malformed ones are skipped, and so
     is anything in a fenced code block (an example the bot is explaining)."""
-    text = _FENCE.sub(lambda m: "\n" * m.group(0).count("\n"), text or "")
-    found: List[Tuple[int, object]] = []
-    for match in _LINK_LINE.finditer(text or ""):
-        role = (match.group(2) or "work").lower()
-        if role in LINK_ROLES:
-            found.append((match.start(), LinkLine(match.group(1), role,
-                                                  (match.group(3) or "").strip())))
-    for match in _ASSIGN_LINE.finditer(text or ""):
-        found.append((match.start(), AssignLine(match.group(1), match.group(2),
-                                                match.group(3).lower())))
-    for match in _PHASE_LINE.finditer(text or ""):
-        phase = match.group(2).lower()
-        if phase in PHASES:
-            found.append((match.start(), PhaseLine(match.group(1), phase)))
-    return [line for _, line in sorted(found, key=lambda item: item[0])]
+    return parse_lines_with_refusals(text)[0]

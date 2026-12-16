@@ -23,7 +23,7 @@ ARG DSH_VERSION=0.2.2-rc.5
 ARG REASONIX_INSTALL=""
 
 # What agents reach for while developing: git and gh, a C toolchain for native npm and pip
-# packages, Python with pip and venv, and the usual archive and JSON tools. There is no sudo
+# packages, Python with pip, venv and uv, and the usual archive and JSON tools. There is no sudo
 # in the box (no-new-privileges), so add what a project needs here, by name:
 #   --build-arg EXTRA_PACKAGES="postgresql-client golang"
 ARG EXTRA_PACKAGES=""
@@ -49,6 +49,11 @@ RUN git config --system safe.directory '*' \
  && git config --system --add credential.https://github.com.helper '!gh auth git-credential' \
  && git config --system url.https://github.com/.insteadOf git@github.com: \
  && git config --system --add url.https://github.com/.insteadOf ssh://git@github.com/
+
+# uv, so a project with a uv.lock gets exactly its locked versions (devenv.py runs
+# `uv sync --frozen` in each folder); without it the setup falls back to pip, whose versions
+# can drift from the lock. The official image's static binaries, into /usr/local/bin.
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
 
 RUN if [ "$INSTALL_CLAUDE" = "1" ]; then npm install -g @anthropic-ai/claude-code; fi \
  && if [ "$INSTALL_CODEX" = "1" ]; then npm install -g @openai/codex; fi \

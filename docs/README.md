@@ -24,6 +24,7 @@ Start with the [README](../README.md), then [Getting started](GETTING-STARTED.md
 | [telegram/SETUP-DSH.md](telegram/SETUP-DSH.md) | a node running DeepSeek Harness (DeepSeek) |
 | [telegram/SETUP-REASONIX.md](telegram/SETUP-REASONIX.md) | a node running Reasonix (DeepSeek; archived upstream, use DeepSeek Harness) |
 | [telegram/UPGRADE.md](telegram/UPGRADE.md) | upgrading a node safely, and rolling back |
+| [telegram/DESK.md](telegram/DESK.md) | the dashboard's own service: `desk.yaml`, `desk check`, `desk install` (systemd or Windows task) |
 
 ## Protocols
 

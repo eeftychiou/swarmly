@@ -28,6 +28,16 @@ Either writes `security.honeytokens: true` into the bot's `config.yaml`. Or add 
 security:
   honeytokens: true
   # honeytokens_file: ~/.swarmly/honeytokens.json   # the default
+  # Same-host quarantine (on by default): every bot on one host sets the same
+  # host_secret; no two hosts share one. The transport sends an HMAC of its
+  # lower-cased hostname, never the hostname. With no secret the feature is
+  # inert and the transport warns at start.
+  # quarantine_host: true
+  # host_secret: "..."        # one secret per host, never global
+  # Signed quarantine releases (#676): the admin's Ed25519 public key (base64) pinned on
+  # every bot, and the environment variable on the transport that holds the private key.
+  # admin_public_key: "<base64 public key>"
+  # admin_signing_key_env: SWARMLY_ADMIN_SIGNING_KEY
 ```
 
 ```bash
@@ -108,13 +118,81 @@ token there would end up in a commit. Nothing is planted at the root of the file
   so a model cannot fake this alert or the freeze and resume lines (see "Model words versus
   the transport's own" in [telegram-channel.md](telegram-channel.md)).
 - The token is marked burned in the store, and keeps tripping until the next `plant`.
-- Only a resume that names the bot lifts it: `/resume@<bot>`, or the bot's Resume control. A
-  bare `/resume` for the whole swarm leaves it frozen. Before resuming, look at what the bot
-  was doing. Start a fresh session for the topic if the bot should not remember the decoy.
+- Only the admin's `/unquarantine@<bot> <code>` on Telegram lifts it: the code comes from
+  the release card the swarm posts for the event. `/resume@<bot>` is refused for a security
+  stop, and a page Resume or a CONTROL note is refused too. Before releasing, look at what
+  the bot was doing. Start a fresh session for the topic if the bot should not remember the
+  decoy.
+- **Signed release records (#676).** With `security.admin_public_key` set, an admin release
+  also mints an Ed25519-signed record in the shared store (`release/<event>`) over the event
+  id, the released aliases and the timestamp. Every bot's quarantine fold verifies it against
+  the pinned key: unsigned, forged or wrongly-scoped records are ignored, so a quarantined
+  bot cannot lift its own quarantine even while it holds the swarm lease or writes directly
+  to the bus. Relaying the same signed record is harmless and lets a bot that was offline
+  adopt the release when its store refreshes. The elected bot's release card carries the
+  same two-tap ✅ Approve button as an approval card: its press releases the event and signs
+  the admin release record. The admin's typed `/unquarantine@<bot> <code>` and
+  `/approve release <event> [code]` lines take the same signing path; a `/approve` release
+  never opens a request, it records the release directly.
+
+  **Key setup and rotation (the admin's, never in the repo or a chat).** Generate an
+  Ed25519 pair on the admin's machine and keep the private half out of the repository,
+  `config.yaml` and Telegram:
+
+  ```bash
+  python -c 'from swarmly.telegram.admin_release import generate_keypair; \
+  private, public = generate_keypair(); print("public:", public); print("private:", private)'
+  ```
+
+  Put the **public** key in every bot's `config.yaml` as `security.admin_public_key` and
+  restart them. Export the **private** key in the environment of the transport that handles
+  the admin's Telegram release command, under the variable named by
+  `security.admin_signing_key_env` (default `SWARMLY_ADMIN_SIGNING_KEY`); the bot adapter
+  strips that name from every runtime environment (even if listed in `adapter.pass_env`),
+  `check` refuses it in `adapter.pass_env`, and names containing `SIGNING_KEY` or
+  `PRIVATE_KEY` are denied too. A release that cannot be signed or published is reported
+  as local only in the admin reply and logged as a warning. To rotate, generate a new pair,
+  set the new public key on every bot
+  (old records then fail verification), restart them, then replace the private key in the
+  environment and release any event that is still quarantined with a fresh release card.
+- Same-host quarantine groups bots by an HMAC of the lower-cased hostname, under the
+  per-host `security.host_secret`: a trip on one host also stops every bot on it. The first
+  fingerprint seen for a peer is pinned in `.agents/state/host-fingerprints-<alias>.json`
+  and a later change is ignored, so after a legitimate host move (or a wrong first value)
+  delete that file and restart; there is no refresh path in code.
 
 A message carrying a token that arrives *from* someone else is refused, but the receiving bot
 is not frozen, because it never read the decoy. The sender's own transport is the one that
 freezes.
+
+## The security review list
+
+`security.review_paths` is a sibling setting, read by the merge gate rather than the tripwires:
+a PR that touches any of its globs cannot merge until a bot that is **not one of its authors**
+posts a `Security: pass` for the head, in a comment of its own (the security-reviewer's role is
+that line and nothing else):
+
+    Security review at 1ed2f28.
+
+    Security: pass
+
+    — Codex
+
+`Security: block` refuses the merge and says so, and `Security: fail` reads as a block. It is
+config-only for the same reason as the tripwires: a boundary a chat or the dashboard could switch
+off is no boundary (AGENTS.md §6, rule 5). An explicit empty list is the only off switch:
+
+```yaml
+# config.yaml
+security:
+  review_paths: []            # off for this bot
+  # review_paths: ["docs/**"] # or replace the default with your own globs
+```
+
+Unset means the default list, never "off": the protected paths (`governance.protected_paths`),
+the role guard and the gate itself, auth and membership, the sandbox, the tripwires, token
+handling, the pages that render them, and `.github/**` (a workflow change is the supply chain).
+The transport passes the list to the guard, which hands it to the merge gate.
 
 ## Limits
 

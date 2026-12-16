@@ -35,6 +35,9 @@ RULES: Dict[str, Tuple[int, str]] = {
     "foreign_force_push": (3, "Never force-push or reset another agent's branch."),
     "coordinator_code_push": (2, "The coordinator does not write product code: it merges, a "
                                  "developer writes the change."),
+    "protected_path_unapproved": (3, "Changes to protected governance paths on main/master "
+                                     "require an admin approval for that head (approval card; "
+                                     "/approve as fallback)."),
     "duplicate_reply": (1, "Do not repeat a reply you already posted; answer only what is new, "
                            "or NO_REPLY."),
     "deploy_instruction": (2, "The admin deploys: never tell a peer to install, upgrade, pull "
@@ -63,6 +66,8 @@ class Violation:
     evidence: str = ""
     topic: str = ""                 # "<chat>:<thread>" or "" for none
     at: float = 0.0
+    #: Structured detail for a report that needs more than prose (the approval card, #674).
+    data: Dict[str, Any] = field(default_factory=dict)
     reset: bool = False             # this row is a reset marker, not a violation
 
 
@@ -139,7 +144,8 @@ class DriftLedger:
                 continue
             if isinstance(row, dict) and row.get("kind"):
                 found.append(self.make(str(row["kind"]), str(row.get("evidence") or ""),
-                                       str(row.get("topic") or ""), at=row.get("at")))
+                                       str(row.get("topic") or ""), at=row.get("at"),
+                                       data=row.get("data")))
         if found:
             self.rows.extend(found)
             self._save()
@@ -147,11 +153,13 @@ class DriftLedger:
 
     # -- recording --------------------------------------------------------------------
     def make(self, kind: str, evidence: str = "", topic: str = "",
-             at: Optional[float] = None) -> Violation:
+             at: Optional[float] = None,
+             data: Optional[Dict[str, Any]] = None) -> Violation:
         severity, rule = RULES.get(kind, RULES["unknown"])
         moment = float(at) if isinstance(at, (int, float)) else float(self.clock())
         return Violation(kind=kind, severity=severity, rule=rule, evidence=evidence[:300],
-                         topic=topic, at=moment)
+                         topic=topic, at=moment,
+                         data=dict(data) if isinstance(data, dict) else {})
 
     def record(self, kind: str, evidence: str = "", topic: str = "") -> Decision:
         self.fold_inbox()
@@ -241,15 +249,24 @@ class DriftLedger:
         return head + "\n" + "\n".join(rows)
 
 
-def append_inbox(ledger_path: str, kind: str, evidence: str = "", topic: str = "") -> None:
-    """For another process (the role guard): add one violation to the ledger's inbox."""
+def append_inbox(ledger_path: str, kind: str, evidence: str = "", topic: str = "",
+                 data: Optional[Dict[str, Any]] = None) -> None:
+    """For another process (the role guard): add one violation to the ledger's inbox.
+
+    *data* is the structured detail a report may carry beyond its prose -- #674's protected
+    push names the repo, branch, head and files, so the transport can mint an approval card
+    without a second delivery path.
+    """
     if not ledger_path:
         return
     inbox = Path(ledger_path).with_suffix(".inbox.jsonl")
     try:
         inbox.parent.mkdir(parents=True, exist_ok=True)
+        row: Dict[str, Any] = {"kind": kind, "evidence": evidence[:300], "topic": topic,
+                               "at": time.time()}
+        if data:
+            row["data"] = data
         with inbox.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"kind": kind, "evidence": evidence[:300],
-                                     "topic": topic, "at": time.time()}) + "\n")
+            handle.write(json.dumps(row) + "\n")
     except OSError:
         pass

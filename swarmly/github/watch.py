@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime
+import inspect
 import json
 import logging
 import os
@@ -613,11 +614,10 @@ class GitHubWatcher:
         (:func:`tracking_item_refs`) the round-end refusal uses. The parent close passes the
         narrow one (:func:`listed_item_refs`), because closing acts on what a body *states*.
 
-        One ``gh api`` call per item answers for an issue *or* a pull request at once, so the
-        parent check costs one call per slice rather than the two a ``pr view`` that falls
-        back to ``issue view`` costs — it runs once per poll for every open parent (#227).
-        ``closed`` is the one ambiguous word (a closed issue is done, a closed pull request
-        never landed), and only that word pays for a second call to learn which it is.
+        One ``gh api`` call per item answers for an issue *or* a pull request at once, the
+        same call saying which it is (``ref_kind_state``): a closed issue is done and a closed
+        pull request never landed, with no second ``pr view`` that fails with GraphQL
+        "Could not resolve to a PullRequest" on every issue number (#227, #721).
         """
         states: List[Tuple[int, Optional[str]]] = []
         if refs is None:
@@ -625,12 +625,13 @@ class GitHubWatcher:
                                       int(getattr(issue, "number", 0) or 0))
         for number in refs:
             try:
-                state = str(self.client.ref_state(repo, number) or "")
-                if state.lower() == "closed":
-                    is_pr = self.client.pr_view(repo, number) is not None
-                    states.append((number, item_blocker("CLOSED", is_pr=is_pr)))
+                answer = self.client.ref_kind_state(repo, number)
+                if answer is None:
+                    states.append((number, "unchecked"))
                     continue
-                states.append((number, item_blocker(state.upper())))
+                state, is_pr = answer
+                states.append((number, item_blocker(str(state or "").upper(),
+                                                    is_pr=bool(is_pr))))
             except GitHubError as exc:
                 logger.warning("could not read item #%s of %s: %s", number, repo, exc)
                 states.append((number, "unchecked"))
@@ -864,14 +865,44 @@ class GitHubWatcher:
             for key in list(self.state.round_reports)[:-250]:
                 self.state.round_reports.pop(key, None)
 
+    def _effective_projects(self) -> Dict[str, Any]:
+        from collections.abc import Mapping
+        if self.channel is not None and hasattr(self.channel, "effective_projects"):
+            eff = self.channel.effective_projects()
+            if isinstance(eff, Mapping):
+                return dict(eff)
+        from swarmly.telegram.projects import merge_projects
+        records = None
+        if str(getattr(getattr(self.config, "state", None), "backend", "off") or "off").lower() == "telegram":
+            try:
+                from swarmly.state import keys as K
+                from swarmly.state.log import StateLog
+                from swarmly.telegram.channel import _state_file
+                cache_path = _state_file(self.config, "state")
+                if cache_path is not None and cache_path.is_file():
+                    log = StateLog.load(json.loads(cache_path.read_text(encoding="utf-8")))
+                    records = {}
+                    for sk in log.keys("project/"):
+                        pk = K.project_of(sk)
+                        val = log.value(sk)
+                        if pk and isinstance(val, dict):
+                            records[pk] = val
+            except Exception:                      # noqa: BLE001 - best effort cache read
+                records = None
+        return merge_projects(self.config, records)
+
     async def poll_once(self) -> GitHubPollOutcome:
-        """Execute one polling pass across all configured projects."""
+        """Execute one polling pass across all enabled projects."""
         outcome = GitHubPollOutcome()
         if not self.config.github or self.config.github.poll_minutes == 0:
             logger.debug("github watcher disabled or poll_minutes=0")
             return outcome
-        if not self.config.projects:
-            logger.debug("no projects configured; github watcher has no repos to poll")
+        projects = self._effective_projects()
+        active_projects = {
+            pkey: proj for pkey, proj in projects.items() if getattr(proj, "enabled", True)
+        }
+        if not active_projects:
+            logger.debug("no enabled projects configured; github watcher has no repos to poll")
             return outcome
 
         if not self._may_poll():
@@ -886,10 +917,10 @@ class GitHubWatcher:
         router = (
             self.channel.router
             if self.channel is not None and isinstance(getattr(self.channel, "router", None), ProjectRouter)
-            else ProjectRouter(list(self.config.projects.values()), self.config.identity.home_channel_id)
+            else ProjectRouter(list(projects.values()), self.config.identity.home_channel_id)
         )
 
-        for pkey, project in self.config.projects.items():
+        for pkey, project in active_projects.items():
             repo = project.repo
             outcome.polled_repos.append(repo)
             # CI on the repo itself, before and apart from the notifications: a failed
@@ -1186,6 +1217,28 @@ class GitHubWatcher:
         # turn lock and posts the reply, and the CLI path has no topic to post into.
         return await self._deliver(project, incoming, chat_id, thread_id, self._router)
 
+    def _owed_head_target(self, repo: str, checks: PRChecks,
+                          default: Tuple[int, Optional[int]]) -> Optional[Tuple[int, Optional[int]]]:
+        """Where an open owed row on this head wants its CI wake, or None (#655).
+
+        The channel owns the table; a head no open row names keeps the poll's baseline rule.
+        ``default`` is used when the row names no discussion this transport can place.
+        """
+        if checks.state == "pending":
+            return None
+        probe = getattr(self.channel, "owed_head_wake", None)
+        if not callable(probe):
+            return None
+        try:
+            found = probe(repo, checks.number, checks.head_sha, default)
+        except Exception:                                  # noqa: BLE001 - a poll must survive
+            logger.warning("repo CI: the owed-row probe failed for %s#%s", repo,
+                           checks.number, exc_info=True)
+            return None
+        if isinstance(found, tuple) and len(found) == 2:
+            return (int(found[0]), found[1])
+        return None
+
     async def _poll_repo_ci(self, project: Any, router: Optional[ProjectRouter],
                             outcome: GitHubPollOutcome) -> None:
         """Every open PR of the project's repo, every poll: a run that finishes wakes the
@@ -1233,14 +1286,19 @@ class GitHubWatcher:
             before = self.ci_state.reported_result(key)
             if before == revision:
                 continue
-            if checks.state == "pending" or before != f"{checks.head_sha}:pending":
+            # #655: a head first seen terminal is baselined so a restart does not replay old
+            # results -- unless an open owed row names this head. Then the result is news for
+            # the bot waiting on it, and one wake is due (the row's own discussion).
+            owed = self._owed_head_target(repo, checks, default)
+            if owed is None and (checks.state == "pending"
+                                 or before != f"{checks.head_sha}:pending"):
                 self.ci_state.mark_reported(key, revision)
                 changed = True
                 outcome.ci_watched += 1
                 continue                                  # in flight, or never seen running
-            where = default
+            where = owed if owed is not None else default
             finder = getattr(self.channel, "topic_for_text", None)
-            if callable(finder):
+            if owed is None and callable(finder):
                 hit = None
                 try:
                     hit = finder(f"#{checks.number}")
@@ -1305,6 +1363,16 @@ class GitHubWatcher:
         changed = False
         for pr in prs:
             number, head = int(pr["number"]), str(pr.get("headRefOid") or "")
+            if self.channel is not None:
+                hook = getattr(self.channel, "_approval_check_pr", None)
+                if callable(hook):
+                    try:
+                        result = hook(repo, number, view=pr, client=self.client)
+                        if inspect.isawaitable(result):
+                            await result
+                    except Exception:                 # noqa: BLE001 - a card never fails the poll
+                        logger.warning("PR approval card for %s#%s failed", repo, number,
+                                       exc_info=True)
             key = f"check:{_ci_key(repo, number)}"
             if not head or self.ci_state.reported_result(key) == head:
                 continue
@@ -1360,10 +1428,12 @@ class GitHubWatcher:
                                router: Optional[ProjectRouter] = None) -> None:
         """Wake each waiting agent once when its PR's checks reach a terminal state (#24).
 
-        A watch is dropped when it fires, when its PR is gone, or after ``CI_WATCH_TTL_SECONDS``
-        — so a PR with no CI stops costing polls instead of waking a bot forever. The result
-        it fired for is recorded (``<sha>:<state>``) before the turn runs: a restart in the
-        middle of a wake repeats it at most once more, and never for a run already reported.
+        A watch is dropped when it fires, when its PR is gone or is not a pull request, or
+        after ``CI_WATCH_TTL_SECONDS`` — so a PR with no CI stops costing polls instead of
+        waking a bot forever. A gh failure keeps the watch for a later poll until the TTL
+        expires (#768). The result it fired for is recorded (``<sha>:<state>``) before the
+        turn runs: a restart in the middle of a wake repeats it at most once more, and never
+        for a run already reported.
         """
         self._router = router
         # A channel reply registers watches by writing the file directly (another writer,
@@ -1382,15 +1452,45 @@ class GitHubWatcher:
                 dropped.add(key)
                 changed = True
                 continue
+            repo, number = str(watch["repo"]), int(watch["number"])
+            if watch.get("pr") is not True:
+                # A watch registered from a bare #N may name an issue; resolve the kind first
+                # so an issue number is dropped quietly instead of becoming a GraphQL
+                # "Could not resolve to a PullRequest" warning on every poll (#721).
+                classify = getattr(self.client, "ref_kind_state", None)
+                if callable(classify):
+                    try:
+                        kind = classify(repo, number)
+                    except Exception as exc:             # a poll must never die on one watch
+                        outcome.errors.append(f"CI watch {key}: {exc}")
+                        logger.warning("CI watch %s could not be classified: %s", key, exc)
+                        continue
+                    if kind is None:
+                        # A gh hiccup (timeout, rate limit, missing gh) is not proof it is an
+                        # issue: fall through to pr_checks, which drops a real issue quietly
+                        # and still polls a real PR (#735).
+                        logger.debug("CI watch %s: could not classify #%s; trying pr_checks",
+                                     key, number)
+                    elif isinstance(kind, tuple) and len(kind) == 2:
+                        _state, is_pr = kind
+                        if not is_pr:
+                            logger.debug("stopped watching %s for CI: #%s is an issue, not a "
+                                         "pull request", key, number)
+                            self.ci_state.drop(key)
+                            dropped.add(key)
+                            changed = True
+                            continue
+                        watch["pr"] = True
+                        changed = True
             try:
-                checks = self.client.pr_checks(str(watch["repo"]), int(watch["number"]))
+                checks = self.client.pr_checks(repo, number)
             except Exception as exc:                     # a poll must never die on one PR
                 outcome.errors.append(f"CI watch {key}: {exc}")
                 logger.warning("CI watch %s could not be polled: %s", key, exc)
                 continue
             if checks is None:
-                # Not a PR (an issue number the agent named), deleted, or gh cannot say: the
-                # watch is not worth keeping.
+                # Gh answered "not a pull request" (an issue number the agent named) or it is
+                # gone: the watch is not worth keeping. A gh failure raised above instead.
                 logger.info("stopped watching %s for CI: gh has no checks for it", key)
                 self.ci_state.drop(key)
                 dropped.add(key)
@@ -1463,9 +1563,14 @@ class GitHubWatcher:
                      "already on this head.")
         if checks.url:
             text += f"\n{checks.url}"
+        projects = self._effective_projects()
         project = None
         if watch.get("project"):
-            project = self.config.projects.get(str(watch["project"]))
+            project = projects.get(str(watch["project"]))
+        if project is not None and not getattr(project, "enabled", True):
+            logger.info("skipping CI wake for %s#%s: project %s is disabled",
+                        watch["repo"], checks.number, project.key)
+            return
         if project is None and router is not None:
             project = router.project_for(chat_id, thread_id)
         try:

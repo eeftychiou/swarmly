@@ -127,12 +127,23 @@ class DshTest(unittest.TestCase):
         self.assertEqual(static_models("dsh"), ["deepseek-flash", "deepseek-v4-pro"])
 
     def test_parse_output_reads_the_final_event_and_sums_the_usage(self):
-        reply = self.adapter().parse_output(run_output(text="the answer"), 1.0)
+        adapter = self.adapter()
+        reply = adapter.parse_output(run_output(text="the answer"), 1.0)
         self.assertTrue(reply.ok)
         self.assertEqual(reply.text, "the answer")
         self.assertEqual(reply.meta["session_id"], "session-0d75cc6f")
-        self.assertEqual(reply.meta["tokens_in"], 220)
+        self.assertEqual(reply.meta["tokens_fresh_in"], 220)
         self.assertEqual(reply.meta["tokens_out"], 12)
+        self.assertNotIn("tokens_cache_read", reply.meta)
+        self.assertNotIn("tokens_cache_write", reply.meta)
+        self.assertNotIn("tokens_reasoning", reply.meta)
+        self.assertTrue({key for key in reply.meta if key.startswith("tokens_")}
+                        <= set(type(adapter).TOKEN_KINDS))
+        from swarmly.telegram import usage as us
+        row = us.Entry.from_reply(alias="DeepSeek", started=1.0, ended=2.0,
+                                  topic="general", reply=reply)
+        self.assertEqual(row.tokens_in, 220)
+        self.assertIsNone(row.tokens_cache_read)
 
     def test_a_failed_turn_says_why(self):
         adapter = self.adapter()

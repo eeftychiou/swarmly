@@ -39,7 +39,8 @@ class SilentEndTests(unittest.TestCase):
     def test_an_assignment_addressed_to_this_agent_never_ends_in_silence(self):
         channel = make_channel(adapter=Silent("Hermes"))
         run(channel.handle_event(event(
-            "@HermesBot develop #497", author_id=404, username="CodexBot", is_bot=True,
+            "@HermesBot please take #497.\nASSIGN: @HermesBot #497 as developer",
+            author_id=404, username="CodexBot", is_bot=True,
             thread_id=9401, message_id=72)))
         lines = posted(channel)
         self.assertEqual(len(lines), 1)
@@ -59,6 +60,52 @@ class SilentEndTests(unittest.TestCase):
             "moving the deploy ticket forward", author_id=404, username="CodexBot",
             is_bot=True, thread_id=9403, message_id=74)))
         self.assertEqual(posted(channel), [])
+
+    def test_a_peer_mention_without_an_assignment_may_end_in_silence(self):
+        # Live, 8 Dec: "Thanks, noted", "Merged: #563" and report-backs named the bot, and
+        # each silent turn drew a warning line: 25 in one round.
+        channel = make_channel(adapter=Silent("Hermes"))
+        for n, text in enumerate(("@HermesBot: Thanks, noted.",
+                                  "@HermesBot Merged: #563 at 7efd434.",
+                                  "@HermesBot: Review posted on #555, signed.")):
+            run(channel.handle_event(event(
+                text, author_id=404, username="CodexBot", is_bot=True,
+                thread_id=9405 + n, message_id=80 + n)))
+        self.assertEqual(posted(channel), [])
+
+    def test_an_assignment_to_another_bot_owes_this_one_nothing(self):
+        channel = make_channel(adapter=Silent("Hermes"))
+        run(channel.handle_event(event(
+            "@HermesBot FYI.\nASSIGN: @CodexBot #497 as reviewer", author_id=404,
+            username="CodexBot", is_bot=True, thread_id=9410, message_id=90)))
+        self.assertEqual(posted(channel), [])
+
+    def machine_only(self, text):
+        class MachineOnly(EchoAdapter):
+            async def respond(self, message):
+                return AdapterReply(text=text)
+        return make_channel(adapter=MachineOnly("Hermes"))
+
+    def test_a_peer_assignment_answered_with_machine_lines_only_is_not_silence(self):
+        channel = self.machine_only("MEMORY:\n- the round waits on CI for #497")
+        run(channel.handle_event(event(
+            "@HermesBot take #497\nASSIGN: @HermesBot #497 as developer", author_id=404,
+            username="CodexBot", is_bot=True, thread_id=9411, message_id=91)))
+        self.assertEqual(posted(channel), [])
+
+    def test_a_person_is_still_told_when_only_machine_lines_came_back(self):
+        channel = self.machine_only("MEMORY:\n- the round waits on CI for #497")
+        run(channel.handle_event(event(
+            "@HermesBot please take #497", author_id=ADMIN_ID, username="admin",
+            is_bot=False, replies_to_bot=True, thread_id=9412, message_id=92)))
+        self.assertIn("finished the turn without a reply", posted(channel)[0])
+
+    def test_machine_lines_and_no_reply_are_still_silence(self):
+        channel = self.machine_only("MEMORY:\n- a lesson\nNO_REPLY")
+        run(channel.handle_event(event(
+            "@HermesBot take #497\nASSIGN: @HermesBot #497 as developer", author_id=404,
+            username="CodexBot", is_bot=True, thread_id=9413, message_id=93)))
+        self.assertIn("finished the turn without a reply", posted(channel)[0])
 
     def test_a_real_answer_is_posted_once_and_not_padded(self):
         channel = make_channel()                 # EchoAdapter: a real line

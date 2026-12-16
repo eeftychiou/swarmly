@@ -198,6 +198,9 @@ class Redactor:
         adapter = getattr(config, "adapter", None)
         if getattr(adapter, "cwd", None):
             paths.append(str(adapter.cwd))
+        workspace = getattr(config, "workspace", None)
+        if getattr(workspace, "root", None):
+            paths.append(str(workspace.root))
         home_channel = int(home or 0)
         for project in (getattr(config, "projects", None) or {}).values():
             if getattr(project, "cwd", None):

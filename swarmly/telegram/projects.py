@@ -8,16 +8,83 @@ from __future__ import annotations
 
 import os
 import logging
+import re
 import subprocess
+import sys
+import threading
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
-from swarmly.telegram.config import ProjectSettings
+from swarmly.telegram.config import AgentConfig, ProjectSettings, project_cwd_for
 
 logger = logging.getLogger("swarmly.telegram.projects")
 
 #: Where per-topic working copies live, under the checkout they are made from.
 WORKTREES_DIRNAME = ".swarmly-worktrees"
+
+
+#: The add command's short form and the two GitHub spellings it accepts (#606).
+_REPO_TEXT = re.compile(r"^[\w.-]+/[\w.-]+$")
+_GITHUB_URL = re.compile(r"^(?:https?://)?(?:www\.)?github\.com/(.+)$", re.I)
+_GITHUB_SSH = re.compile(r"^(?:ssh://)?git@github\.com[:/](.+)$", re.I)
+
+
+def repo_owner_name(value: Any) -> Optional[str]:
+    """``owner/name`` from a shape ``/project add`` accepts, else ``None`` (#606).
+
+    Accepts ``https://github.com/o/r`` (with ``.git``, a trailing slash, a query), the SSH
+    form ``git@github.com:o/r.git`` (and ``ssh://``), and the short ``o/r``. A URL for another
+    host is refused rather than guessed: the key and the checkout are for GitHub projects.
+    """
+    text = str(value or "").strip().strip("<>")
+    if not text:
+        return None
+    from_url = False
+    found = _GITHUB_SSH.match(text)
+    if found:
+        text, from_url = found.group(1), True
+    else:
+        found = _GITHUB_URL.match(text)
+        if found:
+            text, from_url = found.group(1), True
+        elif "://" in text or "@" in text or ":" in text:
+            return None
+    if from_url:
+        text = text.split("?", 1)[0].split("#", 1)[0]   # ?tab=readme, #readme
+    text = text.rstrip("/")
+    if text.lower().endswith(".git"):
+        text = text[:-4]
+    parts = [part for part in text.split("/") if part]
+    if len(parts) != 2:
+        return None
+    repo = f"{parts[0]}/{parts[1]}"
+    return repo if _REPO_TEXT.fullmatch(repo) else None
+
+
+def project_key_for(repo: str) -> str:
+    """A project key from the repo name: lower-case ``[a-z0-9-]``, never empty (#606)."""
+    name = str(repo or "").strip().rstrip("/").split("/")[-1]
+    key = re.sub(r"[^a-z0-9-]+", "-", name.lower()).strip("-")
+    key = re.sub(r"-{2,}", "-", key)
+    return key or "project"
+
+
+def repo_readable(repo: str, *, token_env: str = "GH_TOKEN",
+                  login: str = "") -> Optional[str]:
+    """``None`` when the swarm's GitHub token can read *repo*, else a one-line reason (#606).
+
+    A 404 is what an admin sees most (a private repo the bot was never added to), so the
+    reason names the account whose token answered: the fix is one invite, not a guess.
+    """
+    from swarmly.github.client import GitHubClient
+    ok, why = GitHubClient(token_env=token_env or "GH_TOKEN").repo_readable(repo)
+    if ok:
+        return None
+    who = f"the GitHub token for @{login}" if login else "the swarm's GitHub token"
+    if why == "not-found":
+        return (f"GitHub answers 404 for {repo}: {who} cannot read it. Add that account "
+                f"to the repo, or check the URL.")
+    return f"GitHub could not check {repo}: {why}"
 
 
 def topic_worktree_path(base_cwd: Union[str, Path], name: str) -> Path:
@@ -167,6 +234,380 @@ def _sandboxed_worktree(base: Path, target: Path, name: str, git: GitRunner) -> 
     return None
 
 
+_CLONE_LOCK = threading.Lock()
+
+
+def parse_store_topics(raw: Any) -> List[Tuple[Optional[int], int]]:
+    """Parse ``topics`` from a store ``project/<key>`` record into ``(chat_id|None, thread_id)``."""
+    if not isinstance(raw, list):
+        return []
+    out: List[Tuple[Optional[int], int]] = []
+    seen = set()
+    for item in raw:
+        cid: Optional[int] = None
+        tid: Optional[int] = None
+        if isinstance(item, int) and not isinstance(item, bool):
+            tid = item
+        elif isinstance(item, str):
+            text = item.strip()
+            if "/" in text:
+                p0, p1 = text.split("/", 1)
+                try:
+                    cid = int(p0.strip())
+                    tid = int(p1.strip())
+                except ValueError:
+                    continue
+            else:
+                try:
+                    tid = int(text)
+                except ValueError:
+                    continue
+        elif isinstance(item, (list, tuple)) and len(item) == 2:
+            try:
+                cid = int(item[0]) if item[0] is not None else None
+                tid = int(item[1])
+            except (TypeError, ValueError):
+                continue
+        if tid is None or tid <= 0:
+            continue
+        pair = (cid, tid)
+        if pair not in seen:
+            seen.add(pair)
+            out.append(pair)
+    return out
+
+
+def format_store_topics(
+    topics: Sequence[Tuple[Optional[int], int]],
+    home_chat_id: Optional[int] = None,
+) -> List[Union[int, str]]:
+    """Serialize ``(chat_id|None, thread_id)`` entries for a store ``project/<key>`` record."""
+    out: List[Union[int, str]] = []
+    seen = set()
+    for cid, tid in topics:
+        tid_int = int(tid)
+        if tid_int <= 0:
+            continue
+        if cid is None or (home_chat_id is not None and int(cid) == int(home_chat_id)):
+            val: Union[int, str] = tid_int
+        else:
+            val = f"{int(cid)}/{tid_int}"
+        if val not in seen:
+            seen.add(val)
+            out.append(val)
+    return out
+
+
+def project_to_record(
+    project: ProjectSettings,
+    *,
+    updated_by: str,
+    updated_at: str,
+    home_chat_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Convert a :class:`ProjectSettings` into a ``project/<key>`` store payload.
+
+    §5.1 record v2: ``state`` is the record's word and ``enabled`` is written beside it for
+    one release, so an older reader still understands the record. ``members`` keeps its
+    order (coordinator succession).
+    """
+    state = project_state(project)
+    return {
+        "repo": str(project.repo or "").strip(),
+        "topics": format_store_topics(project.topics, home_chat_id),
+        "state": state,
+        "enabled": state == "active",
+        "members": project_members(None, getattr(project, "members", None)),
+        "worktrees": bool(project.worktrees),
+        "reply_chars": project.reply_chars,
+        "updated_by": str(updated_by or "").strip(),
+        "updated_at": str(updated_at or "").strip(),
+    }
+
+
+def project_state(project: Any) -> str:
+    """The effective state of one :class:`ProjectSettings`.
+
+    A valid ``state`` is the record's word; without one the state derives from ``enabled``
+    (active or paused), which is exactly what a record older than §5.1 carries.
+    """
+    raw = str(getattr(project, "state", "") or "").strip().lower()
+    if raw in PROJECT_STATES:
+        return raw
+    return "active" if getattr(project, "enabled", True) else "paused"
+
+
+def project_members(record: Any = None, fallback: Any = None) -> Dict[str, Dict[str, List[str]]]:
+    """``members`` off a record (or *fallback*), normalized: alias -> ``{"roles": [...]}``.
+
+    Malformed entries are dropped rather than raised: a store record is written by peers,
+    and one bad member must not take the whole project's routing down. Order is kept.
+    """
+    raw = record.get("members") if isinstance(record, Mapping) else None
+    if not isinstance(raw, Mapping):
+        raw = fallback if isinstance(fallback, Mapping) else None
+    if not isinstance(raw, Mapping):
+        return {}
+    out: Dict[str, Dict[str, List[str]]] = {}
+    for alias, spec in raw.items():
+        name = str(alias or "").strip().lstrip("@")
+        roles = spec.get("roles") if isinstance(spec, Mapping) else None
+        if isinstance(roles, str):
+            roles = [roles]
+        if not name or not isinstance(roles, list):
+            continue
+        clean = [str(role).strip() for role in roles
+                 if isinstance(role, str) and str(role).strip()]
+        if clean:
+            out[name] = {"roles": clean}
+    return out
+
+
+def project_assigns(project: Any, alias: str) -> bool:
+    """Whether *alias* is assigned to *project* (§5.3).
+
+    A record that carries ``members`` assigns its work: an alias outside them is not
+    assigned, so it gets no ``<key>-<alias>`` checkout and never clones. A project with no
+    members (a config-only project, or a record older than 4.4) keeps the legacy reading:
+    every bot bound to its topics works in it.
+    """
+    members = project_members(project, getattr(project, "members", None))
+    if not members:
+        return True
+    name = str(alias or "").strip().lstrip("@").lower()
+    return any(str(member).strip().lower() == name for member in members)
+
+
+def read_store_projects(store: Any) -> Dict[str, Dict[str, Any]]:
+    """Read all ``project/<key>`` records from *store*, or ``{}`` when unavailable."""
+    if store is None or not getattr(store, "ready", False):
+        return {}
+    from swarmly.state import keys as K
+    out: Dict[str, Dict[str, Any]] = {}
+    for store_key in store.keys("project/"):
+        pkey = K.project_of(store_key)
+        if not pkey:
+            continue
+        val = store.read(store_key)
+        if isinstance(val, dict):
+            out[pkey] = val
+    return out
+
+
+#: The three states a project record may carry (dashboard v2 §5.2). ``state`` is the
+#: store's word; a record without it reads from ``enabled`` (active/paused), which is also
+#: what a config-only project does. Since 4.1 the merge turns the effective state back into
+#: ``enabled``, so routing and the page agree on one word.
+PROJECT_STATES: Tuple[str, ...] = ("active", "paused", "archived")
+
+#: Group order on the page: live work first, then paused, then archived.
+_PROJECT_STATE_ORDER = {"active": 0, "paused": 1, "archived": 2}
+
+
+def project_record_state(record: Any, *, fallback_enabled: bool = True) -> str:
+    """The effective state of one ``project/<key>`` record.
+
+    A valid ``state`` wins over ``enabled``; without one, ``enabled: false`` reads as paused
+    and anything else as active. Unknown values fall back the same way rather than inventing
+    a fourth state the page would not know how to draw.
+    """
+    raw = str((record or {}).get("state") if isinstance(record, Mapping) else "").strip().lower()
+    if raw in PROJECT_STATES:
+        return raw
+    enabled = (record or {}).get("enabled") if isinstance(record, Mapping) else None
+    if enabled is None:
+        enabled = fallback_enabled
+    return "active" if enabled else "paused"
+
+
+def effective_project_views(
+    config: Any,
+    store_records: Optional[Mapping[str, Mapping[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """The merged projects as read-only rows for the page (#596, #593 slice 1).
+
+    Returns, per project, its key, repo, effective ``state``, ``enabled`` and the internal
+    ``topics`` bindings ``(chat_id|None, thread_id)``. The web layer groups cards with the
+    bindings and strips them before the wire: a thread id must not reach a page.
+
+    ``merge_projects`` is the one owner of the merge (store records over config, config-only
+    projects kept, store ``enabled: false`` winning). This function adds only the state the
+    proposal needs: a store record's ``state`` is authoritative over ``config.yaml``, so an
+    archived record cannot reappear as active because the local file still says enabled.
+    """
+    backend = str(getattr(getattr(config, "state", None), "backend", "off") or "off").lower()
+    records: Dict[str, Mapping[str, Any]] = {}
+    if backend == "telegram" and store_records is not None:
+        records = {str(key): value for key, value in store_records.items()
+                   if isinstance(value, Mapping)}
+    merged = merge_projects(config, records)
+    out: List[Dict[str, Any]] = []
+    for key, project in merged.items():
+        out.append({
+            "key": key,
+            "repo": str(project.repo or "").strip(),
+            "state": project_state(project),
+            "enabled": bool(project.enabled),
+            "members": dict(project.members),
+            "topics": [(cid, int(tid)) for cid, tid in project.topics],
+        })
+    out.sort(key=lambda row: (_PROJECT_STATE_ORDER.get(str(row["state"]), 9), row["key"]))
+    return out
+
+
+def merge_projects(
+    config: AgentConfig,
+    store_records: Optional[Mapping[str, Mapping[str, Any]]] = None,
+) -> Dict[str, ProjectSettings]:
+    """Merge store ``project/<key>`` records with local config overrides.
+
+    When ``state.backend != 'telegram'``, *store_records* is ignored and ``config.projects``
+    is the only source (backward compatible). Otherwise the effective list is the store's
+    records overlaid with local ``projects.<key>.cwd`` / ``projects.<key>.worktrees``
+    overrides, plus any config-only projects. A store record with ``enabled: false`` wins
+    over config, and missing local ``cwd`` defaults to ``<workspace.root>/<key>-<alias>``.
+    """
+    state_backend = str(getattr(getattr(config, "state", None), "backend", "off") or "off").lower()
+    use_store = state_backend == "telegram" and store_records is not None
+    config_projects = getattr(config, "projects", None) or {}
+    root = getattr(getattr(config, "workspace", None), "root", None)
+    alias = getattr(getattr(config, "identity", None), "alias", "")
+    merged: Dict[str, ProjectSettings] = {}
+
+    if use_store:
+        for pkey, rec in store_records.items():
+            if not isinstance(rec, Mapping):
+                continue
+            local = config_projects.get(pkey)
+            repo = str(rec.get("repo") or (local.repo if local else "") or "").strip()
+            if not repo:
+                continue
+            if "topics" in rec and rec.get("topics") is not None:
+                topics = parse_store_topics(rec.get("topics"))
+            else:
+                topics = list(local.topics) if local else []
+            # §5.1: a valid ``state`` wins; without one, ``enabled`` reads as before.
+            project_state_ = project_record_state(
+                rec, fallback_enabled=bool(local.enabled) if local else True)
+            enabled = project_state_ == "active"
+            # §5.3: only an assigned bot gets the derived checkout; a local override is
+            # the admin's own decision and stands either way.
+            cwd = (local.cwd if local and local.cwd else "") or (
+                project_cwd_for(config, pkey, repo)
+                if project_assigns(rec, alias) else "")
+            if local is not None and local._worktrees_explicit is not None:
+                worktrees = bool(local._worktrees_explicit)
+                wt_explicit: Optional[bool] = local._worktrees_explicit
+            elif local is not None and local.worktrees:
+                worktrees = True
+                wt_explicit = None
+            elif "worktrees" in rec and rec.get("worktrees") is not None:
+                worktrees = bool(rec.get("worktrees"))
+                wt_explicit = None
+            else:
+                worktrees = False
+                wt_explicit = None
+            if "reply_chars" in rec:
+                raw_rc = rec.get("reply_chars")
+                reply_chars = (
+                    int(raw_rc)
+                    if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) and raw_rc > 0
+                    else None
+                )
+            else:
+                reply_chars = local.reply_chars if local else None
+            merged[pkey] = ProjectSettings(
+                key=pkey,
+                repo=repo,
+                cwd=cwd,
+                topics=topics,
+                worktrees=worktrees,
+                reply_chars=reply_chars,
+                enabled=enabled,
+                state=project_state_,
+                members=project_members(rec, local.members if local else None),
+                _worktrees_explicit=wt_explicit,
+            )
+
+    for pkey, local in config_projects.items():
+        if pkey in merged:
+            continue
+        cwd = local.cwd or (project_cwd_for(config, pkey, local.repo)
+                            if project_assigns(local, alias) else "")
+        state_ = project_state(local)
+        merged[pkey] = ProjectSettings(
+            key=local.key,
+            repo=local.repo,
+            cwd=cwd,
+            topics=list(local.topics),
+            worktrees=bool(local.worktrees),
+            reply_chars=local.reply_chars,
+            enabled=state_ == "active",
+            state=state_,
+            members=project_members(None, local.members),
+            _worktrees_explicit=local._worktrees_explicit,
+        )
+    return merged
+
+
+def ensure_project_checkout(
+    project: ProjectSettings,
+    *,
+    create: bool = True,
+    git: Optional[GitRunner] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[Path]:
+    """Ensure ``project.cwd`` exists, cloning ``https://github.com/<repo>`` on first use.
+
+    Runs through *git* (the sandbox runner) when provided, otherwise via the transport's own
+    ``git`` under the role guard (``guard.py``) when active. Returns ``None`` when no cwd is
+    configured or cloning fails.
+    """
+    if not project.cwd:
+        return None
+    target = Path(project.cwd).expanduser().resolve()
+    if not create:
+        return target
+    with _CLONE_LOCK:
+        if target.exists():
+            if (target / ".git").exists() or target.is_file() or (
+                target.is_dir() and any(target.iterdir())
+            ):
+                return target
+        if not project.repo:
+            return None
+        url = f"https://github.com/{project.repo}"
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if git is not None:
+                code, out = git(str(target.parent), "clone", url, target.name, timeout=600)
+            else:
+                run_env = dict(env if env is not None else os.environ)
+                run_env["GIT_TERMINAL_PROMPT"] = "0"
+                real_git = run_env.get("SWARMLY_REAL_GIT")
+                guard_path = Path(__file__).resolve().with_name("guard.py")
+                if real_git and Path(real_git).exists() and guard_path.is_file():
+                    cmd = [
+                        sys.executable, "-I", "-S", str(guard_path),
+                        "git", "clone", url, str(target),
+                    ]
+                else:
+                    cmd = ["git", "clone", url, str(target)]
+                done = subprocess.run(
+                    cmd, capture_output=True, text=True, timeout=600,
+                    check=False, env=run_env, stdin=subprocess.DEVNULL,
+                )
+                code = done.returncode
+                out = (done.stderr or "").strip() or (done.stdout or "").strip()
+            if code == 0 and target.exists():
+                logger.info("projects: cloned %s into %s", url, target)
+                return target
+            logger.warning("projects: git clone %s into %s failed: %s", url, target, out[:300])
+        except Exception as exc:  # noqa: BLE001 - never crash transport on clone failure
+            logger.warning("projects: git clone %s into %s failed: %s", url, target, exc)
+    return None
+
+
 class ProjectRouter:
     """Routes messages in Telegram topics to project repositories and workspaces."""
 
@@ -175,18 +616,36 @@ class ProjectRouter:
         projects: Union[Sequence[ProjectSettings], Dict[str, ProjectSettings]],
         home_chat_id: Optional[int] = None,
         git: Optional[GitRunner] = None,
+        clone_env: Optional[Union[Mapping[str, str], Callable[[], Mapping[str, str]]]] = None,
     ):
         self._projects: List[ProjectSettings] = (
             list(projects.values()) if isinstance(projects, dict) else list(projects)
         )
         self._home_chat_id: Optional[int] = home_chat_id
         self._git = git
+        self._clone_env = clone_env
 
-    def project_for(self, chat_id: int, thread_id: Optional[int]) -> Optional[ProjectSettings]:
+    def all_projects(self) -> List[ProjectSettings]:
+        """Return all known projects (enabled and disabled)."""
+        return list(self._projects)
+
+    def enabled_projects(self) -> List[ProjectSettings]:
+        """Return only enabled projects."""
+        return [p for p in self._projects if getattr(p, "enabled", True)]
+
+    def project_for(
+        self,
+        chat_id: int,
+        thread_id: Optional[int],
+        *,
+        include_disabled: bool = False,
+    ) -> Optional[ProjectSettings]:
         """Return the ProjectSettings bound to (chat_id, thread_id), or None for General / unbound."""
         if thread_id is None:
             return None
         for project in self._projects:
+            if not include_disabled and not getattr(project, "enabled", True):
+                continue
             for entry_chat_id, entry_thread_id in project.topics:
                 if entry_thread_id == thread_id:
                     if entry_chat_id is None:
@@ -195,6 +654,13 @@ class ProjectRouter:
                     elif entry_chat_id == chat_id:
                         return project
         return None
+
+    def disabled_project_for(self, chat_id: int, thread_id: Optional[int]) -> Optional[ProjectSettings]:
+        """Return the disabled ProjectSettings bound to (chat_id, thread_id), if any."""
+        if self.project_for(chat_id, thread_id) is not None:
+            return None
+        proj = self.project_for(chat_id, thread_id, include_disabled=True)
+        return proj if proj is not None and not getattr(proj, "enabled", True) else None
 
     def topics_of(self, key: str) -> List[Tuple[int, int]]:
         """Return resolved (chat_id, thread_id) tuples for project ``key``."""
@@ -211,12 +677,20 @@ class ProjectRouter:
                     create: bool = True) -> Path:
         """Return the working directory for this project and thread.
         Returns ``cwd`` when worktrees is false, or ``<cwd>/.swarmly-worktrees/topic-<thread_id>``
-        when worktrees is true (created on first use). A failed creation falls back to
-        ``cwd`` -- the caller must then hold the shared lock so no two turns run there at
-        once (#486); :func:`ensure_topic_worktree` says which case it was. ``create=False``
-        only names the folder (for /status): no fetch, no worktree.
+        when worktrees is true (created on first use). Clones ``https://github.com/<repo>`` on
+        first use when ``create=True`` and ``cwd`` does not yet exist. A failed creation falls
+        back to ``cwd`` -- the caller must then hold the shared lock so no two turns run there
+        at once (#486); :func:`ensure_topic_worktree` says which case it was. ``create=False``
+        only names the folder (for /status): no fetch, no clone, no worktree.
         """
-        base_cwd = Path(project.cwd).expanduser().resolve()
+        if not project.cwd:
+            return Path(".").expanduser().resolve()
+        if create:
+            env = self._clone_env() if callable(self._clone_env) else self._clone_env
+            ensured = ensure_project_checkout(project, create=True, git=self._git, env=env)
+            base_cwd = ensured if ensured is not None else Path(project.cwd).expanduser().resolve()
+        else:
+            base_cwd = Path(project.cwd).expanduser().resolve()
         if not project.worktrees:
             return base_cwd
         extra = {"git": self._git} if self._git is not None else {}

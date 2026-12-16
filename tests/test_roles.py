@@ -21,6 +21,27 @@ def config(tmp, **agent):
 
 
 class TestRoleFiles(unittest.TestCase):
+    def test_the_5_9_roles_are_builtin(self):
+        """5.9 (#650): a project may name these roles, so the built-ins must carry them."""
+        for name in ("architect", "security-reviewer"):
+            with self.subTest(role=name):
+                self.assertIn(name, BUILTIN_ROLES)
+
+    def test_the_coordinator_keeps_the_living_plan_in_the_tracking_issue(self):
+        """#686: the tracking issue body is the durable plan, updated at decision points."""
+        text = " ".join(load_role("coordinator").instructions.split())
+        self.assertIn("living plan", text.lower())
+        self.assertIn("tracking issue body", text.lower())
+        self.assertIn("checklist of slices", text)
+        self.assertIn("PR and issue links", text)
+        self.assertIn("Decisions", text)
+        self.assertIn("Next", text)
+        for moment in ("assigned", "merged", "fix-first", "re-plan"):
+            with self.subTest(moment=moment):
+                self.assertIn(moment, text)
+        self.assertIn("read it before acting after a hand-over", text.lower())
+        self.assertIn("not the record", text.lower())
+
     def test_every_builtin_role_parses(self):
         for name in BUILTIN_ROLES:
             with self.subTest(role=name):
@@ -118,9 +139,18 @@ class TestSharedRoleRules(unittest.TestCase):
     merger boundaries, WAIT line parsing, and role size bounds."""
 
     def test_builtin_role_sizes_stay_within_budget(self):
-        self.assertLessEqual(len(load_role("coordinator").instructions), 4500)
-        for name, cap in (("developer", 2784), ("reviewer", 2873),
-                          ("qa-tester", 1927), ("researcher", 1473)):
+        # Each cap is the role's current size plus about 300 characters of headroom: a fix has
+        # room, a new paragraph does not slip in silently (the text rides in every turn).
+        budget = {
+            "coordinator": 5893,          # current 5593 (#686 living plan)
+            "architect": 2243,            # current 1943
+            "developer": 2784,
+            "reviewer": 2873,
+            "security-reviewer": 2337,    # current 2037
+            "qa-tester": 1927,
+            "researcher": 1473,
+        }
+        for name, cap in budget.items():
             with self.subTest(role=name):
                 self.assertLessEqual(len(load_role(name).instructions), cap)
 
@@ -151,6 +181,15 @@ class TestSharedRoleRules(unittest.TestCase):
             with self.subTest(role=name):
                 self.assertIn("coordinator merges", flat(name))
         self.assertIn("never a formal GitHub review", flat("reviewer"))
+
+    def test_the_coordinator_dispatches_and_does_not_read_code(self):
+        """9 Dec: the coordinator read diffs and ran reviews itself, and all of it stayed in a
+        topic session every later turn re-read (360k tokens)."""
+        text = flat("coordinator")
+        self.assertIn("You dispatch; you do not do the work.", text)
+        self.assertIn("Do not read diffs", text)
+        self.assertIn("do not run reviews or subagent reviews yourself", text)
+        self.assertIn("`gh pr merge <n> --merge`", text)
 
     def test_wait_examples_parse(self):
         from swarmly.telegram.wait_line import parse_line as parse_wait
@@ -241,21 +280,21 @@ class TestRoleOutputContracts(unittest.TestCase):
                          ["a QA pass"])
         self.assertEqual(evaluate({**base_view, "comments": [{"body": full_qa}]}),
                          ["a reviewer's merge verdict"])
-        # Sweep all five roles: only reviewer satisfies review, only qa-tester satisfies QA,
-        # and coordinator/developer/researcher emit no gate verdicts (positive or negative).
+        # Sweep every built-in role: only reviewer satisfies review and only qa-tester
+        # satisfies QA. The rest -- coordinator, developer, researcher, architect and
+        # security-reviewer -- emit no gate verdicts (positive or negative); the security
+        # reviewer's line is checked in test_merge_gate_security.py.
         expected = {
             "reviewer": ["a QA pass"],
             "qa-tester": ["a reviewer's merge verdict"],
-            "coordinator": ["a reviewer's merge verdict", "a QA pass"],
-            "developer": ["a reviewer's merge verdict", "a QA pass"],
-            "researcher": ["a reviewer's merge verdict", "a QA pass"],
         }
         for role_name in BUILTIN_ROLES:
             with self.subTest(role=role_name):
                 body = load_role(role_name).instructions.replace("<sha>", head[:7])
                 comment = f"{body}\n— Reasonix"
-                self.assertEqual(evaluate({**base_view, "comments": [{"body": comment}]}),
-                                 expected[role_name])
+                self.assertEqual(
+                    evaluate({**base_view, "comments": [{"body": comment}]}),
+                    expected.get(role_name, ["a reviewer's merge verdict", "a QA pass"]))
         self.assertEqual(evaluate({**base_view, "comments": [
             {"body": full_review}, {"body": full_qa},
         ]}), [])

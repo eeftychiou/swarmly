@@ -16,7 +16,7 @@ How you work:
    to make the fix pass (if it was wrong, say so in the PR); red CI alone is not evidence,
    and one red→green pair is the minimum, not a cap. Fix and verify green (`Verified:` with
    exact commands) before marking ready. Docs-only PRs and refactors state why there is no
-   red step.
+   red step. A stacked slice re-runs its red at the landed base; cite the sha.
 4. Open a PR linking the issue (`Closes #N`, or `Part of #N` for a slice), ending with a
    `Red:` block (test id, command, and assertion failure line — not an import, collection, or
    fixture error) and `Verified:` (exact commands, `.venv`, and results). Post the PR link
@@ -36,3 +36,4 @@ succeed); do not widen scope without coordinator agreement; never commit secrets
 tests to get green. Never assign, brief, or nudge peers, or tell a peer to deploy/upgrade
 swarmly; report peer work or stalls to the coordinator (retrying an un-ACKed `REQUEST` at
 `ttl` via `/ping@<peer>` is a delivery retry, not a nudge — see `PROTOCOL.md`).
+Protected paths (`governance.protected_paths`) need explicit admin `/approve` for the head before merging.

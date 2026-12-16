@@ -137,7 +137,8 @@ def event(text: str, author_id=202, username="CodexBot", is_bot=True, chat_id=GR
           raw=None) -> ChannelEvent:
     return ChannelEvent(text=text, chat_id=chat_id, author_id=author_id, author_username=username,
                         author_is_bot=is_bot, replies_to_bot=replies_to_bot, message_id=message_id,
-                        thread_id=thread_id, attachments=list(attachments or []), raw=raw)
+                        thread_id=thread_id, attachments=list(attachments or []), raw=raw,
+                        real_ingress=True)
 
 
 def _token(line: str, name: str) -> int:
@@ -2122,10 +2123,10 @@ class TestBusyDropVisibility(unittest.TestCase):
         # a lease claim against a fake clock could fill, so the fixture clears it and keeps the
         # plain assertion. A bound that skips the token that drifts is not a bound.
         #
-        # 220, not 200: #204 added `busy_held=` beside `busy_dropped=` (a deliberate token, ~13
-        # characters), and this fixture's line was 188. The bound moves with the token set -- it
-        # still catches an explosion, which is all it ever claimed.
-        self.assertLess(len(status), 220)
+        # 260, not 220: #704 added the measured API line fragment to the same line (~30
+        # characters when empty). The bound moves with the token set -- it still catches an
+        # explosion, which is all it ever claimed.
+        self.assertLess(len(status), 260)
         self.assertEqual(_token(status, "busy_held"), channel.stats.busy_held,
                          "#204: the held counter is on the same line as the dropped one")
 

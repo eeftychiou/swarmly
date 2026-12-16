@@ -117,6 +117,15 @@ class KeyTests(unittest.TestCase):
         self.assertEqual(K.owner("agent/deepseek/stats"), "deepseek")
         self.assertFalse(K.valid("general/anything"))
 
+    def test_a_project_lease_key_is_anyones_to_claim(self):
+        self.assertEqual(K.lease("webapp"), "lease/webapp")
+        self.assertEqual(K.lease_of("lease/webapp"), "webapp")
+        self.assertIsNone(K.lease_of("lease"))
+        self.assertIsNone(K.lease_of("lease/"))
+        self.assertTrue(K.valid("lease/my-proj_1.0"))
+        self.assertFalse(K.valid("lease/bad key"))
+        self.assertEqual(K.owner("lease/webapp"), K.ANYONE)
+
     def test_may_write(self):
         self.assertTrue(K.may_write("topic/1", "Claudebot", "claudebot"))
         self.assertFalse(K.may_write("topic/1", "DeepSeek", "claudebot"))

@@ -26,7 +26,7 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Any, MutableMapping, Optional
 
 from swarmly import __version__
 from swarmly.logsetup import configure as configure_logging
@@ -79,6 +79,46 @@ def build_parser() -> argparse.ArgumentParser:
                                          "what the agent will do")
     check.add_argument("--offline", action="store_true",
                        help="skip the Telegram calls (token and group membership)")
+
+    desk = sub.add_parser("desk", help="run or check the standalone desk (dashboard v2 §3.3): "
+                                       "its own bot token, no agent and no model")
+    desk.add_argument("--config", dest="desk_config", default="desk.yaml",
+                      help="path to this desk's desk.yaml (default: ./desk.yaml)")
+    desk_sub = desk.add_subparsers(dest="desk_command", required=True)
+    desk_run = desk_sub.add_parser("run", help="connect as the desk bot and read updates; it "
+                                               "answers nothing and runs no model")
+    desk_run.add_argument("--config", dest="desk_config", default=argparse.SUPPRESS,
+                          help="path to this desk's desk.yaml (default: ./desk.yaml)")
+    desk_check = desk_sub.add_parser("check", help="validate desk.yaml, and ask Telegram about "
+                                                   "the token and the group")
+    desk_check.add_argument("--config", dest="desk_config", default=argparse.SUPPRESS,
+                            help="path to this desk's desk.yaml (default: ./desk.yaml)")
+    desk_check.add_argument("--offline", action="store_true",
+                            help="skip the Telegram calls (token and group membership)")
+    desk_install = desk_sub.add_parser("install", help="print or write the desk's service: a "
+                                                       "systemd user unit or a Windows task")
+    desk_install.add_argument("--target", choices=("auto", "systemd", "windows"),
+                              default="auto", help="which form (default: this platform's)")
+    desk_install.add_argument("--write", action="store_true",
+                              help="write it to its default path (or --path) instead of stdout")
+    desk_install.add_argument("--path", default="",
+                              help="where --write puts the unit or task")
+    desk_install.add_argument("--name", default="swarmly-desk",
+                              help="the service/task name (default: swarmly-desk)")
+    desk_install.add_argument("--python", default="",
+                              help="interpreter to run (default: the one running this command)")
+    desk_install.add_argument("--config", dest="desk_config", default=argparse.SUPPRESS,
+                              help="path to this desk's desk.yaml (default: ./desk.yaml)")
+    desk_url = desk_sub.add_parser("url", help="print the loopback URL for the page, with its "
+                                                "local token")
+    desk_url.add_argument("--config", dest="desk_config", default=argparse.SUPPRESS,
+                          help="path to this desk's desk.yaml (default: ./desk.yaml)")
+    desk_token = desk_sub.add_parser("token", help="show or rotate the local token")
+    desk_token.add_argument("--rotate", action="store_true",
+                            help="replace the token (a running desk picks it up)")
+    desk_token.add_argument("--config", dest="desk_config", default=argparse.SUPPRESS,
+                            help="path to this desk's desk.yaml (default: ./desk.yaml)")
+
     sub.add_parser("whoami", help="verify the bot token with getMe")
     sub.add_parser("discover", help="list the chats this bot can see, to find the home channel id")
 
@@ -236,6 +276,8 @@ def build_parser() -> argparse.ArgumentParser:
     # keeps the top-level value when it is not repeated there.
     for name, command in sub.choices.items():
         if name != "github-poll":                 # an alias: the same parser as gh-poll
+            if name == "desk":
+                continue                          # desk.yaml: its own --config, below its name
             command.add_argument("--config", default=argparse.SUPPRESS,
                                  help="path to this agent's config.yaml (default: ./config.yaml)")
     return parser
@@ -309,9 +351,12 @@ async def _check(config: AgentConfig, live: bool = False) -> int:
             print(f"command         : {command_line}  (+ --resume {session})")
             print(f"session         : {session} ({origin})")
             if config.projects:
+                from swarmly.telegram.config import project_cwd_for
                 for pkey, proj in sorted(config.projects.items()):
-                    p_session = ClaudeThreadAdapter.derived_session_id(config.identity.alias, proj.cwd)
-                    print(f"session ({pkey:<6}): {p_session} (derived for {proj.cwd})")
+                    p_cwd = proj.cwd or project_cwd_for(config, pkey, proj.repo)
+                    if p_cwd:
+                        p_session = ClaudeThreadAdapter.derived_session_id(config.identity.alias, p_cwd)
+                        print(f"session ({pkey:<6}): {p_session} (derived for {p_cwd})")
         elif config.adapter.type == "antigravity_thread":
             thread = config.adapter.conversation or "auto"
             print(f"command         : agentapi send-message --title='Telegram: @author' {thread} {{prompt}} (fallback: agy -p)")
@@ -359,9 +404,12 @@ async def _check(config: AgentConfig, live: bool = False) -> int:
             print("sandbox note    : the role guard (gh/git wrappers) does not run inside "
                   "the container")
     if command_line and config.adapter.type in _CLI_ADAPTER_TYPES:
+        from swarmly.telegram.config import project_cwd_for
         cwds_to_check = [(config.adapter.cwd, "adapter.cwd")]
         for pkey, proj in config.projects.items():
-            cwds_to_check.append((proj.cwd, f"project {pkey}"))
+            p_cwd = proj.cwd or project_cwd_for(config, pkey, proj.repo)
+            if proj.cwd or (p_cwd and os.path.isdir(os.path.expanduser(str(p_cwd)))):
+                cwds_to_check.append((p_cwd, f"project {pkey}"))
         for cwd_path, cwd_label in cwds_to_check:
             if sandboxed:
                 # The CLI runs in the image, not on PATH; the folder must exist to be mounted
@@ -385,9 +433,14 @@ async def _check(config: AgentConfig, live: bool = False) -> int:
                     f"run messages{loc}; install it{hint}"
                 )
     print(f"cwd             : {config.adapter.cwd or '(current directory)'}")
+    ws_root = getattr(getattr(config, "workspace", None), "root", None)
+    if ws_root:
+        print(f"workspace root  : {ws_root}")
     if config.projects:
+        from swarmly.telegram.config import project_cwd_for
         for pkey, proj in sorted(config.projects.items()):
-            print(f"project {pkey:<7} : {proj.cwd} ({proj.repo})")
+            p_cwd = proj.cwd or project_cwd_for(config, pkey, proj.repo)
+            print(f"project {pkey:<7} : {p_cwd or '(none)'} ({proj.repo})")
     print(f"peers           : {', '.join(config.peers) or '(none configured)'}")
     notes: list = []
     github = config.github
@@ -818,7 +871,8 @@ async def _sandbox_login(config: AgentConfig, shell: bool = False) -> int:
     settings = dataclasses.replace(config.sandbox, backend="docker")
     sandbox = DockerSandbox(settings, config.identity.alias)
     try:
-        await sandbox.ensure(sweep=False)      # never end a running transport's turns
+        # Never end a running transport's turns; a login by hand may start a stopped box.
+        await sandbox.ensure(sweep=False, start_stopped=True)
         argv = login_argv(sandbox, "shell" if shell else config.adapter.type,
                           config.adapter.cwd)
     except (SandboxError, OSError) as exc:
@@ -829,6 +883,29 @@ async def _sandbox_login(config: AgentConfig, shell: bool = False) -> int:
         print("sign in with the CLI's own prompt; quit it when the login is done")
     program = shutil.which(argv[0]) or argv[0]
     return subprocess.call([program, *argv[1:]])
+
+
+def export_github_token(config: AgentConfig, environ: Optional[MutableMapping[str, str]] = None
+                        ) -> bool:
+    """Make ``github.token_env`` the transport's own ``GH_TOKEN`` (CT100, 8 Dec).
+
+    The agent's turns get the token as ``GH_TOKEN`` (``AgentAdapter.environment``) and the
+    GitHub client maps it per call, but the transport's own ``git`` -- the gitbus fetch and
+    push -- runs with the process environment. With the ``gh auth git-credential`` helper
+    that git finds no credentials when the token lives under another name
+    (``GH_TOKEN_SWARM``), and the bus fetch fails with "could not read Username". Exporting
+    it once at start covers every git the transport runs, with no second copy of the token.
+    Returns whether it was set."""
+    env = os.environ if environ is None else environ
+    github = getattr(config, "github", None)
+    name = str(getattr(github, "token_env", "") or "").strip()
+    if not name or name == "GH_TOKEN":
+        return False
+    token = str(env.get(name) or "").strip()
+    if not token:
+        return False
+    env["GH_TOKEN"] = token
+    return True
 
 
 async def _run(config: AgentConfig) -> int:
@@ -844,6 +921,9 @@ async def _run(config: AgentConfig) -> int:
     from swarmly.telegram.poll import (RUN_LOCK_EXIT_CODE, acquire_run_lock,
                                    release_run_lock, transport_state_root)
 
+    if export_github_token(config):
+        logging.getLogger("swarmly.telegram.cli").info("github: the transport's own git uses %s as GH_TOKEN",
+                    config.github.token_env if config.github else "")
     root = transport_state_root(config)
     lock = acquire_run_lock(root, config.identity.alias)
     if not lock.acquired:
@@ -1208,12 +1288,166 @@ def _init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _desk(args: argparse.Namespace) -> int:
+    """``swarmly-telegram desk run|check``: a stand-alone bot with no agent config (#577)."""
+    from swarmly.telegram.desk.config import DeskConfig
+    path = Path(args.desk_config).expanduser()
+    configure_logging(f"swarmly-telegram-desk-{args.desk_command}", verbose=args.verbose,
+                      directory=args.log_dir)
+    logger = logging.getLogger("swarmly.telegram.cli")
+    try:
+        config = DeskConfig.load(path)
+    except ConfigError as exc:
+        logger.error("desk config error in %s: %s", path, exc)
+        print(f"desk config error: {exc}", file=sys.stderr)
+        return 2
+    logger.info("swarmly-telegram desk %s (config %s, name %s)",
+                args.desk_command, path, config.username)
+    try:
+        if args.desk_command == "check":
+            return asyncio.run(_desk_check(config, live=not args.offline))
+        if args.desk_command == "install":
+            return _desk_install(config, args)
+        if args.desk_command == "url":
+            return _desk_url(config)
+        if args.desk_command == "token":
+            return _desk_token(config, rotate=args.rotate)
+        return asyncio.run(_desk_run(config))
+    except KeyboardInterrupt:
+        logger.info("desk stopped by keyboard interrupt")
+        print("\nstopped")
+        return 130
+
+
+async def _desk_check(config: Any, live: bool = True) -> int:
+    """Validate desk.yaml and, unless --offline, ask Telegram about the token and the group."""
+    problems = config.validate()
+    print(f"desk name       : {config.name}")
+    print(f"telegram name   : {config.username}")
+    print(f"home channel id : {config.home_channel_id}")
+    print(f"admin user id   : {config.admin_user_id}")
+    print(f"state dir       : {config.state_dir}")
+    print(f"state topic     : {config.state_topic_id or '(learned from updates)'}")
+    # 0 is an ephemeral bind (tests): the port is chosen at start, so do not print one.
+    page = f"127.0.0.1:{config.web_port}" if config.web_port else "127.0.0.1 (ephemeral)"
+    print(f"page            : {page} "
+          f"({'Mini App ' + config.public_host if config.public_host else 'loopback only'})")
+    print(f"token           : {'present' if config.token_is_present() else 'MISSING'}")
+    notes: list = []
+    if live:
+        from swarmly.telegram.desk.app import check_telegram
+        status = await check_telegram(config, problems, notes)
+        print(f"telegram        : {status}")
+    else:
+        print("telegram        : not asked (--offline)")
+    if problems:
+        print("\nPROBLEMS:")
+        for problem in problems:
+            print(f"  ✗ {problem}")
+    if notes:
+        print("\nNOTES:")
+        for note in notes:
+            print(f"  ! {note}")
+    if problems:
+        print("\nFAILED — fix the problems above.")
+        return 1
+    print("\nOK — desk config is usable.")
+    return 0
+
+
+async def _desk_run(config: Any) -> int:
+    """Start the desk: connect as its own bot and long-poll for updates (no model)."""
+    from swarmly.telegram.desk.app import DeskApp, DeskError
+    problems = config.validate()
+    if problems:
+        # check reports them with detail; run must not start on a config check would refuse.
+        print("desk config error: the config is not usable", file=sys.stderr)
+        for problem in problems:
+            print(f"  ✗ {problem}", file=sys.stderr)
+        return 2
+    app = DeskApp(config)
+    logger = logging.getLogger("swarmly.telegram.cli")
+    try:
+        await app.start()
+    except DeskError as exc:
+        logger.error("desk cannot start: %s", exc)
+        print(f"desk: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        await app.stop()
+    return 0
+
+
+def _desk_install(config: Any, args: Any) -> int:
+    """Print or write the desk's service unit/task. It holds the config path, never the token."""
+    from swarmly.telegram.desk import install
+    target = args.target
+    if target == "auto":
+        target = "windows" if sys.platform.startswith("win") else "systemd"
+    config_path = Path(config.source_path or "desk.yaml").expanduser().resolve()
+    forms = {"python": args.python or sys.executable, "config": str(config_path),
+             "working_directory": str(config_path.parent), "name": args.name}
+    text = (install.windows_task(**forms) if target == "windows"
+            else install.systemd_unit(**forms))
+    path = (Path(args.path).expanduser() if args.path
+            else install.install_path(target, args.name))
+    if args.write:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-16" if target == "windows" else "utf-8")
+        except OSError as exc:
+            print(f"desk install: cannot write {path}: {exc}", file=sys.stderr)
+            return 2
+        print(f"wrote {path}")
+    else:
+        print(text)
+        print(f"# save it as {path}")
+    print(install.install_steps(target, args.name, path))
+    return 0
+
+
+def _desk_url(config: Any) -> int:
+    """Print the loopback URL with its local token (§9): the one line the token appears on."""
+    from swarmly.telegram.localtoken import DEFAULT_PORT, TokenError, ensure_token, token_path
+    path = token_path(config.state_dir)
+    try:
+        token = ensure_token(path)
+    except TokenError as exc:
+        print(f"desk: {exc}", file=sys.stderr)
+        return 2
+    # The port the desk actually serves (§9, 2.4): DEFAULT_PORT is only the default.
+    print(f"http://127.0.0.1:{config.web_port or DEFAULT_PORT}/#t={token}")
+    return 0
+
+
+def _desk_token(config: Any, *, rotate: bool) -> int:
+    """Show the token file, or rotate it. The value is never printed: ``desk url`` prints it."""
+    from swarmly.telegram.localtoken import TokenError, read_token, rotate_token, token_path
+    path = token_path(config.state_dir)
+    if rotate:
+        try:
+            rotate_token(path)
+        except TokenError as exc:
+            print(f"desk: {exc}", file=sys.stderr)
+            return 2
+        print(f"rotated {path}")
+        return 0
+    current = read_token(path)
+    print(f"token file: {path} ({'present' if current else 'MISSING'})")
+    if not current:
+        print("create it with: swarmly-telegram desk url")
+    return 0
+
+
 def main(argv: Optional[list] = None) -> int:
     from swarmly.winconsole import hide_child_consoles
     hide_child_consoles()             # pythonw on Windows: no console window per child process
     args = build_parser().parse_args(argv)
     if args.command == "init":
         return _init(args)
+    if args.command == "desk":
+        # desk.yaml is not a worker config: load it before AgentConfig below would refuse it.
+        return _desk(args)
     configure_logging(f"swarmly-telegram-{args.command}", verbose=args.verbose,
                       directory=args.log_dir)
     try:

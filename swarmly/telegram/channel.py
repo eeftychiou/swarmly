@@ -29,6 +29,7 @@ import html
 import json
 import contextvars
 import hashlib
+import hmac
 import logging
 import os
 import re
@@ -43,14 +44,16 @@ import dataclasses
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import (Any, Callable, Dict, Iterable, List, Mapping, MutableMapping,
-                    NamedTuple, Optional, Set, Tuple, Union)
+from typing import (TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Mapping,
+                    MutableMapping, NamedTuple, Optional, Sequence, Set, Tuple, Union)
 
 from swarmly.telegram.acks import AckTracker, parse_ttl
 from swarmly.telegram.adapters import AgentAdapter, IncomingMessage, build_adapter
-from swarmly.telegram.adapters.base import (AdapterReply, drop_stray_silence, is_silent_reply,
-                                            load_state, save_state, topic_mode)
+from swarmly.telegram.adapters.base import (NO_REPLY, AdapterReply, drop_stray_silence,
+                                            is_silent_reply, load_state, save_state,
+                                            topic_mode)
 from swarmly.telegram.children import reap_orphans
+from swarmly.telegram.owed_wake import PARKED_FLAGS
 from swarmly.telegram.cleanup import (Cleanup, DeleteUnavailable, GeneralLedger, TopicInfo,
                                      delete_message_ids)
 from swarmly.telegram.commands import (
@@ -63,25 +66,46 @@ from swarmly.telegram.commands import (
     status_reply,
     where_reply,
 )
-from swarmly.telegram.config import (EFFORT_LEVELS, MAX_PARALLEL_TURNS, MAX_REPLY_PARTS, AgentConfig,
-                                     MODEL_NAME, MODEL_TYPES, effort_problem,
-                                     model_problem, parallel_problem)
+from swarmly.telegram.config import (EFFORT_LEVELS, MAX_PARALLEL_TURNS, MAX_REPLY_PARTS,
+                                     OWED_SETTING_KEYS, AgentConfig, MODEL_NAME, MODEL_TYPES,
+                                     OwedSettings, ProjectSettings, effort_problem,
+                                     model_problem, owed_setting_problem, parallel_problem)
 from swarmly.telegram import native as native_cli
 from swarmly.telegram import topic_filter
 from swarmly.telegram.poll import bus_poll_once
+
+if TYPE_CHECKING:  # pragma: no cover
+    from swarmly.transports.base import BusTransport
 from swarmly.telegram.presence import Presence, Pulse, hold_action
 
+from swarmly.telegram import approval_card as approval_mod
+from swarmly.telegram import authority
 from swarmly.telegram import control as control_mod
 from swarmly.telegram.control_center import ControlCenter
 from swarmly.telegram.control_press import PressPolicy
 from swarmly.telegram import control_press as press_mod
 from swarmly.telegram import snapshot as snapshot_mod
 
+from swarmly.telegram import prices as prices_mod
+from swarmly.telegram import project_brief
+from swarmly.telegram import role_rules
 from swarmly.telegram import usage as usage_mod
 from swarmly.telegram.pulsebus import PulseBus, notes_from
 from swarmly.telegram.projects import (
     ProjectRouter,
+    ensure_project_checkout,
     ensure_topic_worktree,
+    format_store_topics,
+    merge_projects,
+    parse_store_topics,
+    project_assigns,
+    project_key_for,
+    project_members,
+    project_state,
+    project_to_record,
+    read_store_projects,
+    repo_owner_name,
+    repo_readable,
     topic_worktree_path,
 )
 from swarmly.telegram.quota import describe_until, quota_resets_at, ttl_for
@@ -107,6 +131,20 @@ from swarmly.telegram.wire import (MACHINE_NOTE_INTENTS, MACHINE_STATUS_INTENTS,
                                utf16_length)
 
 logger = logging.getLogger("swarmly.telegram")
+
+
+@contextlib.contextmanager
+def _api_kind(kind: str):
+    """Label the Bot API calls made inside this block for the #704 counter."""
+    try:
+        from swarmly.telegram import api_watch
+        manager = api_watch.call_kind(kind)
+    except Exception:                              # noqa: BLE001 - watching is optional
+        yield
+        return
+    with manager:
+        yield
+
 
 #: The inbox entries one handle_event call recorded, marked done when that call returns.
 _INBOX_KEYS: "contextvars.ContextVar[List[Tuple[Any, Any]]]" = contextvars.ContextVar(
@@ -312,6 +350,14 @@ OWED_GITHUB_RECHECK_SECONDS = 900.0
 OWED_GITHUB_ITEMS_PER_BEAT = 8
 #: The topic the swarm's heartbeat lives in, opened by the coordinator (limits.heartbeat_topic_id 0).
 PULSE_TOPIC_NAME = "\U0001f4e1 Swarm pulse"
+
+#: A resumed session is shown its unchanged lessons block at most once in this many turns.
+MEMORY_REFRESH_TURNS = 10
+MEMORY_UNCHANGED_LINE = ("Your lessons (`memory.md`): unchanged since they were last shown "
+                         "in this conversation; they still apply.")
+#: A message that asks about spending, so the coordinator's prompt carries the usage table.
+USAGE_ASKED = re.compile(r"(?i)\b(?:usage|cost|costs|spend|spent|spending|tokens?|budget|"
+                         r"bill|billing|quota|/usage)\b|\$\d")
 #: How long a failed attempt to open the pulse topic waits before the next one.
 PULSE_TOPIC_RETRY_SECONDS = 3600.0
 
@@ -442,6 +488,9 @@ ADDRESS_ALONE = "Address one of those handles alone if the work is meant for me.
 #: One drop notice per reason per topic per window: a peer that keeps naming this bot in the
 #: same dropped shape hears it once, not once per message.
 DROP_NOTICE_SECONDS = 600.0
+
+#: §6.4: the non-member line the admin may get, once per topic per hour.
+NONMEMBER_NOTICE_SECONDS = 3600.0
 #: A frozen bot tells a person who addresses it so at most once per topic per window.
 FROZEN_REMINDER_SECONDS = 600.0
 
@@ -632,10 +681,67 @@ class ChannelEvent:
     handoff: bool = False                  # set by routing: an expected hand-off, no cooldown
     cooldown_left: float = 0.0             # set by routing: a message to this bot the cooldown dropped
     unlinked: bool = False                 # set by routing: named here, but not linked to the topic
+    nonmember: str = ""                    # set by routing: outside the topic project's members
     replies_to_peer: Optional[str] = None  # the handle of another bot this message replies to
     self_task: bool = False                # a brief this agent gave itself (topic or membership)
     reassembled: bool = False              # #29: the split parts of one reply, joined already
     from_model: bool = False               # a peer's post behind MODEL_MARK: a model's words
+    real_ingress: bool = False             # set by event_from_aiogram: a Telegram update
+
+
+@dataclass(frozen=True)
+class ProjectAction:
+    """One ``/project`` action: its usage line and the handler that runs it.
+
+    W7 (#625): the table is the one place a slice registers a command. A new action adds an
+    entry here plus its handler, instead of editing the shared usage literal and dispatch
+    block that made #615 conflict on every rebase.
+    """
+
+    usage: str
+    handler: str
+    #: ``list`` reads without the state store; every writing action needs it.
+    needs_store: bool = True
+
+
+#: A project key: letters, digits, ``.``, ``-`` and ``_`` (it is the record's path segment).
+_PROJECT_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+#: Every ``/project`` subcommand, in the order the help line advertises it.
+PROJECT_ACTIONS: Dict[str, ProjectAction] = {
+    "list": ProjectAction("/project list", "_project_list", needs_store=False),
+    "add": ProjectAction("/project add <github-url|owner/repo> [key] [here]", "_project_add"),
+    "bind": ProjectAction("/project bind <key>", "_project_bind"),
+    "unbind": ProjectAction("/project unbind <key>", "_project_bind"),
+    "pause": ProjectAction("/project pause <key>", "_project_state"),
+    "resume": ProjectAction("/project resume <key>", "_project_state"),
+    "archive": ProjectAction("/project archive <key>", "_project_state"),
+    "restore": ProjectAction("/project restore <key>", "_project_state"),
+    "disable": ProjectAction("/project disable <key>", "_project_toggle"),
+    "enable": ProjectAction("/project enable <key>", "_project_toggle"),
+    "assign": ProjectAction("/project assign <key> <bot> <role>[,<role>...]",
+                            "_project_members"),
+    "unassign": ProjectAction("/project unassign <key> <bot>", "_project_members"),
+    "order": ProjectAction("/project order <key> <bot> <bot> ...", "_project_members"),
+    "remove": ProjectAction("/project remove <key>", "_project_remove"),
+    "import": ProjectAction("/project import", "_project_import"),
+}
+
+
+def project_usage() -> str:
+    """The ``/project`` help line, generated from :data:`PROJECT_ACTIONS`."""
+    return "Usage: " + " | ".join(action.usage for action in PROJECT_ACTIONS.values())
+
+
+@dataclass
+class _ProjectCall:
+    """What one ``/project`` handler reads: the event, its args, the store and the home chat."""
+
+    event: ChannelEvent
+    args: List[str]
+    store: Any = None
+    home: Any = None
 
 
 class ControlRefused(Exception):
@@ -659,6 +765,20 @@ class ChannelStats:
 
 #: How long after a /release every turn is told that no hold is on (#358).
 HOLD_RELEASE_NOTE_SECONDS = 24 * 3600
+
+#: Freeze refs that mark a *security* stop: only the admin's /unquarantine@bot <code> from
+#: the release card lifts one (1.4); /resume is refused for these refs.
+#: Quarantine (1.3) and guard violations join this set when they name their ref.
+SECURITY_FREEZE_REFS = frozenset({"honeytoken", "quarantine"})
+
+#: The only shape a pulse host fingerprint may have: the 16 lower-case hex
+#: :meth:`AgentChannel.host_fingerprint` emits. A peer's value is not trusted, and
+#: ``hmac.compare_digest`` raises on non-ASCII, so anything else is ignored before it is used.
+_HOST_FINGERPRINT_RE = re.compile(r"^[0-9a-f]{16}$")
+
+
+def _valid_host_fingerprint(value: Any) -> bool:
+    return isinstance(value, str) and _HOST_FINGERPRINT_RE.fullmatch(value.strip()) is not None
 
 
 class AgentChannel:
@@ -761,6 +881,18 @@ class AgentChannel:
         # This bot's own lessons (#226): `memory-<alias>.md` beside `topics-<alias>.json`,
         # read into every turn's prompt and written on an update turn.
         self.lessons = Lessons(config)
+        #: project key -> that project's lessons (§6.3): a project keeps its own
+        #: `memory-<alias>-<project>.md`, so one project's lessons do not bias another's.
+        self._project_lessons: Dict[str, Any] = {}
+        #: project key -> the last-round block its acting coordinator's first turn still owes
+        #: (§6.3, slice 5.5). Spent by that turn, not by a held or folded message.
+        self._handover_pending: Dict[str, str] = {}
+        #: session -> (digest of the lessons block it was last shown, turns since): a resumed
+        #: session already holds the block, so an unchanged one is not sent again every turn.
+        self._memory_shown: Dict[str, Tuple[str, int]] = {}
+        #: session -> the project brief that session was shown (§6.3, slice 5.4): built from
+        #: the store each coordinator turn, sent once and again only when it changes.
+        self._project_brief_shown: Dict[str, str] = {}
         self._pause_reminded: Dict[Any, float] = {}
 
         # conversational turn state & concurrency guard. With limits.max_parallel_turns 1
@@ -768,6 +900,9 @@ class AgentChannel:
         # forum topic gets its own lock (one turn per topic, in order) and _turn_slots caps
         # how many topics run at once.
         self._turn_lock = asyncio.Lock()
+        # Project adds are rare and admin-only; this keeps two add tasks from both passing
+        # the repo-duplicate check before either writes (QA on #616).
+        self._project_add_lock = asyncio.Lock()
         self._turn_locks: Dict[Tuple[int, Optional[int]], asyncio.Lock] = {}
         self._idle_event = asyncio.Event()
         self._idle_event.set()
@@ -842,10 +977,32 @@ class AgentChannel:
         #: How an owed row's item is read on GitHub: ``(repo, "#N")`` -> "open", "closed",
         #: "merged" or None. None here means `gh`; tests stub it like the one above.
         self.owed_item_reader: Optional[Callable[..., Optional[str]]] = None
+        #: How a merged PR's body is read for the items it closes (#622): ``(repo, "#N")`` ->
+        #: the body, or None. None here means `gh`; tests stub it like the one above.
+        self.owed_pr_body_reader: Optional[Callable[..., Optional[str]]] = None
+        # #622: the merged revert PRs of a repo as ``(label, body, merged_at)``; a stub in tests.
+        self.owed_revert_reader: Optional[Callable[..., Any]] = None
         #: When each ``(repo, "#N")`` was last asked about on GitHub, and the ones it showed
         #: merged -- final, so they are never asked about again and the sweep counts them done.
         self._owed_item_checked: Dict[Tuple[str, str], float] = {}
+        self._owed_unresolved_checked: Dict[str, float] = {}
         self._owed_merged: Optional[Set[Tuple[str, str]]] = None     # read on first use
+        self._owed_closed: Optional[Set[Tuple[str, str]]] = None
+        self._owed_unreachable_path = _state_file(config, "owed-unreachable")
+        _raw_unreachable = load_state(self._owed_unreachable_path, "owed unreachable counts")
+        self._owed_unreachable_counts: Dict[str, int] = {
+            str(k): int(v) for k, v in _raw_unreachable.items()
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and int(v) > 0
+        }
+        self._owed_settings_path = _state_file(config, "owed-settings")
+        _raw_owed_cfg = load_state(self._owed_settings_path, "owed settings")
+        self._owed_overrides: Dict[str, Any] = {}
+        for _okey, _oval in _raw_owed_cfg.items():
+            if _okey in OWED_SETTING_KEYS and owed_setting_problem(_okey, _oval) is None:
+                self._owed_overrides[_okey] = (
+                    int(_oval) if _okey in ("unreachable_checks", "max_lifetime_wakes")
+                    else float(_oval)
+                )
         #: The round items the last sweep saw: ``(repo, "#item") -> "#pr"`` (the PR that
         #: carries it, or the item itself), so a row written under an issue asks about its PR.
         self._owed_round_prs: Dict[Tuple[str, str], str] = {}
@@ -884,6 +1041,40 @@ class AgentChannel:
             str(alias): dict(entry) for alias, entry in
             load_state(self._peers_frozen_path, "peer freezes").items()
             if isinstance(entry, dict)}
+        #: Quarantine records this bot acts on (#559): alias -> record. The shared store's
+        #: records are in ``state_link.quarantine``; a DM-borne hit has no peer copy, so it
+        #: stays here until (if ever) the design gives it a corroboration path.
+        self._local_quarantine: Dict[str, Dict[str, Any]] = {}
+        #: Records verified at least once, kept until 1.4's release path (#570 review): a later
+        #: delete, or an overwrite from a different writer, must not lift a quarantine.
+        self._sticky_quarantine: Dict[str, Dict[str, Any]] = {}
+        #: Inbound messages that carried a decoy: (chat_id, message_id) -> evidence, so a
+        #: peer's quarantine record is checked against our own copy of that message.
+        self._inbound_evidence: Dict[Tuple[Any, Any], Dict[str, Any]] = {}
+        #: Both of the above survive a restart (#570 review): DM records have no peer copy, and
+        #: evidence is what lets a peer's record still verify on this bot after it restarts.
+        self._quarantine_path = _state_file(config, "quarantine")
+        #: The offline merge gate reads this file (#560): the aliases this bot drops on.
+        self._quarantine_gate_path = _state_file(config, "quarantine-gate")
+        #: 1.4: the first release card kept per quarantine event, and the events the admin
+        #: has released. Both persist with the records, so a restart keeps a code valid and
+        #: a released event stays released.
+        self._quarantine_cards: Dict[str, Dict[str, Any]] = {}
+        self._quarantine_released: Dict[str, float] = {}
+        #: The event of this bot's own decoy trip, so a release of another event cannot lift it.
+        self._self_quarantine_event = ""
+        self._load_quarantine()
+        # 1.5: the first host fingerprint seen per alias is pinned, so a bot cannot later
+        # move itself (or a host) by editing its own pulse. Kept on disk across restarts.
+        self._host_pins_path = _state_file(config, "host-fingerprints")
+        self._host_pins: Dict[str, str] = {
+            str(alias).strip().lower(): str(fp).strip().lower()
+            for alias, fp in load_state(self._host_pins_path, "host fingerprints").items()
+            if isinstance(alias, str) and _valid_host_fingerprint(fp)}
+        self._host_mismatch_warned: Set[str] = set()
+        self._host_invalid_warned: Set[str] = set()
+        # The offline gate's file exists from the first start, even with nothing in it.
+        self._write_quarantine_gate()
         # #548: the coordinator this bot took the role from, and whether the takeover's first
         # wake tick still has to adopt its owed rows. Kept on disk: a restart as acting
         # coordinator must still take over a demoted coordinator's hand-offs (#549 review).
@@ -971,6 +1162,17 @@ class AgentChannel:
         self.store_probe = StoreProbe(self)      # /storetest: the Telegram store's facts
         from swarmly.telegram.state_link import StateLink
         self.state_link = StateLink(self)        # the shared state store (shadow, phase 1)
+        from swarmly.telegram.governance import load_approvals
+        self._approvals: Dict[str, Dict[str, Any]] = load_approvals(self._approvals_path())
+        # #674: the approval cards this bot posted, keyed by the commit they bind. Kept beside
+        # the other state so a restart edits the live card instead of posting a second one.
+        self._approval_cards: Dict[str, approval_mod.Card] = self._load_approval_cards()
+        #: The one PR lookup tried per commit and process, so a beat never shells out twice for
+        #: the same card; empty is remembered too (a local-only branch is not retried at once).
+        self._approval_pr_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        #: Short cache of GitHub PR views by repo#number (#777 review): a status line or
+        #: repeated mention must not cost one gh read per message.
+        self._approval_view_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         from swarmly.telegram.roster import Roster
         self.roster = Roster(config, clock=lambda: self._clock())   # bots admitted at runtime
         from swarmly.telegram.membership import Membership
@@ -1006,8 +1208,12 @@ class AgentChannel:
             reported if isinstance(reported, str) and MODEL_NAME.fullmatch(reported) else None)
         self._outbound_request_seq = 0
         # Messages accepted for a turn and not yet answered, so a restart replays them (inbox.py).
-        from swarmly.telegram.inbox import Inbox
+        from swarmly.telegram.inbox import Inbox, PausedQueue
         self._inbox = Inbox(_state_file(config, "inbox"))
+        # Messages aimed at this bot while it is paused, delivered on resume within 24 h.
+        self._paused_queue = PausedQueue(_state_file(config, "paused-queue"),
+                                         clock=lambda: self._wall())
+        self._paused_drain_task: Optional[asyncio.Task] = None
         self._inflight: Set[Tuple[Any, Any]] = set()
         self._shutting_down = False
         # The admin's /hold (admin, 23 Oct): the swarm answers but starts nothing, and no
@@ -1017,6 +1223,11 @@ class AgentChannel:
         self.drift = DriftLedger(_state_file(config, "drift"))
         # security.honeytokens: None unless the operator turned it on (swarmly/honeytokens.py).
         self.honeytokens = honeytokens_mod.scanner_from_config(config)
+        if (bool(getattr(config.security, "honeytokens", False))
+                and bool(getattr(config.security, "quarantine_host", True))
+                and not str(getattr(config.security, "host_secret", "") or "").strip()):
+            logger.warning("security.quarantine_host is on but security.host_secret is unset; "
+                           "a trip will quarantine only the bot that tripped")
         self._hold_path = _state_file(config, "hold")
         held = load_state(self._hold_path, "hold")
         self._hold: Dict[str, Any] = held if held.get("held") else {}
@@ -1040,9 +1251,12 @@ class AgentChannel:
             self.replies = ReplyStore(reply_state_path(config),
                                       reply_chars=config.limits.reply_chars)
 
-        git = self._sandbox_git()
-        self.router = ProjectRouter(list(config.projects.values()), config.identity.home_channel_id,
-                                    **({"git": git} if git is not None else {}))
+        self._disabled_project_told: Set[Tuple[int, Optional[int], str]] = set()
+        # §6.4: the one non-member line the admin may get, once per topic per hour.
+        self._nonmember_told: Dict[Tuple[int, Optional[int]], float] = {}
+        self._effective_projects: Dict[str, ProjectSettings] = {}
+        self.router: ProjectRouter
+        self._rebuild_router()
         self._project_adapters: Dict[str, AgentAdapter] = {}
         # Issue #63: /cleanup. The ledger is the only record of the General message ids this
         # transport could still delete (the Bot API cannot list a chat's history), and the
@@ -1086,6 +1300,43 @@ class AgentChannel:
                 return True
         return False
 
+    def _clone_env(self) -> Dict[str, str]:
+        """Environment for transport-level git clone (guard + agent GH_TOKEN/identity)."""
+        env_fn = getattr(self.adapter, "environment", None)
+        base = dict(env_fn()) if callable(env_fn) else dict(os.environ)
+        base["GIT_TERMINAL_PROMPT"] = "0"
+        return base
+
+    def effective_projects(self) -> Dict[str, ProjectSettings]:
+        """Merged project map: store ``project/<key>`` records overlaid with local overrides."""
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        records = read_store_projects(store) if (
+            self.state_link.enabled and store is not None and getattr(store, "ready", False)
+        ) else None
+        return merge_projects(self.config, records)
+
+    def _rebuild_router(self) -> bool:
+        """Rebuild ``self.router`` from ``effective_projects()``; True when projects changed."""
+        merged = self.effective_projects()
+        previous = getattr(self, "_effective_projects", None)
+        changed = (previous != merged)
+        self._effective_projects = merged
+        for key, proj in merged.items():
+            if getattr(proj, "enabled", True):
+                self._disabled_project_told = {
+                    entry for entry in self._disabled_project_told if entry[2] != key
+                }
+        if not changed and getattr(self, "router", None) is not None:
+            return False
+        git = self._sandbox_git()
+        self.router = ProjectRouter(
+            list(merged.values()),
+            self.config.identity.home_channel_id,
+            clone_env=self._clone_env,
+            **({"git": git} if git is not None else {}),
+        )
+        return True
+
     def _shared_cwd(self) -> Path:
         """The folder a turn outside any per-topic copy runs in (``adapter.cwd``)."""
         return Path(self.config.adapter.cwd or ".").expanduser().resolve()
@@ -1093,8 +1344,8 @@ class AgentChannel:
     def _topic_base(self, chat_id: int, thread_id: int) -> Path:
         """The checkout a topic's copy is made from: its project's, or ``adapter.cwd``."""
         project = self.router.project_for(chat_id, thread_id)
-        return (Path(project.cwd).expanduser().resolve() if project is not None
-                else self._shared_cwd())
+        return (Path(project.cwd).expanduser().resolve()
+                if project is not None and project.cwd else self._shared_cwd())
 
     def _in_home_chat(self, chat_id: int) -> bool:
         """Whether *chat_id* is this bot's home chat (whose state files keep their old names)."""
@@ -1142,6 +1393,10 @@ class AgentChannel:
         """Make (or confirm) a topic's copy, once per topic. **Worker threads only**: ``git
         fetch`` and ``git worktree add`` block for up to 30 s each and must not hold the loop.
         """
+        project = self.router.project_for(chat_id, thread_id)
+        if project is not None and project.cwd:
+            ensure_project_checkout(project, create=True, git=self._sandbox_git(),
+                                    env=self._clone_env())
         base = self._topic_base(chat_id, thread_id)
         name = self._worktree_name(int(chat_id), int(thread_id))
         key = (str(base), name)
@@ -1159,7 +1414,17 @@ class AgentChannel:
         they would stall every other topic, and the heartbeats, for a minute. Resolved once
         per topic; every later call is a dictionary lookup.
         """
-        if self._parallel_turns <= 1 or thread_id is None:
+        if thread_id is None:
+            return
+        if self.router.disabled_project_for(chat_id, thread_id) is not None:
+            return
+        project = self.router.project_for(chat_id, thread_id)
+        if self._parallel_turns <= 1:
+            if project is not None and project.cwd and not Path(project.cwd).expanduser().exists():
+                await asyncio.to_thread(
+                    ensure_project_checkout, project, create=True,
+                    git=self._sandbox_git(), env=self._clone_env(),
+                )
             return
         key = (str(self._topic_base(chat_id, thread_id)),
                self._worktree_name(int(chat_id), int(thread_id)))
@@ -1174,7 +1439,7 @@ class AgentChannel:
         if isolated is not None:
             return isolated
         project = self.router.project_for(chat_id, thread_id)
-        if project is not None and thread_id is not None:
+        if project is not None and project.cwd and thread_id is not None:
             if self._parallel_turns > 1:      # the copy was asked for above and is not there
                 return self._topic_base(chat_id, thread_id)
             return self.router.workdir_for(project, thread_id, create=create)
@@ -1568,6 +1833,16 @@ class AgentChannel:
         if not self._may_start_turns(event):
             return False, "not a member of the swarm (limits.strangers: ignore)"
 
+        # §6.4: a non-member never runs in a project's topic, whatever routing path is taken
+        # (mention, ASSIGN, reply or the registry). `decide()` checks it too, but
+        # `route_facts()` is None while the project lease has no live holder -- before the
+        # first claim, between a yield and its reclaim, and while auto-paused -- so the
+        # mention rules must not carry a non-member through that window (#668).
+        nonmember = self._nonmember_project(event)
+        if nonmember:
+            event.nonmember = nonmember
+            return False, f"not a member of project {nonmember}"
+
         # A peer transport delivers an alias-addressed message by appending its peer's handle;
         # that trailer must not pick the recipient (issue #28).
         text = self._routing_text(event.text) if event.author_is_bot else (event.text or "")
@@ -1602,7 +1877,12 @@ class AgentChannel:
         # A stateful adapter explicitly opts in to delivery of every message that
         # contains its Telegram username. This bypasses status/ack and cooldown filtering:
         # the addressed message belongs in the active conversation.
-        adapter = self._adapter_for(event.chat_id, event.thread_id)
+        command = parse_command(event.text)
+        if command is not None or self.router.disabled_project_for(event.chat_id, event.thread_id) is not None:
+            known_dir = str(self._workdir_for(event.chat_id, event.thread_id, create=False))
+            adapter = self._project_adapters.get(known_dir, self.adapter)
+        else:
+            adapter = self._adapter_for(event.chat_id, event.thread_id)
         explicit_username_delivery = (
             self.mentions_me(text)
             and adapter.accepts_explicit_username_delivery()
@@ -1620,7 +1900,6 @@ class AgentChannel:
         # turn cooldown. Explicit username delivery intentionally bypasses these two filters,
         # and so do commands (/ping, /status, ...): they are answered by the transport, not a
         # turn, and a dropped /ping reads as a dead bot.
-        command = parse_command(event.text)
         is_control = command is not None and command[0] in ("stop", "model", "reasoning",
                                                              "effort", *DIAG_COMMANDS)
         if is_control and command is not None and command[1] and command[1].lstrip(
@@ -1661,6 +1940,12 @@ class AgentChannel:
                     return False, "a bare /owed: the coordinator answers it"
 
         if event.replies_to_bot:
+            # §6.4: a reply cannot carry a non-member into the project's turn either; the
+            # registry below never sees this path, so the same gate stands here.
+            nonmember = self._nonmember_project(event)
+            if nonmember:
+                event.nonmember = nonmember
+                return False, f"not a member of project {nonmember}"
             return True, "reply to this bot"
 
         # A person naming several bots in one message gets one turn: the first bot named acts
@@ -1700,6 +1985,12 @@ class AgentChannel:
         facts = self.state_link.route_facts(event.chat_id, event.thread_id)
         if facts is None:
             return None
+        project = self.router.project_for(event.chat_id, event.thread_id)
+        members = project_members(None, getattr(project, "members", None)) if project else {}
+        facts = dataclasses.replace(
+            facts, quarantined=frozenset(self._quarantine_view()),
+            project=project.key if project is not None else "",
+            members=frozenset(K.norm(name) for name in members) or None)
         author = (self.config.peer_alias_for(event.author_username, event.author_id)
                   if event.author_is_bot else None)
         named = self._peer_handles_named(text)
@@ -1708,7 +1999,7 @@ class AgentChannel:
         message = Message(
             author=K.norm(author) if author else None,
             author_is_bot=event.author_is_bot,
-            author_is_admin=bool(self.config.is_admin(event.author_id)),
+            author_is_admin=bool(self._is_admin_event(event)),
             names_me=self.mentions_me(text),
             replies_to_me=event.replies_to_bot,
             handed_to_me=event.handoff or self._assigned_to_me(text),
@@ -1719,6 +2010,7 @@ class AgentChannel:
             author_handle=(event.author_username or "").lstrip("@").lower() or None)
         route = decide(facts, message)
         event.unlinked = route.refuse_unlinked
+        event.nonmember = route.nonmember
         return route.respond, route.reason
 
     def _peer_handles_named(self, text: str) -> List[str]:
@@ -1747,6 +2039,63 @@ class AgentChannel:
         me = K.norm(self.config.identity.alias)
         return any(isinstance(line, AssignLine) and K.norm(line.agent.lstrip("@")) == me
                    for line in parse_lines(text or ""))
+
+    def _nonmember_project(self, event: ChannelEvent) -> str:
+        return self._nonmember_topic(event.chat_id, event.thread_id)
+
+    def _nonmember_topic(self, chat_id: int, thread_id: Optional[int]) -> str:
+        """The project whose topic this bot is not a member of, or "" (§6.4).
+
+        A project whose record carries no members keeps the legacy reading -- every bot
+        bound to its topics works in it -- so only a non-empty ``members`` map gates.
+        """
+        project = self.router.project_for(chat_id, thread_id)
+        if project is None:
+            return ""
+        if not project_members(None, getattr(project, "members", None)):
+            return ""
+        return "" if project_assigns(project, self.config.identity.alias) else project.key
+
+    def _row_nonmember_project(self, row: Any) -> str:
+        """The project a row's discussion belongs to, when this bot is not a member (§6.4)."""
+        topic = str(getattr(row, "topic", "") or "").strip()
+        if not topic:
+            return ""
+        target = self._place_target(topic)
+        return "" if target is None else self._nonmember_topic(target[0], target[1])
+
+    def _nonmember_line(self, key: str) -> str:
+        """The one transport line a non-member may post about a project (§6.4)."""
+        return (f"⚠️ I'm not assigned to project {key}. "
+                f"`/project assign {key} {self.config.identity.alias} <role>` adds me.")
+
+    def _nonmember_tell(self, chat_id: int, thread_id: Optional[int], *,
+                        now: Optional[float] = None) -> bool:
+        """Claim the topic's one non-member line for this hour (True to post it)."""
+        topic_key = (int(chat_id), thread_id)
+        moment = self._clock() if now is None else float(now)
+        last = self._nonmember_told.get(topic_key)
+        if last is not None and moment - last < NONMEMBER_NOTICE_SECONDS:
+            return False
+        self._nonmember_told[topic_key] = moment
+        return True
+
+    async def _nonmember_notice(self, event: ChannelEvent, key: str) -> None:
+        """§6.4: the admin naming a bot that isn't a project member gets one line, no turn.
+
+        Once per topic per hour. Anyone else gets nothing at all: a non-member ignores the
+        project's traffic silently, and a peer's transport drops "⚠️" notices."""
+        if not self._is_admin_event(event):
+            return
+        if not (event.replies_to_bot or self.mentions_me(event.text or "")
+                or self._assigned_to_me(event.text or "")):
+            return
+        if not self._nonmember_tell(event.chat_id, event.thread_id):
+            return
+        await self.send(
+            self._nonmember_line(key),
+            reply_to_message_id=event.message_id, chat_id=event.chat_id,
+            thread_id=event.thread_id, notice=True)
 
     async def _unlinked_notice(self, event: ChannelEvent) -> None:
         """Say once per window that this bot was named in a topic it is not linked to, so the
@@ -1808,6 +2157,40 @@ class AgentChannel:
             or getattr(raw, "forward_date", None) is not None
             or getattr(raw, "via_bot", None) is not None)
 
+    @staticmethod
+    def _synthetic_event(event: ChannelEvent) -> bool:
+        """Whether this is a transport-built event, under either field name.
+
+        #563 named the flag ``synthetic``; the 1.1b follow-up (#565) renames it to
+        ``real_ingress``. Reading both keeps this slice mergeable whichever lands first.
+        """
+        real = getattr(event, "real_ingress", None)
+        if real is not None:
+            return not bool(real)
+        return bool(getattr(event, "synthetic", False))
+
+    def _is_admin_event(self, event: ChannelEvent) -> bool:
+        """The admin's own person, on a real message, not a post on someone's behalf.
+
+        Reuses ``_bot_account_post``: a bot account that wrote the post itself is not the
+        admin, and neither is a post carrying ``sender_chat`` (anonymous admin, group or
+        channel), a forward or ``via_bot``. A builder event with no raw message is still
+        the admin for the transport's own internal settings paths (#558).
+        """
+        raw = getattr(event, "raw", None)
+        author_is_bot = bool(getattr(event, "author_is_bot", False))
+        try:
+            bot_account_post = self._bot_account_post(event)
+        except AttributeError:                 # a duck-typed event from a test/command path
+            bot_account_post = False
+        return authority.admin_ingress(
+            author_id=getattr(event, "author_id", None),
+            admin_user_id=self.config.identity.admin_user_id,
+            author_is_bot=author_is_bot,
+            raw=raw,
+            bot_account_post=bot_account_post,
+        )
+
     def _alias_ref(self) -> Optional[str]:
         """This bot's alias for a ``ref=`` field: one header token, or left out."""
         from swarmly.telegram.roster import ALIAS_RE
@@ -1844,7 +2227,7 @@ class AgentChannel:
         command, target = parsed
         if target and target.lstrip("@").lower() != self.config.identity.name.lstrip("@").lower():
             return True                   # aimed at another bot
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             logger.warning("/%s from @%s ignored: only the admin changes the swarm",
                            command, event.author_username)
             member = getattr(self.config.limits, "strangers", "ignore") != "ignore" or \
@@ -1912,6 +2295,30 @@ class AgentChannel:
             return f"{mine}\n{team}" if team else mine
         return ""
 
+    def api_line(self, now: Optional[float] = None) -> str:
+        """The #704 measured Telegram API line for /status (empty before start)."""
+        watch = self.__dict__.get("_api_watch")
+        return watch.status_line(now=now) if watch is not None else "api: no calls yet"
+
+    def _install_api_watch(self) -> Any:
+        """Register the #704 request middleware on this bot, once per session/alias."""
+        try:
+            from swarmly.telegram import api_watch
+        except Exception:                          # noqa: BLE001 - no aiogram, no watch
+            return None
+        watch = self.__dict__.get("_api_watch")
+        if watch is None:
+            watch = api_watch.ApiWatch(alias=self.config.identity.alias)
+            self._api_watch = watch
+        try:
+            installed = api_watch.install(self.bot, alias=watch.alias, watch=watch)
+            if installed is not None:
+                self._api_watch = installed
+            return installed
+        except Exception:                          # noqa: BLE001 - watching must not stop us
+            logger.debug("api watch: could not register middleware", exc_info=True)
+            return watch
+
     def _status_line(self, event: Optional[ChannelEvent]) -> str:
         """The STATUS line: what this bot is doing, its revision, model, peers and lease."""
         alias = self.config.identity.alias
@@ -1946,12 +2353,17 @@ class AgentChannel:
             result += f" role={self._role_name()}"
         if self.replies is not None:
             result += f" replies={self.replies.summary()}"
+        result += f" {self.api_line()}"
         if self.config.adapter.model_switchable:
             result += f" model={self._model_for(event) or 'cli-default'}"
             result += f" effort={self._effort_for(event) or 'cli-default'}"
         parallel = self.max_parallel_turns()
         source = "(override)" if self._parallel_override is not None else ""
         result += f" parallel={parallel}{source}"
+        if self._owed_overrides:
+            parts = [f"{k}={self._format_owed_setting(k, v)}"
+                     for k, v in sorted(self._owed_overrides.items())]
+            result += " owed_overrides=" + ",".join(parts)
         if event is not None:
             proj = self.router.project_for(event.chat_id, event.thread_id)
             if proj:
@@ -1973,7 +2385,12 @@ class AgentChannel:
                 for peer in sorted(old_releases))
         blocker = self.stats.last_error or "none"
         if self._frozen:
-            blocker = f"frozen: {self._freeze_reason()} (/resume@{self.config.identity.name})"
+            if self._freeze_ref in SECURITY_FREEZE_REFS:
+                blocker = (f"frozen: {self._freeze_reason()} (/unquarantine@"
+                           f"{self.config.identity.name} <code>)")
+            else:
+                blocker = (f"frozen: {self._freeze_reason()} "
+                           f"(/resume@{self.config.identity.name})")
         return status_reply(alias, task=f"adapter:{self.config.adapter.type}",
                             result=result, blocker=blocker)
 
@@ -2088,7 +2505,7 @@ class AgentChannel:
                     f"<{'|'.join(EFFORT_LEVELS)}>.")
         if len(args) > 1:
             return f"{alias}: /reasoning takes one level (or default)."
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             logger.warning("/reasoning from @%s ignored: only the admin sets it",
                            event.author_username)
             return f"{alias}: only the admin can set my reasoning effort."
@@ -2106,6 +2523,15 @@ class AgentChannel:
         logger.info("/reasoning: %s now reasons at %s in %s", alias, level, key)
         return f"{alias} reasons at {level} here from the next turn."
 
+    def _memory_scope(self, lessons: Any) -> str:
+        """Which memory file a ``/memory`` command is about (review of #666, point 4)."""
+        path = getattr(lessons, "path", None)
+        name = path.name if path is not None else "in memory only"
+        if lessons is self.lessons:
+            return f"the global memory (`{name}`)"
+        return (f"project {lessons.project}'s memory (`{name}`); the global memory is "
+                f"unchanged")
+
     def _memory_command(self, event: ChannelEvent) -> str:
         """``/memory`` shows this bot's ``memory.md``; ``/memory clear`` empties it. Admin only.
 
@@ -2114,18 +2540,21 @@ class AgentChannel:
         future turn.
         """
         alias = self.config.identity.alias
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             logger.warning("/memory from @%s ignored: only the admin reads it",
                            event.author_username)
             return f"{alias}: only the admin can read or clear my memory."
         args = command_args(event.text or "")
+        lessons = self._lessons_for(event)
+        scope = self._memory_scope(lessons)
         if not args:
-            return describe_memory(self.lessons.text(), max_bytes=self.lessons.max_bytes)
+            return (f"{alias}: {scope}.\n"
+                    + describe_memory(lessons.text(), max_bytes=lessons.max_bytes))
         if len(args) > 1 or args[0].lower() != "clear":
             return f"{alias}: /memory shows it; /memory clear empties it."
-        said = self.lessons.clear()
-        logger.info("/memory clear from the admin: %s", said)
-        return f"{alias}: {said}"
+        said = lessons.clear()
+        logger.info("/memory clear from the admin: %s (%s)", said, scope)
+        return f"{alias}: {said} — {scope}."
 
     def _model_command(self, event: ChannelEvent) -> str:
         """``/model`` shows the discussion's model; ``/model <name>`` (admin only) switches it
@@ -2148,7 +2577,7 @@ class AgentChannel:
                     f"{self._model_choices()}{frozen}")
         if len(args) > 1:
             return f"{alias}: /model takes one model name (or default)."
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             logger.warning("/model from @%s ignored: only the admin switches models",
                            event.author_username)
             return f"{alias}: only the admin can switch my model."
@@ -2273,7 +2702,8 @@ class AgentChannel:
         command, target = parsed
         if command == "effort":
             command = "reasoning"
-        if command not in (*DIAG_COMMANDS, "model", "reasoning", "parallel", "round", "wakes",
+        if command not in (*DIAG_COMMANDS, "model", "reasoning", "parallel",
+                            *OWED_SETTING_KEYS, "round", "wakes",
                             "owed", "usage", "memory", "drift", "storetest", "state", "topics"):
             return None
         if target:
@@ -2294,6 +2724,8 @@ class AgentChannel:
             return self._reasoning_command(event)
         if command == "parallel":
             return self._parallel_command(event)
+        if command in OWED_SETTING_KEYS:
+            return self._owed_setting_command(command, event)
         if command == "round":
             return self._round_summary(event)
         if command == "wakes":
@@ -2358,7 +2790,7 @@ class AgentChannel:
             return (f"{alias} runs up to {current} parallel turn{'s' if current > 1 else ''} "
                     f"({source}). The admin can change it with "
                     f"/parallel@{self.config.identity.name} <n>.")
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             logger.warning("/parallel from @%s ignored: only the admin changes parallel turns",
                            event.author_username)
             return f"{alias}: only the admin can change parallel turns."
@@ -2436,10 +2868,96 @@ class AgentChannel:
         self._notice_soon(format_message(Envelope(
             type=MessageType.NOTE, to="*", intent="CONTROL", ref=self._alias_ref()), line))
 
+    _OWED_SETTING_META: Dict[str, Tuple[str, Tuple[str, ...], str]] = {
+        "adopt_max_age_hours": ("Adopt max age (h)", ("1", "6", "12", "24", "48", "72", "0"),
+                                "a non-negative number of hours"),
+        "unreachable_checks": ("Unreachable checks", ("1", "2", "3", "5", "10"),
+                               "a whole number >= 1"),
+        "max_age_days": ("Owed max age (d)", ("1", "3", "7", "14", "30", "0"),
+                         "a non-negative number of days"),
+        "max_lifetime_wakes": ("Max lifetime wakes", ("1", "2", "3", "5", "10"),
+                               "a whole number >= 1"),
+    }
+
+    def _owed_config_default(self, key: str) -> Any:
+        owed_cfg = getattr(self.config, "owed", None) or OwedSettings()
+        return getattr(owed_cfg, key)
+
+    def _owed_setting_value(self, key: str) -> Any:
+        if key in self._owed_overrides:
+            return self._owed_overrides[key]
+        return self._owed_config_default(key)
+
+    @staticmethod
+    def _format_owed_setting(key: str, val: Any) -> str:
+        if key in ("unreachable_checks", "max_lifetime_wakes"):
+            return str(int(val))
+        num = float(val)
+        return str(int(num)) if num.is_integer() else f"{num:g}"
+
+    def adopt_max_age_hours(self) -> float:
+        return float(self._owed_setting_value("adopt_max_age_hours"))
+
+    def unreachable_checks(self) -> int:
+        return int(self._owed_setting_value("unreachable_checks"))
+
+    def max_age_days(self) -> float:
+        return float(self._owed_setting_value("max_age_days"))
+
+    def max_lifetime_wakes(self) -> int:
+        return int(self._owed_setting_value("max_lifetime_wakes"))
+
+    def _owed_setting_command(self, key: str, event: ChannelEvent, log: bool = True) -> str:
+        """``/<key>`` shows the owed limit in force; ``/<key> <val>`` sets it live;
+        ``/<key> default`` returns to config.yaml."""
+        alias = self.config.identity.alias
+        args = command_args(event.text or "")
+        current = self._owed_setting_value(key)
+        cur_str = self._format_owed_setting(key, current)
+        if not args:
+            source = "a runtime pick" if key in self._owed_overrides else "config.yaml"
+            return (f"{alias} uses {key}={cur_str} ({source}). The admin can change it with "
+                    f"/{key}@{self.config.identity.name} <value>.")
+        if not self._is_admin_event(event):
+            logger.warning("/%s from @%s ignored: only the admin changes %s",
+                           key, event.author_username, key)
+            return f"{alias}: only the admin can change {key}."
+        if len(args) > 1:
+            hint = self._OWED_SETTING_META[key][2]
+            return f"{alias}: /{key} takes {hint} (or default)."
+        raw = args[0].strip()
+        if raw.lower() == "default":
+            self._owed_overrides.pop(key, None)
+            save_state(self._owed_settings_path, self._owed_overrides, "owed settings")
+            cfg_str = self._format_owed_setting(key, self._owed_config_default(key))
+            if log:
+                self._log_control_owed_setting(key, event, "default")
+            self._beat_soon(f"{key} changed")
+            return f"{alias} goes back to {key}={cfg_str} (from config.yaml)."
+        problem = owed_setting_problem(key, raw)
+        if problem:
+            return f"{alias} kept {key}={cur_str}: {problem}"
+        val: Any = (int(raw) if key in ("unreachable_checks", "max_lifetime_wakes")
+                    else float(raw))
+        self._owed_overrides[key] = val
+        save_state(self._owed_settings_path, self._owed_overrides, "owed settings")
+        val_str = self._format_owed_setting(key, val)
+        if log:
+            self._log_control_owed_setting(key, event, val_str)
+        self._beat_soon(f"{key} changed")
+        return f"{alias} uses {key}={val_str} from now."
+
+    def _log_control_owed_setting(self, key: str, event: ChannelEvent, value: str) -> None:
+        author = str(event.author_id or "0")
+        line = press_mod.PressPolicy.log_line(f"bot.{key}", "self", author, time.time(),
+                                              done=True, value=value)
+        self._notice_soon(format_message(Envelope(
+            type=MessageType.NOTE, to="*", intent="CONTROL", ref=self._alias_ref()), line))
+
     def _storetest_command(self, event: ChannelEvent) -> str:
         """/storetest@bot [-Alias ...]: this bot leads one run of the Telegram store check
         (topic registry, phase 0); ``-Alias`` leaves a bot out of it."""
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             return "Only the admin can start a store test."
         skip = tuple(word[1:] for word in (event.text or "").split()[1:]
                      if word.startswith("-") and len(word) > 1)
@@ -2473,7 +2991,7 @@ class AgentChannel:
             return None
         return await self.cleanup.handle_args(
             command_args(event.text or ""),
-            is_admin=self.config.is_admin(event.author_id), chat_id=event.chat_id,
+            is_admin=self._is_admin_event(event), chat_id=event.chat_id,
             thread_id=event.thread_id, author_id=event.author_id)
 
     def _answers_for_swarm(self) -> bool:
@@ -2484,11 +3002,46 @@ class AgentChannel:
 
     async def _transport_command(self, event: ChannelEvent) -> Optional[str]:
         """A command answered by the transport: the ones that await first, then the rest."""
-        for handler in (self._handle_cleanup, self._handle_rotate):
+        for handler in (self._handle_cleanup, self._handle_rotate, self._handle_price_book):
             reply = await handler(event)
             if reply is not None:
                 return reply
         return self._handle_command(event)
+
+    async def _handle_price_book(self, event: ChannelEvent) -> Optional[str]:
+        """``/price`` and ``/account``: admin-only, backed by the shared price book (§7.3)."""
+        if not self._commands_enabled():
+            return None
+        parsed = parse_command(event.text or "")
+        if not parsed or parsed[0] not in ("price", "account"):
+            return None
+        command, target = parsed
+        if target:
+            if target.lstrip("@").lower() != self.config.identity.name.lstrip("@").lower():
+                return None
+        elif not (self.mentions_me(event.text or "") or event.replies_to_bot
+                  or self._direct_chat(event)):
+            return None
+        if event.author_is_bot:
+            return ""
+        if not self._is_admin_event(event):
+            return "⛔ only the admin can edit accounts and prices"
+        store = self.state_link.store
+        book = prices_mod.effective_book(store)
+        change = (prices_mod.price_command(book, command_args(event.text or ""))
+                  if command == "price"
+                  else prices_mod.account_command(book, command_args(event.text or "")))
+        if not change.key:
+            return change.reply
+        if not self.state_link.enabled:
+            return ("State store is off (state.backend is not telegram); "
+                    "price book changes require the state store.")
+        if store is None or not store.ready:
+            return "State store is not ready yet; price book changes require the state store."
+        result = await store.write(change.key, change.value)
+        if not getattr(result, "applied", False):
+            return f"State store conflict for {change.key}; try again."
+        return change.reply
 
     async def _handle_rotate(self, event: ChannelEvent) -> Optional[str]:
         """``/rotate@bot``: retire this topic's session now (admin only, #433).
@@ -2510,7 +3063,7 @@ class AgentChannel:
         elif not (self.mentions_me(event.text or "") or event.replies_to_bot
                   or self._direct_chat(event)):
             return None                                # not addressed to this bot
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             return "⛔ /rotate is the admin's: it retires this topic's session."
         if event.thread_id is None:
             return ("❌ /rotate works inside a topic: the session it retires is that topic's. "
@@ -2557,7 +3110,7 @@ class AgentChannel:
                   or self._direct_chat(event)):
             return False, None
         confirmed, command = request
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             self.stats.ignored += 1
             return True, await self.send(
                 "⛔ `/cli` is the admin's: a native command runs as this bot, unsandboxed.",
@@ -3253,6 +3806,9 @@ class AgentChannel:
         self._report_asked.discard(key)
         self._gone_topics.discard(key)
         self._dead_topics.discard(key)
+        self._disabled_project_told = {
+            entry for entry in self._disabled_project_told if entry[:2] != key
+        }
         if context:
             for adapter in [self.adapter, *self._project_adapters.values()]:
                 forget = getattr(adapter, "forget_session", None)
@@ -3310,17 +3866,23 @@ class AgentChannel:
         if envelope.type != MessageType.STATUS or (envelope.intent or "").upper() not in {
                 "FREEZE", "RESUME"} or not self._freeze_status_for_me(envelope):
             return None
-        broadcast = (envelope.to or "*").strip().lstrip("@") in {"", "*"}   # "@*" too
-        # A honeytoken stop is lifted by a person's own /resume@<bot> and nothing else: a
-        # targeted RESUME from a peer (or a FREEZE that swaps its ref for one a bare /resume
-        # lifts) would hand the stop back to whatever tripped it.
-        honeytoken = self._frozen and self._freeze_ref == "honeytoken"
-        if (((broadcast and self.config.limits.require_admin_for_broadcast) or honeytoken)
-                and not self.config.is_admin(event.author_id)):
+        intent = (envelope.intent or "").upper()
+        # A machine STATUS never touches a security stop: only the admin's typed, named
+        # /resume@<bot> lifts one.  That refuses a targeted/broadcast RESUME (which is how a
+        # bus writer would otherwise self-release) and a weaker FREEZE ref that would replace
+        # the security ref and hand the next resume back to whatever tripped it (#564).
+        if self._is_security_stop():
+            logger.warning("machine %s for %s refused: %s is a security stop", intent,
+                           self.config.identity.alias, self._freeze_ref)
             return format_message(Envelope(
                 type=MessageType.BLOCKED, to=self._alias_for(event), intent="UNAUTHORIZED",
                 ref=envelope.ref, rev=self._running_revision))
-        intent = (envelope.intent or "").upper()
+        broadcast = (envelope.to or "*").strip().lstrip("@") in {"", "*"}   # "@*" too
+        if broadcast and self.config.limits.require_admin_for_broadcast \
+                and not self._is_admin_event(event):
+            return format_message(Envelope(
+                type=MessageType.BLOCKED, to=self._alias_for(event), intent="UNAUTHORIZED",
+                ref=envelope.ref, rev=self._running_revision))
         if intent == "FREEZE":
             self._set_frozen(True, envelope.ref)
             ack_intent = "FROZEN"
@@ -3386,6 +3948,7 @@ class AgentChannel:
         self._note_state(frozen=frozen, ref=ref)
         """Apply and persist the freeze flag so a restart cannot silently release it."""
         was = bool(self._frozen)
+        was_ref = self._freeze_ref
         self._frozen = frozen
         self._freeze_ref = ref if frozen else None
         self._freeze_until = until if frozen else None
@@ -3397,6 +3960,10 @@ class AgentChannel:
         self._frozen_told.clear()
         if not frozen:
             self._quota_failures = 0
+        if not frozen and was and was_ref == "pause":
+            # Leaving a pause through any door (typed /resume, a CONTROL note, a machine
+            # STATUS RESUME) delivers what was queued while paused.
+            self._drain_paused_soon()
         if was != bool(frozen):
             # A pause or a resume somebody just applied (#450): beat now, so the peers' cards
             # stop showing the state this bot has already left. Asked before the write, so a
@@ -3415,6 +3982,15 @@ class AgentChannel:
             logger.warning("freeze state could not be persisted: %s", exc)
 
     async def _restore_freeze_state(self) -> None:
+        """Re-apply a persisted freeze on startup, then drain any queue left behind.
+
+        A bot that comes up unfrozen with messages still queued (the resume was saved but the
+        drain was not) delivers them now instead of waiting for a later pause/resume."""
+        await self._apply_saved_freeze()
+        if not self._frozen and not self._pause_pending:
+            self._drain_paused_soon()
+
+    async def _apply_saved_freeze(self) -> None:
         """Re-apply a persisted freeze on startup and re-announce it once.
 
         A quota freeze whose end has passed is not restored: the quota is back. One saved
@@ -3432,6 +4008,16 @@ class AgentChannel:
         ref = str(data["ref"]) if data.get("ref") else None
         until = data.get("until")
         until = float(until) if isinstance(until, (int, float)) else None
+        if ref == "honeytoken" and self._self_quarantine_event \
+                and (self._self_quarantine_event in self._quarantine_released
+                     or self._signed_release_covers(self._self_quarantine_event,
+                                                    self.config.identity.alias)):
+            # The release was saved but the unfreeze was not (a crash between the two):
+            # the event is released, so the security stop is over (#573 B3).
+            logger.info("quarantine: %s's trip was already released before the restart; "
+                        "not restoring the stop", self.config.identity.alias)
+            self._set_frozen(False, None)
+            return
         if ref == "quota":
             if until is None:
                 until = self._wall() + self._quota_retry_seconds()
@@ -3461,8 +4047,14 @@ class AgentChannel:
     def _frozen_line(self) -> str:
         """What a frozen bot tells a person who addresses it."""
         name = self.config.identity.name
-        line = (f"🧊 {self.config.identity.alias} is frozen: {self._freeze_reason()}. "
-                f"It takes no work until then; the admin can /resume@{name}")
+        if self._freeze_ref in SECURITY_FREEZE_REFS:
+            # 1.4: the release card's code is the only way back from a security stop.
+            line = (f"🧊 {self.config.identity.alias} is frozen: {self._freeze_reason()}. "
+                    f"It takes no work until then; the admin releases it with "
+                    f"/unquarantine@{name} <code> from its release card")
+        else:
+            line = (f"🧊 {self.config.identity.alias} is frozen: {self._freeze_reason()}. "
+                    f"It takes no work until then; the admin can /resume@{name}")
         if self._freeze_ref == "quota" and self.config.adapter.model_switchable:
             line += f" or switch it to another model with /model@{name} <name>"
         return line + "."
@@ -3500,21 +4092,132 @@ class AgentChannel:
                         allow_when_frozen=True, notice=True)
         return True
 
-    async def _tell_frozen(self, event: ChannelEvent) -> None:
+    async def _tell_frozen(self, event: ChannelEvent, *, queued: bool = False) -> None:
         """A person who addresses a frozen bot is told so, once per topic in a while,
-        instead of silence."""
-        if event.author_is_bot or not self._frozen or not self._may_start_turns(event):
+        instead of silence. A paused bot also says a queued message will be delivered on
+        resume."""
+        if event.author_is_bot or not (self._frozen or self._pause_pending) \
+                or not self._may_start_turns(event):
             return
-        if not (self.mentions_me(event.text or "") or event.replies_to_bot
-                or self._direct_chat(event)):
+        if not queued and not (self.mentions_me(event.text or "") or event.replies_to_bot
+                               or self._direct_chat(event)):
             return
         key = (event.chat_id, event.thread_id)
         if self._clock() - self._frozen_told.get(key, float("-inf")) < FROZEN_REMINDER_SECONDS:
             return
         self._frozen_told[key] = self._clock()
-        await self.send(self._frozen_line(), reply_to_message_id=event.message_id,
+        if self._frozen:
+            text = self._frozen_line()
+        else:
+            text = (f"⏸ {self.config.identity.alias} is pausing: it finishes the turn it is "
+                    f"running, then holds. The admin can "
+                    f"/resume@{self.config.identity.name}.")
+        if queued:
+            hours = max(1, int(round(self._paused_queue.max_age / 3600)))
+            text += (f" Your message is queued and will be delivered when it resumes "
+                     f"(expires after {hours}h).")
+        await self.send(text, reply_to_message_id=event.message_id,
                         chat_id=event.chat_id, thread_id=event.thread_id,
                         allow_when_frozen=True, notice=True)
+
+    def _pause_queue_active(self) -> bool:
+        """Whether a pause (already frozen, or about to freeze after its last turn) is in force."""
+        return bool(self._pause_pending
+                    or (self._frozen and self._freeze_ref == "pause"))
+
+    def _queue_while_paused(self, event: ChannelEvent) -> bool:
+        """Keep a message sent while paused for delivery on resume (24 h expiry)."""
+        try:
+            kept = self._paused_queue.add(event)
+        except Exception:                                  # noqa: BLE001 - never lose the turn
+            logger.warning("paused queue: could not queue message from @%s",
+                           event.author_username, exc_info=True)
+            return False
+        if kept:
+            logger.info("paused: queued message %s from @%s for resume",
+                        event.message_id, event.author_username)
+        return bool(kept)
+
+    async def _drain_paused_queue(self) -> int:
+        """Deliver messages queued while paused, one worker per topic, oldest first.
+
+        Each topic's worker takes its next entry only after the previous turn ended, so a
+        topic's later entries stay on disk until their turn starts while different topics run
+        concurrently. Expired entries are dropped with a log line; a pause mid-drain leaves
+        the rest on disk for the next resume.
+        """
+        if self._frozen or self._pause_pending or self._paused_queue is None:
+            return 0
+        loop = asyncio.get_running_loop()
+        delivered = 0
+        while not self._frozen and not self._pause_pending:
+            topics = self._paused_queue.topics()
+            if not topics:
+                break
+            workers = [loop.create_task(self._drain_paused_topic(chat_id, thread_id))
+                       for chat_id, thread_id in topics]
+            for task in workers:
+                self._self_tasks.add(task)
+            self._self_tasks = {t for t in self._self_tasks if not t.done()}
+            results = await asyncio.gather(*workers, return_exceptions=True)
+            delivered += sum(result for result in results if isinstance(result, int))
+            if self._frozen or self._pause_pending or not self._paused_queue.topics():
+                break
+        return delivered
+
+    async def _drain_paused_topic(self, chat_id: Any, thread_id: Any) -> int:
+        """Deliver one topic's queued entries in arrival order, leaving the rest on disk."""
+        from swarmly.telegram.inbox import event_from
+        delivered = 0
+        while not self._frozen and not self._pause_pending:
+            entry, expired = self._paused_queue.take_for(chat_id, thread_id)
+            for gone in expired:
+                data = gone.get("event") or {}
+                logger.warning("paused queue: dropped message %s from @%s older than %s h",
+                               data.get("message_id"), data.get("author_username"),
+                               int(round(self._paused_queue.max_age / 3600)))
+            if entry is None:
+                break
+            try:
+                queued_event = event_from(entry.get("event") or {}, ChannelEvent)
+            except (TypeError, KeyError):
+                logger.warning("paused queue: could not rebuild a queued message; dropping")
+                continue
+            queued_event.paused_queue_entry = entry
+            delivered += 1
+            try:
+                await self.handle_event(queued_event)
+            except Exception:                              # noqa: BLE001 - next item still runs
+                logger.exception("paused queue: delivery of message %s failed",
+                                 queued_event.message_id)
+        return delivered
+
+    def _drain_paused_soon(self) -> Optional[asyncio.Task]:
+        """Schedule the paused-queue drain from a synchronous resume path (a CONTROL note).
+
+        At most one drain runs at a time; a second request returns the running task, and its
+        loop picks up any entries left on disk after the workers finish."""
+        if self._frozen or self._pause_pending or len(self._paused_queue) == 0:
+            return None
+        running = self._paused_drain_task
+        if running is not None and not running.done():
+            return running
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        task = loop.create_task(self._drain_paused_queue())
+        self._paused_drain_task = task
+        self._self_tasks.add(task)
+        self._self_tasks = {t for t in self._self_tasks if not t.done()}
+        return task
+
+    async def _drain_paused_now(self) -> None:
+        """Finish a paused-queue drain before the current handler returns (if one is due)."""
+        task = self._drain_paused_soon()
+        if task is None or task is asyncio.current_task():
+            return
+        await task
 
     async def _note_adapter_failure(self, detail: str) -> None:
         """#49.E: repeated quota-signature failures freeze the channel before the ticket storm.
@@ -3650,11 +4353,33 @@ class AgentChannel:
         still routes work away, and a bot that is no longer frozen gets work again."""
         frozen = bool(getattr(pulse, "frozen", False))
         known = alias in self._peers_frozen
-        if frozen and not known:
+        if frozen:
             status = pulse.status if isinstance(getattr(pulse, "status", None), dict) else {}
-            ref = "quota" if status.get("state") == "frozen" else "pause"
-            self._peers_frozen[alias] = {"ref": ref, "until": None}
-        elif not frozen and known:
+            ref = str(status.get("freeze_ref") or "").strip().lower()
+            current = self._peers_frozen.get(alias) or {}
+            current_ref = str(current.get("ref") or "").lower()
+            if ref:
+                # A newer pulse may correct a saved pause that hid a honeytoken stop, but a
+                # weaker ref never replaces a security one (and the same ref keeps its TTL).
+                if current_ref in SECURITY_FREEZE_REFS and ref not in SECURITY_FREEZE_REFS:
+                    return
+                if known and current_ref == ref and current.get("ref_known") is not False:
+                    return
+                self._peers_frozen[alias] = {"ref": ref, "until": None}
+            elif not known:
+                # An older peer's pulse has no ref: keep the display value, but remember
+                # that pause and a security stop cannot be told apart (#564 review B1).
+                inferred = "quota" if status.get("state") == "frozen" else "pause"
+                self._peers_frozen[alias] = {"ref": inferred, "until": None,
+                                             "ref_known": False}
+            else:
+                # A saved non-security entry is not proof either: the ref-less pulse may be
+                # an older peer hiding a honeytoken stop, so fail closed (#568).
+                if current_ref in SECURITY_FREEZE_REFS or current.get("ref_known") is False:
+                    return
+                current["ref_known"] = False
+                self._peers_frozen[alias] = current
+        elif known:
             self._peers_frozen.pop(alias, None)
             self._peer_back(alias)
         else:
@@ -3666,6 +4391,97 @@ class AgentChannel:
         now = self._wall()
         return {alias: dict(entry) for alias, entry in self._peers_frozen.items()
                 if entry.get("until") is None or float(entry["until"]) > now}
+
+    def host_fingerprint(self) -> str:
+        """An HMAC of this hostname under ``security.host_secret``, or "".
+
+        Same-host quarantine groups bots by this value. The value is 16 hex characters:
+        enough to group, and it does not disclose the hostname (#22). It is *self-reported*,
+        so it is not authentication; peers pin the first value they see per alias, because a
+        bot that has seen another host's public fingerprint could still claim it once.
+        """
+        secret = str(getattr(self.config.security, "host_secret", "") or "")
+        if not secret:
+            return ""
+        host = (socket.gethostname() or "").strip().lower()
+        return hmac.new(secret.encode("utf-8"), host.encode("utf-8"),
+                        hashlib.sha256).hexdigest()[:16]
+
+    def host_fingerprints(self) -> Dict[str, str]:
+        """Alias -> host fingerprint: this bot's own, and each peer's latest pulse.
+
+        Keys are lower-case, the form the store and ``routing`` use, so a record written as
+        ``Codex`` and a view keyed ``codex`` still agree (#562 review).
+        """
+        out: Dict[str, str] = dict(self._host_pins)
+        mine = self.host_fingerprint()
+        me = str(self.config.identity.alias or "").strip().lower()
+        if mine and me:
+            out[me] = mine
+        changed = False
+        try:
+            for alias, peer in self.presence().peers.items():
+                name = str(alias).strip().lower()
+                observed = (getattr(peer, "snapshot", None) or {}).get("host")
+                if not name or not isinstance(observed, str) or not observed.strip():
+                    continue
+                observed = observed.strip().lower()
+                if not _valid_host_fingerprint(observed):
+                    if name not in self._host_invalid_warned:
+                        self._host_invalid_warned.add(name)
+                        logger.warning("host fingerprint for %s is malformed; ignored", name)
+                    continue
+                pinned = self._host_pins.get(name)
+                if pinned is None:
+                    self._host_pins[name] = observed
+                    out[name] = observed
+                    changed = True
+                    continue
+                out[name] = pinned
+                if pinned != observed and name not in self._host_mismatch_warned:
+                    self._host_mismatch_warned.add(name)
+                    logger.warning("host fingerprint for %s changed (%s -> %s); keeping the "
+                                   "pinned one", name, pinned, observed)
+        except Exception:                      # noqa: BLE001 - a group is not worth a crash
+            logger.debug("host fingerprints: no presence table", exc_info=True)
+        if changed:
+            save_state(self._host_pins_path, self._host_pins, "host fingerprints")
+        return out
+
+    def quarantine_host_group(self, alias: str,
+                              fingerprints: Optional[Mapping[str, str]] = None) -> Set[str]:
+        """Every alias a quarantine of *alias* covers on its host (design v2 §4.3).
+
+        With ``security.quarantine_host`` off, or no fingerprint for *alias*, only *alias*
+        itself. *fingerprints* is the stub a 1.3a record passes (alias -> fingerprint); with
+        none, the live table is read (this bot plus each peer's latest pulse). A fingerprint
+        made under another host secret matches nothing here.
+        """
+        alias = str(alias or "").strip().lower()
+        if not alias:
+            return set()
+        if not bool(getattr(self.config.security, "quarantine_host", True)):
+            return {alias}
+        if not self.host_fingerprint():
+            return {alias}                     # no local secret: never guess a host group
+        source = fingerprints if fingerprints is not None else self.host_fingerprints()
+        table = {str(name).strip().lower(): str(host or "").strip().lower()
+                 for name, host in dict(source).items()
+                 if _valid_host_fingerprint(host)}
+        wanted = table.get(alias) or ""
+        if not wanted:
+            return {alias}
+        return {name for name, host in table.items() if host == wanted} | {alias}
+
+    def _peer_security_stop(self, target: str) -> Optional[Dict[str, Any]]:
+        """The peer-freeze entry for *target* when it is a security stop, else None."""
+        wanted = str(target or "").strip().lstrip("@").lower()
+        for alias, entry in self.frozen_peers().items():
+            if alias.strip().lower() == wanted and (
+                    str(entry.get("ref") or "").lower() in SECURITY_FREEZE_REFS
+                    or entry.get("ref_known") is False):
+                return entry
+        return None
 
     def blocked_peers(self) -> Dict[str, str]:
         """Peers that cannot act now, and why: paused, out of quota, or DOWN (#246).
@@ -4161,10 +4977,14 @@ class AgentChannel:
         """Any message from a peer is liveness (#82): a pulse is the common case, a message on
         any other plane is just as good, because DOWN means silent on *both* planes."""
         alias = self._alias_for(event)
+        desk = self.desk_alias()
+        if desk and self._is_desk_event(event):
+            alias = desk
         if not alias or alias == "admin" \
                 or alias.lower() == self.config.identity.alias.lower():
             return
-        if self._is_own_post(event) or not self._is_known_peer(alias):
+        if self._is_own_post(event) or not (
+                self._is_known_peer(alias) or (desk and alias == desk)):
             # Live: the "topic created" service message of the pulse topic came back as a post
             # by this bot's own username, which is not its alias, and the bot then reported
             # itself DOWN six minutes later. Only the swarm's peers are tracked.
@@ -4285,6 +5105,15 @@ class AgentChannel:
         except Exception:                          # noqa: BLE001 - a pulse without a term
             term = 0
         status = self.status_snapshot(now).to_dict()
+        if self._frozen and self._freeze_ref:
+            # #564: a peer needs the ref to tell a security stop from a pause, so a
+            # cross-bot page Resume can refuse instead of answering done. Older peers
+            # ignore the field and then fail closed on a frozen peer with no ref.
+            status["freeze_ref"] = str(self._freeze_ref)
+        host = self.host_fingerprint()
+        if host and bool(self.config.security.quarantine_host):
+            # 1.5: same-host quarantine groups bots by this HMAC, never by a hostname.
+            status["host"] = host
         web = self.web_settings()
         if web is not None and getattr(web, "enabled", False):
             status["web"] = {
@@ -4485,6 +5314,10 @@ class AgentChannel:
             model=str(model or ""), effort=str(effort or ""),
             models=models, efforts=efforts,
             max_parallel_turns=max_parallel_turns, parallels=parallels,
+            adopt_max_age_hours=self.adopt_max_age_hours(),
+            unreachable_checks=self.unreachable_checks(),
+            max_age_days=self.max_age_days(),
+            max_lifetime_wakes=self.max_lifetime_wakes(),
             rev=str(self._running_revision or ""),
             uptime=max(0.0, self._clock() - self._booted_at), restarts=max(0, self._boots - 1),
             term=term, lease_ends=lease_ends,
@@ -4568,7 +5401,46 @@ class AgentChannel:
         self._usage_ledger = ledger
         return ledger
 
-    def record_turn(self, *, started: float, ended: float, event: Any, reply: Any) -> Any:
+    def _turn_context(self, event: Any = None) -> Dict[str, str]:
+        """Billing context at turn time: project key, role, adapter type, account (§7.2).
+
+        Read once when the turn starts, so a membership or role change while the model runs
+        cannot rewrite what the turn was. A project topic records its key and every role the
+        turn carries there (own and lent, in project order, comma-separated as in ``/project
+        assign``); General and unbound topics carry ``""`` for both. Adapter and account are
+        bot-level and recorded on every turn. Never raises: accounting must not fail a turn.
+        """
+        context = {"project": "", "role": "",
+                   "adapter": str(getattr(self.config.adapter, "type", "") or ""),
+                   "account": ""}
+        try:
+            book = prices_mod.effective_book(self.state_link.store)
+            account = book.account_for(self.config.identity.alias)
+            context["account"] = account.id if account is not None else ""
+        except Exception:                                  # noqa: BLE001 - a missing book only blanks it
+            logger.warning("usage: could not resolve the billing account", exc_info=True)
+        try:
+            if event is not None and getattr(event, "chat_id", None) is not None \
+                    and getattr(event, "thread_id", None) is not None:
+                project = self.router.project_for(event.chat_id, event.thread_id)
+                if project is not None:
+                    context["project"] = str(getattr(project, "key", "") or "")
+                    names = self._project_roles(event.chat_id, event.thread_id)
+                    if not names and self.config.identity.role:
+                        # The ledger groups by role: use the loader's normalised name when
+                        # the role loads (so "Reviewer" and "reviewer" share a group), and
+                        # the configured name only when the file cannot be read (never the
+                        # brief's "<role> (unreadable)" warning text).
+                        role = self._role()
+                        names = [role.name if role is not None
+                                 else str(self.config.identity.role).strip()]
+                    context["role"] = ",".join(names)
+        except Exception:                                  # noqa: BLE001 - a missing project only blanks it
+            logger.warning("usage: could not resolve the turn's project or role", exc_info=True)
+        return context
+
+    def record_turn(self, *, started: float, ended: float, event: Any, reply: Any,
+                    context: Optional[Dict[str, str]] = None) -> Any:
         """Put one model turn in the ledger. Never raises: accounting must not fail a turn."""
         try:
             topic = "general"
@@ -4577,12 +5449,46 @@ class AgentChannel:
             entry = usage_mod.Entry.from_reply(
                 alias=self.config.identity.alias, started=started, ended=ended,
                 topic=topic, reply=reply)
+            detail = context if isinstance(context, dict) else self._turn_context(event)
             entry = dataclasses.replace(
-                entry, model=entry.model or str(self.config.adapter.model or ""))
+                entry, model=entry.model or str(self.config.adapter.model or ""),
+                project=str(detail.get("project") or ""),
+                role=str(detail.get("role") or ""),
+                adapter=str(detail.get("adapter") or ""),
+                account=str(detail.get("account") or ""))
+            entry = self._estimate_entry_cost(entry)
             return self.usage_ledger().append(entry)
         except Exception:                                  # noqa: BLE001 - accounting is a bonus
             logger.warning("usage: could not record the turn", exc_info=True)
             return None
+
+    def _estimate_entry_cost(self, entry: Any) -> Any:
+        """Attach the turn's cost estimate and cost kind from the price book (§7.3)."""
+        book = None
+        try:
+            book = prices_mod.effective_book(self.state_link.store)
+        except Exception:                                  # noqa: BLE001 - no book only blanks it
+            logger.warning("usage: could not read the price book for the estimate",
+                           exc_info=True)
+        kind = entry.cost_kind
+        estimate = usage_mod.CostEstimate()
+        if book is not None:
+            try:
+                if entry.account:
+                    account = next((item for item in book.accounts
+                                    if item.id == entry.account), None)
+                    if account is not None:
+                        kind = usage_mod.cost_kind_for_billing(account.billing,
+                                                               entry.cost_kind)
+                estimate = usage_mod.estimate_cost(entry, book)
+            except Exception:                          # noqa: BLE001 - only the estimate blanks
+                logger.warning("usage: could not estimate the turn's cost", exc_info=True)
+                kind = entry.cost_kind
+                # ``estimate`` is still its empty CostEstimate() default: estimate_cost was
+                # the last statement in the try, so nothing overwrote it before it raised.
+        return dataclasses.replace(
+            entry, cost_kind=kind, cost_est_usd=estimate.cost_est_usd,
+            price_id=estimate.price_id, cost_est_approx=estimate.approx)
 
     def swarm_usage(self, now: Optional[float] = None) -> List[Dict[str, Any]]:
         """Today's usage per bot (UTC day): this bot's from its own ledger, every peer's from
@@ -4633,6 +5539,48 @@ class AgentChannel:
         return ("Swarm usage today (UTC), from each bot's own ledger and heartbeat; a number a "
                 "CLI does not report is left out:\n" + "\n".join(lines))
 
+    def _lessons_for(self, event: Optional[ChannelEvent] = None) -> Any:
+        """The lessons a turn in *event*'s discussion reads and writes (§6.3, slice 5.5).
+
+        A project topic keeps its own files (``memory-<alias>-<project>.md``), so what a bot
+        learned in one project does not crowd or bias another's; General and unbound topics
+        keep ``memory-<alias>.md`` exactly as before.
+        """
+        if event is not None and event.thread_id is not None:
+            try:
+                project = self.router.project_for(event.chat_id, event.thread_id)
+            except Exception:                      # noqa: BLE001 - the global memory stands
+                project = None
+            if project is not None:
+                key = str(project.key)
+                found = self._project_lessons.get(key)
+                if found is None:
+                    found = self._project_lessons[key] = Lessons(self.config, key)
+                    logger.info("lessons: project %s keeps its own memory file", key)
+                return found
+        return self.lessons
+
+    def _project_lessons_head(self, lessons: Any) -> Optional[str]:
+        """The heading for a project's own lessons, or None for the global ones."""
+        if lessons is self.lessons or not getattr(lessons, "project", ""):
+            return None
+        return (f"Your lessons for project {lessons.project} (its own memory file, kept "
+                f"beside the global one):")
+
+    def _with_global_lessons(self, block: str, lessons: Any) -> str:
+        """The global lessons ahead of a project's own: the project file supplements it.
+
+        Everything a bot learned before a project existed, or in General, stays visible in
+        that project's topics; the project file adds what it learned there. A project file
+        therefore never hides ``memory-<alias>.md`` (review of #666).
+        """
+        if lessons is self.lessons:
+            return block
+        global_block = self.lessons.block()
+        if not global_block:
+            return block
+        return global_block + "\n\n" + block if block else global_block
+
     def _memory_note(self, event: Optional[ChannelEvent] = None) -> str:
         """This bot's own lessons, what became of its last memory block, and — every
         ``limits.memory_every_turns`` turns, or right after a refusal — the one instruction to
@@ -4645,17 +5593,21 @@ class AgentChannel:
         does not spend them.
         """
         try:
-            block = self.lessons.block()
-            told = self.lessons.note()
+            lessons = self._lessons_for(event)
+            block = lessons.block(self._project_lessons_head(lessons))
+            block = self._with_global_lessons(block, lessons)
+            told = lessons.note()
             told = f"After your last reply: {told}" if told else ""
-            reask = self.lessons.again
-            due = self.lessons.note_turn()
+            reask = lessons.again
+            due = lessons.note_turn()
             if event is not None:
                 # Spent once this turn has run (turn_ran); a block this turn writes answers
                 # the re-ask, so its refusal is not re-asked (review of #307).
-                event.__dict__["memory_seq"] = self.lessons.seq
+                event.__dict__["memory_seq"] = lessons.seq
                 event.__dict__["memory_reask"] = reask
                 event.__dict__["memory_due"] = due
+                block = self._memory_block_for_session(event, block,
+                                                       fresh=bool(due or reask))
             instruction = self.lessons_update_instruction() if due else ""
             parts = [part for part in (block, told, instruction) if part]
             return "\n\n[" + "\n".join(parts) + "]" if parts else ""
@@ -4663,15 +5615,59 @@ class AgentChannel:
             logger.debug("no memory note this turn", exc_info=True)
             return ""
 
+    def _memory_block_for_session(self, event: ChannelEvent, block: str, *,
+                                  fresh: bool) -> str:
+        """``block``, or one line saying it is unchanged when the session this turn resumes
+        was already shown this exact block within the last :data:`MEMORY_REFRESH_TURNS`.
+
+        Every message stays in a resumed session, so a 2 KB block sent with each one is
+        re-read on every later turn (live, 9 Dec: two thirds of a coordinator's 610k
+        characters of messages were this block and the usage table). It is sent in full on a
+        new session, when it changed, on an update turn (the bot must see what it compresses)
+        and every few turns, in case Claude Code's compaction dropped it. What was shown is
+        recorded once the turn has run (:meth:`_memory_turn_ran`).
+        """
+        if not block:
+            return block
+        try:
+            keyer = getattr(self.adapter, "prompt_session_key", None)
+            if keyer is None:
+                return block
+            session = keyer(self.topics.context(event.chat_id, event.thread_id))
+        except Exception:                              # noqa: BLE001 - send it in full
+            logger.debug("no session key for the memory block", exc_info=True)
+            return block
+        if not session:
+            return block
+        digest = hashlib.sha256(block.encode("utf-8")).hexdigest()[:16]
+        shown = self._memory_shown.get(session)
+        if not fresh and shown is not None and shown[0] == digest \
+                and shown[1] + 1 < MEMORY_REFRESH_TURNS:
+            event.__dict__["memory_shown"] = (session, digest, shown[1] + 1)
+            return MEMORY_UNCHANGED_LINE
+        event.__dict__["memory_shown"] = (session, digest, 0)
+        return block
+
+    def _memory_turn_ran(self, event: ChannelEvent) -> None:
+        shown = event.__dict__.get("memory_shown")
+        if shown:
+            self._memory_shown[shown[0]] = (shown[1], shown[2])
+
     def lessons_update_instruction(self) -> str:
         """The one instruction an update turn carries. Overridable for tests, not configured."""
         from swarmly.telegram.lessons import UPDATE_INSTRUCTION
         return UPDATE_INSTRUCTION
 
-    def _swarm_usage_note(self) -> str:
-        """For the coordinator only: the swarm's usage, so a report needs no search."""
+    def _swarm_usage_note(self, text: Optional[str] = None) -> str:
+        """For the coordinator only: the swarm's usage, so a report needs no search.
+
+        Only on a message that is about usage (``text`` given and naming cost, usage, tokens,
+        spend or budget): the table changes every turn, and in a resumed session each copy
+        stays in the context that every later turn re-reads."""
         try:
             if not self.is_coordinator():
+                return ""
+            if text is not None and not USAGE_ASKED.search(text):
                 return ""
             return ("\n\n[" + self.swarm_usage_text() + "\nUse these numbers for any cost "
                     "report; never search the disk for usage files.]")
@@ -4842,7 +5838,35 @@ class AgentChannel:
             holder = str(self.current_coordinator() or self.config.identity.alias)
             if not self._holder_public_host(holder):
                 text += f"\nDashboard: local only on {holder}"
+        # #581: the desk is the page's home; when it goes quiet the card says since when, so
+        # the admin learns it from Telegram rather than from a stale page.
+        desk = self.desk_health(now=moment)
+        if desk["configured"]:
+            if desk["up"]:
+                text += "\nDesk: up"
+            else:
+                text += f"\nDesk: down since {int((desk['silent_for'] or 0.0) // 60)}m"
+        note = self.project_coverage_note(now=moment)
+        if note:
+            text += f"\n{note}"
         return text
+
+    def project_coverage_note(self, *, now: Optional[float] = None) -> str:
+        """The pulse's §6.2 lines: auto-paused projects, and the roles this bot acts in.
+
+        Derived from the same coverage the turn brief uses, so the card the admin reads and
+        the roles a turn carries never disagree.
+        """
+        lines: List[str] = []
+        mine = str(self.config.identity.alias or "").strip().lstrip("@").lower()
+        for key in self.effective_projects():
+            plan = self.project_coverage(key, now=now)
+            if plan.paused:
+                lines.append(f"Auto-paused: {key} — {plan.paused}")
+            for alias, acting in plan.acting.items():
+                if acting and str(alias).strip().lstrip("@").lower() == mine:
+                    lines.append(f"Acting: {key} — {', '.join(acting)}")
+        return "\n".join(lines)
 
     def control_markup(self) -> List[List[Dict[str, Any]]]:
         """The pinned card's keyboard: the dashboard button first when a Mini App is set.
@@ -4882,6 +5906,9 @@ class AgentChannel:
     # -- the local web page (issue #240) ------------------------------------------------
     #: How long a port that could not be bound is left alone before it is tried again.
     WEB_RETRY_SECONDS = 60.0
+    #: How long the desk may be silent before the workers serve its page read-only (#581,
+    #: design §3.3: three missed desk pulses of one minute each).
+    DESK_SILENT_SECONDS = 180.0
 
     def mini_app_url(self) -> str:
         """The address a Mini App opens, or ``""`` when there is nowhere to open (#240).
@@ -4974,11 +6001,14 @@ class AgentChannel:
         except Exception:                          # noqa: BLE001 - a page without debts
             logger.warning("web dashboard: the owed table is not readable", exc_info=True)
             owed = []
+        projects = self.web_projects()
         try:
             registry = webui.registry_panel(now=moment, store=self.registry_store(),
                                             drift=self.registry_drift(),
                                             stall_seconds=self.registry_stall_seconds(),
-                                            filters=filters)
+                                            filters=filters, projects=projects,
+                                            home_chat_id=self.config.identity.home_channel_id,
+                                            owed=owed)
         except Exception:                          # noqa: BLE001 - a page without topics
             logger.warning("web dashboard: the registry is not readable", exc_info=True)
             registry = {"ready": False, "topics": []}
@@ -4988,7 +6018,12 @@ class AgentChannel:
             coordinator=str(self.current_coordinator(now=moment) or ""), lease=lease,
             round_state=self.control_round(), owed=owed, registry=registry,
             peers=self.web_peers(), drift=self.web_drift(moment),
-            store=self.web_store(), controls=self.web_controls())
+            store=self.web_store(),
+            # 3.2: no worker-served page takes a press -- the desk's page is the control
+            # surface -- so a worker never advertises controls, fallback or lease holder.
+            controls=None,
+            desk=self.desk_view(now=moment),
+            projects=projects)
 
     # -- the page's controls (control centre 4/4, #345) --------------------------------
     def web_controls(self) -> Dict[str, Any]:
@@ -5074,6 +6109,23 @@ class AgentChannel:
         except Exception:                          # noqa: BLE001 - a page without drift
             logger.warning("web dashboard: the drift ledger is not readable", exc_info=True)
             return {"ready": False, "text": webui.NOT_READY}
+
+    def web_projects(self) -> List[Dict[str, Any]]:
+        """The effective projects, read-only, for the page's project-first grouping (#596).
+
+        Store ``project/<key>`` records merged with ``config.yaml`` by
+        :func:`~swarmly.telegram.projects.merge_projects` -- the same merge routing uses --
+        plus the record's ``state`` (a store ``state: archived`` wins over an enabled config
+        file). The rows carry their internal bindings so the registry can group cards; the
+        web layer strips them before anything reaches the wire.
+        """
+        from swarmly.telegram.projects import effective_project_views, read_store_projects
+        try:
+            records = read_store_projects(self.registry_store())
+            return effective_project_views(self.config, records)
+        except Exception:                          # noqa: BLE001 - a page without projects
+            logger.warning("web dashboard: the projects are not readable", exc_info=True)
+            return []
 
     def web_store(self) -> Dict[str, Any]:
         """``/state`` as data: which backend, which mode, and whether it is readable (#344)."""
@@ -5166,14 +6218,26 @@ class AgentChannel:
             if server is not None:
                 server.stop()
                 self._web_server = None
+                self._web_fallback = False
                 return "stopped: web dashboard is off"
             return "off"
+        desk = self.desk_health(now=moment)
+        if desk["configured"] and desk["up"]:
+            # The desk is up and owns web.port: a fallback from a previous outage goes, and no
+            # worker binds over it. The desk retries its own bind, so the hand-over is clean.
+            if server is not None:
+                server.stop()
+                self._web_server = None
+                self._web_fallback = False
+                return "stopped: the desk is serving"
+            return "off: the desk is serving"
         if not self.is_coordinator(now=moment):
             if server is not None:
                 # Released here, on the first beat that finds this bot replaced: the port is
                 # the new holder's to bind, and holding it would take the page from it.
                 server.stop()
                 self._web_server = None
+                self._web_fallback = False
                 return "stopped: not the lease holder (the port belongs to it)"
             return "off: not the lease holder (the port belongs to it)"
         if server is not None and server.running:
@@ -5185,14 +6249,27 @@ class AgentChannel:
         failed_at = float(getattr(self, "_web_dashboard_failed_at", 0.0) or 0.0)
         if failed_at and now_wall - failed_at < self.WEB_RETRY_SECONDS:
             return "failed: waiting to retry the port"
+        # 3.2: the worker-served page is read-only everywhere -- the desk's page is the one
+        # place a press goes. No action is wired, so every POST is a 405; the fallback also
+        # wires no memory. #555's per-peer write path is gone.
+        fallback = bool(desk["configured"] and not desk["up"])
+        # §3.3/§9 decisions (2.6, #592): the fallback is the lease holder's alone -- one port
+        # per host, and the tunnel and pinned link follow the lease -- and it needs no
+        # dashboard.token: it has no write path, and a worker must not read the desk user's
+        # credential. Loopback + Host + read-only are its boundary; the desk's page is the
+        # token-gated one.
+        # The fallback answers on the loopback only: the public name belongs to the desk's
+        # Mini App, and a worker cannot verify that app's initData (it has no desk token by
+        # design), nor does the tunnel move with the page. The banner says who is serving.
         server = webui.DashboardServer(
             self.web_state, port=int(getattr(web, "port", 8787) or 0),
-            public_host=str(getattr(web, "public_host", "") or ""),
+            public_host=("" if fallback else str(getattr(web, "public_host", "") or "")),
             bot_token=str(getattr(self.config.identity, "bot_token", "") or ""),
             admin_id=getattr(self.config.identity, "admin_user_id", 0),
             init_max_age=float(getattr(web, "init_max_age", 300.0) or 0.0),
             read_max_age=float(getattr(web, "read_max_age", 86400.0) or 0.0),
-            action=self.web_action, memory=self.web_memory)
+            action=None,
+            memory=None if fallback else self.web_memory)
         try:
             url = server.start()
         except OSError as exc:
@@ -5202,7 +6279,9 @@ class AgentChannel:
             return f"failed: {exc}"
         self._web_dashboard_failed_at = 0.0
         self._web_server = server
-        logger.info("web dashboard: serving %s (read-only, %s)", url,
+        self._web_fallback = fallback
+        logger.info("web dashboard: serving %s (%s, %s)", url,
+                    "desk down: read-only fallback" if fallback else "read-only",
                     f"Mini App for {server.public_host}" if server.requires_init else "loopback")
         return "serving " + url
 
@@ -5230,20 +6309,23 @@ class AgentChannel:
             logger.warning("control centre: peer usage is not readable", exc_info=True)
         return usage
 
-    def apply_control_note(self, text: str, *, sender: str = "") -> str:
+    def apply_control_note(self, text: str, *, sender: str = "",
+                           author_id: Optional[int] = None,
+                           synthetic: bool = False,
+                           admin_ingress: bool = False) -> str:
         """Apply a ``CONTROL`` note addressed to this bot. Returns what it did, for a test.
 
-        Three checks, in this order, and none of them trusts the note's own words:
+        Four checks, in this order, and none of them trusts the note's own words:
 
-        1. **Who sent it.** A press lands on the transport that holds the dashboard, and that
-           is the coordinator: only its notes are obeyed while a lease is readable, and only
-           a known peer's when it is not. Without this, ``by=`` -- which is free text -- would
-           let any bot on the bus write an admin's id and stop the swarm. A note from this bot
-           itself, or from nobody, is never a peer's press.
+        1. **Who sent it**, resolved by carrier. A Telegram note has a ``from.id``: admin,
+           desk, coordinator or peer. A gitbus note has only an alias, which any bot can
+           write, so the table caps it at tier 0. The desk carries the rest.
+           The note's ``by=`` is checked as a record but never grants anything.
         2. **Who it names.** This bot by its alias, or ``*`` for a swarm-wide control.
            ``self`` is the sender's own bot (the one the dashboard's buttons act on).
-        3. **Which admin pressed.** The id must be *this* bot's admin, so a peer repeats the
-           authorisation against its own config instead of trusting whoever passed it on.
+        3. **Which admin pressed.** The id must be *this* bot's admin, so a peer repeats
+           the authorisation against its own config instead of trusting whoever passed it on.
+        4. **Which tier the action is**, through :func:`swarmly.telegram.authority.may_command`.
 
         What is left is forgery at the bus identity level (a bot impersonating the
         coordinator), which is the transport's authentication problem, not this one's.
@@ -5251,16 +6333,49 @@ class AgentChannel:
         note = press_mod.parse_note(text)
         if note is None:
             return "not a control note"
-        if not self._note_sender_may_command(sender, note.action):
-            logger.warning("control note for %s refused: %r does not hold the dashboard",
-                           self.config.identity.alias, sender)
-            return f"refused: {sender or 'an unknown bot'} does not hold the dashboard"
+        who = str(sender or "").strip()
+        me = str(self.config.identity.alias or "").strip()
+        if not who or who.lower() == me.lower():
+            logger.warning("control note for %s refused: %r is not another bot",
+                           me, who or "nobody")
+            return f"refused: {who or 'an unknown bot'} may not command {me or 'this bot'}"
+        coordinator = str(self.current_coordinator()
+                          or self.named_coordinator() or "").strip()
+        handover = False
+        if note.action == "swarm.lease":
+            # #154: the giver yields *after* writing the note, so the live lease no longer
+            # names it. The recorded holder is the only bot allowed to give the role away.
+            self._forget_lease_cache()
+            try:
+                recorded = str(getattr(self.lease_state(), "holder", "") or "").strip()
+            except Exception:                      # noqa: BLE001 - unreadable is not permission
+                recorded = ""
+            if recorded and who.lower() == recorded.lower():
+                handover = True
+                logger.info("control note: %s posted the hand-over and then yielded; "
+                            "obeying it", sender)
+        if author_id is None:
+            principal = authority.gitbus_principal(
+                sender_alias=who, config=self.config, coordinator_alias=coordinator,
+                handover=handover and not synthetic)
+        else:
+            principal = authority.telegram_principal(
+                author_id=author_id, author_username=who, config=self.config,
+                coordinator_alias=coordinator, admin_ingress=admin_ingress,
+                synthetic=synthetic)
+            if handover and not synthetic:
+                # The recorded holder may hand the lease over from a real Telegram note
+                # (#154). A transport-built event is not a person: it must not launder a
+                # synthetic UNKNOWN into the coordinator's tier 2 (review, #567).
+                principal = authority.Principal(
+                    authority.PrincipalKind.COORDINATOR, alias=principal.alias,
+                    user_id=principal.user_id, carrier="telegram")
         target = note.target.strip().lower()
         if target in ("", "self"):
             # The presser's bot wrote "self" about itself: it names the sender, never the bot
             # reading it (a dashboard Pause, pressed for the coordinator, froze every peer).
             target = str(sender or "").strip().lower()
-        if target not in ("*", self.config.identity.alias.lower()):
+        if target not in ("*", me.lower()):
             return f"for {note.target}: not mine"
         if not self._is_my_admin(note.by):
             logger.warning("control note for %s refused: by=%s is not the admin",
@@ -5274,69 +6389,41 @@ class AgentChannel:
             # setting -- a model or an effort pressed for this bot (#373) -- and is applied
             # below, under this bot's own rules.
             return f"refused: {note.action} is a report, not a control"
+        # 3.2 removed the coordinator's relay of *pressed* settings and resumes. One action
+        # stays the recorded holder's own: a lease hand-over is the holder giving its power
+        # away (and it yields after writing the note), not a press it relays for the admin.
+        # A quarantined holder is isolated (§4.3), so its note is refused like any other.
+        allowed = authority.may_command(principal, note.action) or (
+            handover and not synthetic and note.action == "swarm.lease"
+            and not self._is_quarantined(who))
+        if not allowed:
+            tier = authority.tier_of(note.action)
+            logger.warning("control note for %s refused: %s (%s) may not %s (tier %s)",
+                           self.config.identity.alias, principal.kind.value, who,
+                           note.action, int(tier) if tier is not None else "unknown")
+            return (f"refused: {principal.kind.value} may not {note.action}"
+                    + (f" (tier {int(tier)})" if tier is not None else ""))
         try:
             # Synchronous on purpose: this runs inside the machine-note path, which must not
             # need an event loop of its own to hold a bot. A control that schedules its work
             # (a hand-over's claim is git work) answers with its own words instead of True,
             # so this path never reports "applied" for something still in flight (#154).
             done = self._run_control_now(note.action, note.value)
+        except ControlRefused as exc:           # a security stop only the typed command lifts
+            logger.warning("control note: %s refused: %s", note.action, exc)
+            return str(exc)
         except Exception:                      # noqa: BLE001 - a note must not break routing
             logger.warning("control note: %s failed", note.action, exc_info=True)
             return f"failed: {note.action}"
         if isinstance(done, str):
             return done
         if not done:
-            # It passed every check and still could not be carried out: say so, loudly -- in
-            # the log, and to the caller. Never in the chat: a refused broadcast would
-            # otherwise put one "cannot do that here" line per peer in front of the admin,
-            # which is noise, not news. The presser's own answer already says what happened,
-            # and a peer that could not follow is a thing to read in the log, not to scroll
-            # past (#157).
             logger.warning("control note: %s arrived but this bot cannot carry it out",
                            note.action)
             return f"failed: {note.action} is not carried out here"
-        logger.info("control: %s applied from a peer note (by=%s)", note.action, note.by)
+        logger.info("control: %s applied from a %s note (by=%s)",
+                    note.action, principal.kind.value, note.by)
         return f"applied: {note.action}"
-
-    def _note_sender_may_command(self, sender: str, action: str = "") -> bool:
-        """Whether a bot that sent a CONTROL note may command this one.
-
-        The coordinator holds the dashboard, so its notes are the ones that count; while no
-        lease is readable, any *known* peer of this swarm is accepted, because a swarm that
-        cannot read its lease still has to be stoppable. A note from this bot itself, from an
-        empty sender, or from a stranger is refused either way.
-
-        **One exception, and only for the hand-over (#154).** The bot that gives the role away
-        writes the note *and then* yields, so by the time a peer reads it the giver is no
-        longer the live coordinator -- the note would always be refused, and the role would
-        never move. A ``swarm.lease`` note is therefore also obeyed from the bot the lease
-        still *records* as the holder at that term: that is exactly the bot allowed to give
-        the role away, and it is nobody else. Every other control keeps the strict rule, so a
-        lapsed holder still acts on nothing (#126).
-        """
-        who = str(sender or "").strip().lower()
-        me = str(self.config.identity.alias or "").strip().lower()
-        if not who or who == me:
-            return False
-        leader = str(self.current_coordinator() or "").strip().lower()
-        if leader:
-            if who == leader:
-                return True
-        if str(action or "") == "swarm.lease":
-            self._forget_lease_cache()         # judged on the lease as it is now, not 5 s ago
-            try:
-                recorded = str(getattr(self.lease_state(), "holder", "") or "").strip().lower()
-            except Exception:                  # noqa: BLE001 - unreadable is not permission
-                recorded = ""
-            if recorded and who == recorded:
-                logger.info("control note: %s posted the hand-over and then yielded; obeying it",
-                            sender)
-                return True
-        if leader:
-            return False
-        peers = {str(alias).strip().lower() for alias in
-                 (getattr(self.config, "peers", None) or {})}
-        return who in peers
 
     def _is_my_admin(self, user_id: Any) -> bool:
         """Whether a note's id is this bot's admin. A malformed id authorises nothing."""
@@ -5357,6 +6444,9 @@ class AgentChannel:
         *pending*, when given, is the value of the press being carried out: a restart is
         recorded **there**, not in channel state, so two presses at once cannot cancel each
         other's restart (#442).
+
+        A security stop that only the typed command may lift raises :class:`ControlRefused`,
+        so the presser is told why and no ``state=done`` note is posted (#564).
         """
         if value and action == "bot.settings":
             # A form a peer forwarded for this bot (#451): each field goes through the typed
@@ -5372,6 +6462,14 @@ class AgentChannel:
             if self._pause_self(None) == "paused":
                 self._notice_soon(self._paused_notice())
         elif action == "bot.resume":
+            if self._is_security_stop():
+                # A CONTROL note or a page press may carry the admin's id, but it is not the
+                # admin typing: a security stop needs the release card's code (1.4).
+                # Refused, not done: a "done" note here would tell the swarm it resumed.
+                raise ControlRefused(
+                    f"{self.config.identity.alias} is stopped on a {self._freeze_ref} "
+                    f"freeze; only the admin's /unquarantine@"
+                    f"{self.config.identity.name} <code> from the release card lifts it")
             if self._resume_self():
                 self._notice_soon(format_message(Envelope(
                     type=MessageType.STATUS, to="*", intent="RESUMED", ref="pause",
@@ -5424,6 +6522,17 @@ class AgentChannel:
         """
         value = str(value or "").strip()
         if not value:
+            return False
+        if action.startswith("bot.") and action[4:] in OWED_SETTING_KEYS:
+            key = action[4:]
+            before = self._format_owed_setting(key, self._owed_setting_value(key))
+            said = self._owed_setting_command(key, self._control_event(key, value), log=False)
+            after = self._format_owed_setting(key, self._owed_setting_value(key))
+            if after != before:
+                return True
+            if self._owed_values_equal(key, after, value):
+                return (f"accepted: {action} -- {self.config.identity.alias} was already at "
+                        f"{key} {after}; nothing changed")
             return False
         command = "model" if action == "bot.model" else "reasoning"
         # The pick is stamped with the topic *this* bot's turns read a setting from
@@ -5484,6 +6593,10 @@ class AgentChannel:
                 # post a CONTROL line of its own here (#491 review: one press, one line).
                 said = self._parallel_command(self._control_event("parallel", wanted), log=False)
                 after = str(self.max_parallel_turns())
+            elif key in OWED_SETTING_KEYS:
+                before = self._format_owed_setting(key, self._owed_setting_value(key))
+                said = self._owed_setting_command(key, self._control_event(key, wanted), log=False)
+                after = self._format_owed_setting(key, self._owed_setting_value(key))
             else:
                 store = self._models if key == "model" else self._efforts
                 before = store.get(self._pick_key())
@@ -5492,7 +6605,8 @@ class AgentChannel:
                 after = store.get(self._pick_key())
             if after != before:
                 changed.append(f"{key} → {after}")
-            elif str(after or "").strip().lower() == wanted.strip().lower():
+            elif (str(after or "").strip().lower() == wanted.strip().lower()
+                  or (key in OWED_SETTING_KEYS and self._owed_values_equal(key, after, wanted))):
                 already.append(f"{key} was already {wanted}")
             else:
                 refused.append(f"{key}: {said}")
@@ -5552,7 +6666,10 @@ class AgentChannel:
         (#451): the chat keyboard leaves it out, the dashboard draws it as one form.
         """
         return ("bot.pause", "bot.resume", "bot.restart", "bot.offline", "bot.stop_turn",
-                "bot.model", "bot.effort", "bot.parallel", "bot.settings", "bot.cli", "bot.memory",
+                "bot.model", "bot.effort", "bot.parallel",
+                "bot.adopt_max_age_hours", "bot.unreachable_checks",
+                "bot.max_age_days", "bot.max_lifetime_wakes",
+                "bot.settings", "bot.cli", "bot.memory",
                 "swarm.pause_all", "swarm.sync", "swarm.cleanup", "swarm.role",
                 "swarm.lease", "swarm.failback",
                 "swarm.hold", "swarm.release", "swarm.admit", "swarm.remove",
@@ -5635,11 +6752,15 @@ class AgentChannel:
         unreadable list is an empty one, and the press then says there is nothing to pick.
         """
         adapter = self.config.adapter
-        if action in ("bot.model", "bot.effort", "bot.parallel") and not self.own_target(target):
+        if (action in ("bot.model", "bot.effort", "bot.parallel")
+                or (action.startswith("bot.") and action[4:] in OWED_SETTING_KEYS)) \
+                and not self.own_target(target):
             # A pick aimed at another bot offers *that* bot's list, as its own beat reported
             # it (#373): one bot's models are never offered for another, and a bot whose
             # runtime cannot say offers nothing rather than a guess.
             return [(name, name) for name in self.peer_choices(action, target)][:12]
+        if action.startswith("bot.") and action[4:] in OWED_SETTING_KEYS:
+            return [(c, c) for c in self._OWED_SETTING_META[action[4:]][1]][:12]
         if action == "bot.model":
             names = cached_models(adapter.type) or []
             return [(name, name) for name in names][:12]
@@ -5676,7 +6797,8 @@ class AgentChannel:
         then offers nothing, which is the truth, rather than this bot's own list.
         """
         wanted = self.canonical_peer(alias).strip().lstrip("@").lower()
-        field = "parallels" if action == "bot.parallel" else ("models" if action == "bot.model" else "efforts")
+        owed_key = action[4:] if action.startswith("bot.") and action[4:] in OWED_SETTING_KEYS else ""
+        field = owed_key or ("parallels" if action == "bot.parallel" else ("models" if action == "bot.model" else "efforts"))
         try:
             peers = self.presence().peers or {}
         except Exception:                      # noqa: BLE001 - no table, no choices
@@ -5688,6 +6810,8 @@ class AgentChannel:
                 row = snapshot_mod.Snapshot.from_dict(getattr(peer, "snapshot", None) or {})
             except (TypeError, ValueError):
                 return ()
+            if owed_key:
+                return self._OWED_SETTING_META[owed_key][1] if getattr(row, owed_key, None) is not None else ()
             return tuple(getattr(row, field) or ())
         return ()
 
@@ -5740,10 +6864,11 @@ class AgentChannel:
         chat_id, thread_id = self._control_chat()
         if not chat_id:
             raise ControlRefused(f"{label}: this bot has nowhere to post the picker")
-        sent = await bot.send_message(**self._control_post(
-            chat_id, thread_id,
-            text=control_mod.picker_text(action, self.config.identity.alias, target),
-            disable_web_page_preview=True, reply_markup=markup))
+        with _api_kind("control"):
+            sent = await bot.send_message(**self._control_post(
+                chat_id, thread_id,
+                text=control_mod.picker_text(action, self.config.identity.alias, target),
+                disable_web_page_preview=True, reply_markup=markup))
         self._note_control_post(chat_id, thread_id, sent)
         return f"{label}: {len(choices)} choice(s) offered"
 
@@ -5785,17 +6910,21 @@ class AgentChannel:
             kwargs["message_thread_id"] = thread_id
         return {"chat_id": chat_id, **kwargs}
 
-    async def _offer_confirm(self, decision: Any) -> None:
+    async def _offer_confirm(self, decision: Any, *,
+                             place: Optional[Tuple[int, Optional[int]]] = None) -> None:
         """Post the second tap as a button carrying the code the policy just minted (#153).
 
         Every "tap again" the policy says is only true if the minted code can be sent back;
         without a button the presser's only option is to press the first one again, which mints
         a *new* code and confirms nothing (review, #153). A failure here is logged and never
         raised: the words still name the code, and the typed form is accepted too.
+
+        *place* is where the first tap was shown -- an approval card in a work topic (#674):
+        the second tap belongs under it, not in the control topic.
         """
         code = str(getattr(decision, "code", "") or "")
         bot = getattr(self, "bot", None)
-        chat_id, thread_id = self._control_chat()
+        chat_id, thread_id = place if place is not None else self._control_chat()
         if not code or bot is None or not chat_id:
             return
         rows = control_mod.confirm_keyboard(decision.action, code,
@@ -5806,9 +6935,10 @@ class AgentChannel:
         except Exception:                      # noqa: BLE001 - no aiogram: the plain shape
             markup = {"inline_keyboard": rows}
         try:
-            sent = await bot.send_message(**self._control_post(
-                chat_id, thread_id, text=decision.text, disable_web_page_preview=True,
-                reply_markup=markup))
+            with _api_kind("control"):
+                sent = await bot.send_message(**self._control_post(
+                    chat_id, thread_id, text=decision.text, disable_web_page_preview=True,
+                    reply_markup=markup))
         except Exception:                      # noqa: BLE001 - the answer still stands
             logger.warning("control centre: could not post the confirm button", exc_info=True)
         else:
@@ -5895,6 +7025,15 @@ class AgentChannel:
                     peer.alias, state)
         return True
 
+    @staticmethod
+    def _owed_values_equal(key: str, one: str, two: str) -> bool:
+        try:
+            if key in ("unreachable_checks", "max_lifetime_wakes"):
+                return int(str(one).strip()) == int(str(two).strip())
+            return float(str(one).strip()) == float(str(two).strip())
+        except (TypeError, ValueError):
+            return str(one or "").strip().lower() == str(two or "").strip().lower()
+
     def peer_pick_value(self, alias: str, action: str) -> str:
         """What a peer's own row says it runs for *action* -- ``bot.model`` or ``bot.effort``.
 
@@ -5902,7 +7041,8 @@ class AgentChannel:
         that asks for the value already there can answer "already set" instead of sending a
         press that changes nothing.
         """
-        field = "max_parallel_turns" if action == "bot.parallel" else ("effort" if action == "bot.effort" else "model")
+        owed_key = action[4:] if action.startswith("bot.") and action[4:] in OWED_SETTING_KEYS else ""
+        field = owed_key or ("max_parallel_turns" if action == "bot.parallel" else ("effort" if action == "bot.effort" else "model"))
         wanted = self.canonical_peer(alias).strip().lstrip("@").lower()
         if not wanted:
             return ""
@@ -5910,7 +7050,10 @@ class AgentChannel:
             for row in self.control_snapshots():
                 if self.canonical_peer(str(getattr(row, "alias", ""))).strip().lstrip(
                         "@").lower() == wanted:
-                    return str(getattr(row, field, "") or "").strip()
+                    val = getattr(row, field, None)
+                    if owed_key:
+                        return "" if val is None else self._format_owed_setting(owed_key, val)
+                    return str(val or "").strip()
         except Exception:                      # noqa: BLE001 - no rows, no answer
             return ""
         return ""
@@ -5979,11 +7122,19 @@ class AgentChannel:
             elif mine and key == "max_parallel_turns":
                 value = str(self.max_parallel_turns())
                 choices = [(str(k), str(k)) for k in self.parallel_choices()]
+            elif mine and key in OWED_SETTING_KEYS:
+                value = self._format_owed_setting(key, self._owed_setting_value(key))
+                choices = self.control_choices(action)
             else:
                 # A peer's field, or one this build has no local value for: its own beat says.
                 value = self.peer_pick_value(alias, action)
                 choices = [(name, name) for name in self.peer_choices(action, alias)]
-            label = "Max parallel turns" if key == "max_parallel_turns" else key.capitalize()
+            if key == "max_parallel_turns":
+                label = "Max parallel turns"
+            elif key in self._OWED_SETTING_META:
+                label = self._OWED_SETTING_META[key][0]
+            else:
+                label = key.capitalize()
             out.append({"key": key, "label": label, "value": str(value),
                         "choices": [[str(label), str(val)] for label, val in choices]})
         return out
@@ -6041,6 +7192,10 @@ class AgentChannel:
                 # The form posts its own `bot.settings` CONTROL line: the command stays quiet.
                 said = self._parallel_command(self._control_event("parallel", wanted), log=False)
                 after = str(self.max_parallel_turns())
+            elif key in OWED_SETTING_KEYS:
+                before = self._format_owed_setting(key, self._owed_setting_value(key))
+                said = self._owed_setting_command(key, self._control_event(key, wanted), log=False)
+                after = self._format_owed_setting(key, self._owed_setting_value(key))
             else:
                 store = self._models if key == "model" else self._efforts
                 before = store.get(self._pick_key())
@@ -6049,7 +7204,8 @@ class AgentChannel:
                 after = store.get(self._pick_key())
             if after != before:
                 changed.append(f"{key} → {after}")
-            elif str(after or "").strip().lower() == wanted.strip().lower():
+            elif (str(after or "").strip().lower() == wanted.strip().lower()
+                  or (key in OWED_SETTING_KEYS and self._owed_values_equal(key, after, wanted))):
                 unchanged.append(f"{key} was already {wanted}")
             else:
                 # The command refused it: its own words say why, and this press says so too.
@@ -6133,6 +7289,16 @@ class AgentChannel:
                 if pending is not None:
                     pending["unchanged"] = True
                 return f"max_parallel_turns was already {value}: nothing changed, so nothing was sent"
+            return said
+        if action.startswith("bot.") and action[4:] in OWED_SETTING_KEYS:
+            key = action[4:]
+            before = self._format_owed_setting(key, self._owed_setting_value(key))
+            said = self._owed_setting_command(key, self._control_event(key, value), log=False)
+            after = self._format_owed_setting(key, self._owed_setting_value(key))
+            if after == before and self._owed_values_equal(key, after, value):
+                if pending is not None:
+                    pending["unchanged"] = True
+                return f"{key} was already {after}: nothing changed, so nothing was sent"
             return said
         if action == "swarm.lease":
             # A hand-over posts its own CONTROL note, so the marker has to reach it (#347).
@@ -6221,10 +7387,19 @@ class AgentChannel:
         if existing is not None:
             return existing
         policy = PressPolicy(admin_id=self.config.identity.admin_user_id,
-                             available=self.control_actions(),
+                             # The approval card's buttons (#674/#758) are pressable, but
+                             # they are not in `control_actions()`: no pin, page or CONTROL
+                             # note may carry them, so the only way to press is the card.
+                             available=self.control_actions() + (
+                                 approval_mod.ACTION, approval_mod.DISMISS_ACTION),
                              alias=self.config.identity.alias,
                              code=lambda: secrets.token_hex(2))
         self._control_policy = policy
+        for card in self._approval_cards.values():
+            if self._approval_card_live(card) and card.extra.get("confirm_armed"):
+                policy.remember(approval_mod.confirm_code(card.key),
+                                approval_mod.ACTION, card.key,
+                                actor=str(self.config.identity.admin_user_id or 0))
         return policy
 
     @staticmethod
@@ -6295,6 +7470,35 @@ class AgentChannel:
                 answer = f"{stale} coordinates now: press the dashboard in its message."
                 self._control_answer = answer
                 return answer
+            if (decision.verdict == press_mod.CONFIRM
+                    and decision.action == approval_mod.ACTION):
+                # #674: a card that is gone, already approved, dismissed or superseded must
+                # not mint a second tap. The admin check above already ran, so a stranger
+                # still learns nothing about which cards exist.
+                said = self._approval_refusal(decision.target)
+                if said:
+                    if decision.code:
+                        self.control_policy().drop(decision.code)
+                    record(press_mod.REFUSED, action=decision.action,
+                           target=decision.target, reason=press_mod.ACTION_REFUSED)
+                    self._control_answer = said
+                    return said
+                # #758: the approval confirmation stays valid while the card is live, across
+                # restarts -- a card-bound durable code, not a short-lived minted one.
+                if decision.code:
+                    self.control_policy().drop(decision.code)
+                card = self._approval_cards.get(str(decision.target or "").strip())
+                if card is not None:
+                    # The durable code is armed by this first tap only; a typed confirm
+                    # before it has nothing to match (#760). Persist the flag so a restart
+                    # between the taps keeps the second tap valid.
+                    decision.code = approval_mod.confirm_code(card.key)
+                    card.extra["confirm_armed"] = True
+                    self._save_approval_cards()
+                    self.control_policy().remember(
+                        decision.code, approval_mod.ACTION, card.key,
+                        actor=str(press.user_id))
+                decision.text = self._approval_confirm_text(decision)
             if decision.verdict == press_mod.RUN:
                 answer = await self._run_control(decision.action, decision.target,
                                                  presser=str(press.user_id),
@@ -6310,7 +7514,10 @@ class AgentChannel:
                        code=decision.code)
                 # The policy minted a code; without a button for it the second tap is not
                 # deliverable, and nothing that stops or changes can be carried out (#153).
-                await self._offer_confirm(decision)
+                # An approval card's second tap stays under the card (#674).
+                await self._offer_confirm(
+                    decision, place=self._approval_place_for(decision.target)
+                    if decision.action == approval_mod.ACTION else None)
             # A swarm-wide control posts its own ``target=*`` note (which already names the
             # pressing bot), so a second, local note would double every press on the bus. That
             # note carries *via* itself (``_run_control``), so a page's press is marked on it
@@ -6441,7 +7648,7 @@ class AgentChannel:
             # A control is one token. A sentence that merely *starts* with the prefix is
             # somebody talking about the controls, and it must not be read as one.
             return None
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             self.stats.ignored += 1
             return None
         try:
@@ -6645,9 +7852,11 @@ class AgentChannel:
 
     async def _post_control_note(self, line: str) -> None:
         """Put a CONTROL line on the durable plane: how a press reaches the other bots."""
-        await self.send(format_message(
-            Envelope(type=MessageType.NOTE, to="*", intent="CONTROL", ref=self._alias_ref()),
-            line), silent=True, notice=True, allow_when_frozen=True)
+        with _api_kind("control"):
+            await self.send(format_message(
+                Envelope(type=MessageType.NOTE, to="*", intent="CONTROL",
+                         ref=self._alias_ref()),
+                line), silent=True, notice=True, allow_when_frozen=True)
 
     async def _run_control(self, action: str, target: str, *, presser: str = "",
                            value: str = "", via: str = "",
@@ -6662,6 +7871,12 @@ class AgentChannel:
         # a peer's card would set *this* bot, and answering it later would let a press get one
         # tap too far (review, #345).
         self._refuse_peer_self_only(action, target)
+        if action == approval_mod.ACTION:
+            # #674: the card's second tap. The card key is the target, and only the commit it
+            # binds is approved -- never a branch, a PR number or the current head.
+            return await self._approve_card(target, presser=presser)
+        if action == approval_mod.DISMISS_ACTION:
+            return await self._dismiss_card(target, presser=presser)
         if action == "swarm.hold":
             return self._hold_control("hold")
         if action == "swarm.release":
@@ -6717,6 +7932,19 @@ class AgentChannel:
                                                      self.config.identity.alias.lower()):
             # Another bot's control travels as the CONTROL note the press already posts; that
             # bot applies it to itself (#117). Nothing to do here, and nothing to double-apply.
+            if action == "bot.resume":
+                stop = self._peer_security_stop(target)
+                if stop is not None:
+                    # The peer would refuse it; do not answer "done" or post state=done.
+                    if stop.get("ref_known") is False:
+                        why = (f"cannot confirm {target} is only paused: its freeze came "
+                               "from an older peer without the ref")
+                    else:
+                        why = (f"{target} is stopped on a "
+                               f"{stop.get('ref') or 'security'} freeze")
+                    raise ControlRefused(
+                        f"{why}; only the admin's /unquarantine@{target} <code> from the "
+                        "release card lifts a security stop")
             return
         if action == "bot.offline":
             # The admin's Stop (#437): this bot is the one being stopped -- a press that
@@ -6886,6 +8114,17 @@ class AgentChannel:
         # Round 5.5 (#161): a turn whose CLI has gone silent past the kill limit is stopped
         # here, through the /stop path. Liveness only -- this never starts a turn.
         await self.check_stuck_turns(now=moment)
+        # #674: a protected push the guard refused is a report on the drift ledger; the beat
+        # turns it into one card with an Approve button in this bot's topic.
+        try:
+            await self._approvals_tick(now=moment)
+        except Exception:                          # noqa: BLE001 - a beat must not fail on it
+            logger.warning("approval cards: the beat could not post them", exc_info=True)
+        # Close rows for disabled/removed projects and expire stale rows before GitHub checks.
+        try:
+            self.owed_settle_stale(now=moment)
+        except Exception:                          # noqa: BLE001 - a beat must not fail on it
+            logger.warning("owed: stale/disabled check failed this beat", exc_info=True)
         # Live, 24 Oct: a row whose PR merged outside any round stayed open for days, and the
         # coordinator was handed it again and again to ask the admin to clear it. GitHub's own
         # word on the PR closes it first -- before the sweep, so an item GitHub shows merged
@@ -7080,16 +8319,19 @@ class AgentChannel:
             edit = None                                # repost: a new line, the old one deleted
         if ref is not None and edit is not None:
             try:
-                await edit(text=Redactor.from_config(self.config).text(line), chat_id=chat,
-                           message_id=ref[2], parse_mode=None, disable_web_page_preview=True)
+                with _api_kind("pulse"):
+                    await edit(text=Redactor.from_config(self.config).text(line), chat_id=chat,
+                               message_id=ref[2], parse_mode=None,
+                               disable_web_page_preview=True)
                 return "edited"
             except Exception as exc:                   # noqa: BLE001 - replaced below
                 if "not modified" in str(exc).lower():
                     return "edited"
                 logger.info("heartbeat: status message %s cannot be edited (%s); posting anew",
                             ref[2], exc)
-        sent = await self.send(line, chat_id=chat, thread_id=topic, silent=True,
-                               return_message_id=True, allow_when_frozen=True)
+        with _api_kind("pulse"):
+            sent = await self.send(line, chat_id=chat, thread_id=topic, silent=True,
+                                   return_message_id=True, allow_when_frozen=True)
         if topic is not None and (chat, topic) in self._gone_topics:
             # The pulse topic was deleted (the line went to General instead): forget it, so the
             # coordinator opens a new one.
@@ -7102,7 +8344,8 @@ class AgentChannel:
         delete = getattr(self.bot, "delete_message", None) if self.bot is not None else None
         if old is not None and delete is not None:
             try:
-                await delete(chat_id=chat, message_id=old)
+                with _api_kind("pulse"):
+                    await delete(chat_id=chat, message_id=old)
             except Exception:                          # noqa: BLE001 - one stale line at worst
                 logger.debug("heartbeat: old status message %s not deleted", old, exc_info=True)
         return "posted"
@@ -7215,12 +8458,16 @@ class AgentChannel:
         """
         if not event.author_is_bot:
             return False
+        alias = self._alias_for(event)
+        if self._is_quarantined(alias):
+            logger.warning("quarantine: dropping machine event %s from %s", envelope.type, alias)
+            self.stats.ignored += 1
+            return True
         if envelope.type in (MessageType.REQUEST, MessageType.RESPONSE, MessageType.BLOCKED):
             return False
         kind = self._machine_event_class(envelope)
         if kind is None:
             return False
-        alias = self._alias_for(event)
         self._peer_last_seen[alias] = {"at": self._clock(), "kind": kind,
                                        "ref": envelope.ref, "rev": envelope.rev}
         if envelope.type == MessageType.STATUS:
@@ -7240,7 +8487,10 @@ class AgentChannel:
             # Issue #117: a control pressed on another bot's dashboard, for this one. The admin
             # check is repeated here: the note only ever carries the presser's Telegram id. The
             # envelope's own header is not part of the line, so the body is what is parsed.
-            self.apply_control_note(parse_message(event.text)[1], sender=alias)
+            self.apply_control_note(parse_message(event.text)[1], sender=alias,
+                                    author_id=event.author_id,
+                                    synthetic=self._synthetic_event(event),
+                                    admin_ingress=self._is_admin_event(event))
         if envelope.type == MessageType.NOTE and \
                 (envelope.intent or "").upper() in ("STATE", "SNAPSHOT"):
             # The shared state store (topic registry): a peer's write, machine traffic only.
@@ -7399,6 +8649,11 @@ class AgentChannel:
                 await self._lift_expired_freeze()
             except Exception:                              # noqa: BLE001 - a tick must never die silently
                 logger.exception("freeze expiry check failed")
+            try:
+                self._enforce_self_quarantine()
+                await self._maybe_post_release_card()
+            except Exception:                              # noqa: BLE001 - a tick must never die silently
+                logger.exception("quarantine release check failed")
 
     # -- durable-plane fallback --------------------------------------------------------
     def _gitbus_root(self) -> Path:
@@ -7434,23 +8689,24 @@ class AgentChannel:
                 self._gitbus_seen = {}
         return self._gitbus_seen
 
-    def bus_transport(self, root: Path) -> Any:
-        """The durable-plane transport this agent polls (``bus.transport``; gitbus by default).
+    def bus_transport(self, root: Path) -> Optional[BusTransport]:
+        """The durable-plane transport this agent polls, or ``None`` with ``bus.transport: telegram``.
 
         *root* is the local checkout the poller works from: the gitbus repository for
         ``git``, and the home of local state (locks, ledgers, caches) for every transport.
+        With ``bus.transport: telegram`` there is no envelope transport (the Telegram store
+        is the bus): ``None``, so no local helper builds a ``GitTransport`` on the state
+        directory and fetches its stale remote (#715).
         """
         from swarmly.transports import build_transport
+        bus = self.config.bus
+        if bus.transport == "telegram":
+            return None
         key = str(root)
         cache = self.__dict__.setdefault("_bus_transports", {})
         if key not in cache:
-            bus = self.config.bus
-            # With the Telegram store as the bus there is no envelope transport: the local
-            # helpers that still read files (the round store) get the plain local checkout,
-            # exactly as with no bus section at all (live, 25 Oct: the sweep raised).
-            kind = None if bus.transport == "telegram" else bus.transport
             cache[key] = build_transport(
-                kind, repo=Path(root), ref=self.config.fallback.gitbus_ref,
+                bus.transport, repo=Path(root), ref=self.config.fallback.gitbus_ref,
                 folder=bus.folder, gdrive=bus.gdrive,
                 state_dir=Path(root) / ".agents" / "state",
                 identity=tuple(self.config.identity.git_identity))
@@ -7496,6 +8752,287 @@ class AgentChannel:
                                 aliases=list(self.config.peers or {}))
             self.__dict__["_store_lease_obj"] = cached
         return cached
+
+    def project_lease(self, key: str) -> Any:
+        """The project lease for *key*, or None when this swarm has no store lease (#642).
+
+        The project lease lives where the swarm lease does: on the shared state store. A
+        gitbus-lease swarm keeps one coordinator for every project (dashboard v2 §6.3), so it
+        has no project lease to read or write; a project with no members keeps that reading.
+        """
+        if not self.store_lease_on():
+            return None
+        project = self.effective_projects().get(str(key or "").strip())
+        if project is None or not getattr(project, "enabled", True):
+            return None
+        members = project_members(project, getattr(project, "members", None))
+        if not members:
+            return None
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        if store is None:
+            return None
+        from swarmly.telegram.store_lease import ProjectLease
+        return ProjectLease(store, self.__dict__.get("_loop"), project=str(key),
+                            members=list(members), ttl_seconds=self._lease_ttl(),
+                            clock=self._lease_clock)
+
+    def routing_coordinator(self, chat_id: int, thread_id: Optional[int]) -> str:
+        """The alias a topic routes to: its project's lease holder, else the swarm's (§6.3).
+
+        Slice 5.3c (#644): a project topic is dispatched by ``lease/<key>``, not by the swarm
+        lease, so a project whose coordinator is away is not taken over by whichever bot
+        holds the swarm's. General and a topic with no project keep the swarm holder. An
+        empty string means "nobody dispatches this topic": the project has a lease record but
+        no live holder, so the swarm holder must not stand in for it.
+        """
+        project = (self.router.project_for(chat_id, thread_id)
+                   if thread_id is not None else None)
+        if project is not None:
+            lease = self.project_lease(project.key)
+            if lease is not None:
+                try:
+                    state = lease.state()
+                except Exception:                  # noqa: BLE001 - a routing read must answer
+                    logger.warning("lease: could not read the project lease for %s",
+                                   project.key, exc_info=True)
+                    state = None
+                if state is not None and state.live(self._lease_clock()):
+                    return str(getattr(state, "holder", "") or "").strip()
+                return ""
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        if store is None or not getattr(store, "ready", False):
+            return ""
+        return str(store.holder() or "").strip()
+
+    def project_coordinator(self, project: Any) -> str:
+        """The member a project's lease normally goes to: the first with the coordinator role."""
+        for alias, spec in project_members(project, getattr(project, "members", None)).items():
+            roles = [str(role).strip().lower() for role in (spec.get("roles") or [])]
+            if "coordinator" in roles:
+                return alias
+        return ""
+
+    def _project_member_order(self, project: Any) -> list:
+        """The succession order: the regular coordinator, then the members after it."""
+        members = list(project_members(project, getattr(project, "members", None)))
+        regular = str(self.project_coordinator(project) or "").strip().lower()
+        for place, name in enumerate(members):
+            if str(name).strip().lower() == regular:
+                return members[place:] + members[:place]
+        return members
+
+    def _project_may_coordinate(self, project: Any, alias: str) -> bool:
+        """Whether *alias* may hold coordinator beside its own roles (developer is banned)."""
+        wanted = str(alias or "").strip().lower()
+        for name, spec in project_members(project, getattr(project, "members", None)).items():
+            if str(name).strip().lower() != wanted:
+                continue
+            roles = [str(role).strip().lower() for role in (spec.get("roles") or [])]
+            return "developer" not in roles
+        return False
+
+    def _project_member_up(self, alias: str, *, now: float) -> bool:
+        """Whether *alias* can act now: not down, held, frozen or quarantined (§6.3)."""
+        name = str(alias or "").strip().lower()
+        me = str(self.config.identity.alias or "").strip().lower()
+        if name == me:
+            if self._frozen or self._pause_pending or getattr(self, "_going_offline", False):
+                return False
+            return not self._is_quarantined(name)
+        try:
+            if self._is_quarantined(name):
+                return False
+            display = str(alias or "").strip()
+            table = self.presence()
+            peer = table.peers.get(display) or table.peers.get(name)
+            if peer is not None and (peer.frozen or peer.held):
+                return False
+            said = table.status(display, now)
+            if said == "unknown" and display != name:
+                said = table.status(name, now)
+            return said in ("up", "busy")
+        except Exception:                          # noqa: BLE001 - no presence, no candidate
+            logger.warning("lease: could not read presence for %s", alias, exc_info=True)
+            return False
+
+    def project_coverage(self, key: str, *, now: Optional[float] = None) -> Any:
+        """Who holds which role in *key*, own and lent, and why it is paused (§6.2).
+
+        Derived on every read from the members record and live presence: no store write, so a
+        returned member clears an auto-pause on the next beat. A lent role stays with its
+        acting bot for the round token's life -- the live project lease's renewal boundary
+        (§6.3) -- and returns when that boundary moves, never on a mid-round presence flap.
+        The carry lives in this process's memory keyed by that token: a restart mid-round
+        returns the role early, and the returning holder's own pulse/brief keeps its own role
+        (it does not advertise the acting bot's lent role). Empty outside a store-lease swarm
+        (one coordinator for every project, §6.3) and for a project with no members.
+        """
+        empty = role_rules.Coverage({}, {}, "")
+        if not self.store_lease_on():
+            return empty
+        project = self.effective_projects().get(str(key or "").strip())
+        if project is None or not getattr(project, "enabled", True):
+            return empty
+        members = project_members(project, getattr(project, "members", None))
+        if not members:
+            return empty
+        moment = self._lease_clock() if now is None else float(now)
+        up = [alias for alias in members if self._project_member_up(alias, now=moment)]
+        security = bool(getattr(getattr(self.config, "security", None), "review_paths", None))
+        token = self._project_round_token(key, moment)
+        cache = self.__dict__.setdefault("_coverage_rounds", {})
+        carry: Dict[str, str] = {}
+        if token is not None:
+            entry = cache.get(key)
+            if entry is not None and entry[0] == token:
+                for alias, roles in entry[1].items():
+                    for role in roles:
+                        carry.setdefault(role, alias)
+        plan = role_rules.coverage(members, up,
+                                   needed=role_rules.needed_roles(security=security),
+                                   carry=carry)
+        if token is None:
+            cache.pop(key, None)
+        elif plan.paused:
+            # A transient pause inside the round keeps its lent roles for the unpause; a new
+            # round token starts fresh.
+            if key not in cache or cache[key][0] != token:
+                cache[key] = (token, {})
+        else:
+            cache[key] = (token, {alias: list(roles)
+                                  for alias, roles in plan.acting.items() if roles})
+        if not plan.paused:
+            # #685 review item 6: once the project recovers, its auto-pause notice key is
+            # cleared, so a later auto-pause in the same topic tells the admin again.
+            auto_key = f"auto:{key}"
+            told = getattr(self, "_disabled_project_told", None)
+            if told and any(entry[2] == auto_key for entry in told):
+                self._disabled_project_told = {
+                    entry for entry in told if entry[2] != auto_key}
+        return plan
+
+    def _project_round_token(self, key: str, moment: float) -> Optional[Tuple[int, float]]:
+        """The shared round token: the live project lease's renewal boundary (§6.3).
+
+        ``(term, renews_at)`` changes on every lease renewal or hand-back, so lent roles
+        carried within one token return at the next renewal boundary, with no store write of
+        their own. No live lease (or a non-store swarm) means no token: coverage is derived
+        fresh from presence as before.
+        """
+        lease = self.project_lease(key)
+        if lease is None:
+            return None
+        try:
+            state = lease.state(now=moment)
+        except Exception:                          # noqa: BLE001 - a read never breaks coverage
+            logger.warning("lease: could not read the project lease for %s", key,
+                           exc_info=True)
+            return None
+        if getattr(state, "status", "") != "ok" or not state.live(moment):
+            return None
+        claim = getattr(state, "claim", None)
+        renews_at = float(getattr(claim, "renews_at", 0.0) or 0.0)
+        if renews_at <= 0:
+            return None
+        return (int(getattr(state, "term", 0) or 0), renews_at)
+
+    def project_auto_pause_reason(self, key: str, *, now: Optional[float] = None) -> str:
+        """Why *key* is auto-paused right now (§6.2), or "" when it is not."""
+        return self.project_coverage(key, now=now).paused
+
+    def project_auto_paused(self, key: str, *, now: Optional[float] = None) -> bool:
+        """Whether the project is paused because nobody could check its work (§6.2).
+
+        Derived, never written: the record's state is untouched, and a returned member
+        unpauses the project on the next beat with no write. A project with no members has
+        no project lease and is never auto-paused this way.
+        """
+        return bool(self.project_auto_pause_reason(key, now=now))
+
+    def _project_renewal_due(self, lease: Any, state: Any, moment: float,
+                             renew_seconds: float) -> bool:
+        """Whether a holder is at its renewal boundary -- the point a hand-back may happen."""
+        renews_at = float(getattr(state.claim, "renews_at", 0.0) or 0.0)
+        return (moment - renews_at) >= float(renew_seconds) \
+            or (state.expires_at - moment) <= lease.ttl_seconds / 2
+
+    def _project_lease_beat(self, key: str, project: Any, moment: float,
+                            renew_seconds: float) -> Any:
+        lease = self.project_lease(key)
+        if lease is None:
+            return None
+        me = self.config.identity.alias
+        state = lease.state(now=moment)
+        if state.live(moment):
+            if str(state.holder).strip().lower() != str(me).strip().lower():
+                return None                       # a live peer holds; it renews or hands back
+            if not self._project_member_up(me, now=moment):
+                # Frozen, held, quarantined or leaving: stop renewing and let the TTL free
+                # the lease for the next member. A live claim is never displaced early.
+                return None
+            if not self._project_may_coordinate(project, me):
+                # The record now gives this bot a role coordinator may not sit beside
+                # (developer): it steps down rather than renew a banned combination.
+                lease.yield_lease(me, now=moment)
+                return None
+            regular = self.project_coordinator(project)
+            if str(me).strip().lower() != str(regular).strip().lower() \
+                    and self._project_member_up(regular, now=moment) \
+                    and self._project_may_coordinate(project, regular) \
+                    and self.is_idle() \
+                    and self._project_renewal_due(lease, state, moment, renew_seconds):
+                # The regular coordinator is back: hand back at the renewal boundary.
+                lease.yield_lease(me, now=moment)
+                return None
+            return lease.claim_or_renew(me, now=moment, renew_seconds=renew_seconds)
+        for name in self._project_member_order(project):
+            if not self._project_may_coordinate(project, name):
+                continue
+            if not self._project_member_up(name, now=moment):
+                continue
+            if str(name).strip().lower() == str(me).strip().lower():
+                previous = str(getattr(state, "holder", "") or "").strip().lower()
+                # "When the lease moves" (§6.3): a first claim on a project (no previous
+                # holder) has moved nothing, while a lapsed holder or a hand-back has
+                # (review of #666).
+                moved = bool(previous) and previous != str(me).strip().lower()
+                claim = lease.claim(me, now=moment)
+                if claim is not None and moved:
+                    self.__dict__.setdefault("_project_claimed_now", set()).add(key)
+                return claim
+            return None                           # an earlier member is the one to claim
+        return None                               # no candidate: derived auto-pause
+
+    def check_project_leases(self, *, now: Optional[float] = None) -> list:
+        """Beat the project leases: renew, fail over, hand back (#642/#643).
+
+        Runs in a worker thread (the store calls block). The election is derived, never
+        written: the regular coordinator first, then the members after it in order, each
+        only while up and allowed to hold coordinator. No candidate means auto-paused.
+        """
+        if not self.store_lease_on():
+            return []
+        self.__dict__["_project_claimed_now"] = set()
+        moment = self._lease_clock() if now is None else float(now)
+        renew = float(getattr(self.config.limits, "lease_renew_seconds", 120.0) or 120.0)
+        claimed = []
+        for key, project in self.effective_projects().items():
+            if not getattr(project, "enabled", True) or not project_assigns(
+                    project, self.config.identity.alias):
+                continue
+            try:
+                claim = self._project_lease_beat(key, project, moment, renew)
+            except Exception:                  # noqa: BLE001 - a beat must not die here
+                logger.warning("lease: the project lease beat failed for %s", key,
+                               exc_info=True)
+                claim = None
+            if claim is not None:
+                claimed.append(claim)
+            else:
+                # Not this bot's project any more (handed back, or a peer holds it): a
+                # hand-over block it still owes would be stale context on a later turn.
+                self._handover_pending.pop(str(key), None)
+        return claimed
 
     def lease_fence(self, *, now: Optional[float] = None) -> bool:
         """May this bot still act? Freshly read from the bus, once per side effect.
@@ -7587,7 +9124,11 @@ class AgentChannel:
             moment = self._lease_clock() if now is None else now
             state = self.lease_state(now=moment)
             if state.live(moment):
-                return state.holder
+                holder = state.holder
+                if holder and self._is_quarantined(holder):
+                    logger.warning("lease: holder %s is quarantined; no coordinator", holder)
+                    return None
+                return holder
         except Exception:
             logger.warning("lease: current_coordinator lookup failed", exc_info=True)
         return None
@@ -7610,11 +9151,18 @@ class AgentChannel:
         return False
 
     def is_named_coordinator(self) -> bool:
-        """Whether this bot is the coordinator configured or named by the admin."""
+        """Whether this bot is the coordinator configured or named by the admin.
+
+        The coordinator the swarm records (``membership.state.coordinator``, set by ``/role``)
+        wins over this bot's own ``role``: only when none is recorded does a ``coordinator``
+        role make it the named one. Before, a bot whose role still read ``coordinator`` after
+        the admin named another one counted as named too, and the two took the lease from
+        each other every reclaim window (live, 9 Dec: Claudebot and Antigravity, term 256 to
+        261 in minutes, the dashboard moving with each hand-over)."""
         alias = self.config.identity.alias.strip().lower()
         coord = str(getattr(self.membership.state, "coordinator", None) or "").strip().lower()
-        if coord and coord == alias:
-            return True
+        if coord:
+            return coord == alias
         role = str(self.config.identity.role or "").strip().lower()
         return role == "coordinator"
 
@@ -7654,6 +9202,11 @@ class AgentChannel:
             moment = time.time() if now is None else now
             state = store.state(now=moment)
             if state.live(moment):
+                if state.holder and self._is_quarantined(state.holder):
+                    # A quarantined holder writes no rounds: name no authority (#570 item 8).
+                    logger.warning("lease: round authority %s is quarantined; none",
+                                   state.holder)
+                    return Authority(alias="", source="lease", term=0)
                 return Authority(alias=state.holder, source="lease", term=state.term)
             if state.status == "absent":
                 coord = (getattr(self.membership.state, "coordinator", None) or "").strip()
@@ -7683,11 +9236,16 @@ class AgentChannel:
         """The store for this bot's round state: the bus it already polls.
 
         A fresh store per call on purpose: a cached one keeps the ref it first fetched, and
-        ``/round`` on a bot that has just started must see what the bus holds now.
+        ``/round`` on a bot that has just started must see what the bus holds now. With no
+        bus transport (``bus.transport: telegram``) it is a local-only store over the state
+        directory: no ``GitTransport`` is built, reads and writes stay local (#715, #770).
         """
         from swarmly.telegram.rounds import RoundStore
         root = self._gitbus_root()
-        return RoundStore(self.bus_transport(root), root=root, clock=time.time,
+        transport = self.bus_transport(root)
+        if transport is None:
+            logger.debug("rounds: no bus transport (bus.transport: telegram); local store only")
+        return RoundStore(transport, root=root, clock=time.time,
                           alias=self.config.identity.alias,
                           authority=self.round_authority())
 
@@ -7983,12 +9541,19 @@ class AgentChannel:
         """
         from swarmly.telegram.wait_line import ack, extract_waits
         cannot_act: List[Tuple[str, str]] = []
+        disabled_proj = self.router.disabled_project_for(event.chat_id, event.thread_id)
+        topic_repo = (
+            str(disabled_proj.repo).strip()
+            if disabled_proj is not None and disabled_proj.repo
+            else self._topic_repo(event.chat_id, event.thread_id)
+        )
         body, rows, reasons = extract_waits(
             text or "", topic=self._topic_token(event.chat_id, event.thread_id),
             place=self._place_key(event.chat_id, event.thread_id),
             unable=self.blocked_peers(), cannot_act=cannot_act,
-            repo=self._topic_repo(event.chat_id, event.thread_id),
-            repos=self._configured_repos())
+            repo=topic_repo,
+            repos=self._configured_repos(),
+            disabled_repos=self._disabled_repos())
         if not rows and not reasons:
             return text
         # A WAIT on a peer that cannot act is refused by the parser (#248). The refusal is
@@ -8047,10 +9612,11 @@ class AgentChannel:
         body, memory, reason = extract_block(text or "")
         if memory is None and reason is None:
             return text
+        lessons = self._lessons_for(event)
         notes: List[str] = []
         saved = False
         if memory is not None:
-            saved, said = self.lessons.save(memory)
+            saved, said = lessons.save(memory)
             # Not "MEMORY: ..." -- that is the marker `extract_block` opens on, and a note fed
             # back into a turn must not read as a block to copy (review of #231).
             notes.append(("Memory updated: " if saved else "Memory refused: ") + said)
@@ -8058,8 +9624,8 @@ class AgentChannel:
                         len(memory.encode("utf-8")))
         if reason:
             notes.append(f"Memory: {reason}")
-        self.lessons.tell("\n".join(notes), refused=not saved,
-                          reasked=bool(event.__dict__.get("memory_reask")))
+        lessons.tell("\n".join(notes), refused=not saved,
+                     reasked=bool(event.__dict__.get("memory_reask")))
         return body
 
     def _round_summary(self, event: Optional[ChannelEvent]) -> str:
@@ -8086,7 +9652,8 @@ class AgentChannel:
         """``/owed[@bot]``: the rows this bot holds open -- facts, not a model's word (#162).
 
         Read-only, like ``/round``: it reports, it changes nothing, and it costs no turn --
-        except ``/owed close [alias]``, the admin's answer to the stall ladder's last rung.
+        except ``/owed close [<ref>|--all] [alias]``, the admin's answer to the stall
+        ladder's last rung.
         """
         # The ``@`` in ``/owed close @Codex`` names the *debtor*, so it is kept (bug #382),
         # and the word is compared in any case: ``/owed CLOSE`` is the same command.
@@ -8100,41 +9667,133 @@ class AgentChannel:
             return "owed: cannot read the table (the log has the reason); this is not 'nothing is owed'"
 
     def _owed_close_command(self, event: Any, args: List[str]) -> str:
-        """``/owed close [alias]``, from the admin in a discussion: close the rows owed there.
+        """``/owed close [<ref>] [--all] [alias]``, from the admin: close rows, scoped (#603).
 
         The table closes rows on facts and never on a bot's word, so a debt nobody can answer
         any more -- a hand-off about work that ended elsewhere -- climbed to "the admin should
         decide" with nothing the admin could do (live, 27 Oct). The admin's word is that fact.
-        Only rows placed in this discussion close, and only the named debtor's when one is
-        given; a debt on an item, not a place, is closed by GitHub and the round.
+
+        Three forms, because one broad close wiped live rows (live, 9 Dec):
+
+        * bare: only the discussion's **own** rows -- a debt tied to no item. A live ``ci`` or
+          ``progress`` row for an item survives; the reply says how many it kept.
+        * ``<ref>`` (``#N``): that item's rows, whatever their kind, optionally one debtor's.
+        * ``--all``: the whole discussion -- the rows that carry its place plus those of the
+          work items its registry links (an item row carries the item, not the place).
         """
+        from swarmly.telegram import owed as owed_mod
         from swarmly.telegram.owed import Fact, settle
-        if event.author_is_bot or not self.config.is_admin(event.author_id):
+        if event.author_is_bot or not self._is_admin_event(event):
             return "⛔ only the admin can close owed rows"
-        who = args[0].lstrip("@") if args else ""
+        all_flag = any(arg.lower() == "--all" for arg in args)
+        rest = [arg for arg in args if arg.lower() != "--all"]
+        ref = owed_mod.item_of(rest[0]) if rest else ""
+        if all_flag and ref:
+            return ("Usage: /owed close [<ref>] [alias], or /owed close --all [alias] "
+                    "(one item or the whole discussion, not both)")
+        if ref:
+            rest = rest[1:]
+        who = rest[0].lstrip("@") if rest else ""
         if who:
             who = self.config.peer_alias_for(who) or who
         # ``/owed close @A @B`` scopes to the first name only, so the reply says what it did
         # with the rest instead of dropping them silently (#384).
-        ignored = args[1:]
+        ignored = rest[1:]
         note = (f" (only the first name is used; ignored: {', '.join(ignored)})"
                 if ignored else "")
+        place = self._place_key(event.chat_id, event.thread_id)
+        facts: List[Any] = []
+        if all_flag:
+            facts.append(Fact(kind="dismiss_all", item=place, who=who))
+            facts.extend(Fact(kind="dismiss_item", item=item, who=who)
+                         for item in self._owed_discussion_items(event.thread_id))
+        elif ref:
+            facts.append(Fact(kind="dismiss_item", item=ref, who=who))
+        else:
+            facts.append(Fact(kind="dismiss", item=place, who=who))
         try:
             store = self.owed_store()
-            closed = settle(store.load(), Fact(kind="dismiss",
-                                               item=self._place_key(event.chat_id,
-                                                                    event.thread_id),
-                                               who=who))
+            rows = store.load()
+            closed: List[Any] = []
+            for fact in facts:
+                closed.extend(settle(rows, fact))
             if closed:
                 store.save_all(closed)
         except Exception:                          # noqa: BLE001 - the command must answer
             logger.warning("owed: /owed close failed", exc_info=True)
             return "owed: could not close the rows here (the log has the reason)"
+        where = f"on {ref}" if ref else "here"
         if not closed:
-            return f"Nothing{' ' + who if who else ''} owes anything here." + note
+            return f"Nothing{' ' + who if who else ''} owes anything {where}." + note
+        kept = ""
+        if not ref and not all_flag:
+            # The safe default is only useful if the admin can see what it left, and how to
+            # close it (each kept row names an item, so the ref form always has an answer).
+            try:
+                kept_rows = [row for row in store.load()
+                             if row.is_open and row.item
+                             and self._owed_row_in_place(row, place)]
+            except Exception:                      # noqa: BLE001 - the close already landed
+                kept_rows = []
+            if kept_rows:
+                kept = (f"\n(kept {len(kept_rows)} item row(s); "
+                        "/owed close #<ref> or /owed close --all)")
         lines = [f"- {row.debtor} owed {row.owes}" for row in closed[:10]]
         more = f"\n- and {len(closed) - 10} more" if len(closed) > 10 else ""
-        return f"Closed {len(closed)} owed row(s) here{note}:\n" + "\n".join(lines) + more
+        return (f"Closed {len(closed)} owed row(s) {where}{note}:\n"
+                + "\n".join(lines) + more + kept)
+
+    def _owed_row_in_place(self, row: Any, place: str) -> bool:
+        """Whether an owed row is placed in a discussion (its topic or place digest)."""
+        here = str(place or "").lower()
+        return bool(here) and here in (str(getattr(row, "topic", "") or "").lower(),
+                                       str(getattr(row, "key_extra", "") or "").lower())
+
+    def _owed_discussion_items(self, thread_id: Optional[int]) -> List[str]:
+        """The work items a discussion links (``#N``), for ``/owed close --all`` (#603).
+
+        Item rows carry the item, not the place, so "the whole discussion" has to ask the
+        topic registry which items are its own. With no readable registry, only rows that do
+        carry the place close; no item is ever guessed.
+        """
+        if thread_id is None:
+            return []
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        if store is None or not getattr(store, "ready", False):
+            return []
+        try:
+            from swarmly.state import keys as K
+            from swarmly.telegram.owed import item_of
+            record = store.read(K.topic(int(thread_id))) or {}
+        except Exception:                          # noqa: BLE001 - a close must still answer
+            logger.warning("owed: the discussion's links could not be read", exc_info=True)
+            return []
+        if not isinstance(record, dict):
+            return []
+        found: List[str] = []
+        for link in record.get("links") or []:
+            if not isinstance(link, dict) or str(link.get("role") or "") != "work":
+                continue
+            label = item_of(link.get("title")) or item_of(link.get("ref"))
+            if label and label not in found:
+                found.append(label)
+        return found
+
+    def owed_settle_item_done(self, item: Any, *, now: Optional[float] = None) -> List[str]:
+        """A ``PHASE: #N done`` ended #N's work: close its progress and hand-off rows (#603).
+
+        The fact is the item, not the discussion: a topic may still be working on another
+        item, and its rows must survive. Returns one line per row this call closed.
+        """
+        from swarmly.telegram.owed import Fact, item_of, settle
+        label = item_of(item)
+        if not label:
+            return []
+        store = self.owed_store()
+        closed = settle(store.load(), Fact(kind="item_done", item=label), now=now)
+        if closed:
+            store.save_all(closed)
+        return [f"{row.debtor} owed {row.owes} ({row.closed_by})" for row in closed]
 
     def owed_settle_topics_done(self, *, now: Optional[float] = None) -> List[str]:
         """Close the hand-offs made in a topic whose work has all finished since (live, 27 Oct).
@@ -8369,6 +10028,10 @@ class AgentChannel:
                     # is behind, and the item opens nothing -- no "next actor" row either.
                     facts.append(Fact(kind="merge", item=label, head=head))
                     continue
+                if repo and (repo, carrier) in self._owed_closed_keys():
+                    if carrier == label:
+                        facts.append(Fact(kind="close", item=label))
+                    continue
                 verdicts: Dict[str, str] = {}
                 for kind in ("review", "qa"):
                     verdict = state.verdict(item_key, kind, head=head or None)
@@ -8440,6 +10103,10 @@ class AgentChannel:
                 table[derived.id] = derived
                 return
             if not existing.is_open:
+                closed_reason = str(existing.closed_by or "").strip().lower()
+                if (closed_reason.endswith(("closed", "closed on github"))
+                        and float(derived.created_at or 0.0) > float(existing.updated_at or 0.0)):
+                    table[derived.id] = derived
                 return
             moved = False
             # ``observed`` is refreshed only where the sweep is the thing that observes: the
@@ -8450,7 +10117,9 @@ class AgentChannel:
             if derived.observed and (derived.kind == "progress" or not existing.observed):
                 moved = existing.observed != derived.observed
                 existing.observed = derived.observed
-            if existing.flag != derived.flag:
+            # A parked row (exhausted / unreachable) keeps its flag: the sweep's derived flag
+            # would clear it every beat and let the row wake again.
+            if existing.flag != derived.flag and existing.flag not in PARKED_FLAGS:
                 moved = True
                 existing.flag = derived.flag
             existing.opened_by = derived.opened_by or existing.opened_by
@@ -8554,11 +10223,25 @@ class AgentChannel:
         return closed
 
     def _configured_repos(self) -> List[str]:
-        """Every repo this bot's projects name, once each (first spelling kept)."""
+        """Every enabled repo this bot's projects name, once each (first spelling kept)."""
         seen: Dict[str, str] = {}
-        for settings in (self.config.projects or {}).values():
+        for settings in self.effective_projects().values():
+            if not getattr(settings, "enabled", True):
+                continue
             repo = str(getattr(settings, "repo", "") or "").strip()
             if repo:
+                seen.setdefault(repo.lower(), repo)
+        return list(seen.values())
+
+    def _disabled_repos(self) -> List[str]:
+        """Repos belonging only to disabled projects (not also enabled by another project)."""
+        enabled_lower = {r.lower() for r in self._configured_repos()}
+        seen: Dict[str, str] = {}
+        for settings in self.effective_projects().values():
+            if getattr(settings, "enabled", True):
+                continue
+            repo = str(getattr(settings, "repo", "") or "").strip()
+            if repo and repo.lower() not in enabled_lower:
                 seen.setdefault(repo.lower(), repo)
         return list(seen.values())
 
@@ -8605,7 +10288,7 @@ class AgentChannel:
     def _owed_only_repo(self) -> str:
         """The repo every configured project shares, or "" when there are several (or none):
         a row that names no place is read there only when no other repo could be meant."""
-        repos = {str(settings.repo).strip().lower() for settings in self.config.projects.values()
+        repos = {str(settings.repo).strip().lower() for settings in self.effective_projects().values()
                  if getattr(settings, "repo", None)}
         return repos.pop() if len(repos) == 1 else ""
 
@@ -8682,69 +10365,530 @@ class AgentChannel:
         except OSError:
             logger.warning("owed: could not remember the merged PRs at %s", path)
 
-    def _owed_item_state(self, repo: str, label: str) -> Optional[str]:
-        """"open", "closed" or "merged" for ``#N`` in *repo* on GitHub; None if unknown."""
+    def _owed_closed_path(self) -> Optional[Path]:
+        merged = self._owed_merged_path()
+        return None if merged is None else Path(merged).with_name("owed-closed.json")
+
+    def _owed_closed_keys(self) -> Set[Tuple[str, str]]:
+        """The ``(repo, "#pr")`` GitHub currently reads as closed (unmerged)."""
+        closed = getattr(self, "_owed_closed", None)
+        if closed is None:
+            closed = set()
+            path = self._owed_closed_path()
+            try:
+                data = json.loads(path.read_text(encoding="utf-8")) if path else []
+            except (OSError, ValueError):
+                data = []
+            for entry in data if isinstance(data, list) else []:
+                if isinstance(entry, list) and len(entry) == 2 \
+                        and all(isinstance(part, str) for part in entry):
+                    closed.add((entry[0], entry[1]))
+            self._owed_closed = closed
+        return closed
+
+    def _owed_save_closed(self) -> None:
+        path = self._owed_closed_path()
+        if path is None:
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(sorted([list(key) for key in self._owed_closed_keys()])[-2000:]),
+                            encoding="utf-8")
+        except OSError:
+            logger.warning("owed: could not remember the closed PRs at %s", path)
+
+    def _owed_note_closed(self, keys: Iterable[Tuple[str, str]]) -> None:
+        closed = self._owed_closed_keys()
+        added = [key for key in keys if key not in closed]
+        if not added:
+            return
+        closed.update(added)
+        self._owed_save_closed()
+
+    def _owed_clear_closed(self, keys: Iterable[Tuple[str, str]]) -> None:
+        closed = self._owed_closed_keys()
+        removed = [key for key in keys if key in closed]
+        if not removed:
+            return
+        closed.difference_update(removed)
+        self._owed_save_closed()
+
+    def _owed_bump_unreachable(self, key: str) -> int:
+        counts = self.__dict__.setdefault("_owed_unreachable_counts", {})
+        counts[key] = int(counts.get(key, 0) or 0) + 1
+        save_state(getattr(self, "_owed_unreachable_path", None), counts, "owed unreachable counts")
+        return counts[key]
+
+    def _owed_reset_unreachable(self, key: str) -> None:
+        counts = self.__dict__.setdefault("_owed_unreachable_counts", {})
+        if key in counts:
+            counts.pop(key, None)
+            save_state(getattr(self, "_owed_unreachable_path", None), counts, "owed unreachable counts")
+
+    def _project_repo_sets(self) -> Tuple[Set[str], Set[str], bool]:
+        """Return ``(enabled_repos, disabled_repos, has_projects)`` in lowercase."""
+        enabled: Set[str] = set()
+        disabled: Set[str] = set()
+        projects = self.effective_projects()
+        for settings in projects.values():
+            repo = str(getattr(settings, "repo", "") or "").strip().lower()
+            if not repo:
+                continue
+            if getattr(settings, "enabled", True):
+                enabled.add(repo)
+            else:
+                disabled.add(repo)
+        disabled.difference_update(enabled)
+        return enabled, disabled, bool(projects)
+
+    def _row_project_state(self, row: Any, *, allow_removed: bool = True) -> Optional[str]:
+        """The state of the project *row* belongs to, or None when it is active/unknown.
+
+        ``"paused"`` and ``"archived"`` are the record's states (§5.2); ``"removed"`` is a
+        project the config no longer names (and, when *allow_removed*, is closed as before).
+        """
+        topic = str(getattr(row, "topic", "") or "").strip()
+        if topic:
+            target = self._place_target(topic)
+            if target is not None:
+                project = self.router.project_for(target[0], target[1], include_disabled=True)
+                if project is not None:
+                    state = project_state(project)
+                    return None if state == "active" else state
+        repo = self._owed_row_repo(row)
+        if not repo:
+            return None
+        for settings in self.effective_projects().values():
+            if str(getattr(settings, "repo", "") or "").strip().lower() != repo:
+                continue
+            state = project_state(settings)
+            return None if state == "active" else state
+        enabled, disabled, has_projects = self._project_repo_sets()
+        if repo in disabled:
+            return "paused"
+        if allow_removed and has_projects and repo not in enabled:
+            return "removed"
+        return None
+
+    def _row_project_disabled(self, row: Any, *, allow_removed: bool = True) -> bool:
+        """Whether *row* belongs to a paused, archived or removed project."""
+        return self._row_project_state(row, allow_removed=allow_removed) is not None
+
+    def _row_project_closed_by(self, row: Any, *, allow_removed: bool = True) -> str:
+        """The ``closed_by`` word for a row whose project is not active (§5.2)."""
+        state = self._row_project_state(row, allow_removed=allow_removed)
+        return {"paused": "project paused", "archived": "project archived"}.get(
+            state or "", "project disabled")
+
+    def owed_head_wake(self, repo: str, number: int, head: str,
+                       default: Optional[Tuple[int, Optional[int]]] = None
+                       ) -> Optional[Tuple[int, Optional[int]]]:
+        """Where a CI result on this head should wake, when an open ``ci`` row names it (#655).
+
+        The repo CI poll baselines a head it first sees terminal, so a restart does not replay
+        old results; a row still owed on that head is the exception, because the result is the
+        news the waiting bot asked for. Returns the row's own discussion (or *default* when it
+        names none this transport can place), and ``None`` when no open row names the head --
+        which keeps the baseline rule. Read from this bot's table only: it wakes no other bot.
+        """
+        label = f"#{int(number)}"
+        want = str(head or "").strip().lower()
+        wanted_repo = str(repo or "").strip().lower()
+        if not want or not wanted_repo:
+            return None
+        try:
+            rows = self.owed_store().open_rows()
+        except Exception:                          # noqa: BLE001 - a poll must never die here
+            logger.warning("owed: could not read the table for a CI wake", exc_info=True)
+            return None
+        #: Only ``WAIT ci``'s row is a CI debt (#655 review): a verdict names the same head but
+        #: waits on a reviewer, and a merge row opens only once CI is already green -- its
+        #: first-seen green is exactly the replay the baseline exists to swallow.
+        for row in rows:
+            if not row.is_open or str(getattr(row, "item", "") or "").strip() != label:
+                continue
+            if str(getattr(row, "kind", "") or "").strip().lower() != "ci":
+                continue
+            row_head = str(getattr(row, "head", "") or "").strip().lower()
+            if not row_head or not (want.startswith(row_head) or row_head.startswith(want)):
+                continue
+            if self._owed_row_repo(row) != wanted_repo:
+                continue
+            return self._place_target(str(getattr(row, "topic", "") or "")) or default
+        return None
+
+    def _owed_item_status(self, repo: str, label: str) -> Optional[str]:
+        """"open", "closed", "merged", "404" or None for ``#N`` in *repo*."""
         if self.owed_item_reader is not None:
-            return self.owed_item_reader(repo, label)
+            raw = self.owed_item_reader(repo, label)
+            word = str(raw or "").strip().lower()
+            if word in ("404", "not_found", "not found"):
+                return "404"
+            return _ref_state(raw)
         number = int(str(label).lstrip("#"))
         cache = self.__dict__.setdefault("_ref_state_cache", {})
         hit = cache.get((repo, number))
         if hit is not None and time.time() - hit[0] < _REF_STATE_CACHE_SECONDS:
             return hit[1]
-        state = _ref_state(self._github_client().ref_state(repo, number))
+        client = self._github_client()
+        probe = getattr(client, "ref_state_or_404", None)
+        raw = probe(repo, number) if callable(probe) else client.ref_state(repo, number)
+        if raw == "404":
+            cache[(repo, number)] = (time.time(), "404")
+            return "404"
+        state = _ref_state(raw)
         if state is not None:
             cache[(repo, number)] = (time.time(), state)
         return state
 
+    def _owed_pr_body(self, repo: str, label: str) -> Optional[str]:
+        """The body of PR ``#N`` in *repo*, or None when it cannot be read (#622)."""
+        if self.owed_pr_body_reader is not None:
+            return self.owed_pr_body_reader(repo, label)
+        pr = self._github_client().pr_view(repo, int(str(label).lstrip("#")))
+        return None if pr is None else pr.body
+
+    def _owed_merged_reverts(self, repo: str) -> Optional[List[Tuple[str, str, float]]]:
+        """``(label, body, merged_at)`` of the merged PRs in *repo* that say ``Reverts``."""
+        import datetime as _dt
+        if self.owed_revert_reader is not None:
+            return [(str(label), str(body or ""), float(at))
+                    for label, body, at in self.owed_revert_reader(repo) or []]
+        if self.owed_item_reader is not None:
+            return []                             # item reads are stubbed: one source, not two
+        listed = getattr(self._github_client(), "merged_reverts", None)
+        data = listed(repo) if callable(listed) else None
+        if data is None:
+            return None
+        found: List[Tuple[str, str, float]] = []
+        for entry in data:
+            try:
+                at = _dt.datetime.fromisoformat(str(entry.get("mergedAt") or "").replace(
+                    "Z", "+00:00")).timestamp()
+            except ValueError:
+                continue                          # not merged, or no time: not a revert yet
+            found.append((f"#{int(entry['number'])}", str(entry.get("body") or ""), at))
+        return found
+
+    def _owed_reverts_path(self) -> Optional[Path]:
+        merged = self._owed_merged_path()
+        return None if merged is None else Path(merged).with_name("owed-reverts.json")
+
+    def _owed_reverts(self) -> Dict[str, Any]:
+        """``seen``: the revert PRs already acted on; ``held``: ``(repo, "#N") -> "#M"``, the
+        items a revert of ``#M`` owes again, which a GitHub read of ``#M`` or ``#N`` does not
+        settle until another PR merges that closes ``#N`` or ``#N`` reads open (#622)."""
+        state = getattr(self, "_owed_revert_state", None)
+        if state is None:
+            state = {"seen": set(), "held": {}}
+            path = self._owed_reverts_path()
+            try:
+                data = json.loads(path.read_text(encoding="utf-8")) if path else {}
+            except (OSError, ValueError):
+                data = {}
+            data = data if isinstance(data, dict) else {}
+            for entry in data.get("seen") or []:
+                if isinstance(entry, list) and len(entry) == 2:
+                    state["seen"].add((str(entry[0]), str(entry[1])))
+            for entry in data.get("held") or []:
+                if isinstance(entry, list) and len(entry) == 3:
+                    state["held"][(str(entry[0]), str(entry[1]))] = str(entry[2])
+            self._owed_revert_state = state
+        return state
+
+    def _owed_save_reverts(self) -> None:
+        path = self._owed_reverts_path()
+        if path is None:
+            return
+        state = self._owed_reverts()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({
+                "seen": sorted([list(key) for key in state["seen"]])[-2000:],
+                "held": sorted([[*key, pr] for key, pr in state["held"].items()])[-2000:],
+            }), encoding="utf-8")
+        except OSError:
+            logger.warning("owed: could not remember the reverts at %s", path)
+
+    def _owed_revert_scan(self, rows: Sequence[Any], moment: float, me: str
+                          ) -> Tuple[List[Any], Set[Tuple[str, str]], Dict[Tuple[str, str], str]]:
+        """Owe again the rows a merge settled once a merged PR reverts that merge (#622).
+
+        GitHub's own revert PR says ``Reverts owner/repo#M``. Each item ``#M``'s body closes
+        (``Closes #N``) owes its progress, hand-off and ci rows again when GitHub settled them
+        (``... on GitHub``) before the revert merged -- an admin's close, a verdict and a
+        ``PHASE done`` stand, and ``#M``'s own rows stay closed: it is still merged. A repo is
+        listed at most once per recheck window, and each revert is acted on once.
+
+        Returns the rows to save, the reverts seen and the items held. Nothing is remembered
+        here: the caller does that once the rows are saved, so a failed save or a stop between
+        the two writes lets the next listing act on the revert again (Codex, #629)."""
+        from swarmly.telegram.owed import MERGE_CLOSES_KINDS, OPEN, closing_refs, reverted_prs
+        window = float(self.max_age_days() or 7.0) * 86400.0
+        settled = [row for row in rows
+                   if not row.is_open and row.kind in MERGE_CLOSES_KINDS
+                   and _OWED_ITEM.fullmatch(row.item or "")
+                   and str(row.closed_by or "").endswith(" on GitHub")
+                   and moment - float(row.updated_at or 0.0) <= window]
+        # Open rows count too: after a stop, a revert whose rows were saved is listed again and
+        # its items held again, though nothing is left to reopen.
+        repos = sorted({repo for repo in (self._owed_row_repo(row) for row in rows
+                                          if row.kind in MERGE_CLOSES_KINDS
+                                          and _OWED_ITEM.fullmatch(row.item or "")
+                                          and moment - float(row.updated_at or 0.0) <= window)
+                        if repo})
+        listed: Dict[str, float] = self.__dict__.setdefault("_owed_reverts_listed", {})
+        state = self._owed_reverts()
+        back: List[Any] = []
+        seen: Set[Tuple[str, str]] = set()
+        held: Dict[Tuple[str, str], str] = {}
+        coordinating: Optional[bool] = None
+        for repo in repos:
+            if moment - listed.get(repo, 0.0) < OWED_GITHUB_RECHECK_SECONDS:
+                continue
+            listed[repo] = moment
+            try:
+                reverts = self._owed_merged_reverts(repo)
+            except Exception:                      # noqa: BLE001 - unknown is not a fact
+                logger.debug("owed: could not list %s's reverts", repo, exc_info=True)
+                continue
+            for label, body, merged_at in reverts or []:
+                if (repo, label) in state["seen"] or moment - merged_at > window:
+                    continue
+                items: Dict[str, str] = {}
+                try:
+                    for pr in reverted_prs(body, repo):
+                        for item in closing_refs(self._owed_pr_body(repo, pr)):
+                            if item != pr:
+                                items.setdefault(item, pr)
+                except Exception:                  # noqa: BLE001 - the next listing tries again
+                    logger.debug("owed: could not read what %s reverts", label, exc_info=True)
+                    continue
+                seen.add((repo, label))
+                for row in settled:
+                    item = "#" + row.item.lstrip("#")
+                    if item not in items or self._owed_row_repo(row) != repo \
+                            or float(row.updated_at or 0.0) > merged_at or row in back:
+                        continue
+                    if str(row.debtor).strip().lower() != me:
+                        if coordinating is None:
+                            coordinating = bool(self.is_coordinator(now=moment))
+                        if not coordinating:
+                            continue
+                    row.state, row.closed_by = OPEN, ""
+                    row.created_at = row.updated_at = moment
+                    row.wakes, row.woken, row.woken_at, row.stalls, row.escalated = (
+                        0, "", 0.0, 0, False)
+                    back.append(row)
+                for item, pr in items.items():
+                    held[(repo, item)] = pr
+        return back, seen, held
+
+    def _owed_commit_reverts(self, seen: Set[Tuple[str, str]], held: Dict[Tuple[str, str], str],
+                             released: Iterable[Tuple[str, str]]) -> None:
+        """Remember the reverts acted on and the items they hold, once their rows are saved."""
+        state = self._owed_reverts()
+        gone = [key for key in released if key in state["held"] or key in held]
+        if not seen and not held and not gone:
+            return
+        state["seen"].update(seen)
+        state["held"].update(held)
+        for key in gone:
+            state["held"].pop(key, None)
+        self._owed_save_reverts()
+
+    def _owed_release_held(self, keys: Iterable[Tuple[str, str]]) -> None:
+        """An item that reads open, or that a new merge closes, is no longer held (#622)."""
+        held = self._owed_reverts()["held"]
+        gone = [key for key in keys if key in held]
+        for key in gone:
+            held.pop(key, None)
+        if gone:
+            self._owed_save_reverts()
+
+    def _owed_reopenable_keys(self, rows: Sequence[Any], moment: float) -> Set[Tuple[str, str]]:
+        """The ``(repo, "#N")`` whose rows GitHub closed recently, and could owe again (#622).
+
+        Only those are read again after their rows close, so a reopen is seen; the window is
+        ``owed.max_age_days``, beyond which a row would have expired anyway."""
+        window = float(self.max_age_days() or 7.0) * 86400.0
+        keys: Set[Tuple[str, str]] = set()
+        for row in rows:
+            if row.is_open or not _OWED_ITEM.fullmatch(row.item or ""):
+                continue
+            if not str(row.closed_by or "").endswith(" on GitHub") \
+                    or str(row.closed_by).startswith("merged on GitHub"):
+                continue
+            if moment - float(row.updated_at or 0.0) > window:
+                continue
+            repo = self._owed_row_repo(row)
+            if repo:
+                keys.add((repo, "#" + row.item.lstrip("#")))
+        return keys
+
+    def _owed_item_state(self, repo: str, label: str) -> Optional[str]:
+        """"open", "closed" or "merged" for ``#N`` in *repo* on GitHub; None if unknown."""
+        status = self._owed_item_status(repo, label)
+        return None if status == "404" else status
+
+    def _owed_item_is_open(self, repo: str, label: str) -> bool:
+        """Whether GitHub currently reads ``#N`` in *repo* as ``open``."""
+        if self.owed_item_reader is None and self.config.github is None:
+            return False
+        return self._owed_item_state(repo, label) == "open"
+
+    def _post_general_notice(self, text: str) -> None:
+        home = self.config.identity.home_channel_id
+        if home:
+            self._post_notice(text, int(home), None)
+
+    def _settle_stale_in_store(self, store: Any, rows: List[Any], moment: float) -> List[str]:
+        """Close rows for disabled/removed projects and rows older than ``owed.max_age_days``."""
+        from swarmly.telegram.owed import CLOSED, expire
+        me = str(self.config.identity.alias or "").strip().lower()
+        coordinating: Optional[bool] = None
+
+        def owns(row: Any) -> bool:
+            nonlocal coordinating
+            if str(row.debtor or "").strip().lower() == me:
+                return True
+            if coordinating is None:
+                coordinating = bool(self.is_coordinator(now=moment))
+            return coordinating
+
+        disabled: List[Any] = []
+        foreign: List[Tuple[str, int, Optional[int]]] = []
+        remaining: List[Any] = []
+        for row in rows:
+            if not row.is_open:
+                continue
+            allow_removed = not str(row.key_extra or "").startswith("wake#")
+            if self._row_project_disabled(row, allow_removed=allow_removed):
+                if owns(row):
+                    row.state, row.closed_by, row.updated_at = (
+                        CLOSED,
+                        self._row_project_closed_by(row, allow_removed=allow_removed),
+                        moment)
+                    disabled.append(row)
+                    continue
+            if str(row.debtor or "").strip().lower() == me:
+                foreign_project = self._row_nonmember_project(row)
+                if foreign_project:
+                    # §6.4: this bot is not a member of the row's project, so it neither
+                    # wakes nor keeps the row. Another bot's row is left alone below.
+                    row.state, row.closed_by, row.updated_at = (
+                        CLOSED, "not a member", moment)
+                    disabled.append(row)
+                    target = self._place_target(str(row.topic or ""))
+                    if target is not None:
+                        foreign.append((foreign_project, int(target[0]), target[1]))
+                    continue
+            remaining.append(row)
+
+        days = self.max_age_days()
+        expired_candidates = [row for row in remaining if owns(row)]
+        expired = expire(expired_candidates, now=moment, max_age_days=days)
+        closed = disabled + expired
+        if not closed:
+            return []
+        try:
+            store.save_all(closed)
+        except Exception:                          # noqa: BLE001 - the next beat tries again
+            logger.warning("owed: could not write expired/disabled rows", exc_info=True)
+            return []
+        if expired and (self.is_coordinator(now=moment) if coordinating is None else coordinating):
+            days_str = self._format_owed_setting("max_age_days", days)
+            listed = "; ".join(f"{r.id}" for r in expired[:8])
+            more = f" (+{len(expired) - 8} more)" if len(expired) > 8 else ""
+            self._post_general_notice(
+                f"{len(expired)} owed row(s) expired (>{days_str}d): {listed}{more}")
+        for project_key, chat_id, thread_id in foreign:
+            if self._nonmember_tell(chat_id, thread_id, now=moment):
+                self._post_notice(self._nonmember_line(project_key), chat_id, thread_id)
+        done = [f"closed {row.id} ({row.closed_by})" for row in closed]
+        logger.info("owed: %s", "; ".join(done[:8]))
+        return done
+
+    def owed_settle_stale(self, *, now: Optional[float] = None) -> List[str]:
+        """Close open owed rows for disabled projects and rows past ``owed.max_age_days``."""
+        if self.held():
+            return []
+        moment = time.time() if now is None else float(now)
+        try:
+            store = self.owed_store()
+            rows = store.open_rows(now=moment)
+        except Exception:                          # noqa: BLE001 - a beat must survive
+            logger.warning("owed: could not read the table for stale/disabled check", exc_info=True)
+            return []
+        return self._settle_stale_in_store(store, rows, moment)
+
     async def owed_settle_from_github(self, *, now: Optional[float] = None) -> List[str]:
-        """Close the rows whose PR GitHub shows merged (live, 24 Oct).
-
-        The sweep closes a row only when a round marks its item done, so a PR merged outside a
-        round -- or after its round closed -- kept "Reasonix owes a merge" open for days, and
-        the stall ladder handed it to the coordinator again and again. A merge is the fact: it
-        answers every debt bound to the item, as :func:`swarmly.telegram.owed.closes` rules
-        for the round's own merge. A closed issue or PR answers only what
-        :func:`~swarmly.telegram.owed.closes` gives a close: progress and a verdict on work
-        that stopped (#276). A closed PR can be reopened and a row closed here stays closed, so
-        a close never touches its merge, CI or fix rows, and never an issue's rows through the
-        PR that carried it -- the issue's work may go on in another. "unknown" closes nothing.
-
-        A row written under an issue asks about the PR that carries it (the round knows it). A
-        bot checks the rows it would act on -- its own debts, every row when it coordinates --
-        each item at most every :data:`OWED_GITHUB_RECHECK_SECONDS`, a few a beat, read side
-        by side off the event loop. The table is read and written on the loop, like the
-        sweep's, and the closed copy written here wins the fold for every reader.
-        """
-        from swarmly.telegram.owed import Fact, closes
+        """Close the rows whose PR GitHub shows merged or closed, and park unreachable ones."""
+        from swarmly.telegram.owed import CLOSED, MERGE_CLOSES_KINDS, Fact, closes
         if self.config.github is None or self.held():
             return []                              # GitHub is not this bot's to read
         moment = time.time() if now is None else float(now)
         me = str(self.config.identity.alias or "").strip().lower()
         store = self.owed_store()
         coordinating: Optional[bool] = None
+        disabled: List[Any] = []
+        unresolved: List[Any] = []
 
         def candidates() -> List[Tuple[Any, Tuple[str, str]]]:
             """The open rows this bot acts on, each with the ``(repo, "#pr")`` that answers it."""
             nonlocal coordinating
             found: List[Tuple[Any, Tuple[str, str]]] = []
+            disabled.clear()
+            unresolved.clear()
             for row in store.open_rows(now=moment):
                 if row.kind not in _OWED_ITEM_KINDS or not _OWED_ITEM.fullmatch(row.item):
+                    continue
+                if row.flag == "unreachable":
                     continue
                 if str(row.debtor).strip().lower() != me:
                     if coordinating is None:       # a lease read: only when a peer's row is here
                         coordinating = bool(self.is_coordinator(now=moment))
                     if not coordinating:
                         continue
+                if self._row_project_disabled(
+                        row, allow_removed=not str(row.key_extra or "").startswith("wake#")):
+                    disabled.append(row)
+                    continue
                 repo = self._owed_row_repo(row)
                 if not repo:
+                    unresolved.append(row)
                     continue
                 label = "#" + row.item.lstrip("#")
                 found.append((row, (repo, self._owed_round_prs.get((repo, label), label))))
             return found
 
         rows = candidates()
+        threshold = self.unreachable_checks()
+        parked: List[Any] = []
+        unresolved_map: Dict[str, float] = self.__dict__.setdefault("_owed_unresolved_checked", {})
+        for row in list(unresolved):
+            if moment - unresolved_map.get(row.id, 0.0) < OWED_GITHUB_RECHECK_SECONDS:
+                continue
+            unresolved_map[row.id] = moment
+            if self._owed_bump_unreachable(f"unresolved:{row.id}") >= threshold:
+                row.flag = "unreachable"
+                row.updated_at = moment
+                parked.append(row)
+
         due: List[Tuple[str, str]] = []
         stopped: Set[Tuple[str, str]] = set()      # read closed (not merged) on this beat
+        not_found: Set[Tuple[str, str]] = set()
+        closed_by_merge: Dict[Tuple[str, str], str] = {}   # (repo, "#N") -> the PR that closed it
+        reopened_rows: List[Any] = []
+        reverted_rows: List[Any] = []
+        seen_reverts: Set[Tuple[str, str]] = set()
+        held_now: Dict[Tuple[str, str], str] = {}
+        if moment - float(self.__dict__.get("_owed_reverts_scanned", 0.0)) \
+                >= OWED_GITHUB_RECHECK_SECONDS:
+            # #622: a merged revert owes again what the reverted merge settled.
+            self._owed_reverts_scanned = moment
+            reverted_rows, seen_reverts, held_now = await asyncio.to_thread(
+                self._owed_revert_scan, store.load(), moment, me)
         for _row, key in rows:
             if key in due or key in self._owed_merged_keys() \
                     or moment - self._owed_item_checked.get(key, 0.0) < OWED_GITHUB_RECHECK_SECONDS:
@@ -8752,10 +10896,24 @@ class AgentChannel:
             due.append(key)
             if len(due) >= OWED_GITHUB_ITEMS_PER_BEAT:
                 break
+        all_rows: List[Any] = []
+        if len(due) < OWED_GITHUB_ITEMS_PER_BEAT:
+            round_keys = {(repo, pr) for (repo, _item), pr in self._owed_round_prs.items()}
+            if self._owed_closed_keys():
+                # #622: an item whose rows GitHub closed is read again, so a reopen is seen.
+                all_rows = store.load()
+                round_keys |= self._owed_reopenable_keys(all_rows, moment)
+            for key in sorted(self._owed_closed_keys() & round_keys):
+                if key in due or key in self._owed_merged_keys() \
+                        or moment - self._owed_item_checked.get(key, 0.0) < OWED_GITHUB_RECHECK_SECONDS:
+                    continue
+                due.append(key)
+                if len(due) >= OWED_GITHUB_ITEMS_PER_BEAT:
+                    break
         if due:
             def read(key: Tuple[str, str]) -> Optional[str]:
                 try:
-                    return self._owed_item_state(*key)
+                    return self._owed_item_status(*key)
                 except Exception:                  # noqa: BLE001 - unknown is not a fact
                     logger.debug("owed: could not read %s %s on GitHub", *key, exc_info=True)
                     return None
@@ -8767,17 +10925,67 @@ class AgentChannel:
             if self.owed_item_reader is None:
                 self._github_client()              # one client, built here, not in six threads
             states = await asyncio.to_thread(read_all)
-            for key in due:
+            for key, state in zip(due, states):
                 self._owed_item_checked[key] = moment
-            self._owed_note_merged(key for key, state in zip(due, states) if state == "merged")
-            stopped = {key for key, state in zip(due, states) if state == "closed"}
+                item_key = f"item:{key[0]}:{key[1]}"
+                if state in ("open", "closed", "merged"):
+                    self._owed_reset_unreachable(item_key)
+                elif state == "404":
+                    if self._owed_bump_unreachable(item_key) >= threshold:
+                        not_found.add(key)
+            newly_merged = [key for key, state in zip(due, states) if state == "merged"]
+            newly_stopped = [key for key, state in zip(due, states) if state == "closed"]
+            reopened = [key for key, state in zip(due, states) if state == "open"]
+            # #622: read closed before and open now -- the item is owed again.
+            back = {key for key in reopened if key in self._owed_closed_keys()}
+            if back:
+                reopened_rows = self._owed_reopen(all_rows or store.load(), back, moment, me)
+            # #622: a merged PR settles the items its body closes (``Closes #N``); a PR
+            # closed without merging, or one that is ``Part of #N``, settles nothing there.
+            closed_by_merge = await asyncio.to_thread(self._owed_merge_closes, newly_merged)
+            self._owed_note_merged(newly_merged)
+            self._owed_note_closed(newly_stopped)
+            self._owed_clear_closed(newly_merged + reopened)
+            self._owed_release_held(reopened)
+            stopped = set(newly_stopped)
+
         merged = self._owed_merged_keys()
+        held = {**self._owed_reverts()["held"], **held_now}
+        released: List[Tuple[str, str]] = []
         closed: List[Any] = []
-        for row, key in (candidates() if due else rows):   # as it is now, after the await
-            if key in merged:
+        for row in disabled:
+            row.state, row.closed_by, row.updated_at = (
+                CLOSED, self._row_project_closed_by(row), moment)
+            closed.append(row)
+        after_rows = candidates() if due else rows
+        parked_ids = {r.id for r in parked}
+        for row, key in after_rows:
+            if key in not_found and row.id not in parked_ids and row.flag != "unreachable":
+                row.flag = "unreachable"
+                row.updated_at = moment
+                parked.append(row)
+                parked_ids.add(row.id)
+                continue
+            item_key = (key[0], "#" + row.item.lstrip("#"))
+            renewed = False
+            if row.kind in MERGE_CLOSES_KINDS and item_key in held:
+                # #622: owed again by a revert of held[item_key]: neither that PR's merge nor
+                # the issue still reading closed settles it -- only another PR that closes it.
+                if closed_by_merge.get(item_key, held[item_key]) == held[item_key]:
+                    continue
+                renewed = True
+                released.append(item_key)
+            if key in merged and not renewed:
                 fact = Fact(kind="merge", item=row.item)
-            elif key in stopped and key[1] == "#" + row.item.lstrip("#"):
+            elif key in stopped and key[1] == "#" + row.item.lstrip("#") and not renewed:
                 fact = Fact(kind="close", item=row.item)
+            elif row.kind in MERGE_CLOSES_KINDS \
+                    and (key[0], "#" + row.item.lstrip("#")) in closed_by_merge:
+                pr = closed_by_merge[(key[0], "#" + row.item.lstrip("#"))]
+                row.state, row.updated_at = "closed", moment
+                row.closed_by = f"merged in {pr} (closes #{row.item.lstrip('#')}) on GitHub"
+                closed.append(row)
+                continue
             else:
                 continue
             reason = closes(row, fact)
@@ -8785,16 +10993,81 @@ class AgentChannel:
                 continue
             row.state, row.closed_by, row.updated_at = "closed", f"{reason} on GitHub", moment
             closed.append(row)
-        if not closed:
+        saves = closed + parked + reopened_rows + reverted_rows
+        if not saves:
+            self._owed_commit_reverts(seen_reverts, held_now, released)
             return []
         try:
-            store.save_all(closed)
+            store.save_all(saves)
         except Exception:                          # noqa: BLE001 - the next beat tries again
-            logger.warning("owed: could not write the rows GitHub closed", exc_info=True)
+            logger.warning("owed: could not write the rows GitHub settled", exc_info=True)
+            # The reverts are not remembered: the next listing acts on them again (#629).
+            listed = self.__dict__.get("_owed_reverts_listed", {})
+            for repo, _label in seen_reverts:
+                listed.pop(repo, None)
+            self.__dict__.pop("_owed_reverts_scanned", None)
             return []
-        done = [f"closed {row.id} ({row.closed_by})" for row in closed]
+        self._owed_commit_reverts(seen_reverts, held_now, released)
+        if parked and (self.is_coordinator(now=moment) if coordinating is None else coordinating):
+            listed = "; ".join(f"{r.subject} ({r.debtor})" for r in parked[:8])
+            more = f" (+{len(parked) - 8} more)" if len(parked) > 8 else ""
+            self._post_general_notice(
+                f"{len(parked)} owed row(s) unreachable (parked): {listed}{more} — "
+                f"`/owed` shows them; `/owed close` or `/project disable <key>` clears them.")
+        done = ([f"closed {row.id} ({row.closed_by})" for row in closed]
+                + [f"flagged {row.id} (unreachable)" for row in parked]
+                + [f"reopened {row.id} (reopened on GitHub)" for row in reopened_rows]
+                + [f"reopened {row.id} (reverted on GitHub)" for row in reverted_rows])
         logger.info("owed: %s", "; ".join(done[:8]))
         return done
+
+    def _owed_merge_closes(self, merged: Sequence[Tuple[str, str]]) -> Dict[Tuple[str, str], str]:
+        """``(repo, "#N") -> "#PR"`` for each item a just-merged PR closes by keyword (#622).
+
+        Only a PR GitHub read as **merged** is asked, and only its closing keywords count, so
+        ``Part of #N`` and a PR closed unmerged settle nothing. A body that cannot be read
+        settles nothing either: the issue's own close still does."""
+        from swarmly.telegram.owed import closing_refs
+        found: Dict[Tuple[str, str], str] = {}
+        for repo, label in merged:
+            try:
+                body = self._owed_pr_body(repo, label)
+            except Exception:                      # noqa: BLE001 - unknown is not a fact
+                logger.debug("owed: could not read %s %s's body", repo, label, exc_info=True)
+                continue
+            for item in closing_refs(body):
+                if item != label:
+                    found.setdefault((repo, item), label)
+        return found
+
+    def _owed_reopen(self, rows: Sequence[Any], keys: Set[Tuple[str, str]], moment: float,
+                     me: str) -> List[Any]:
+        """Open again the rows GitHub closed on an item it now reads open (#622).
+
+        Only rows a GitHub fact closed (``... on GitHub``) come back -- an admin's close, a
+        verdict or a ``PHASE done`` stays closed -- and never a PR's own merge. A reopened row
+        is new (``created_at`` now), so another writer's closed copy does not fold it away."""
+        from swarmly.telegram.owed import OPEN
+        back: List[Any] = []
+        coordinating: Optional[bool] = None
+        for row in rows:
+            if row.is_open or not _OWED_ITEM.fullmatch(row.item or ""):
+                continue
+            closed_by = str(row.closed_by or "")
+            if not closed_by.endswith(" on GitHub") or closed_by.startswith("merged on GitHub"):
+                continue
+            if (self._owed_row_repo(row), "#" + row.item.lstrip("#")) not in keys:
+                continue
+            if str(row.debtor).strip().lower() != me:
+                if coordinating is None:
+                    coordinating = bool(self.is_coordinator(now=moment))
+                if not coordinating:
+                    continue
+            row.state, row.closed_by = OPEN, ""
+            row.created_at = row.updated_at = moment
+            row.wakes, row.woken, row.woken_at, row.stalls, row.escalated = 0, "", 0.0, 0, False
+            back.append(row)
+        return back
 
     # -- waking on news (issue #163, item 4's second half) -------------------------------
 
@@ -8832,39 +11105,67 @@ class AgentChannel:
 
     def _may_adopt_coordinator_row(self, wake: Any, *, now: Optional[float] = None,
                                    coordinator: Optional[bool] = None,
-                                   created_at: Optional[float] = None) -> bool:
+                                   created_at: Optional[float] = None,
+                                   row: Optional[Any] = None) -> bool:
         """Whether the active coordinator may wake a row a peer opened (#548).
 
-        A frozen peer's coordinator work -- ``merge``, ``handoff``, ``progress``, ``self:`` --
-        is the new coordinator's: it cannot wait for the freeze to end. A ``merge`` row also
-        passes when its debtor is no longer the lease holder, which is the demoted-coordinator
-        case; the other kinds need the debtor frozen, because a developer's ``progress`` row is
-        not coordinator work. (The merge gate refuses a merge by the PR's own author --
-        ``SWARMLY_ALIAS`` against the PR's commit authors -- so adoption cannot become a
-        self-merge, #549 review.) *coordinator* saves the lease read when a caller already
-        knows the answer."""
+        Bounded by age (``owed.adopt_max_age_hours``), repo resolution, project enabledness, and
+        GitHub ``open`` status (unknown/404/error never adopts).
+        """
         if not (self.is_coordinator(now=now) if coordinator is None else coordinator):
             return False
         kind = str(wake.row).split(":", 1)[0].strip().lower()
-        if kind not in ("merge", "handoff", "progress", "self"):
-            return False
         debtor = str(wake.debtor or "").strip().lower()
         me = str(self.config.identity.alias or "").strip().lower()
         if not debtor or debtor == me:
             return False                # own rows follow the ordinary rules; a self: is not adopted
+        quarantined = {str(alias).strip().lower() for alias in self._quarantine_view()}
+        if debtor in quarantined:
+            # A quarantined bot cannot act on its rows: every kind moves to the coordinator,
+            # not only merge/handoff/progress/self (#572, design v2 §4.3).
+            return True
+        if kind not in ("merge", "handoff", "progress", "self"):
+            return False
+        row_obj = row
+        if row_obj is None:
+            parts = str(wake.row).split(":")
+            raw_item = parts[1].split("@", 1)[0] if len(parts) > 1 else ""
+            if raw_item == "-":
+                raw_item = ""
+            elif raw_item.isdigit():
+                raw_item = "#" + raw_item
+            row_obj = types.SimpleNamespace(
+                kind=kind, item=raw_item, topic=getattr(wake, "topic", ""),
+                key_extra="", opened_by="", debtor=getattr(wake, "debtor", ""),
+            )
+        moment = time.time() if now is None else float(now)
+        former = str(getattr(self, "_former_coordinator", "") or "").strip().lower()
+        at = float(getattr(self, "_former_at", 0.0) or 0.0)
+        max_age_seconds = self.adopt_max_age_hours() * 3600.0
+        if created_at is not None:
+            if debtor == former and at > 0 and float(created_at) > at:
+                return False
+            ref_at = at if (debtor == former and at > 0) else moment
+            if ref_at - float(created_at) > max_age_seconds:
+                return False
+        if self._row_project_disabled(row_obj, allow_removed=True):
+            return False
+        item_str = str(getattr(row_obj, "item", "") or "").strip()
+        if item_str and _OWED_ITEM.fullmatch(item_str):
+            repo = self._owed_row_repo(row_obj)
+            if not repo:
+                return False
+            label = "#" + item_str.lstrip("#")
+            query_label = self._owed_round_prs.get((repo, label), label)
+            if not self._owed_item_is_open(repo, query_label):
+                return False
         if kind == "self":
             return True
         frozen = {str(alias).strip().lower() for alias in self.frozen_peers()}
-        former = str(getattr(self, "_former_coordinator", "") or "").strip().lower()
         if debtor and debtor == former:
-            at = float(getattr(self, "_former_at", 0.0) or 0.0)
             if created_at is None or not at or float(created_at) <= at:
                 return True
         if debtor in frozen:
-            # Only the coordinator's own work comes with the role. A frozen developer's or
-            # reviewer's hand-off is not adopted: on a pause it stays theirs, and on a quota
-            # freeze it bounces -- waking a coordinator turn about it would be spent for
-            # nothing (#549 review). A merge row is the exception: it is the coordinator's.
             if kind == "merge":
                 return True
             named = str(getattr(self.membership.state, "coordinator", None) or "").strip().lower()
@@ -8877,29 +11178,30 @@ class AgentChannel:
             return False
         return bool(holder) and holder.strip().lower() != debtor
 
-    def owed_wake_tick(self, *, now: Optional[float] = None) -> List[str]:
-        """Start one turn for each row whose fact has changed, and none for the rest (#163).
+    def _escalation_project_hint(self, wakes: Sequence[Any], by_id: Mapping[str, Any]) -> str:
+        """Project key if all escalated rows share one known project, else ``<key>``."""
+        keys: Set[str] = set()
+        configured = self.effective_projects()
+        for wake in wakes:
+            row = by_id.get(wake.row)
+            if row is None:
+                continue
+            repo = self._owed_row_repo(row)
+            if not repo:
+                continue
+            for pkey, settings in configured.items():
+                if str(getattr(settings, "repo", "") or "").strip().lower() == repo:
+                    keys.add(str(pkey))
+        return next(iter(keys)) if len(keys) == 1 else "<key>"
 
-        The decision is :func:`swarmly.telegram.owed_wake.plan`, a pure function over the
-        table. This is the half that knows *where*: a row's discussion is resolved to a chat
-        and thread, a topic with a turn already running is held (a wake queued behind a turn
-        often settles the same debt, #160), and what woke whom is written to the row before
-        the next tick, so a restart cannot wake the same bot about the same observation twice.
-        A wake nobody acts on is nudged once, then escalated to the admin in General, once.
-        A bot starts turns only for the debts **it** owes: the table folds every writer's
-        documents, so a peer's row is here too, and waking it here would spend the news on the
-        wrong bot. An escalation is posted by the coordinator, the swarm's one voice to the
-        admin, and held by everyone else.
-        """
+    def owed_wake_tick(self, *, now: Optional[float] = None) -> List[str]:
+        """Start one turn for each row whose fact has changed, and none for the rest (#163)."""
         from swarmly.telegram.owed_guard import WakeBudget, budget_notice
         from swarmly.telegram.owed_wake import MAX_WAKES_PER_TICK, Wake, mark_woken, plan
         if self.held():
             return ["held: no owed wake while the swarm is on hold"]
         moment = time.time() if now is None else float(now)
         me = str(self.config.identity.alias or "").strip().lower()
-        # Only the coordinator's own wakes are budgeted (#164), and the count belongs to the
-        # round -- both are worked out on the first wake that is ours, not on every tick: the
-        # lease read behind them is a bus fetch, and most ticks wake nobody here.
         counts_budget: Optional[bool] = None
         round_key = ""
         has_bus = bool(self.config.bus.repo or self.config.fallback.gitbus_root)
@@ -8909,31 +11211,43 @@ class AgentChannel:
         except Exception:                          # noqa: BLE001 - a tick must survive
             logger.warning("owed wake: the table could not be read", exc_info=True)
             return []
-        # The roster, not the table: a row whose debtor is CI or the admin is observed here and
-        # woken nowhere -- there is no turn behind those names. An escalation goes to General,
-        # the place the admin is addressed in, not to the discussion the debt lives in.
-        # #548/#549: a row the coordinator has taken over from a frozen or former coordinator
-        # is ours to start, even when it carries no observed value (a hand-off, a progress row,
-        # a merge) and even when the former coordinator had already woken it. The takeover's
-        # first tick adopts them at once; later ticks use the ordinary grace-then-admin ladder.
+        self._settle_stale_in_store(store, rows, moment)
+        rows = [row for row in rows if row.is_open]
+        max_lifetime = self.max_lifetime_wakes()
+        newly_exhausted = []
+        for row in rows:
+            if (row.flag not in PARKED_FLAGS and max_lifetime > 0
+                    and int(getattr(row, "lifetime_wakes", 0) or 0) >= max_lifetime):
+                row.flag = "exhausted"
+                row.updated_at = moment
+                newly_exhausted.append(row)
+        if newly_exhausted:
+            try:
+                store.save_all(newly_exhausted)
+            except Exception:                      # noqa: BLE001 - best effort
+                logger.warning("owed wake: could not save exhausted flags", exc_info=True)
         coordinator: Optional[bool] = None
+        adopted_by_id: Dict[str, bool] = {}
 
         def adopt(row: Any) -> bool:
             nonlocal coordinator
+            cached = adopted_by_id.get(row.id)
+            if cached is not None:
+                return cached
             if coordinator is None:
                 coordinator = bool(self.is_coordinator(now=moment))
-            return self._may_adopt_coordinator_row(
+            allowed = self._may_adopt_coordinator_row(
                 Wake(row=row.id, debtor=row.debtor, topic=row.topic, text=""),
-                now=moment, coordinator=coordinator, created_at=row.created_at)
+                now=moment, coordinator=coordinator, created_at=row.created_at, row=row)
+            adopted_by_id[row.id] = allowed
+            return allowed
 
         pending = set(getattr(self, "_adopt_pending", set()) or ())
         adopt_now = bool(pending)
-        # "*" is the takeover: force every adoptable row this tick. Otherwise the set names the
-        # adopted rows a previous tick planned but could not start -- a busy topic or the cap --
-        # so they keep their turn instead of waiting out the 10-minute grace (#549 review).
         force_ids = None if "*" in pending else pending
         wakes = plan(rows, now=moment, bots=self.owed_bots(), admin_topic="",
-                     adopt=adopt, adopt_now=adopt_now, adopt_ids=force_ids)
+                     adopt=adopt, adopt_now=adopt_now, adopt_ids=force_ids,
+                     max_lifetime_wakes=max_lifetime, repo_of=self._owed_row_repo)
         if not wakes:
             if adopt_now:
                 self._adopt_pending = set()
@@ -8941,27 +11255,31 @@ class AgentChannel:
             return []
         done: List[str] = []
         acted: List[Any] = []
+        turned = 0
         fired: Set[Any] = set()
         deferred: Set[str] = set()             # adopted rows this tick could not start
+        escalated_wakes: List[Any] = []
         by_id = {row.id: row for row in rows}
         me = str(getattr(self.config.identity, "alias", "") or "").strip().lower()
         for wake in wakes:
-            # Every bot's table folds every writer's documents, so a peer's debt is on this
-            # table too. Waking it here would start *my* turn about *their* debt and then write
-            # `woken` on the shared row before the debtor ever saw it -- the news spent on the
-            # wrong bot (#163 review). A bot wakes only what it owes, and the admin hears it
-            # from one voice: the coordinator's.
             if wake.escalated:
                 if not self.is_coordinator(now=moment):
                     done.append(f"{wake.row}: held: the escalation is the coordinator's to post")
                     continue
-            elif (str(wake.debtor or "").strip().lower() != me and
-                  not self._may_adopt_coordinator_row(
-                      wake, now=moment, coordinator=coordinator,
-                      created_at=getattr(by_id.get(wake.row), "created_at", None))):
-                done.append(f"{wake.row}: held: owed by {wake.debtor}, not me")
+                escalated_wakes.append(wake)
                 continue
-            if len(acted) >= MAX_WAKES_PER_TICK:
+            if str(wake.debtor or "").strip().lower() != me:
+                allowed = adopted_by_id.get(wake.row)
+                if allowed is None:
+                    row_obj = by_id.get(wake.row)
+                    allowed = self._may_adopt_coordinator_row(
+                        wake, now=moment, coordinator=coordinator,
+                        created_at=getattr(row_obj, "created_at", None),
+                        row=row_obj)
+                if not allowed:
+                    done.append(f"{wake.row}: held: owed by {wake.debtor}, not me")
+                    continue
+            if turned >= MAX_WAKES_PER_TICK:
                 if wake.adopted:
                     deferred.add(wake.row)
                 done.append(f"{wake.row}: held: the tick's wake budget is spent")
@@ -8973,35 +11291,29 @@ class AgentChannel:
                 done.append(f"{wake.row}: held: no discussion to wake in")
                 continue
             key = (int(target[0]), target[1])
+            foreign_project = self._nonmember_topic(key[0], key[1])
+            if foreign_project:
+                # §6.4: never wake a non-member into the project's topic.
+                done.append(f"{wake.row}: held: not a member of project {foreign_project}")
+                continue
             if key in self._busy_since or key in fired:
-                # A turn is already running here, or one already started in this pass: the
-                # debt stays armed and is looked at again on the next tick.
                 if wake.adopted:
                     deferred.add(wake.row)
                 done.append(f"{wake.row}: held: turn running")
                 continue
             is_self_step = str(wake.row).startswith("self:")
-            # A row taken over from a frozen or former coordinator is coordinator work even
-            # though its debtor is someone else: it counts against the round's budget like the
-            # coordinator's own wakes, or adoption would be the one unbudgeted burst (#549).
             delegated = str(wake.debtor or "").strip().lower() != me and not is_self_step
             if has_bus and (wake.debtor.strip().lower() == me or is_self_step or delegated):
-                # A round budget needs a round, and a round lives on the bus: without one there
-                # is nothing to count against, and no lease worth reading for it.
                 if counts_budget is None:
                     counts_budget = self.is_coordinator()
                     round_key = self.owed_round_key() if counts_budget else ""
             if counts_budget and (wake.debtor.strip().lower() == me or is_self_step
                                   or delegated):
-                # #164: a round's coordinator wakes are budgeted; a developer's or a reviewer's
-                # are the debt's own. Reaching the cap pauses them and tells the admin once.
                 budget = self.owed_budget()
                 if not budget.allow(round_key, now=moment):
                     if wake.adopted:
                         deferred.add(wake.row)
                     done.append(f"{wake.row}: held: the round's wake budget is spent")
-                    # The notice is said once per round per day -- not once per process: a
-                    # boolean left it silent forever after the first day (#191 review).
                     told = (round_key, WakeBudget.day(moment))
                     if getattr(self, "_owed_budget_told", None) != told:
                         self._owed_budget_told = told
@@ -9014,17 +11326,34 @@ class AgentChannel:
             self._run_owed_task(self._owed_wake_note(wake), key[0], key[1],
                                 self.topics.name(key[0], key[1]))
             fired.add(key)
+            turned += 1
             acted.append(wake)
             done.append(f"{wake.row}: woke {wake.debtor}")
+        if escalated_wakes:
+            admin_target = self._place_target("")
+            if admin_target is None:
+                for wake in escalated_wakes:
+                    done.append(f"{wake.row}: held: no discussion to wake in")
+            else:
+                n = len(escalated_wakes)
+                noun = "row needs" if n == 1 else "rows need"
+                summary = "; ".join(w.text for w in escalated_wakes[:5])
+                more = f" (+{n - 5} more)" if n > 5 else ""
+                proj_hint = self._escalation_project_hint(escalated_wakes, by_id)
+                notice = (f"{n} owed {noun} you: {summary}{more} — "
+                          f"`/owed close` here, or `/project disable {proj_hint}`")
+                self._post_notice(notice, int(admin_target[0]), admin_target[1])
+                for wake in escalated_wakes:
+                    acted.append(wake)
+                    done.append(f"{wake.row}: escalated to admin (notice)")
         if acted:
             try:
-                store.save_all(mark_woken(rows, acted, now=moment))
+                store.save_all(mark_woken(rows, acted, now=moment,
+                                          max_lifetime_wakes=max_lifetime))
             except Exception:                      # noqa: BLE001 - the turn is already running
                 logger.warning("owed wake: could not record what woke; it may repeat",
                                exc_info=True)
         if adopt_now:
-            # Only what this tick could not start stays forced; rows it woke are done, and a
-            # row gone from the table drops out on the next tick.
             self._adopt_pending = deferred
             self._save_former_coordinator()
         if done:
@@ -9326,6 +11655,11 @@ class AgentChannel:
                 done.append(f"{stall.row}: held: nowhere to say it")
                 continue
             key = (int(target[0]), target[1])
+            foreign_project = self._nonmember_topic(key[0], key[1])
+            if foreign_project:
+                # §6.4: a non-member is never woken into the project's topic.
+                done.append(f"{stall.row}: held: not a member of project {foreign_project}")
+                continue
             if key in self._busy_since or key in fired:
                 done.append(f"{stall.row}: held: turn running")
                 continue
@@ -9476,8 +11810,8 @@ class AgentChannel:
         wanted = str(item or "").strip().lstrip("#")
         if not wanted:
             return False
-        repos = {str(settings.repo).strip().lower() for settings in self.config.projects.values()
-                 if getattr(settings, "repo", None)}
+        repos = {str(settings.repo).strip().lower() for settings in self.effective_projects().values()
+                 if getattr(settings, "repo", None) and getattr(settings, "enabled", True)}
         for key in store.keys("topic/"):
             if K.topic_of(key) is None:
                 continue
@@ -9571,10 +11905,14 @@ class AgentChannel:
             logger.warning("owed: could not close the hand-off to %s", peer, exc_info=True)
 
     def _default_bus_pull(self, root: Path) -> None:
-        self.bus_transport(root).refresh()
+        transport = self.bus_transport(root)
+        if transport is not None:
+            transport.refresh()
 
     def _default_bus_read(self, root: Path) -> List[Any]:
         transport = self.bus_transport(root)
+        if transport is None:
+            return []
         return read_transport_messages(transport, bus_keys(root, transport))
 
     def _save_gitbus_seen(self, root: Path, seen: dict) -> None:
@@ -9623,6 +11961,8 @@ class AgentChannel:
         adapter-disabled, same skip-when-poll-minutes-zero, same skip-when-prev-poll-still-
         draining, and the return value is still the list of delivered message ids.
         """
+        if self.config.bus.transport == "telegram":
+            return []                       # the Telegram store is the bus; no gitbus to poll
         if self._gitbus_busy:
             logger.info("gitbus: previous poll still draining; skipping this tick")
             return []
@@ -9683,6 +12023,22 @@ class AgentChannel:
             return None
         if state.status == "unreadable":
             return None                                # no answer, no claim (and no noise)
+
+        # #642: the project leases beat beside the swarm lease. A project's designated
+        # coordinator claims or renews it here; the swarm lease keeps General and swarm-wide
+        # duties, and a gitbus-lease swarm has no project lease at all (dashboard v2 §6.3).
+        if self.store_lease_on():
+            try:
+                await asyncio.to_thread(self.check_project_leases, now=moment)
+            except Exception:                      # noqa: BLE001 - the swarm lease still runs
+                self.__dict__["_project_claimed_now"] = set()
+                logger.warning("lease: the project lease beat failed", exc_info=True)
+            try:
+                # §6.3 hand-over: a fresh project claim says so in the project's topic.
+                await self._post_project_handovers(
+                    set(self.__dict__.get("_project_claimed_now") or ()))
+            except Exception:                      # noqa: BLE001 - a beat must not die here
+                logger.warning("lease: the project hand-over post failed", exc_info=True)
 
         async def claim_at(term: int, promoted: bool = False) -> Any:
             async with self._lease_lock():
@@ -9921,6 +12277,8 @@ class AgentChannel:
 
     async def _bus_tick(self) -> None:
         """Periodic durable-bus poll; interval from ``fallback.gitbus_poll_minutes``."""
+        if self.config.bus.transport == "telegram":
+            return                          # no gitbus tick under the Telegram-bus transport
         interval = max(60.0, float(self.config.fallback.gitbus_poll_minutes) * 60.0)
         logger.info("gitbus: polling %s every %d min", self.config.bus.repo,
                     self.config.fallback.gitbus_poll_minutes)
@@ -9979,6 +12337,17 @@ class AgentChannel:
         A message accepted for a turn is kept in the inbox until this returns, so a restart
         that cuts a turn (or a queued message, or a reply not yet posted) runs it again.
         """
+        if event.author_is_bot and self._record_release_card(
+                event, self._alias_for(event)):
+            self.stats.ignored += 1
+            return None
+        self._enforce_self_quarantine()
+        if self._quarantine_ingress(event):
+            self.stats.ignored += 1
+            return None
+        if await self._scan_group_decoy(event):
+            self.stats.ignored += 1
+            return None
         # A message in a topic shows it is there again (a closed topic can be reopened).
         self._dead_topics.discard((event.chat_id, event.thread_id))
         key = (event.chat_id, event.message_id)
@@ -9995,7 +12364,13 @@ class AgentChannel:
         try:
             # #486: a topic's own working copy is made here, off the event loop, before the
             # message is judged (the acceptance check asks its adapter) or queued behind a lock.
-            await self.resolve_topic_folder(event.chat_id, event.thread_id)
+            _cmd = parse_command(event.text or "")
+            if _cmd is None or _cmd[0] not in (
+                "project", "status", "where", "diag", "ping", "approve",
+                "stop", "pause", "resume", "hold", "release", "unquarantine", "topic", "link",
+                "unlink", "phase",
+            ):
+                await self.resolve_topic_folder(event.chat_id, event.thread_id)
             return await self._route_event(event)
         except asyncio.CancelledError:
             keep = self._shutting_down        # a stopping transport: the next start replays it
@@ -10359,9 +12734,11 @@ class AgentChannel:
         control_reply = await self._handle_freeze_status(envelope, event)
         if control_reply is not None:
             self.stats.handled += 1
-            return await self.send(control_reply, reply_to_message_id=event.message_id,
+            sent = await self.send(control_reply, reply_to_message_id=event.message_id,
                                    chat_id=event.chat_id, thread_id=event.thread_id,
                                    allow_when_frozen=True)
+            await self._drain_paused_now()
+            return sent
 
         # §5: a machine ACK addressed to us closes an outstanding request and never reaches the
         # adapter — handled before the routing gate, whose terminal-ack filter would drop it.
@@ -10396,6 +12773,7 @@ class AgentChannel:
             return None
         if pin_reply is not None:
             self.stats.handled += 1
+            self._spawn_approval_refs(event.text or "", event.chat_id, event.thread_id)
             return await self.send(pin_reply, reply_to_message_id=event.message_id,
                                    chat_id=event.chat_id, thread_id=event.thread_id,
                                    allow_when_frozen=True)
@@ -10417,9 +12795,30 @@ class AgentChannel:
             return None
         if registry_reply is not None:
             self.stats.handled += 1
+            self._spawn_approval_refs(event.text or "", event.chat_id, event.thread_id)
             return await self.send(registry_reply, reply_to_message_id=event.message_id,
                                    chat_id=event.chat_id, thread_id=event.thread_id,
                                    allow_when_frozen=True)
+
+        # /approve owner/repo#N <head-sha>: admin approval for protected-path edits.
+        approve_reply = await self._handle_approve(event)
+        if approve_reply == "":
+            return None
+        if approve_reply is not None:
+            self.stats.handled += 1
+            return await self.send(approve_reply, reply_to_message_id=event.message_id,
+                                   chat_id=event.chat_id, thread_id=event.thread_id,
+                                   allow_when_frozen=True, address_peers=False)
+
+        # /project list|add|bind|unbind|disable|enable|remove|import: swarm-managed projects.
+        project_reply = await self._handle_project(event)
+        if project_reply == "":
+            return None
+        if project_reply is not None:
+            self.stats.handled += 1
+            return await self.send(project_reply, reply_to_message_id=event.message_id,
+                                   chat_id=event.chat_id, thread_id=event.thread_id,
+                                   allow_when_frozen=True, address_peers=False)
 
         # /hold before /pause: a message is only ever one command, so the order is not a
         # precedence, just where the hold's own reply is decided.
@@ -10432,19 +12831,30 @@ class AgentChannel:
                                    chat_id=event.chat_id, thread_id=event.thread_id,
                                    allow_when_frozen=True)
 
-        # /pause and /resume hold and release every bot (or one, named) for the admin.
-        pause_reply = self._handle_pause(event)
-        if pause_reply == "":
+        # /unquarantine[@bot] <code>: the admin's card code releases a quarantine (#561).
+        release_reply = await self._handle_unquarantine(event)
+        if release_reply == "":
             return None
-        if pause_reply is not None:
+        if release_reply is not None:
             self.stats.handled += 1
-            sent = await self.send(pause_reply, reply_to_message_id=event.message_id,
+            return await self.send(release_reply, reply_to_message_id=event.message_id,
                                    chat_id=event.chat_id, thread_id=event.thread_id,
                                    allow_when_frozen=True)
-            if self._announce_resumed:              # /resume ended a quota freeze
-                self._announce_resumed = False
-                await self.send(self._resumed_notice("the admin resumed it"),
-                                allow_when_frozen=True, notice=True)
+
+        # /pause and /resume hold and release every bot (or one, named) for the admin.
+        pause_reply = self._handle_pause(event)
+        if pause_reply is not None:
+            sent = None
+            if pause_reply:
+                self.stats.handled += 1
+                sent = await self.send(pause_reply, reply_to_message_id=event.message_id,
+                                       chat_id=event.chat_id, thread_id=event.thread_id,
+                                       allow_when_frozen=True)
+                if self._announce_resumed:          # /resume ended a quota freeze
+                    self._announce_resumed = False
+                    await self.send(self._resumed_notice("the admin resumed it"),
+                                    allow_when_frozen=True, notice=True)
+            await self._drain_paused_now()
             return sent
 
         # A typed control (`ctl:confirm:ab12`) means exactly what the button means. The words
@@ -10484,9 +12894,28 @@ class AgentChannel:
                     await self.send(self._resumed_notice("switched to another model"),
                                     allow_when_frozen=True, notice=True)
                 return sent
-            logger.info("routing decision: respond=False (reason: transport frozen)")
-            await self._tell_frozen(event)
-            self.stats.ignored += 1
+            queued_paused = False
+            restored = False
+            entry = getattr(event, "paused_queue_entry", None)
+            if self._pause_queue_active() and entry is not None:
+                logger.info("paused queue: keeping message %s for the next resume "
+                            "(paused before its turn started)", event.message_id)
+                self._paused_queue.restore(entry)
+                queued_paused = True
+                restored = True
+            elif (self._pause_queue_active() and not event.self_task
+                    and not event.author_is_bot
+                    and parse_command(event.text or "") is None):
+                decision, reason = self.should_respond(event)
+                if decision:
+                    queued_paused = self._queue_while_paused(event)
+            if queued_paused:
+                logger.info("routing decision: respond=False (reason: paused; queued for resume)")
+            else:
+                logger.info("routing decision: respond=False (reason: transport frozen)")
+            await self._tell_frozen(event, queued=queued_paused and not restored)
+            if not queued_paused:
+                self.stats.ignored += 1
             return None
 
         # /stop cancels the running turn and clears the queue; it never waits for the turn.
@@ -10510,7 +12939,7 @@ class AgentChannel:
         # records it; a no-op elsewhere and with routing: legacy).
         if (not event.author_is_bot and event.thread_id is not None and event.text
                 and parse_command(event.text) is None
-                and self.config.is_admin(event.author_id)):
+                and self._is_admin_event(event)):
             self.state_link.note_admin_mentions(event.chat_id, event.thread_id,
                                                 self._peer_handles_named(event.text),
                                                 event.author_id)
@@ -10529,6 +12958,8 @@ class AgentChannel:
             self.stats.ignored += 1
             if event.cooldown_left > 0:
                 await self._cooldown_notice(event)     # a notice, not a turn: still None
+            elif event.nonmember:
+                await self._nonmember_notice(event, event.nonmember)   # §6.4: admin only
             elif event.unlinked:
                 await self._unlinked_notice(event)     # phase 6: named, but not linked here
             else:
@@ -10551,9 +12982,50 @@ class AgentChannel:
                                    chat_id=event.chat_id, thread_id=event.thread_id,
                                    allow_when_frozen=True, address_peers=False)
 
-        # §5, Rule 5: an addressed REQUEST from a peer is acknowledged going in.
-        if self.replies is None:
+        # §5, Rule 5: an addressed REQUEST from a peer is acknowledged going in -- unless
+        # §6.4 keeps this bot out of the topic's project, where it stays silent (no ACK).
+        if self.replies is None and not self._nonmember_project(event):
             await self._ack_inbound_request(envelope, event)
+
+        # §3: a topic bound to a disabled project is not routed to it and never runs a turn.
+        disabled_proj = self.router.disabled_project_for(event.chat_id, event.thread_id)
+        if disabled_proj is not None:
+            # §5.2: a paused project gets one reply ("project X is paused"); an archived one
+            # is hidden from the default view, so a message there is ignored without a word.
+            if project_state(disabled_proj) != "archived":
+                told_key = (int(event.chat_id), event.thread_id, disabled_proj.key)
+                if told_key not in self._disabled_project_told:
+                    self._disabled_project_told.add(told_key)
+                    await self.send(
+                        f"⚠️ project {disabled_proj.key} is paused",
+                        reply_to_message_id=event.message_id,
+                        chat_id=event.chat_id,
+                        thread_id=event.thread_id,
+                        notice=True,
+                    )
+            self.stats.ignored += 1
+            return None
+
+        # §6.2: an auto-paused project is not routed to anyone -- derived from presence, never
+        # stored, so the next beat with enough bots up routes again. Commands above still run.
+        project = self.router.project_for(event.chat_id, event.thread_id)
+        if project is not None:
+            reason = self.project_auto_pause_reason(project.key)
+            if reason:
+                # §6.2 "the admin told": one transport line per topic, like the paused project
+                # just above -- otherwise a human in the topic sees the ACK and then silence.
+                told_key = (int(event.chat_id), event.thread_id, f"auto:{project.key}")
+                if told_key not in self._disabled_project_told:
+                    self._disabled_project_told.add(told_key)
+                    await self.send(
+                        f"⚠️ project {project.key} is auto-paused: {reason}",
+                        reply_to_message_id=event.message_id,
+                        chat_id=event.chat_id,
+                        thread_id=event.thread_id,
+                        notice=True,
+                    )
+                self.stats.ignored += 1
+                return None
 
         # Topic registry, phase 4: with limits.general_turns "never", no model turn runs in
         # General or Swarm pulse (an own brief is moved to a work topic, a person's work gets
@@ -10707,14 +13179,16 @@ class AgentChannel:
             instructions = reply_instructions(self.config, ticket, workdir=workdir)
         text = await self._with_attachments(event)
         recap = self._topic_recap(event)
-        text = recap + text
+        brief = self._project_brief_note(event)
+        handover = self._handover_note(event)
+        text = brief + handover + recap + text
         if not event.author_is_bot and not is_admin_dm:     # peers can't see a DM
             text += self._waiting_note(event.text)
         text += self._frozen_peers_note()
         text += self._hold_note()
         text += self._drift_note(event)
         text += self.state_link.registry_note(event.chat_id, event.thread_id)
-        text += self._swarm_usage_note()
+        text += self._swarm_usage_note(event.text or "")
         text += self._memory_note(event)
         if not event.self_task and asks_for_topic(event.text or ""):
             text += f"\n\n{TOPIC_ASKED_NOTE}"
@@ -10722,7 +13196,7 @@ class AgentChannel:
             # Keep every mention and paragraph, especially in multi-recipient messages.
             text=text, author_alias=author_alias, author_id=event.author_id,
             author_username=author_username, peer_username=peer_username,
-            is_admin=self.config.is_admin(event.author_id), message_id=event.message_id,
+            is_admin=self._is_admin_event(event), message_id=event.message_id,
             raw=event.raw, response_instructions=instructions,
             mentions=dict(self.config.peers),
             maintainer_username=self.config.identity.maintainer_username,
@@ -10739,8 +13213,11 @@ class AgentChannel:
             # #425: the admin's private chat: no peer sees a reply there, so its hand-offs
             # are placed by the transport (see _private_chat_handoffs).
             private_chat=is_admin_dm,
-            role_brief=self._role_brief(),
-            fresh_text=self._fresh_text(event, text[len(recap):]),
+            role_brief=self._role_brief(event.chat_id, event.thread_id),
+            # A replacement session gets the fresh recap + the brief + the message: the
+            # brief rides before the message here too, never only in the resumed-prompt text.
+            fresh_text=self._fresh_text(
+                event, brief + handover + text[len(brief) + len(handover) + len(recap):]),
             reassembled=event.reassembled,
         )
 
@@ -10769,6 +13246,12 @@ class AgentChannel:
             if stopped():
                 return None
             if self._frozen or self._pause_pending:
+                entry = getattr(event, "paused_queue_entry", None)
+                if entry is not None:
+                    logger.info("paused queue: keeping message %s for the next resume "
+                                "(paused before its turn started)", event.message_id)
+                    self._paused_queue.restore(entry)
+                    return None
                 logger.info("dropping a message held before /pause (from @%s)",
                             event.author_username)
                 self.stats.ignored += 1
@@ -10803,6 +13286,8 @@ class AgentChannel:
                 return await self._paused(event)
             incoming = await self._with_git_state(
                 incoming, str(workdir) if workdir is not None else None)
+            incoming = await self._with_dev_env(
+                incoming, str(workdir) if workdir is not None else None)
             return await self._run_turn(event, envelope, incoming, ticket)
         finally:
             if held:
@@ -10827,6 +13312,93 @@ class AgentChannel:
             line = await asyncio.to_thread(sync_checkout, path, git)
         except Exception:                                  # noqa: BLE001 - the turn goes on
             logger.warning("git sync in %s failed", path, exc_info=True)
+            return incoming
+        if not line:
+            return incoming
+        return dataclasses.replace(incoming, text=f"{incoming.text}\n\n{line}")
+
+    def _devenv_manager(self) -> Optional[Any]:
+        """The dev environment manager (devenv.py), made on first use; None when off."""
+        manager = self.__dict__.get("_devenv")
+        if manager is not None:
+            return manager
+        from swarmly.telegram.devenv import (DevenvManager, DevenvSettings, default_python,
+                                             host_runner)
+        settings = getattr(self.config, "devenv", None) or DevenvSettings()
+        # SWARMLY_DEVENV=off turns it off for this process whatever the config says (the test
+        # suite sets it: a test channel must never install into the checkout it runs from).
+        override = os.environ.get("SWARMLY_DEVENV", "").strip()
+        if override:
+            settings = dataclasses.replace(settings, setup=override)
+            if not settings.enabled:
+                return None
+        projects = [(Path(p.cwd).expanduser(), p.setup)
+                    for p in (getattr(self.config, "projects", None) or {}).values()
+                    if getattr(p, "setup", None) and p.cwd]
+        if not settings.enabled and not projects:
+            return None
+
+        def project_setup(folder: str) -> Optional[str]:
+            best: Optional[Tuple[int, str]] = None
+            here = Path(folder)
+            for cwd, setup in projects:
+                try:
+                    root = cwd.resolve()
+                except OSError:
+                    continue
+                if here == root or root in here.parents:
+                    if best is None or len(str(root)) > best[0]:
+                        best = (len(str(root)), str(setup))
+            return best[1] if best else None
+
+        sandbox = getattr(self.adapter, "sandbox", None)
+
+        def agent_env() -> Optional[Dict[str, str]]:
+            # Built per setup, not once: a role change swaps the guard wrappers and token.
+            environment = getattr(self.adapter, "environment", None)
+            return environment() if callable(environment) else None
+
+        can_run: Optional[Callable[[str], bool]] = None
+        if sandbox is not None:
+            from swarmly.telegram.sandbox import SandboxError
+
+            def runner(folder: str, argv: Sequence[str], timeout: float) -> Tuple[int, str]:
+                client = {k: v for k, v in os.environ.items() if k != "GH_TOKEN"}
+                return sandbox.run(folder, argv, timeout=timeout,
+                                   env={**client, **(agent_env() or {})})
+
+            def can_run(folder: str) -> bool:
+                try:
+                    sandbox.map_cwd(folder)
+                except SandboxError:
+                    return False                  # not mounted: nothing the agent can use
+                return True
+            posix = True
+        else:
+            def runner(folder: str, argv: Sequence[str], timeout: float) -> Tuple[int, str]:
+                return host_runner(agent_env())(folder, argv, timeout)
+            posix = os.name != "nt"
+        manager = DevenvManager(settings, runner, posix=posix,
+                                python=default_python(sandbox is not None),
+                                project_setup=project_setup if projects else None,
+                                can_run=can_run)
+        self.__dict__["_devenv"] = manager
+        return manager
+
+    async def _with_dev_env(self, incoming: IncomingMessage,
+                            workdir: Optional[str]) -> IncomingMessage:
+        """Make sure the turn's folder has its dependencies installed (once per folder), and
+        tell the turn where they are (devenv.py). A failure is said, never fatal."""
+        manager = self._devenv_manager()
+        if manager is None:
+            return incoming
+        path = workdir or self.config.adapter.cwd
+        if not path:
+            return incoming
+        try:
+            line = await asyncio.to_thread(manager.ensure, str(path))
+        except Exception:                                  # noqa: BLE001 - the turn goes on
+            logger.warning("dev environment setup in %s failed", path, exc_info=True)
             return incoming
         if not line:
             return incoming
@@ -10971,8 +13543,9 @@ class AgentChannel:
 
     async def _honeytoken_tripped(self, hit: Any, event: ChannelEvent,
                                   turn: Optional[asyncio.Future] = None) -> None:
-        """Stop this bot: drop the reply, end its other turns, freeze until a named /resume,
-        and tell the admin which decoy was read. The token's value is never posted."""
+        """Stop this bot: drop the reply, end its other turns, freeze until the admin
+        releases the event with the release card's code, and tell the admin which decoy was
+        read. The token's value is never posted."""
         alias = self.config.identity.alias
         logger.error("honeytoken %s seen in %s's turn (%s): freezing", hit.describe(), alias,
                      hit.source)
@@ -10983,23 +13556,54 @@ class AgentChannel:
                 other.cancel()
         self._pause_pending = False
         self._set_frozen(True, "honeytoken")
+        trip_event = f"self:{time.time():.0f}"
+        self._self_quarantine_event = trip_event
+        await self._write_quarantine(alias, {
+            "since": time.time(), "reason": "honeytoken", "seen_by": alias,
+            "self": True, "evidence": list(getattr(hit, "ids", ())),
+            "event": trip_event})
         name = self.config.identity.name
         await self.send(
             f"🍯 {alias} stopped: its turn read honeytoken {hit.describe()}, a decoy planted "
             f"where no agent should look (seen in its {hit.source}). The reply was dropped and "
             f"{alias} is frozen. Admin: check what it was doing, start a fresh session for this "
-            f"topic if it should not remember the decoy, then /resume@{name}.",
+            f"topic if it should not remember the decoy, then /unquarantine@{name} <code> "
+            "from the release card.",
             chat_id=event.chat_id, thread_id=event.thread_id, allow_when_frozen=True,
             address_peers=False)
         await self.send(self._frozen_notice(), allow_when_frozen=True, notice=True)
 
-    async def _honeytoken_inbound(self, hit: Any, event: ChannelEvent) -> None:
+    async def _honeytoken_inbound(self, hit: Any, event: ChannelEvent, *,
+                                  announce: bool = True) -> None:
         """A message that carries a decoy is never handed to the agent. The sender read it;
-        this bot did not, so it is not frozen."""
+        this bot did not, so it is not frozen. Record the sender's quarantine (#559).
+
+        *announce* is False for a message the group's scan saw but that was not addressed to
+        this bot: every peer records the evidence, only the addressed one posts (#570)."""
         sender = event.author_username or event.author_id
+        key = (event.chat_id, event.message_id)
+        repeat = key in self._inbound_evidence        # a replay of a message already recorded
         logger.error("honeytoken %s in a message from %s: not handed to the agent",
                      hit.describe(), sender)
         self.honeytokens.burn(hit)
+        if event.author_is_bot:
+            alias = self._alias_for(event)
+            self._inbound_evidence[key] = {
+                "sender_id": event.author_id, "sender": str(alias).lower(),
+                "evidence": list(getattr(hit, "ids", ())), "at": time.time()}
+            self._prune_evidence()
+            self._save_quarantine()
+            raw = event.raw
+            private = getattr(getattr(raw, "chat", None), "type", "") == "private"
+            await self._write_quarantine(alias, {
+                "since": time.time(), "reason": "honeytoken",
+                "seen_by": self.config.identity.alias, "evidence": list(hit.ids),
+                "message_id": event.message_id, "chat_id": event.chat_id,
+                "sender_id": event.author_id, "target_id": event.author_id,
+                "event": f"{event.chat_id}:{event.message_id}",
+            }, local=private)
+        if not (announce and not repeat):
+            return
         await self.send(
             f"🍯 {self.config.identity.alias} refused a message from {sender}: it carries "
             f"honeytoken {hit.describe()}, a decoy no agent should have read. Admin: check "
@@ -11007,19 +13611,909 @@ class AgentChannel:
             chat_id=event.chat_id, thread_id=event.thread_id, allow_when_frozen=True,
             address_peers=False)
 
-    def _resume_self(self, named: bool = True) -> bool:
+    #: A release card is the one message a quarantined bot may still get parsed (#4.4). The
+    #: transport prefixes a bot's post with ``[Alias] ``, and §4.4.1 puts the reason, the
+    #: time and the released aliases after the code: parse only the event and the code.
+    _RELEASE_CARD = re.compile(
+        r"^\s*(?:\[[^\]\n]{1,40}\]\s*)?RELEASE\s+"
+        r"event=(?P<event>[A-Za-z0-9:._-]{1,80})\s+code=(?P<code>\d{6})\b")
+
+    def _writer_of(self, record: Any) -> str:
+        return str((record or {}).get("_writer") or "").strip().lower()
+
+    @staticmethod
+    def _valid_quarantine_id(value: Any) -> bool:
+        """A Telegram id: an int or a string, never a list/dict/bool (#570 blocker)."""
+        return isinstance(value, (int, str)) and not isinstance(value, bool)
+
+    def _remember_verified(self, alias: Any, record: Any) -> bool:
+        """Keep a record that verifies as sticky; True when the sticky map changed."""
+        try:
+            verified = self._quarantine_verified(alias, record)
+        except Exception:                              # noqa: BLE001 - one record, not routing
+            logger.warning("quarantine: ignoring a malformed record for %r", alias)
+            return False
+        if not verified:
+            return False
+        key = str(alias).lower()
+        record = {**dict(record), "_writer": self._writer_of(record)}
+        kept = self._sticky_quarantine.get(key)
+        if kept is not None and self._writer_of(kept) != self._writer_of(record):
+            return False                # only the writer that verified it may update it
+        if record == kept:
+            return False
+        self._sticky_quarantine[key] = record
+        return True
+
+    def _remember_quarantine_history(self, history: Any) -> None:
+        """Make a record sticky from the log, not only when a view happens to see it (#570)."""
+        changed = False
+        for item in history or ():
+            try:
+                alias, value, writer = item
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(value, dict):
+                continue
+            record = {**value, "_writer": str(writer or "")}
+            changed = self._remember_verified(alias, record) or changed
+        if changed:
+            self._save_quarantine()
+
+    #: 1.4 release cards: a 30-second hold before the elected bot posts, and a 10-minute
+    #: code. Both are design v2 §4.4.
+    RELEASE_HOLD_SECONDS = 30.0
+    RELEASE_CODE_TTL = 600.0
+
+    @staticmethod
+    def _code_hash(code: str) -> str:
+        """A code's hash, so the plaintext never lives in the state file (#573 nit)."""
+        return hashlib.sha256(str(code).encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _quarantine_event(record: Any) -> str:
+        """The event a record belongs to, stable across every alias of a host group."""
+        if not isinstance(record, dict):
+            return ""
+        event = str(record.get("event") or "").strip()
+        if event:
+            return event
+        chat, message = record.get("chat_id"), record.get("message_id")
+        if chat is not None and message is not None:
+            return f"{chat}:{message}"
+        since = record.get("since")
+        return f"self:{since}" if since else ""
+
+    def _admin_release_public_key(self) -> str:
+        """The pinned Ed25519 public key that verifies signed quarantine releases (#676)."""
+        return str(getattr(getattr(self.config, "security", None),
+                           "admin_public_key", "") or "").strip()
+
+    def _signed_release_covers(self, event: str, alias: Optional[str] = None) -> bool:
+        """Whether the shared store holds the admin's valid signature releasing *event*."""
+        event = str(event or "").strip()
+        if not event:
+            return False
+        link = getattr(self, "state_link", None)
+        releases = getattr(link, "quarantine_releases", None) or {}
+        record = releases.get(event) if isinstance(releases, Mapping) else None
+        if not isinstance(record, Mapping):
+            return False
+        from swarmly.telegram import admin_release
+        return admin_release.verify_release(record, event, self._admin_release_public_key(),
+                                            alias=alias)
+
+    def _quarantine_released_event(self, record: Any, alias: Optional[str] = None) -> bool:
+        event = self._quarantine_event(record)
+        if not event:
+            return False
+        if event in self._quarantine_released:
+            return True
+        return self._signed_release_covers(event, alias)
+
+    def _signed_release_record(self, event: str, aliases: List[str]) -> Optional[Dict[str, Any]]:
+        """Mint the admin-signed release record when the admin's signing key is configured.
+
+        The private key comes from the environment variable ``security.admin_signing_key_env``
+        (never config.yaml or a chat); without it the local release still works, but no signed
+        record is published for peers."""
+        event = str(event or "").strip()
+        names = [str(alias).strip().lower() for alias in aliases or () if str(alias).strip()]
+        if not event or not names:
+            return None
+        security = getattr(self.config, "security", None)
+        env_name = str(getattr(security, "admin_signing_key_env", "") or "").strip()
+        private_key = os.environ.get(env_name, "").strip() if env_name else ""
+        if not private_key:
+            return None
+        from swarmly.telegram import admin_release
+        return admin_release.sign_release(event, names, private_key, at=self._wall())
+
+    async def _publish_signed_release(self, event: str, aliases: List[str]) -> str:
+        """Store the signed release record so every peer's quarantine fold honors it.
+
+        Returns ``"signed"`` when a valid record was written, ``"unconfigured"`` when no
+        signing-key env is set (the local release path, as before), or ``"failed"`` when a
+        key is configured but signing/publication failed -- the caller then tells the admin
+        this release is local only (#777 review)."""
+        security = getattr(self.config, "security", None)
+        env_name = str(getattr(security, "admin_signing_key_env", "") or "").strip()
+        private_key = os.environ.get(env_name, "").strip() if env_name else ""
+        record = self._signed_release_record(event, aliases)
+        if record is None:
+            if private_key:
+                logger.warning("quarantine: the admin signing key in %s could not sign the "
+                               "release for %s; this release is local only", env_name, event)
+                return "failed"
+            return "unconfigured"
+        if not self._admin_release_public_key():
+            logger.warning("quarantine: security.admin_public_key is not configured, so "
+                           "peers cannot verify the release for %s; this release is local "
+                           "only", event)
+            return "failed"
+        link = getattr(self, "state_link", None)
+        wrote = getattr(link, "write_quarantine_release", None)
+        if not callable(wrote):
+            logger.warning("quarantine: no state store to publish the signed release for "
+                           "%s; this release is local only", event)
+            return "failed"
+        try:
+            ok = await wrote(event, record)
+        except Exception:                              # noqa: BLE001 - release still local
+            logger.warning("quarantine: could not publish the signed release for %s; this "
+                           "release is local only", event, exc_info=True)
+            return "failed"
+        if not ok:
+            logger.warning("quarantine: the signed release for %s was not stored; this "
+                           "release is local only", event)
+            return "failed"
+        return "signed"
+
+    def _event_aliases_raw(self, event: str) -> set:
+        """Every alias held under *event* in the shared/sticky/local state, before release."""
+        aliases = set()
+        link = getattr(self, "state_link", None)
+        sources = [getattr(link, "quarantine", None) or {},
+                   self._sticky_quarantine, self._local_quarantine]
+        for source in sources:
+            if not isinstance(source, Mapping):
+                continue
+            for alias, record in source.items():
+                if self._quarantine_event(record) == event:
+                    aliases.add(str(alias).strip().lower())
+        return aliases
+
+    def _adopt_signed_releases(self) -> None:
+        """Apply shared admin-signed releases to this bot's own quarantine state (#676).
+
+        A signature covers named aliases, not the whole event: only those aliases are cleared;
+        the event is recorded released only when the record covers every alias held for it
+        (#777 review)."""
+        link = getattr(self, "state_link", None)
+        releases = getattr(link, "quarantine_releases", None) or {}
+        if not isinstance(releases, Mapping) or not releases:
+            return
+        from swarmly.telegram import admin_release
+        public_key = self._admin_release_public_key()
+        changed = False
+        for event, record in list(releases.items()):
+            if event in self._quarantine_released:
+                continue
+            signed_aliases = [str(item).strip().lower() for item in (
+                record.get("aliases") if isinstance(record, Mapping)
+                and isinstance(record.get("aliases"), list) else [])]
+            covered = [alias for alias in signed_aliases
+                       if admin_release.verify_release(record, event, public_key,
+                                                       alias=alias)]
+            if not covered:
+                continue
+            event_aliases = self._event_aliases_raw(event)
+            self._remember_own_trip(event)
+            for alias in covered:
+                if alias in self._sticky_quarantine:
+                    self._sticky_quarantine.pop(alias, None)
+                    changed = True
+                if alias in self._local_quarantine:
+                    self._local_quarantine.pop(alias, None)
+                    changed = True
+            if event_aliases and event_aliases <= set(covered):
+                self._quarantine_released[event] = self._wall()
+                changed = True
+            # If only some aliases were signed, the rest stay quarantined and the event is
+            # NOT marked released; _quarantine_view keeps filtering only the signed alias.
+            if covered:
+                self._after_release(event)
+        if changed:
+            self._save_quarantine()
+
+    def _release_order(self) -> List[str]:
+        """Every bot alias, deterministic and identical on every bot: sorted, people out."""
+        me = str(self.config.identity.alias or "").strip().lower()
+        people = {str(alias).strip().lower() for alias in self.config.owner_peers()}
+        people.add(self._desk_alias())
+        names = ({me} | {str(alias).strip().lower()
+                         for alias in (self.config.peers or {})}) - people
+        names.add(me)
+        return sorted(name for name in names if name)
+
+    def _bot_online(self, alias: str) -> bool:
+        if alias == str(self.config.identity.alias or "").strip().lower():
+            return True
+        try:
+            return not self.presence().is_down(alias, self.presence_clock())
+        except Exception:                              # noqa: BLE001 - no table is not "down"
+            return True
+
+    def _elected_releaser(self, event: str, view: Optional[Mapping[str, Any]] = None) -> str:
+        """The bot §4.4 elects: the lowest online clean alias, else the lowest online bot."""
+        records = self._quarantine_view() if view is None else view
+        order = self._release_order()
+        online = [alias for alias in order if self._bot_online(alias)]
+        clean = [alias for alias in online if alias not in records]
+        if clean:
+            return clean[0]
+        if online:
+            return online[0]
+        return order[0] if order else ""
+
+    def _event_records(self, view: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
+        """event id -> one record, for the view's active quarantines."""
+        found: Dict[str, Dict[str, Any]] = {}
+        for alias, record in view.items():
+            event = self._quarantine_event(record)
+            if event and event not in found and not self._quarantine_released_event(record, alias):
+                found[event] = record
+        return found
+
+    def _aliases_of_event(self, event: str) -> List[str]:
+        return sorted(alias for alias, record in self._quarantine_view().items()
+                      if self._quarantine_event(record) == event)
+
+    async def _maybe_post_release_card(self, *, now: Optional[float] = None) -> None:
+        """Post this bot's card for an event it is elected to release, after the hold (#4.4)."""
+        view = self._quarantine_view()
+        me = str(self.config.identity.alias or "").strip().lower()
+        moment = time.time() if now is None else now
+        for event, record in self._event_records(view).items():
+            existing = self._quarantine_cards.get(event)
+            if isinstance(existing, dict):
+                try:
+                    age = moment - float(existing.get("at") or 0.0)
+                except (TypeError, ValueError):
+                    age = self.RELEASE_CODE_TTL + 1
+                if existing.get("used") or age <= self.RELEASE_CODE_TTL:
+                    continue            # a used event is released; a live code is in force
+            if self._elected_releaser(event, view) != me:
+                continue
+            try:
+                since = float(record.get("since") or 0.0)
+            except (TypeError, ValueError):
+                since = 0.0
+            if since and moment - since < self.RELEASE_HOLD_SECONDS:
+                continue
+            code = f"{secrets.randbelow(10 ** 6):06d}"
+            aliases = self._aliases_of_event(event)
+            reason = str(record.get("reason") or "honeytoken")
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(moment))
+            text = (f"RELEASE event={event} code={code} released={','.join(aliases)} "
+                    f"reason={reason} at={stamp}")
+            release_request = approval_mod.release_request(
+                event, aliases, asked_by=me, at=moment)
+            message_id: Optional[int] = None
+            delivered = False
+            bot = getattr(self, "bot", None)
+            chat_id = int(self.config.identity.home_channel_id or 0)
+            if bot is not None and chat_id:
+                try:
+                    sent_msg = await bot.send_message(
+                        chat_id=chat_id, text=text,
+                        reply_markup=self._markup(approval_mod.keyboard(release_request)),
+                        disable_web_page_preview=True)
+                    got = getattr(sent_msg, "message_id", None)
+                    message_id = int(got) if isinstance(got, int) else None
+                    delivered = True
+                except Exception:                  # noqa: BLE001 - fall back to plain card
+                    logger.warning("quarantine: could not send the release card with a "
+                                   "button for %s; falling back to the typed code", event,
+                                   exc_info=True)
+            if not delivered:
+                sent = await self.send(text, allow_when_frozen=True, address_peers=False)
+                if sent is None:
+                    # The code was never delivered: keep no card, so the next tick posts one.
+                    logger.warning("quarantine: the release card for %s was not sent", event)
+                    continue
+                got = getattr(self, "last_sent_message_id", None)
+                message_id = int(got) if isinstance(got, int) else None
+            self._quarantine_cards[event] = {
+                "code_hash": self._code_hash(code), "alias": me, "at": moment,
+                "message_id": message_id}
+            if release_request.bound():
+                card = approval_mod.Card(
+                    request=release_request, chat_id=chat_id, thread_id=None,
+                    message_id=message_id, posted_at=moment)
+                self._approval_cards[release_request.key] = card
+                self._save_approval_cards()
+            self._save_quarantine()
+            logger.warning("quarantine: %s posts the release card for %s", me, event)
+
+    def _record_release_card(self, event: ChannelEvent, alias: str) -> bool:
+        """Keep the first card per event: the earlier post wins, then the election (#4.4)."""
+        match = self._RELEASE_CARD.match(event.text or "")
+        if match is None:
+            return False
+        event_id, code = match.group("event"), match.group("code")
+        sender = str(alias or "").strip().lower()
+        moment = time.time()
+        existing = self._quarantine_cards.get(event_id)
+        earlier = False
+        if isinstance(existing, dict):
+            try:
+                age = moment - float(existing.get("at") or 0.0)
+            except (TypeError, ValueError):
+                age = self.RELEASE_CODE_TTL + 1
+            if existing.get("used"):
+                return True             # released; a later card cannot re-open it
+            if age <= self.RELEASE_CODE_TTL:
+                earlier = self._earlier_card(event, event_id, existing)
+                if not earlier:
+                    logger.info("a valid release card for %s is already in force; ignored",
+                                event_id)
+                    return True
+                # The earlier post wins even when this bot's own view elected it: the two
+                # views can disagree on DM-local records, and the message id is the only
+                # ordering every bot shares (#573 B4).
+        view = self._quarantine_view()
+        record = self._event_records(view).get(event_id)
+        if not record:
+            # A card for an event this bot has not held cannot be checked: ignore it rather
+            # than let it take the first slot for a future event (#573 item 4).
+            logger.warning("release card for %s, which this bot does not hold; ignored",
+                           event_id)
+            return True
+        if not earlier and self._elected_releaser(event_id, view) != sender:
+            logger.warning("release card for %s from %s is not the elected poster; ignored",
+                           event_id, sender or "?")
+            return True
+        try:
+            since = float(record.get("since") or 0.0)
+        except (TypeError, ValueError):
+            since = 0.0
+        if since and moment - since < self.RELEASE_HOLD_SECONDS:
+            logger.warning("release card for %s came before the hold ended; ignored", event_id)
+            return True
+        self._quarantine_cards[event_id] = {"code_hash": self._code_hash(code),
+                                            "alias": sender, "at": moment,
+                                            "message_id": event.message_id}
+        self._save_quarantine()
+        logger.warning("quarantine: keeping %s's release card for %s", sender, event_id)
+        return True
+
+    def _earlier_card(self, event: ChannelEvent, event_id: str,
+                      existing: Mapping[str, Any]) -> bool:
+        """Whether an incoming card was posted before the card this bot already holds.
+
+        §4.4: the *first* card wins, not the first one a bot happened to keep. Only a card
+        this bot posted itself can lose: a peer's card already accepted stays first. Message
+        ids are comparable because every card goes to the same chat.
+        """
+        me = str(self.config.identity.alias or "").strip().lower()
+        if str(existing.get("alias") or "").strip().lower() != me:
+            return False
+        kept, incoming = existing.get("message_id"), event.message_id
+        if not isinstance(kept, int) or not isinstance(incoming, int):
+            return False                # cannot order them: keep the card in force
+        return incoming < kept
+
+    def _remember_own_trip(self, event: str) -> None:
+        """Before a release clears it: was *event* this bot's own decoy trip?
+
+        The state file written before the event was persisted has no ``self_event``; the
+        record still says whose trip it was, so the release must lift the honeytoken stop
+        rather than leave it permanent (#573 B3).
+        """
+        if self._self_quarantine_event:
+            return
+        me = str(self.config.identity.alias or "").strip().lower()
+        record = self._quarantine_view().get(me)
+        if not isinstance(record, dict) or self._quarantine_event(record) != event:
+            return
+        own = bool(record.get("self")) and (
+            self._writer_of(record) == me
+            or str(record.get("seen_by") or "").strip().lower() == me)
+        if own:
+            self._self_quarantine_event = event
+
+    def _finish_release(self, event: str, card: Dict[str, Any],
+                        moment: float) -> List[str]:
+        """Apply an accepted release card (code or button) and return its aliases."""
+        self._remember_own_trip(event)
+        aliases = self._aliases_of_event(event)
+        self._last_release_event = event
+        card["used"] = moment
+        self._quarantine_released[event] = moment
+        for alias in aliases:
+            self._sticky_quarantine.pop(alias, None)
+            self._local_quarantine.pop(alias, None)
+        self._save_quarantine()
+        self._after_release(event)
+        logger.warning("quarantine: released %s for %s", ", ".join(aliases) or "the event",
+                       event)
+        return aliases
+
+    def _release_event(self, event: str, *,
+                       now: Optional[float] = None) -> Optional[List[str]]:
+        """Release *event* from an approval-card press: no code needed, admin press is the auth.
+
+        Still refused unless the event's release card is live, unused and unexpired."""
+        event = str(event or "").strip()
+        moment = time.time() if now is None else now
+        card = self._quarantine_cards.get(event)
+        if not event or not isinstance(card, dict) or card.get("used"):
+            return None
+        try:
+            at = float(card.get("at") or 0.0)
+        except (TypeError, ValueError):
+            return None
+        if moment - at > self.RELEASE_CODE_TTL:
+            return None
+        return self._finish_release(event, card, moment)
+
+    def _release_with_code(self, code: str, *, now: Optional[float] = None,
+                           event: Optional[str] = None) -> Optional[List[str]]:
+        """Clear the event a valid, unused, unexpired code belongs to; None when refused."""
+        moment = time.time() if now is None else now
+        wanted = self._code_hash(code)
+        for held_event, card in list(self._quarantine_cards.items()):
+            if event is not None and held_event != str(event):
+                continue
+            if not isinstance(card, dict) or card.get("used"):
+                continue
+            kept = str(card.get("code_hash") or "")
+            if not kept or not hmac.compare_digest(kept, wanted):
+                continue
+            try:
+                at = float(card.get("at") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if moment - at > self.RELEASE_CODE_TTL:
+                continue
+            return self._finish_release(held_event, card, moment)
+        return None
+
+    def _after_release(self, event: str) -> None:
+        """Lift this bot's freeze for the released event, never another event's stop."""
+        me = str(self.config.identity.alias or "").strip().lower()
+        if me in self._quarantine_view():
+            return                      # still held by another event
+        if self._freeze_ref == "quarantine":
+            self._set_frozen(False, None)
+            logger.info("quarantine: %s is released and unfrozen", me)
+        elif (self._freeze_ref == "honeytoken"
+              and event == getattr(self, "_self_quarantine_event", "")):
+            self._set_frozen(False, None)
+            logger.info("quarantine: %s's own trip is released and unfrozen", me)
+
+    def _enforce_self_quarantine(self) -> None:
+        """A same-host sibling of a tripped bot freezes itself until released (#561)."""
+        me = str(self.config.identity.alias or "").strip().lower()
+        if not me:
+            return
+        self._adopt_signed_releases()
+        record = self._quarantine_view().get(me)
+        # A bot that tripped its own decoy keeps its honeytoken stop; a sibling inheriting
+        # that self record is not its own trip and freezes like any other sibling (#573).
+        own_trip = bool(record) and bool(record.get("self")) and (
+            self._writer_of(record) == me
+            or str(record.get("seen_by") or "").strip().lower() == me)
+        held = bool(record) and not own_trip
+        if held and not self._frozen:
+            logger.warning("quarantine: %s is a same-host sibling of a tripped bot; freezing",
+                           me)
+            self._set_frozen(True, "quarantine")
+        elif not held and self._freeze_ref == "quarantine":
+            self._set_frozen(False, None)
+            logger.info("quarantine: %s is no longer quarantined; unfrozen", me)
+        elif (not record and self._freeze_ref == "honeytoken"
+              and self._self_quarantine_event
+              and (self._self_quarantine_event in self._quarantine_released
+                   or self._signed_release_covers(self._self_quarantine_event, me))):
+            self._set_frozen(False, None)
+            logger.info("quarantine: %s's own trip is released and unfrozen", me)
+
+    def _quarantine_view(self) -> Dict[str, Dict[str, Any]]:
+        """The active quarantine records: verified shared ones, the sticky ones (#570), and
+        this bot's DM-local ones. A malformed record is ignored, never raised: any bot may
+        write a ``quarantine/*`` value (#570 blocker)."""
+        records: Dict[str, Dict[str, Any]] = {}
+        changed = False
+        try:
+            link = getattr(self, "state_link", None)
+            shared = getattr(link, "quarantine", None) or {}
+            for alias, record in shared.items():
+                if self._quarantine_released_event(record, alias):
+                    continue
+                changed = self._remember_verified(alias, record) or changed
+                kept = self._sticky_quarantine.get(str(alias).lower())
+                if kept is not None and not self._quarantine_released_event(kept, alias):
+                    records[str(alias).lower()] = kept
+        except Exception:                              # noqa: BLE001 - never stop routing
+            logger.warning("quarantine: the shared view could not be read", exc_info=True)
+        # A verified record stays until 1.4's release path, even if the store's copy is gone
+        # (a delete) or was replaced by someone else's write (#570 review, item 2).
+        for alias, record in self._sticky_quarantine.items():
+            if not self._quarantine_released_event(record, alias):
+                records.setdefault(alias, record)
+        records.update({alias: record for alias, record
+                        in (getattr(self, "_local_quarantine", None) or {}).items()
+                        if not self._quarantine_released_event(record, alias)})
+        # 1.5: one evidence-bearing record covers every alias on that host, derived here
+        # rather than written again. The desk is never quarantined by a record.
+        desk_alias = self._desk_alias()
+        for alias, record in list(records.items()):
+            for member in self.quarantine_host_group(alias):
+                if member and member != desk_alias:
+                    records.setdefault(member, record)
+        if changed:
+            self._save_quarantine()
+        return records
+
+    def _load_quarantine(self) -> None:
+        """Restore the DM records, the sticky records and the decoy evidence (#570 review)."""
+        saved = load_state(self._quarantine_path, "quarantine records")
+        if not isinstance(saved, dict):
+            return
+        for name, target in (("local", self._local_quarantine),
+                             ("sticky", self._sticky_quarantine)):
+            entries = saved.get(name)
+            if not isinstance(entries, dict):
+                continue
+            for alias, record in entries.items():
+                if isinstance(record, dict):
+                    target[str(alias).lower()] = dict(record)
+        evidence = saved.get("evidence")
+        if isinstance(evidence, list):
+            for entry in evidence:
+                if not isinstance(entry, (list, tuple)) or len(entry) != 3:
+                    continue
+                chat, message, copy = entry
+                if not (self._valid_quarantine_id(chat)
+                        and self._valid_quarantine_id(message)):
+                    continue
+                if isinstance(copy, dict):
+                    self._inbound_evidence[(chat, message)] = dict(copy)
+        for event, card in (saved.get("cards") or {}).items():
+            if isinstance(event, str) and isinstance(card, dict):
+                self._quarantine_cards[event] = dict(card)
+        for event, at in (saved.get("released") or {}).items():
+            if isinstance(event, str):
+                try:
+                    self._quarantine_released[event] = float(at)
+                except (TypeError, ValueError):
+                    continue
+        own = saved.get("self_event")
+        if isinstance(own, str) and own.strip():
+            self._self_quarantine_event = own.strip()
+
+    def _save_quarantine(self) -> None:
+        save_state(self._quarantine_path, {
+            "local": self._local_quarantine,
+            "sticky": self._sticky_quarantine,
+            "evidence": [[chat, message, evidence]
+                         for (chat, message), evidence in self._inbound_evidence.items()],
+            "cards": self._quarantine_cards,
+            "released": self._quarantine_released,
+            # The event of this bot's own decoy trip: without it a restart between the trip
+            # and its release cannot match the code to the stop (#573 B3).
+            "self_event": self._self_quarantine_event,
+        }, "quarantine records")
+        self._write_quarantine_gate()
+
+    def _write_quarantine_gate(self) -> None:
+        """Publish the active quarantine set for the offline merge gate (#560).
+
+        The gate runs inside the wrapped ``gh``, without the channel, so it reads this file
+        the way it reads the approvals file. The aliases are the ones this transport would
+        drop on, so a sticky or DM-local record counts too -- and, since 1.5, every same-host
+        alias the view expands a record to.
+        """
+        try:
+            aliases = sorted(self._quarantine_view())
+        except Exception:                              # noqa: BLE001 - a file, not start-up
+            # At the first start the pulse table may not exist yet; publish what is known.
+            logger.warning("quarantine: could not expand the gate set", exc_info=True)
+            aliases = sorted(set(self._sticky_quarantine) | set(self._local_quarantine))
+        signatures = self._quarantine_signatures(aliases)
+        save_state(self._quarantine_gate_path,
+                   {"quarantined": aliases, "signatures": signatures},
+                   "quarantine set")
+
+    def _quarantine_signatures(self, aliases: Any) -> List[str]:
+        """The names a quarantined bot may sign a comment with (#572).
+
+        The gate matches the signature line, not the alias: ``— Claudebot`` signs for the
+        alias ``claude``. Each alias contributes itself, this bot's display name when it is
+        the bot named, and the configured peer handle(s), matched case-insensitively. The
+        signature is not authenticated -- one GitHub account signs every comment -- so this
+        is exact for honest signatures, not a boundary.
+        """
+        me = str(self.config.identity.alias or "").strip().lower()
+        mine = str(getattr(self.config.identity, "name", "") or "").strip().lower()
+        names: Set[str] = set()
+        for alias in aliases or ():
+            name = str(alias).strip().lower()
+            if not name:
+                continue
+            names.add(name)
+            if name == me:
+                names.add(mine)
+            for peer_alias, handle in (self.config.peers or {}).items():
+                if str(peer_alias).strip().lower() != name:
+                    continue
+                names.add(str(peer_alias).strip().lower())
+                handle = str(handle or "").strip().lstrip("@").lower()
+                if handle:
+                    names.add(handle)
+        return sorted(name for name in names if name)
+
+    #: How many decoy-bearing messages to keep evidence for (the newest win). A verified
+    #: record is already sticky, so pruning old copies cannot lift a quarantine.
+    _EVIDENCE_MAX = 512
+
+    def _prune_evidence(self) -> None:
+        extra = len(self._inbound_evidence) - self._EVIDENCE_MAX
+        if extra <= 0:
+            return
+        oldest = sorted(self._inbound_evidence,
+                        key=lambda key: self._inbound_evidence[key].get("at") or 0)
+        for key in oldest[:extra]:
+            self._inbound_evidence.pop(key, None)
+
+    def _desk_alias(self) -> str:
+        """The desk's peer alias when the config maps ``desk.user_id`` into ``peers``."""
+        desk_id = getattr(getattr(self.config, "desk", None), "user_id", None)
+        if desk_id is None:
+            return ""
+        try:
+            return str(self.config.peer_alias_for(None, desk_id) or "").strip().lower()
+        except Exception:                          # noqa: BLE001 - an unusable id grants nothing
+            return ""
+
+    def desk_alias(self) -> str:
+        """The alias the desk's pulse is tracked under, or ``""`` when no desk is configured.
+
+        The desk is recognised by its Telegram user id (``desk.user_id``), not by anything it
+        writes (§4): its peer alias when ``peers`` maps the id, else ``desk``.
+        """
+        if getattr(getattr(self.config, "desk", None), "user_id", None) is None:
+            return ""
+        return self._desk_alias() or "desk"
+
+    def _is_desk_event(self, event: Any) -> bool:
+        """Whether *event* was posted by the configured desk bot (its id, never its name)."""
+        desk_id = getattr(getattr(self.config, "desk", None), "user_id", None)
+        if desk_id is None:
+            return False
+        return str(getattr(event, "author_id", "")) == str(desk_id)
+
+    def desk_health(self, *, now: Optional[float] = None) -> Dict[str, Any]:
+        """Whether the desk has been heard from within :attr:`DESK_SILENT_SECONDS` (§3.3).
+
+        A worker that has *never* heard the desk gets one silent window after it started
+        before it calls the desk down: at start it has heard from nobody yet, and a worker
+        that took the page the instant it booted would take it from a healthy desk.
+        """
+        moment = self.presence_clock() if now is None else float(now)
+        alias = self.desk_alias()
+        if not alias:
+            return {"configured": False, "up": True, "silent_for": None, "since": None}
+        table = self.presence()
+        peer = table.peers.get(alias)
+        # Floor the stamp at this table's own start: a restored presence file carries the
+        # desk's *previous* run's last_seen, and a worker that restarts long after must not
+        # read that as hours of silence and start a false fallback on its first beat.
+        since = max(peer.last_seen if peer is not None else table.started_at,
+                    table.started_at)
+        silent = max(0.0, moment - since)
+        return {"configured": True, "up": silent < self.DESK_SILENT_SECONDS,
+                "silent_for": silent, "since": since}
+
+    def desk_view(self, *, now: Optional[float] = None) -> Dict[str, Any]:
+        """The page's desk row: health, plus who is serving if this bot is the fallback."""
+        view = self.desk_health(now=now)
+        view["served_by"] = (str(self.config.identity.alias)
+                             if getattr(self, "_web_fallback", False) else "")
+        return view
+
+    def _quarantine_verified(self, alias: str, record: Any) -> bool:
+        """A shared record counts only if its store writer or our own copy backs it."""
+        if not isinstance(record, dict):
+            return False
+        desk_id = getattr(getattr(self.config, "desk", None), "user_id", None)
+        desk_alias = self._desk_alias()
+        target_id = record.get("target_id")
+        sender_id = record.get("sender_id")
+        evidence = record.get("evidence")
+        writer = str(record.get("_writer") or "").strip().lower()
+        if target_id is not None and not self._valid_quarantine_id(target_id):
+            return False                     # a malformed value is not evidence
+        if desk_id is not None and (
+                (target_id is not None and str(target_id) == str(desk_id))
+                or (sender_id is not None and str(sender_id) == str(desk_id))
+                or (desk_alias and str(alias).lower() == desk_alias)):
+            return False                          # the desk is never quarantined
+        if (record.get("self")
+                or str(record.get("seen_by") or "").lower() == str(alias).lower()):
+            # Only the bot the store says wrote the key may self-quarantine: a peer's
+            # value in quarantine/<alias> is not evidence that alias tripped (#570 B1).
+            return bool(writer) and writer == str(alias).lower()
+        if not (self._valid_quarantine_id(record.get("chat_id"))
+                and self._valid_quarantine_id(record.get("message_id"))):
+            return False
+        if not self._valid_quarantine_id(sender_id):
+            return False                     # missing ids match each other, not the message
+        if (not isinstance(evidence, (list, tuple))
+                or not all(isinstance(item, str) for item in evidence)):
+            return False
+        own = self._inbound_evidence.get((record.get("chat_id"), record.get("message_id")))
+        if not own:
+            return False
+        own_sender, own_evidence = own.get("sender_id"), own.get("evidence")
+        if not self._valid_quarantine_id(own_sender):
+            return False
+        if str(own_sender) != str(sender_id):
+            return False
+        if str(own.get("sender") or "").lower() != str(alias).lower():
+            return False                     # the copy must be a message from the key's alias
+        if desk_id is not None and str(own_sender) == str(desk_id):
+            return False
+        if (not isinstance(own_evidence, (list, tuple))
+                or not all(isinstance(item, str) for item in own_evidence)):
+            return False
+        return bool(set(evidence) & set(own_evidence))
+
+    def _is_quarantined(self, alias: Any) -> bool:
+        wanted = str(alias or "").strip().lower()
+        return bool(wanted) and wanted in self._quarantine_view()
+
+    async def _write_quarantine(self, alias: str, record: Dict[str, Any], *,
+                                local: bool = False) -> bool:
+        """Write ``quarantine/<alias>`` (or keep it local for a DM hit)."""
+        alias = str(alias or "").strip().lstrip("@")
+        if not alias or self._is_quarantined(self.config.identity.alias):
+            return False                          # a quarantined bot writes no quarantines
+        desk_id = getattr(getattr(self.config, "desk", None), "user_id", None)
+        desk_alias = self._desk_alias()
+        if desk_id is not None and (
+                (record.get("target_id") is not None
+                 and str(record["target_id"]) == str(desk_id))
+                or (record.get("sender_id") is not None
+                    and str(record["sender_id"]) == str(desk_id))
+                or (desk_alias and alias.lower() == desk_alias)):
+            logger.warning("quarantine: refusing to quarantine the desk")
+            return False
+        if not local:
+            link = getattr(self, "state_link", None)
+            existing = (getattr(link, "quarantine", None) or {}).get(alias.lower())
+            if isinstance(existing, dict) \
+                    and str(existing.get("chat_id")) == str(record.get("chat_id")) \
+                    and str(existing.get("message_id")) == str(record.get("message_id")) \
+                    and self._quarantine_verified(alias, existing):
+                return True                # another peer already reported this message: no op
+            try:
+                if link is not None and await link.write_quarantine(alias, record):
+                    self._write_quarantine_gate()
+                    return True
+            except Exception:                      # noqa: BLE001 - fall back to the local view
+                logger.warning("quarantine: store write failed; keeping it local", exc_info=True)
+        self._local_quarantine[alias.lower()] = {
+            **dict(record), "_writer": str(self.config.identity.alias or "").lower()}
+        self._save_quarantine()
+        return True
+
+    def _parse_release_card(self, event: ChannelEvent) -> bool:
+        """Parse only the event id and code from a quarantined bot's release card (#4.4).
+
+        The card itself is a 1.4 slice; 1.3a only owes the ingress exception: the rest of a
+        quarantined bot's traffic is dropped before routing.
+        """
+        match = self._RELEASE_CARD.match(event.text or "")
+        if match is None:
+            return False
+        logger.warning("quarantine: release card parsed for event %s (code withheld)",
+                       match.group("event"))
+        return True
+
+    def _quarantine_ingress(self, event: ChannelEvent) -> bool:
+        """True when this message from a quarantined bot must be dropped before routing."""
+        if not event.author_is_bot:
+            return False
+        alias = self._alias_for(event)
+        if not self._is_quarantined(alias):
+            return False
+        if self._parse_release_card(event):
+            return True
+        logger.warning("quarantine: dropping a message from %s", alias)
+        return True
+
+    async def _scan_group_decoy(self, event: ChannelEvent) -> bool:
+        """Scan every group message from a bot for a decoy, addressed to this bot or not.
+
+        A peer can corroborate a quarantine only with its own copy of the decoy message, and
+        Telegram delivers every group message to every bot: scanning here is what lets a bot
+        that was never addressed verify the observer's record (#570 review, item 1).
+        """
+        scanner = self.honeytokens
+        if scanner is None or not event.author_is_bot or event.self_task:
+            return False
+        raw = event.raw
+        if getattr(getattr(raw, "chat", None), "type", "") == "private":
+            return False              # a DM hit goes no further than this bot; _respond keeps it
+        scanner.refresh()
+        hit = scanner.find(event.text or "", source="inbound")
+        if hit is None:
+            return False
+        # One decoy is seen by every bot in the group: the bot(s) the message addresses post
+        # the alert. When it addresses nobody, one deterministic bot does (#572).
+        addressed = self.mentions_me(event.text or "") or event.replies_to_bot
+        named = [name for name in self._peer_handles_named(event.text or "")
+                 if name != str(self.config.identity.alias or "").strip().lower()]
+        # A reply to another bot addresses *that* bot, which posts; it must not make every
+        # bot think the message is addressed to it (#572 review A).
+        replied_elsewhere = bool(event.replies_to_peer) and not event.replies_to_bot
+        announce = addressed or (not named and not replied_elsewhere
+                                 and self._decoy_announcer(event))
+        await self._honeytoken_inbound(hit, event, announce=announce)
+        return True
+
+    def _decoy_announcer(self, event: ChannelEvent) -> bool:
+        """Whether this bot posts for an unaddressed decoy (#572).
+
+        The coordinator posts, unless the decoy came from the coordinator itself; with no
+        usable coordinator (down, or quarantined) the first clean alias in canonical order
+        posts. One bot, deterministically, whichever bot computes it.
+        """
+        me = str(self.config.identity.alias or "").strip().lower()
+        sender = str(self._alias_for(event) or "").strip().lower()
+        if not me or sender == me:
+            return False                      # our own post: no alert from this bot
+        coordinator = str(self.current_coordinator() or "").strip().lower()
+        if coordinator and coordinator != sender and not self._is_quarantined(coordinator):
+            return coordinator == me
+        people = {str(alias).strip().lower() for alias in self.config.owner_peers()}
+        people.add(self._desk_alias())
+        candidates = ({me} | {str(alias).strip().lower()
+                              for alias in (self.config.peers or {})}) - people
+        candidates.add(me)                    # this bot is an agent, whatever peers says
+        for alias in sorted(candidates):
+            if not alias or alias == sender or self._is_quarantined(alias):
+                continue
+            return alias == me
+        return False
+
+    def _is_security_stop(self) -> bool:
+        """Whether the freeze in force is a security stop (a honeytoken today)."""
+        return bool(self._frozen and self._freeze_ref in SECURITY_FREEZE_REFS)
+
+    def _resume_self(self, named: bool = True, *, admin_verified: bool = False) -> bool:
         """Lift a pause, a pending one or a quota freeze. Whether there was one to lift.
 
-        A honeytoken freeze is lifted only by a resume that names this bot: a bare /resume
-        for the whole swarm must not wave it through."""
-        if not named and self._frozen and self._freeze_ref == "honeytoken":
-            logger.info("bare /resume: %s stays frozen on a honeytoken until "
-                        "/resume@%s", self.config.identity.alias, self.config.identity.name)
+        A security stop is not lifted here: the admin's /unquarantine@bot <code> from the
+        release card is the only path (1.4). This guard stays as the backstop, so a CONTROL
+        note, a page press, or a transport-built event that happens to carry the admin's id
+        cannot hand the stop back to its host. *admin_verified* is the typed, named
+        handler's flag; a bare /resume for the whole swarm never waves it through."""
+        if self._is_security_stop() and not (named and admin_verified):
+            logger.info("security stop: %s stays frozen on %s until the admin's "
+                        "/unquarantine@%s <code>", self.config.identity.alias,
+                        self._freeze_ref, self.config.identity.name)
             return False
         was = self._frozen or self._pause_pending
         self._pause_pending = False
         self._pause_quiet = False
         self._set_frozen(False, None)
+        if not self._frozen:
+            # Also catches a queue left from a pending pause ([#726]): drain on every resume.
+            self._drain_paused_soon()
         return was
 
     def held(self) -> bool:
@@ -11114,7 +14608,7 @@ class AgentChannel:
         # and /hold@bot only chooses who answers. Holding one bot is what /pause@bot is for.
         mine = bool(target) and target.lstrip("@").lower() == self.config.identity.name.lstrip(
             "@").lower()
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             named = mine or (not target and self.mentions_me(event.text or ""))
             return ("⛔ only the admin can hold or release the swarm"
                     if named and not event.author_is_bot else "")
@@ -11131,6 +14625,54 @@ class AgentChannel:
         logger.info("%s: /%s from the admin", self.config.identity.alias, command)
         speaks = mine if target else (self._answers_for_swarm() or self._direct_chat(event))
         return text if speaks else ""
+
+    _UNQUARANTINE_TEXT = re.compile(
+        r"^\s*(?:\[[^\]\n]{1,40}\]\s*)?/unquarantine(?:@[A-Za-z0-9_]+)?\s+"
+        r"(?P<code>\d{6})\b", re.IGNORECASE)
+
+    async def _handle_unquarantine(self, event: ChannelEvent) -> Optional[str]:
+        """``/unquarantine[@bot] <code>``: the admin's code releases every alias of an event.
+
+        Every peer checks the admin's own account and the code, clears its own view and
+        records the event as released, so a replay of the same code is refused. The bot
+        handling the admin's command also mints the admin-signed shared release record when
+        the signing key is configured (#676). Only the addressed bot (or the coordinator for
+        a bare command) answers.
+        """
+        parsed = parse_command(event.text or "")
+        if not parsed or parsed[0] != "unquarantine":
+            return None
+        _command, target = parsed
+        match = self._UNQUARANTINE_TEXT.match(event.text or "")
+        code = match.group("code") if match else ""
+        mine = str(self.config.identity.name or "").lstrip("@").lower()
+        my_alias = str(self.config.identity.alias or "").strip().lower()
+        if target:
+            named = target.lstrip("@").lower() in (mine, my_alias)
+        else:
+            named = (self.mentions_me(event.text or "") or self._direct_chat(event)
+                     or self._answers_for_swarm())
+        if not self._is_admin_event(event) or event.author_is_bot:
+            return "⛔ only the admin's own account can release a quarantine" if named else ""
+        if not code:
+            return ("⛔ /unquarantine needs the six-digit code from the release card"
+                    if named else "")
+        released = self._release_with_code(code)
+        if released is None:
+            return ("⛔ that code is not valid, has expired, or was already used"
+                    if named else "")
+        released_event = str(getattr(self, "_last_release_event", "") or "")
+        published = "unconfigured"
+        if released_event:
+            published = await self._publish_signed_release(released_event, released)
+            self._last_release_event = ""
+        if not named:
+            return ""
+        reply = (f"▶ released {', '.join(released)}." if released
+                 else "▶ released the quarantine.")
+        if published == "failed":
+            reply += " ⚠ signed release was not published; this release is local only."
+        return reply
 
     def _handle_pause(self, event: ChannelEvent) -> Optional[str]:
         """``/pause`` and ``/resume`` from the admin. ``/pause@bot`` (or ``/pause @bot``)
@@ -11153,16 +14695,22 @@ class AgentChannel:
             named = bool(self._dropped_handles(text)) or self._direct_chat(event)
             if not named and self._mentions_other_peer(text):
                 return ""                      # /pause @Codex is for Codex
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             return "⛔ only the admin can pause or resume the bots" \
                 if named and not event.author_is_bot else ""
         if not named:
             return self._pause_every_bot(command, event)
         alias = self.config.identity.alias
+        if command == "resume" and self._is_security_stop():
+            # 1.1 allowed the typed /resume only until 1.4 replaced it: a security stop now
+            # needs the release code (#573 item 5).
+            return (f"⛔ {alias} is stopped on {self._freeze_ref}: release it with "
+                    f"/unquarantine@{self.config.identity.name.lstrip('@')} <code> from the "
+                    "release card, not /resume.")
         if command == "resume":
             self._announce_resumed = self._freeze_ref == "quota"     # peers route around it
             lifted = "honeytoken" if self._freeze_ref == "honeytoken" else "pause"
-            if not self._resume_self():
+            if not self._resume_self(admin_verified=event.real_ingress):
                 return f"▶ {alias} was not paused."
             # A machine RESUMED line too: peers drop the freeze and route work here again.
             # Its ref says which freeze was lifted, so peers can tell a honeytoken stop is over.
@@ -11199,7 +14747,8 @@ class AgentChannel:
                 held = sorted(set(held) | {self.config.identity.alias})
             if held:
                 text = ("▶ Every bot resumed except " + ", ".join(held) + ": stopped on a "
-                        "honeytoken, each needs its own /resume@<bot>.")
+                        "honeytoken, each needs its /unquarantine@<bot> <code> from its "
+                        "release card.")
             else:
                 text = "▶ Every bot resumed."
         else:
@@ -11490,7 +15039,7 @@ class AgentChannel:
         """
         if self._command_for_me(event) != "stop":
             return None
-        if not self.config.is_admin(event.author_id):
+        if not self._is_admin_event(event):
             if event.author_is_bot:
                 logger.warning("ignored /stop from peer bot @%s", event.author_username)
                 self.stats.ignored += 1
@@ -11555,6 +15104,15 @@ class AgentChannel:
         self.__dict__["_turn_lease_term"] = 0            # never carry a last turn's term
         adapter.acting_coordinator = await self._acting_coordinator()
         adapter.drift_path = str(self.drift.path or "")          # the guard reports here
+        if self.state_link.store is not None and self.state_link.store.ready:
+            self.state_link.sync_approvals(self.state_link.store)
+        ap_path = self._approvals_path()
+        adapter.approvals_path = str(ap_path) if ap_path is not None else ""
+        # #647: the merge gate reads the online members/roles frozen at a PR's first verdict.
+        eligible = self._publish_merge_eligibility()
+        adapter.eligible_path = str(eligible) if eligible is not None else ""
+        adapter.protected_paths = list(self.config.governance.protected_paths)
+        adapter.security_paths = list(self.config.security.review_paths)
         self._remember_work_place(event.chat_id, event.thread_id)  # where peer-back goes
         adapter.lease_term = self._turn_term()
         turn = asyncio.ensure_future(adapter.respond(incoming))
@@ -11756,13 +15314,17 @@ class AgentChannel:
         # Wall-clock start for the ledger (#125): the turn clock is monotonic, the ledger's rows
         # are read against days, so one is anchored here and the other derived from it.
         wall_started = time.time()
+        # §7.2: the billing context is fixed when the turn starts, before the model runs.
+        context = self._turn_context(event)
         try:
             reply = await self._respond(incoming, event)
-            self.record_turn(started=wall_started, ended=time.time(), event=event, reply=reply)
+            self.record_turn(started=wall_started, ended=time.time(), event=event, reply=reply,
+                             context=context)
         except Exception as exc:                          # noqa: BLE001 - a broken adapter must not kill the loop
             # The model may well have run before it raised: a turn that ends in an exception
             # still spent something, so it goes in the ledger as an error row (#125 review).
-            self.record_turn(started=wall_started, ended=time.time(), event=event, reply=None)
+            self.record_turn(started=wall_started, ended=time.time(), event=event, reply=None,
+                             context=context)
             if ticket:
                 self.replies.queue_failed(ticket['id'], "adapter raised before queue confirmation")
             await self._note_adapter_failure(str(exc))
@@ -11822,8 +15384,11 @@ class AgentChannel:
 
         # The model answered, or took the prompt into its running task (queued): the memory
         # outcome and any update ask in this turn's prompt are spent.
-        self.lessons.turn_ran(event.__dict__.get("memory_seq"),
-                              due=bool(event.__dict__.get("memory_due")))
+        self._lessons_for(event).turn_ran(event.__dict__.get("memory_seq"),
+                                          due=bool(event.__dict__.get("memory_due")))
+        self._memory_turn_ran(event)
+        self._project_brief_turn_ran(event)
+        self._handover_turn_ran(event)
 
         if reply.meta.get("queued"):
             if ticket:
@@ -11872,6 +15437,15 @@ class AgentChannel:
         # Issue #86: a coordinator's reply carries its round state as one machine block. It
         # is taken out here -- on the adapter's raw text, before the reply is clamped or
         # split, so the block is never counted against limits.reply_chars and never posted.
+        # A reply made only of machine lines (WAIT, PHASE, LINK, ASSIGN, ROLE, MEMORY) is
+        # taken out below and leaves no body, but the turn did answer: it recorded what it
+        # did. Live, 8 Dec: the coordinator's "WAIT ci #563" turns each drew the silent-end
+        # notice. Only a reply that was silence from the start ends in silence.
+        # A person is still owed a line (#497): this applies to a peer's message only, and
+        # never to a reply that also said NO_REPLY.
+        raw_reply = drop_stray_silence(reply.text or "").strip()
+        acted = event.author_is_bot and bool(raw_reply) and not is_silent_reply(raw_reply) \
+            and NO_REPLY not in (reply.text or "").upper()
         body = self.apply_wake_lines(reply.text or "", event)
         body = self.apply_next_step_lines(body, event)
         # Round 5.5 (#165): a WAIT line is a row, taken out of the reply the same way.
@@ -11895,7 +15469,8 @@ class AgentChannel:
                 logger.info("turn for message %s chose to stay silent", event.message_id)
             self.stats.ignored += 1
             self._ask_for_report(event)
-            await self._silence_fallback(event)
+            if not acted:
+                await self._silence_fallback(event)
             return None
 
         if await self.membership.on_reply(body, event):
@@ -11952,8 +15527,11 @@ class AgentChannel:
             logger.warning("%s is transport-only: a reply there is not posted: %r", barred,
                            shown[:120])
             return None
-        sent = await self.send(f"{shown}{suffix}", reply_to_message_id=reply_to_message_id,
-                               chat_id=event.chat_id, thread_id=event.thread_id, token=True)
+        with _api_kind("reply"):
+            sent = await self.send(f"{shown}{suffix}",
+                                   reply_to_message_id=reply_to_message_id,
+                                   chat_id=event.chat_id, thread_id=event.thread_id,
+                                   token=True)
         self._log_topic(event.chat_id, event.thread_id, self.config.identity.alias, shown,
                         self.last_first_message_id)
         # #425: in the admin's private chat a hand-off is placed by the transport -- in the
@@ -12127,7 +15705,7 @@ class AgentChannel:
         mine = target is not None and target.lstrip("@").lower() == \
             self.config.identity.name.lstrip("@").lower()
         speaks = mine or (target is None and self.is_coordinator())
-        if event.author_is_bot or not self.config.is_admin(event.author_id):
+        if event.author_is_bot or not self._is_admin_event(event):
             return "⛔ only the admin can move items between topics" \
                 if speaks and not event.author_is_bot else ""
         refs = issue_refs(" ".join(command_args(event.text or "")))
@@ -12143,12 +15721,1610 @@ class AgentChannel:
         return (f"📌 {', '.join(refs)} live in this topic now: {what} about them are "
                 "posted here.") if speaks else ""
 
+    def _approvals_path(self) -> Optional[Path]:
+        from swarmly.telegram.governance import approvals_file
+        try:
+            return approvals_file(self.config)
+        except Exception:                                  # noqa: BLE001 - optional
+            return None
+
+    def _publish_merge_eligibility(self) -> Optional[Path]:
+        """Write the project's role-holders for the merge gate (#647).
+
+        These are the **role-holders**, not a live-online list: the guard freezes them on the
+        PR at its first verdict, which is what makes a peer going offline later irrelevant.
+        The snapshot is read before the adapter runs, so a verdict this turn posts sees the
+        roster this turn was given.
+        """
+        path = _state_file(self.config, "merge-eligible")
+        if path is None:
+            return None
+        bots: Dict[str, List[str]] = {}
+        for alias, role in self.control_roles().items():
+            name = str(alias).strip()
+            if not name:
+                continue
+            bots[name] = [part.strip() for part in str(role or "").split(",")
+                          if part.strip()]
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(f".tmp-{os.getpid()}")
+            tmp.write_text(json.dumps({"bots": bots, "at": time.time()},
+                                      indent=1, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            logger.warning("merge eligibility: could not write %s", path, exc_info=True)
+            return None
+        return path
+
+    def _mirror_approvals(self, approvals: Dict[str, Dict[str, Any]]) -> bool:
+        from swarmly.telegram.governance import load_approvals, save_approvals
+        normalized = {str(k).lower(): dict(v) for k, v in approvals.items()}
+        changed = (self._approvals != normalized)
+        self._approvals = normalized
+        path = self._approvals_path()
+        if path is not None:
+            existing = load_approvals(path)
+            if changed or not path.exists() or existing != normalized:
+                save_approvals(path, normalized)
+                return True
+        return changed
+
+    # -- the approval card (#674) ------------------------------------------------------
+    def _approval_cards_path(self) -> Optional[Path]:
+        return _state_file(self.config, "approval-cards")
+
+    def _load_approval_cards(self) -> Dict[str, approval_mod.Card]:
+        """Cards this bot posted before a restart, so a live card is edited, never doubled."""
+        path = self._approval_cards_path()
+        if path is None or not path.is_file():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            logger.warning("approval cards: unreadable %s; starting fresh", path)
+            return {}
+        rows = data.get("cards") if isinstance(data, dict) else None
+        out: Dict[str, approval_mod.Card] = {}
+        for row in rows or ():
+            card = approval_mod.card_from_dict(row)
+            if card is not None:
+                out[card.key] = card
+        return out
+
+    def _save_approval_cards(self) -> None:
+        path = self._approval_cards_path()
+        if path is None:
+            return
+        try:
+            rows = [approval_mod.card_to_dict(card)
+                    for card in list(self._approval_cards.values())[-100:]]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(f".tmp-{os.getpid()}")
+            tmp.write_text(json.dumps({"cards": rows}, indent=1, sort_keys=True),
+                           encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            logger.warning("approval cards: could not save %s", path, exc_info=True)
+
+    def _approval_place(self) -> Tuple[int, Optional[int]]:
+        """Where a card goes: this bot's last work topic, else its control topic or home.
+
+        The guard runs inside the bot's turn, so the bot's own topic is where the admin is
+        already reading that work. Never Swarm pulse: ``_work_place`` leaves it out.
+        """
+        where = self._work_place()
+        if where is not None:
+            return where
+        settings = self.control_settings()
+        home = int(self.config.identity.home_channel_id or 0)
+        if settings is not None:
+            chat = int(getattr(settings, "chat_id", 0) or 0)
+            if chat > 0:
+                return chat, None
+            if chat:
+                return chat, getattr(settings, "topic_id", None)
+        return home, None
+
+    def _approval_place_for(self, key: str) -> Optional[Tuple[int, Optional[int]]]:
+        card = self._approval_cards.get(str(key or "").strip())
+        return (card.chat_id, card.thread_id) if card is not None and card.chat_id else None
+
+    @staticmethod
+    def _markup(rows: List[List[Dict[str, Any]]]) -> Any:
+        """The keyboard as aiogram wants it, or the plain shape where aiogram is absent."""
+        try:
+            from aiogram.types import InlineKeyboardMarkup
+            return InlineKeyboardMarkup(inline_keyboard=rows)
+        except Exception:                          # noqa: BLE001 - no aiogram: plain dict
+            return {"inline_keyboard": rows}
+
+    def _approval_pr(self, repo: str, head: str) -> Dict[str, Any]:
+        """The pull request whose head is *head*, from one GitHub read, or {}.
+
+        The guard refuses a push to main; the commit that needs the approval is the merged
+        PR's head, so one API read gives the card its PR number, title, author and branch.
+        A failure is a card without a link, never a card that cannot be posted.
+        """
+        repo = str(repo or "").strip()
+        head = str(head or "").strip()
+        if not repo or not head:
+            return {}
+        try:
+            done = subprocess.run(
+                ["gh", "api", f"repos/{repo}/commits/{head}/pulls"],
+                capture_output=True, text=True, timeout=20)
+            rows = json.loads(done.stdout or "[]") if done.returncode == 0 else []
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return {}
+        if not isinstance(rows, list):
+            return {}
+        # One commit can belong to several PRs (a cherry-pick, a branch reused). Only the PR
+        # whose own head is this exact commit is *this* request's PR; anything else would put
+        # the wrong number and link on the card (#674 review).
+        bound = head.lower()
+        matching = [row for row in rows if isinstance(row, dict)
+                    and str((row.get("head") or {}).get("sha") or "").lower() == bound]
+        row = matching[0] if matching else None
+        if not isinstance(row, dict):
+            return {}
+        pr_head = row.get("head") if isinstance(row.get("head"), dict) else {}
+        try:
+            return {"number": max(0, int(row.get("number") or 0)),
+                    "title": str(row.get("title") or ""),
+                    "author": str((row.get("user") or {}).get("login") or ""),
+                    "branch": str(pr_head.get("ref") or ""),
+                    "head": str(pr_head.get("sha") or "")}
+        except (TypeError, ValueError, AttributeError):
+            return {}
+
+    def _approval_pr_cached(self, repo: str, head: str, moment: float) -> Dict[str, Any]:
+        """One lookup per commit (an empty answer is retried after ten minutes at most)."""
+        key = f"{str(repo).lower()}@{str(head).lower()}"
+        cached = self._approval_pr_cache.get(key)
+        if cached is not None and (cached[1].get("number")
+                                   or moment - float(cached[0]) < 600.0):
+            return dict(cached[1])
+        found = self._approval_pr(repo, head)
+        self._approval_pr_cache[key] = (float(moment), dict(found))
+        return found
+
+    async def _approval_request_from(self, data: Any, *,
+                                     now: Optional[float] = None) -> Optional[approval_mod.Request]:
+        """The card's request from a drift report, enriched with its pull request."""
+        report = dict(data) if isinstance(data, dict) else {}
+        if not str(report.get("repo") or "").strip():
+            # A remote the wrapper could not read as owner/name (a local path, another host):
+            # a bot with one configured project can still say which repository this is.
+            only = self._configured_repos()
+            if len(only) == 1:
+                report["repo"] = only[0]
+        request = approval_mod.request_from_report(report)
+        if request is None:
+            return None
+        if request.number:
+            return request
+        moment = self._clock() if now is None else float(now)
+        found = await asyncio.to_thread(self._approval_pr_cached,
+                                        request.repo, request.head, moment)
+        if not found:
+            return request
+        return dataclasses.replace(
+            request, number=max(0, int(found.get("number") or 0)),
+            title=str(found.get("title") or request.title),
+            author=str(found.get("author") or request.author),
+            branch=str(found.get("branch") or request.branch))
+
+    @staticmethod
+    def _approval_pr_meta(view: Any) -> Dict[str, Any]:
+        """Normalize a PR view (``PR`` dataclass or ``gh pr list`` row) for a card (#774)."""
+        if view is None:
+            return {}
+        if isinstance(view, Mapping):
+            author = view.get("author")
+            if isinstance(author, Mapping):
+                author = author.get("login") or author.get("name") or ""
+            raw_files = view.get("files")
+            files: Optional[List[str]] = None
+            if isinstance(raw_files, (list, tuple)):
+                files = []
+                for item in raw_files:
+                    path = (item.get("path") or item.get("filename")
+                            if isinstance(item, Mapping) else item)
+                    if path:
+                        files.append(str(path))
+            head = view.get("head") or view.get("headRefOid") or ""
+            state = view.get("state")
+            if not state and view.get("headRefOid"):
+                state = "OPEN"                    # open_prs lists open PRs only
+            return {"head": str(head or ""), "files": files,
+                    "title": str(view.get("title") or ""),
+                    "author": str(author or ""),
+                    "branch": str(view.get("headRefName") or view.get("branch") or ""),
+                    "state": str(state or ""), "url": str(view.get("url") or "")}
+        raw_files = getattr(view, "files", None)
+        files = ([str(f) for f in raw_files if f]
+                 if isinstance(raw_files, (list, tuple, set)) else None)
+        return {"head": str(getattr(view, "head", "") or ""), "files": files,
+                "title": str(getattr(view, "title", "") or ""),
+                "author": str(getattr(view, "author", "") or ""),
+                "branch": str(getattr(view, "head_ref", "") or ""),
+                "state": str(getattr(view, "state", "") or ""),
+                "url": str(getattr(view, "url", "") or "")}
+
+    async def _approval_check_pr(self, repo: str, number: int, *,
+                                 view: Any = None,
+                                 place: Optional[Tuple[int, Optional[int]]] = None,
+                                 asked_by: str = "",
+                                 now: Optional[float] = None,
+                                 client: Any = None) -> Optional[approval_mod.Card]:
+        """Post the approval card for an open protected-path PR without a refused merge (#774).
+
+        The head must be known (from *view* or one GitHub read); a PR whose files do not hit
+        ``governance.protected_paths``, a closed/merged one, and a head already approved yield
+        None. A dismissed card for the same head stays dismissed."""
+        from swarmly.telegram import governance as gov
+        # #777 review: one card per swarm. The lease holder polls and answers mentions;
+        # a reviewer/QA reply that names the PR must not post its own copy.
+        try:
+            if not self.is_coordinator():
+                return None
+        except Exception:                          # noqa: BLE001 - no lease means no card
+            return None
+        repo = str(repo or "").strip()
+        try:
+            number = int(number)
+        except (TypeError, ValueError):
+            return None
+        protected = [str(p) for p in (self.config.governance.protected_paths or ())
+                     if str(p).strip()]
+        if not repo or number <= 0 or not protected:
+            return None
+        moment = self._clock() if now is None else float(now)
+        meta = self._approval_pr_meta(view)
+        if not meta.get("head") or meta.get("files") is None:
+            cache_key = f"{repo.lower()}#{number}"
+            cached = self._approval_view_cache.get(cache_key)
+            if cached is not None and moment - float(cached[0]) < 30.0:
+                fetched = cached[1]
+            else:
+                reader = client if client is not None else self._github_client()
+                fetched = await asyncio.to_thread(reader.pr_view, repo, number)
+                self._approval_view_cache[cache_key] = (moment, fetched)
+            meta = self._approval_pr_meta(fetched)
+        head = str(meta.get("head") or "").strip()
+        if not head or str(meta.get("state") or "").upper() in ("CLOSED", "MERGED"):
+            return None
+        hit = gov.matching_protected_paths(list(meta.get("files") or []), protected)
+        if not hit:
+            return None
+        if gov.has_approval(self._approvals, head, pr_repo=repo, pr_number=number):
+            return None
+        if place is None:
+            link = getattr(self.state_link, "topic_for_refs", None)
+            if callable(link):
+                try:
+                    found = link([f"#{number}"], repo=repo)
+                    if isinstance(found, tuple) and len(found) == 2 \
+                            and self._work_topic((int(found[0]), found[1])):
+                        place = (int(found[0]), found[1])
+                except Exception:              # noqa: BLE001 - a card, not the lookup
+                    place = None
+            if place is None:
+                finder = getattr(self, "topic_for_text", None)
+                if callable(finder):
+                    try:
+                        found = finder(f"{repo}#{number}")
+                        if isinstance(found, tuple) and len(found) == 2:
+                            place = (int(found[0]), found[1])
+                    except Exception:          # noqa: BLE001 - a card, not the lookup
+                        place = None
+        request = approval_mod.Request(
+            repo=repo, head=head, branch=str(meta.get("branch") or ""),
+            files=tuple(hit), number=number, title=str(meta.get("title") or ""),
+            author=str(meta.get("author") or ""), asked_by=asked_by, at=moment)
+        if not request.bound():
+            return None
+        existing = self._approval_cards.get(request.key)
+        if existing is not None and getattr(existing, "dismissed", False):
+            return existing
+        return await self._post_approval_card(request, now=moment, report_at=moment,
+                                              place=place)
+
+    def _spawn_approval_check(self, repo: str, number: int, chat_id: int,
+                              thread_id: Optional[int]) -> None:
+        """Check a named PR for a protected-path approval card in the background (#774)."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def check() -> None:
+            try:
+                await self._approval_check_pr(
+                    repo, number,
+                    place=(int(chat_id), thread_id) if thread_id is not None else None)
+            except Exception:                          # noqa: BLE001 - a send never fails over it
+                logger.warning("approval cards: the check for %s#%s failed",
+                               repo, number, exc_info=True)
+
+        task = loop.create_task(check())
+        self._self_tasks.add(task)
+        self._self_tasks = {t for t in self._self_tasks if not t.done()}
+
+    async def _approvals_tick(self, *, now: Optional[float] = None) -> int:
+        """Turn every protected-push report on the drift ledger into one live card.
+
+        The report is already durable (the guard wrote the inbox); this only reads it, so a
+        beat that misses a card leaves the row for the next one. A card per bound commit, the
+        same commit edits in place, any other commit marks the old card stale (#674).
+        """
+        moment = self.presence_clock() if now is None else float(now)
+        try:
+            self.drift.fold_inbox()
+        except Exception:                          # noqa: BLE001 - the rows are already saved
+            logger.debug("approval cards: the drift inbox did not fold", exc_info=True)
+        posted = 0
+        for row in list(getattr(self.drift, "rows", ())):
+            if getattr(row, "kind", "") not in ("protected_path_unapproved",
+                                                "merge_gate_refused"):
+                continue
+            if getattr(row, "reset", False) or not getattr(row, "data", None):
+                continue
+            if moment - float(getattr(row, "at", 0.0) or 0.0) > 7 * 86400.0:
+                continue                           # too old to still be a live push
+            try:
+                request = await self._approval_request_from(row.data, now=moment)
+                if request is not None and await self._post_approval_card(
+                        request, now=moment, report_at=float(getattr(row, "at", 0.0) or 0.0)):
+                    posted += 1
+            except Exception:                      # noqa: BLE001 - one row, not the beat
+                logger.warning("approval cards: could not post for %r", row.data,
+                               exc_info=True)
+        return posted
+
+    @staticmethod
+    def _same_approval_request(one: approval_mod.Request,
+                               other: approval_mod.Request) -> bool:
+        """Whether two requests are the same PR (or branch), whatever commit they bind."""
+        if str(one.repo).lower() != str(other.repo).lower():
+            return False
+        if one.number and other.number:
+            return int(one.number) == int(other.number)
+        return str(one.branch or "").lower() == str(other.branch or "").lower()
+
+    async def _post_approval_card(self, request: approval_mod.Request, *,
+                                  now: Optional[float] = None,
+                                  report_at: Optional[float] = None,
+                                  place: Optional[Tuple[int, Optional[int]]] = None
+                                  ) -> Optional[approval_mod.Card]:
+        """Post, or update in place, the one card for the commit *request* binds.
+
+        *report_at* is when the report was written (the drift row's own time). It is what tells
+        a fresh push of the same commit from the beat replaying a report that is already on the
+        ledger: only a report newer than the moment the card went stale revives it (#674 review).
+        """
+        if not isinstance(request, approval_mod.Request) or not request.bound():
+            return None
+        moment = self._clock() if now is None else float(now)
+        reported = (float(report_at) if report_at is not None
+                    else float(request.at or moment))
+        cards = self._approval_cards
+        existing = cards.get(request.key)
+        if existing is not None:
+            if getattr(existing, "dismissed", False):
+                dismissed_at = float(existing.extra.get("dismissed_at") or 0.0)
+                if not dismissed_at or reported <= dismissed_at:
+                    return existing          # a replay, not a new push: stay dismissed
+                # A genuinely newer push of the same commit after dismissal gets a fresh
+                # live card again (the same head, so the same card object).
+                existing.dismissed = False
+                existing.extra.pop("dismissed_at", None)
+                existing.extra.pop("confirm_armed", None)
+                await self._refresh_approval_card(existing, request, force=True)
+                self._sync_approval_confirm(existing)
+                self._save_approval_cards()
+                return existing
+            if existing.stale:
+                stale_at = float(existing.extra.get("stale_at") or 0.0)
+                if stale_at and reported <= stale_at:
+                    return existing          # a replay, not a new push: the old card stays stale
+                # The same commit is pushed again after being superseded: the object is the
+                # same, so its card becomes live again instead of a second one being posted.
+                # This is A/B/A: the newer card for the same request must go stale too, or the
+                # admin sees two live cards and a press could overwrite the real head (#677).
+                existing.stale = False
+                existing.extra.pop("moved_to", None)
+                existing.extra.pop("stale_at", None)
+                existing.extra.pop("confirm_armed", None)
+                for other in list(cards.values()):
+                    if other is existing or other.stale or getattr(other, "dismissed", False):
+                        continue
+                    if self._same_approval_request(other.request, request):
+                        await self._stale_card(other, request.head, now=moment)
+                await self._refresh_approval_card(existing, request, force=True)
+                self._save_approval_cards()
+                return existing
+            request = dataclasses.replace(
+                request, at=existing.request.at,
+                asked_by=existing.request.asked_by or request.asked_by)
+            await self._refresh_approval_card(existing, request)
+            return existing
+        for card in list(cards.values()):
+            if card.stale or getattr(card, "dismissed", False) or card.key == request.key:
+                continue
+            if self._same_approval_request(card.request, request):
+                await self._stale_card(card, request.head, now=moment)
+        chat_id, thread_id = place if place is not None else self._approval_place()
+        card = approval_mod.Card(request=request, chat_id=chat_id, thread_id=thread_id,
+                                 posted_at=moment)
+        await self._send_approval_card(card)
+        cards[card.key] = card
+        self._sync_approval_confirm(card)
+        self._save_approval_cards()
+        return card
+
+    @staticmethod
+    def _approval_card_live(card: Any) -> bool:
+        """Whether *card* can still be approved (head unchanged, not approved/dismissed)."""
+        return not (card.stale or getattr(card, "dismissed", False)
+                    or card.extra.get("approved_at"))
+
+    def _sync_approval_confirm(self, card: Any) -> None:
+        """Keep this card's durable second-tap code in the press policy in step with it.
+
+        Only a live card whose first tap armed the confirmation is registered (#760); a
+        typed confirm before the first tap has no pending code to match.
+        """
+        policy = self.control_policy()
+        code = approval_mod.confirm_code(card.key)
+        if self._approval_card_live(card) and card.extra.get("confirm_armed"):
+            policy.remember(code, approval_mod.ACTION, card.key,
+                            actor=str(self.config.identity.admin_user_id or 0))
+        else:
+            policy.drop(code)
+
+    async def _refresh_approval_card(self, card: approval_mod.Card,
+                                     request: approval_mod.Request, *,
+                                     force: bool = False) -> None:
+        """Edit a live card when its request gained a PR or a title; nothing when unchanged."""
+        if request == card.request and not force:
+            return
+        card.request = request
+        text = approval_mod.render(request)
+        approved_at = str(card.extra.get("approved_at") or "")
+        if approved_at:
+            text += f"\n\n✅ Approved by the admin at {approved_at}."
+        elif card.dismissed:
+            text += ("\n\n✖️ Dismissed by the admin; this card no longer accepts approval.")
+        await self._edit_approval_card(
+            card, text, approval_mod.keyboard(request, stale=card.stale,
+                                              approved=bool(approved_at),
+                                              dismissed=card.dismissed))
+        self._sync_approval_confirm(card)
+        self._save_approval_cards()
+
+    async def _send_approval_card(self, card: approval_mod.Card) -> None:
+        """Post the card and its buttons; a delivery failure falls back to the pasted line."""
+        bot = getattr(self, "bot", None)
+        if bot is None or not card.chat_id:
+            await self._send_approval_fallback(card)
+            return
+        kwargs: Dict[str, Any] = {
+            "chat_id": int(card.chat_id), "text": approval_mod.render(card.request),
+            "reply_markup": self._markup(approval_mod.keyboard(card.request)),
+            "disable_web_page_preview": True}
+        if card.thread_id is not None:
+            kwargs["message_thread_id"] = int(card.thread_id)
+        try:
+            sent = await bot.send_message(**kwargs)
+        except Exception:                          # noqa: BLE001 - degrade, never go silent
+            logger.warning("approval cards: the card for %s could not be sent",
+                           card.request.binding, exc_info=True)
+            await self._send_approval_fallback(card)
+            return
+        message_id = getattr(sent, "message_id", None)
+        if message_id is not None:
+            card.message_id = int(message_id)
+
+    async def _send_approval_fallback(self, card: approval_mod.Card) -> None:
+        """#674 criterion 6: no button means the literal `/approve` line, said out loud."""
+        line = approval_mod.fallback_line(card.request)
+        card.extra["fallback"] = True
+        text = (approval_mod.render(card.request)
+                + "\n\n⚠️ The Approve button could not be delivered. To approve without it, "
+                  "paste:\n" + f"`{line}`")
+        try:
+            # Not ``notice``: an ephemeral notice is swept, and a fallback approval line must
+            # outlive the sweep -- it is the admin's only way to approve from the chat.
+            await self.send(text, chat_id=card.chat_id or None, thread_id=card.thread_id)
+        except Exception:                          # noqa: BLE001 - the report is not a turn
+            logger.warning("approval cards: the fallback line for %s did not go out",
+                           card.request.binding, exc_info=True)
+
+    async def _edit_approval_card(self, card: approval_mod.Card, text: str,
+                                  rows: List[List[Dict[str, Any]]]) -> bool:
+        """Edit a posted card in place; says whether Telegram took it."""
+        bot = getattr(self, "bot", None)
+        if bot is None or not card.message_id or not card.chat_id:
+            return False
+        try:
+            await bot.edit_message_text(chat_id=int(card.chat_id),
+                                        message_id=int(card.message_id), text=text,
+                                        reply_markup=self._markup(rows),
+                                        disable_web_page_preview=True)
+        except Exception:                          # noqa: BLE001 - the card still stands
+            logger.warning("approval cards: could not edit %s", card.message_id,
+                           exc_info=True)
+            return False
+        return True
+
+    async def _stale_card(self, card: approval_mod.Card, moved_to: str, *,
+                          now: Optional[float] = None) -> None:
+        """#674 criterion 3: the old card is marked stale and loses its Approve button."""
+        card.stale = True
+        card.extra["stale_at"] = self._clock() if now is None else float(now)
+        card.extra["moved_to"] = str(moved_to or "")
+        card.extra.pop("confirm_armed", None)
+        short = str(moved_to or "")[:7]
+        text = (approval_mod.render(card.request)
+                + f"\n\n⚠️ Superseded: the head moved to `{short}`. This card can no longer "
+                  "approve; press the fresh card above.")
+        await self._edit_approval_card(card, text,
+                                       approval_mod.keyboard(card.request, stale=True))
+        self._sync_approval_confirm(card)
+        self._save_approval_cards()
+
+    async def _revive_approval_card(self, key_pr: str) -> None:
+        """A revoked approval puts a live card's button back, so the same head can be pressed."""
+        from swarmly.telegram import governance as gov
+        changed = False
+        for card in self._approval_cards.values():
+            request = card.request
+            card_key = (gov.pr_key(request.repo, request.number) if request.number
+                        else f"{request.repo.lower()}@{str(request.head).lower()}")
+            if card_key != key_pr:
+                continue
+            if not card.extra.get("approved_at"):
+                continue
+            for field_name in ("approved_at", "approved_by", "approved_head"):
+                card.extra.pop(field_name, None)
+            changed = True
+            if not card.stale and not getattr(card, "dismissed", False):
+                await self._edit_approval_card(
+                    card, approval_mod.render(card.request),
+                    approval_mod.keyboard(card.request))
+            self._sync_approval_confirm(card)
+        if changed:
+            self._save_approval_cards()
+
+    def _approval_refusal(self, key: str) -> str:
+        """Why this card cannot be pressed, or "" -- the one rule both taps share."""
+        card = self._approval_cards.get(str(key or "").strip())
+        if card is None:
+            return ("That approval card is no longer live. Ask the bot that posted it for a "
+                    "fresh card (the head may have moved).")
+        if card.stale:
+            moved = str(card.extra.get("moved_to") or "")[:7]
+            return (f"head moved to `{moved}`; a fresh card follows — press that one."
+                    if moved else
+                    "The head moved; a fresh card follows — press that one.")
+        if getattr(card, "dismissed", False):
+            return (f"That approval card for `{card.request.short}` was dismissed by the "
+                    "admin; a fresh card posts only if the commit is pushed again.")
+        if card.extra.get("approved_at"):
+            return f"That commit is already approved (`{card.request.short}`)."
+        return ""
+
+    def _approval_confirm_text(self, decision: Any) -> str:
+        """The second-tap words name the card, so a press is never approved by mistake."""
+        card = self._approval_cards.get(str(getattr(decision, "target", "") or "").strip())
+        if card is None:
+            return str(getattr(decision, "text", "") or "")
+        return (f"Tap again to approve {approval_mod.summary(card.request)}. "
+                f"Or answer `{press_mod.PREFIX}confirm:{decision.code}`. "
+                "This confirmation stays valid while the head is unchanged.")
+
+    async def _dismiss_card(self, key: str, *, presser: str = "") -> str:
+        """Close a live card without approving it (#758)."""
+        said = self._approval_refusal(key)
+        if said:
+            raise ControlRefused(said)
+        card = self._approval_cards[str(key).strip()]
+        card.dismissed = True
+        card.extra["dismissed_at"] = self._clock()
+        card.extra.pop("confirm_armed", None)
+        text = (approval_mod.render(card.request)
+                + "\n\n✖️ Dismissed by the admin; this card no longer accepts approval.")
+        await self._edit_approval_card(
+            card, text, approval_mod.keyboard(card.request, dismissed=True))
+        self._sync_approval_confirm(card)
+        self._save_approval_cards()
+        logger.info("approval: dismissed %s by %s", card.request.binding,
+                    presser or "unknown")
+        return (f"✖️ Dismissed {approval_mod.summary(card.request)}. "
+                "It can no longer be approved.")
+
+    async def _approve_release_card(self, card: approval_mod.Card, *,
+                                    presser: str = "") -> str:
+        """A quarantine release card's second tap: release, then mint the signed record (#676)."""
+        from swarmly.state.records import now_iso
+        request = card.request
+        event = str(request.event or request.head or "").strip()
+        released = self._release_event(event)
+        if released is None:
+            raise ControlRefused(
+                "That release card is no longer valid, has expired, or was already used.")
+        published = await self._publish_signed_release(event, released)
+        stamp = now_iso()
+        card.extra.update({"approved_at": stamp, "approved_by": presser,
+                           "released_event": event,
+                           "signed_release": published == "signed"})
+        card.extra.pop("confirm_armed", None)
+        note = ""
+        if published == "failed":
+            note = " ⚠ signed release was not published; this release is local only."
+        elif published == "unconfigured":
+            note = " ⚠ no admin signing key configured: this release is local only."
+        text = (approval_mod.render(request)
+                + f"\n\n✅ Released {', '.join(released) or 'the quarantine'} at {stamp}."
+                + note)
+        await self._edit_approval_card(card, text,
+                                       approval_mod.keyboard(request, approved=True))
+        self._sync_approval_confirm(card)
+        self._save_approval_cards()
+        logger.info("quarantine: %s released %s by card press (%s)%s", event,
+                    ", ".join(released) or "the event", presser or "unknown",
+                    " local only" if published != "signed" else "")
+        return (f"✅ Released {', '.join(released) or 'the quarantine'} for event `{event}`."
+                + note)
+
+    async def _approve_card(self, key: str, *, presser: str = "") -> str:
+        """#674 criterion 2: write exactly `/approve`'s entry, for the commit the card binds."""
+        from swarmly.state.records import now_iso
+        from swarmly.telegram import governance as gov
+
+        said = self._approval_refusal(key)
+        if said:
+            raise ControlRefused(said)
+        card = self._approval_cards[str(key).strip()]
+        request = card.request
+        if not request.bound():
+            raise ControlRefused("That card carries nothing to approve; ask for a fresh one.")
+        if request.kind == approval_mod.RELEASE_KIND:
+            return await self._approve_release_card(card, presser=presser)
+        head = str(request.head).strip().lower()
+        try:
+            presser_id = int(presser or 0)
+        except (TypeError, ValueError):
+            presser_id = 0
+        # A PR-bound card writes the same `owner/repo#N` key `/approve` does. A local-only
+        # commit has no PR number: keying it `#0` made two branches overwrite each other and
+        # made the entry invisible to the gate once the commit became PR N, so it is keyed by
+        # the commit and carries no `number` (the head+repo match still lets the gate read it).
+        if request.number:
+            key_pr = gov.pr_key(request.repo, request.number)
+            number_field: Dict[str, Any] = {"number": int(request.number)}
+        else:
+            key_pr = f"{request.repo.lower()}@{head}"
+            number_field = {}
+        entry: Dict[str, Any] = {
+            "repo": request.repo,
+            **number_field,
+            "head": head,
+            "approved_by": presser_id,
+            "approved_at": now_iso(),
+            "recorded_by": self.config.identity.alias,
+        }
+
+        def do_approve(current: Dict[str, Dict[str, Any]]
+                       ) -> Tuple[bool, Dict[str, Dict[str, Any]]]:
+            existing = current.get(key_pr)
+            if isinstance(existing, dict) and str(existing.get("head") or "").lower() == head:
+                return False, current
+            nxt = dict(current)
+            nxt[key_pr] = entry
+            return True, nxt
+
+        ok = await self._write_approval_change(do_approve)
+        if ok is None:
+            raise ControlRefused(
+                f"State store conflict recording approval for {key_pr}; press the card again.")
+        note = (f"APPROVAL {key_pr} head={head} by={presser or 'unknown'} "
+                f"at={entry['approved_at']} method=card")
+        logger.info("approval: %s", note)
+        try:
+            await self._post_control_note(note)
+        except Exception:                          # noqa: BLE001 - the entry is written
+            logger.warning("approval: the audit line did not go out", exc_info=True)
+        card.extra.update({"approved_at": entry["approved_at"],
+                           "approved_by": entry["approved_by"], "approved_head": head})
+        card.extra.pop("confirm_armed", None)
+        text = (approval_mod.render(request)
+                + f"\n\n✅ Approved by the admin at {entry['approved_at']}.")
+        await self._edit_approval_card(card, text,
+                                       approval_mod.keyboard(request, approved=True))
+        self._sync_approval_confirm(card)
+        self._save_approval_cards()
+        return f"✅ Approved {approval_mod.summary(request)}. The merge gate can read it now."
+
+    @staticmethod
+    def _age_seconds(seconds: float) -> str:
+        seconds = max(0.0, float(seconds or 0.0))
+        if seconds < 90:
+            return f"{int(seconds)}s"
+        if seconds < 5400:
+            return f"{int(seconds // 60)}m"
+        if seconds < 2 * 86400:
+            return f"{int(seconds // 3600)}h"
+        return f"{int(seconds // 86400)}d"
+
+    def _iso_age(self, when: Any) -> str:
+        """How long ago an ISO stamp was, or "" when it cannot be read."""
+        import datetime
+        try:
+            moment = datetime.datetime.fromisoformat(
+                str(when).replace("Z", "+00:00")).timestamp()
+        except (TypeError, ValueError):
+            return ""
+        return self._age_seconds(time.time() - moment)
+
+    def _approval_waiting_lines(self, now: float) -> List[str]:
+        """Every card still awaiting a press, with its short head and age (#674 criterion 7)."""
+        lines: List[str] = []
+        waiting = [card for card in self._approval_cards.values()
+                   if not card.extra.get("approved_at")]
+        for card in sorted(waiting, key=lambda item: item.posted_at):
+            request = card.request
+            where = (f"{request.repo}#{request.number}" if request.number
+                     else f"{request.repo} `{request.branch or '?'}`")
+            state = ("dismissed" if getattr(card, "dismissed", False)
+                     else "stale" if card.stale else "live")
+            moved = ""
+            if card.stale and card.extra.get("moved_to"):
+                moved = f", head moved to {str(card.extra['moved_to'])[:7]}"
+            lines.append(f"- {where} head {request.short} ({state} card, "
+                         f"{self._age_seconds(now - card.posted_at)} old{moved})")
+        return lines
+
+    async def _handle_approve(self, event: ChannelEvent) -> Optional[str]:
+        """``/approve owner/repo#N <head-sha>``, ``/approve list``, ``/approve revoke owner/repo#N``.
+
+        Admin-only for mutations; any bot that sees the admin's command records it in
+        ``governance/approvals`` and mirrors it to ``<state.dir>/approvals.json``.
+        """
+        if not self._commands_enabled():
+            return None
+        parsed = parse_command(event.text or "")
+        if not parsed or parsed[0] != "approve":
+            return None
+        _command, target = parsed
+        me = self.config.identity.name.lstrip("@").lower()
+        mine = bool(target) and target.lstrip("@").lower() == me
+        if target and not mine:
+            return ""
+        if event.author_is_bot:
+            return ""
+        if not self.config.is_member(event.author_id, event.author_username, False) \
+                and getattr(self.config.limits, "strangers", "ignore") == "ignore":
+            return ""
+        speaks = mine if target else (
+            self._answers_for_swarm()
+            or self._direct_chat(event)
+            or (not self.config.peers and not self._peer_handles_named(event.text or ""))
+        )
+        args = command_args(event.text or "")
+        from swarmly.state import keys as K
+        from swarmly.state.records import now_iso
+        from swarmly.telegram import governance as gov
+
+        store = getattr(self.state_link, "store", None)
+        if args and args[0].lower() == "list":
+            if not speaks:
+                return ""
+            if store is not None and store.ready:
+                raw = store.read(K.GOVERNANCE_APPROVALS)
+                if isinstance(raw, dict):
+                    approvals = gov.normalize_approvals(raw)
+                    self._mirror_approvals(approvals)
+                else:
+                    approvals = dict(self._approvals)
+            else:
+                path = self._approvals_path()
+                approvals = gov.load_approvals(path) if path is not None and path.exists() \
+                    else dict(self._approvals)
+            waiting = self._approval_waiting_lines(self._clock())
+            if not approvals and not waiting:
+                return "No admin approvals recorded."
+            lines = ([f"Admin approvals ({len(approvals)}):"] if approvals
+                     else ["No admin approvals recorded."])
+            for key in sorted(approvals):
+                entry = approvals[key]
+                sha = str(entry.get("head") or "")[:7]
+                when = str(entry.get("approved_at") or "")
+                age = self._iso_age(when)
+                suffix = (f" ({when}, {age} ago)" if when and age
+                          else (f" ({when})" if when else ""))
+                lines.append(f"- {key} head {sha}{suffix}")
+            if waiting:
+                lines.append(f"Cards waiting ({len(waiting)}):")
+                lines.extend(waiting)
+            return "\n".join(lines)
+
+        if not self._is_admin_event(event):
+            return "⛔ only the admin can approve or revoke protected changes" if speaks else ""
+        if not args:
+            return ("Usage: /approve owner/repo#N <head-sha> | /approve list | "
+                    "/approve revoke owner/repo#N") if speaks else ""
+
+        action = args[0].lower()
+        if action == "release":
+            if len(args) not in (2, 3):
+                return "Usage: /approve release <event> [code]" if speaks else ""
+            event_id = args[1]
+            code = args[2] if len(args) == 3 else ""
+            if code and not re.fullmatch(r"\d{6}", code):
+                return ("⛔ that code is not valid, has expired, or was already used"
+                        if speaks else "")
+            released = (self._release_with_code(code, event=event_id) if code
+                        else self._release_event(event_id))
+            if released is None:
+                if code:
+                    return ("⛔ that code is not valid for that event, has expired, or was "
+                            "already used") if speaks else ""
+                return ("⛔ that release card is not live, has expired, or was already used"
+                        if speaks else "")
+            published = await self._publish_signed_release(event_id, released)
+            self._last_release_event = ""
+            if not speaks:
+                return ""
+            reply = (f"▶ released {', '.join(released)}." if released
+                     else "▶ released the quarantine.")
+            if published == "failed":
+                reply += " ⚠ signed release was not published; this release is local only."
+            return reply
+        if action == "revoke":
+            if len(args) != 2:
+                return "Usage: /approve revoke owner/repo#N" if speaks else ""
+            pr_ref = gov.parse_pr_ref(args[1])
+            if pr_ref is None:
+                return "Usage: /approve revoke owner/repo#N" if speaks else ""
+            repo, num = pr_ref
+            key = gov.pr_key(repo, num)
+
+            def do_revoke(current: Dict[str, Dict[str, Any]]) -> Tuple[bool, Dict[str, Dict[str, Any]]]:
+                if key not in current:
+                    return False, current
+                nxt = dict(current)
+                nxt.pop(key, None)
+                return True, nxt
+
+            existed = await self._write_approval_change(do_revoke)
+            if existed:
+                # The card that recorded this approval must not keep saying "approved": the
+                # admin revoked it, so its button is live again (a stale card stays stale --
+                # its head still moved and still needs a fresh card).
+                await self._revive_approval_card(key)
+            if not speaks:
+                return ""
+            if existed is None:
+                return f"State store conflict revoking approval for {repo}#{num}; try again."
+            return (f"Revoked approval for {repo}#{num}." if existed
+                    else f"No approval was recorded for {repo}#{num}.")
+
+        if len(args) != 2:
+            return ("Usage: /approve owner/repo#N <head-sha> | /approve list | "
+                    "/approve revoke owner/repo#N") if speaks else ""
+        pr_ref = gov.parse_pr_ref(args[0])
+        if pr_ref is None:
+            return ("Usage: /approve owner/repo#N <head-sha> | /approve list | "
+                    "/approve revoke owner/repo#N") if speaks else ""
+        sha = args[1].strip().lower()
+        if not gov.is_valid_sha(sha):
+            return "Invalid head SHA: pass 7 to 40 hex characters." if speaks else ""
+        repo, num = pr_ref
+        key = gov.pr_key(repo, num)
+        entry: Dict[str, Any] = {
+            "repo": repo,
+            "number": num,
+            "head": sha,
+            "approved_by": int(event.author_id) if event.author_id is not None else 0,
+            "approved_at": now_iso(),
+            "recorded_by": self.config.identity.alias,
+        }
+
+        def do_approve(current: Dict[str, Dict[str, Any]]) -> Tuple[bool, Dict[str, Dict[str, Any]]]:
+            existing = current.get(key)
+            if isinstance(existing, dict) and str(existing.get("head") or "").lower() == sha:
+                return False, current
+            nxt = dict(current)
+            nxt[key] = entry
+            return True, nxt
+
+        ok = await self._write_approval_change(do_approve)
+        if ok is not None and self._approval_wakes_me(event, speaks=speaks):
+            # #691: the approval was recorded and answered here, and this path used to return
+            # before routing -- so the coordinator was never woken and the approved PR waited
+            # until the admin asked why. Recorded, it starts the coordinator's merge turn.
+            # A CAS conflict (``ok is None``) schedules nothing: the admin is told to retry.
+            self._wake_for_approval(event, repo, num, sha)
+        if not speaks:
+            return ""
+        if ok is None:
+            return f"State store conflict recording approval for {repo}#{num}; try again."
+        reply = f"Approved {repo}#{num} head {sha[:7]}."
+        project = self._project_for_topic(event)
+        if project is not None and not self._approval_wake_target(event):
+            # #693 review: the approval is recorded but no merge turn can start -- say so
+            # instead of leaving the admin to wonder why nothing ran.
+            reply += (f" Nobody coordinates project {project.key} right now, so no merge "
+                      "turn was started.")
+        return reply
+
+    def _project_for_topic(self, event: ChannelEvent) -> Optional[Any]:
+        if event.thread_id is None:
+            return None
+        return self.router.project_for(event.chat_id, event.thread_id)
+
+    def _approval_wake_target(self, event: ChannelEvent) -> str:
+        """The alias that should take the merge turn for an approval in this topic (#691).
+
+        The project lease holder for a project's topic, else the swarm lease holder, else the
+        coordinator the admin named. For a project topic with no live lease the project's own
+        coordinator member takes it: the swarm holder must not dispatch a project topic
+        (5.3c), and a non-member woken there would only have its turn dropped (review #692).
+        """
+        project = self._project_for_topic(event)
+        try:
+            target = str(self.routing_coordinator(event.chat_id, event.thread_id) or "").strip()
+        except Exception:                          # noqa: BLE001 - unknown is not this bot
+            logger.warning("approve: could not read the topic's coordinator", exc_info=True)
+            target = ""
+        if target:
+            return target
+        if project is not None:
+            try:
+                return str(self.project_coordinator(project) or "").strip()
+            except Exception:                      # noqa: BLE001 - no project, no target
+                return ""
+        # No current_coordinator() lookup: for a non-project topic routing_coordinator already
+        # returns the swarm holder (or "" with no live holder, when current_coordinator() is
+        # None too), and whoever it returns would be the speaker anyway (review #692).
+        try:
+            return str(self.named_coordinator() or "").strip()
+        except Exception:                          # noqa: BLE001 - no name, no target
+            return ""
+
+    def _approval_wakes_me(self, event: ChannelEvent, *, speaks: bool) -> bool:
+        """Whether this bot is the one that should take the turn after an admin approval (#691).
+
+        With no coordinator mapping at all, only the bot the admin's command addressed acts on
+        it; in a project topic nobody does, because a wake that is not the project's
+        coordinator is dropped and never merges.
+        """
+        if self._direct_chat(event):
+            # A private chat has no topic to wake a coordinator turn in (the wake would run
+            # no turn there); the approval is still recorded and answered as before.
+            return False
+        project = self._project_for_topic(event)
+        target = self._approval_wake_target(event)
+        if not target:
+            return bool(speaks) and project is None
+        me = str(self.config.identity.alias or "").strip().lstrip("@").lower()
+        return target.lstrip("@").lower() == me
+
+    def _wake_for_approval(self, event: ChannelEvent, repo: str, number: int, sha: str) -> None:
+        """Start the coordinator's turn for a recorded admin approval (#691).
+
+        Through :meth:`run_transport_turn` -- the path a chat message takes -- so the turn
+        carries the topic recap, the turn lock, the role brief and the reply's WAIT lines. The
+        coordinator still runs the merge gate itself: a missing verdict or red CI fails the
+        merge cleanly instead of landing on the approval alone.
+        """
+        head = sha if len(sha) >= 40 else (
+            f"{sha} (a short form: resolve the full head with `gh pr view` before the gate)")
+        text = (f"Admin approval recorded for {repo}#{number} at {head}. "
+                "Run the merge gate on this head and merge the PR if review, QA and CI pass; "
+                "if a gate is still missing, say what is missing and wait.")
+        task = asyncio.create_task(self.run_transport_turn(text, event.chat_id, event.thread_id))
+        self._self_tasks.add(task)
+        self._self_tasks = {t for t in self._self_tasks if not t.done()}
+
+    async def _write_approval_change(
+        self,
+        mutator: Callable[[Dict[str, Dict[str, Any]]], Tuple[bool, Dict[str, Dict[str, Any]]]],
+    ) -> Optional[bool]:
+        """Apply *mutator* to ``governance/approvals`` in the store and mirror to disk.
+
+        Returns ``True`` if a change applied, ``False`` if nothing needed changing, or
+        ``None`` if all CAS attempts conflicted without applying.
+        """
+        from swarmly.state import keys as K
+        from swarmly.telegram import governance as gov
+
+        store = self.state_link.store
+        if store is not None and store.ready:
+            changed_any = False
+            for _ in range(3):
+                await store.refresh()
+                raw = store.read(K.GOVERNANCE_APPROVALS)
+                current = gov.normalize_approvals(raw) if isinstance(raw, dict) \
+                    else dict(self._approvals)
+                changed, updated = mutator(current)
+                changed_any = changed_any or changed
+                if not changed:
+                    self._mirror_approvals(updated)
+                    return True if changed_any else False
+                result = await store.write(K.GOVERNANCE_APPROVALS, {"approvals": updated})
+                if result.applied:
+                    self._mirror_approvals(updated)
+                    return True
+            # CAS raced 3 times; refresh store state without writing unpersisted changes locally.
+            await store.refresh()
+            return None
+
+        path = self._approvals_path()
+        current = gov.load_approvals(path) if path is not None and path.exists() \
+            else dict(self._approvals)
+        changed, updated = mutator(current)
+        self._mirror_approvals(updated)
+        return changed
+
+    async def _handle_project(self, event: ChannelEvent) -> Optional[str]:
+        """``/project <action>``: admin-only, any topic, dispatched through ``PROJECT_ACTIONS``.
+
+        Auth, parsing and the store-readiness gate are shared here; the action itself is the
+        table's handler. The record is written to the shared state store and the router is
+        rebuilt immediately. W7 (#625): the usage line is generated from the table, so a slice
+        adds one entry plus its handler instead of editing this block.
+        """
+        if not self._commands_enabled():
+            return None
+        parsed = parse_command(event.text or "")
+        if not parsed or parsed[0] != "project":
+            return None
+        _command, target = parsed
+        me = self.config.identity.name.lstrip("@").lower()
+        mine = bool(target) and target.lstrip("@").lower() == me
+        if target and not mine:
+            return ""
+        if event.author_is_bot:
+            return ""
+        if not self.config.is_member(event.author_id, event.author_username, False) \
+                and getattr(self.config.limits, "strangers", "ignore") == "ignore":
+            return ""
+        speaks = mine if target else (
+            self._answers_for_swarm()
+            or self._direct_chat(event)
+            or (not self.config.peers and not self._peer_handles_named(event.text or ""))
+        )
+        if not speaks:
+            return ""
+        if not self._is_admin_event(event):
+            return "⛔ only the admin can manage projects"
+        args = command_args(event.text or "")
+        if args and args[0].lower() in ("assign", "unassign", "order"):
+            # An ``@bot`` there is the command's argument, not a peer the message addresses:
+            # keep it (the same rule as ``/owed close @X``). Other actions read as before.
+            args = command_args(event.text or "", keep_handles=True)
+        usage = project_usage()
+        if not args:
+            return usage
+        action = args[0].lower()
+        entry = PROJECT_ACTIONS.get(action)
+        # An unknown action keeps the old order of refusals: the store gate first, then the
+        # table's help. Only ``list`` reads without the store.
+        needs_store = entry.needs_store if entry is not None else True
+        store = None
+        if needs_store:
+            if not self.state_link.enabled:
+                return ("State store is off (state.backend is not telegram); "
+                        "/project changes require the state store.")
+            store = self.state_link.store
+            if store is None or not store.ready:
+                return "State store is not ready yet; try again in a moment."
+        if entry is None:
+            return usage
+        call = _ProjectCall(
+            event=event,
+            args=args,
+            store=store,
+            home=self.config.identity.home_channel_id,
+        )
+        return await getattr(self, entry.handler)(call)
+
+    async def _project_cas_write(self, store: Any, pkey: str,
+                                 build_next: Any) -> Tuple[bool, str]:
+        """Write ``project/<pkey>`` with the shared refresh/build/retry loop.
+
+        ``build_next`` reads the record it saw after a refresh and returns
+        ``(write?, payload, reply)``; a refusal returns its message without writing.
+        """
+        from swarmly.state import keys as K
+
+        store_key = K.project(pkey)
+        for _ in range(3):
+            await store.refresh()
+            self._rebuild_router()
+            current = store.read(store_key)
+            ok, payload, msg = build_next(current)
+            if not ok:
+                return False, msg
+            res = await store.write(store_key, payload)
+            if res.applied:
+                self._rebuild_router()
+                return True, msg
+        await store.refresh()
+        self._rebuild_router()
+        return False, f"State store conflict for project '{pkey}'; try again."
+
+    def _project_duplicate(self, pkey: str, repo: str) -> str:
+        """Why ``pkey``/``repo`` cannot be added now, or "".
+
+        Read from the merge, so config-only projects count too. Called once before the
+        GitHub probe (a cheap refusal) and again inside the CAS after ``store.refresh()``
+        -- the authoritative check, because a peer may have written while we probed.
+        """
+        existing = self.effective_projects()
+        same_key = next((key for key in existing if key.lower() == pkey.lower()), None)
+        if same_key is not None:
+            return f"Project '{same_key}' already exists; pass a different key."
+        for other_key, other in existing.items():
+            if str(getattr(other, "repo", "") or "").strip().lower() == repo.lower():
+                return f"Repository {repo} is already project '{other_key}'."
+        return ""
+
+    def _project_topic_entry(self, event: ChannelEvent, home: Any) -> Union[int, str]:
+        """The store's topic entry for the event's topic (``<thread>`` or ``<chat>/<thread>``)."""
+        assert event.thread_id is not None
+        if home is None or int(event.chat_id) == int(home):
+            return int(event.thread_id)
+        return f"{int(event.chat_id)}/{int(event.thread_id)}"
+
+    def _project_topic_matches(self, event: ChannelEvent, home: Any, topics_raw: Any) -> bool:
+        """Whether the stored ``topics`` already names the event's topic."""
+        target_pair = (
+            None if (home is None or int(event.chat_id) == int(home)) else int(event.chat_id),
+            int(event.thread_id) if event.thread_id is not None else -1,
+        )
+        for cid, tid in parse_store_topics(topics_raw):
+            norm_cid = (
+                None if (cid is None or (home is not None and int(cid) == int(home)))
+                else int(cid)
+            )
+            if (norm_cid, int(tid)) == target_pair:
+                return True
+        return False
+
+    async def _project_list(self, call: _ProjectCall) -> str:
+        """``/project list``: the merged view, no store write."""
+        event, args, store, home = call.event, call.args, call.store, call.home
+        if len(args) != 1:
+            return "Usage: /project list"
+        projects = self.effective_projects()
+        if not projects:
+            return "No projects configured."
+        lines = [f"Projects ({len(projects)}):"]
+        for pkey in sorted(projects):
+            proj = projects[pkey]
+            state = "enabled" if getattr(proj, "enabled", True) else "disabled"
+            topic_strs = [
+                str(tid) if (cid is None or cid == self.config.identity.home_channel_id)
+                else f"{cid}/{tid}"
+                for cid, tid in proj.topics
+            ]
+            topics_text = ",".join(topic_strs) if topic_strs else "none"
+            cwd_text = proj.cwd or "(none)"
+            lines.append(
+                f"- {pkey}: repo={proj.repo} {state} topics=[{topics_text}] cwd={cwd_text}"
+            )
+        return "\n".join(lines)
+
+    async def _project_add(self, call: _ProjectCall) -> str:
+        """``/project add``: parse the repo, probe it, then write the record."""
+        event, args, store, home = call.event, call.args, call.store, call.home
+        from swarmly.state.records import now_iso
+        tokens = list(args[1:])
+        if not tokens or len(tokens) > 3:
+            return "Usage: /project add <github-url|owner/repo> [key] [here]"
+        repo = repo_owner_name(tokens[0])
+        explicit_key = ""
+        rest = tokens[1:]
+        if repo is None:
+            if len(tokens) < 2:
+                return (f"Invalid repo {tokens[0]!r}: expected a GitHub URL or "
+                        f"'owner/name'.")
+            # The earlier ``<key> <owner/repo> [here]`` form stays readable.
+            explicit_key, rest = tokens[0], tokens[1:]
+            repo = repo_owner_name(rest[0])
+            if repo is None:
+                return (f"Invalid repo {rest[0]!r}: expected a GitHub URL or "
+                        f"'owner/name'.")
+            rest = rest[1:]
+            if not _PROJECT_KEY_RE.fullmatch(explicit_key):
+                return (f"Invalid project key {explicit_key!r}: use letters, digits, "
+                        f"'.', '-' or '_'.")
+        bind_here = bool(rest) and rest[-1].lower() == "here"
+        if bind_here:
+            rest = rest[:-1]
+        if len(rest) > 1:
+            return "Usage: /project add <github-url|owner/repo> [key] [here]"
+        if rest:
+            explicit_key = rest[0].strip()
+        pkey = explicit_key or project_key_for(repo)
+        if not _PROJECT_KEY_RE.fullmatch(pkey):
+            return (f"Invalid project key {pkey!r}: use letters, digits, '.', '-' "
+                    f"or '_'.")
+        if bind_here and event.thread_id is None:
+            return ("Usage: /project add <github-url|owner/repo> [key] [here] "
+                    "('here' must be run inside a topic).")
+        duplicate = self._project_duplicate(pkey, repo)
+        if duplicate:
+            return duplicate
+        if getattr(self.config, "github", None) and self.config.github.login:
+            # §5.4: the account that will poll and clone the repo must be able to read it.
+            # A 15 s gh call; off the loop so a slow GitHub does not hold the transport.
+            problem = await asyncio.to_thread(
+                repo_readable, repo,
+                token_env=self.config.github.token_env,
+                login=self.config.github.login)
+            if problem:
+                return problem
+        topics_list = [self._project_topic_entry(event, home)] if bind_here else []
+
+        def build_add(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            if current is not None:
+                return False, None, (
+                    f"Project '{pkey}' already exists (repo {current.get('repo')}); "
+                    "use /project bind, enable, or remove."
+                )
+            # Re-check inside the CAS, after ``_project_cas_write``'s refresh: the pre-probe
+            # check can be stale by now, and the store's per-key CAS cannot notice a
+            # same-repo record another add wrote under a different key.
+            duplicate = self._project_duplicate(pkey, repo)
+            if duplicate:
+                return False, None, duplicate
+            if bind_here:
+                other = self.router.project_for(
+                    event.chat_id, event.thread_id, include_disabled=True
+                )
+                if other is not None and other.key != pkey:
+                    return False, None, (
+                        f"Topic {event.thread_id} is already bound to project '{other.key}'."
+                    )
+            payload = {
+                "repo": repo,
+                "topics": topics_list,
+                # §5.1 record v2: state is the word, enabled rides along for one release.
+                "state": "active",
+                "enabled": True,
+                "members": {},
+                "worktrees": False,
+                "reply_chars": None,
+                "updated_by": self.config.identity.alias,
+                "updated_at": now_iso(),
+            }
+            suffix = f", bound topic {event.thread_id}" if bind_here else ""
+            return True, payload, f"Project '{pkey}' added (repo={repo}, state=active{suffix})."
+
+        async with self._project_add_lock:
+            _ok, reply = await self._project_cas_write(store, pkey, build_add)
+        return reply
+
+    async def _project_bind(self, call: _ProjectCall) -> str:
+        """``/project bind|unbind``: move one topic binding on the record."""
+        event, args, store, home = call.event, call.args, call.store, call.home
+        action = args[0].lower()
+        from swarmly.state.records import now_iso
+        if len(args) != 2:
+            return f"Usage: /project {action} <key>"
+        if event.thread_id is None:
+            return f"Run /project {action} <key> inside a topic."
+        pkey = args[1].strip()
+        if not _PROJECT_KEY_RE.fullmatch(pkey):
+            return f"Unknown project '{pkey}'."
+
+        def build_bind(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            if action == "bind":
+                other = self.router.project_for(
+                    event.chat_id, event.thread_id, include_disabled=True
+                )
+                if other is not None and other.key != pkey:
+                    return False, None, (
+                        f"Topic {event.thread_id} is already bound to project '{other.key}'."
+                    )
+            base = current
+            if base is None:
+                local = self.config.projects.get(pkey)
+                if local is None:
+                    return False, None, f"Unknown project '{pkey}'."
+                base = project_to_record(
+                    local, updated_by=self.config.identity.alias,
+                    updated_at=now_iso(), home_chat_id=home,
+                )
+            else:
+                base = dict(base)
+            parsed_topics = parse_store_topics(base.get("topics"))
+            entry_pair = (
+                None if (home is None or int(event.chat_id) == int(home))
+                else int(event.chat_id),
+                int(event.thread_id),
+            )
+            already = self._project_topic_matches(event, home, base.get("topics"))
+            if action == "bind":
+                if already and current is not None:
+                    return False, None, f"Topic {event.thread_id} is already bound to project '{pkey}'."
+                if not already:
+                    parsed_topics.append(entry_pair)
+                msg = f"Bound topic {event.thread_id} to project '{pkey}'."
+            else:
+                if not already:
+                    return False, None, f"Topic {event.thread_id} was not bound to project '{pkey}'."
+                parsed_topics = [
+                    (cid, tid) for cid, tid in parsed_topics
+                    if not (
+                        (None if (cid is None or (home is not None and int(cid) == int(home)))
+                         else int(cid)) == entry_pair[0]
+                        and int(tid) == entry_pair[1]
+                    )
+                ]
+                msg = f"Unbound topic {event.thread_id} from project '{pkey}'."
+            base["topics"] = format_store_topics(parsed_topics, home)
+            base["updated_by"] = self.config.identity.alias
+            base["updated_at"] = now_iso()
+            return True, base, msg
+
+        _ok, reply = await self._project_cas_write(store, pkey, build_bind)
+        return reply
+
+    async def _project_toggle(self, call: _ProjectCall) -> str:
+        """``/project enable|disable``: the active/paused aliases of 4.1."""
+        event, args, store, home = call.event, call.args, call.store, call.home
+        action = args[0].lower()
+        from swarmly.state.records import now_iso
+        if len(args) != 2:
+            return f"Usage: /project {action} <key>"
+        pkey = args[1].strip()
+        if not _PROJECT_KEY_RE.fullmatch(pkey):
+            return f"Unknown project '{pkey}'."
+        want_enabled = (action == "enable")
+
+        def build_toggle(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            base = current
+            if base is None:
+                local = self.config.projects.get(pkey)
+                if local is None:
+                    return False, None, f"Unknown project '{pkey}'."
+                base = project_to_record(
+                    local, updated_by=self.config.identity.alias,
+                    updated_at=now_iso(), home_chat_id=home,
+                )
+            else:
+                base = dict(base)
+            # §5.1/4.1: ``state`` is the record's word; ``enabled`` rides with it for one
+            # release so an older reader still understands the record.
+            base["state"] = "active" if want_enabled else "paused"
+            base["enabled"] = want_enabled
+            base["updated_by"] = self.config.identity.alias
+            base["updated_at"] = now_iso()
+            word = "enabled" if want_enabled else "disabled"
+            return True, base, f"Project '{pkey}' {word}."
+
+        _ok, reply = await self._project_cas_write(store, pkey, build_toggle)
+        return reply
+
+    async def _project_state(self, call: _ProjectCall) -> str:
+        """``/project pause|resume|archive|restore`` (§5.2, 4.3)."""
+        event, args, store, home = call.event, call.args, call.store, call.home
+        action = args[0].lower()
+        from swarmly.state.records import now_iso
+        if len(args) != 2:
+            return f"Usage: /project {action} <key>"
+        pkey = args[1].strip()
+        if not _PROJECT_KEY_RE.fullmatch(pkey):
+            return f"Unknown project '{pkey}'."
+        wanted = {"pause": "paused", "resume": "active", "archive": "archived",
+                  "restore": "active"}[action]
+        word = {"pause": "paused", "resume": "resumed", "archive": "archived",
+                "restore": "restored"}[action]
+
+        def build_state(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            base = current
+            if base is None:
+                local = self.config.projects.get(pkey)
+                if local is None:
+                    return False, None, f"Unknown project '{pkey}'."
+                base = project_to_record(
+                    local, updated_by=self.config.identity.alias,
+                    updated_at=now_iso(), home_chat_id=home,
+                )
+            else:
+                base = dict(base)
+            # §5.1/§5.2: state is the record's word (enabled rides beside it), and
+            # archive is reversible: restore (or resume) is how it comes back.
+            base["state"] = wanted
+            base["enabled"] = wanted == "active"
+            base["updated_by"] = self.config.identity.alias
+            base["updated_at"] = now_iso()
+            return True, base, f"Project '{pkey}' {word}."
+
+        _ok, reply = await self._project_cas_write(store, pkey, build_state)
+        return reply
+
+    async def _project_members(self, call: _ProjectCall) -> str:
+        """``/project assign|unassign|order``: the members map (4.4)."""
+        event, args, store, home = call.event, call.args, call.store, call.home
+        action = args[0].lower()
+        from swarmly.state.records import now_iso
+        if action == "assign" and len(args) < 4:
+            return "Usage: /project assign <key> <bot> <role>[,<role>...]"
+        if action == "unassign" and len(args) != 3:
+            return "Usage: /project unassign <key> <bot>"
+        if action == "order" and len(args) < 3:
+            return "Usage: /project order <key> <bot> <bot> ..."
+        pkey = args[1].strip()
+        if not _PROJECT_KEY_RE.fullmatch(pkey):
+            return f"Unknown project '{pkey}'."
+        bot = str(args[2]).strip().lstrip("@")
+        if not bot:
+            return f"Usage: /project {action} <key> <bot>"
+        roles: List[str] = []
+        if action == "assign":
+            try:
+                roles = role_rules.normalize_roles(args[3:])
+            except role_rules.UnknownRole as exc:
+                return (f"Unknown role '{exc}'. Roles: "
+                        f"{', '.join(role_rules.ROLES)}.")
+            if not roles:
+                return "Usage: /project assign <key> <bot> <role>[,<role>...]"
+            reason = role_rules.check_roles(roles)
+            if reason:
+                return f"Cannot assign {bot} to '{pkey}': {reason}."
+
+        def build_members(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            base = current
+            if base is None:
+                local = self.config.projects.get(pkey)
+                if local is None:
+                    return False, None, f"Unknown project '{pkey}'."
+                base = project_to_record(
+                    local, updated_by=self.config.identity.alias,
+                    updated_at=now_iso(), home_chat_id=home,
+                )
+            else:
+                base = dict(base)
+            members = project_members(base)
+            canonical = self.config.peer_alias_for(bot) or bot
+            existing = next((alias for alias in members
+                             if alias.lower() in (canonical.lower(), bot.lower())), None)
+            alias = existing or canonical
+            if action == "order":
+                if not members:
+                    return False, None, (f"Cannot set the order: '{pkey}' has no "
+                                         f"members.")
+                wanted: List[str] = []
+                for raw in args[2:]:
+                    one = str(raw).strip().lstrip("@")
+                    one = self.config.peer_alias_for(one) or one
+                    match = next((name for name in members
+                                  if name.lower() == one.lower()), None)
+                    if match is None:
+                        return False, None, (f"Cannot set the order: {one} is not a "
+                                             f"member of '{pkey}'.")
+                    if match in wanted:
+                        return False, None, (f"Cannot set the order: {match} appears "
+                                             f"twice.")
+                    wanted.append(match)
+                missing = [name for name in members if name not in wanted]
+                if missing:
+                    return False, None, ("Cannot set the order: missing "
+                                         + ", ".join(missing) + ".")
+                ordered = {name: members[name] for name in wanted}
+            else:
+                ordered = dict(members)
+                if action == "assign":
+                    ordered[alias] = {"roles": list(roles)}
+                else:
+                    if alias not in ordered:
+                        return False, None, (f"Cannot unassign {alias}: not a member "
+                                             f"of '{pkey}'.")
+                    del ordered[alias]
+                # A hand-written record may spell it differently; the invariant is
+                # about the role, not the spelling.
+                holders = [name for name, spec in ordered.items()
+                           if any(str(role).strip().lower() == "coordinator"
+                                  for role in (spec or {}).get("roles", []))]
+                if len(holders) > 1:
+                    return False, None, (f"Cannot assign coordinator to {alias}: "
+                                         f"{holders[0]} already holds it in '{pkey}'.")
+                if not holders:
+                    if action == "unassign":
+                        return False, None, (f"Cannot unassign {alias}: it is the only "
+                                             f"coordinator of '{pkey}'.")
+                    return False, None, (f"Cannot assign {alias} to '{pkey}': the "
+                                         f"project would have no coordinator.")
+            base["members"] = ordered
+            base["updated_by"] = self.config.identity.alias
+            base["updated_at"] = now_iso()
+            if action == "assign":
+                msg = f"Assigned {alias} to '{pkey}' as {', '.join(roles)}."
+            elif action == "unassign":
+                msg = f"Unassigned {alias} from '{pkey}'."
+            else:
+                msg = f"Order for '{pkey}': " + " \u2192 ".join(ordered) + "."
+            return True, base, msg
+
+        _ok, reply = await self._project_cas_write(store, pkey, build_members)
+        return reply
+
+    async def _project_remove(self, call: _ProjectCall) -> str:
+        """``/project remove``: drop the store record, leave the checkout."""
+        event, args, store, home = call.event, call.args, call.store, call.home
+        if len(args) != 2:
+            return "Usage: /project remove <key>"
+        pkey = args[1].strip()
+        if not _PROJECT_KEY_RE.fullmatch(pkey):
+            return f"Unknown project '{pkey}'."
+
+        def build_remove(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            if current is None:
+                return False, None, f"No store record for project '{pkey}'."
+            note = " (still present in config.yaml)" if pkey in self.config.projects else ""
+            return True, None, f"Removed project '{pkey}' (checkout left on disk{note})."
+
+        _ok, reply = await self._project_cas_write(store, pkey, build_remove)
+        return reply
+
+    async def _project_import(self, call: _ProjectCall) -> str:
+        """``/project import``: copy config.yaml projects into the store."""
+        event, args, store, home = call.event, call.args, call.store, call.home
+        from swarmly.state.records import now_iso
+        from swarmly.state import keys as K
+        if len(args) != 1:
+            return "Usage: /project import"
+        if not self.config.projects:
+            return "No projects in config.yaml to import."
+        await store.refresh()
+        to_write: List[Tuple[str, Dict[str, Any]]] = []
+        skipped: List[str] = []
+        for pkey, proj in sorted(self.config.projects.items()):
+            store_key = K.project(pkey)
+            if store.read(store_key) is not None:
+                skipped.append(pkey)
+                continue
+            to_write.append((
+                store_key,
+                project_to_record(
+                    proj,
+                    updated_by=self.config.identity.alias,
+                    updated_at=now_iso(),
+                    home_chat_id=home,
+                ),
+            ))
+        if not to_write:
+            return (
+                f"All {len(skipped)} config.yaml project(s) already exist in the store: "
+                f"{', '.join(skipped)}."
+            )
+        results = await store.write_many(to_write)
+        imported = [K.project_of(r.key) or r.key for r in results if r.applied]
+        failed = [K.project_of(r.key) or r.key for r in results if not r.applied]
+        self._rebuild_router()
+        parts = [
+            f"Imported {len(imported)} project(s) from config.yaml: {', '.join(imported) or 'none'}"
+        ]
+        if skipped:
+            parts.append(f"skipped {len(skipped)} already in store ({', '.join(skipped)})")
+        if failed:
+            parts.append(f"conflicted on {', '.join(failed)}")
+        return "; ".join(parts) + "."
+
     def _pin_linked_item(self, event: ChannelEvent) -> List[str]:
         """The admin's ``/link #N`` (as work) says what ``/topic #N`` says: the item lives in
         this topic. The pin goes to the registry, as ``/topic``'s does (#472); who answers is
         the lease holder's business. Returns the items pinned."""
         args = command_args(event.text or "")
-        if event.author_is_bot or not self.config.is_admin(event.author_id) \
+        if event.author_is_bot or not self._is_admin_event(event) \
                 or event.thread_id is None or not args:
             return []
         from swarmly.state.links import LinkLine, parse_lines
@@ -13000,6 +18176,13 @@ class AgentChannel:
         QA the round had given to a stand-in, and the round sat for eight hours. Returns an
         object with ``ok`` and ``text``, for the GitHub poller's retry logic.
         """
+        nonmember = self._nonmember_topic(chat_id, thread_id)
+        if nonmember:
+            # §6.4: a poll event for a project this bot is not in runs no turn. It is
+            # "delivered" (dropped) so the poller does not retry it.
+            if self._nonmember_tell(chat_id, thread_id):
+                self._post_notice(self._nonmember_line(nonmember), chat_id, thread_id)
+            return types.SimpleNamespace(ok=True, text="", error="")
         task = ChannelEvent(text=text, chat_id=chat_id, thread_id=thread_id,
                             topic_name=self.topics.name(chat_id, thread_id), self_task=True,
                             author_username=f"{self.config.identity.alias} (own brief)")
@@ -13042,12 +18225,38 @@ class AgentChannel:
         goes quiet with nothing to read, and the sender cannot tell it from a dead transport
         without asking (#497). Unaddressed peer traffic and acknowledgements keep their
         silence: that is what the sentinel is for, and the drop paths above answer them.
+
+        A peer's message owes an answer only when its ``ASSIGN:`` line hands this bot work:
+        a peer's question without one may go unanswered without a notice, since the owed
+        table (WAIT rows, reminders) is what chases a peer's debts.
         """
         if event.self_task:
             return False                       # a brief this transport wrote itself
         if not event.author_is_bot and self.config.is_admin(event.author_id):
             return True
+        if event.author_is_bot:
+            # Live, 8 Dec: every peer line that named this bot -- "Thanks, noted", "Merged:
+            # #563", a report back to the coordinator -- drew "finished the turn without a
+            # reply" when the turn rightly chose silence: 25 of them in one round, each one
+            # noise. A peer's message owes an answer only when it hands this bot work (an
+            # ASSIGN: line naming it); everything else a peer is owed is chased by the owed
+            # table (⏳ recorded ...), not by this notice.
+            return self._assigns_me(event.text or "")
         return self.mentions_me(self._routing_text(event.text or ""))
+
+    def _assigns_me(self, text: str) -> bool:
+        """An ``ASSIGN:`` line in *text* names this bot, by alias or by Telegram username."""
+        from swarmly.state import keys as K
+        from swarmly.state.links import AssignLine, parse_lines
+        names = {K.norm(str(name).lstrip("@")) for name in
+                 (self.config.identity.alias, self.config.identity.name) if name}
+        names.discard("")
+        try:
+            lines = parse_lines(text)
+        except Exception:                      # noqa: BLE001 - no ASSIGN line, no debt
+            return False
+        return any(isinstance(line, AssignLine) and K.norm(line.agent.lstrip("@")) in names
+                   for line in lines)
 
     async def _silence_fallback(self, event: ChannelEvent) -> None:
         """Say a turn ended without the line it owed, instead of leaving the topic silent.
@@ -13092,7 +18301,7 @@ class AgentChannel:
         return pattern.sub("", body, count=1)
 
     def _alias_for(self, event: ChannelEvent) -> str:
-        if self.config.is_admin(event.author_id):
+        if self._is_admin_event(event):
             return "admin"
         alias = self.config.peer_alias_for(event.author_username, event.author_id)
         return alias or (event.author_username or f"user:{event.author_id}")
@@ -13350,6 +18559,15 @@ class AgentChannel:
                 return at + len(separator)
         return low
 
+    def _spawn_approval_refs(self, text: str, chat_id: int,
+                             thread_id: Optional[int]) -> None:
+        """Check PR refs named by a command for approval cards; no CI watch side effect."""
+        if not text or not self.config.github or self.config.github.poll_minutes <= 0:
+            return
+        project = self.router.project_for(chat_id, thread_id)
+        for repo, number in pr_refs(text, project.repo if project is not None else ""):
+            self._spawn_approval_check(repo, number, chat_id, thread_id)
+
     def _watch_ci(self, text: str, chat_id: int, thread_id: Optional[int]) -> None:
         """Watch the checks of a pull request this agent talks about (issue #24).
 
@@ -13368,6 +18586,7 @@ class AgentChannel:
                                  project=project.key if project is not None else None)
             except Exception:                              # a send never fails over a watch
                 logger.warning("could not watch %s#%s for CI", repo, number, exc_info=True)
+            self._spawn_approval_check(repo, number, chat_id, thread_id)
 
     # ----------------------------------------------------------------------------------
     # Split replies (issue #29)
@@ -13923,10 +19142,216 @@ class AgentChannel:
         except Exception:                                  # noqa: BLE001 - check reports it
             return None
 
-    def _role_brief(self) -> Optional[str]:
-        """"<role>: <description>" for the turn card, or None without a readable role."""
-        role = self._role() if self.config.identity.role else None
-        return f"{role.name}: {role.description}" if role is not None else None
+    def _project_roles(self, chat_id: int, thread_id: Optional[int]) -> List[str]:
+        """The roles this bot holds in the topic's project, in the project's order (§6.1).
+
+        Empty outside a project topic, for a project that names no members, and for a bot the
+        record does not list; each of those keeps ``agent.role`` as before.
+        """
+        project = self.router.project_for(chat_id, thread_id)
+        if project is None:
+            return []
+        members = project_members(None, getattr(project, "members", None))
+        mine = str(self.config.identity.alias or "").strip().lstrip("@").lower()
+        handle = str(self.config.identity.name or "").strip().lstrip("@").lower()
+        for alias, spec in members.items():
+            if str(alias).strip().lstrip("@").lower() not in (mine, handle):
+                continue
+            roles = (spec or {}).get("roles") if isinstance(spec, dict) else None
+            if isinstance(roles, str):
+                roles = [roles]
+            own = [str(role).strip() for role in roles or [] if str(role).strip()]
+            # §6.2: an uncovered role is lent to this bot, and its brief gains it too.
+            lent = self.project_coverage(project.key).acting.get(alias) or []
+            return own + [role for role in lent if role not in own]
+        return []
+
+    def _role_brief(self, chat_id: Optional[int] = None,
+                    thread_id: Optional[int] = None) -> Optional[str]:
+        """"<role>: <description>" for the turn card, or None without a readable role.
+
+        In a project topic this is **every** role the project assigned this bot (§6.1),
+        combined into the one brief the turn card carries; General and a project without
+        members keep ``agent.role``, as does a bot the project does not list.
+        """
+        from swarmly.telegram.roles import RoleError
+        names = (self._project_roles(chat_id, thread_id)
+                 if chat_id is not None and thread_id is not None else [])
+        if not names:
+            role = self._role() if self.config.identity.role else None
+            return f"{role.name}: {role.description}" if role is not None else None
+        briefs: List[str] = []
+        for name in names:
+            try:
+                role = self.config.role_named(name)
+            except RoleError:
+                # 5.9 adds architect.md and security-reviewer.md: until then a project may
+                # name a role without a file, and that must not cost the turn its other roles.
+                role = None
+            briefs.append(f"{role.name}: {role.description}" if role is not None
+                          else f"{name} (no role file yet)")
+        return " | ".join(briefs)
+
+    def _project_brief_note(self, event: Optional[ChannelEvent] = None) -> str:
+        """The project brief, for the project coordinator's turn, before the message (§6.3).
+
+        Built from the store and capped at :data:`project_brief.BRIEF_CAP`. A resumed session
+        is shown it once and again only when it changes; a runtime that starts every turn
+        fresh has no session to remember it in, so it carries the brief each turn (capped, so
+        a few hundred tokens at most). Prepended rather than appended so a session that turns
+        out gone (``fresh_text``) starts with it too. Empty outside a project's topics, for a
+        bot that is not the topic's dispatcher, and for a session already shown this text.
+        """
+        if event is None or event.thread_id is None:
+            return ""
+        try:
+            project = self.router.project_for(event.chat_id, event.thread_id)
+            if project is None:
+                return ""
+            holder = str(self.routing_coordinator(event.chat_id, event.thread_id)
+                         or "").strip().lower()
+            if not holder or holder != str(self.config.identity.alias or "").strip().lower():
+                return ""
+            block = project_brief.render(project_brief.build(self, project))
+            if not block:
+                return ""
+            context = self.topics.context(event.chat_id, event.thread_id)
+            session = project_brief.session_key(
+                self._adapter_for(event.chat_id, event.thread_id), context)
+            if session and self._project_brief_shown.get(session) == block:
+                return ""
+            # Spent once the turn has run, like the lessons block: a held or folded message
+            # must not count as a brief the session was shown. The session is read *then*
+            # too: a runtime that starts its first session with this very turn has no id to
+            # check yet, and a lost one is replaced during the turn.
+            event.__dict__["project_brief"] = (event.chat_id, event.thread_id, context,
+                                               block, session)
+            return block + "\n\n"
+        except Exception:                              # noqa: BLE001 - a turn without the brief
+            logger.debug("no project brief this turn", exc_info=True)
+            return ""
+
+    def _project_brief_turn_ran(self, event: ChannelEvent) -> None:
+        mark = event.__dict__.get("project_brief")
+        if not mark:
+            return
+        chat_id, thread_id, context, block, expected = mark
+        session = expected
+        try:
+            session = project_brief.session_key(
+                self._adapter_for(chat_id, thread_id), context) or expected
+        except Exception:                              # noqa: BLE001 - keep the expected id
+            pass
+        if session:
+            self._project_brief_shown[session] = block
+
+    def _handover_topic(self, project: Any) -> Optional[Tuple[int, Optional[int]]]:
+        """The project topic a hand-over post goes to: its most recently active one.
+
+        The lease is the project's, not one topic's, so the post follows the work: the topic
+        the swarm last spoke in is the one the acting coordinator is about to read. No topic
+        seen here yet keeps the project's first bound topic.
+        """
+        entries = self.router.topics_of(project.key)
+        if not entries:
+            return None
+
+        def recency(entry: Tuple[int, Optional[int]]) -> float:
+            seen = self.topics.last_seen(*entry)
+            return float("-inf") if seen is None else float(seen)
+
+        return max(entries, key=recency)
+
+    def _topic_label(self, chat_id: int, thread_id: Optional[int]) -> str:
+        """How a hand-over names the topic its round state came from (review of #666)."""
+        if thread_id is None:
+            return "General"
+        name = str(self.topics.name(chat_id, thread_id) or "").strip()
+        return f"topic “{name}” (#{thread_id})" if name else f"topic #{thread_id}"
+
+    def _project_handover_text(self, project: Any, state: str = "", *,
+                               label: str = "this topic", brief: Any = None) -> str:
+        """What the hand-over post says: who now coordinates, the plan, the brief, the round."""
+        if brief is None:
+            brief = project_brief.build(self, project)
+        parts = [f"🔄 Project {project.key}: {self.config.identity.alias} now holds the "
+                 f"coordinator lease."]
+        pointer = project_brief.plan_pointer(brief)
+        if pointer:
+            parts.append(pointer)
+        rendered = project_brief.render(brief)
+        if rendered:
+            parts.append(rendered)
+        if state:
+            parts.append(f"Last round in {label}, from the transport:\n" + state)
+        return "\n\n".join(parts)
+
+    async def _post_project_handovers(self, keys: Iterable[str]) -> None:
+        """Post each fresh project claim into its topic: the brief, the last round when the
+        topic has recorded round state, and, when the project has an open tracking issue, a
+        pointer to its living plan in that issue.
+
+        §6.3's hand-over, slice 5.5: the coordinator that replaces another starts with the
+        same context. The same block (the plan pointer and the last-round state, each when
+        present) is kept for that coordinator's first turn, because a session-resuming
+        runtime does not read its own post back out of the recap.
+        """
+        for key in keys:
+            project = self.effective_projects().get(str(key))
+            if project is None or not getattr(project, "enabled", True):
+                continue
+            destination = self._handover_topic(project)
+            if destination is None:
+                continue
+            chat_id, thread_id = destination
+            label = self._topic_label(chat_id, thread_id)
+            state = self._topic_memory.round_state(chat_id, thread_id)
+            brief = project_brief.build(self, project)
+            pending = []
+            pointer = project_brief.plan_pointer(brief)
+            if pointer:
+                pending.append(pointer)
+            if state:
+                pending.append(f"Last round in {label}, from the transport:\n{state}")
+            if pending:
+                self._handover_pending[str(project.key)] = "\n".join(pending)
+            await self.send(self._project_handover_text(project, state, label=label,
+                                                        brief=brief),
+                            chat_id=chat_id, thread_id=thread_id, silent=True,
+                            notice=True, address_peers=False)
+            logger.info("lease: %s now coordinates project %s; the hand-over is in topic %s",
+                        self.config.identity.alias, project.key, thread_id)
+
+    def _handover_note(self, event: Optional[ChannelEvent] = None) -> str:
+        """The plan pointer and last-round block on the acting coordinator's first turn.
+
+        The post in the topic is the visible record; this is the same state in the prompt, once
+        (spent by :meth:`_handover_turn_ran`), so a runtime that resumes a session gets it too.
+        """
+        if event is None or event.thread_id is None:
+            return ""
+        try:
+            project = self.router.project_for(event.chat_id, event.thread_id)
+            if project is None:
+                return ""
+            pending = self._handover_pending.get(str(project.key))
+            if not pending:
+                return ""
+            holder = str(self.routing_coordinator(event.chat_id, event.thread_id)
+                         or "").strip().lower()
+            if not holder or holder != str(self.config.identity.alias or "").strip().lower():
+                return ""
+            event.__dict__["handover_key"] = str(project.key)
+            return (f"[Hand-over: you now hold project {project.key}'s coordinator lease. "
+                    f"{pending}]\n\n")
+        except Exception:                              # noqa: BLE001 - a turn without it
+            logger.debug("no hand-over note this turn", exc_info=True)
+            return ""
+
+    def _handover_turn_ran(self, event: ChannelEvent) -> None:
+        key = event.__dict__.get("handover_key")
+        if key:
+            self._handover_pending.pop(str(key), None)
 
     def _role_name(self) -> str:
         role = self._role()
@@ -13947,6 +19372,7 @@ class AgentChannel:
         self._reap_orphaned_children()
         self.bot = Bot(token=self.config.identity.bot_token,
                        default=DefaultBotProperties(parse_mode="HTML"))
+        self._install_api_watch()
         self.dispatcher = Dispatcher()
         self.dispatcher.message.register(self._on_aiogram_message)
         # Issue #117: the buttons under the pinned dashboard. Guarded because a test stubs the
@@ -14387,7 +19813,7 @@ class AgentChannel:
                 # model's header is read here as prose, never acted on as machine traffic.
                 text = defuse_model_text(text)
         return ChannelEvent(
-            text=text, from_model=from_model,
+            text=text, from_model=from_model, real_ingress=True,
             chat_id=int(getattr(getattr(message, "chat", None), "id", 0)),
             author_id=getattr(author, "id", None),
             author_username=getattr(author, "username", None),
