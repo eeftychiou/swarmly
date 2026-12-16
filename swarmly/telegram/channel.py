@@ -7350,13 +7350,19 @@ class AgentChannel:
         if existing is not None:
             return existing
         policy = PressPolicy(admin_id=self.config.identity.admin_user_id,
-                             # The approval card's button (#674) is pressable, but it is not
-                             # in `control_actions()`: no pin, page or CONTROL note may carry
-                             # it, so the only way to approve is the card the admin can read.
-                             available=self.control_actions() + (approval_mod.ACTION,),
+                             # The approval card's buttons (#674/#758) are pressable, but
+                             # they are not in `control_actions()`: no pin, page or CONTROL
+                             # note may carry them, so the only way to press is the card.
+                             available=self.control_actions() + (
+                                 approval_mod.ACTION, approval_mod.DISMISS_ACTION),
                              alias=self.config.identity.alias,
                              code=lambda: secrets.token_hex(2))
         self._control_policy = policy
+        for card in self._approval_cards.values():
+            if self._approval_card_live(card):
+                policy.remember(approval_mod.confirm_code(card.key),
+                                approval_mod.ACTION, card.key,
+                                actor=str(self.config.identity.admin_user_id or 0))
         return policy
 
     @staticmethod
@@ -7429,9 +7435,9 @@ class AgentChannel:
                 return answer
             if (decision.verdict == press_mod.CONFIRM
                     and decision.action == approval_mod.ACTION):
-                # #674: a card that is gone, already approved or superseded must not mint a
-                # second tap. The admin check above already ran, so a stranger still learns
-                # nothing about which cards exist.
+                # #674: a card that is gone, already approved, dismissed or superseded must
+                # not mint a second tap. The admin check above already ran, so a stranger
+                # still learns nothing about which cards exist.
                 said = self._approval_refusal(decision.target)
                 if said:
                     if decision.code:
@@ -7440,6 +7446,16 @@ class AgentChannel:
                            target=decision.target, reason=press_mod.ACTION_REFUSED)
                     self._control_answer = said
                     return said
+                # #758: the approval confirmation stays valid while the card is live, across
+                # restarts -- a card-bound durable code, not a short-lived minted one.
+                if decision.code:
+                    self.control_policy().drop(decision.code)
+                card = self._approval_cards.get(str(decision.target or "").strip())
+                if card is not None:
+                    decision.code = approval_mod.confirm_code(card.key)
+                    self.control_policy().remember(
+                        decision.code, approval_mod.ACTION, card.key,
+                        actor=str(press.user_id))
                 decision.text = self._approval_confirm_text(decision)
             if decision.verdict == press_mod.RUN:
                 answer = await self._run_control(decision.action, decision.target,
@@ -7817,6 +7833,8 @@ class AgentChannel:
             # #674: the card's second tap. The card key is the target, and only the commit it
             # binds is approved -- never a branch, a PR number or the current head.
             return await self._approve_card(target, presser=presser)
+        if action == approval_mod.DISMISS_ACTION:
+            return await self._dismiss_card(target, presser=presser)
         if action == "swarm.hold":
             return self._hold_control("hold")
         if action == "swarm.release":
@@ -15684,6 +15702,18 @@ class AgentChannel:
         cards = self._approval_cards
         existing = cards.get(request.key)
         if existing is not None:
+            if getattr(existing, "dismissed", False):
+                dismissed_at = float(existing.extra.get("dismissed_at") or 0.0)
+                if not dismissed_at or reported <= dismissed_at:
+                    return existing          # a replay, not a new push: stay dismissed
+                # A genuinely newer push of the same commit after dismissal gets a fresh
+                # live card again (the same head, so the same card object).
+                existing.dismissed = False
+                existing.extra.pop("dismissed_at", None)
+                await self._refresh_approval_card(existing, request, force=True)
+                self._sync_approval_confirm(existing)
+                self._save_approval_cards()
+                return existing
             if existing.stale:
                 stale_at = float(existing.extra.get("stale_at") or 0.0)
                 if stale_at and reported <= stale_at:
@@ -15696,7 +15726,7 @@ class AgentChannel:
                 existing.extra.pop("moved_to", None)
                 existing.extra.pop("stale_at", None)
                 for other in list(cards.values()):
-                    if other is existing or other.stale:
+                    if other is existing or other.stale or getattr(other, "dismissed", False):
                         continue
                     if self._same_approval_request(other.request, request):
                         await self._stale_card(other, request.head, now=moment)
@@ -15706,7 +15736,7 @@ class AgentChannel:
             await self._refresh_approval_card(existing, request)
             return existing
         for card in list(cards.values()):
-            if card.stale or card.key == request.key:
+            if card.stale or getattr(card, "dismissed", False) or card.key == request.key:
                 continue
             if self._same_approval_request(card.request, request):
                 await self._stale_card(card, request.head, now=moment)
@@ -15715,8 +15745,25 @@ class AgentChannel:
                                  posted_at=moment)
         await self._send_approval_card(card)
         cards[card.key] = card
+        self._sync_approval_confirm(card)
         self._save_approval_cards()
         return card
+
+    @staticmethod
+    def _approval_card_live(card: Any) -> bool:
+        """Whether *card* can still be approved (head unchanged, not approved/dismissed)."""
+        return not (card.stale or getattr(card, "dismissed", False)
+                    or card.extra.get("approved_at"))
+
+    def _sync_approval_confirm(self, card: Any) -> None:
+        """Keep this card's durable second-tap code in the press policy in step with it."""
+        policy = self.control_policy()
+        code = approval_mod.confirm_code(card.key)
+        if self._approval_card_live(card):
+            policy.remember(code, approval_mod.ACTION, card.key,
+                            actor=str(self.config.identity.admin_user_id or 0))
+        else:
+            policy.drop(code)
 
     async def _refresh_approval_card(self, card: approval_mod.Card,
                                      request: approval_mod.Request, *,
@@ -15729,9 +15776,13 @@ class AgentChannel:
         approved_at = str(card.extra.get("approved_at") or "")
         if approved_at:
             text += f"\n\n✅ Approved by the admin at {approved_at}."
+        elif card.dismissed:
+            text += ("\n\n✖️ Dismissed by the admin; this card no longer accepts approval.")
         await self._edit_approval_card(
             card, text, approval_mod.keyboard(request, stale=card.stale,
-                                              approved=bool(approved_at)))
+                                              approved=bool(approved_at),
+                                              dismissed=card.dismissed))
+        self._sync_approval_confirm(card)
         self._save_approval_cards()
 
     async def _send_approval_card(self, card: approval_mod.Card) -> None:
@@ -15801,6 +15852,7 @@ class AgentChannel:
                   "approve; press the fresh card above.")
         await self._edit_approval_card(card, text,
                                        approval_mod.keyboard(card.request, stale=True))
+        self._sync_approval_confirm(card)
         self._save_approval_cards()
 
     async def _revive_approval_card(self, key_pr: str) -> None:
@@ -15818,10 +15870,11 @@ class AgentChannel:
             for field_name in ("approved_at", "approved_by", "approved_head"):
                 card.extra.pop(field_name, None)
             changed = True
-            if not card.stale:
+            if not card.stale and not getattr(card, "dismissed", False):
                 await self._edit_approval_card(
                     card, approval_mod.render(card.request),
                     approval_mod.keyboard(card.request))
+            self._sync_approval_confirm(card)
         if changed:
             self._save_approval_cards()
 
@@ -15836,6 +15889,9 @@ class AgentChannel:
             return (f"head moved to `{moved}`; a fresh card follows — press that one."
                     if moved else
                     "The head moved; a fresh card follows — press that one.")
+        if getattr(card, "dismissed", False):
+            return (f"That approval card for `{card.request.short}` was dismissed by the "
+                    "admin; a fresh card posts only if the commit is pushed again.")
         if card.extra.get("approved_at"):
             return f"That commit is already approved (`{card.request.short}`)."
         return ""
@@ -15846,8 +15902,27 @@ class AgentChannel:
         if card is None:
             return str(getattr(decision, "text", "") or "")
         return (f"Tap again to approve {approval_mod.summary(card.request)}. "
-                f"Or answer `{press_mod.PREFIX}confirm:{decision.code}` within "
-                f"{self.control_policy().confirm_seconds / 60:g} minute(s).")
+                f"Or answer `{press_mod.PREFIX}confirm:{decision.code}`. "
+                "This confirmation stays valid while the head is unchanged.")
+
+    async def _dismiss_card(self, key: str, *, presser: str = "") -> str:
+        """Close a live card without approving it (#758)."""
+        said = self._approval_refusal(key)
+        if said:
+            raise ControlRefused(said)
+        card = self._approval_cards[str(key).strip()]
+        card.dismissed = True
+        card.extra["dismissed_at"] = self._clock()
+        text = (approval_mod.render(card.request)
+                + "\n\n✖️ Dismissed by the admin; this card no longer accepts approval.")
+        await self._edit_approval_card(
+            card, text, approval_mod.keyboard(card.request, dismissed=True))
+        self._sync_approval_confirm(card)
+        self._save_approval_cards()
+        logger.info("approval: dismissed %s by %s", card.request.binding,
+                    presser or "unknown")
+        return (f"✖️ Dismissed {approval_mod.summary(card.request)}. "
+                "It can no longer be approved.")
 
     async def _approve_card(self, key: str, *, presser: str = "") -> str:
         """#674 criterion 2: write exactly `/approve`'s entry, for the commit the card binds."""
@@ -15911,6 +15986,7 @@ class AgentChannel:
                 + f"\n\n✅ Approved by the admin at {entry['approved_at']}.")
         await self._edit_approval_card(card, text,
                                        approval_mod.keyboard(request, approved=True))
+        self._sync_approval_confirm(card)
         self._save_approval_cards()
         return f"✅ Approved {approval_mod.summary(request)}. The merge gate can read it now."
 
@@ -15944,7 +16020,8 @@ class AgentChannel:
             request = card.request
             where = (f"{request.repo}#{request.number}" if request.number
                      else f"{request.repo} `{request.branch or '?'}`")
-            state = "stale" if card.stale else "live"
+            state = ("dismissed" if getattr(card, "dismissed", False)
+                     else "stale" if card.stale else "live")
             moved = ""
             if card.stale and card.extra.get("moved_to"):
                 moved = f", head moved to {str(card.extra['moved_to'])[:7]}"
