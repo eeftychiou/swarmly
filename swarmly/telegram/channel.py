@@ -7359,7 +7359,7 @@ class AgentChannel:
                              code=lambda: secrets.token_hex(2))
         self._control_policy = policy
         for card in self._approval_cards.values():
-            if self._approval_card_live(card):
+            if self._approval_card_live(card) and card.extra.get("confirm_armed"):
                 policy.remember(approval_mod.confirm_code(card.key),
                                 approval_mod.ACTION, card.key,
                                 actor=str(self.config.identity.admin_user_id or 0))
@@ -7452,7 +7452,12 @@ class AgentChannel:
                     self.control_policy().drop(decision.code)
                 card = self._approval_cards.get(str(decision.target or "").strip())
                 if card is not None:
+                    # The durable code is armed by this first tap only; a typed confirm
+                    # before it has nothing to match (#760). Persist the flag so a restart
+                    # between the taps keeps the second tap valid.
                     decision.code = approval_mod.confirm_code(card.key)
+                    card.extra["confirm_armed"] = True
+                    self._save_approval_cards()
                     self.control_policy().remember(
                         decision.code, approval_mod.ACTION, card.key,
                         actor=str(press.user_id))
@@ -15710,6 +15715,7 @@ class AgentChannel:
                 # live card again (the same head, so the same card object).
                 existing.dismissed = False
                 existing.extra.pop("dismissed_at", None)
+                existing.extra.pop("confirm_armed", None)
                 await self._refresh_approval_card(existing, request, force=True)
                 self._sync_approval_confirm(existing)
                 self._save_approval_cards()
@@ -15725,6 +15731,7 @@ class AgentChannel:
                 existing.stale = False
                 existing.extra.pop("moved_to", None)
                 existing.extra.pop("stale_at", None)
+                existing.extra.pop("confirm_armed", None)
                 for other in list(cards.values()):
                     if other is existing or other.stale or getattr(other, "dismissed", False):
                         continue
@@ -15756,10 +15763,14 @@ class AgentChannel:
                     or card.extra.get("approved_at"))
 
     def _sync_approval_confirm(self, card: Any) -> None:
-        """Keep this card's durable second-tap code in the press policy in step with it."""
+        """Keep this card's durable second-tap code in the press policy in step with it.
+
+        Only a live card whose first tap armed the confirmation is registered (#760); a
+        typed confirm before the first tap has no pending code to match.
+        """
         policy = self.control_policy()
         code = approval_mod.confirm_code(card.key)
-        if self._approval_card_live(card):
+        if self._approval_card_live(card) and card.extra.get("confirm_armed"):
             policy.remember(code, approval_mod.ACTION, card.key,
                             actor=str(self.config.identity.admin_user_id or 0))
         else:
@@ -15846,6 +15857,7 @@ class AgentChannel:
         card.stale = True
         card.extra["stale_at"] = self._clock() if now is None else float(now)
         card.extra["moved_to"] = str(moved_to or "")
+        card.extra.pop("confirm_armed", None)
         short = str(moved_to or "")[:7]
         text = (approval_mod.render(card.request)
                 + f"\n\n⚠️ Superseded: the head moved to `{short}`. This card can no longer "
@@ -15913,6 +15925,7 @@ class AgentChannel:
         card = self._approval_cards[str(key).strip()]
         card.dismissed = True
         card.extra["dismissed_at"] = self._clock()
+        card.extra.pop("confirm_armed", None)
         text = (approval_mod.render(card.request)
                 + "\n\n✖️ Dismissed by the admin; this card no longer accepts approval.")
         await self._edit_approval_card(
@@ -15982,6 +15995,7 @@ class AgentChannel:
             logger.warning("approval: the audit line did not go out", exc_info=True)
         card.extra.update({"approved_at": entry["approved_at"],
                            "approved_by": entry["approved_by"], "approved_head": head})
+        card.extra.pop("confirm_armed", None)
         text = (approval_mod.render(request)
                 + f"\n\n✅ Approved by the admin at {entry['approved_at']}.")
         await self._edit_approval_card(card, text,

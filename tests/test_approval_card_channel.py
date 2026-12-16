@@ -379,6 +379,57 @@ class ApprovalDelayAndDismissTests(unittest.TestCase):
         self.assertEqual(done.get("verdict"), cp.REFUSED)
         self.assertEqual(channel._approvals, {})
 
+    def test_a_confirm_before_the_first_tap_is_refused(self):
+        channel = self.channel()
+        run(channel._post_approval_card(request()))
+        observed = {}
+        reply = run(channel.handle_control_press(
+            press("ctl:confirm:" + ac.confirm_code(request().key)), observed=observed))
+        self.assertEqual(observed.get("verdict"), cp.REFUSED, reply)
+        self.assertEqual(channel._approvals, {})
+        # Positive control: the first tap arms the code and the second tap approves.
+        asked = {}
+        run(channel.handle_control_press(press(ac.callback_data(request())),
+                                         observed=asked))
+        self.assertEqual(asked.get("verdict"), cp.CONFIRM)
+        done = {}
+        reply = run(channel.handle_control_press(
+            press("ctl:confirm:" + asked["code"]), observed=done))
+        self.assertEqual(done.get("verdict"), cp.RUN, reply)
+        self.assertIn("eeftychiou/swarmly#671", channel._approvals)
+
+    def test_a_newer_push_brings_back_a_dismissed_card(self):
+        channel = self.channel()
+        run(channel._post_approval_card(request(), report_at=1000.0))
+        run(channel.handle_control_press(
+            press("ctl:approval_dismiss:" + request().key)))
+        self.assertIn("dismissed", channel._approval_refusal(request().key).lower())
+        run(channel._post_approval_card(request(), report_at=2000.0))
+        card = channel._approval_cards[request().key]
+        self.assertFalse(card.dismissed)
+        self.assertEqual(channel._approval_refusal(request().key), "")
+        rows = buttons(channel.bot.edits[-1]["reply_markup"])
+        callbacks = [b[1] for row in rows for b in row]
+        self.assertIn("ctl:approval:" + request().key, callbacks)
+        self.assertIn("ctl:approval_dismiss:" + request().key, callbacks)
+        asked = {}
+        run(channel.handle_control_press(press(ac.callback_data(request())),
+                                         observed=asked))
+        self.assertEqual(asked.get("verdict"), cp.CONFIRM)
+
+    def test_a_stale_head_drops_the_armed_confirmation(self):
+        channel = self.channel()
+        run(channel._post_approval_card(request()))
+        asked = {}
+        run(channel.handle_control_press(press(ac.callback_data(request())),
+                                         observed=asked))
+        code = asked["code"]
+        self.assertTrue(any(item.code == code
+                            for item in channel.control_policy().pending()))
+        run(channel._post_approval_card(request(head=NEW)))
+        self.assertFalse(any(item.code == code
+                             for item in channel.control_policy().pending()))
+
     def test_dismiss_closes_the_card_without_approving(self):
         channel = self.channel()
         run(channel._post_approval_card(request()))
