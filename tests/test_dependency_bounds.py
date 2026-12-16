@@ -48,6 +48,7 @@ class DependencyBoundsTests(unittest.TestCase):
             spec = SpecifierSet(requirement.split(";", 1)[0].removeprefix("aiogram"))
             with self.subTest(requirement=requirement):
                 self.assertIn(KNOWN_GOOD_PAIR[0], spec)
+                self.assertIn("3.32.0", spec)            # 3.32 works; the cap allows it
                 for version in BROKEN_VERSIONS:
                     self.assertNotIn(version, spec)
 
@@ -111,6 +112,44 @@ class CollectionGuardTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, output)
         self.assertIn("aiogram/pydantic dependency mismatch", output)
         self.assertIn("uv sync --frozen", output)
+
+    def test_the_aiogram_pytest_autoload_plugin_is_disabled_before_the_guard(self):
+        """#754: `-p no:aiogram` keeps aiogram 3.33+'s pytest11 plugin from importing it first.
+
+        The fake distribution registers a pytest11 entry point named ``aiogram`` whose
+        import raises the unhashable-FailFast TypeError. With pyproject's ``-p no:aiogram``
+        pytest does not load it, so tests/__init__'s guard can print the clear message; the
+        positive control (`-o addopts=`) lets the plugin load and shows the raw crash.
+        """
+        self.deps()
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp, "aiogram")
+            fake.mkdir()
+            (fake / "__init__.py").write_text(
+                'raise TypeError("unhashable type: \'FailFast\'")\n', encoding="utf-8")
+            dist = Path(tmp, "fake_aiogram-0.1.dist-info")
+            dist.mkdir()
+            (dist / "METADATA").write_text(
+                "Metadata-Version: 2.1\nName: fake-aiogram\nVersion: 0.1\n",
+                encoding="utf-8")
+            (dist / "entry_points.txt").write_text(
+                "[pytest11]\naiogram = aiogram\n", encoding="utf-8")
+            env = dict(os.environ)
+            env["PYTHONPATH"] = tmp + os.pathsep + env.get("PYTHONPATH", "")
+            guarded = subprocess.run(
+                [sys.executable, "-m", "pytest", "--collect-only", "-q",
+                 "tests/test_cost_estimate.py"],
+                cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=120)
+            exposed = subprocess.run(
+                [sys.executable, "-m", "pytest", "-o", "addopts=", "--collect-only", "-q",
+                 "tests/test_cost_estimate.py"],
+                cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=120)
+        guarded_out = (guarded.stdout or "") + (guarded.stderr or "")
+        exposed_out = (exposed.stdout or "") + (exposed.stderr or "")
+        self.assertNotEqual(guarded.returncode, 0, guarded_out)
+        self.assertIn("aiogram/pydantic dependency mismatch", guarded_out)
+        self.assertIn("unhashable type: 'FailFast'", exposed_out)
+        self.assertNotIn("aiogram/pydantic dependency mismatch", exposed_out)
 
 
 if __name__ == "__main__":      # pragma: no cover

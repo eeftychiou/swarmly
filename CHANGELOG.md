@@ -11,10 +11,11 @@ All notable changes to this project are documented here. The format follows
 - **Dependencies stay on the known-good aiogram/pydantic pair.** aiogram 3.33+ builds its
   `RichTextUnion` with pydantic's unhashable `FailFast`, so `import aiogram` raises
   `TypeError: unhashable type: 'FailFast'` and test collection dies on a fresh pip env while
-  the lock was fine. `pyproject.toml` bounds aiogram to `<3.32` (resolving aiogram 3.31.0 +
-  pydantic 2.13.5), pytest disables aiogram's autoload plugin, and collection now fails with a
-  clear dependency-mismatch message naming the fix (`uv sync --frozen` or a clean bounded
-  install). (#743)
+  the lock was fine. `pyproject.toml` bounds aiogram to `<3.33`: the lock keeps aiogram
+  3.31.0 + pydantic 2.13.5, while a fresh pip install resolves aiogram 3.32.0 + pydantic
+  2.14.4 (both verified). Pytest disables aiogram's autoload plugin, and collection fails
+  with a clear dependency-mismatch message naming the fix (`uv sync --frozen` or a clean
+  bounded install). (#743, #754)
 - **A sandboxed agent's `.venv` matches `uv.lock`.** The sandbox image had no uv, so a
   folder's setup fell back to `pip install -e .[...]`, which picks the newest versions rather
   than the locked ones, and once marked done it was never set up again: Codex could not run
