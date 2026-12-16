@@ -404,7 +404,8 @@ store write (project writes are admin-only): routing is suppressed and the page 
   characters and sent once per session (and again only when it changes), so it costs a few hundred
   tokens per session, not per turn. Project memory (`lessons`) is kept per project.
 - **Hand-over.** When the lease moves, the transport posts the brief plus the last round state into
-  the topic, so the acting coordinator starts with the same context.
+  the topic and points the acting coordinator at the tracking issue's living plan, so it starts
+  with the same context.
 - Routing's `Facts.coordinator` becomes the **project** lease holder for a project's topics.
 
 ### 6.4 Non-members ignore a project, in the transport (D5, confirmed)

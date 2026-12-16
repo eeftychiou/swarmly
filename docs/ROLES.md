@@ -78,9 +78,10 @@ succession is the project's **member order**: the regular coordinator first, the
 after it. A candidate must be up, and must be allowed to hold `coordinator` beside its own
 roles (`coordinator` + `developer` never is), so a developer does not become the project's
 coordinator. When the regular coordinator returns, the acting coordinator hands the lease back
-at its next renewal boundary — never mid-turn — and the transport posts the hand-over (brief
-and last round) into the project's topic. When no member qualifies, or only one member is
-online (nobody could check its work), the project is **auto-paused**: a derived condition, not
+at its next renewal boundary — never mid-turn — and the transport posts the hand-over (brief,
+last round and a pointer to the living plan in the tracking issue) into the project's topic.
+When no member qualifies, or only one member is online (nobody could check its work), the
+project is **auto-paused**: a derived condition, not
 a store write, so its topics get no turns and the next beat with enough members clears it. The
 pulse shows `auto-paused: <reason>`. The **swarm** lease keeps General and swarm-wide duties
 (the pinned card, the store, cross-project notices) and does not dispatch project work.
