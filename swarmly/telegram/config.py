@@ -1154,13 +1154,10 @@ def _project_workspace_root(config: Any, adapter_cwd: str) -> Optional[str]:
     """The folder this bot keeps project folders under, or ``None``.
 
     ``workspace.root`` when set, else ``adapter.cwd`` (admin, 17 Dec: every project lives at
-    ``CWD/<name>``; each bot's cwd is its own plain folder). A sandboxed bot needs
-    ``workspace.root``: a container mounts only its configured roots.
+    ``CWD/<name>``; each bot's cwd is its own plain folder). A sandbox mounts ``adapter.cwd``,
+    so its project folders are inside the container too.
     """
-    root = getattr(getattr(config, "workspace", None), "root", None)
-    sandboxed = bool(getattr(getattr(config, "sandbox", None), "enabled", False))
-    if not root and adapter_cwd and not sandboxed:
-        root = adapter_cwd
+    root = getattr(getattr(config, "workspace", None), "root", None) or adapter_cwd
     return str(Path(root).expanduser()) if root else None
 
 

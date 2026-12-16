@@ -108,6 +108,15 @@ class TestProjectFolderUnderCwd(unittest.TestCase):
             cfg = make_config(adapter={"type": "echo", "cwd": str(main)})
             self.assertEqual(project_cwd_for(cfg, "app", "org/repo"), str(main))
 
+    def test_a_sandboxed_bot_keeps_projects_under_its_cwd(self):
+        # The sandbox mounts adapter.cwd, so CWD/<name> is inside the container too.
+        from swarmly.telegram.config import project_cwd_for
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(adapter={"type": "echo", "cwd": tmp},
+                              sandbox={"backend": "docker"})
+            self.assertTrue(cfg.sandbox.enabled)
+            self.assertEqual(Path(project_cwd_for(cfg, "app", "org/app")), Path(tmp) / "app")
+
     def test_workspace_root_wins_over_the_cwd(self):
         from swarmly.telegram.config import project_cwd_for
         with tempfile.TemporaryDirectory() as tmp:
