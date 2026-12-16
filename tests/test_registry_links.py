@@ -431,6 +431,48 @@ class LinkFlowTests(unittest.TestCase):
         self.assertIn("names no repository", link.channel.sent[0][0])
         self.assertEqual(link.channel.briefs, [])
 
+    def test_a_refused_pin_does_not_use_the_topic_wake_slot(self):
+        link = self.link()
+        link.channel.config.projects = {}
+        self._record(link)
+
+        async def go():
+            link.note_pin(-100, 55, ["#12"], 1)
+            await asyncio.gather(*list(link._tasks))
+            link.clock.t += 1
+            link.note_reply(-100, 55, "PHASE: #700 done")
+            await asyncio.gather(*list(link._tasks))
+
+        with self.assertLogs("swarmly.telegram", level="WARNING") as captured:
+            asyncio.run(go())
+        logs = "\n".join(record.getMessage() for record in captured.records)
+        self.assertIn("names no repository", logs)
+        self.assertIn("PHASE: #700 done", logs)
+        self.assertEqual(len(link.channel.sent), 2)
+        self.assertEqual(len(link.channel.briefs), 1)
+        self.assertIn("#700 is not linked", link.channel.briefs[0])
+
+    def test_the_sender_wake_throttle_is_per_topic(self):
+        link = self.link()
+        self._record(link)
+
+        async def go():
+            link.note_reply(-100, 55, "PHASE: #700 done")
+            await asyncio.gather(*list(link._tasks))
+            link.clock.t += 1
+            link.note_reply(-100, 56, "PHASE: #701 done")
+            await asyncio.gather(*list(link._tasks))
+
+        with self.assertLogs("swarmly.telegram", level="WARNING") as captured:
+            asyncio.run(go())
+        logs = "\n".join(record.getMessage() for record in captured.records)
+        self.assertIn("PHASE: #700 done", logs)
+        self.assertIn("PHASE: #701 done", logs)
+        self.assertEqual(len(link.channel.sent), 2)
+        self.assertEqual(len(link.channel.briefs), 2)
+        self.assertIn("#700 is not linked", link.channel.briefs[0])
+        self.assertIn("#701 is not linked", link.channel.briefs[1])
+
     def test_a_new_refusal_line_in_one_topic_posts_a_notice_but_wakes_once_per_window(self):
         link = self.link()
         self._record(link)
