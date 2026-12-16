@@ -54,6 +54,15 @@ def warnings_from_api_watch():
         logger.setLevel(previous)
 
 
+def status_labels(line, section):
+    """The labels listed in one section of a status line, e.g. topics ['dm', 'general']."""
+    marker = section + " ("
+    if marker not in line:
+        return []
+    listed = line.split(marker, 1)[1].split(")", 1)[0]
+    return [entry.rsplit(" ", 1)[0] for entry in listed.split(" · ") if entry]
+
+
 def fingerprint_matches_of(records):
     out = []
     for record in records:
@@ -286,9 +295,18 @@ class CountingTests(ApiWatchCase, unittest.TestCase):
         self.call(watch, SendMessage(chat_id=-1, text="topic boundary", message_thread_id=7),
                   result=object())
         line = watch.status_line(now=1000.0)
-        self.assertIn("general 1", line)
-        self.assertIn("tg-7 1", line)
-        self.assertNotIn("dm", line)
+        topics = status_labels(line, "topics")
+        self.assertIn("general", topics)
+        self.assertIn("tg-7", topics)
+        self.assertNotIn("dm", topics)
+
+    def test_a_label_that_merely_contains_dm_is_not_the_dm_label(self):
+        line = ("api since 00:00Z: 2 calls (sendMessage 2), "
+                "topics (admin 1 · general 1), kinds (other 2), 429s 0, conflicts 0")
+        topics = status_labels(line, "topics")
+        self.assertIn("admin", topics)
+        self.assertIn("general", topics)
+        self.assertNotIn("dm", topics)
 
     def test_empty_status_line_says_no_calls_yet(self):
         watch = self.watch(Clock(1000.0))
