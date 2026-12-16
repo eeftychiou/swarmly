@@ -10362,11 +10362,12 @@ class AgentChannel:
                     fresh = False
                 if fresh:
                     return str(hit[1])
-        try:
-            if self._registry_item_done(item):
-                return "done"
-        except Exception:                          # noqa: BLE001 - unknown keeps the row
-            logger.debug("owed: could not read the registry for %s", item, exc_info=True)
+        if repo:
+            try:
+                if self._registry_item_done(item, repo=repo):
+                    return "done"
+            except Exception:                      # noqa: BLE001 - unknown keeps the row
+                logger.debug("owed: could not read the registry for %s", item, exc_info=True)
         return None
 
     def _owed_ref_closed(self, row: Any) -> bool:
@@ -11847,11 +11848,13 @@ class AgentChannel:
             refs = issue_refs("\n".join(block for _handle, block in blocks) or str(text or ""))
         return refs[0] if refs else ""
 
-    def _registry_item_done(self, item: str) -> bool:
+    def _registry_item_done(self, item: str, repo: str = "") -> bool:
         """Whether the registry shows the work item ``#N`` finished (local read only).
 
         The repo counts as well as the number (#429 review): #424 in another repo is not this
-        repo's #424, and the registry links carry the whole URL.
+        repo's #424, and the registry links carry the whole URL. *repo* scopes the check to
+        one repo when the caller knows it (#801); without it the configured projects' repos
+        are accepted, which is what a hand-off that names only ``#N`` has always done.
         """
         from swarmly.state import keys as K
         store = self.state_link.store
@@ -11860,6 +11863,7 @@ class AgentChannel:
         wanted = str(item or "").strip().lstrip("#")
         if not wanted:
             return False
+        only_repo = str(repo or "").strip().lower()
         repos = {str(settings.repo).strip().lower() for settings in self.effective_projects().values()
                  if getattr(settings, "repo", None) and getattr(settings, "enabled", True)}
         for key in store.keys("topic/"):
@@ -11873,7 +11877,11 @@ class AgentChannel:
                                   str(link.get("ref") or ""), re.I)
                 if found is None or found.group(2) != wanted:
                     continue
-                if repos and found.group(1).lower() not in repos:
+                link_repo = found.group(1).lower()
+                if only_repo:
+                    if link_repo != only_repo:
+                        continue
+                elif repos and link_repo not in repos:
                     continue
                 status = str(link.get("status") or "").strip().lower()
                 phase = str(link.get("phase") or "").strip().lower()
