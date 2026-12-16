@@ -421,18 +421,18 @@ class GitHubClient:
                 logger.debug("pr_checks(%s, %s): not a pull request: %s", repo, number,
                              err.strip())
                 return None
-            logger.warning("pr_checks(%s, %s) failed (code %d): %s", repo, number, code,
-                           err.strip())
+            logger.debug("pr_checks(%s, %s) failed (code %d): %s", repo, number, code,
+                         err.strip())
             raise GitHubError(
                 f"pr_checks({repo}, {number}) failed (code {code}): {err.strip()}")
         try:
             data = json.loads(out)
         except Exception as exc:
-            logger.warning("failed to parse pr_checks json: %s", exc)
+            logger.debug("failed to parse pr_checks json: %s", exc)
             raise GitHubError(
                 f"pr_checks({repo}, {number}): unreadable answer ({exc})") from exc
         if not isinstance(data, dict):
-            logger.warning("failed to parse pr_checks json: expected an object")
+            logger.debug("failed to parse pr_checks json: expected an object")
             raise GitHubError(f"pr_checks({repo}, {number}): unreadable answer")
         try:
             return checks_from_rollup(
@@ -444,7 +444,7 @@ class GitHubClient:
                 pr_state=str(data.get("state") or ""),
             )
         except Exception as exc:
-            logger.warning("failed to parse pr_checks json: %s", exc)
+            logger.debug("failed to parse pr_checks json: %s", exc)
             raise GitHubError(
                 f"pr_checks({repo}, {number}): unreadable answer ({exc})") from exc
 
