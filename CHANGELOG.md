@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **Agents repair their own `.venv`.** Every turn's "Dev environment" line, and the QA role,
+  now say the environment is the agent's to manage: a missing package or a version off
+  `uv.lock` is fixed in `.venv` (`uv sync --frozen --all-extras`), not asked of the operator.
 - **Dependencies stay on the known-good aiogram/pydantic pair.** aiogram 3.33+ builds its
   `RichTextUnion` with pydantic's unhashable `FailFast`, so `import aiogram` raises
   `TypeError: unhashable type: 'FailFast'` and test collection dies on a fresh pip env while

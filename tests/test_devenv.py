@@ -143,6 +143,18 @@ class TestAutoPlan(unittest.TestCase):
         self.assertEqual(plan.steps, [])
         self.assertIn("uv is not installed", plan.ready)
 
+    def test_every_line_says_the_env_is_the_agents_to_repair(self):
+        """#747: a bot with a broken .venv repairs it rather than asking the operator."""
+        ready = dv.DevenvManager(dv.DevenvSettings(), FakeRunner(), posix=True,
+                                 python="python3").ensure(
+            str(folder(**{"pyproject.toml": PYPROJECT})))
+        failed = dv.DevenvManager(dv.DevenvSettings(), FakeRunner(fail_at="pip"), posix=True,
+                                  python="python3").ensure(
+            str(folder(**{"pyproject.toml": PYPROJECT})))
+        for line in (ready, failed):
+            self.assertIn(dv.SELF_REPAIR, line)
+            self.assertIn("Do not ask the operator", line)
+
     def test_the_manager_asks_for_uv_only_when_a_sync_is_due(self):
         root = folder(**{"pyproject.toml": PYPROJECT, "uv.lock": "lock"})
         (root / ".venv").mkdir()
