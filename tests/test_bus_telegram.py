@@ -154,6 +154,8 @@ class TelegramBusDoesNotFetchGitTests(unittest.TestCase):
         from swarmly.telegram.relay import NoBusError, post_and_notify
         with tempfile.TemporaryDirectory() as tmp:
             channel = self.channel(tmp)
+            # root= passes the earlier "no bus.repo" check, so the missing-transport guard
+            # is the check that refuses (#787).
             with mock.patch("swarmly.bus.GitTransport",
                             side_effect=AssertionError("built a git transport")):
                 with self.assertRaises(NoBusError) as caught:
