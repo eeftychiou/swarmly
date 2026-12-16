@@ -70,6 +70,10 @@ adapter:
 # security:
 #   honeytokens: true
 #   honeytokens_file: ~/.swarmly/honeytokens.json   # the default
+#   # Signed quarantine releases (#676): the admin's Ed25519 public key (base64) pinned on
+#   # every bot; the private key stays in the transport env named below, never here.
+#   admin_public_key: "<base64 public key>"
+#   admin_signing_key_env: SWARMLY_ADMIN_SIGNING_KEY
 
 # Optional: GitHub identity and notifications backstop (required when projects configured)
 # github:

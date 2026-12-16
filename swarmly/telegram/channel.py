@@ -4006,7 +4006,9 @@ class AgentChannel:
         until = data.get("until")
         until = float(until) if isinstance(until, (int, float)) else None
         if ref == "honeytoken" and self._self_quarantine_event \
-                and self._self_quarantine_event in self._quarantine_released:
+                and (self._self_quarantine_event in self._quarantine_released
+                     or self._signed_release_covers(self._self_quarantine_event,
+                                                    self.config.identity.alias)):
             # The release was saved but the unfreeze was not (a crash between the two):
             # the event is released, so the security stop is over (#573 B3).
             logger.info("quarantine: %s's trip was already released before the restart; "
@@ -12822,7 +12824,7 @@ class AgentChannel:
                                    allow_when_frozen=True)
 
         # /unquarantine[@bot] <code>: the admin's card code releases a quarantine (#561).
-        release_reply = self._handle_unquarantine(event)
+        release_reply = await self._handle_unquarantine(event)
         if release_reply == "":
             return None
         if release_reply is not None:
@@ -13674,9 +13676,94 @@ class AgentChannel:
         since = record.get("since")
         return f"self:{since}" if since else ""
 
-    def _quarantine_released_event(self, record: Any) -> bool:
+    def _admin_release_public_key(self) -> str:
+        """The pinned Ed25519 public key that verifies signed quarantine releases (#676)."""
+        return str(getattr(getattr(self.config, "security", None),
+                           "admin_public_key", "") or "").strip()
+
+    def _signed_release_covers(self, event: str, alias: Optional[str] = None) -> bool:
+        """Whether the shared store holds the admin's valid signature releasing *event*."""
+        event = str(event or "").strip()
+        if not event:
+            return False
+        link = getattr(self, "state_link", None)
+        releases = getattr(link, "quarantine_releases", None) or {}
+        record = releases.get(event) if isinstance(releases, Mapping) else None
+        if not isinstance(record, Mapping):
+            return False
+        from swarmly.telegram import admin_release
+        return admin_release.verify_release(record, event, self._admin_release_public_key(),
+                                            alias=alias)
+
+    def _quarantine_released_event(self, record: Any, alias: Optional[str] = None) -> bool:
         event = self._quarantine_event(record)
-        return bool(event) and event in self._quarantine_released
+        if not event:
+            return False
+        if event in self._quarantine_released:
+            return True
+        return self._signed_release_covers(event, alias)
+
+    def _signed_release_record(self, event: str, aliases: List[str]) -> Optional[Dict[str, Any]]:
+        """Mint the admin-signed release record when the admin's signing key is configured.
+
+        The private key comes from the environment variable ``security.admin_signing_key_env``
+        (never config.yaml or a chat); without it the local release still works, but no signed
+        record is published for peers."""
+        event = str(event or "").strip()
+        names = [str(alias).strip().lower() for alias in aliases or () if str(alias).strip()]
+        if not event or not names:
+            return None
+        security = getattr(self.config, "security", None)
+        env_name = str(getattr(security, "admin_signing_key_env", "") or "").strip()
+        private_key = os.environ.get(env_name, "").strip() if env_name else ""
+        if not private_key:
+            return None
+        from swarmly.telegram import admin_release
+        return admin_release.sign_release(event, names, private_key, at=self._wall())
+
+    async def _publish_signed_release(self, event: str, aliases: List[str]) -> None:
+        """Store the signed release record so every peer's quarantine fold honors it."""
+        record = self._signed_release_record(event, aliases)
+        if record is None:
+            return
+        link = getattr(self, "state_link", None)
+        wrote = getattr(link, "write_quarantine_release", None)
+        if not callable(wrote):
+            return
+        try:
+            await wrote(event, record)
+        except Exception:                              # noqa: BLE001 - release still local
+            logger.warning("quarantine: could not publish the signed release for %s",
+                           event, exc_info=True)
+
+    def _adopt_signed_releases(self) -> None:
+        """Apply shared admin-signed releases to this bot's own quarantine state (#676)."""
+        link = getattr(self, "state_link", None)
+        releases = getattr(link, "quarantine_releases", None) or {}
+        if not isinstance(releases, Mapping) or not releases:
+            return
+        from swarmly.telegram import admin_release
+        public_key = self._admin_release_public_key()
+        changed = False
+        for event, record in list(releases.items()):
+            if not admin_release.verify_release(record, event, public_key):
+                continue
+            if event in self._quarantine_released:
+                continue
+            aliases = [alias for alias, held in self._quarantine_view().items()
+                       if self._quarantine_event(held) == event]
+            signed_aliases = [str(item) for item in (
+                record.get("aliases") if isinstance(record, Mapping)
+                and isinstance(record.get("aliases"), list) else [])]
+            self._remember_own_trip(event)
+            self._quarantine_released[event] = self._wall()
+            for alias in set(aliases) | set(signed_aliases):
+                self._sticky_quarantine.pop(str(alias).lower(), None)
+                self._local_quarantine.pop(str(alias).lower(), None)
+            changed = True
+            self._after_release(event)
+        if changed:
+            self._save_quarantine()
 
     def _release_order(self) -> List[str]:
         """Every bot alias, deterministic and identical on every bot: sorted, people out."""
@@ -13711,9 +13798,9 @@ class AgentChannel:
     def _event_records(self, view: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
         """event id -> one record, for the view's active quarantines."""
         found: Dict[str, Dict[str, Any]] = {}
-        for record in view.values():
+        for alias, record in view.items():
             event = self._quarantine_event(record)
-            if event and event not in found and not self._quarantine_released_event(record):
+            if event and event not in found and not self._quarantine_released_event(record, alias):
                 found[event] = record
         return found
 
@@ -13849,11 +13936,14 @@ class AgentChannel:
         if own:
             self._self_quarantine_event = event
 
-    def _release_with_code(self, code: str, *, now: Optional[float] = None) -> Optional[List[str]]:
+    def _release_with_code(self, code: str, *, now: Optional[float] = None,
+                           event: Optional[str] = None) -> Optional[List[str]]:
         """Clear the event a valid, unused, unexpired code belongs to; None when refused."""
         moment = time.time() if now is None else now
         wanted = self._code_hash(code)
-        for event, card in list(self._quarantine_cards.items()):
+        for held_event, card in list(self._quarantine_cards.items()):
+            if event is not None and held_event != str(event):
+                continue
             if not isinstance(card, dict) or card.get("used"):
                 continue
             kept = str(card.get("code_hash") or "")
@@ -13865,17 +13955,18 @@ class AgentChannel:
                 continue
             if moment - at > self.RELEASE_CODE_TTL:
                 continue
-            self._remember_own_trip(event)
-            aliases = self._aliases_of_event(event)
+            self._remember_own_trip(held_event)
+            aliases = self._aliases_of_event(held_event)
+            self._last_release_event = held_event
             card["used"] = moment
-            self._quarantine_released[event] = moment
+            self._quarantine_released[held_event] = moment
             for alias in aliases:
                 self._sticky_quarantine.pop(alias, None)
                 self._local_quarantine.pop(alias, None)
             self._save_quarantine()
-            self._after_release(event)
+            self._after_release(held_event)
             logger.warning("quarantine: released %s for %s", ", ".join(aliases) or "the event",
-                           event)
+                           held_event)
             return aliases
         return None
 
@@ -13897,6 +13988,7 @@ class AgentChannel:
         me = str(self.config.identity.alias or "").strip().lower()
         if not me:
             return
+        self._adopt_signed_releases()
         record = self._quarantine_view().get(me)
         # A bot that tripped its own decoy keeps its honeytoken stop; a sibling inheriting
         # that self record is not its own trip and freezes like any other sibling (#573).
@@ -13911,6 +14003,12 @@ class AgentChannel:
         elif not held and self._freeze_ref == "quarantine":
             self._set_frozen(False, None)
             logger.info("quarantine: %s is no longer quarantined; unfrozen", me)
+        elif (not record and self._freeze_ref == "honeytoken"
+              and self._self_quarantine_event
+              and (self._self_quarantine_event in self._quarantine_released
+                   or self._signed_release_covers(self._self_quarantine_event, me))):
+            self._set_frozen(False, None)
+            logger.info("quarantine: %s's own trip is released and unfrozen", me)
 
     def _quarantine_view(self) -> Dict[str, Dict[str, Any]]:
         """The active quarantine records: verified shared ones, the sticky ones (#570), and
@@ -13922,22 +14020,22 @@ class AgentChannel:
             link = getattr(self, "state_link", None)
             shared = getattr(link, "quarantine", None) or {}
             for alias, record in shared.items():
-                if self._quarantine_released_event(record):
+                if self._quarantine_released_event(record, alias):
                     continue
                 changed = self._remember_verified(alias, record) or changed
                 kept = self._sticky_quarantine.get(str(alias).lower())
-                if kept is not None and not self._quarantine_released_event(kept):
+                if kept is not None and not self._quarantine_released_event(kept, alias):
                     records[str(alias).lower()] = kept
         except Exception:                              # noqa: BLE001 - never stop routing
             logger.warning("quarantine: the shared view could not be read", exc_info=True)
         # A verified record stays until 1.4's release path, even if the store's copy is gone
         # (a delete) or was replaced by someone else's write (#570 review, item 2).
         for alias, record in self._sticky_quarantine.items():
-            if not self._quarantine_released_event(record):
+            if not self._quarantine_released_event(record, alias):
                 records.setdefault(alias, record)
         records.update({alias: record for alias, record
                         in (getattr(self, "_local_quarantine", None) or {}).items()
-                        if not self._quarantine_released_event(record)})
+                        if not self._quarantine_released_event(record, alias)})
         # 1.5: one evidence-bearing record covers every alias on that host, derived here
         # rather than written again. The desk is never quarantined by a record.
         desk_alias = self._desk_alias()
@@ -14422,12 +14520,14 @@ class AgentChannel:
         r"^\s*(?:\[[^\]\n]{1,40}\]\s*)?/unquarantine(?:@[A-Za-z0-9_]+)?\s+"
         r"(?P<code>\d{6})\b", re.IGNORECASE)
 
-    def _handle_unquarantine(self, event: ChannelEvent) -> Optional[str]:
+    async def _handle_unquarantine(self, event: ChannelEvent) -> Optional[str]:
         """``/unquarantine[@bot] <code>``: the admin's code releases every alias of an event.
 
         Every peer checks the admin's own account and the code, clears its own view and
-        records the event as released, so a replay of the same code is refused. Only the
-        addressed bot (or the coordinator for a bare command) answers.
+        records the event as released, so a replay of the same code is refused. The bot
+        handling the admin's command also mints the admin-signed shared release record when
+        the signing key is configured (#676). Only the addressed bot (or the coordinator for
+        a bare command) answers.
         """
         parsed = parse_command(event.text or "")
         if not parsed or parsed[0] != "unquarantine":
@@ -14451,6 +14551,10 @@ class AgentChannel:
         if released is None:
             return ("⛔ that code is not valid, has expired, or was already used"
                     if named else "")
+        released_event = str(getattr(self, "_last_release_event", "") or "")
+        if released_event:
+            await self._publish_signed_release(released_event, released)
+            self._last_release_event = ""
         if not named:
             return ""
         return (f"▶ released {', '.join(released)}." if released
@@ -16238,7 +16342,7 @@ class AgentChannel:
         from swarmly.state.records import now_iso
         from swarmly.telegram import governance as gov
 
-        store = self.state_link.store
+        store = getattr(self.state_link, "store", None)
         if args and args[0].lower() == "list":
             if not speaks:
                 return ""
@@ -16278,6 +16382,23 @@ class AgentChannel:
                     "/approve revoke owner/repo#N") if speaks else ""
 
         action = args[0].lower()
+        if action == "release":
+            if len(args) != 3:
+                return "Usage: /approve release <event> <code>" if speaks else ""
+            event_id, code = args[1], args[2]
+            if not re.fullmatch(r"\d{6}", code):
+                return ("⛔ that code is not valid, has expired, or was already used"
+                        if speaks else "")
+            released = self._release_with_code(code, event=event_id)
+            if released is None:
+                return ("⛔ that code is not valid for that event, has expired, or was "
+                        "already used") if speaks else ""
+            await self._publish_signed_release(event_id, released)
+            self._last_release_event = ""
+            if not speaks:
+                return ""
+            return (f"▶ released {', '.join(released)}." if released
+                    else "▶ released the quarantine.")
         if action == "revoke":
             if len(args) != 2:
                 return "Usage: /approve revoke owner/repo#N" if speaks else ""
