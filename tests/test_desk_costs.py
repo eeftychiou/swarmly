@@ -266,6 +266,23 @@ class PartialMonthTests(unittest.TestCase):
         self.assertAlmostEqual(february["by_project"][""]["plan_fees_usd"], 200.0,
                                places=6)
 
+    def test_a_month_before_ledger_history_has_no_unallocated_plan_fees(self):
+        """#724: there are no rows before history, not an idle plan paying its fee."""
+        rows = [entry("Claudebot", ts(2026, 12, 10), account="claude-max",
+                      tokens_in=1000, tokens_out=500, cost_est_usd=0.1)]
+        for month in ("2020-01", "2026-11"):
+            with self.subTest(month=month):
+                report = self.costs.month_costs(rows, self.book, month)
+                self.assertIs(report["partial"], False)
+                self.assertAlmostEqual(report["totals"]["unallocated_usd"], 0.0, places=6)
+                self.assertAlmostEqual(report["totals"]["plan_fees_usd"], 0.0, places=6)
+                for account_id in ("claude-max", "chatgpt-pro", "google-ultra"):
+                    self.assertAlmostEqual(
+                        report["accounts"][account_id]["unallocated_usd"], 0.0, places=6)
+        # Positive control: a month after history with no rows still shows idle plan fees.
+        after = self.costs.month_costs(rows, self.book, "2027-01")
+        self.assertAlmostEqual(after["totals"]["unallocated_usd"], 650.0, places=6)
+
     def test_a_month_with_no_rows_is_not_partial(self):
         rows = [entry("Claudebot", ts(2026, 12, 10), account="claude-max",
                       tokens_in=10, tokens_out=5)]

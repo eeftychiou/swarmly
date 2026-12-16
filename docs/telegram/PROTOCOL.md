@@ -885,25 +885,46 @@ cross-role rules so every turn's prompt stays compact:
     the coordinator role; see [ROLES.md](../ROLES.md)).
 
 
-### Approval cards for protected paths (issue #674)
+### Approval cards for protected paths (issues #674, #758)
 
 A protected-path push is refused inside the offline `gh`/`git` wrapper, which cannot ask the
 admin a question. It reports the refusal on the drift inbox with structured detail (`repo`,
 `branch`, the exact offending head, the files, the subject, who pushed); the transport's beat
-posts **one card** in the reporting bot's topic:
+posts **one card** in the reporting bot's topic. The same card also posts as soon as an open
+PR touching a protected path is seen with its head known (a GitHub poll, or a bot naming or
+linking the PR in a topic), so a coordinator that correctly waits for approval does not need a
+refused merge first (#774). The card carries:
 
 - the card reads without a commit id: repo#PR and PR title, author, the protected files, who
   asked, and the head **short** (7) for the record only;
-- `✅ Approve` is admin-only and two-tap, through the same `control_press` codes; the second
-  tap writes exactly the governance entry `/approve` writes, for the full head the card
-  binds, and posts an audit line naming the presser, time and full head;
-- `🔗 Open PR` appears only when a PR exists; a local-only push gets prose and one button;
+- **why this is two-step.** The bots' gates verify the change (review, Security where
+  required, QA, CI); the admin's sign-off on the exact head sha is recorded independently, so
+  no bot can approve a protected path alone and no bot gate stands in for the admin's
+  approval. The card says this, and the Approve press is admin-only and two-tap: the first
+  tap arms the confirmation for that card, and only then does the second tap write exactly
+  the governance entry `/approve` writes, for the full head the card binds, and post an
+  audit line naming the presser, time and full head. A typed confirm before the first tap
+  is refused;
+- the card carries **one decision pair** on its first row: `✅ Approve` and `✖️ Dismiss`;
+  `🔗 View PR on GitHub` is a secondary URL link on its own row below them, only there to
+  open the PR for inspection -- it records nothing, and a local-only push has prose and the
+  decision pair without a dead link;
+- **no time limit while the head is unchanged.** The card lives in the bot's persisted card
+  file, so it is still actionable after a restart or a long delay. Once armed by the first
+  tap, Approve's confirmation stays valid across restarts and hours as well: it is bound to
+  the card (its durable code), not a short-lived control code. It is invalidated only when
+  the head moves, the card is superseded, the admin presses `✖️ Dismiss`, or the commit is
+  approved (a `revoke` makes a live card live again, and the next Approve tap arms a fresh
+  confirmation);
+- `✖️ Dismiss` closes the card without approving it (admin-only, one tap); its buttons are
+  removed and presses are refused until a genuinely newer push of the commit posts a fresh
+  card;
 - the card key is `repo@full-head`, so the same commit pushed again edits the card in place,
   and any other commit marks it stale, refuses its press with "head moved to `<sha7>`; a
   fresh card follows" and posts the fresh card;
 - if the button message cannot be delivered, the transport posts the literal
   `/approve owner/repo#N <short-sha>` line; `/approve list` shows each waiting card's short
-  head and age (and marks a stale one).
+  head and age (marking a stale or dismissed one).
 
 `/approve` stays typed for scripting and keeps writing the same store; it is the fallback,
 never the request.

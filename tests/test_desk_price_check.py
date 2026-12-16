@@ -528,6 +528,83 @@ class PreservationTests(unittest.TestCase):
         self.assertAlmostEqual(proposals[0]["proposed"]["usd_per_mtok"]["in"], 0.4,
                                places=9)
 
+    def test_preferred_model_match_accepts_only_the_exact_base_before_a_trailing_star(self):
+        cases = [
+            ("foo*", "foo", True),
+            ("foo*", "foo-0731", False),
+            ("foo*", "foo*", False),
+            ("*", "foo", False),
+            ("claude-*-sonnet", "claude-3-5-sonnet", False),
+            # a literal wildcard model id is still the exact base of a trailing-star pattern
+            ("claude-*-sonnet*", "claude-*-sonnet", True),
+            ("foo?", "foo", False),
+            ("foox", "foo", False),
+            ("foo", "foo", False),
+        ]
+        for pattern, model, expected in cases:
+            with self.subTest(pattern=pattern, model=model):
+                self.assertIs(self.pc._preferred_model_match(pattern, model), expected)
+
+    def test_an_inner_wildcard_glob_row_still_lists_every_match(self):
+        current = prices_mod.PriceRow.from_dict({
+            "id": "claude/claude-sonnet", "adapter": "claude",
+            "model": "claude-*-sonnet", "valid_from": "2026-12-14",
+            "usd_per_mtok": {"in": 0.30, "out": 1.20},
+            "source": "https://www.anthropic.com/pricing",
+            "as_of": "2026-12-14"})
+        payload = {"data": [
+            {"id": "anthropic/claude-3-5-sonnet",
+             "pricing": {"prompt": "0.0000004", "completion": "0.0000015"}},
+            {"id": "anthropic/claude-3-7-sonnet",
+             "pricing": {"prompt": "0.0000005", "completion": "0.0000016"}},
+        ]}
+        parsed = self.pc.parse_openrouter(payload, as_of="2026-12-16")
+        proposals = self.pc.diff_prices(single_book(current), parsed)
+        self.assertEqual([p["source"]["upstream_id"] for p in proposals],
+                         ["anthropic/claude-3-5-sonnet",
+                          "anthropic/claude-3-7-sonnet"])
+        # both target the same row key with different rates: accept_diff refuses both
+        with self.assertRaises(self.pc.PriceCheckError) as caught:
+            self.pc.accept_diff(proposals, [p["proposal_id"] for p in proposals])
+        self.assertIn("conflicting accepted proposals", str(caught.exception))
+
+    def test_a_glob_row_without_a_base_model_entry_offers_all_its_snapshots(self):
+        current = prices_mod.PriceRow.from_dict({
+            "id": "dsh/deepseek-v4-flash", "adapter": "dsh",
+            "model": "deepseek-v4-flash*", "valid_from": "2026-12-14",
+            "usd_per_mtok": {"in": 0.30, "cache_read": 0.006, "out": 1.20},
+            "source": "https://api-docs.deepseek.com/quick_start/pricing",
+            "as_of": "2026-12-14"})
+        payload = {"data": [
+            {"id": "deepseek/deepseek-v4-flash-0731",
+             "pricing": {"prompt": "0.00000009", "completion": "0.00000036"}},
+            {"id": "deepseek/deepseek-v4-flash-vision-exp",
+             "pricing": {"prompt": "0.0000002156", "completion": "0.0000008"}},
+        ]}
+        parsed = self.pc.parse_openrouter(payload, as_of="2026-12-16")
+        proposals = self.pc.diff_prices(single_book(current), parsed)
+        self.assertEqual([p["source"]["upstream_id"] for p in proposals],
+                         ["deepseek/deepseek-v4-flash-0731",
+                          "deepseek/deepseek-v4-flash-vision-exp"])
+
+    def test_a_lone_star_glob_row_offers_every_match(self):
+        current = prices_mod.PriceRow.from_dict({
+            "id": "dsh/all-models", "adapter": "dsh", "model": "*",
+            "valid_from": "2026-12-14",
+            "usd_per_mtok": {"in": 0.30, "out": 1.20},
+            "source": "https://api-docs.deepseek.com/quick_start/pricing",
+            "as_of": "2026-12-14"})
+        payload = {"data": [
+            {"id": "deepseek/deepseek-flash",
+             "pricing": {"prompt": "0.0000004", "completion": "0.0000015"}},
+            {"id": "deepseek/deepseek-v4-pro",
+             "pricing": {"prompt": "0.0000015", "completion": "0.0000045"}},
+        ]}
+        parsed = self.pc.parse_openrouter(payload, as_of="2026-12-16")
+        proposals = self.pc.diff_prices(single_book(current), parsed)
+        self.assertEqual([p["source"]["upstream_id"] for p in proposals],
+                         ["deepseek/deepseek-flash", "deepseek/deepseek-v4-pro"])
+
 
 class SkippedEntryTests(unittest.TestCase):
     def setUp(self):

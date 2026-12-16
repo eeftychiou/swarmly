@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 from types import SimpleNamespace as NS
 
 from tests.test_quarantine import GROUP, PEER_ID, channel, inbound  # noqa: F401 - fixtures
@@ -407,3 +409,352 @@ class TestTwoPostersWithDifferentViews(unittest.TestCase):
         for ch in (hermes, antigravity):
             self.assertEqual(ch._quarantine_cards[EVENT]["code_hash"],
                              ch._code_hash("222222"))
+
+
+class TestSignedReleases(unittest.TestCase):
+    """#676: admin-signed, event-scoped release records verified by every quarantine fold."""
+
+    def signed_channel(self, public_key, private_key=None):
+        cfg = make_config(security={"admin_public_key": public_key,
+                                    "admin_signing_key_env": "TEST_ADMIN_RELEASE_KEY"})
+        ch = channel(config=cfg)
+        if private_key is not None:
+            self._env = mock.patch.dict(
+                os.environ, {"TEST_ADMIN_RELEASE_KEY": private_key})
+            self._env.start()
+            self.addCleanup(self._env.stop)
+        return ch
+
+    def release_approval_card(self, ch, aliases=("codex",)):
+        from swarmly.telegram import approval_card as ac
+        request = ac.release_request(EVENT, aliases, asked_by="hermes", at=1.0)
+        ch._approval_cards[request.key] = ac.Card(
+            request=request, chat_id=GROUP, message_id=1)
+        return request
+
+    def test_an_admin_release_with_a_signing_key_publishes_a_release_record(self):
+        from swarmly.crypto import KeyPair
+        pair = KeyPair.generate_ed25519("admin")
+        ch = self.signed_channel(pair.public_key, pair.private_key)
+        quarantined(ch, "codex")
+        card(ch)
+        reply = command(ch)
+        self.assertIn("released codex", reply)
+        releases = getattr(ch.state_link, "quarantine_releases", {})
+        self.assertTrue(releases)
+        record = releases.get(EVENT, {})
+        self.assertEqual(record.get("event"), EVENT)
+        self.assertEqual(record.get("aliases"), ["codex"])
+        self.assertTrue(str(record.get("signature") or "").startswith("ed25519:"))
+
+    def test_a_legitimate_admin_release_mints_the_record_and_a_peer_adopts_it(self):
+        from swarmly.telegram import admin_release
+        private, public = admin_release.generate_keypair()
+        ch = self.signed_channel(public, private)
+        quarantined(ch, "codex")
+        card(ch)
+        reply = command(ch)
+        self.assertIn("released codex", reply)
+        record = ch.state_link.quarantine_releases[EVENT]
+        self.assertTrue(admin_release.verify_release(record, EVENT, public, alias="codex"))
+        self.assertEqual(record["aliases"], ["codex"])
+        # An offline peer that reads the signed record from the store adopts the release
+        # without ever seeing the admin's Telegram command.
+        peer = self.signed_channel(public)
+        peer._local_quarantine["codex"] = dict(ch._local_quarantine.get("codex") or {
+            "seen_by": "Hermes", "event": EVENT, "message_id": 1, "since": 1.0})
+        peer.state_link.quarantine_releases[EVENT] = record
+        # The signed record alone already filters the alias from the view (no local mark).
+        self.assertNotIn("codex", peer._quarantine_view())
+        self.assertNotIn(EVENT, peer._quarantine_released)
+        peer._enforce_self_quarantine()
+        self.assertNotIn("codex", peer._quarantine_view())
+        self.assertNotIn("codex", peer._local_quarantine)
+        self.assertIn(EVENT, peer._quarantine_released)
+
+    def test_a_forged_release_is_ignored_even_from_a_lease_holder(self):
+        from swarmly.telegram import admin_release
+        private, public = admin_release.generate_keypair()
+        other_private, _other_public = admin_release.generate_keypair()
+        ch = self.signed_channel(public)
+        ch.is_coordinator = lambda **kwargs: True
+        quarantined(ch, "codex")
+        ch._sticky_quarantine["codex"] = dict(ch._local_quarantine["codex"])
+        unsigned = {"kind": admin_release.KIND, "schema": admin_release.SCHEMA,
+                    "event": EVENT, "aliases": ["codex"], "at": 1000.0}
+        wrong_key = admin_release.sign_release(EVENT, ["codex"], other_private, at=1000.0)
+        for record in (unsigned, wrong_key, dict(unsigned, signature="ed25519:AAAA")):
+            ch.state_link.quarantine_releases[EVENT] = record
+            self.assertIn("codex", ch._quarantine_view())
+            self.assertFalse(ch._signed_release_covers(EVENT, "codex"))
+            # Adoption runs in _enforce_self_quarantine; it must not trust the record.
+            ch._enforce_self_quarantine()
+            self.assertIn("codex", ch._quarantine_view())
+            self.assertIn("codex", ch._local_quarantine)
+            self.assertIn("codex", ch._sticky_quarantine)
+            self.assertNotIn(EVENT, ch._quarantine_released)
+
+    def test_a_signed_release_adopts_only_its_signed_aliases(self):
+        from swarmly.telegram import admin_release
+        private, public = admin_release.generate_keypair()
+        ch = self.signed_channel(public)
+        ch._local_quarantine["codex"] = {
+            "seen_by": "Hermes", "event": EVENT, "message_id": 1, "since": 1.0}
+        ch._local_quarantine["deepseek"] = {
+            "seen_by": "Hermes", "event": EVENT, "message_id": 1, "since": 1.0}
+        ch._sticky_quarantine["codex"] = dict(ch._local_quarantine["codex"])
+        ch._sticky_quarantine["deepseek"] = dict(ch._local_quarantine["deepseek"])
+        ch.state_link.quarantine_releases[EVENT] = admin_release.sign_release(
+            EVENT, ["codex"], private, at=1000.0)
+        self.assertEqual(sorted(ch._quarantine_view()), ["deepseek"])
+        self.assertFalse(ch._signed_release_covers(EVENT, "deepseek"))
+        ch._enforce_self_quarantine()
+        self.assertEqual(sorted(ch._quarantine_view()), ["deepseek"])
+        self.assertNotIn("codex", ch._local_quarantine)
+        self.assertNotIn("codex", ch._sticky_quarantine)
+        self.assertIn("deepseek", ch._local_quarantine)
+        self.assertIn("deepseek", ch._sticky_quarantine)
+        self.assertNotIn(EVENT, ch._quarantine_released)
+
+    def test_a_marked_released_honeytoken_trip_unfreezes(self):
+        ch = channel()
+        ch._set_frozen(True, "honeytoken")
+        ch._self_quarantine_event = EVENT
+        ch._quarantine_released[EVENT] = time.time()
+        ch._enforce_self_quarantine()
+        self.assertFalse(ch._frozen)
+        self.assertIsNone(ch._freeze_ref)
+
+    def test_restart_recognizes_a_signed_release_without_a_local_mark(self):
+        from swarmly.telegram import admin_release
+        with tempfile.TemporaryDirectory() as tmp:
+            private, public = admin_release.generate_keypair()
+            cfg = make_config(state={"dir": tmp},
+                              security={"admin_public_key": public,
+                                        "admin_signing_key_env": "TEST_ADMIN_RELEASE_KEY"})
+            cfg.source_path = Path(tmp) / "config.yaml"
+            first = channel(config=cfg)
+            first._set_frozen(True, "honeytoken")
+            first._self_quarantine_event = EVENT
+            first._save_quarantine()
+            me = first.config.identity.alias.lower()
+            second = channel(config=cfg)
+            second.state_link.quarantine_releases[EVENT] = admin_release.sign_release(
+                EVENT, [me], private, at=time.time())
+            run(second._restore_freeze_state())
+            self.assertFalse(second._frozen)
+            self.assertIsNone(second._freeze_ref)
+
+    def test_an_unusable_signing_key_reports_local_only(self):
+        from swarmly.crypto import KeyPair
+        pair = KeyPair.generate_ed25519("admin")
+        ch = self.signed_channel(pair.public_key, "not-a-valid-private-key")
+        quarantined(ch, "codex")
+        card(ch)
+        with self.assertLogs("swarmly.telegram", level="WARNING") as logs:
+            reply = command(ch)
+        self.assertIn("released codex", reply)
+        self.assertIn("local only", reply)
+        self.assertTrue(any("not-a-valid-private-key" not in line and "local only" in line
+                            for line in logs.output), logs.output)
+        self.assertNotIn(EVENT, ch.state_link.quarantine_releases)
+
+    def test_a_signed_record_replayed_for_another_event_is_ignored(self):
+        from swarmly.telegram import admin_release
+        private, public = admin_release.generate_keypair()
+        ch = self.signed_channel(public)
+        ch._local_quarantine["codex"] = {
+            "seen_by": "Hermes", "event": "g:2", "message_id": 2, "since": 1.0}
+        record_for_other_event = admin_release.sign_release(EVENT, ["codex"], private,
+                                                            at=1000.0)
+        ch.state_link.quarantine_releases["g:2"] = record_for_other_event
+        self.assertIn("codex", ch._quarantine_view())
+        self.assertFalse(ch._signed_release_covers("g:2", "codex"))
+        # the signature binds the event and the aliases: editing either fails verification
+        tampered = dict(admin_release.sign_release("g:2", ["codex", "hermes"], private,
+                                                   at=1000.0), aliases=["codex"])
+        ch.state_link.quarantine_releases["g:2"] = tampered
+        self.assertIn("codex", ch._quarantine_view())
+
+
+    def test_typed_approve_release_without_code_uses_the_live_card(self):
+        from swarmly.telegram import admin_release
+        private, public = admin_release.generate_keypair()
+        ch = self.signed_channel(public, private)
+        quarantined(ch, "codex")
+        card(ch)
+        reply = run(ch.handle_event(admin(f"/approve@HermesBot release {EVENT}")))
+        self.assertIn("released codex", reply)
+        record = ch.state_link.quarantine_releases[EVENT]
+        self.assertTrue(admin_release.verify_release(record, EVENT, public, alias="codex"))
+        self.assertNotIn("codex", ch._quarantine_view())
+
+    def test_typed_approve_release_takes_the_same_signing_path(self):
+        from swarmly.telegram import admin_release
+        private, public = admin_release.generate_keypair()
+        ch = self.signed_channel(public, private)
+        quarantined(ch, "codex")
+        card(ch)
+        reply = run(ch.handle_event(admin(f"/approve@HermesBot release {EVENT} 123456")))
+        self.assertIn("released codex", reply)
+        self.assertNotIn("codex", ch._quarantine_view())
+        record = ch.state_link.quarantine_releases[EVENT]
+        self.assertTrue(admin_release.verify_release(record, EVENT, public, alias="codex"))
+        # a valid code for one event cannot be replayed as a release of another event
+        other = self.signed_channel(public, private)
+        quarantined(other, "codex")
+        card(other)
+        reply = run(other.handle_event(admin(f"/approve@HermesBot release g:2 123456")))
+        self.assertIn("not valid for that event", reply)
+        self.assertIn("codex", other._quarantine_view())
+        self.assertNotIn("g:2", other.state_link.quarantine_releases)
+
+    def test_the_release_card_approve_button_mints_the_signed_record(self):
+        from swarmly.telegram import admin_release
+        from swarmly.telegram import control_press as cp
+        from tests.test_control_center import FakeBot
+        from tests.test_quarantine import _bot
+        from tests.test_telegram_channel import ADMIN_ID
+        private, public = admin_release.generate_keypair()
+        with mock.patch.dict(os.environ, {"TEST_ADMIN_RELEASE_KEY": private}):
+            ch = _bot("Antigravity", "AntigravityBot",
+                      {"Hermes": "HermesBot", "Codex": "CodexBot"})
+            ch.config.security.admin_public_key = public
+            ch.config.security.admin_signing_key_env = "TEST_ADMIN_RELEASE_KEY"
+            ch.bot = FakeBot(shared_pin=True)
+            quarantined(ch, "codex")
+            run(ch._maybe_post_release_card(now=time.time()))
+            self.assertEqual(len(ch.bot.sent), 1)
+            sent = ch.bot.sent[-1]
+            self.assertIn("RELEASE event=", sent["text"])
+            markup = sent.get("reply_markup")
+            self.assertIsNotNone(markup, "release card carries an Approve button")
+            rows = markup["inline_keyboard"] if isinstance(markup, dict) \
+                else markup.inline_keyboard
+            callback = None
+            for row in rows:
+                for button in row:
+                    text = button["text"] if isinstance(button, dict) \
+                        else getattr(button, "text", "")
+                    data = button.get("callback_data") if isinstance(button, dict) \
+                        else getattr(button, "callback_data", None)
+                    if "Approve" in str(text):
+                        callback = data
+            self.assertTrue(callback)
+            asked = {}
+            first = run(ch.handle_control_press(
+                cp.Press(user_id=ADMIN_ID, data=callback, at=time.time()),
+                observed=asked))
+            self.assertEqual(asked.get("verdict"), cp.CONFIRM)
+            done = {}
+            reply = run(ch.handle_control_press(
+                cp.Press(user_id=ADMIN_ID, data=f"ctl:confirm:{asked['code']}",
+                         at=time.time()), observed=done))
+            self.assertEqual(done.get("verdict"), cp.RUN)
+            self.assertIn("Released", reply)
+            record = ch.state_link.quarantine_releases[EVENT]
+            self.assertTrue(admin_release.verify_release(record, EVENT, public,
+                                                         alias="codex"))
+            self.assertNotIn("codex", ch._quarantine_view())
+
+    def test_no_admin_public_key_warns_and_returns_failed(self):
+        from swarmly.telegram import admin_release
+        private, _public = admin_release.generate_keypair()
+        cfg = make_config(security={"admin_signing_key_env": "TEST_ADMIN_RELEASE_KEY"})
+        ch = channel(config=cfg)
+        with mock.patch.dict(os.environ, {"TEST_ADMIN_RELEASE_KEY": private}):
+            with self.assertLogs("swarmly.telegram", level="WARNING") as logs:
+                result = run(ch._publish_signed_release(EVENT, ["codex"]))
+        self.assertEqual(result, "failed")
+        self.assertTrue(any("admin_public_key" in line and "local only" in line
+                            for line in logs.output), logs.output)
+        self.assertEqual(getattr(ch.state_link, "quarantine_releases", {}), {})
+
+    def test_typed_approve_release_reports_local_only_for_an_unusable_key(self):
+        from swarmly.crypto import KeyPair
+        pair = KeyPair.generate_ed25519("admin")
+        ch = self.signed_channel(pair.public_key, "not-a-valid-private-key")
+        quarantined(ch, "codex")
+        card(ch)
+        with self.assertLogs("swarmly.telegram", level="WARNING") as logs:
+            reply = run(ch.handle_event(admin(f"/approve@HermesBot release {EVENT}")))
+        self.assertIn("released codex", reply)
+        self.assertIn("local only", reply)
+        self.assertTrue(any("local only" in line for line in logs.output), logs.output)
+        self.assertNotIn(EVENT, ch.state_link.quarantine_releases)
+
+    def test_typed_approve_release_refuses_an_expired_release_card(self):
+        from swarmly.telegram import admin_release
+        private, public = admin_release.generate_keypair()
+        ch = self.signed_channel(public, private)
+        quarantined(ch, "codex")
+        card(ch, age=ch.RELEASE_CODE_TTL + 5)
+        reply = run(ch.handle_event(admin(f"/approve@HermesBot release {EVENT}")))
+        self.assertIn("not live", reply)
+        self.assertIn("codex", ch._quarantine_view())
+        self.assertNotIn(EVENT, ch.state_link.quarantine_releases)
+
+    def test_typed_approve_release_refuses_an_already_used_release_card(self):
+        from swarmly.telegram import admin_release
+        private, public = admin_release.generate_keypair()
+        ch = self.signed_channel(public, private)
+        quarantined(ch, "codex")
+        card(ch)
+        ch._quarantine_cards[EVENT]["used"] = time.time() - 1
+        reply = run(ch.handle_event(admin(f"/approve@HermesBot release {EVENT}")))
+        self.assertIn("not live", reply)
+        self.assertIn("codex", ch._quarantine_view())
+        self.assertNotIn(EVENT, ch.state_link.quarantine_releases)
+
+    def test_a_second_press_on_an_approved_release_card_is_refused(self):
+        from swarmly.telegram import admin_release
+        from swarmly.telegram import approval_card as ac
+        from swarmly.telegram import control_press as cp
+        private, public = admin_release.generate_keypair()
+        ch = self.signed_channel(public, private)
+        quarantined(ch, "codex")
+        card(ch)
+        request = self.release_approval_card(ch)
+        approve_press = cp.Press(user_id=ADMIN_ID, data=ac.callback_data(request),
+                                 at=time.time())
+        asked = {}
+        run(ch.handle_control_press(approve_press, observed=asked))
+        self.assertEqual(asked.get("verdict"), cp.CONFIRM)
+        done = {}
+        reply = run(ch.handle_control_press(
+            cp.Press(user_id=ADMIN_ID, data=f"ctl:confirm:{asked['code']}",
+                     at=time.time()), observed=done))
+        self.assertEqual(done.get("verdict"), cp.RUN, reply)
+        self.assertIn("Released", reply)
+        record = dict(ch.state_link.quarantine_releases[EVENT])
+        self.assertNotIn("codex", ch._quarantine_view())
+        again = {}
+        refused = run(ch.handle_control_press(approve_press, observed=again))
+        self.assertEqual(again.get("verdict"), cp.REFUSED, refused)
+        self.assertIn("already approved", refused)
+        self.assertEqual(ch.state_link.quarantine_releases[EVENT], record)
+
+    def test_a_card_press_on_a_used_release_card_is_refused(self):
+        from swarmly.telegram import admin_release
+        from swarmly.telegram import approval_card as ac
+        from swarmly.telegram import control_press as cp
+        private, public = admin_release.generate_keypair()
+        ch = self.signed_channel(public, private)
+        quarantined(ch, "codex")
+        card(ch)
+        ch._quarantine_cards[EVENT]["used"] = time.time() - 1
+        request = self.release_approval_card(ch)
+        approve_press = cp.Press(user_id=ADMIN_ID, data=ac.callback_data(request),
+                                 at=time.time())
+        asked = {}
+        run(ch.handle_control_press(approve_press, observed=asked))
+        self.assertEqual(asked.get("verdict"), cp.CONFIRM)
+        done = {}
+        refused = run(ch.handle_control_press(
+            cp.Press(user_id=ADMIN_ID, data=f"ctl:confirm:{asked['code']}",
+                     at=time.time()), observed=done))
+        self.assertEqual(done.get("verdict"), cp.REFUSED, refused)
+        self.assertIn("no longer valid", refused)
+        self.assertIn("codex", ch._quarantine_view())
+        self.assertNotIn(EVENT, ch.state_link.quarantine_releases)
+        self.assertNotIn("approved_at", ch._approval_cards[request.key].extra)

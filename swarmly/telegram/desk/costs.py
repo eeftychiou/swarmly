@@ -226,11 +226,12 @@ def month_costs(rows: Iterable[Any], book: Any, month: Any) -> Dict[str, Any]:
     *rows* must be the full ledger history (not a rotated window): the first month is the
     earliest month present in it. *month* is ``YYYY-MM`` or any epoch timestamp inside it.
     Plan fees are allocated only when the account has tokens in the month (an idle plan's
-    fee is reported as ``unallocated_usd``); costs with no estimate or reported value are
-    left out rather than counted as zero. ``partial`` is true for the first month of ledger
-    history and for any month containing rows that carry no ledger v2 fields. Plan use is
-    the latest quota report as of the month's end, so a past month never shows a later
-    month's quota.
+    fee is reported as ``unallocated_usd``); a month before the ledger's earliest month
+    reports no unallocated plan fees at all, since the ledger has no history for it (#724).
+    Costs with no estimate or reported value are left out rather than counted as zero.
+    ``partial`` is true for the first month of ledger history and for any month containing
+    rows that carry no ledger v2 fields. Plan use is the latest quota report as of the
+    month's end, so a past month never shows a later month's quota.
     """
     all_rows = list(rows or [])
     if isinstance(month, str):
@@ -249,6 +250,7 @@ def month_costs(rows: Iterable[Any], book: Any, month: Any) -> Dict[str, Any]:
         if start <= started < end:
             month_rows.append(row)
     first_month = min(months) if months else None
+    before_history = first_month is not None and key < first_month
     partial = bool(month_rows) and (
         key == first_month or any(not _is_v2_row(row) for row in month_rows))
 
@@ -326,8 +328,9 @@ def month_costs(rows: Iterable[Any], book: Any, month: Any) -> Dict[str, Any]:
         acct["allocated_by_project"] = allocated
         acct["allocated_usd"] = sum(allocated.values())
         # A plan with no tokens in the month allocates nothing to projects, but the fee is
-        # still real money: report it as unallocated rather than dropping it.
-        unallocated = fee if total_tokens <= 0 else 0.0
+        # still real money: report it as unallocated rather than dropping it. A month before
+        # the ledger's history has no fee to report: the ledger does not cover it (#724).
+        unallocated = fee if total_tokens <= 0 and not before_history else 0.0
         acct["unallocated_usd"] = unallocated
         totals["unallocated_usd"] += unallocated
 

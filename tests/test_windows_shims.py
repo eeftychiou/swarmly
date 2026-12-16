@@ -1,11 +1,11 @@
 """Review P0-8: on Windows a prompt never reaches cmd.exe through a .cmd/.bat shim."""
 
-import asyncio
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests.aio import run as run_async
 from swarmly.telegram.adapters import antigravity
 from swarmly.telegram.adapters import base
 from swarmly.telegram.adapters.base import (BatchFileRefused, IncomingMessage, SubprocessAdapter,
@@ -124,7 +124,7 @@ class TestARefusedShimIsAnError(unittest.TestCase):
         refusal = BatchFileRefused("refusing to run C:/npm/codex.cmd: cmd.exe would ...")
         with mock.patch.object(base, "_ON_WINDOWS", True), \
                 mock.patch.object(base, "windows_argv", side_effect=refusal) as rewrite:
-            reply = asyncio.run(adapter.respond(IncomingMessage(PROMPT, "Hermes")))
+            reply = run_async(adapter.respond(IncomingMessage(PROMPT, "Hermes")))
         rewrite.assert_called_once()
         self.assertFalse(reply.ok)
         self.assertIn("codex.cmd", reply.error)
@@ -156,7 +156,7 @@ class TestNamesInThePromptLine(unittest.TestCase):
         message = IncomingMessage("hi", 'x"&calc&"', author_username='@y"&del&"|z')
         with mock.patch.object(antigravity, "resolve_agentapi", return_value="/bin/agentapi"), \
                 mock.patch.object(antigravity.subprocess, "run", return_value=done) as run:
-            asyncio.run(adapter.respond(message))
+            run_async(adapter.respond(message))
         [title] = [arg for arg in run.call_args.args[0] if str(arg).startswith("--title=")]
         self.assertTrue(title.startswith("--title=Telegram: @y"), title)
         for char in '"&|<>^%\n':

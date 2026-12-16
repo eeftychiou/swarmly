@@ -427,6 +427,12 @@ class TestDeskStart(unittest.TestCase):
         self.assertNotIn("answers nothing", doc)
         self.assertIn("/status", doc)
 
+    def test_the_desk_module_docstring_names_its_status_reply(self):
+        from swarmly.telegram.desk import app
+        doc = app.__doc__ or ""
+        self.assertNotIn("never answered", doc)
+        self.assertIn("/status", doc)
+
     def test_stop_closes_the_bot_session(self):
         bot = FakeBot()
         app = self._app(bot=bot, dispatcher=FakeDispatcher())

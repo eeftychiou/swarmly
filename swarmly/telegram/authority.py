@@ -93,6 +93,8 @@ ACTION_TIERS: Dict[str, Tier] = {
     # #674: a protected-path approval widens what may land on main, so it is the admin's own
     # account too -- never a desk relay, a coordinator or a peer's note.
     "approval": Tier.RELEASE,
+    # #758: dismissing the approval card is the admin's own card action too.
+    "approval_dismiss": Tier.RELEASE,
 }
 
 def tier_of(action: str) -> Optional[Tier]:

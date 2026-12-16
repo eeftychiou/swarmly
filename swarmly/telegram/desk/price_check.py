@@ -20,9 +20,12 @@ rates other than the ``-1`` sentinel refuse the whole upstream.
 A proposal always targets the newest row of its id and only when the upstream ``as_of`` is
 strictly later than that row's ``valid_from``: superseded history rows are never diffed,
 and a same-day list never rewrites an existing row's key. A missing upstream rate kind
-keeps the current row's rate. A glob row prefers an exact or base-model candidate from the
-same source (``deepseek-v4-flash`` for ``deepseek-v4-flash*``) over dated or vision
-snapshots, so one row is not offered several conflicting snapshot prices.
+keeps the current row's rate. A plain trailing-``*`` glob row prefers its base-model entry
+from the same source (``deepseek-v4-flash`` for ``deepseek-v4-flash*``) over dated or
+vision snapshots, so one row is not offered several conflicting snapshot prices; a source
+without a base-model entry offers all its snapshots. Other wildcard patterns (for example
+``claude-*-sonnet``) still list every match, and ``accept_diff`` refuses conflicting picks
+for one row.
 """
 
 from __future__ import annotations
@@ -333,10 +336,12 @@ def _model_matches(pattern: str, model: str) -> bool:
 
 
 def _preferred_model_match(pattern: str, model: str) -> bool:
-    """Whether *model* is a glob pattern's base model (``foo`` for ``foo*``)."""
-    return (pattern != model and pattern.endswith("*") and pattern != "*"
-            and not any(ch in pattern[:-1] for ch in "*?[")
-            and pattern[:-1] == model)
+    """Whether *model* is the base model of a trailing-``*`` pattern (``foo`` for ``foo*``).
+
+    Only a trailing ``*`` gets the base-model preference; other wildcard patterns (such as
+    ``claude-*-sonnet`` or ``*``) match normally and list every candidate.
+    """
+    return pattern.endswith("*") and pattern[:-1] == model
 
 
 def diff_prices(book: Any, upstream: Iterable[UpstreamPrice], *,
@@ -384,8 +389,8 @@ def diff_prices(book: Any, upstream: Iterable[UpstreamPrice], *,
             by_source.setdefault(entry.source_name, []).append(entry)
         for source_name in sorted(by_source):
             candidates = by_source[source_name]
-            # A glob row with an exact/base candidate from this source ignores that
-            # source's dated/vision snapshots, so one row is not offered conflicting prices.
+            # A trailing-* glob row prefers its base-model entry from this source over
+            # dated/vision snapshots, so one row is not offered conflicting prices.
             preferred = [entry for entry in candidates
                          if _preferred_model_match(current.model, entry.model)]
             chosen = preferred if preferred else candidates

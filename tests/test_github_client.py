@@ -83,15 +83,35 @@ class TestGitHubClient(unittest.TestCase):
                     self.assertIsNone(method("eeftychiou/swarmly", 670))
                 warned.assert_not_called()
 
-    def test_pr_view_and_pr_checks_still_warn_on_real_failures(self):
-        for method, label in ((self.client.pr_view, "pr_view"),
-                              (self.client.pr_checks, "pr_checks")):
-            with patch.object(self.client, "_run",
-                              return_value=(1, "", "HTTP 401: Bad credentials")), \
+    def test_pr_view_still_warns_and_returns_none_on_a_real_failure(self):
+        with patch.object(self.client, "_run",
+                          return_value=(1, "", "HTTP 401: Bad credentials")), \
+                patch("swarmly.github.client.logger.warning") as warned:
+            self.assertIsNone(self.client.pr_view("eeftychiou/swarmly", 20))
+        warned.assert_called_once()
+        self.assertIn("pr_view", warned.call_args[0][0])
+
+    def test_pr_checks_raises_and_debugs_on_a_real_failure(self):
+        with patch.object(self.client, "_run",
+                          return_value=(1, "", "HTTP 401: Bad credentials")), \
+                patch("swarmly.github.client.logger.debug") as debugged, \
+                patch("swarmly.github.client.logger.warning") as warned:
+            with self.assertRaises(GitHubError):
+                self.client.pr_checks("eeftychiou/swarmly", 20)
+        debugged.assert_called_once()
+        self.assertIn("pr_checks", debugged.call_args[0][0])
+        warned.assert_not_called()
+
+    def test_pr_checks_raises_on_an_unreadable_answer(self):
+        for out in ("not json", "[]", '{"number": "x"}'):
+            with self.subTest(out=out), \
+                    patch.object(self.client, "_run", return_value=(0, out, "")), \
+                    patch("swarmly.github.client.logger.debug") as debugged, \
                     patch("swarmly.github.client.logger.warning") as warned:
-                self.assertIsNone(method("eeftychiou/swarmly", 20))
-            warned.assert_called_once()
-            self.assertIn(label, warned.call_args[0][0])
+                with self.assertRaises(GitHubError):
+                    self.client.pr_checks("eeftychiou/swarmly", 20)
+                debugged.assert_called_once()
+                warned.assert_not_called()
 
     def test_client_pr_view_parses_json(self):
         fake_data = {
@@ -104,6 +124,9 @@ class TestGitHubClient(unittest.TestCase):
             "reviewRequests": [{"login": "codex"}],
             "headRefName": "agents/antigravity/routing",
             "mergeable": "MERGEABLE",
+            "headRefOid": "abc123def456",
+            "files": [{"path": "docs/ROLES.md"}, {"path": "swarmly/x.py"}],
+            "url": "https://github.com/eeftychiou/swarmly/pull/174",
         }
         with patch.object(self.client, "_run", return_value=(0, json.dumps(fake_data), "")):
             pr = self.client.pr_view("eeftychiou/swarmly", 174)
@@ -118,6 +141,18 @@ class TestGitHubClient(unittest.TestCase):
             self.assertEqual(pr.reviewers, ["codex"])
             self.assertEqual(pr.head_ref, "agents/antigravity/routing")
             self.assertEqual(pr.mergeable, "MERGEABLE")
+            self.assertEqual(pr.head, "abc123def456")
+            self.assertEqual(pr.files, ("docs/ROLES.md", "swarmly/x.py"))
+            self.assertEqual(pr.url, "https://github.com/eeftychiou/swarmly/pull/174")
+
+    def test_open_prs_requests_head_branch_author_files_and_url(self):
+        with patch.object(self.client, "_run", return_value=(0, "[]", "")) as run:
+            self.assertEqual(self.client.open_prs("o/r"), [])
+        args = run.call_args[0][0]
+        self.assertEqual(args[:4], ["pr", "list", "--repo", "o/r"])
+        fields = args[args.index("--json") + 1]
+        for name in ("headRefOid", "headRefName", "author", "files", "url"):
+            self.assertIn(name, fields)
 
     def test_client_notifications_parses_json(self):
         fake_data = [

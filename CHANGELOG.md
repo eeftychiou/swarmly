@@ -11,6 +11,14 @@ All notable changes to this project are documented here. The format follows
 - **Agents repair their own `.venv`.** Every turn's "Dev environment" line, and the QA role,
   now say the environment is the agent's to manage: a missing package or a version off
   `uv.lock` is fixed in `.venv` (`uv sync --frozen --all-extras`), not asked of the operator.
+- **Dependencies stay on the known-good aiogram/pydantic pair.** aiogram 3.33+ builds its
+  `RichTextUnion` with pydantic's unhashable `FailFast`, so `import aiogram` raises
+  `TypeError: unhashable type: 'FailFast'` and test collection dies on a fresh pip env while
+  the lock was fine. `pyproject.toml` bounds aiogram to `<3.33`: the lock keeps aiogram
+  3.31.0 + pydantic 2.13.5, while a fresh pip install resolves aiogram 3.32.0 + pydantic
+  2.14.4 (both verified). Pytest disables aiogram's autoload plugin, and collection fails
+  with a clear dependency-mismatch message naming the fix (`uv sync --frozen` or a clean
+  bounded install). (#743, #754)
 - **A sandboxed agent's `.venv` matches `uv.lock`.** The sandbox image had no uv, so a
   folder's setup fell back to `pip install -e .[...]`, which picks the newest versions rather
   than the locked ones, and once marked done it was never set up again: Codex could not run
@@ -38,6 +46,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- **A successor coordinator is pointed at the living plan** (#686). The project hand-over post
+  and the acting coordinator's first-turn note now say `Read the plan in #N before acting.`
+  when the project has an open tracking issue, and `roles/coordinator.md` makes the tracking
+  issue body the durable plan -- a checklist of slices with PR and issue links, plus `Decisions`
+  and `Next`, updated at every decision point.
 - **A working dev environment in every topic folder** (`devenv:`, [docs/SANDBOX.md](docs/SANDBOX.md)).
   A topic's worktree used to be a bare checkout, and the sandbox's Python has only the
   standard library, so a bot asked to QA a PR could not run one test (`ModuleNotFoundError:

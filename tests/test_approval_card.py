@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import unittest
 
 from swarmly.telegram import approval_card as ac
@@ -63,6 +64,40 @@ class ButtonTests(unittest.TestCase):
         self.assertIn("/approve eeftychiou/swarmly#<N> 95de3e0", line)
 
 
+class KeyboardTests(unittest.TestCase):
+    def test_approve_and_dismiss_are_the_decision_row_and_view_pr_is_secondary(self):
+        rows = ac.keyboard(request())
+        self.assertEqual(len(rows), 2, rows)
+        self.assertEqual([button["text"] for button in rows[0]],
+                         ["\u2705 Approve", "\u2716\ufe0f Dismiss"])
+        self.assertEqual(rows[0][0]["callback_data"], ac.callback_data(request()))
+        self.assertEqual(rows[0][1]["callback_data"],
+                         "ctl:approval_dismiss:" + request().key)
+        self.assertEqual(rows[1], [{"text": "\U0001f517 View PR on GitHub",
+                                    "url": "https://github.com/eeftychiou/swarmly/pull/671"}])
+
+    def test_a_local_only_card_offers_approve_and_dismiss_without_a_dead_link(self):
+        rows = ac.keyboard(request(number=0, title=""))
+        self.assertEqual([button["text"] for button in rows[0]],
+                         ["\u2705 Approve", "\u2716\ufe0f Dismiss"])
+        self.assertEqual(len(rows), 1)
+
+    def test_inactive_cards_lose_both_decisions_but_keep_the_view_link(self):
+        for flag in ({"stale": True}, {"approved": True}, {"dismissed": True}):
+            with self.subTest(flag=flag):
+                rows = ac.keyboard(request(), **flag)
+                callbacks = [button.get("callback_data")
+                             for row in rows for button in row]
+                self.assertEqual(callbacks, [None])          # only the URL button remains
+                self.assertEqual(rows[0][0]["url"],
+                                 "https://github.com/eeftychiou/swarmly/pull/671")
+
+    def test_a_dismissed_card_round_trips_through_its_file_form(self):
+        card = ac.Card(request=request(), dismissed=True)
+        again = ac.card_from_dict(ac.card_to_dict(card))
+        self.assertTrue(again.dismissed)
+
+
 class StaleTests(unittest.TestCase):
     def test_a_moved_head_makes_the_card_stale(self):
         card = ac.Card(request=request())
@@ -98,6 +133,25 @@ class StaleTests(unittest.TestCase):
         self.assertTrue(again.stale)
         self.assertEqual(again.extra["moved_to"], "a" * 40)
         self.assertIsNone(ac.card_from_dict({"request": {"repo": "x/y"}}))
+
+
+class ReleaseCardTests(unittest.TestCase):
+    def test_a_release_card_round_trips_through_its_file_form(self):
+        release = ac.release_request("g:1", ["codex", "hermes"], asked_by="Hermes",
+                                     at=1000.0)
+        card = ac.Card(request=release, chat_id=-1001234567890, message_id=501,
+                       posted_at=1000.0)
+        again = ac.card_from_dict(json.loads(json.dumps(ac.card_to_dict(card))))
+        self.assertIsNotNone(again)
+        self.assertEqual(again.request.kind, ac.RELEASE_KIND)
+        self.assertEqual(again.request.event, "g:1")
+        self.assertEqual(again.request.aliases, ("codex", "hermes"))
+        self.assertEqual(again.request, release)
+
+    def test_a_release_request_is_bound_only_with_an_event_and_aliases(self):
+        self.assertTrue(ac.release_request("g:1", ["codex"]).bound())
+        self.assertFalse(ac.release_request("", ["codex"]).bound())
+        self.assertFalse(ac.release_request("g:1", []).bound())
 
 
 class PushCheckReportTests(unittest.TestCase):

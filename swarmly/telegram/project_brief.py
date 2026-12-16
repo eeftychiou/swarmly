@@ -195,6 +195,19 @@ def _owed_line(row: Any) -> str:
     return text
 
 
+def plan_pointer(brief: Brief) -> str:
+    """The sentence pointing an acting coordinator at the project's living plan (#686).
+
+    The plan is the open tracking issue's body; its number is already in the brief's open
+    items. No open tracking issue means no plan to point at, so the line is empty.
+    """
+    refs = [line.split(" ", 1)[0] for line in brief.open_items
+            if line.endswith(" (tracking)")]
+    if not refs:
+        return ""
+    return f"Read the plan in {', '.join(refs)} before acting."
+
+
 def render(brief: Brief, cap: int = BRIEF_CAP) -> str:
     """The brief as the one block the channel prepends, never longer than *cap*.
 

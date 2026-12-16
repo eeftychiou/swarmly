@@ -14,6 +14,10 @@ assignments and pointers, never pasted content.
 
 How you work:
 1. Restate the goal and its acceptance criteria in one tracking issue (`tracking` label).
+   **The tracking issue body is the living plan:** a checklist of slices with PR and issue
+   links, plus `Decisions` and `Next` sections. Update it at every decision point (a slice
+   assigned, a PR merged, a fix-first, a re-plan); read it before acting after a hand-over.
+   Chat and session memory are not the record.
    Consult peers before escalating (`AGENTS.md` §5); ask the human only what blocks the
    plan, and pick sensible defaults for the rest. When the human changes scope, re-brief
    every owner at once, including those who have already delivered. A request to review,

@@ -1,9 +1,11 @@
 """The hand-over post and per-project lessons (dashboard v2 §6.3, slice 5.5 #646).
 
-When a project's lease moves, the transport posts the brief plus the topic's last round state
-into the project's topic, and the acting coordinator's first turn carries that round state, so
-it starts with the same context the coordinator that was already running had. A project's
-lessons are kept in their own files (§6.3: project memory is per project).
+When a project's lease moves, the transport posts the brief into the project's topic, the last
+round when the topic has recorded round state, and, when the project has an open tracking
+issue, a pointer to its living plan in that issue; the acting coordinator's first turn carries
+the same plan pointer and round state, so it starts with the same context the coordinator that
+was already running had. A project's lessons are kept in their own files (§6.3: project
+memory is per project).
 """
 
 from __future__ import annotations
@@ -33,6 +35,12 @@ MEMBERS = {"Reasonix": {"roles": ["coordinator"]},
            "Codex": {"roles": ["developer"]}}
 TASK = "Build the dashboard v2 slices, Phase 5"
 PROGRESS = "#645 landed; #646 is the hand-over post"
+
+
+def tracking_link(item="651", ident="L1"):
+    return {"id": ident, "provider": "github", "kind": "issue", "role": "tracking",
+            "ref": f"https://github.com/org/app/issues/{item}", "title": f"#{item} tracking",
+            "added_by": "Hermes", "added_at": NOW}
 
 
 def project_config(alias="Hermes", **projects):
@@ -107,6 +115,28 @@ class HandoverCase(unittest.TestCase):
         memory = channel._topic_memory
         memory.record(GROUP, thread, "alice", TASK, message_id=thread + 1)
         memory.record(GROUP, thread, "Codex", progress, message_id=thread + 5)
+
+    def holder_with_plan(self, store, item="651", thread=TOPIC):
+        """Reasonix holds project app's lease and its topic carries the tracking link (#686).
+
+        Only the swarm lease holder may write the project's topic records, so Hermes (up and
+        online) writes the seeded plan before the project lease lapses and Hermes claims.
+        """
+        record = {"topic_id": thread, "chat_id": GROUP, "title": "Project app",
+                  "status": "open", "opened_by": "Hermes", "opened_at": NOW,
+                  "links": [tracking_link(item)], "agents": {}, "history": []}
+        other, _holder_store = self.channel(project_config(alias="Reasonix"),
+                                            up=("Reasonix", "Hermes"))
+        other.check_project_leases(now=self.server())
+        self.loop.run_until_complete(
+            store.write(K.LEASE, {"holder": "Hermes", "term": 1, "ttl": 86400.0},
+                        confirm=True))
+        result = self.loop.run_until_complete(
+            store.write(K.topic(thread), record, confirm=True))
+        self.assertTrue(getattr(result, "applied", True), result)
+        self.loop.run_until_complete(store.refresh())
+        self.server.t += 3600                      # the project lease TTL is 600 s
+        return other
 
     def claim(self, channel):
         """The project lease moves to Hermes: the beat runs through check_lease, as it does."""
@@ -193,6 +223,32 @@ class HandoverPostTests(HandoverCase):
         self.assertEqual(kwargs.get("chat_id"), GROUP)
         self.assertTrue(kwargs.get("notice"), "a transport notice, not a model post")
 
+    def test_the_hand_over_post_points_the_acting_coordinator_at_the_plan(self):
+        """#686: the hand-over post says to read the living plan in the tracking issue."""
+        channel, store = self.channel()
+        self.seed_topic_memory(channel)
+        self.holder_with_plan(store, item="651")
+        sent = Sent()
+        channel.send = sent
+        self.claim(channel)
+
+        handovers = sent.handovers()
+        self.assertEqual(len(handovers), 1, sent.calls)
+        self.assertIn("Read the plan in #651 before acting.", handovers[0][0])
+        self.assertIn("#651 (tracking)", handovers[0][0])       # the brief still lists it
+
+    def test_a_hand_over_with_no_tracking_issue_has_no_plan_pointer(self):
+        channel, _store = self.channel()
+        self.seed_topic_memory(channel)
+        sent = Sent()
+        channel.send = sent
+        self.lapse()
+        self.claim(channel)
+
+        text = sent.handovers()[0][0]
+        self.assertNotIn("Read the plan in", text)
+        self.assertIn("Project brief for app", text)            # positive control
+
     def test_a_renewal_does_not_post_the_hand_over_again(self):
         channel, _store = self.channel()
         self.seed_topic_memory(channel)
@@ -269,6 +325,38 @@ class HandoverTurnTests(HandoverCase):
         self.loop.run_until_complete(channel.handle_event(self.message(message_id=2)))
         self.assertEqual(len(recorder.prompts), 2, recorder.prompts)
         self.assertNotIn("Last round in topic", recorder.prompts[1])      # spent once
+
+    def test_the_first_turn_after_the_hand_over_points_at_the_tracking_issue(self):
+        """#686: the acting coordinator's first turn says to read the plan before acting."""
+        channel, store = self.channel()
+        self.seed_topic_memory(channel)
+        self.holder_with_plan(store, item="651")
+        channel.send = Sent()
+        self.claim(channel)
+        channel._presence.note(Pulse(alias="Codex", at=self.server()))
+        recorder = TurnRecorder()
+        channel._adapter_for = lambda chat_id, thread_id: recorder
+
+        self.loop.run_until_complete(channel.handle_event(self.message()))
+        prompt = recorder.prompts[0]
+        self.assertIn("Read the plan in #651 before acting.", prompt)
+        self.assertIn("Last round in topic #9646", prompt)       # positive control
+
+        self.loop.run_until_complete(channel.handle_event(self.message(message_id=2)))
+        self.assertNotIn("Read the plan in", recorder.prompts[1])         # spent once
+
+    def test_a_hand_over_without_round_state_still_points_at_the_plan(self):
+        """No last-round block is no excuse to leave the successor without the plan."""
+        channel, store = self.channel()                 # topic memory starts empty
+        self.holder_with_plan(store, item="651")
+        channel.send = Sent()
+        self.claim(channel)
+        channel._presence.note(Pulse(alias="Codex", at=self.server()))
+        recorder = TurnRecorder()
+        channel._adapter_for = lambda chat_id, thread_id: recorder
+
+        self.loop.run_until_complete(channel.handle_event(self.message()))
+        self.assertIn("Read the plan in #651 before acting.", recorder.prompts[0])
 
 
 def config_with_project(tmp: str) -> AgentConfig:

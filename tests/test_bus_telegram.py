@@ -148,6 +148,34 @@ class TelegramBusDoesNotFetchGitTests(unittest.TestCase):
                 refresh.assert_not_called()
                 run.assert_not_called()
 
+    def test_relay_post_refuses_with_a_missing_bus_transport(self):
+        import asyncio
+        from unittest import mock
+        from swarmly.telegram.relay import NoBusError, post_and_notify
+        with tempfile.TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            # root= passes the earlier "no bus.repo" check, so the missing-transport guard
+            # is the check that refuses (#787).
+            with mock.patch("swarmly.bus.GitTransport",
+                            side_effect=AssertionError("built a git transport")):
+                with self.assertRaises(NoBusError) as caught:
+                    asyncio.run(post_and_notify(channel, to="Codex", text="hi",
+                                                root=Path(tmp)))
+            self.assertIn("bus.transport: telegram", str(caught.exception))
+            self.assertFalse((Path(tmp) / ".agents" / "inbox").exists())
+
+    def test_the_round_store_guard_notes_the_missing_transport(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            with mock.patch("swarmly.transports.git.GitTransport",
+                            side_effect=AssertionError("built a git transport")):
+                with self.assertLogs("swarmly.telegram", level="DEBUG") as captured:
+                    store = channel.round_store()
+            self.assertIsNone(store.transport)
+            self.assertTrue(any("no bus transport" in r.getMessage()
+                                for r in captured.records), captured.output)
+
     def test_the_git_bus_still_refreshes(self):
         from unittest import mock
         with tempfile.TemporaryDirectory() as tmp:

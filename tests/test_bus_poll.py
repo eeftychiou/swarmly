@@ -484,11 +484,54 @@ class TestBusPollOnce(unittest.TestCase):
                 text="@HermesBot queued while paused", chat_id=GROUP, author_id=ADMIN_ID,
                 author_username="alice", author_is_bot=False, message_id=77,
                 real_ingress=True))
-            asyncio.run(bus_poll_once(channel))
+
+            async def scenario():
+                await bus_poll_once(channel)
+                drain = getattr(channel, "_paused_drain_task", None)
+                if drain is not None:
+                    await drain
+
+            asyncio.run(scenario())
             self.assertFalse(channel._frozen)
             self.assertEqual(len(channel._paused_queue), 0)
             self.assertTrue(any("queued while paused" in sent["text"] for sent in sender.sent),
                             sender.sent)
+
+    def test_a_bus_resume_does_not_wait_for_queued_turns(self):
+        """#731: the poller only schedules the drain; queued turns must not hold up polling."""
+        with TemporaryDirectory() as tmp:
+            msgs = [bus_message("p-res", "admin", "hermes",
+                                "[A2A v1.1] STATUS to=hermes intent=RESUME ref=pause id=p-res")]
+            channel, cfg, root, _ = self._make(messages=msgs, bus_root=tmp)
+            channel._frozen = True
+            channel._freeze_ref = "pause"
+            channel._paused_queue.add(ChannelEvent(
+                text="@HermesBot held turn", chat_id=GROUP, author_id=ADMIN_ID,
+                author_username="alice", author_is_bot=False, message_id=77,
+                real_ingress=True))
+            release = asyncio.Event()
+            started = []
+
+            async def blocked_handle(queued):
+                started.append(queued.message_id)
+                await release.wait()
+
+            channel.handle_event = blocked_handle
+
+            async def scenario():
+                await asyncio.wait_for(bus_poll_once(channel), timeout=1.0)
+                for _ in range(20):
+                    if started:
+                        break
+                    await asyncio.sleep(0)
+                release.set()
+                drain = getattr(channel, "_paused_drain_task", None)
+                if drain is not None:
+                    await drain
+
+            asyncio.run(scenario())
+            self.assertFalse(channel._frozen)
+            self.assertEqual(started, [77])
 
     def test_freeze_defers_actionable_but_not_admin(self):
         """Frozen agent keeps FREEZE/RESUME flowing; defers actionable body messages."""

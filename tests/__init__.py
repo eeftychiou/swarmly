@@ -4,7 +4,10 @@ Swarmly Test Suite.
 
 import os
 
-from . import gitenv
+from . import deps, gitenv
+
+# Fail at collection with a clear message if aiogram 3.33+ drifted in (unhashable FailFast, #743).
+deps.check_aiogram()
 
 # The CLIs write a rotating debug log; keep test runs from filling ~/.a2a/logs.
 # Tests that check the log file set their own A2A_LOG_DIR.

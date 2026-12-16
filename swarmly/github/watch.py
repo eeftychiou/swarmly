@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime
+import inspect
 import json
 import logging
 import os
@@ -1362,6 +1363,16 @@ class GitHubWatcher:
         changed = False
         for pr in prs:
             number, head = int(pr["number"]), str(pr.get("headRefOid") or "")
+            if self.channel is not None:
+                hook = getattr(self.channel, "_approval_check_pr", None)
+                if callable(hook):
+                    try:
+                        result = hook(repo, number, view=pr, client=self.client)
+                        if inspect.isawaitable(result):
+                            await result
+                    except Exception:                 # noqa: BLE001 - a card never fails the poll
+                        logger.warning("PR approval card for %s#%s failed", repo, number,
+                                       exc_info=True)
             key = f"check:{_ci_key(repo, number)}"
             if not head or self.ci_state.reported_result(key) == head:
                 continue
@@ -1417,10 +1428,12 @@ class GitHubWatcher:
                                router: Optional[ProjectRouter] = None) -> None:
         """Wake each waiting agent once when its PR's checks reach a terminal state (#24).
 
-        A watch is dropped when it fires, when its PR is gone, or after ``CI_WATCH_TTL_SECONDS``
-        — so a PR with no CI stops costing polls instead of waking a bot forever. The result
-        it fired for is recorded (``<sha>:<state>``) before the turn runs: a restart in the
-        middle of a wake repeats it at most once more, and never for a run already reported.
+        A watch is dropped when it fires, when its PR is gone or is not a pull request, or
+        after ``CI_WATCH_TTL_SECONDS`` — so a PR with no CI stops costing polls instead of
+        waking a bot forever. A gh failure keeps the watch for a later poll until the TTL
+        expires (#768). The result it fired for is recorded (``<sha>:<state>``) before the
+        turn runs: a restart in the middle of a wake repeats it at most once more, and never
+        for a run already reported.
         """
         self._router = router
         # A channel reply registers watches by writing the file directly (another writer,
@@ -1453,13 +1466,12 @@ class GitHubWatcher:
                         logger.warning("CI watch %s could not be classified: %s", key, exc)
                         continue
                     if kind is None:
-                        logger.info("stopped watching %s for CI: GitHub could not say whether "
-                                    "it is a pull request", key)
-                        self.ci_state.drop(key)
-                        dropped.add(key)
-                        changed = True
-                        continue
-                    if isinstance(kind, tuple) and len(kind) == 2:
+                        # A gh hiccup (timeout, rate limit, missing gh) is not proof it is an
+                        # issue: fall through to pr_checks, which drops a real issue quietly
+                        # and still polls a real PR (#735).
+                        logger.debug("CI watch %s: could not classify #%s; trying pr_checks",
+                                     key, number)
+                    elif isinstance(kind, tuple) and len(kind) == 2:
                         _state, is_pr = kind
                         if not is_pr:
                             logger.debug("stopped watching %s for CI: #%s is an issue, not a "
@@ -1477,8 +1489,8 @@ class GitHubWatcher:
                 logger.warning("CI watch %s could not be polled: %s", key, exc)
                 continue
             if checks is None:
-                # Not a PR (an issue number the agent named), deleted, or gh cannot say: the
-                # watch is not worth keeping.
+                # Gh answered "not a pull request" (an issue number the agent named) or it is
+                # gone: the watch is not worth keeping. A gh failure raised above instead.
                 logger.info("stopped watching %s for CI: gh has no checks for it", key)
                 self.ci_state.drop(key)
                 dropped.add(key)

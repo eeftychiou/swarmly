@@ -241,6 +241,9 @@ class StateLink:
         #: The store's quarantine records: alias -> record (#559). A local overlay (a DM-borne
         #: hit) lives on the channel, not here.
         self.quarantine: Dict[str, Dict[str, Any]] = {}
+        #: Admin-signed release records by event (#676): only valid signatures for the key's
+        #: own event are kept; every reader's quarantine fold ignores the rest.
+        self.quarantine_releases: Dict[str, Dict[str, Any]] = {}
         self.error = ""
         self._last_beat = float("-inf")
         #: When this bot last rebuilt itself from the pin because a peer disagreed (#477).
@@ -322,6 +325,9 @@ class StateLink:
         if store is None:
             return
         try:
+            from swarmly.telegram import admin_release
+            public_key = str(getattr(getattr(self.channel.config, "security", None),
+                                     "admin_public_key", "") or "").strip()
             records: Dict[str, Dict[str, Any]] = {}
             for key in store.keys("quarantine/"):
                 alias = K.quarantined_alias(key)
@@ -331,6 +337,16 @@ class StateLink:
                     records[alias.lower()] = {**dict(value),
                                               "_writer": str(entry.writer or "").lower()}
             self.quarantine = records
+            releases: Dict[str, Dict[str, Any]] = {}
+            for key in store.keys("release/"):
+                event = K.release_event(key)
+                entry = store.log.get(key)
+                value = entry.value if entry is not None else None
+                if event and isinstance(value, dict) \
+                        and admin_release.verify_release(value, event, public_key):
+                    releases[event] = {**dict(value),
+                                       "_writer": str(entry.writer or "").lower()}
+            self.quarantine_releases = releases
         except Exception:                              # noqa: BLE001 - never kill a beat
             logger.warning("state: could not read the quarantine records", exc_info=True)
             return
@@ -403,6 +419,23 @@ class StateLink:
             return False
         if result.applied:
             self.quarantine[str(alias).lower()] = {
+                **dict(record),
+                "_writer": str(getattr(self.channel.config.identity, "alias", "")).lower()}
+        return bool(result.applied)
+
+    async def write_quarantine_release(self, event: str,
+                                       record: Dict[str, Any]) -> bool:
+        """Write an admin-signed release record under ``release/<event>`` (#676)."""
+        store = self.store
+        if store is None or not store.ready or not event or not isinstance(record, dict):
+            return False
+        try:
+            result = await store.write(K.quarantine_release(event), record)
+        except Exception:                              # noqa: BLE001 - the caller falls back
+            logger.warning("state: quarantine release write failed", exc_info=True)
+            return False
+        if result.applied:
+            self.quarantine_releases[str(event)] = {
                 **dict(record),
                 "_writer": str(getattr(self.channel.config.identity, "alias", "")).lower()}
         return bool(result.applied)
@@ -639,8 +672,9 @@ class StateLink:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    #: One refusal report per topic and refused line(s) in this many clock seconds: a sender
-    #: that repeats the same bad line is logged every time but not woken in a loop (#719).
+    #: One refusal notice per topic and refused line(s), and one sender wake per topic, in
+    #: this many clock seconds: a sender that repeats the same bad line is logged every time
+    #: but not woken in a loop (#719, #732 review).
     REFUSAL_REPEAT_SECONDS = 600.0
 
     @staticmethod
@@ -654,35 +688,49 @@ class StateLink:
         return out
 
     async def _report_refusals(self, chat_id: int, thread_id: Optional[int],
-                               refusals: List[Tuple[str, str]]) -> None:
+                               refusals: List[Tuple[str, str]], *,
+                               wake: bool = True) -> None:
         """Log every refused control line and report it back visibly (#719).
 
         The notice goes into the topic (visible to the admin and peers) and, once per repeat
         window, into the sender's own token space as a transport notice so the bot that
-        emitted the line re-plans instead of assuming it was recorded. A channel double with
-        neither hook still gets the log lines; reporting never fails the record."""
+        emitted the line re-plans instead of assuming it was recorded. The sender wake is
+        throttled once per topic per window (a corrected line that is still wrong in a new
+        way gets a notice but no new model turn); the notice keeps its per-line key. *wake*
+        is false for the admin's own ``/topic`` pin, which the coordinator did not write.
+        A channel double with neither hook still gets the log lines; reporting never fails
+        the record."""
         if not refusals:
             return
         for line, reason in refusals:
             logger.warning("registry: refused control line in topic %s: %s — %s",
                            thread_id, line, reason)
-        key = (int(chat_id), thread_id, tuple(refusals))
-        told = self.__dict__.setdefault("_refusal_told", {})
         now = float(self.clock())
-        if key in told and now - told[key] < self.REFUSAL_REPEAT_SECONDS:
-            return
-        told[key] = now
+        told = self.__dict__.setdefault("_refusal_told", {})
+        woke = self.__dict__.setdefault("_refusal_wake_told", {})
+        for table in (told, woke):
+            for stale in [key for key, at in table.items()
+                          if now - float(at or 0) >= self.REFUSAL_REPEAT_SECONDS]:
+                table.pop(stale, None)
+        key = (int(chat_id), thread_id, tuple(refusals))
+        send_notice = key not in told
+        if send_notice:
+            told[key] = now
+        topic_key = (int(chat_id), thread_id)
+        wake_sender = wake and topic_key not in woke
+        if wake_sender:
+            woke[topic_key] = now
         notice = "\n".join(f"⚠️ Registry refused: {line} — {reason}"
                            for line, reason in refusals)
         send = getattr(self.channel, "send", None)
-        if callable(send):
+        if send_notice and callable(send):
             try:
                 await send(notice, chat_id=chat_id, thread_id=thread_id, silent=True,
-                           notice=True, allow_when_frozen=True)
+                           notice=True, allow_when_frozen=True, address_peers=False)
             except Exception:                          # noqa: BLE001 - shadow: never fatal
                 logger.warning("registry: could not post the refusal notice", exc_info=True)
         own = getattr(self.channel, "_run_own_task", None)
-        if callable(own):
+        if wake_sender and callable(own):
             topics = getattr(self.channel, "topics", None)
             name = (topics.name(chat_id, thread_id)
                     if callable(getattr(topics, "name", None)) else None)
@@ -917,7 +965,7 @@ class StateLink:
             except Exception:                          # noqa: BLE001 - shadow: never fatal
                 logger.warning("registry: /topic was not recorded", exc_info=True)
                 return
-            await self._report_refusals(chat_id, thread_id, refusals)
+            await self._report_refusals(chat_id, thread_id, refusals, wake=False)
         self._spawn(record())
 
     def _spawn(self, work: Any) -> None:

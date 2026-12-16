@@ -25,7 +25,8 @@ logger = logging.getLogger("swarmly.telegram.relay")
 
 
 class NoBusError(RuntimeError):
-    """The agent has no ``bus.repo``, so there is nowhere to post (review P0-4)."""
+    """The agent has no durable bus transport to post to: no ``bus.repo``, or
+    ``bus.transport: telegram`` where the envelope bus is off (review P0-4, #770)."""
 
 
 #: Telegram carries a pointer and a preview, never the whole payload.
@@ -71,9 +72,10 @@ async def post_and_notify(channel: Any, *, to: str, text: str, intent: str = "ST
     """Write one signed envelope to the durable bus, then send a Telegram pointer to it.
 
     *to* is a peer alias (or ``*``). *telegram_type* defaults to ``REQUEST`` for a named
-    peer and ``NOTE`` for a broadcast. A durable write failure raises (nothing was
-    sent); a Telegram failure is reported in the result, because the durable copy will
-    still be delivered by the poller.
+    peer and ``NOTE`` for a broadcast. No durable bus (no ``bus.repo`` or no transport, as
+    with ``bus.transport: telegram``) raises :class:`NoBusError`; a durable write failure
+    raises (nothing was sent); a Telegram failure is reported in the result, because the
+    durable copy will still be delivered by the poller.
     """
     from swarmly.bus import DurableBus
     from swarmly.telegram.redact import Redactor
@@ -88,6 +90,9 @@ async def post_and_notify(channel: Any, *, to: str, text: str, intent: str = "ST
         raise NoBusError("no bus.repo configured: there is no durable bus to write to")
     root = Path(root or cfg.bus.repo).expanduser()
     transport = transport or channel.bus_transport(root)
+    if transport is None:
+        raise NoBusError(
+            "no durable bus transport to write to (bus.transport: telegram)")
     alias = cfg.identity.alias
     recipient = (to or "*").lstrip("@")
     bus = DurableBus(root_dir=root, transport=transport)
