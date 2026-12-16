@@ -1409,7 +1409,12 @@ class StateLink:
         return bool(result.applied)
 
     def owed_from_store(self) -> list:
-        """Every bot's rows from the store, folded as the gitbus table is (owed.fold)."""
+        """Every bot's rows from the store, folded as the gitbus table is (owed.fold).
+
+        Open rows whose ref is already closed or merged (#801) are left out: the brief and
+        the desk read only live debts. The closed-state reader is the channel's local one
+        (registry + learned GitHub state); a reader that cannot tell keeps the row.
+        """
         from swarmly.telegram.owed import Row, fold
         store = self.store
         if store is None:
@@ -1422,7 +1427,19 @@ class StateLink:
                         rows.append(Row.from_dict(data))
                     except Exception:                  # noqa: BLE001 - one bad row
                         logger.warning("state: an owed row in %s is unreadable", key)
-        return fold(rows)
+        rows = fold(rows)
+        closed = getattr(self.channel, "_owed_ref_closed", None)
+        if callable(closed):
+            kept = []
+            for row in rows:
+                try:
+                    gone = bool(row.is_open and closed(row))
+                except Exception:                  # noqa: BLE001 - unknown keeps the row
+                    gone = False
+                if not gone:
+                    kept.append(row)
+            rows = kept
+        return rows
 
     def _owed_compare(self) -> str:
         """The open rows the store holds: the only table there is since #472."""
