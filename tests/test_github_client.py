@@ -91,22 +91,27 @@ class TestGitHubClient(unittest.TestCase):
         warned.assert_called_once()
         self.assertIn("pr_view", warned.call_args[0][0])
 
-    def test_pr_checks_raises_and_warns_on_a_real_failure(self):
+    def test_pr_checks_raises_and_debugs_on_a_real_failure(self):
         with patch.object(self.client, "_run",
                           return_value=(1, "", "HTTP 401: Bad credentials")), \
+                patch("swarmly.github.client.logger.debug") as debugged, \
                 patch("swarmly.github.client.logger.warning") as warned:
             with self.assertRaises(GitHubError):
                 self.client.pr_checks("eeftychiou/swarmly", 20)
-        warned.assert_called_once()
-        self.assertIn("pr_checks", warned.call_args[0][0])
+        debugged.assert_called_once()
+        self.assertIn("pr_checks", debugged.call_args[0][0])
+        warned.assert_not_called()
 
     def test_pr_checks_raises_on_an_unreadable_answer(self):
-        for out in ("not json", "[]"):
+        for out in ("not json", "[]", '{"number": "x"}'):
             with self.subTest(out=out), \
                     patch.object(self.client, "_run", return_value=(0, out, "")), \
-                    patch("swarmly.github.client.logger.warning"):
+                    patch("swarmly.github.client.logger.debug") as debugged, \
+                    patch("swarmly.github.client.logger.warning") as warned:
                 with self.assertRaises(GitHubError):
                     self.client.pr_checks("eeftychiou/swarmly", 20)
+                debugged.assert_called_once()
+                warned.assert_not_called()
 
     def test_client_pr_view_parses_json(self):
         fake_data = {
