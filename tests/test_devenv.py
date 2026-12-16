@@ -349,6 +349,7 @@ class TestNotHeldBySetup(unittest.TestCase):
         (root / ".venv" / dv.MARKER).write_text(f"uv {dv._lock_digest(root)}\n")
         (root / "uv.lock").write_text("a newer lock")
         claim_gate = threading.Event()
+        claim_done = threading.Event()
         sync_gate = threading.Event()
 
         def runner(where, argv, timeout):
@@ -359,19 +360,22 @@ class TestNotHeldBySetup(unittest.TestCase):
                 subprocess.run([sys.executable, *argv[1:]], cwd=where, check=True)
                 return 0, ""
             if argv[:2] == ["uv", "sync"]:
+                claim_done.set()
                 sync_gate.wait(10)
                 return 0, ""
             return 0, ""
 
         manager = dv.DevenvManager(dv.DevenvSettings(), runner, posix=True, python="python3")
         try:
-            with mock.patch.object(dv, "PLAN_WAIT", 0.05):
-                before_claim = manager.ensure_within(str(root), 0)
+            started = time.monotonic()
+            before_claim = manager.ensure_within(str(root), 0)
+            self.assertLess(time.monotonic() - started, 1.0)
             self.assertIn("still setting up", before_claim)
             self.assertTrue((root / ".venv" / dv.MARKER).is_file())
             self.assertNotIn(dv.MARKER, before_claim)
 
             claim_gate.set()
+            self.assertTrue(claim_done.wait(5))
             after_claim = manager.ensure_within(str(root), 0)
             self.assertFalse((root / ".venv" / dv.MARKER).exists())
             self.assertIn(f".venv/{dv.MARKER}", after_claim)
@@ -383,9 +387,12 @@ class TestNotHeldBySetup(unittest.TestCase):
         gate = threading.Event()
 
         def runner(where, argv, timeout):
-            if argv[:1] != ["uv"]:
+            if argv[:1] == ["uv"]:
+                return 127, ""
+            if argv[1:3] != ["-m", "venv"] and not (
+                    argv[0].endswith(("python", "python3", "python.exe")) and "-c" in argv):
                 gate.wait(10)
-            return (127, "") if argv[:1] == ["uv"] else (0, "")
+            return 0, ""
         manager = dv.DevenvManager(dv.DevenvSettings(setup=setup), runner, posix=True,
                                    python="python3")
         try:

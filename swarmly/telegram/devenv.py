@@ -461,7 +461,7 @@ class DevenvManager:
             claim_step = plan.claim_step
             with self._lock:
                 self._marked[key] = plan.marked and claim_step is None
-            if decided is not None and (not plan.marked or claim_step is None):
+            if decided is not None:
                 decided.set()
             started = self._clock()
             logger.info("setting up the dev environment in %s (%d step(s))", key,
@@ -485,8 +485,6 @@ class DevenvManager:
                 if claim_step is not None and idx == claim_step:
                     with self._lock:
                         self._marked[key] = plan.marked
-                    if decided is not None:
-                        decided.set()
             logger.info("dev environment in %s is ready (%.0fs)", key,
                         self._clock() - started)
             line = f"Dev environment: ready ({plan.ready}). {SELF_REPAIR}"
