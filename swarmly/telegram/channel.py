@@ -13455,7 +13455,10 @@ class AgentChannel:
         if not path:
             return incoming
         try:
-            line = await asyncio.to_thread(manager.ensure, str(path))
+            # A turn waits devenv.wait seconds at most; a longer setup (a new topic's
+            # first install takes minutes) goes on in the background, so the topic answers.
+            line = await asyncio.to_thread(manager.ensure_within, str(path),
+                                           manager.settings.wait)
         except Exception:                                  # noqa: BLE001 - the turn goes on
             logger.warning("dev environment setup in %s failed", path, exc_info=True)
             return incoming

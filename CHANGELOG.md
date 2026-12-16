@@ -8,6 +8,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **A new topic answers at once instead of after its dev environment install.** The first
+  turn in a topic's fresh worktree waited for the whole `.venv` setup (4 to 11 minutes on a
+  Windows host), so a person who opened a second project saw minutes of silence that read as
+  the bot not working on two projects at once (parallel turns were in fact running). A turn
+  now waits at most `devenv.wait` seconds (20 by default); a longer setup goes on in the
+  background, and the prompt says it is not ready yet and which file to wait for before
+  running tests.
 - **Agents repair their own `.venv`.** Every turn's "Dev environment" line, and the QA role,
   now say the environment is the agent's to manage: a missing package or a version off
   `uv.lock` is fixed in `.venv` (`uv sync --frozen --all-extras`), not asked of the operator.

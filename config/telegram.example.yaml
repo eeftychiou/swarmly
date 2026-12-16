@@ -63,6 +63,8 @@ adapter:
 # devenv:
 #   setup: auto
 #   timeout: 900                    # seconds per setup step
+#   wait: 20                        # seconds a turn waits for it; then it runs while the
+#                                   # setup goes on in the background (0: never wait)
 
 # Optional: honeytokens (docs/HONEYTOKENS.md). Decoy secrets are planted on the first run
 # where no agent turn should look; a turn that reads one is stopped and the bot frozen.
