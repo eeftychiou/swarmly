@@ -20,7 +20,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.test_telegram_channel import ADMIN_ID, GROUP, event, make_channel, run
+from tests.test_telegram_channel import ADMIN_ID, GROUP, event, make_channel, make_config, run
 
 TOKEN = "987654:AAFk9QzX7LmN2pQrStUvWxYz0123456789"
 HOST = "host-a"
@@ -279,6 +279,17 @@ class CountingTests(ApiWatchCase, unittest.TestCase):
         self.assertIn("general 1", line)
         self.assertIn("tg-7 1", line)
 
+    def test_a_chat_id_of_minus_one_is_not_a_dm(self):
+        from aiogram.methods import SendMessage
+        watch = self.watch(Clock(1000.0))
+        self.call(watch, SendMessage(chat_id=-1, text="group boundary"), result=object())
+        self.call(watch, SendMessage(chat_id=-1, text="topic boundary", message_thread_id=7),
+                  result=object())
+        line = watch.status_line(now=1000.0)
+        self.assertIn("general 1", line)
+        self.assertIn("tg-7 1", line)
+        self.assertNotIn("dm", line)
+
     def test_empty_status_line_says_no_calls_yet(self):
         watch = self.watch(Clock(1000.0))
         self.assertEqual(watch.status_line(now=1000.0), "api since 00:00Z: no calls yet")
@@ -380,6 +391,43 @@ class KindLabelTests(ApiWatchCase, unittest.TestCase):
         run(ChannelIO(channel).unpin(42))
         self.assertEqual(seen, ["state"])
 
+    def test_state_link_pin_is_labelled_state(self):
+        from swarmly.telegram import api_watch
+        from swarmly.telegram.state_link import ChannelIO
+        seen = []
+
+        class Bot:
+            async def pin_chat_message(self, **kwargs):
+                seen.append(api_watch.current_kind())
+
+        async def pulse_topic():
+            return 7
+
+        channel = SimpleNamespace(
+            config=SimpleNamespace(identity=SimpleNamespace(home_channel_id=-100)),
+            bot=Bot(), _ensure_pulse_topic=pulse_topic)
+        run(ChannelIO(channel).pin(42))
+        self.assertEqual(seen, ["state"])
+
+    def test_channel_pulse_edit_is_labelled_pulse(self):
+        from swarmly.telegram import api_watch
+        channel = make_channel(make_config(limits={"heartbeat_style": "edit"}))
+        channel._sender = None
+        seen = []
+
+        async def fake_edit(**kwargs):
+            seen.append(api_watch.current_kind())
+
+        async def no_topic():
+            return None
+
+        channel._ensure_pulse_topic = no_topic
+        channel._pulse_message = lambda: (GROUP, None, 55)
+        channel.bot = SimpleNamespace(edit_message_text=fake_edit,
+                                      delete_message=mock.AsyncMock())
+        run(channel._publish_pulse_line("STATUS PULSE"))
+        self.assertEqual(seen, ["pulse"])
+
     def test_channel_pulse_delete_is_labelled_pulse(self):
         from swarmly.telegram import api_watch
         channel = make_channel()
@@ -402,6 +450,21 @@ class KindLabelTests(ApiWatchCase, unittest.TestCase):
                                       delete_message=fake_delete)
         run(channel._publish_pulse_line("STATUS PULSE"))
         self.assertEqual(seen, ["pulse"])
+
+    def test_channel_control_picker_is_labelled_control(self):
+        from swarmly.telegram import api_watch
+        channel = make_channel()
+        seen = []
+
+        class Bot:
+            async def send_message(self, **kwargs):
+                seen.append(api_watch.current_kind())
+                return SimpleNamespace(message_id=1)
+
+        channel.bot = Bot()
+        channel._note_control_post = lambda *args, **kwargs: None
+        run(channel._offer_picker("bot.effort"))
+        self.assertEqual(seen, ["control"])
 
     def test_channel_control_confirm_is_labelled_control(self):
         from swarmly.telegram import api_watch
