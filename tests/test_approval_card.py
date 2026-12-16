@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import unittest
 
 from swarmly.telegram import approval_card as ac
@@ -140,7 +141,7 @@ class ReleaseCardTests(unittest.TestCase):
                                      at=1000.0)
         card = ac.Card(request=release, chat_id=-1001234567890, message_id=501,
                        posted_at=1000.0)
-        again = ac.card_from_dict(ac.card_to_dict(card))
+        again = ac.card_from_dict(json.loads(json.dumps(ac.card_to_dict(card))))
         self.assertIsNotNone(again)
         self.assertEqual(again.request.kind, ac.RELEASE_KIND)
         self.assertEqual(again.request.event, "g:1")
