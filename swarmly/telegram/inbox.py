@@ -22,7 +22,7 @@ import logging
 import time
 from dataclasses import fields
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 logger = logging.getLogger("swarmly.telegram.inbox")
 
@@ -317,6 +317,24 @@ class PausedQueue:
         if expired:
             self._save()
         return None, expired
+
+    def restore(self, entry: Mapping[str, Any]) -> None:
+        """Put an entry from :meth:`take` back, keeping its arrival time and place.
+
+        A drain interrupted by another pause returns the entries whose turns had not started
+        yet, so the 24 h window and the oldest-first order do not change."""
+        at = float(entry.get("at", 0.0) or 0.0)
+        restored: Dict[str, Any] = {"at": at, "event": dict(entry.get("event") or {})}
+        if entry.get("key") is not None:
+            restored["key"] = str(entry["key"])
+        self._entries.append(restored)
+        self._entries.sort(key=lambda item: float(item.get("at", 0) or 0))
+        if len(self._entries) > self.max_entries:
+            dropped = len(self._entries) - self.max_entries
+            self._entries = self._entries[dropped:]
+            logger.warning("paused queue: %d oldest message(s) dropped (ceiling %d)",
+                           dropped, self.max_entries)
+        self._save()
 
     def clear(self) -> None:
         self._entries = []
