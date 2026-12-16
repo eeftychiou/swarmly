@@ -54,6 +54,12 @@ STARTED = ".swarmly-devenv-started"
 #: The default limit for a folder's whole setup (an editable install with all extras, or
 #: ``uv sync``). It holds the topic's turn, so it is one budget for all steps, not per step.
 DEFAULT_TIMEOUT = 900.0
+#: How long a turn waits for its folder's setup before it starts anyway. Live, 16 Dec:
+#: a person's first message in a new project topic waited 270s in silence for its worktree's
+#: install, which read as "the bot cannot work on two projects at once". A first setup takes
+#: minutes (4-11 on a Windows host's bind mount), so past this the setup goes on in the
+#: background and the turn is told it is not ready yet.
+DEFAULT_WAIT = 20.0
 #: Said after every "Dev environment" line (#747): the environment is the agent's to fix. Live,
 #: 15 Dec: Codex found .venv's versions off uv.lock and asked the operator to fix its env.
 SELF_REPAIR = ("The environment is yours to manage: if an import fails or a version is not "
@@ -80,6 +86,8 @@ class DevenvSettings:
     #: ``auto`` (default), ``off``, or a shell command to run in each folder.
     setup: str = "auto"
     timeout: float = DEFAULT_TIMEOUT
+    #: Seconds a turn waits for the setup before it runs without it (0: never waits).
+    wait: float = DEFAULT_WAIT
 
     @property
     def enabled(self) -> bool:
@@ -95,7 +103,7 @@ def parse_settings(raw: object) -> DevenvSettings:
     if isinstance(raw, str):
         return DevenvSettings(setup=raw.strip() or "off")
     if not isinstance(raw, dict):
-        raise ValueError("'devenv' must be a mapping (setup, timeout)")
+        raise ValueError("'devenv' must be a mapping (setup, timeout, wait)")
     setup = raw.get("setup", "auto")
     if isinstance(setup, bool):
         setup = "auto" if setup else "off"
@@ -113,7 +121,18 @@ def parse_settings(raw: object) -> DevenvSettings:
             from None
     if seconds <= 0:
         raise ValueError("devenv.timeout must be positive")
-    return DevenvSettings(setup=setup.strip() or "off", timeout=seconds)
+    wait = raw.get("wait", DEFAULT_WAIT)
+    if wait is None:
+        wait = DEFAULT_WAIT
+    if isinstance(wait, bool):
+        raise ValueError(f"devenv.wait must be a number of seconds (got {wait!r})")
+    try:
+        wait_seconds = float(wait)
+    except (TypeError, ValueError):
+        raise ValueError(f"devenv.wait must be a number of seconds (got {wait!r})") from None
+    if not 0 <= wait_seconds < float("inf"):
+        raise ValueError("devenv.wait must be zero or a positive number of seconds")
+    return DevenvSettings(setup=setup.strip() or "off", timeout=seconds, wait=wait_seconds)
 
 
 @dataclass
@@ -320,6 +339,48 @@ class DevenvManager:
         #: folder -> (line for the turn, ok, when)
         self._done: Dict[str, Tuple[str, bool, float]] = {}
         self._has_uv: Optional[bool] = None
+        #: folder -> (the thread setting it up, when it started), for :meth:`ensure_within`.
+        self._jobs: Dict[str, Tuple[threading.Thread, float]] = {}
+
+    @staticmethod
+    def _key(folder: str) -> str:
+        path = Path(folder).expanduser()
+        try:
+            return str(path.resolve())
+        except OSError:
+            return str(path)
+
+    def ensure_within(self, folder: str, wait: float) -> str:
+        """:meth:`ensure`, but a turn waits at most *wait* seconds for it.
+
+        The setup runs in a thread of its own; when it is not done in time it goes on there
+        and the turn is told so, instead of holding the topic's turn (and one of the bot's
+        parallel slots) for the minutes a first install takes. The next turn in the folder
+        picks up the finished line. Blocking: worker threads only."""
+        key = self._key(folder)
+        with self._lock:
+            job = self._jobs.get(key)
+            if job is None or not job[0].is_alive():
+                thread = threading.Thread(target=self._job, args=(folder,), daemon=True,
+                                          name=f"devenv-{Path(key).name}")
+                job = self._jobs[key] = (thread, self._clock())
+                thread.start()
+        thread, started = job
+        thread.join(max(wait, 0.0))
+        if not thread.is_alive():
+            with self._lock:
+                done = self._done.get(key)
+            return done[0] if done is not None else ""
+        elapsed = max(self._clock() - started, 0.0)
+        logger.info("dev environment in %s is still being set up (%.0fs so far); the turn "
+                    "starts without waiting for it", key, elapsed)
+        return pending_line(self.posix, elapsed, self.settings.timeout)
+
+    def _job(self, folder: str) -> None:
+        try:
+            self.ensure(folder)
+        except Exception:                                  # noqa: BLE001 - logged, not fatal
+            logger.warning("dev environment setup in %s failed", folder, exc_info=True)
 
     def _folder_lock(self, key: str) -> threading.Lock:
         with self._lock:
@@ -348,10 +409,7 @@ class DevenvManager:
         if not self.settings.enabled and not self.project_setup:
             return ""
         path = Path(folder).expanduser()
-        try:
-            key = str(path.resolve())
-        except OSError:
-            key = str(path)
+        key = self._key(folder)
         with self._folder_lock(key):
             cached = self._done.get(key)
             if cached is not None:
@@ -393,6 +451,18 @@ class DevenvManager:
             line = f"Dev environment: ready ({plan.ready}). {SELF_REPAIR}"
             self._done[key] = (line, True, self._clock())
             return line
+
+
+def pending_line(posix: bool, elapsed: float, timeout: float) -> str:
+    """What a turn is told while its folder's setup is still running in the background."""
+    venv_py = _venv_python(posix)
+    return (f"Dev environment: the transport is still setting up this folder in the "
+            f"background (started {elapsed:.0f}s ago; a first setup takes a few minutes). It "
+            f"is ready when .venv/{MARKER} exists. You do not need it to read, plan or edit "
+            f"code; before running tests or tools from .venv, wait for that file (e.g. check "
+            f"every 30s) rather than installing into .venv yourself, which would race the "
+            f"setup. If it is still missing after {timeout:.0f}s, the setup failed: then "
+            f"create .venv and install the project yourself and run {venv_py} -m pytest.")
 
 
 def default_python(sandboxed: bool) -> str:

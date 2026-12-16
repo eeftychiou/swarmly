@@ -9,6 +9,8 @@ import asyncio
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -281,6 +283,52 @@ class TestManager(unittest.TestCase):
         self.assertEqual((root / ".venv" / ".gitignore").read_text().strip()[-1:], "*")
 
 
+class TestNotHeldBySetup(unittest.TestCase):
+    """A slow setup goes on in the background; the turn is not held for it."""
+
+    def test_wait_is_parsed(self):
+        self.assertEqual(dv.parse_settings(None).wait, dv.DEFAULT_WAIT)
+        self.assertEqual(dv.parse_settings({"wait": 0}).wait, 0.0)
+        self.assertEqual(dv.parse_settings({"wait": "45"}).wait, 45.0)
+        for bad in (-1, True, "soon", float("inf")):
+            with self.assertRaises(ValueError):
+                dv.parse_settings({"wait": bad})
+
+    def test_a_slow_setup_does_not_hold_the_turn(self):
+        gate = threading.Event()
+        calls = []
+
+        def slow(where, argv, timeout):
+            calls.append(argv)
+            if "pip" in argv:
+                gate.wait(10)
+            return 0, ""
+        root = folder(**{"pyproject.toml": PYPROJECT})
+        manager = dv.DevenvManager(dv.DevenvSettings(), slow, posix=True, python="python3")
+        started = time.monotonic()
+        line = manager.ensure_within(str(root), 0.2)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertIn("still setting up", line)
+        self.assertIn(dv.MARKER, line)
+        # A second turn meanwhile joins the same setup, it does not start another one.
+        self.assertIn("still setting up", manager.ensure_within(str(root), 0.05))
+        gate.set()
+        line = manager.ensure_within(str(root), 5)
+        self.assertIn("Dev environment: ready", line)
+        self.assertEqual(len([argv for argv in calls if "pip" in argv]), 1)
+
+    def test_a_quick_setup_is_reported_in_the_same_turn(self):
+        runner, root = FakeRunner(), folder(**{"pyproject.toml": PYPROJECT})
+        manager = dv.DevenvManager(dv.DevenvSettings(), runner, posix=True, python="python3")
+        self.assertIn("Dev environment: ready", manager.ensure_within(str(root), 5))
+        self.assertEqual(manager.ensure_within(str(root), 0), manager.ensure(str(root)))
+
+    def test_nothing_to_set_up_says_nothing(self):
+        manager = dv.DevenvManager(dv.DevenvSettings(), FakeRunner(), posix=True,
+                                   python="python3")
+        self.assertEqual(manager.ensure_within(str(folder(**{"README.md": "hi"})), 5), "")
+
+
 class TestSandboxRun(unittest.TestCase):
 
     def test_runs_as_the_agent_in_the_mapped_folder(self):
@@ -316,12 +364,13 @@ class TestTheTurnIsTold(unittest.TestCase):
     def test_the_line_reaches_the_prompt(self):
         channel = make_channel()
         fake = mock.Mock()
-        fake.ensure.return_value = "Dev environment: ready (x)."
+        fake.settings = dv.DevenvSettings(wait=7.0)
+        fake.ensure_within.return_value = "Dev environment: ready (x)."
         channel.__dict__["_devenv"] = fake
         incoming = IncomingMessage(text="hello", author_alias="admin")
         out = asyncio.run(channel._with_dev_env(incoming, "/some/folder"))
         self.assertTrue(out.text.endswith("Dev environment: ready (x)."))
-        fake.ensure.assert_called_once_with("/some/folder")
+        fake.ensure_within.assert_called_once_with("/some/folder", 7.0)
 
     def test_auto_makes_a_manager_and_the_env_switch_turns_it_off(self):
         with mock.patch.dict(os.environ, {"SWARMLY_DEVENV": ""}):
