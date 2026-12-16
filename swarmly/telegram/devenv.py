@@ -60,6 +60,10 @@ DEFAULT_TIMEOUT = 900.0
 #: minutes (4-11 on a Windows host's bind mount), so past this the setup goes on in the
 #: background and the turn is told it is not ready yet.
 DEFAULT_WAIT = 20.0
+#: How long a turn may wait, whatever ``devenv.wait`` says, for the setup to decide *whether*
+#: the folder needs anything (a file check, at most a ``uv --version``): a folder with nothing
+#: to set up says nothing, not "still setting up", even with a zero wait.
+PLAN_WAIT = 30.0
 #: Said after every "Dev environment" line (#747): the environment is the agent's to fix. Live,
 #: 15 Dec: Codex found .venv's versions off uv.lock and asked the operator to fix its env.
 SELF_REPAIR = ("The environment is yours to manage: if an import fails or a version is not "
@@ -342,7 +346,8 @@ class DevenvManager:
         self._done: Dict[str, Tuple[str, bool, float]] = {}
         self._has_uv: Optional[bool] = None
         #: folder -> (the thread setting it up, when it started), for :meth:`ensure_within`.
-        self._jobs: Dict[str, Tuple[threading.Thread, float]] = {}
+        self._jobs: Dict[str, Tuple[threading.Thread, float, threading.Event,
+                                    Dict[str, str]]] = {}
         #: folder -> whether the setup running there ends by writing MARKER (a Python auto
         #: setup) -- what a turn that does not wait for it can be told to look for.
         self._marked: Dict[str, bool] = {}
@@ -371,16 +376,19 @@ class DevenvManager:
                 return done[0]
             job = self._jobs.get(key)
             if job is None or not job[0].is_alive():
-                thread = threading.Thread(target=self._job, args=(folder,), daemon=True,
-                                          name=f"devenv-{Path(key).name}")
-                job = self._jobs[key] = (thread, self._clock())
+                decided, box = threading.Event(), {}
+                thread = threading.Thread(target=self._job, args=(folder, decided, box),
+                                          daemon=True, name=f"devenv-{Path(key).name}")
+                job = self._jobs[key] = (thread, self._clock(), decided, box)
                 thread.start()
-        thread, started = job
-        thread.join(max(wait, 0.0))
-        if not thread.is_alive():
-            with self._lock:
-                done = self._done.get(key)
-            return done[0] if done is not None else ""
+        thread, started, decided, box = job
+        began = time.monotonic()
+        # First whether there is anything to install (quick), then the install itself, for
+        # what is left of *wait*.
+        decided.wait(max(wait, PLAN_WAIT))
+        thread.join(max(wait - (time.monotonic() - began), 0.0))
+        if "line" in box:                  # finished (the thread may still be exiting)
+            return box["line"]
         elapsed = max(self._clock() - started, 0.0)
         logger.info("dev environment in %s is still being set up (%.0fs so far); the turn "
                     "starts without waiting for it", key, elapsed)
@@ -388,11 +396,14 @@ class DevenvManager:
             marked = self._marked.get(key, False)
         return pending_line(self.posix, elapsed, self.settings.timeout, marked=marked)
 
-    def _job(self, folder: str) -> None:
+    def _job(self, folder: str, decided: threading.Event, box: Dict[str, str]) -> None:
         try:
-            self.ensure(folder)
+            box["line"] = self._ensure(folder, decided)
         except Exception:                                  # noqa: BLE001 - logged, not fatal
             logger.warning("dev environment setup in %s failed", folder, exc_info=True)
+            box["line"] = ""
+        finally:
+            decided.set()                  # after the result: a waiting turn reads it
 
     def _folder_lock(self, key: str) -> threading.Lock:
         with self._lock:
@@ -418,6 +429,11 @@ class DevenvManager:
     def ensure(self, folder: str) -> str:
         """Set *folder* up if it needs it (blocking: worker threads only) and return the line
         for the turn's prompt, or "" when there is nothing to say."""
+        return self._ensure(folder, None)
+
+    def _ensure(self, folder: str, decided: Optional[threading.Event]) -> str:
+        """:meth:`ensure`; *decided* is set as the install steps start, once it is known what
+        a turn that does not wait for them is told."""
         if not self.settings.enabled and not self.project_setup:
             return ""
         path = Path(folder).expanduser()
@@ -441,6 +457,8 @@ class DevenvManager:
                 return line
             with self._lock:
                 self._marked[key] = plan.marked
+            if decided is not None:
+                decided.set()
             started = self._clock()
             logger.info("setting up the dev environment in %s (%d step(s))", key,
                         len(plan.steps))

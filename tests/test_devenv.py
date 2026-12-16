@@ -372,6 +372,14 @@ class TestNotHeldBySetup(unittest.TestCase):
                                    python="python3")
         self.assertEqual(manager.ensure_within(str(folder(**{"README.md": "hi"})), 5), "")
 
+    def test_nothing_to_set_up_says_nothing_even_with_a_zero_wait(self):
+        """QA on #804: a zero wait could return before the plan was made, and a folder with
+        nothing to install was told it was "still setting up"."""
+        for _ in range(50):
+            manager = dv.DevenvManager(dv.DevenvSettings(), FakeRunner(), posix=True,
+                                       python="python3")
+            self.assertEqual(manager.ensure_within(str(folder(**{"README.md": "hi"})), 0), "")
+
 
 class TestSandboxRun(unittest.TestCase):
 
