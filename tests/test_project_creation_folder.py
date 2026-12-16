@@ -26,7 +26,13 @@ def _fake_git(calls):
         if args and args[0] == "clone":
             target = Path(path) / args[-1]
             target.mkdir(parents=True, exist_ok=True)
-            (target / ".git").mkdir(exist_ok=True)
+            (target / ".git" / "info").mkdir(parents=True, exist_ok=True)
+            return 0, ""
+        if args and args[0] == "worktree" and len(args) >= 3 and args[1] == "add":
+            target = Path(path) / args[2]
+            target.mkdir(parents=True, exist_ok=True)
+            (target / ".git").write_text("gitdir: fake\n", encoding="utf-8")
+            return 0, ""
         return 0, ""
     return git
 
@@ -150,13 +156,20 @@ class TestCloneFailureFallback(unittest.TestCase):
             calls = []
 
             def git(path, *args, **kwargs):
-                calls.append((path, args))
-                if args and args[0] == "clone" and state["ok"]:
-                    target = Path(path) / args[-1]
+                if args and args[0] == "clone":
+                    calls.append((path, args))
+                    if state["ok"]:
+                        target = Path(path) / args[-1]
+                        target.mkdir(parents=True, exist_ok=True)
+                        (target / ".git" / "info").mkdir(parents=True, exist_ok=True)
+                        return 0, ""
+                    return 1, "fatal: unable to access repository"
+                if args and args[0] == "worktree" and len(args) >= 3 and args[1] == "add":
+                    target = Path(path) / args[2]
                     target.mkdir(parents=True, exist_ok=True)
-                    (target / ".git").mkdir(exist_ok=True)
+                    (target / ".git").write_text("gitdir: fake\n", encoding="utf-8")
                     return 0, ""
-                return 1, "fatal: unable to access repository"
+                return 0, ""
 
             channel._sandbox_git = lambda: git
 

@@ -17062,7 +17062,8 @@ class AgentChannel:
                 "state": "active",
                 "enabled": True,
                 "members": {},
-                "worktrees": False,
+                # #744: a dedicated worktree per topic under the project folder.
+                "worktrees": True,
                 "reply_chars": None,
                 # #744: the shared folder created for this project, so every bot resolves
                 # the same checkout.
@@ -17092,6 +17093,77 @@ class AgentChannel:
             ensure_project_checkout, project, create=True,
             git=self._sandbox_git(), env=self._clone_env())
         return result is not None
+
+    async def _bind_new_topic_to_project(
+        self, event: ChannelEvent, home: Any, thread_id: int
+    ) -> Optional[str]:
+        """Bind a NEW_TOPIC to its source topic's project and create its worktree (#744).
+
+        The new topic lives in the home group; its worktree is created under the project's
+        folder when the project uses worktrees. Returns the project key bound, or ``None``
+        when the source topic has no enabled project or the state store is unavailable.
+        """
+        if event.thread_id is None or home is None:
+            return None
+        project = self.router.project_for(event.chat_id, event.thread_id)
+        if project is None:
+            return None
+        pkey = project.key
+        if not self.state_link.enabled:
+            logger.info("projects: new topic %s not bound to %s: state store is off",
+                        thread_id, pkey)
+            return None
+        store = self.state_link.store
+        if store is None or not store.ready:
+            logger.warning("projects: new topic %s not bound to %s: state store not ready",
+                           thread_id, pkey)
+            return None
+        from swarmly.state.records import now_iso
+        # An explicit local projects.<key>.worktrees: false is the admin's choice.
+        keep_worktrees_false = project._worktrees_explicit is False
+
+        def build_bind(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            base = current
+            if base is None:
+                local = self.config.projects.get(pkey)
+                if local is None:
+                    return False, None, ""
+                base = project_to_record(
+                    local, updated_by=self.config.identity.alias,
+                    updated_at=now_iso(), home_chat_id=home,
+                )
+            else:
+                base = dict(base)
+            parsed = parse_store_topics(base.get("topics"))
+            already = any(
+                (cid is None or (home is not None and int(cid) == int(home)))
+                and int(tid) == int(thread_id)
+                for cid, tid in parsed
+            )
+            if not already:
+                parsed.append((None, int(thread_id)))
+            base["topics"] = format_store_topics(parsed, home)
+            if not keep_worktrees_false:
+                base["worktrees"] = True
+            base["updated_by"] = self.config.identity.alias
+            base["updated_at"] = now_iso()
+            return True, base, ""
+
+        _ok, _reply = await self._project_cas_write(store, pkey, build_bind)
+        if not _ok:
+            logger.warning("projects: could not bind new topic %s to project '%s'",
+                           thread_id, pkey)
+            return None
+        bound = self.router.project_for(home, int(thread_id))
+        if bound is not None and bound.worktrees and bound.cwd:
+            try:
+                await asyncio.to_thread(self.router.workdir_for, bound, int(thread_id),
+                                        create=True)
+            except Exception as exc:                       # noqa: BLE001
+                logger.warning(
+                    "projects: could not create worktree for new topic %s in '%s': %s",
+                    thread_id, pkey, exc)
+        return pkey
 
     async def _project_bind(self, call: _ProjectCall) -> str:
         """``/project bind|unbind``: move one topic binding on the record."""
@@ -17598,6 +17670,9 @@ class AgentChannel:
         self._topic_origins[(home, thread_id)] = (event.chat_id, event.thread_id)
         logger.info("opened topic %r (thread %s) for message %s", name, thread_id,
                     event.message_id)
+        # #744: a new topic opened from a project topic belongs to that project and gets
+        # its own worktree under the project folder, before the brief runs there.
+        await self._bind_new_topic_to_project(event, home, thread_id)
         if moved:
             # Mentions defused: quoting "@peer do X" must not hand the peer a second turn.
             quoted = defuse_mentions(" ".join((event.text or "").split())[:300])

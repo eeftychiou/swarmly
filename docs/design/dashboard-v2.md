@@ -288,6 +288,10 @@ updated_at}` (#551). Extend it:
   a local override and wins over the stored folder.
 - For projects without a stored `cwd`, a bot clones on the first beat after it is assigned, never
   at add time; an unassigned bot never clones.
+- #744: `/project add` records `worktrees: true` for new projects, and a new topic opened
+  (`NEW_TOPIC`) from a topic bound to a project is appended to that project's `topics` and gets
+  its own worktree `<project folder>/.swarmly-worktrees/topic-<thread_id>`. An explicit local
+  `projects.<key>.worktrees: false` still keeps the shared checkout.
 - Unassigning or archiving leaves the checkout; the page shows its path and size.
 
 ### 5.4 Commands (Telegram twins of the page)
