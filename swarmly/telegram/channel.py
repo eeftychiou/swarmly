@@ -1170,6 +1170,9 @@ class AgentChannel:
         #: The one PR lookup tried per commit and process, so a beat never shells out twice for
         #: the same card; empty is remembered too (a local-only branch is not retried at once).
         self._approval_pr_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        #: Short cache of GitHub PR views by repo#number (#777 review): a status line or
+        #: repeated mention must not cost one gh read per message.
+        self._approval_view_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         from swarmly.telegram.roster import Roster
         self.roster = Roster(config, clock=lambda: self._clock())   # bots admitted at runtime
         from swarmly.telegram.membership import Membership
@@ -12765,7 +12768,7 @@ class AgentChannel:
             return None
         if pin_reply is not None:
             self.stats.handled += 1
-            self._watch_ci(event.text or "", event.chat_id, event.thread_id)
+            self._spawn_approval_refs(event.text or "", event.chat_id, event.thread_id)
             return await self.send(pin_reply, reply_to_message_id=event.message_id,
                                    chat_id=event.chat_id, thread_id=event.thread_id,
                                    allow_when_frozen=True)
@@ -12787,7 +12790,7 @@ class AgentChannel:
             return None
         if registry_reply is not None:
             self.stats.handled += 1
-            self._watch_ci(event.text or "", event.chat_id, event.thread_id)
+            self._spawn_approval_refs(event.text or "", event.chat_id, event.thread_id)
             return await self.send(registry_reply, reply_to_message_id=event.message_id,
                                    chat_id=event.chat_id, thread_id=event.thread_id,
                                    allow_when_frozen=True)
@@ -15850,6 +15853,13 @@ class AgentChannel:
         ``governance.protected_paths``, a closed/merged one, and a head already approved yield
         None. A dismissed card for the same head stays dismissed."""
         from swarmly.telegram import governance as gov
+        # #777 review: one card per swarm. The lease holder polls and answers mentions;
+        # a reviewer/QA reply that names the PR must not post its own copy.
+        try:
+            if not self.is_coordinator():
+                return None
+        except Exception:                          # noqa: BLE001 - no lease means no card
+            return None
         repo = str(repo or "").strip()
         try:
             number = int(number)
@@ -15859,10 +15869,17 @@ class AgentChannel:
                      if str(p).strip()]
         if not repo or number <= 0 or not protected:
             return None
+        moment = self._clock() if now is None else float(now)
         meta = self._approval_pr_meta(view)
         if not meta.get("head") or meta.get("files") is None:
-            reader = client if client is not None else self._github_client()
-            fetched = await asyncio.to_thread(reader.pr_view, repo, number)
+            cache_key = f"{repo.lower()}#{number}"
+            cached = self._approval_view_cache.get(cache_key)
+            if cached is not None and moment - float(cached[0]) < 30.0:
+                fetched = cached[1]
+            else:
+                reader = client if client is not None else self._github_client()
+                fetched = await asyncio.to_thread(reader.pr_view, repo, number)
+                self._approval_view_cache[cache_key] = (moment, fetched)
             meta = self._approval_pr_meta(fetched)
         head = str(meta.get("head") or "").strip()
         if not head or str(meta.get("state") or "").upper() in ("CLOSED", "MERGED"):
@@ -15873,15 +15890,24 @@ class AgentChannel:
         if gov.has_approval(self._approvals, head, pr_repo=repo, pr_number=number):
             return None
         if place is None:
-            finder = getattr(self, "topic_for_text", None)
-            if callable(finder):
+            link = getattr(self.state_link, "topic_for_refs", None)
+            if callable(link):
                 try:
-                    found = finder(f"#{number}")
-                    if isinstance(found, tuple) and len(found) == 2:
+                    found = link([f"#{number}"], repo=repo)
+                    if isinstance(found, tuple) and len(found) == 2 \
+                            and self._work_topic((int(found[0]), found[1])):
                         place = (int(found[0]), found[1])
-                except Exception:                  # noqa: BLE001 - a card, not the lookup
+                except Exception:              # noqa: BLE001 - a card, not the lookup
                     place = None
-        moment = self._clock() if now is None else float(now)
+            if place is None:
+                finder = getattr(self, "topic_for_text", None)
+                if callable(finder):
+                    try:
+                        found = finder(f"{repo}#{number}")
+                        if isinstance(found, tuple) and len(found) == 2:
+                            place = (int(found[0]), found[1])
+                    except Exception:          # noqa: BLE001 - a card, not the lookup
+                        place = None
         request = approval_mod.Request(
             repo=repo, head=head, branch=str(meta.get("branch") or ""),
             files=tuple(hit), number=number, title=str(meta.get("title") or ""),
@@ -16008,6 +16034,9 @@ class AgentChannel:
                 await self._refresh_approval_card(existing, request, force=True)
                 self._save_approval_cards()
                 return existing
+            request = dataclasses.replace(
+                request, at=existing.request.at,
+                asked_by=existing.request.asked_by or request.asked_by)
             await self._refresh_approval_card(existing, request)
             return existing
         for card in list(cards.values()):
@@ -18374,6 +18403,15 @@ class AgentChannel:
             if at > 0:
                 return at + len(separator)
         return low
+
+    def _spawn_approval_refs(self, text: str, chat_id: int,
+                             thread_id: Optional[int]) -> None:
+        """Check PR refs named by a command for approval cards; no CI watch side effect."""
+        if not text or not self.config.github or self.config.github.poll_minutes <= 0:
+            return
+        project = self.router.project_for(chat_id, thread_id)
+        for repo, number in pr_refs(text, project.repo if project is not None else ""):
+            self._spawn_approval_check(repo, number, chat_id, thread_id)
 
     def _watch_ci(self, text: str, chat_id: int, thread_id: Optional[int]) -> None:
         """Watch the checks of a pull request this agent talks about (issue #24).
