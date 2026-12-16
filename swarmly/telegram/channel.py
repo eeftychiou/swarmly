@@ -18717,11 +18717,12 @@ class AgentChannel:
         return "\n\n".join(parts)
 
     async def _post_project_handovers(self, keys: Iterable[str]) -> None:
-        """Post each fresh project claim into its topic, with the brief and the last round.
+        """Post each fresh project claim into its topic, with the plan, brief and last round.
 
         §6.3's hand-over, slice 5.5: the coordinator that replaces another starts with the
-        same context. The same last-round state is kept for that coordinator's first turn,
-        because a session-resuming runtime does not read its own post back out of the recap.
+        same context. The same block (the tracking-issue plan pointer and the last-round
+        state) is kept for that coordinator's first turn, because a session-resuming runtime
+        does not read its own post back out of the recap.
         """
         for key in keys:
             project = self.effective_projects().get(str(key))
@@ -18750,7 +18751,7 @@ class AgentChannel:
                         self.config.identity.alias, project.key, thread_id)
 
     def _handover_note(self, event: Optional[ChannelEvent] = None) -> str:
-        """The last-round block, on the acting coordinator's first turn after a hand-over.
+        """The plan pointer and last-round block on the acting coordinator's first turn.
 
         The post in the topic is the visible record; this is the same state in the prompt, once
         (spent by :meth:`_handover_turn_ran`), so a runtime that resumes a session gets it too.
