@@ -407,16 +407,16 @@ class TestProjectCommandsAndPropagation(unittest.TestCase):
                 self.assertEqual(rec["updated_by"], "Claude")
                 self.assertTrue(rec["updated_at"])
 
-                # Peer picks it up on next heartbeat with no restart, in the shared folder
-                # /project add created (#744).
+                # Peer picks it up on next heartbeat with no restart, in its own folder
+                # of the recorded name under its own root (admin, 17 Dec).
                 self.assertIsNone(codex.router.project_for(GROUP, 50))
                 await codex.state_link.beat()
                 codex_proj = codex.router.project_for(GROUP, 50)
                 self.assertIsNotNone(codex_proj)
                 self.assertEqual(codex_proj.key, "app")
-                self.assertEqual(Path(codex_proj.cwd), Path(ws1) / "app")
+                self.assertEqual(Path(codex_proj.cwd), Path(ws2) / "app")
 
-                # Targeted /project@CodexBot list shows the shared project folder
+                # Targeted /project@CodexBot list shows its own project folder
                 await codex.handle_event(event(
                     "/project@CodexBot list",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
@@ -424,7 +424,7 @@ class TestProjectCommandsAndPropagation(unittest.TestCase):
                 ))
                 listed = codex._test_sender.sent[-1]["text"]
                 self.assertIn("app: repo=org/app enabled topics=[50]", listed)
-                self.assertIn(str(Path(ws1) / "app"), listed)
+                self.assertIn(str(Path(ws2) / "app"), listed)
                 self.assertTrue(is_command_reply(listed))
 
                 # /project@CodexBot bind & unbind in another topic (any bot may write)

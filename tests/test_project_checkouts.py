@@ -110,12 +110,11 @@ class TestWorkTreeFallback(unittest.TestCase):
             cfg = make_config(adapter={"type": "echo", "cwd": str(sub)})
             self.assertEqual(project_cwd_for(cfg, "app", "org/other"), "")
 
-            # A plain folder is still a workspace root...
+            # A plain adapter.cwd holds the project folders itself (admin, 17 Dec)...
             plain = Path(tmp) / "workspace"
             plain.mkdir()
             cfg = make_config(adapter={"type": "echo", "cwd": str(plain)})
-            self.assertEqual(Path(project_cwd_for(cfg, "app", "org/other")).parent,
-                             Path(tmp))
+            self.assertEqual(Path(project_cwd_for(cfg, "app", "org/other")).parent, plain)
 
             # ...and adapter.cwd itself is reused when it is the project's repo.
             cfg = make_config(adapter={"type": "echo", "cwd": str(main)})
@@ -290,8 +289,8 @@ class TestTheDerivedPathMatrix(unittest.TestCase):
                 (t["pkg"], "org/app", None, "", "no fallback inside a checkout's sub-folder"),
                 (t["other_pkg"], "org/app", None, "",
                  "no fallback inside another bot's checkout"),
-                (t["plain"], "org/app", None, Path(tmp) / "app-hermes",
-                 "a plain folder's parent is a usable root"),
+                (t["plain"], "org/app", None, t["plain"] / "app-hermes",
+                 "a plain adapter.cwd holds the project folders (admin, 17 Dec)"),
                 (t["other"], "org/app", root, app, "another checkout never gets cloned into"),
                 (t["other"], "org/other", None, t["other"], "its own repo is reused"),
                 (t["linked"], "org/repo", None, t["linked"],

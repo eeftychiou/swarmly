@@ -15,7 +15,8 @@ import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
-from swarmly.telegram.config import AgentConfig, ProjectSettings, project_cwd_for
+from swarmly.telegram.config import (AgentConfig, ProjectSettings, project_cwd_for,
+                                     project_folder_name, stored_project_cwd)
 
 logger = logging.getLogger("swarmly.telegram.projects")
 
@@ -492,11 +493,15 @@ def merge_projects(
             project_state_ = project_record_state(
                 rec, fallback_enabled=bool(local.enabled) if local else True)
             enabled = project_state_ == "active"
-            # §5.3/#744: a local override stands for every bot; else the shared folder the
-            # record was created with (#744); else only an assigned bot gets the derived
-            # per-bot checkout.
-            record_cwd = str(rec.get("cwd") or "").strip()
-            cwd = (local.cwd if local and local.cwd else "") or record_cwd or (
+            # §5.3: a local override stands for every bot. Else a record that names its
+            # folder (``folder``, or #805's ``cwd``, of which only the last part is kept: it
+            # was the adding bot's absolute path) is ``<this bot's root>/<folder>``, so each
+            # bot has its own checkout on its own host (admin, 17 Dec). Else only an
+            # assigned bot gets the derived per-bot checkout.
+            named = bool(str(rec.get("folder") or rec.get("cwd") or "").strip())
+            cwd = (local.cwd if local and local.cwd else "") or (
+                stored_project_cwd(config, project_folder_name(rec, pkey), repo)
+                if named else "") or (
                 project_cwd_for(config, pkey, repo)
                 if project_assigns(rec, alias) else "")
             if local is not None and local._worktrees_explicit is not None:

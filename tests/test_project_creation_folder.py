@@ -1,10 +1,11 @@
 """Creating a project with ``/project add`` creates its folder and clones the repo (#744).
 
 Acceptance: adding a project automatically creates a folder named after the project key
-under the swarm workspace and clones the repo there; the folder is recorded on the project
-record so every bot resolves the same shared checkout; a bot with no ``workspace.root``
-derives the folder beside its adapter checkout; explicit ``projects.<key>.cwd`` bindings
-keep winning.
+under the bot's workspace and clones the repo there. The record stores the folder's *name*
+only, never a path: every bot resolves ``<its own root>/<name>`` on its own host (admin, 17
+Dec), so no two bots share one checkout and no bot gets another host's path. A bot with no
+``workspace.root`` keeps it under a plain ``adapter.cwd``, or beside an adapter checkout;
+explicit ``projects.<key>.cwd`` bindings keep winning.
 """
 
 from __future__ import annotations
@@ -67,12 +68,13 @@ class TestAddCreatesProjectFolder(unittest.TestCase):
             self.assertEqual(args, ("clone", "https://github.com/eeftychiou/presshub",
                                     "presshub"))
             record = channel.state_link.store.read(K.project("presshub"))
-            self.assertEqual(Path(record.get("cwd", "")).resolve(), folder.resolve())
+            self.assertEqual(record.get("folder"), "presshub")
+            self.assertNotIn("cwd", record, "the record must not carry a host path")
             reply = channel._test_sender.sent[-1]["text"]
             self.assertIn("Project 'presshub' added", reply)
             self.assertIn(str(folder), reply)
 
-    def test_shared_folder_is_resolved_by_another_bot(self):
+    def test_each_bot_resolves_the_folder_under_its_own_root(self):
         with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as d2, \
                 tempfile.TemporaryDirectory() as ws1, tempfile.TemporaryDirectory() as ws2:
             clock = StoreClock()
@@ -103,7 +105,8 @@ class TestAddCreatesProjectFolder(unittest.TestCase):
                 project = codex.router.project_for(GROUP, 50)
                 self.assertIsNotNone(project)
                 self.assertEqual(Path(project.cwd).resolve(),
-                                 (Path(ws1) / "app").resolve())
+                                 (Path(ws2) / "app").resolve(),
+                                 "another bot must use its own root, not the adder's")
 
             run(go())
             self.assertTrue((Path(ws1) / "app" / ".git").is_dir())
@@ -135,8 +138,7 @@ class TestAddCreatesProjectFolder(unittest.TestCase):
 
             run(go())
             record = channel.state_link.store.read(K.project("presshub"))
-            self.assertEqual(Path(record.get("cwd", "")).resolve(),
-                             (Path(tmp) / "presshub").resolve())
+            self.assertEqual(record.get("folder"), "presshub")
             self.assertTrue((Path(tmp) / "presshub" / ".git").is_dir())
 
 
@@ -185,7 +187,7 @@ class TestCloneFailureFallback(unittest.TestCase):
                 self.assertIn("cloning into", reply)
                 self.assertIn("retry on first use", reply)
                 record = channel.state_link.store.read(K.project("app"))
-                self.assertEqual(Path(record.get("cwd", "")).resolve(), folder.resolve())
+                self.assertEqual(record.get("folder"), "app")
                 self.assertFalse(folder.exists())
                 self.assertEqual(len(calls), 1)
 
@@ -249,3 +251,20 @@ class TestExplicitBindingsUnchanged(unittest.TestCase):
                       "members": {"Codex": {"roles": ["developer"]}}}
             merged = merge_projects(cfg, {"app": record})
             self.assertEqual(Path(merged["app"].cwd), override)
+
+
+class TestLegacyHostPath(unittest.TestCase):
+    def test_a_legacy_absolute_cwd_keeps_only_its_name(self):
+        # #805 stored the adding bot's absolute path; another host keeps only its last part.
+        from swarmly.telegram.config import project_folder_name, stored_project_cwd
+        self.assertEqual(project_folder_name(
+            {"cwd": "C:\\Users\\eftyc\\swarm\\presshub"}, "presshub"), "presshub")
+        self.assertEqual(project_folder_name({"cwd": "/home/hermes/work/app/"}, "x"), "app")
+        self.assertEqual(project_folder_name({"folder": "../etc"}, "app"), "app")
+        self.assertEqual(project_folder_name({"folder": ".."}, "app"), "app")
+        self.assertEqual(project_folder_name({}, "app"), "app")
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(adapter={"type": "echo", "cwd": tmp})
+            self.assertEqual(Path(stored_project_cwd(cfg, "presshub", "o/presshub")),
+                             Path(tmp) / "presshub")
+
