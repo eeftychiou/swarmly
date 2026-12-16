@@ -784,7 +784,8 @@ class OwedStore:
     def __init__(self, alias: str, *, state_dir: Optional[Path] = None, transport: Any = None,
                  root: Optional[Path] = None, clock: Any = time.time,
                  shared: Optional[Callable[[], List["Row"]]] = None,
-                 published: Optional[Callable[[], List["Row"]]] = None):
+                 published: Optional[Callable[[], List["Row"]]] = None,
+                 ref_closed: Optional[Callable[["Row"], bool]] = None):
         self.alias = _alias(alias)
         if not self.alias:
             raise OwedError("an owed store needs the alias of the bot that holds it")
@@ -799,6 +800,11 @@ class OwedStore:
         #: directory no longer holds (a lost directory), never over the ones it does -- the
         #: directory is the truth for its rows, and a re-opened id must not stay closed.
         self.published = published
+        #: A reader that says whether an open row's ref is already closed or merged (#801).
+        #: The channel supplies it from local facts only -- the registry's ``done`` links and
+        #: the GitHub state already learned -- so a read never calls GitHub. A reader that
+        #: cannot tell must keep the row: unknown is not closed.
+        self.ref_closed = ref_closed
         self._unreadable: List[str] = []
 
     @property
@@ -929,7 +935,9 @@ class OwedStore:
         The state copy is the writer's; the documents under the checkout are the swarm's. A
         successor that read only its own state directory answered "nothing is owed" while the
         bus held rows (#173 review, QA), so the two are folded here and every reader -- /owed,
-        settlement, the nudge -- sees the same table.
+        settlement, the nudge -- sees the same table. An open row whose ref is already closed
+        or merged (``ref_closed``, #801) is left out of the read; a reader that cannot tell
+        keeps the row. Closed copies stay, so the fold and a reopen still see them.
         """
         self._unreadable = []
         rows: List[Row] = self.held(self._unreadable)
@@ -958,7 +966,21 @@ class OwedStore:
                     logger.info("owed: the store's rows cannot be read yet: %s", exc)
                 else:                                # a subclass (RecursionError, ...) is a bug
                     logger.warning("owed: the store's rows could not be read", exc_info=True)
-        return fold(rows)
+        rows = fold(rows)
+        if self.ref_closed is not None:
+            rows = [row for row in rows if not self._ref_gone(row)]
+        return rows
+
+    def _ref_gone(self, row: Row) -> bool:
+        """Whether *row* is open on a ref already closed or merged (#801); unknown keeps it."""
+        if not row.is_open:
+            return False
+        try:
+            return bool(self.ref_closed(row))
+        except Exception:                            # noqa: BLE001 - unknown is not closed
+            logger.debug("owed: could not tell whether %s's ref is closed", row.id,
+                         exc_info=True)
+            return False
 
     def held(self, unreadable: Optional[List[str]] = None) -> List[Row]:
         """The rows in this bot's own state directory, unfolded: the ones it holds, whoever

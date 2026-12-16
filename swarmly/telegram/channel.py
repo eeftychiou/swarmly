@@ -9883,13 +9883,14 @@ class AgentChannel:
             return OwedStore(self.config.identity.alias, state_dir=wake_dir_for(self.config),
                              transport=None, root=root if has_checkout else None,
                              clock=time.time, shared=self.state_link.shared_owed_rows,
-                             published=self.state_link.published_owed_rows)
+                             published=self.state_link.published_owed_rows,
+                             ref_closed=self._owed_ref_closed)
         # A bot with no store keeps the older table: its own copy, and the documents on the
         # bus it polls -- there is no store here to read the swarm's rows from.
         has_bus = has_checkout
         return OwedStore(self.config.identity.alias, state_dir=wake_dir_for(self.config),
                          transport=self.bus_transport(root) if has_bus else None, root=root,
-                         clock=time.time)
+                         clock=time.time, ref_closed=self._owed_ref_closed)
 
     def _topic_token(self, chat_id: int, thread_id: Optional[int]) -> str:
         """The discussion a debt belongs to, as a ``tg-`` token (never the chat id)."""
@@ -10322,6 +10323,55 @@ class AgentChannel:
         if len(listed) == 1:
             return listed.pop()
         return "" if listed else self._owed_only_repo()
+
+    def _owed_ref_state(self, row: Any) -> Optional[str]:
+        """Whether *row*'s ref is already closed or merged, from local facts only (#801).
+
+        Returns ``"merged"``, ``"closed"``, ``"done"`` (the registry's work link is closed or
+        past ``done``) or ``None``. No GitHub call: it reads the registry's links and the
+        GitHub states this bot has already learned (the merged/closed notes on disk and the
+        short ref-state cache). Anything unknown or unreadable answers ``None``, so the row
+        is kept -- unknown is not closed.
+        """
+        item = str(getattr(row, "item", "") or "").strip()
+        if not item or not _OWED_ITEM.fullmatch(item):
+            return None
+        label = "#" + item.lstrip("#")
+        repo = ""
+        try:
+            repo = str(self._owed_row_repo(row) or "").strip().lower()
+        except Exception:                          # noqa: BLE001 - unknown repo, no answer
+            logger.debug("owed: could not tell the repo of %s", item, exc_info=True)
+        if repo:
+            try:
+                if (repo, label) in self._owed_merged_keys():
+                    return "merged"
+                if (repo, label) in self._owed_closed_keys():
+                    return "closed"
+            except Exception:                      # noqa: BLE001 - unknown keeps the row
+                logger.debug("owed: could not read the learned GitHub states", exc_info=True)
+            cache = self.__dict__.get("_ref_state_cache") or {}
+            try:
+                hit = cache.get((repo, int(item.lstrip("#"))))
+            except (TypeError, ValueError):
+                hit = None
+            if hit is not None and hit[1] in ("closed", "merged"):
+                try:
+                    fresh = time.time() - float(hit[0]) < _REF_STATE_CACHE_SECONDS
+                except (TypeError, ValueError):
+                    fresh = False
+                if fresh:
+                    return str(hit[1])
+        try:
+            if self._registry_item_done(item):
+                return "done"
+        except Exception:                          # noqa: BLE001 - unknown keeps the row
+            logger.debug("owed: could not read the registry for %s", item, exc_info=True)
+        return None
+
+    def _owed_ref_closed(self, row: Any) -> bool:
+        """``OwedStore``'s ref filter (#801): an open row whose ref is closed or merged."""
+        return self._owed_ref_state(row) is not None
 
     def _owed_merged_path(self) -> Optional[Path]:
         from swarmly.telegram.wake import wake_dir_for
