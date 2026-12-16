@@ -131,10 +131,13 @@ class BriefCase(unittest.TestCase):
         claims = channel.check_project_leases(now=self.server())
         self.assertEqual([claim.alias for claim in claims], [holder], claims)
 
-    def topic(self, store, links, thread=TOPIC, title="Project app", status="open"):
+    def topic(self, store, links, thread=TOPIC, title="Project app", status="open",
+              archived=False):
         record = {"topic_id": thread, "chat_id": GROUP, "title": title, "status": status,
                   "opened_by": "Hermes", "opened_at": NOW, "links": list(links),
                   "agents": {}, "history": []}
+        if archived:
+            record["archived"] = True
         self.loop.run_until_complete(store.write(K.topic(thread), record, confirm=True))
 
     def owed(self, alias="DeepSeek", *, rows=None):
@@ -270,6 +273,39 @@ class AcceptanceTests(BriefCase):
         self.assertIn("#651 (tracking)", note)              # positive control
         self.assertNotIn("#652", note)
         self.assertNotIn("#645", note)
+
+    def test_an_archived_topic_record_is_not_listed(self):
+        """#708: an archived topic record counts as closed, like the rest of the code."""
+        other = TOPIC + 1
+        channel, store = self.channel(topics=(TOPIC, other))
+        self.swarm_lease(store)
+        self.project_lease(channel)
+        self.topic(store, [tracking("652", ident="L3"), work("645")],
+                   thread=other, title="Archived round", status="open", archived=True)
+        self.topic(store, [tracking()])
+        note = self.note(channel)
+        self.assertIn("#651 (tracking)", note)              # positive control
+        self.assertNotIn("#652", note)
+        self.assertNotIn("#645", note)
+
+    def test_capitalised_closed_statuses_are_normalised(self):
+        """#709: mixed-case statuses are normalised for topic records and links."""
+        other = TOPIC + 1
+        channel, store = self.channel(topics=(TOPIC, other))
+        self.swarm_lease(store)
+        self.project_lease(channel)
+        self.topic(store, [tracking("652", ident="L3"), work("645")],
+                   thread=other, title="Closed round", status="Closed")
+        self.topic(store, [tracking("651", ident="L1", status="Open"),
+                           tracking("653", ident="L4", status="CLOSED"),
+                           work("646", status="Closed", ident="L5")],
+                   title="Open round", status="Open")
+        note = self.note(channel)
+        self.assertIn("#651 (tracking)", note)              # positive control: mixed-case Open
+        self.assertNotIn("#652", note)
+        self.assertNotIn("#645", note)
+        self.assertNotIn("#653", note)
+        self.assertNotIn("#646", note)
 
     def test_owed_rows_outside_the_project_are_left_out(self):
         channel, store = self.channel()
