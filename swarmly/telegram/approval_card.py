@@ -9,8 +9,9 @@ Why protected-path merges are two-step: the bots' gates (review, Security, QA, C
 change, and the admin's sign-off on the exact head sha is recorded independently -- no bot can
 approve a protected path alone. The card carries one decision pair, ✅ Approve and ✖️ Dismiss;
 the View PR link is only there to open the PR for inspection. Approval stays two-tap (the
-second tap confirms the head the admin saw), and its confirmation stays valid while the head
-is unchanged, across restarts, rather than timing out (#674, #758).
+first tap arms the confirmation and the second tap confirms the head the admin saw -- a
+typed confirm before the first tap is refused), and once armed the confirmation stays valid
+while the head is unchanged, across restarts, rather than timing out (#674, #758, #760).
 
 Pure rendering and bookkeeping: the channel posts the card, `PressPolicy` decides the press,
 and `governance` stores the approval -- all three use this module's values.
