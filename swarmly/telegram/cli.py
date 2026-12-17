@@ -521,6 +521,9 @@ async def _check(config: AgentConfig, live: bool = False) -> int:
                 notes.append(f"peer {alias}'s role {peer_role!r} is not a role this checkout "
                              f"knows ({', '.join(sorted(known))}); it is shown to the agent as is")
     problems.extend(config.unknown_keys)
+    for retired in getattr(config, "_retired_limits", ()) or ():
+        notes.append(f"limits.{retired} is retired: General is always transport-only now; "
+                     "remove it from config.yaml")
     if config.identity.name.lstrip("@").lower().startswith("example_"):
         problems.append(f"agent.name is still the example {config.identity.name!r}: set it to "
                         "the bot's username from @BotFather")

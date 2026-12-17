@@ -89,6 +89,15 @@ topics at once never has two turns in one folder.
   there. Orphan turns never run in `adapter.cwd` itself. `/project bind` moves later turns to
   the project and `/project unbind` moves them back to the scratch folder; files are never
   copied, and the old folder is left for cleanup. `_scratch` is a reserved project name.
+- **Folder cleanup (#813 slice 8)**:
+  An orphan scratch folder is removed when its topic is deleted or after
+  `limits.scratch_days` (default 14, `/scratch_days@bot` live; 0 disables age-based cleanup)
+  days without a turn. A project topic's worktree is removed with `git worktree remove` when
+  its topic is deleted or unbound, or when its project is archived. A scratch folder that is
+  a git repo with uncommitted changes or unpushed commits, and a worktree with uncommitted
+  changes, are never removed — they are kept and reported to the admin. Removal never follows
+  symlinks: a `_scratch` or `topic-*` symlink is reported and left alone. `/cleanup` lists
+  both kinds of folder with their sizes; `/cleanup preview` lists without deleting.
 - **One turn at a time (`limits.max_parallel_turns: 1`, default)**:
   Every topic bound to the project works in its base `cwd` (`worktrees: false`, default), or in
   an isolated git worktree of it per topic (`worktrees: true`). One turn at a time, so nothing
@@ -133,7 +142,8 @@ and an optional `home_topic`. GitHub polling is per project:
 
 ## 2. Configuration (`config.yaml`)
 
-Add `projects:` and `github:` sections to your agent's `config.yaml`:
+Add the `github:` section to your agent's `config.yaml` (the `projects:` section is retired
+and refused by `check`; create projects in the state store with `/project new`):
 
 ```yaml
 agent:

@@ -277,25 +277,32 @@ updated_at}` (#551). Extend it:
 | `paused` | no; one transport reply "project X is paused" | skipped | closed `project paused`, never wake | kept |
 | `archived` | no; hidden from the default view | skipped | closed | kept on disk, never deleted by a bot |
 
-### 5.3 Checkouts (D4, agreed)
+### 5.3 Checkouts (D4, agreed; revised #813 slice 8)
 
-- Path (R2): keep #551's `<workspace.root>/<key>-<alias>` (`config.default_project_cwd()`), so no
-  existing checkout moves. `adapter.cwd` is reused when it already is the project's repo (no second
-  clone). The fallback when `workspace.root` is unset must never resolve inside a git work tree.
-- #744, revised 17 Dec (admin): a project created with `/project add` stores only its folder
-  *name* (`folder: <key>`) on the record, never a path. Each bot keeps its own checkout at
-  `<its root>/<key>`: `workspace.root` when set, else `adapter.cwd` (CWD/PROJECTNAME). Each
-  bot's `cwd` is its own plain folder, set in its config. No two bots share one checkout, and no bot gets another
-  host's path. A record from #805 that stored an absolute `cwd` keeps only its last part.
-  `projects.<key>.cwd` stays a local override.
-- For projects without a stored `cwd`, a bot clones on the first beat after it is assigned, never
-  at add time; an unassigned bot never clones.
-- #744: `/project add` records `worktrees: true` for new projects, and a new topic opened
-  (`NEW_TOPIC`) from a topic bound to a project is appended to that project's `topics` and gets
-  its own worktree `<project folder>/.swarmly-worktrees/topic-<thread_id>`. An explicit local
-  `projects.<key>.worktrees: false` still keeps the shared checkout.
-- Unassigning or archiving leaves the checkout; the page shows its path and size.
-
+- Path: each bot's only root is its own `adapter.cwd`. A project created with `/project new`
+  stores only its folder *name* (`folder: <name>`) on the record, never a path; each bot keeps
+  its own checkout at `<adapter.cwd>/<name>` (CWD/PROJECTNAME). `workspace.root` is retired
+  and refused by `check`; `projects:` in `config.yaml` is retired and refused too. A legacy
+  absolute `cwd` on an old record is not read (clean slate: old records are removed before
+  deploy). `projects.<key>.cwd` stays a local override; `adapter.cwd` is reused when it already
+  is the project's repo. Each bot's `cwd` is its own plain folder, so no two bots share one
+  checkout and no bot gets another host's path.
+- For projects without a stored `folder`, a bot clones on the first beat after it is assigned,
+  never at add time; an unassigned bot never clones.
+- Worktrees: `/project new` records `worktrees: true` for new projects; a project topic runs in
+  `<project folder>/.swarmly-worktrees/topic-<thread_id>` (chat variant for another chat),
+  created on first use. Orphan topics run in `<adapter.cwd>/_scratch/topic-<thread_id>`,
+  created empty on their first turn and never in `adapter.cwd` itself; `_scratch` is a
+  reserved project name.
+- Cleanup (#813 slice 8): a project topic's worktree is removed with `git worktree remove`
+  when its topic is deleted or unbound, or when its project is archived; a worktree with
+  uncommitted changes is never removed and is reported to the admin. An orphan scratch folder
+  is removed when its topic is deleted or after `limits.scratch_days` (default 14,
+  `/scratch_days@bot` and a dashboard control; 0 disables age cleanup) days without a turn; a
+  scratch folder that is a git repo with uncommitted changes or unpushed commits is never
+  removed and is reported. Removal never follows symlinks (`_scratch` or `topic-*` links are
+  reported and left alone). `/cleanup` lists both kinds of folder with sizes; `/cleanup
+  preview` lists without deleting. Unassigning a member leaves the checkout.
 ### 5.4 Commands (Telegram twins of the page)
 
 Existing `/project list|add|bind|unbind|enable|disable|remove|import` stay. Added: `/project add

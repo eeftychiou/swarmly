@@ -145,6 +145,9 @@ class DeskActions:
              "value": ("" if getattr(row, "monitor_turns_per_hour", None) is None
                        else str(row.monitor_turns_per_hour)),
              "choices": _pairs(("0", "1", "2", "3", "4", "5", "6", "8", "10", "12", "24"))},
+            {"key": "scratch_days", "label": "Scratch days",
+             "value": ("14" if row.scratch_days is None else str(row.scratch_days)),
+             "choices": _pairs(("7", "14", "30", "0"))},
         ]
 
     def _per_bot_choices(self, action: str,
@@ -159,6 +162,8 @@ class DeskActions:
                 out[alias] = _pairs(PARALLEL_CHOICES)
             elif action == "bot.monitor_turns":
                 out[alias] = _pairs(("0", "1", "2", "3", "4", "5", "6", "8", "10", "12", "24"))
+            elif action == "bot.scratch_days":
+                out[alias] = _pairs(("7", "14", "30", "0"))
             else:
                 out[alias] = []
         return out

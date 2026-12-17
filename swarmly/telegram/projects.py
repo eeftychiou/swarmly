@@ -263,6 +263,148 @@ def _sandboxed_worktree(base: Path, target: Path, name: str, git: GitRunner) -> 
     return None
 
 
+def folder_size(path: Union[str, Path]) -> int:
+    """Total bytes under *path*, never following symlinks."""
+    total = 0
+    try:
+        with os.scandir(path) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_symlink():
+                        total += entry.stat(follow_symlinks=False).st_size
+                    elif entry.is_dir(follow_symlinks=False):
+                        total += folder_size(entry.path)
+                    elif entry.is_file(follow_symlinks=False):
+                        total += entry.stat(follow_symlinks=False).st_size
+                except OSError:
+                    continue
+    except OSError:
+        return 0
+    return total
+
+
+def remove_tree_no_follow(path: Union[str, Path], root: Union[str, Path]) -> None:
+    """Remove *path* under *root* without following any symlink (#813 slice 8).
+
+    A symlink *path* itself is refused, not unlinked; symlinks *inside* the tree are
+    unlinked, never followed. *path* must be a direct child of *root* and *root* must be
+    a real directory, so a linked `_scratch` or `topic-*` can never delete elsewhere.
+    """
+    target = Path(path)
+    base = Path(root)
+    if base.is_symlink():
+        raise OSError(f"refusing to remove through symlinked root {base}")
+    base_resolved = base.resolve()
+    if target.is_symlink():
+        raise OSError(f"refusing to follow symlink {target}")
+    if not target.exists():
+        return
+    if target.resolve().parent != base_resolved:
+        raise OSError(f"refusing to remove outside {base_resolved}: {target}")
+    if not target.is_dir():
+        raise OSError(f"not a directory: {target}")
+
+    def _remove(folder: Path) -> None:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                child = Path(entry.path)
+                if entry.is_symlink():
+                    os.unlink(child)
+                elif entry.is_dir(follow_symlinks=False):
+                    _remove(child)
+                else:
+                    os.unlink(child)
+        os.rmdir(folder)
+
+    _remove(target)
+
+
+def _run_git_folder(path: Union[str, Path], *args: str,
+                    git: Optional["GitRunner"] = None,
+                    timeout: float = 30.0) -> Tuple[int, str]:
+    if git is not None:
+        try:
+            return git(str(path), *args)
+        except Exception as exc:                       # noqa: BLE001 - caller keeps the folder
+            return 1, str(exc)
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(path), *args], capture_output=True, text=True,
+            check=False, timeout=timeout,
+        )
+        return res.returncode, (res.stdout or "") + (res.stderr or "")
+    except Exception as exc:                           # noqa: BLE001 - caller keeps the folder
+        return 1, str(exc)
+
+
+def _git_folder_problem(path: Union[str, Path], *,
+                        git: Optional["GitRunner"] = None,
+                        unpushed: bool) -> str:
+    """A reason to keep a git folder (``"uncommitted changes"``/``"unpushed commits"``), or ``""``."""
+    folder = Path(path)
+    dot_git = folder / ".git"
+    if dot_git.is_symlink():
+        return "uncommitted changes"                   # never follow a linked .git
+    if not dot_git.exists():
+        return ""
+    code, out = _run_git_folder(folder, "status", "--porcelain", git=git)
+    if code != 0 or out.strip():
+        return "uncommitted changes"
+    if unpushed:
+        code, out = _run_git_folder(
+            folder, "rev-list", "--count", "--all", "--not", "--remotes", git=git)
+        try:
+            count = int(out.strip().splitlines()[-1]) if code == 0 and out.strip() else 0
+        except (IndexError, ValueError):
+            count = 1
+        if code != 0 or count > 0:
+            return "unpushed commits"
+    return ""
+
+
+def scratch_folder_problem(path: Union[str, Path],
+                           git: Optional["GitRunner"] = None) -> str:
+    """Why an orphan scratch folder must be kept, or ``""`` when it is clean."""
+    return _git_folder_problem(path, git=git, unpushed=True)
+
+
+def worktree_folder_problem(path: Union[str, Path],
+                            git: Optional["GitRunner"] = None) -> str:
+    """Why a project topic worktree must be kept, or ``""`` when it is clean."""
+    return _git_folder_problem(path, git=git, unpushed=False)
+
+
+def remove_worktree_folder(base_cwd: Union[str, Path], path: Union[str, Path],
+                           git: Optional["GitRunner"] = None) -> Tuple[bool, str]:
+    """Remove one clean worktree with ``git worktree remove``; return (removed, reason)."""
+    base = Path(base_cwd).expanduser()
+    target = Path(path).expanduser()
+    if target.is_symlink():
+        return False, "symlink not followed"
+    if not target.exists():
+        return True, ""
+    root = base / WORKTREES_DIRNAME
+    if root.is_symlink():
+        return False, "symlink not followed"
+    if target.resolve().parent != root.resolve():
+        return False, "outside the worktrees folder"
+    trouble = worktree_folder_problem(target, git=git)
+    if trouble:
+        return False, trouble
+    code, out = _run_git_folder(base, "worktree", "remove", str(target), git=git)
+    if code != 0:
+        text = out.strip().splitlines()[-1] if out.strip() else "git worktree remove failed"
+        return False, text[:200]
+    if target.exists():
+        # git reported success but left the folder (or a fake runner did): remove the clean
+        # tree safely without following symlinks.
+        try:
+            remove_tree_no_follow(target, root)
+        except OSError as exc:
+            return False, str(exc) or "worktree folder still present"
+    return True, ""
+
+
 _CLONE_LOCK = threading.Lock()
 
 
@@ -630,11 +772,11 @@ def merge_projects(
             local = config_projects.get(pkey)
             repo = str(rec.get("repo") or (local.repo if local else "") or "").strip()
             # §5.3: a local override stands for every bot. Else a record that names its
-            # folder (``folder``, or #805's ``cwd``, of which only the last part is kept: it
-            # was the adding bot's absolute path) is ``<this bot's root>/<folder>``, so each
-            # bot has its own checkout on its own host (admin, 17 Dec). Else only an
-            # assigned bot gets the derived per-bot checkout.
-            named = bool(str(rec.get("folder") or rec.get("cwd") or "").strip())
+            # folder (``folder`` only; the old #805 absolute ``cwd`` field is not read,
+            # clean slate #813 slice 8) is ``<this bot's root>/<folder>``, so each bot has
+            # its own checkout on its own host. Else only an assigned bot gets the derived
+            # per-bot checkout.
+            named = bool(str(rec.get("folder") or "").strip())
             local_cwd = local.cwd if local and local.cwd else ""
             # A local-only project (``/project new <name>`` with no URL) has no repo yet,
             # but its folder name still makes it a project here, with no repo to poll.

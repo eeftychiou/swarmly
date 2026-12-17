@@ -1035,6 +1035,9 @@ class ChannelLimits:
     #: busy, moved, reminders) once they are this many minutes old. The sweep is a timer of
     #: its own; 0 disables it and leaves the notices standing for /cleanup or the admin.
     ephemeral_notices_minutes: float = 60.0
+    #: #813 slice 8: an orphan topic's scratch folder is removed after this many days
+    #: without a turn (0 disables age-based cleanup; /scratch_days@bot overrides it).
+    scratch_days: float = 14.0
 
     def __post_init__(self) -> None:
         if self.busy_behavior not in BUSY_BEHAVIORS:
@@ -1059,14 +1062,15 @@ class ChannelLimits:
                               f"(got {attachment_mb!r}).")
         for key in ("min_seconds_between_messages", "min_seconds_between_agent_turns",
                     "handoff_nudge_minutes", "cleanup_idle_hours",
-                    "ephemeral_notices_minutes",
+                    "ephemeral_notices_minutes", "scratch_days",
                     "turn_silence_minutes", "turn_silence_kill_minutes",
                     "stall_minutes"):
             value = getattr(self, key)
             if (isinstance(value, bool) or not isinstance(value, (int, float))
                     or not math.isfinite(value) or value < 0):
                 unit = ("minutes" if key.endswith("_minutes")
-                        else "hours" if key.endswith("_hours") else "seconds")
+                        else "hours" if key.endswith("_hours")
+                        else "days" if key.endswith("_days") else "seconds")
                 raise ConfigError(f"limits.{key} must be a number of {unit}, 0 or more "
                                   f"(got {value!r}).")
         rate = self.max_messages_per_minute     # 0: use max_group_messages_per_minute
@@ -1299,15 +1303,12 @@ _FOLDER_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 def project_folder_name(record: Any, key: str) -> str:
     """The folder name a project record names for its checkout, never a path.
 
-    ``folder`` when the record has one; else the last part of a legacy ``cwd`` (#805 stored
-    the adding bot's absolute path, which no other host can use); else the project key.
-    Anything that is not one plain name (a ``..``, a separator) falls back to the key."""
+    ``folder`` when the record has one; else the project key. The old #805 ``cwd`` record
+    field is not read (clean slate, #813 slice 8). Anything that is not one plain name
+    (a ``..``, a separator) falls back to the key."""
     raw = ""
     if isinstance(record, Mapping):
         raw = str(record.get("folder") or "").strip()
-        if not raw:
-            legacy = str(record.get("cwd") or "").strip().rstrip("/\\")
-            raw = re.split(r"[\\/]", legacy)[-1] if legacy else ""
     if raw and _FOLDER_NAME.fullmatch(raw) and raw not in (".", ".."):
         return raw
     return str(key).strip()
@@ -1403,6 +1404,19 @@ def owed_setting_problem(key: str, value: Any) -> Optional[str]:
         return f"owed.{key} must be a number (got {value!r})"
     if not math.isfinite(val_f) or val_f < 0:
         return f"owed.{key} must be a non-negative number (got {value!r})"
+    return None
+
+
+def scratch_days_problem(value: Any) -> Optional[str]:
+    """Why *value* cannot be used as ``limits.scratch_days``, or None when it is valid."""
+    if isinstance(value, bool):
+        return f"limits.scratch_days must be a number of days (got {value!r})"
+    try:
+        days = float(value)
+    except (TypeError, ValueError):
+        return f"limits.scratch_days must be a number of days (got {value!r})"
+    if not math.isfinite(days) or days < 0:
+        return f"limits.scratch_days must be a non-negative number of days (got {value!r})"
     return None
 
 
@@ -1614,6 +1628,8 @@ class AgentConfig:
     #: Retired sections present in the raw config (#819): ``check`` refuses both.
     _projects_section: bool = field(default=False, repr=False, compare=False)
     _workspace_section: bool = field(default=False, repr=False, compare=False)
+    #: Retired ``limits`` keys present in the raw config (#813 slice 8); ``check`` warns.
+    _retired_limits: Tuple[str, ...] = field(default_factory=tuple, repr=False, compare=False)
     #: Review P1-7: keys in the raw config that nothing reads (see :func:`unknown_keys`),
     #: and values that are read but ignored (P1-8: handles in ``allowed_users``).
     unknown_keys: List[str] = field(default_factory=list, repr=False, compare=False)
@@ -1684,6 +1700,9 @@ class AgentConfig:
         )
 
         limits_raw = data.get("limits") or {}
+        retired_limits = tuple(
+            key for key in ("work_in_topics", "general_turns")
+            if isinstance(limits_raw, dict) and key in limits_raw)
         # #93(2): coerce each declared limit to its default's type, but name the offending key on
         # failure. The bare comprehension let `limits.busy_notice_window_seconds: abc` escape as
         # `ValueError: could not convert string to float: 'abc'` -- no key, no section, and only
@@ -2164,6 +2183,7 @@ class AgentConfig:
                    fallback=fallback, bus=bus, projects=projects_dict, workspace=workspace,
                    github=github, control=control, web=web, state=state, security=security,
                    sandbox=sandbox, owed=owed, governance=governance, devenv=devenv,
+                   _retired_limits=retired_limits,
                    desk=desk,
                    public_redactions=public_redactions, swarm=swarm, source_path=source_path,
                    _bus_poll_minutes_explicit=bool(bus_poll_explicit),

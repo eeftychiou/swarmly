@@ -1,0 +1,355 @@
+"""#813 slice 8: scratch/worktree cleanup, limits.scratch_days, /cleanup folders, notes."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from swarmly.telegram import authority, control as ct
+from swarmly.telegram.config import ProjectSettings
+from tests.aio import run
+from tests.gitenv import git
+from tests.test_state_store import Clock as StoreClock, FakeGroup
+from tests.test_swarm_projects import _make_store_channel
+from tests.test_telegram_channel import ADMIN_ID, GROUP, event, make_channel, make_config
+
+REPO = "org/app"
+
+
+def admin(text, *, thread_id=None, message_id=1):
+    return event(text, author_id=ADMIN_ID, username="admin", is_bot=False,
+                 thread_id=thread_id, message_id=message_id)
+
+
+def real_repo(folder: Path) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    git(folder, "init", "-q")
+    (folder / "README.md").write_text("app\n", encoding="utf-8")
+    git(folder, "add", "README.md")
+    git(folder, "commit", "-qm", "init")
+    return folder
+
+
+def make_worktree(repo: Path, thread_id: int = 12) -> Path:
+    target = repo / ".swarmly-worktrees" / f"topic-{thread_id}"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    git(repo, "worktree", "add", "--detach", str(target), "HEAD")
+    return target
+
+
+class OrphanChannelCase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name) / "cwd"
+        self.root.mkdir()
+        self.channel = make_channel(make_config(adapter={"type": "echo", "cwd": str(self.root)}))
+        self.channel.is_coordinator = lambda *a, **k: True
+        self.channel._answers_for_swarm = lambda: True
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def cleanup(self, *words):
+        return run(self.channel.cleanup.handle_args(list(words), is_admin=True,
+                                                    chat_id=GROUP))
+
+    def scratch(self, thread_id=42) -> Path:
+        folder = self.root / "_scratch" / f"topic-{thread_id}"
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+
+class TestScratchAndWorktreeFolders(OrphanChannelCase):
+    def test_preview_lists_both_kinds_with_sizes_and_deletes_nothing(self):
+        scratch = self.scratch(42)
+        (scratch / "work.txt").write_bytes(b"x" * 2048)
+        old_time = time.time() - 20 * 86400
+        os.utime(scratch, (old_time, old_time))
+        repo = real_repo(self.root / "app")
+        wt = make_worktree(repo, 12)
+        (wt / "edit.txt").write_bytes(b"y" * 512)
+        self.channel = make_channel(make_config(
+            adapter={"type": "echo", "cwd": str(self.root)},
+            projects={"app": {"repo": REPO, "cwd": str(repo), "topics": [12],
+                              "worktrees": True,
+                              "members": {"Hermes": {"roles": ["coordinator"]}}}}))
+        reply = self.cleanup("preview")
+        self.assertIn("Folders (2)", reply)
+        self.assertIn(str(scratch), reply)
+        self.assertIn("2.0 KB", reply)
+        self.assertIn(str(wt), reply)
+        self.assertRegex(reply, r"worktree .*topic-12 \([0-9.]+ (?:B|KB)\)")
+        self.assertIn("would delete", reply)          # the old scratch folder
+        self.assertTrue(scratch.exists())
+        self.assertTrue(wt.exists())
+
+    def test_old_scratch_is_removed_after_scratch_days_but_recent_is_kept(self):
+        old = self.scratch(42)
+        recent = self.scratch(43)
+        old_time = time.time() - 20 * 86400
+        os.utime(old, (old_time, old_time))
+        reply = self.cleanup()
+        self.assertFalse(old.exists())
+        self.assertTrue(recent.exists())
+        self.assertIn(str(old), reply)
+        self.assertIn("deleted", reply)
+        self.assertIn(str(recent), reply)
+
+    def test_a_dirty_scratch_git_repo_is_kept_and_reported(self):
+        repo = self.scratch(44)
+        git(repo, "init", "-q")
+        git(repo, "config", "user.name", "Test")
+        git(repo, "config", "user.email", "test@example.invalid")
+        (repo / "tracked.txt").write_text("kept\n", encoding="utf-8")
+        # Untracked/uncommitted edits make it dirty.
+        old_time = time.time() - 30 * 86400
+        os.utime(repo, (old_time, old_time))
+        preview = self.cleanup("preview")
+        self.assertTrue(repo.exists())
+        self.assertIn("kept: uncommitted changes", preview)
+        reply = self.cleanup()
+        self.assertTrue(repo.exists())
+        self.assertIn("kept: uncommitted changes", reply)
+
+    def test_a_scratch_repo_with_unpushed_commits_is_kept_and_reported(self):
+        repo = self.scratch(45)
+        git(repo, "init", "-q")
+        git(repo, "config", "user.name", "Test")
+        git(repo, "config", "user.email", "test@example.invalid")
+        (repo / "a.txt").write_text("a\n", encoding="utf-8")
+        git(repo, "add", "a.txt")
+        git(repo, "commit", "-qm", "local")
+        old_time = time.time() - 30 * 86400
+        os.utime(repo, (old_time, old_time))
+        reply = self.cleanup()
+        self.assertTrue(repo.exists())
+        self.assertIn("kept: unpushed commits", reply)
+
+    def test_a_symlinked_scratch_is_never_followed(self):
+        outside = Path(self._tmp.name) / "outside"
+        outside.mkdir()
+        victim = outside / "keep.txt"
+        victim.write_text("do not delete\n", encoding="utf-8")
+        (self.root / "_scratch").symlink_to(outside, target_is_directory=True)
+        reply = self.cleanup()
+        self.assertTrue(victim.exists())
+        self.assertTrue((self.root / "_scratch").is_symlink())
+        self.assertIn("symlink not followed", reply)
+
+    def test_a_symlinked_topic_folder_is_never_followed(self):
+        scratch_root = self.root / "_scratch"
+        scratch_root.mkdir()
+        outside = Path(self._tmp.name) / "victim"
+        outside.mkdir()
+        victim = outside / "keep.txt"
+        victim.write_text("safe\n", encoding="utf-8")
+        link = scratch_root / "topic-46"
+        link.symlink_to(outside, target_is_directory=True)
+        old_time = time.time() - 30 * 86400
+        os.utime(link, (old_time, old_time), follow_symlinks=False)
+        reply = self.cleanup()
+        self.assertTrue(victim.exists())
+        self.assertTrue(link.is_symlink())
+        self.assertIn("symlink not followed", reply)
+
+    def test_remove_folder_guard_keeps_dirty_scratch_and_refuses_symlink(self):
+        from swarmly.telegram.cleanup import FolderEntry
+        dirty = self.scratch(48)
+        git(dirty, "init", "-q")
+        (dirty / "wip.txt").write_text("wip\n", encoding="utf-8")
+        entry = FolderEntry(kind="scratch", path=dirty, base=self.root / "_scratch")
+        ok, why = run(self.channel.cleanup_remove_folder(entry))
+        self.assertFalse(ok)
+        self.assertIn("uncommitted changes", why)
+        self.assertTrue(dirty.exists())
+        outside = Path(self._tmp.name) / "outside-link"
+        outside.mkdir()
+        victim = outside / "keep.txt"
+        victim.write_text("safe\n", encoding="utf-8")
+        link = self.root / "_scratch" / "topic-49"
+        link.symlink_to(outside, target_is_directory=True)
+        entry = FolderEntry(kind="scratch", path=link, base=self.root / "_scratch")
+        ok, why = run(self.channel.cleanup_remove_folder(entry))
+        self.assertFalse(ok)
+        self.assertEqual(why, "symlink not followed")
+        self.assertTrue(victim.exists())
+        self.assertTrue(link.is_symlink())
+
+    def test_safe_remove_never_follows_a_nested_symlink(self):
+        from swarmly.telegram.projects import remove_tree_no_follow
+        scratch = self.scratch(47)
+        outside = Path(self._tmp.name) / "outside-nested"
+        outside.mkdir()
+        victim = outside / "keep.txt"
+        victim.write_text("safe\n", encoding="utf-8")
+        (scratch / "link").symlink_to(outside, target_is_directory=True)
+        remove_tree_no_follow(scratch, self.root / "_scratch")
+        self.assertFalse(scratch.exists())
+        self.assertTrue(victim.exists())
+
+    def test_scratch_days_zero_disables_age_cleanup_and_negative_is_refused(self):
+        old = self.scratch(42)
+        old_time = time.time() - 30 * 86400
+        os.utime(old, (old_time, old_time))
+        self.channel._owed_overrides["scratch_days"] = 0.0
+        self.cleanup()
+        self.assertTrue(old.exists())
+        from swarmly.telegram.config import ConfigError
+        from tests.test_telegram_channel import make_config
+        with self.assertRaises(ConfigError):
+            make_config(limits={"scratch_days": -1})
+
+    def test_scratch_days_command_and_dashboard_control(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_config(adapter={"type": "echo", "cwd": tmp},
+                              limits={"scratch_days": 14})
+            cfg.source_path = Path(tmp) / "config.yaml"
+            channel = make_channel(cfg)
+            self.assertEqual(channel.scratch_days(), 14.0)
+            show = run(channel.handle_event(admin("/scratch_days@HermesBot")))
+            self.assertIn("scratch_days=14", channel._test_sender.last)
+            run(channel.handle_event(admin("/scratch_days@HermesBot 3")))
+            self.assertEqual(channel.scratch_days(), 3.0)
+            self.assertTrue(any("scratch_days=3" in m["text"]
+                                for m in channel._test_sender.sent),
+                            channel._test_sender.sent)
+            # Persisted across a restart, and 'default' returns to config.yaml.
+            again = make_channel(cfg)
+            self.assertEqual(again.scratch_days(), 3.0)
+            run(again.handle_event(admin("/scratch_days@HermesBot default")))
+            self.assertEqual(again.scratch_days(), 14.0)
+            # Dashboard parity: one control, one settings-form field.
+            self.assertIsNotNone(ct.control("bot.scratch_days"))
+            self.assertEqual(authority.tier_of("bot.scratch_days"), authority.Tier.TUNE)
+            self.assertIn("bot.scratch_days", channel.control_actions())
+            view = channel.web_controls()
+            self.assertTrue(any(row["action"] == "bot.scratch_days"
+                                for row in view["controls"]))
+            form = next(row for row in again.web_controls()["controls"]
+                        if row["action"] == "bot.settings")
+            fields = {f["key"]: f for f in form["settings"]["Hermes"]}
+            self.assertIn("scratch_days", fields)
+            self.assertEqual(fields["scratch_days"]["value"], "14")
+            self.assertEqual(fields["scratch_days"]["choices"],
+                             [["7", "7"], ["14", "14"], ["30", "30"], ["0", "0"]])
+
+
+class TestProjectWorktreesCleanup(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.repo = real_repo(self.root / "app")
+        self.state = self.root / "state"
+        self.state.mkdir()
+        self.channel = _make_store_channel(
+            tmp_dir=self.state, alias="Hermes", bot_name="HermesBot",
+            role="coordinator", group=FakeGroup(StoreClock()),
+            projects={"app": {"repo": REPO, "cwd": str(self.repo), "topics": [12, 13],
+                              "worktrees": True,
+                              "members": {"Hermes": {"roles": ["coordinator"]}}}},
+            fake_add_clone=False)
+        self.channel.is_coordinator = lambda *a, **k: True
+        run(self.channel.state_link.store.start())
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def project(self, command, thread_id=12):
+        return run(self.channel._handle_project(admin(command, thread_id=thread_id)))
+
+    def test_unbind_removes_a_clean_worktree_and_keeps_a_dirty_one_reported(self):
+        clean = make_worktree(self.repo, 12)
+        dirty = make_worktree(self.repo, 13)
+        # Bind topic 13 first so the config project is still present after topic 12 unbinds?
+        # Both topics come from the config project; unbind one at a time.
+        (dirty / "wip.txt").write_text("uncommitted\n", encoding="utf-8")
+        reply = self.project("/project unbind app", thread_id=13)
+        self.assertTrue(clean.exists())
+        self.assertTrue(dirty.exists())
+        self.assertIn("kept", reply)
+        self.assertIn("uncommitted changes", reply)
+        reply = self.project("/project unbind app", thread_id=12)
+        self.assertFalse(clean.exists())
+        self.assertNotIn(str(clean), git(self.repo, "worktree", "list").stdout)
+        self.assertIn("Removed worktree", reply)
+
+    def test_a_dirty_active_worktree_is_kept_and_reported_in_cleanup_listing(self):
+        wt = make_worktree(self.repo, 12)
+        (wt / "wip.txt").write_text("uncommitted\n", encoding="utf-8")
+        reply = run(self.channel.cleanup.handle_args(["preview"], is_admin=True,
+                                                     chat_id=GROUP))
+        self.assertTrue(wt.exists())
+        self.assertIn("kept: uncommitted changes", reply)
+
+    def test_deleting_a_project_topic_removes_its_worktree(self):
+        class Bot:
+            async def delete_forum_topic(self, chat_id, message_thread_id):
+                return True
+
+        wt = make_worktree(self.repo, 12)
+        self.channel.bot = Bot()
+        self.channel.topics.remember(GROUP, 12, "Project topic")
+        reply = run(self.channel.cleanup.handle_args(
+            ["topic", "12"], is_admin=True, chat_id=GROUP))
+        self.assertFalse(wt.exists())
+        self.assertNotIn(str(wt), git(self.repo, "worktree", "list").stdout)
+        self.assertIn("deleted 1 topic(s)", reply)
+        self.assertIn("worktree", reply)
+
+    def test_archive_removes_clean_worktrees_and_reports_dirty_ones(self):
+        clean = make_worktree(self.repo, 12)
+        dirty = make_worktree(self.repo, 13)
+        (dirty / "wip.txt").write_text("uncommitted\n", encoding="utf-8")
+        reply = self.project("/project archive app")
+        self.assertFalse(clean.exists())
+        self.assertTrue(dirty.exists())
+        self.assertIn("kept", reply)
+        self.assertIn("uncommitted changes", reply)
+        self.assertTrue(dirty.exists())
+
+
+class TestDeletedTopicFolders(OrphanChannelCase):
+    class Bot:
+        async def delete_forum_topic(self, chat_id, message_thread_id):
+            return True
+
+    def test_deleting_a_topic_removes_its_scratch_folder(self):
+        folder = self.scratch(42)
+        self.channel.bot = self.Bot()
+        self.channel.topics.remember(GROUP, 42, "Orphan")
+        reply = self.cleanup("topic", "42")
+        self.assertFalse(folder.exists())
+        self.assertIn("deleted 1 topic(s)", reply)
+        self.assertIn("scratch", reply)
+
+    def test_deleting_a_topic_keeps_a_dirty_scratch_folder_and_reports_it(self):
+        folder = self.scratch(43)
+        git(folder, "init", "-q")
+        (folder / "wip.txt").write_text("wip\n", encoding="utf-8")
+        self.channel.bot = self.Bot()
+        self.channel.topics.remember(GROUP, 43, "Orphan dirty")
+        reply = self.cleanup("topic", "43")
+        self.assertTrue(folder.exists())
+        self.assertIn("kept: uncommitted changes", reply)
+
+
+class TestWhereDisabledProject(unittest.TestCase):
+    def test_where_never_names_scratch_for_a_disabled_project_topic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project_dir = root / "app"
+            project_dir.mkdir()
+            cfg = make_config(adapter={"type": "echo", "cwd": str(root)},
+                              projects={"app": {"repo": REPO, "cwd": str(project_dir),
+                                                "topics": [12], "enabled": False}})
+            channel = make_channel(cfg)
+            reply = channel._command_reply("where", admin("/where@HermesBot", thread_id=12))
+            self.assertNotIn("_scratch", reply)
+            self.assertIn(str(project_dir), reply)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    unittest.main()

@@ -49,6 +49,7 @@ MENU_COMMANDS: Tuple[Tuple[str, str], ...] = (
     ("unreachable_checks", "Admin: show or set consecutive 404/unresolved checks to park"),
     ("max_age_days", "Admin: show or set owed row expiry in days"),
     ("max_lifetime_wakes", "Admin: show or set hard wake cap per owed row"),
+    ("scratch_days", "Admin: show or set orphan scratch folder lifetime in days"),
     ("memory", "Admin: show this bot's memory.md, or clear it"),
     ("role", "Show or set a bot's role"),
     ("ping", "Check that the bot answers"),
