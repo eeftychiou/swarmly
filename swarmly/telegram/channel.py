@@ -2629,8 +2629,9 @@ class AgentChannel:
         session_for = getattr(adapter, "session_for", None)
         if callable(session_for):
             try:
-                return str(session_for(IncomingMessage(text="", author_alias="",
-                                                       context_id=context_id)))
+                found = session_for(context_id)
+                if found:
+                    return str(found)
             except Exception:                         # noqa: BLE001 - diagnostics only
                 logger.debug("could not work out the session for /diag", exc_info=True)
         return self.config.adapter.conversation
