@@ -98,6 +98,7 @@ from swarmly.telegram.projects import (
     ProjectRouter,
     SCRATCH_DIRNAME,
     WORKTREES_DIRNAME,
+    _is_link,
     ensure_project_checkout,
     ensure_topic_worktree,
     folder_size,
@@ -3622,7 +3623,7 @@ class AgentChannel:
         # Orphan topics' scratch folders under <cwd>/_scratch.
         shared = self._shared_cwd()
         scratch_root = shared / SCRATCH_DIRNAME
-        if scratch_root.is_symlink():
+        if _is_link(scratch_root):
             entries.append(FolderEntry(
                 kind="scratch", path=scratch_root, label="_scratch", base=scratch_root,
                 reason="symlink not followed"))
@@ -3639,7 +3640,7 @@ class AgentChannel:
                 nums = re.findall(r"\d+", name)
                 topic = (None if name.startswith("topic-invalid-")
                          else int(nums[-1]) if nums else None)
-                if item.is_symlink():
+                if _is_link(item):
                     entries.append(FolderEntry(
                         kind="scratch", path=path, label=f"scratch {name}",
                         base=scratch_root, topic=topic, reason="symlink not followed"))
@@ -3673,7 +3674,7 @@ class AgentChannel:
                 continue
             base = Path(project.cwd).expanduser()
             root = base / WORKTREES_DIRNAME
-            if root.is_symlink():
+            if _is_link(root):
                 entries.append(FolderEntry(
                     kind="worktree", path=root, label=f"{project.key} {WORKTREES_DIRNAME}",
                     base=base, project=project.key, reason="symlink not followed"))
@@ -3696,7 +3697,7 @@ class AgentChannel:
                 path = Path(item.path)
                 nums = re.findall(r"\d+", name)
                 topic = int(nums[-1]) if nums else None
-                if item.is_symlink():
+                if _is_link(item):
                     entries.append(FolderEntry(
                         kind="worktree", path=path, label=f"{project.key} {name}",
                         base=base, project=project.key, topic=topic,
@@ -3718,11 +3719,11 @@ class AgentChannel:
     async def cleanup_remove_folder(self, entry: FolderEntry) -> Tuple[bool, str]:
         """Remove one folder safely; never follows symlinks, never deletes a dirty git tree."""
         path = Path(entry.path)
-        if path.is_symlink():
+        if _is_link(path):
             return False, "symlink not followed"
         if entry.kind == "scratch":
             base = Path(entry.base or (self._shared_cwd() / SCRATCH_DIRNAME))
-            if base.is_symlink():
+            if _is_link(base):
                 return False, "symlink not followed"
             trouble = await asyncio.to_thread(
                 scratch_folder_problem, path, self._sandbox_git())
@@ -3751,7 +3752,7 @@ class AgentChannel:
         base = Path(project.cwd).expanduser()
         name = self._worktree_name(int(chat_id), int(thread_id))
         path = topic_worktree_path(base, name)
-        if not path.exists() and not path.is_symlink():
+        if not path.exists() and not _is_link(path):
             return ""
         ok, why = await asyncio.to_thread(
             remove_worktree_folder, base, path, self._sandbox_git())
@@ -3769,7 +3770,7 @@ class AgentChannel:
                 return
             base = Path(project.cwd).expanduser()
             path = topic_worktree_path(base, self._worktree_name(int(chat_id), int(thread_id)))
-            if not path.exists() and not path.is_symlink():
+            if not path.exists() and not _is_link(path):
                 return
             ok, why = remove_worktree_folder(base, path, git)
             if ok:
@@ -3780,9 +3781,9 @@ class AgentChannel:
             return
         base = self._shared_cwd() / SCRATCH_DIRNAME
         path = self._orphan_workdir(chat_id, thread_id, create=False)
-        if not path.exists() and not path.is_symlink():
+        if not path.exists() and not _is_link(path):
             return
-        if path.is_symlink() or base.is_symlink():
+        if _is_link(path) or _is_link(base):
             self._note_folder("scratch", path, "kept: symlink not followed")
             return
         trouble = scratch_folder_problem(path, git)

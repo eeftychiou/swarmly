@@ -335,6 +335,153 @@ class TestDeletedTopicFolders(OrphanChannelCase):
         self.assertIn("kept: uncommitted changes", reply)
 
 
+    def _git_repo(self, folder: Path, *, dirty: bool = False) -> Path:
+        folder.mkdir(parents=True, exist_ok=True)
+        git(folder, "init", "-q")
+        git(folder, "config", "user.name", "Test")
+        git(folder, "config", "user.email", "test@example.invalid")
+        (folder / "tracked.txt").write_text("base\n", encoding="utf-8")
+        git(folder, "add", "tracked.txt")
+        git(folder, "commit", "-qm", "init")
+        if dirty:
+            (folder / "wip.txt").write_text("wip\n", encoding="utf-8")
+        return folder
+
+    def _age(self, folder: Path) -> None:
+        old_time = time.time() - 20 * 86400
+        os.utime(folder, (old_time, old_time))
+
+    def test_nested_clone_with_uncommitted_work_is_kept_and_reported(self):
+        scratch = self.scratch(51)
+        clone = self._git_repo(scratch / "app", dirty=True)
+        self._age(scratch)
+        reply = self.cleanup()
+        self.assertTrue(clone.exists())
+        self.assertIn("kept: uncommitted changes in app", reply)
+
+    def test_nested_clone_with_unpushed_commits_is_kept_and_reported(self):
+        scratch = self.scratch(52)
+        clone = self._git_repo(scratch / "app")
+        self._age(scratch)
+        reply = self.cleanup()
+        self.assertTrue(clone.exists())
+        self.assertIn("kept: unpushed commits in app", reply)
+
+    def test_clean_nested_clone_is_removed(self):
+        scratch = self.scratch(53)
+        upstream = Path(self._tmp.name) / "upstream.git"
+        seed = self.root / "seed"
+        seed.mkdir()
+        git(seed, "init", "-q")
+        git(seed, "checkout", "-q", "-b", "main")
+        git(seed, "config", "user.name", "Test")
+        git(seed, "config", "user.email", "test@example.invalid")
+        (seed / "a.txt").write_text("a\n", encoding="utf-8")
+        git(seed, "add", "a.txt")
+        git(seed, "commit", "-qm", "init")
+        git(self.root, "init", "--bare", "-q", str(upstream))
+        git(seed, "remote", "add", "origin", str(upstream))
+        git(seed, "push", "-q", "-u", "origin", "main")
+        git(scratch, "clone", "-q", str(upstream), "app")
+        self.assertTrue((scratch / "app" / ".git").exists())
+        self._age(scratch)
+        reply = self.cleanup()
+        self.assertFalse(scratch.exists())
+        self.assertIn("deleted", reply)
+
+    def test_nested_git_link_keeps_scratch_folder(self):
+        scratch = self.scratch(54)
+        clone = scratch / "app"
+        clone.mkdir()
+        outside = Path(self._tmp.name) / "outside-git"
+        outside.mkdir()
+        (clone / ".git").symlink_to(outside, target_is_directory=True)
+        self._age(scratch)
+        reply = self.cleanup()
+        self.assertTrue(clone.exists())
+        self.assertIn("kept: uncommitted changes in app", reply)
+
+    def test_deleting_a_topic_keeps_a_nested_dirty_clone(self):
+        folder = self.scratch(46)
+        clone = self._git_repo(folder / "app", dirty=True)
+        self.channel.bot = self.Bot()
+        self.channel.topics.remember(GROUP, 46, "Orphan nested")
+        reply = self.cleanup("topic", "46")
+        self.assertTrue(clone.exists())
+        self.assertIn("kept: uncommitted changes in app", reply)
+
+    def test_reparse_point_stat_is_a_link(self):
+        from types import SimpleNamespace
+        from swarmly.telegram.projects import _stat_is_link
+        self.assertTrue(_stat_is_link(SimpleNamespace(st_mode=0o120000)))
+        self.assertTrue(_stat_is_link(
+            SimpleNamespace(st_mode=0o040000, st_file_attributes=0x400)))
+        self.assertFalse(_stat_is_link(
+            SimpleNamespace(st_mode=0o040000, st_file_attributes=0)))
+        self.assertFalse(_stat_is_link(SimpleNamespace(st_mode=0o100000)))
+
+    def test_a_symlinked_worktrees_root_is_never_followed(self):
+        outside = Path(self._tmp.name) / "outside-worktrees"
+        victim = outside / "topic-12" / "keep.txt"
+        victim.parent.mkdir(parents=True)
+        victim.write_text("safe\n", encoding="utf-8")
+        repo = real_repo(self.root / "app")
+        link = repo / ".swarmly-worktrees"
+        link.symlink_to(outside, target_is_directory=True)
+        self.channel = make_channel(make_config(
+            adapter={"type": "echo", "cwd": str(self.root)},
+            projects={"app": {"repo": REPO, "cwd": str(repo), "topics": [12],
+                              "worktrees": True,
+                              "members": {"Hermes": {"roles": ["coordinator"]}}}}))
+        reply = self.cleanup()
+        self.assertTrue(victim.exists())
+        self.assertIn("symlink not followed", reply)
+        from swarmly.telegram.projects import remove_worktree_folder
+        ok, why = remove_worktree_folder(repo, link / "topic-12")
+        self.assertFalse(ok)
+        self.assertEqual(why, "symlink not followed")
+        self.assertTrue(victim.exists())
+
+
+@unittest.skipUnless(os.name == "nt", "Windows directory junctions")
+class TestWindowsJunctionCleanup(OrphanChannelCase):
+    def _junction(self, target: Path, link: Path) -> None:
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+
+    def test_a_windows_junction_inside_scratch_is_never_followed(self):
+        scratch = self.scratch(50)
+        outside = Path(self._tmp.name) / "outside-junction"
+        outside.mkdir()
+        victim = outside / "keep.bin"
+        victim.write_bytes(b"x" * 4096)
+        link = scratch / "link"
+        self._junction(outside, link)
+        self._age(scratch)
+        preview = self.cleanup("preview")
+        self.assertTrue(victim.exists())
+        self.assertIn(str(scratch.resolve()), preview)
+        self.assertNotIn("4.0 KB", preview)
+        reply = self.cleanup()
+        self.assertTrue(victim.exists())
+        self.assertTrue(outside.exists())
+        self.assertFalse(link.exists())
+        self.assertFalse(scratch.exists())
+        self.assertIn("deleted", reply)
+
+    def test_a_windows_junctioned_scratch_root_is_never_followed(self):
+        outside = Path(self._tmp.name) / "outside-root"
+        outside.mkdir()
+        victim = outside / "keep.txt"
+        victim.write_text("safe\n", encoding="utf-8")
+        scratch_root = self.root / "_scratch"
+        self._junction(outside, scratch_root)
+        reply = self.cleanup()
+        self.assertTrue(victim.exists())
+        self.assertTrue((scratch_root / "keep.txt").exists())
+        self.assertIn("symlink not followed", reply)
+
+
 class TestWhereDisabledProject(unittest.TestCase):
     def test_where_never_names_scratch_for_a_disabled_project_topic(self):
         with tempfile.TemporaryDirectory() as tmp:

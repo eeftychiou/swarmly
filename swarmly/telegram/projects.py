@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import logging
 import re
+import stat
 import subprocess
 import sys
 import threading
@@ -263,14 +264,62 @@ def _sandboxed_worktree(base: Path, target: Path, name: str, git: GitRunner) -> 
     return None
 
 
+#: Windows ``FILE_ATTRIBUTE_REPARSE_POINT``. On Python 3.11 a directory junction has this
+#: bit but ``Path.is_symlink()`` is False and ``is_dir(follow_symlinks=False)`` is True, so
+#: checking only ``is_symlink()`` would follow a junction and delete outside the tree (#830).
+_REPARSE_POINT = 0x400
+
+
+def _stat_is_link(st: Any) -> bool:
+    """Whether an lstat result is a symlink, junction, or another Windows reparse point."""
+    try:
+        mode = int(getattr(st, "st_mode", 0) or 0)
+    except (TypeError, ValueError):
+        mode = 0
+    if stat.S_ISLNK(mode):
+        return True
+    try:
+        attrs = int(getattr(st, "st_file_attributes", 0) or 0)
+    except (TypeError, ValueError):
+        attrs = 0
+    return bool(attrs & _REPARSE_POINT)
+
+
+def _is_link(path_or_entry: Union[str, Path, "os.DirEntry[str]"]) -> bool:
+    """True for a symlink, junction or reparse point, without following it."""
+    isjunction = getattr(os.path, "isjunction", None)
+    if callable(isjunction):
+        try:
+            if isjunction(path_or_entry):
+                return True
+        except (OSError, TypeError, ValueError):
+            pass
+    try:
+        if isinstance(path_or_entry, os.DirEntry):
+            st = path_or_entry.stat(follow_symlinks=False)
+        else:
+            st = os.lstat(path_or_entry)
+    except OSError:
+        return False
+    return _stat_is_link(st)
+
+
+def _unlink_link(path: Path) -> None:
+    """Remove a link itself, never its target (``rmdir`` for a Windows directory junction)."""
+    try:
+        os.unlink(path)
+    except OSError:
+        os.rmdir(path)
+
+
 def folder_size(path: Union[str, Path]) -> int:
-    """Total bytes under *path*, never following symlinks."""
+    """Total bytes under *path*, never following symlinks or Windows junctions."""
     total = 0
     try:
         with os.scandir(path) as entries:
             for entry in entries:
                 try:
-                    if entry.is_symlink():
+                    if _is_link(entry):
                         total += entry.stat(follow_symlinks=False).st_size
                     elif entry.is_dir(follow_symlinks=False):
                         total += folder_size(entry.path)
@@ -284,18 +333,19 @@ def folder_size(path: Union[str, Path]) -> int:
 
 
 def remove_tree_no_follow(path: Union[str, Path], root: Union[str, Path]) -> None:
-    """Remove *path* under *root* without following any symlink (#813 slice 8).
+    """Remove *path* under *root* without following any symlink or Windows junction.
 
-    A symlink *path* itself is refused, not unlinked; symlinks *inside* the tree are
-    unlinked, never followed. *path* must be a direct child of *root* and *root* must be
-    a real directory, so a linked `_scratch` or `topic-*` can never delete elsewhere.
+    A link *path* itself is refused, not unlinked; links *inside* the tree are unlinked
+    (junctions removed with rmdir), never followed. *path* must be a direct child of *root*
+    and *root* must be a real directory, so a linked `_scratch` or `topic-*` can never
+    delete elsewhere.
     """
     target = Path(path)
     base = Path(root)
-    if base.is_symlink():
+    if _is_link(base):
         raise OSError(f"refusing to remove through symlinked root {base}")
     base_resolved = base.resolve()
-    if target.is_symlink():
+    if _is_link(target):
         raise OSError(f"refusing to follow symlink {target}")
     if not target.exists():
         return
@@ -308,8 +358,8 @@ def remove_tree_no_follow(path: Union[str, Path], root: Union[str, Path]) -> Non
         with os.scandir(folder) as entries:
             for entry in entries:
                 child = Path(entry.path)
-                if entry.is_symlink():
-                    os.unlink(child)
+                if _is_link(entry):
+                    _unlink_link(child)
                 elif entry.is_dir(follow_symlinks=False):
                     _remove(child)
                 else:
@@ -343,16 +393,19 @@ def _git_folder_problem(path: Union[str, Path], *,
     """A reason to keep a git folder (``"uncommitted changes"``/``"unpushed commits"``), or ``""``."""
     folder = Path(path)
     dot_git = folder / ".git"
-    if dot_git.is_symlink():
+    if _is_link(dot_git):
         return "uncommitted changes"                   # never follow a linked .git
     if not dot_git.exists():
         return ""
-    code, out = _run_git_folder(folder, "status", "--porcelain", git=git)
+    # The repo may be written by an agent: its .git/config must not run a hook/fsmonitor.
+    code, out = _run_git_folder(
+        folder, "-c", "core.fsmonitor=false", "status", "--porcelain", git=git)
     if code != 0 or out.strip():
         return "uncommitted changes"
     if unpushed:
         code, out = _run_git_folder(
-            folder, "rev-list", "--count", "--all", "--not", "--remotes", git=git)
+            folder, "-c", "core.fsmonitor=false",
+            "rev-list", "--count", "--all", "--not", "--remotes", git=git)
         try:
             count = int(out.strip().splitlines()[-1]) if code == 0 and out.strip() else 0
         except (IndexError, ValueError):
@@ -362,10 +415,48 @@ def _git_folder_problem(path: Union[str, Path], *,
     return ""
 
 
+def _nested_git_problem(folder: Path, *,
+                        git: Optional["GitRunner"], unpushed: bool) -> str:
+    """A nested checkout with work to lose, as ``"<reason> in <relative path>"``."""
+    stack: List[Tuple[Path, str]] = [(folder, "")]
+    while stack:
+        current, rel = stack.pop()
+        try:
+            with os.scandir(current) as raw:
+                entries = sorted(raw, key=lambda entry: entry.name)
+        except OSError:
+            continue
+        for entry in reversed(entries):                # process in name order (LIFO)
+            if entry.name == ".git" or _is_link(entry):
+                continue
+            try:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            child = Path(entry.path)
+            child_rel = f"{rel}/{entry.name}" if rel else entry.name
+            child_git = child / ".git"
+            if _is_link(child_git) or child_git.exists():
+                trouble = _git_folder_problem(child, git=git, unpushed=unpushed)
+                if trouble:
+                    return f"{trouble} in {child_rel}"
+            stack.append((child, child_rel))
+    return ""
+
+
 def scratch_folder_problem(path: Union[str, Path],
                            git: Optional["GitRunner"] = None) -> str:
-    """Why an orphan scratch folder must be kept, or ``""`` when it is clean."""
-    return _git_folder_problem(path, git=git, unpushed=True)
+    """Why an orphan scratch folder must be kept, or ``""`` when it is clean.
+
+    Agents often clone *into* their scratch folder, so nested git checkouts are inspected
+    too: uncommitted or unpushed work anywhere in the tree keeps the whole folder (#830).
+    """
+    folder = Path(path)
+    trouble = _git_folder_problem(folder, git=git, unpushed=True)
+    if trouble:
+        return trouble
+    return _nested_git_problem(folder, git=git, unpushed=True)
 
 
 def worktree_folder_problem(path: Union[str, Path],
@@ -379,12 +470,12 @@ def remove_worktree_folder(base_cwd: Union[str, Path], path: Union[str, Path],
     """Remove one clean worktree with ``git worktree remove``; return (removed, reason)."""
     base = Path(base_cwd).expanduser()
     target = Path(path).expanduser()
-    if target.is_symlink():
+    if _is_link(target):
         return False, "symlink not followed"
     if not target.exists():
         return True, ""
     root = base / WORKTREES_DIRNAME
-    if root.is_symlink():
+    if _is_link(root):
         return False, "symlink not followed"
     if target.resolve().parent != root.resolve():
         return False, "outside the worktrees folder"

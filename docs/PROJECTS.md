@@ -94,9 +94,11 @@ topics at once never has two turns in one folder.
   `limits.scratch_days` (default 14, `/scratch_days@bot` live; 0 disables age-based cleanup)
   days without a turn. A project topic's worktree is removed with `git worktree remove` when
   its topic is deleted or unbound, or when its project is archived. A scratch folder that is
-  a git repo with uncommitted changes or unpushed commits, and a worktree with uncommitted
-  changes, are never removed — they are kept and reported to the admin. Removal never follows
-  symlinks: a `_scratch` or `topic-*` symlink is reported and left alone. `/cleanup` lists
+  or contains a git repo with uncommitted changes or unpushed commits (nested clones
+  included), and a worktree with uncommitted changes, are never removed — they are kept and
+  reported to the admin. Removal never follows symlinks or Windows directory junctions: a
+  `_scratch` or `topic-*` link is reported and left alone, and links inside a tree are
+  unlinked (junctions removed with `rmdir`), never followed. `/cleanup` lists
   both kinds of folder with their sizes; `/cleanup preview` lists without deleting.
 - **One turn at a time (`limits.max_parallel_turns: 1`, default)**:
   Every topic bound to the project works in its base `cwd` (`worktrees: false`, default), or in
