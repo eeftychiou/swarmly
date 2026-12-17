@@ -60,7 +60,7 @@ PR #811 (merged) patches the binding and plan-copy bugs. PR #812 (merged) stops 
 
 | Place | Used for | Model turns |
 | --- | --- | --- |
-| General | Commands, transport notices, setup chat | None for work. A work request gets a transport reply with buttons. |
+| General | Commands, transport notices, setup chat | None for work. A work request gets a transport reply with buttons. The one exception is a read-only status turn for the swarm coordinator. |
 | Swarm pulse | Heartbeats and the state store | None (unchanged) |
 | Orphan topic | Chat, a quick question, a small one-off fix | Any agent |
 | Project topic | Work on one project | Only the topic’s agents |
@@ -78,11 +78,11 @@ A topic’s kind is derived from the project records. A topic listed in a projec
 - `members: {}`. The reply says so: “Project presshub created. It has no agents yet: add them with `/project assign presshub <bot> <role>`.”
 - `/project add` stays as an alias for one release.
 
-**Without a repo.** `/project new <name>` with no URL makes a local-only project. Its first member runs `git init` in `<cwd>/<name>` and holds the only copy, so it suits one agent’s early work. `/project publish <name> [owner/repo]` creates a private repo with the swarm’s account (or links one), the holder pushes, and the other members clone on their next turn.
+**Without a repo.** `/project new <name>` with no URL makes a local-only project. Its first member runs `git init` in `<cwd>/<name>` and holds the only copy, so it suits one agent’s early work. A second member that is assigned before publish gets a transport refusal ("presshub has no repo yet; publish it first") and never runs its own `git init`. `/project publish <name> [owner/repo]` creates a private repo with the swarm’s account (or links one), the holder pushes, and the other members clone on their next turn.
 
-**The working root.** Each bot’s own `adapter.cwd`, a plain folder that is not itself a checkout. `check` refuses two bots on one host with the same `cwd`, and warns when a `cwd` is a repo checkout. `workspace.root` is removed: `cwd` is the only root (see open questions). `/where` shows the root. On one bot:
+**The working root.** Each bot’s own `adapter.cwd`, a plain folder that is not itself a checkout. `check` refuses two bots on one host with the same `cwd`, and warns when a `cwd` is a repo checkout. It finds the other bots the way `join.py` does, by reading every `~/.swarmly/*/config.yaml` on the host. `workspace.root` is removed: `cwd` is the only root (see open questions). `/where` shows the root. On one bot:
 
-**Sandbox on by default (admin, 17 Dec).** `sandbox.backend` defaults to `docker`, and `security.honeytokens` defaults to on. The container mounts `cwd` and nothing else from the host except its own home, so every project clone, topic worktree and `_scratch` folder runs inside it. A bot runs unsandboxed only when its config says `sandbox.backend: off`. If Docker is missing, `check` refuses to start the bot and names that setting. Today both default to off.
+**Sandbox on by default (admin, 17 Dec).** `sandbox.backend` defaults to `docker`, and `security.honeytokens` defaults to on. The container mounts `cwd` and nothing else from the host except its own home, so every project clone, topic worktree and `_scratch` folder runs inside it. A bot runs unsandboxed only when its config says `sandbox.backend: off`. If Docker is missing, `check` refuses to start the bot and names that setting. Adapter types that cannot run in the container (`UNSANDBOXABLE_TYPES` in `sandbox.py`: `codex_thread`, `antigravity_thread`) default to `off`, and `check` says so instead of failing. Today both settings default to off.
 
 ```
 C:\Users\<user>\swarm\claude\        this bot's cwd
@@ -120,7 +120,7 @@ C:\Users\<user>\swarm\claude\        this bot's cwd
 - Folder: `<cwd>/<name>/.swarmly-worktrees/topic-<id>`, a detached worktree of `origin/HEAD` in this bot’s own clone. Worktrees are on by default for every project, so no two topics and no two bot instances ever work in the same tree. Turning them off (`worktrees: false`) is an explicit admin choice for a repo that cannot use worktrees; the bot then works in `<cwd>/<name>` one turn at a time.
 - Dev environment: set up in the worktree before the first turn (#804, #806).
 - Agents and roles: copied from the project when the topic is created or bound, into the topic’s own record. From then on the topic’s list counts. `/role@bot <role>` inside the topic changes only that topic.
-- Adding agents later: `/project assign` does not add the agent to existing topics. `/topic assign <bot> <role>` adds it to this topic, and to the project if it is not yet a member, but to no other topic. `/topic unassign <bot>` removes it from this topic only. Agents not on the list ignore the topic (dashboard-v2 §6.4).
+- Adding agents later: `/project assign` does not add the agent to existing topics. `/topic assign <bot> <role>` adds it to this topic, and to the project if it is not yet a member, but to no other topic. `/topic unassign <bot>` removes it from this topic only. `/project unassign` removes the bot from the project and from every topic of that project in one write. Every add, through either command, goes through the project role rules (one coordinator, no coordinator plus developer) inside the record's CAS. Agents not on the list ignore the topic (dashboard-v2 §6.4).
 - Coordinator: the project lease holder. The turn prompt is framed with the project and its brief, as today.
 
 **Home topic.** A project may name one of its topics as `home_topic` (`/project home <name>` inside the topic). It receives the project’s GitHub monitoring wakes and is the default target for reports about the project. It is optional; nothing opens one automatically.
@@ -133,7 +133,7 @@ C:\Users\<user>\swarm\claude\        this bot's cwd
 | --- | --- |
 | A person’s request in General opens a topic (`_general_request`, `_topic_for_general`) | Transport reply in General, no model turn: “General is for setup. Open a topic: `/topic new <title> [project]`”, with one button per active project and one for an orphan topic. A tap opens the topic and posts the request as its first message. |
 | A long reply or hand-off in General moves to a new topic (`limits.work_in_topics`) | Cannot happen: there are no work turns in General. |
-| A model reply starting `NEW_TOPIC: <title>` opens a topic (`topic_open.py`) | The transport turns it into a suggestion card for the admin in the same topic: “Claudebot suggests a topic «#812 review» in presshub. \[Open\] \[Dismiss\]”. Nothing opens until the admin taps Open. |
+| A model reply starting `NEW_TOPIC: <title>` opens a topic (`topic_open.py`) | The transport turns it into a suggestion card for the admin in the same topic: “Claudebot suggests a topic «#812 review» in presshub. \[Open\] \[Dismiss\]”. Nothing opens until the admin taps Open. The card's title, project and brief are kept in the state store under the card id, because Telegram callback data holds only 64 bytes, so a card still works after a restart. |
 | The coordinator role opens one topic per tracking issue (`roles/coordinator.md`) | The coordinator works in the topic it was given and asks for a new one with `NEW_TOPIC`, which becomes a card. |
 | A brief naming a linked item goes to that item’s topic (`_topic_for_brief`) | Kept: posting into an existing topic is not opening one. It must stay within one project. |
 | A new topic’s brief carries the source plan (`_plan_copy`, #498) | Kept only for a card opened in the same project (#811’s rule). Otherwise the brief starts with a one-line pointer back. |
@@ -147,6 +147,7 @@ C:\Users\<user>\swarm\claude\        this bot's cwd
 - A project topic may post only to topics of the same project, and to General as a transport notice.
 - An orphan topic may post to any topic, because it has no project to leak.
 - A post across projects is refused with a transport line naming both projects.
+- The swarm coordinator is the one exception: it may ask a question in any project topic (see below).
 
 The rest of #663 (loop guard, one message per turn per target, durable pointer) stays in that issue and is not part of this design’s slices.
 
@@ -164,7 +165,7 @@ The swarm coordinator is the swarm lease holder (dashboard-v2 §6.3). It already
 
 - `monitoring` is a field on the project record in the store, not a `config.yaml` entry. Default on for new and existing projects; the rules below keep that from flooding the swarm.
 - When off, `GitHubWatcher.poll_once` skips the repo entirely: CI wake, rulebook check, notification backstop and tracking-close wake. Per-PR CI watches an agent registered itself stay.
-- When on, a new issue wakes the project coordinator once, in the project’s `home_topic`. With no home topic, the transport posts a card in General: “New issue #N in presshub. \[Open topic\] \[Dismiss\]”. No topic opens by itself.
+- When on, a new issue wakes the project coordinator once, in the project’s `home_topic`. With no home topic, the transport posts one card in General per poll, listing every new item: “2 new issues in presshub: #N, #M. \[Open topic\] \[Dismiss\]”. No topic opens by itself.
 - `/monitor@bot <project> on|off` and a dashboard switch write the same `CONTROL` line. Turning it on asks for confirmation.
 
 **No flood, by construction.** Whenever monitoring is switched on, the same three rules apply:
@@ -172,6 +173,8 @@ The swarm coordinator is the swarm lease holder (dashboard-v2 §6.3). It already
 1. **Baseline.** The first poll after switching on records every open issue, open PR and finished CI run as seen, and wakes nobody. Only events after that moment count.
 2. **Backlog is the admin’s call.** If the baseline holds open items, the transport posts one card: “presshub has 42 open issues and 3 open PRs. \[Triage backlog\] \[Ignore\]”. Triage backlog wakes the coordinator once, with the whole list, for one triage turn.
 3. **One turn per poll, with a cap.** New events in one poll are batched into a single wake listing all of them, not one turn per event. Each project also has an hourly cap on monitoring turns (`limits.monitor_turns_per_hour`, default 4). Events over the cap wait for the next allowed turn as one digest, and are never dropped.
+
+4. **No members, no polling.** A project with `members: {}` is not polled, since it has no coordinator to wake. The baseline is taken when its first member is assigned.
 
 With these rules a new project can default to monitoring on.
 
@@ -188,7 +191,7 @@ The brief lists only the project’s own topics and links, skipping closed and a
 
 ### Cleanup
 
-- An orphan topic’s scratch folder is deleted when the topic is deleted, or after `limits.scratch_days` (default 14) with no turn.
+- An orphan topic’s scratch folder is deleted when the topic is deleted, or after `limits.scratch_days` (default 14) with no turn. A scratch folder that is a git repo with uncommitted changes or unpushed commits is never removed; it is reported, like a dirty worktree.
 - A project topic’s worktree is removed with `git worktree remove` when the topic is deleted or unbound, or the project is archived. A worktree with uncommitted changes is never removed; it is reported to the admin.
 - `/cleanup` lists both, with sizes.
 
