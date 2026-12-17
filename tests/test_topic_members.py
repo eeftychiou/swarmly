@@ -545,6 +545,20 @@ class TestPerTopicRoles(TopicMembersCase):
         reply = self.topic("/topic assign Hermes reviewer", thread_id=TOPIC_B)
         self.assertIn("not bound to a project", reply)
 
+    def test_topic_role_and_assign_accept_short_role_forms(self):
+        self.make_project(("Claudebot", "coordinator"), ("Hermes", "developer"))
+        self.bind()
+        run(self.channel.handle_event(self.ev("/role@HermesBot QA")))
+        self.assertEqual(self.topic_members()["Hermes"], {"roles": ["qa-tester"]})
+        reply = self.topic("/topic assign Codex security")
+        self.assertIn("Assigned Codex", reply)
+        self.assertEqual(self.topic_members()["Codex"],
+                         {"roles": ["security-reviewer"]})
+        run(self.channel.handle_event(self.ev("/role@Claude_obot qa-testr")))
+        bad = self.channel._test_sender.last
+        self.assertIn("There is no role qa-testr", bad)
+        self.assertIn("did you mean qa-tester?", bad.lower())
+
     def test_promoting_a_topic_coordinator_changes_only_that_topic(self):
         self.make_project(("Claudebot", "coordinator"), ("Hermes", "developer"))
         self.bind(thread_id=TOPIC_A)

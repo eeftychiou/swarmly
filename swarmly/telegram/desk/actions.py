@@ -333,7 +333,7 @@ class DeskActions:
         try:
             roles = role_rules.normalize_roles(tokens[1:])
         except role_rules.UnknownRole as exc:
-            return (f"Unknown role '{exc}'. Roles: {', '.join(role_rules.ROLES)}.",
+            return (role_rules.unknown_role_line(str(exc), role_rules.ROLES),
                     False, key)
         if not roles:
             return "Usage: assign <bot> <role>[,<role>...]", False, key
