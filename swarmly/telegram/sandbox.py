@@ -134,7 +134,14 @@ def parse_settings(raw: Any, *, roots: Sequence[Optional[str]] = (),
         raw = {}
     if not isinstance(raw, dict):
         raise ValueError("'sandbox' must be a mapping")
-    backend = str(raw.get("backend") or default_backend).strip().lower()
+    backend_value = raw.get("backend")
+    if backend_value is None or (isinstance(backend_value, str)
+                                 and not backend_value.strip()):
+        backend = default_backend
+    elif isinstance(backend_value, bool) and not backend_value:
+        backend = "off"                        # YAML `false` / `no`: explicit opt-out
+    else:
+        backend = str(backend_value).strip().lower()
     if backend in ("none", "false", "no"):
         backend = "off"
     if backend not in BACKENDS:

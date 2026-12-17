@@ -181,6 +181,22 @@ class TestDefaults(unittest.TestCase):
             })
         self.assertFalse(cfg.sandbox.enabled)
 
+    def test_explicit_false_or_no_backend_is_off_not_the_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for raw in (False, "false", "no", "none", "off", "OFF"):
+                with self.subTest(backend=raw):
+                    cfg = AgentConfig.from_dict({
+                        "agent": dict(AGENT),
+                        "adapter": {"type": "codex", "cwd": tmp},
+                        "sandbox": {"backend": raw},
+                    })
+                    self.assertEqual(cfg.sandbox.backend, "off")
+                    self.assertFalse(cfg.sandbox.enabled)
+                    self.assertEqual(sb.parse_settings({"backend": raw}).backend, "off")
+        # Only a missing (or null) value falls back to the default.
+        self.assertEqual(sb.parse_settings({}).backend, "docker")
+        self.assertEqual(sb.parse_settings({"backend": None}).backend, "docker")
+
     def test_unsandboxable_adapters_default_to_off(self):
         for kind in ("codex_thread", "antigravity_thread"):
             with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
