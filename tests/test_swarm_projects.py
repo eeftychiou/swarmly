@@ -87,7 +87,7 @@ def _make_store_channel(
         channel.state_link.store.CONFIRM_SECONDS = 0.0
         group.stores[alias] = channel.state_link.store
     if fake_add_clone:
-        # #744: /project add creates and clones the project folder. Tests that do not
+        # #744: /project new creates and clones the project folder. Tests that do not
         # exercise the clone itself answer it locally instead of running git over the net.
         async def _fake_ensure(project):
             if not project.cwd:
@@ -281,11 +281,16 @@ class TestProjectMergeAndCloneOnFirstUse(unittest.TestCase):
             async def go():
                 await ch.state_link.store.start()
                 with mock.patch("swarmly.telegram.projects.subprocess.run", side_effect=fake_run):
-                    # #744: /project add itself creates and clones the project folder.
+                    # #744: /project new itself creates and clones the project folder.
                     await ch.handle_event(event(
-                        "/project add myapp org/myapp here",
+                        "/project new myapp org/myapp",
                         author_id=ADMIN_ID, username="admin", is_bot=False,
                         thread_id=77, message_id=10,
+                    ))
+                    await ch.handle_event(event(
+                        "/project bind myapp",
+                        author_id=ADMIN_ID, username="admin", is_bot=False,
+                        thread_id=77, message_id=15,
                     ))
                     self.assertEqual(len(calls), 1)
                     cmd, env = calls[0]
@@ -377,7 +382,7 @@ class TestProjectCommandsAndPropagation(unittest.TestCase):
 
                 # Non-admin refused
                 await claude.handle_event(event(
-                    "/project add app org/app here",
+                    "/project new app org/app",
                     author_id=MEMBER_ID, username="member", is_bot=False,
                     thread_id=50, message_id=1,
                 ))
@@ -385,21 +390,27 @@ class TestProjectCommandsAndPropagation(unittest.TestCase):
                 self.assertIn("only the admin", refusal)
                 self.assertTrue(is_command_reply(refusal))
 
-                # Admin adds project with `here` (peer ignores bare command, coordinator writes & replies)
+                # Admin creates the project and binds this topic (peer ignores bare command,
+                # coordinator writes & replies)
                 await claude.handle_event(event(
-                    "/project add app org/app here",
+                    "/project new app org/app",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
                     thread_id=50, message_id=2,
                 ))
                 await codex.handle_event(event(
-                    "/project add app org/app here",
+                    "/project new app org/app",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
                     thread_id=50, message_id=2,
                 ))
                 self.assertEqual(codex._test_sender.sent, [])
                 added = claude._test_sender.sent[-1]["text"]
-                self.assertIn("Project 'app' added", added)
+                self.assertIn("Project 'app' created", added)
                 self.assertTrue(is_command_reply(added))
+                await claude.handle_event(event(
+                    "/project bind app",
+                    author_id=ADMIN_ID, username="admin", is_bot=False,
+                    thread_id=50, message_id=3,
+                ))
                 rec = claude.state_link.store.read(K.project("app"))
                 self.assertEqual(rec["repo"], "org/app")
                 self.assertEqual(rec["topics"], [50])
@@ -420,7 +431,7 @@ class TestProjectCommandsAndPropagation(unittest.TestCase):
                 await codex.handle_event(event(
                     "/project@CodexBot list",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
-                    thread_id=50, message_id=3,
+                    thread_id=50, message_id=4,
                 ))
                 listed = codex._test_sender.sent[-1]["text"]
                 self.assertIn("app: repo=org/app enabled topics=[50]", listed)
@@ -431,7 +442,7 @@ class TestProjectCommandsAndPropagation(unittest.TestCase):
                 await codex.handle_event(event(
                     "/project@CodexBot bind app",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
-                    thread_id=51, message_id=4,
+                    thread_id=51, message_id=5,
                 ))
                 self.assertIn("Bound topic 51 to project 'app'", codex._test_sender.sent[-1]["text"])
                 await claude.state_link.beat()
@@ -440,7 +451,7 @@ class TestProjectCommandsAndPropagation(unittest.TestCase):
                 await claude.handle_event(event(
                     "/project unbind app",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
-                    thread_id=51, message_id=5,
+                    thread_id=51, message_id=6,
                 ))
                 self.assertIn("Unbound topic 51 from project 'app'", claude._test_sender.sent[-1]["text"])
                 await codex.state_link.beat()
@@ -450,7 +461,7 @@ class TestProjectCommandsAndPropagation(unittest.TestCase):
                 await claude.handle_event(event(
                     "/project disable app",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
-                    thread_id=50, message_id=6,
+                    thread_id=50, message_id=7,
                 ))
                 self.assertIn("Project 'app' disabled", claude._test_sender.sent[-1]["text"])
                 self.assertIsNone(claude.router.project_for(GROUP, 50))
@@ -461,7 +472,7 @@ class TestProjectCommandsAndPropagation(unittest.TestCase):
                 await claude.handle_event(event(
                     "/project enable app",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
-                    thread_id=50, message_id=7,
+                    thread_id=50, message_id=8,
                 ))
                 self.assertIn("Project 'app' enabled", claude._test_sender.sent[-1]["text"])
                 await codex.state_link.beat()
@@ -474,7 +485,7 @@ class TestProjectCommandsAndPropagation(unittest.TestCase):
                 await claude.handle_event(event(
                     "/project remove app",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
-                    thread_id=50, message_id=8,
+                    thread_id=50, message_id=9,
                 ))
                 removed = claude._test_sender.sent[-1]["text"]
                 self.assertIn("Removed project 'app'", removed)
@@ -557,14 +568,19 @@ class TestDisabledProjectEffects(unittest.TestCase):
             async def go():
                 await ch.state_link.store.start()
                 await ch.handle_event(event(
-                    "/project add showcase org/showcase here",
+                    "/project new showcase org/showcase",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
                     thread_id=77, message_id=1,
                 ))
                 await ch.handle_event(event(
-                    "/project disable showcase",
+                    "/project bind showcase",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
                     thread_id=77, message_id=2,
+                ))
+                await ch.handle_event(event(
+                    "/project disable showcase",
+                    author_id=ADMIN_ID, username="admin", is_bot=False,
+                    thread_id=77, message_id=3,
                 ))
                 sent_before = len(ch._test_sender.sent)
 
@@ -572,7 +588,7 @@ class TestDisabledProjectEffects(unittest.TestCase):
                 await ch.handle_event(event(
                     "@HermesBot please review #10",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
-                    thread_id=77, message_id=3,
+                    thread_id=77, message_id=4,
                 ))
                 self.assertEqual(len(ch._test_sender.sent), sent_before + 1)
                 self.assertIn("project showcase is paused", ch._test_sender.sent[-1]["text"])
@@ -581,7 +597,7 @@ class TestDisabledProjectEffects(unittest.TestCase):
                 await ch.handle_event(event(
                     "@HermesBot ping again",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
-                    thread_id=77, message_id=4,
+                    thread_id=77, message_id=5,
                 ))
                 self.assertEqual(len(ch._test_sender.sent), sent_before + 1)
 
@@ -589,14 +605,14 @@ class TestDisabledProjectEffects(unittest.TestCase):
                 await ch.handle_event(event(
                     "/project enable showcase",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
-                    thread_id=77, message_id=5,
+                    thread_id=77, message_id=6,
                 ))
                 # Fake clone directory so EchoAdapter can run without network
                 (Path(ws) / "showcase" / ".git").mkdir(parents=True, exist_ok=True)
                 await ch.handle_event(event(
                     "@HermesBot now run",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
-                    thread_id=77, message_id=6,
+                    thread_id=77, message_id=7,
                 ))
                 self.assertIn("received:", ch._test_sender.sent[-1]["text"])
 
@@ -619,14 +635,19 @@ class TestDisabledProjectEffects(unittest.TestCase):
             async def go():
                 await ch.state_link.store.start()
                 await ch.handle_event(event(
-                    "/project add showcase org/showcase here",
+                    "/project new showcase org/showcase",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
                     thread_id=77, message_id=1,
                 ))
                 await ch.handle_event(event(
-                    "/project disable showcase",
+                    "/project bind showcase",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
                     thread_id=77, message_id=2,
+                ))
+                await ch.handle_event(event(
+                    "/project disable showcase",
+                    author_id=ADMIN_ID, username="admin", is_bot=False,
+                    thread_id=77, message_id=3,
                 ))
 
             run(go())
@@ -652,7 +673,7 @@ class TestDisabledProjectEffects(unittest.TestCase):
             run(ch.handle_event(event(
                 "/project enable showcase",
                 author_id=ADMIN_ID, username="admin", is_bot=False,
-                thread_id=77, message_id=3,
+                thread_id=77, message_id=4,
             )))
             out_ok = ch.apply_wait_lines(
                 "Checking\nWAIT merge org/showcase#10 head abc1234 from Codex",
@@ -682,12 +703,12 @@ class TestDisabledProjectEffects(unittest.TestCase):
                 # repos are fixtures, so the probe is answered without the network.
                 with mock.patch("swarmly.telegram.channel.repo_readable", return_value=None):
                     await ch.handle_event(event(
-                        "/project add active org/active here",
+                        "/project new active org/active",
                         author_id=ADMIN_ID, username="admin", is_bot=False,
                         thread_id=10, message_id=1,
                     ))
                     await ch.handle_event(event(
-                        "/project add pausedorg org/disabled",
+                        "/project new pausedorg org/disabled",
                         author_id=ADMIN_ID, username="admin", is_bot=False,
                         thread_id=11, message_id=2,
                     ))
@@ -697,7 +718,7 @@ class TestDisabledProjectEffects(unittest.TestCase):
                     thread_id=11, message_id=3,
                 ))
                 await ch.handle_event(event(
-                    "/project add oldarch org/oldarch",
+                    "/project new oldarch org/oldarch",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
                     thread_id=11, message_id=4,
                 ))
@@ -749,9 +770,14 @@ class TestDisabledProjectEffects(unittest.TestCase):
                 await claude.state_link.store.start()
                 await codex.state_link.store.start()
                 await claude.handle_event(event(
-                    "/project add showcase org/showcase here",
+                    "/project new showcase org/showcase",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
                     thread_id=88, message_id=1,
+                ))
+                await claude.handle_event(event(
+                    "/project bind showcase",
+                    author_id=ADMIN_ID, username="admin", is_bot=False,
+                    thread_id=88, message_id=2,
                 ))
                 await codex.state_link.beat()
                 codex.topics.remember(GROUP, 88, "Showcase")
@@ -768,7 +794,7 @@ class TestDisabledProjectEffects(unittest.TestCase):
                 await claude.handle_event(event(
                     "/project disable showcase",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
-                    thread_id=88, message_id=2,
+                    thread_id=88, message_id=3,
                 ))
 
                 # Codex's next heartbeat refreshes store, rebuilds router, closes row as project disabled, and never wakes

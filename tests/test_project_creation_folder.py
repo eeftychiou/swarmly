@@ -1,4 +1,4 @@
-"""Creating a project with ``/project add`` creates its folder and clones the repo (#744).
+"""Creating a project with ``/project new`` creates its folder and clones the repo (#744).
 
 Acceptance: adding a project automatically creates a folder named after the project key
 under the bot's workspace and clones the repo there. The record stores the folder's *name*
@@ -54,7 +54,7 @@ class TestAddCreatesProjectFolder(unittest.TestCase):
             async def go():
                 await channel.state_link.store.start()
                 await channel.handle_event(event(
-                    "/project add eeftychiou/presshub",
+                    "/project new presshub eeftychiou/presshub",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
                     thread_id=50, message_id=1,
                 ))
@@ -71,7 +71,7 @@ class TestAddCreatesProjectFolder(unittest.TestCase):
             self.assertEqual(record.get("folder"), "presshub")
             self.assertNotIn("cwd", record, "the record must not carry a host path")
             reply = channel._test_sender.sent[-1]["text"]
-            self.assertIn("Project 'presshub' added", reply)
+            self.assertIn("Project 'presshub' created", reply)
             self.assertIn(str(folder), reply)
 
     def test_each_bot_resolves_the_folder_under_its_own_root(self):
@@ -97,9 +97,14 @@ class TestAddCreatesProjectFolder(unittest.TestCase):
                 await claude.state_link.store.start()
                 await codex.state_link.store.start()
                 await claude.handle_event(event(
-                    "/project add app org/app here",
+                    "/project new app org/app",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
                     thread_id=50, message_id=1,
+                ))
+                await claude.handle_event(event(
+                    "/project bind app",
+                    author_id=ADMIN_ID, username="admin", is_bot=False,
+                    thread_id=50, message_id=2,
                 ))
                 await codex.state_link.beat()
                 project = codex.router.project_for(GROUP, 50)
@@ -131,7 +136,7 @@ class TestAddCreatesProjectFolder(unittest.TestCase):
             async def go():
                 await channel.state_link.store.start()
                 await channel.handle_event(event(
-                    "/project add owner/presshub",
+                    "/project new presshub owner/presshub",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
                     thread_id=50, message_id=1,
                 ))
@@ -178,18 +183,23 @@ class TestCloneFailureFallback(unittest.TestCase):
             async def go():
                 await channel.state_link.store.start()
                 await channel.handle_event(event(
-                    "/project add app org/app here",
+                    "/project new app org/app",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
                     thread_id=50, message_id=1,
                 ))
                 reply = channel._test_sender.sent[-1]["text"]
-                self.assertIn("Project 'app' added", reply)
+                self.assertIn("Project 'app' created", reply)
                 self.assertIn("cloning into", reply)
                 self.assertIn("retry on first use", reply)
                 record = channel.state_link.store.read(K.project("app"))
                 self.assertEqual(record.get("folder"), "app")
                 self.assertFalse(folder.exists())
                 self.assertEqual(len(calls), 1)
+                await channel.handle_event(event(
+                    "/project bind app",
+                    author_id=ADMIN_ID, username="admin", is_bot=False,
+                    thread_id=50, message_id=2,
+                ))
 
                 # First real turn retries the clone now that the repo is reachable.
                 state["ok"] = True
@@ -197,7 +207,7 @@ class TestCloneFailureFallback(unittest.TestCase):
                 await channel.handle_event(event(
                     "@HermesBot hello",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
-                    thread_id=50, message_id=2,
+                    thread_id=50, message_id=3,
                 ))
                 self.assertEqual(len(calls), 2)
                 self.assertTrue((folder / ".git").is_dir())
@@ -208,7 +218,7 @@ class TestCloneFailureFallback(unittest.TestCase):
 
 
 class TestNoWorkspaceRoot(unittest.TestCase):
-    def test_add_refuses_clearly_when_no_folder_can_be_derived(self):
+    def test_new_refuses_clearly_when_no_folder_can_be_derived(self):
         from swarmly.telegram.commands import is_command_reply
         with tempfile.TemporaryDirectory() as d1:
             clock = StoreClock()
@@ -221,7 +231,7 @@ class TestNoWorkspaceRoot(unittest.TestCase):
             async def go():
                 await channel.state_link.store.start()
                 await channel.handle_event(event(
-                    "/project add owner/presshub",
+                    "/project new presshub owner/presshub",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
                     thread_id=50, message_id=1,
                 ))
@@ -229,7 +239,7 @@ class TestNoWorkspaceRoot(unittest.TestCase):
             run(go())
             self.assertIsNone(channel.state_link.store.read(K.project("presshub")))
             reply = channel._test_sender.sent[-1]["text"]
-            self.assertIn("Cannot add project 'presshub'", reply)
+            self.assertIn("Cannot create project 'presshub'", reply)
             self.assertIn("workspace.root", reply)
             self.assertTrue(is_command_reply(reply))
 

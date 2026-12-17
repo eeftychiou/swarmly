@@ -31,7 +31,7 @@ _GITHUB_SSH = re.compile(r"^(?:ssh://)?git@github\.com[:/](.+)$", re.I)
 
 
 def repo_owner_name(value: Any) -> Optional[str]:
-    """``owner/name`` from a shape ``/project add`` accepts, else ``None`` (#606).
+    """``owner/name`` from a shape ``/project new`` accepts, else ``None`` (#606).
 
     Accepts ``https://github.com/o/r`` (with ``.git``, a trailing slash, a query), the SSH
     form ``git@github.com:o/r.git`` (and ``ssh://``), and the short ``o/r``. A URL for another
@@ -467,7 +467,7 @@ def merge_projects(
     records overlaid with local ``projects.<key>.cwd`` / ``projects.<key>.worktrees``
     overrides, plus any config-only projects. A store record with ``enabled: false`` wins
     over config. A local ``projects.<key>.cwd`` override wins; otherwise the record's
-    ``cwd`` (the shared folder ``/project add`` created, #744) is used; with neither, the
+    ``folder`` (the checkout ``/project new`` created, #744) is used; with neither, the
     derived default is ``<workspace.root>/<key>-<alias>`` for assigned bots.
     """
     state_backend = str(getattr(getattr(config, "state", None), "backend", "off") or "off").lower()
@@ -483,7 +483,16 @@ def merge_projects(
                 continue
             local = config_projects.get(pkey)
             repo = str(rec.get("repo") or (local.repo if local else "") or "").strip()
-            if not repo:
+            # §5.3: a local override stands for every bot. Else a record that names its
+            # folder (``folder``, or #805's ``cwd``, of which only the last part is kept: it
+            # was the adding bot's absolute path) is ``<this bot's root>/<folder>``, so each
+            # bot has its own checkout on its own host (admin, 17 Dec). Else only an
+            # assigned bot gets the derived per-bot checkout.
+            named = bool(str(rec.get("folder") or rec.get("cwd") or "").strip())
+            local_cwd = local.cwd if local and local.cwd else ""
+            # A local-only project (``/project new <name>`` with no URL) has no repo yet,
+            # but its folder name still makes it a project here, with no repo to poll.
+            if not repo and not named and not local_cwd:
                 continue
             if "topics" in rec and rec.get("topics") is not None:
                 topics = parse_store_topics(rec.get("topics"))
@@ -493,13 +502,7 @@ def merge_projects(
             project_state_ = project_record_state(
                 rec, fallback_enabled=bool(local.enabled) if local else True)
             enabled = project_state_ == "active"
-            # §5.3: a local override stands for every bot. Else a record that names its
-            # folder (``folder``, or #805's ``cwd``, of which only the last part is kept: it
-            # was the adding bot's absolute path) is ``<this bot's root>/<folder>``, so each
-            # bot has its own checkout on its own host (admin, 17 Dec). Else only an
-            # assigned bot gets the derived per-bot checkout.
-            named = bool(str(rec.get("folder") or rec.get("cwd") or "").strip())
-            cwd = (local.cwd if local and local.cwd else "") or (
+            cwd = local_cwd or (
                 stored_project_cwd(config, project_folder_name(rec, pkey), repo)
                 if named else "") or (
                 project_cwd_for(config, pkey, repo)

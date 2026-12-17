@@ -1210,7 +1210,7 @@ def stored_project_cwd(config: Any, folder: str, repo: str) -> str:
 
 
 def created_project_cwd(config: Any, key: str, repo: str) -> str:
-    """This bot's folder for a project created with ``/project add``: ``<root>/<key>``.
+    """This bot's folder for a project created with ``/project new``: ``<root>/<name>``.
 
     The root is ``workspace.root`` or ``adapter.cwd``. Reuses ``adapter.cwd`` when it already
     is *repo*. Returns ``""`` when there is no root."""

@@ -88,7 +88,7 @@ class ProjectCommandCase(unittest.TestCase):
             thread_id=thread_id, message_id=self._seq)))
 
     def add(self, key: str = KEY) -> str:
-        return self.say(f"/project add {key} org/{key}")
+        return self.say(f"/project new {key} org/{key}")
 
     def record(self, key: str = KEY):
         return self.channel.state_link.store.read(K.project(key))

@@ -116,10 +116,10 @@ class AddCase(unittest.TestCase):
             command, author_id=member, username="admin", is_bot=False,
             thread_id=thread_id, message_id=self._seq)))
 
-    def add(self, text: str, *, reachable: str = None, **kw) -> str:
+    def new(self, text: str, *, reachable: str = None, **kw) -> str:
         with mock.patch("swarmly.telegram.channel.repo_readable", return_value=reachable,
                         create=True) as probe:
-            reply = self.say(f"/project add {text}", **kw)
+            reply = self.say(f"/project new {text}", **kw)
         self.probe = probe
         return reply
 
@@ -128,9 +128,9 @@ class AddCase(unittest.TestCase):
 
 
 class TestAddingFromAUrl(AddCase):
-    def test_a_url_derives_the_key_and_writes_the_record(self):
-        reply = self.add("https://github.com/org/swarmly.git")
-        self.assertIn("Project 'swarmly' added", reply)
+    def test_a_url_with_a_name_writes_the_record_with_no_members(self):
+        reply = self.new("swarmly https://github.com/org/swarmly.git")
+        self.assertIn("Project 'swarmly' created", reply)
         self.assertIn("state=active", reply)
         record = self.record("swarmly")
         self.assertIsNotNone(record)
@@ -138,89 +138,91 @@ class TestAddingFromAUrl(AddCase):
         self.assertEqual(record.get("state"), "active")
         self.assertEqual(record.get("members"), {})
 
-    def test_an_explicit_key_overrides_the_derived_one(self):
-        reply = self.add("owner/webapp my-web")
-        self.assertIn("Project 'my-web' added", reply)
+    def test_the_name_is_the_key_even_when_the_repo_name_differs(self):
+        reply = self.new("my-web owner/webapp")
+        self.assertIn("Project 'my-web' created", reply)
         self.assertEqual(self.record("my-web").get("repo"), "owner/webapp")
+        self.assertIsNone(self.record("webapp"))
 
-    def test_here_binds_the_adding_topic(self):
-        self.add("owner/webapp here")
+    def test_new_does_not_bind_the_adding_topic(self):
+        self.new("webapp owner/webapp")
         record = self.record("webapp")
-        self.assertEqual(parse_store_topics(record.get("topics")), [(None, 50)])
+        self.assertEqual(parse_store_topics(record.get("topics")), [])
 
-    def test_the_old_key_first_form_still_works(self):
-        reply = self.add("legacy owner/legacy")
-        self.assertIn("Project 'legacy' added", reply)
+    def test_a_name_followed_by_a_repo_uses_that_name_and_repo(self):
+        reply = self.new("legacy owner/legacy")
+        self.assertIn("Project 'legacy' created", reply)
         self.assertEqual(self.record("legacy").get("repo"), "owner/legacy")
 
     def test_the_configured_account_is_asked(self):
-        self.add("owner/webapp")
+        self.new("webapp owner/webapp")
         self.assertTrue(self.probe.called)
         self.assertEqual(self.probe.call_args.kwargs.get("login"), "swarm-bot")
         self.assertEqual(self.probe.call_args.args[0], "owner/webapp")
 
     def test_a_bad_url_is_refused_and_nothing_is_written(self):
-        reply = self.add("https://gitlab.com/owner/repo")
+        reply = self.new("repo https://gitlab.com/owner/repo")
         self.assertIn("Invalid repo", reply)
         self.assertIsNone(self.record("repo"))
 
     def test_a_duplicate_key_is_refused(self):
-        self.add("owner/webapp")
-        reply = self.add("owner/other webapp")
+        self.new("webapp owner/webapp")
+        reply = self.new("webapp owner/other")
         self.assertIn("Project 'webapp' already exists", reply)
+        self.assertEqual(self.record("webapp").get("repo"), "owner/webapp")
         self.assertIsNone(self.record("other"))
 
-    def test_the_derived_key_colliding_names_the_existing_project(self):
-        self.add("owner/webapp")
-        reply = self.add("someone/webapp")
+    def test_the_add_alias_refuses_a_duplicate_name(self):
+        self.new("webapp owner/webapp")
+        reply = self.say("/project add webapp someone/webapp")
         self.assertIn("Project 'webapp' already exists", reply)
         self.assertEqual(self.record("webapp").get("repo"), "owner/webapp")
 
-    def test_a_duplicate_repo_is_refused_under_another_key(self):
-        self.add("owner/webapp")
-        reply = self.add("https://github.com/Owner/Webapp.git second")
+    def test_a_duplicate_repo_is_refused_under_another_name(self):
+        self.new("webapp owner/webapp")
+        reply = self.new("second https://github.com/Owner/Webapp.git")
         self.assertIn("already project 'webapp'", reply)
         self.assertIsNone(self.record("second"))
 
     def test_an_unreachable_repo_is_a_clear_404_and_writes_nothing(self):
-        reply = self.add(
-            "owner/private",
+        reply = self.new(
+            "private owner/private",
             reachable=("GitHub answers 404 for owner/private: the GitHub token for "
                        "@swarm-bot cannot read it. Add that account to the repo."))
         self.assertIn("404", reply)
         self.assertIn("@swarm-bot", reply)
         self.assertIsNone(self.record("private"))
 
-    def test_concurrent_adds_of_one_repo_leave_exactly_one_project(self):
-        """#616 QA: two adds of the same repo under different keys must not both land."""
+    def test_concurrent_creates_of_one_repo_leave_exactly_one_project(self):
+        """#616 QA: two creates of the same repo under different names must not both land."""
         async def go():
             return await asyncio.gather(
                 self.channel._handle_project(event(
-                    "/project add org/race one", author_id=ADMIN_ID, username="admin",
+                    "/project new one org/race", author_id=ADMIN_ID, username="admin",
                     is_bot=False, thread_id=50, message_id=101)),
                 self.channel._handle_project(event(
-                    "/project add org/race two", author_id=ADMIN_ID, username="admin",
+                    "/project new two org/race", author_id=ADMIN_ID, username="admin",
                     is_bot=False, thread_id=50, message_id=102)),
             )
 
         with mock.patch("swarmly.telegram.channel.repo_readable", return_value=None):
             first, second = run(go())
-        self.assertEqual(sum("added" in (reply or "") for reply in (first, second)), 1,
+        self.assertEqual(sum("created" in (reply or "") for reply in (first, second)), 1,
                          (first, second))
         self.assertEqual(sum("already project" in (reply or "") for reply in (first, second)),
                          1, (first, second))
         found = [key for key in ("one", "two") if self.record(key) is not None]
         self.assertEqual(len(found), 1, found)
 
-    def test_a_non_admin_cannot_add(self):
-        reply = self.add("owner/webapp", member=9876543210)
+    def test_a_non_admin_cannot_create(self):
+        reply = self.new("webapp owner/webapp", member=9876543210)
         self.assertIn("only the admin", reply)
         self.assertIsNone(self.record("webapp"))
 
     def test_without_a_github_account_the_reachability_check_is_skipped(self):
         self.channel.config.github = None
-        reply = self.add("owner/webapp")
-        self.assertIn("Project 'webapp' added", reply)
+        reply = self.new("webapp owner/webapp")
+        self.assertIn("Project 'webapp' created", reply)
         self.assertFalse(self.probe.called)
 
 

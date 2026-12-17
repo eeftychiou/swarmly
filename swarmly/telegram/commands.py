@@ -58,8 +58,8 @@ MENU_COMMANDS: Tuple[Tuple[str, str], ...] = (
     ("release", "Admin: release a held swarm"),
     ("cli", "Admin: run a native CLI command, no tokens"),
     ("topic", "Admin: these issues or PRs live in this topic"),
-    ("project", "Admin: list, add from a URL, bind, enable/disable, assign roles, order, "
-                "or import projects"),
+    ("project", "Admin: list, new (with an optional URL), bind, enable/disable, assign "
+                "roles, order, or import projects"),
     ("approve", "Admin: approve or revoke a PR head touching protected files"),
     ("cleanup", "Admin: tidy finished topics"),
     ("admit", "Admin: admit a bot to the swarm"),
@@ -92,7 +92,7 @@ _COMMAND_REPLY = re.compile(r"^(?:@\w+[\s:,]*)*(?:\[[^\]\n]{1,40}\]\s*)?"
                             r"|Projects \(\d+\):"
                             r"|No projects configured\."
                             r"|No projects in config\.yaml to import\."
-                            r"|Project '[A-Za-z0-9_.-]+' (?:added|enabled|disabled|already exists)"
+                            r"|Project '[A-Za-z0-9_.-]+' (?:created|added|enabled|disabled|already exists)"
                             r"|(?:Bound|Unbound) topic -?\d+ (?:to|from) project "
                             r"|Topic -?\d+ (?:is already|was not) bound to project "
                             r"|Removed project '[A-Za-z0-9_.-]+'"
@@ -102,10 +102,10 @@ _COMMAND_REPLY = re.compile(r"^(?:@\w+[\s:,]*)*(?:\[[^\]\n]{1,40}\]\s*)?"
                             r"|Assigned [^\n]{1,80} to '[A-Za-z0-9_.-]+' as "
                             r"|Unassigned [^\n]{1,80} from '[A-Za-z0-9_.-]+'"
                             r"|Order for '[A-Za-z0-9_.-]+': "
-                            r"|Cannot (?:add|assign|unassign|set the order) "
+                            r"|Cannot (?:add|create|assign|unassign|set the order) "
                             r"|Repository \S+ is already project "
                             r"|GitHub (?:answers 404 for|could not check) "
-                            r"|Invalid repo "
+                            r"|Invalid (?:project name|project key|repo) "
                             r"|Imported \d+ project"
                             r"|All \d+ config\.yaml project"
                             r"|Usage: /project "

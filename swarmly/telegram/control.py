@@ -365,8 +365,8 @@ MENU_COVERAGE: Tuple[Coverage, ...] = (
         "is posted in the bot's topic, not on this page, so the controls are card-only; "
         "/approve stays typed for scripting and when no button can be delivered.")),
     Coverage("project", why=(
-        "/project add/bind/unbind act on the Telegram topic they are typed in (a dashboard "
-        "page never carries raw topic thread ids), and add/remove/import manage swarm-wide "
+        "/project new/bind/unbind act on the Telegram topic they are typed in (a dashboard "
+        "page never carries raw topic thread ids), and new/remove/import manage swarm-wide "
         "project records in the state store.")),
     Coverage("price", why=(
         "the price book is edited from chat in slice 6.4; its rows, windows and source check "

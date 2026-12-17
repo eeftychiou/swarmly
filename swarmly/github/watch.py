@@ -899,7 +899,8 @@ class GitHubWatcher:
             return outcome
         projects = self._effective_projects()
         active_projects = {
-            pkey: proj for pkey, proj in projects.items() if getattr(proj, "enabled", True)
+            pkey: proj for pkey, proj in projects.items()
+            if getattr(proj, "enabled", True) and str(proj.repo or "").strip()
         }
         if not active_projects:
             logger.debug("no enabled projects configured; github watcher has no repos to poll")

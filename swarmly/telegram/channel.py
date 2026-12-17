@@ -715,16 +715,23 @@ class ProjectAction:
     handler: str
     #: ``list`` reads without the state store; every writing action needs it.
     needs_store: bool = True
+    #: An older spelling kept for one release: dispatched, but not shown in the help line.
+    alias: bool = False
 
 
 #: A project key: letters, digits, ``.``, ``-`` and ``_`` (it is the record's path segment).
 _PROJECT_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+#: A name created by ``/project new``: the key and the folder name, lower-case only (no
+#: path separators, dots or underscores). The design's reserved ``_scratch`` and
+#: ``.swarmly-worktrees`` folders are excluded by the same pattern.
+_PROJECT_NAME_RE = re.compile(r"^[a-z0-9-]+$")
 
 
 #: Every ``/project`` subcommand, in the order the help line advertises it.
 PROJECT_ACTIONS: Dict[str, ProjectAction] = {
     "list": ProjectAction("/project list", "_project_list", needs_store=False),
-    "add": ProjectAction("/project add <github-url|owner/repo> [key] [here]", "_project_add"),
+    "new": ProjectAction("/project new <name> [url]", "_project_new"),
+    "add": ProjectAction("/project add <name> [url]", "_project_new", alias=True),
     "bind": ProjectAction("/project bind <key>", "_project_bind"),
     "unbind": ProjectAction("/project unbind <key>", "_project_bind"),
     "pause": ProjectAction("/project pause <key>", "_project_state"),
@@ -744,7 +751,8 @@ PROJECT_ACTIONS: Dict[str, ProjectAction] = {
 
 def project_usage() -> str:
     """The ``/project`` help line, generated from :data:`PROJECT_ACTIONS`."""
-    return "Usage: " + " | ".join(action.usage for action in PROJECT_ACTIONS.values())
+    return "Usage: " + " | ".join(
+        action.usage for action in PROJECT_ACTIONS.values() if not action.alias)
 
 
 @dataclass
@@ -16943,9 +16951,10 @@ class AgentChannel:
         same_key = next((key for key in existing if key.lower() == pkey.lower()), None)
         if same_key is not None:
             return f"Project '{same_key}' already exists; pass a different key."
-        for other_key, other in existing.items():
-            if str(getattr(other, "repo", "") or "").strip().lower() == repo.lower():
-                return f"Repository {repo} is already project '{other_key}'."
+        if repo:
+            for other_key, other in existing.items():
+                if str(getattr(other, "repo", "") or "").strip().lower() == repo.lower():
+                    return f"Repository {repo} is already project '{other_key}'."
         return ""
 
     def _project_topic_entry(self, event: ChannelEvent, home: Any) -> Union[int, str]:
@@ -16989,57 +16998,41 @@ class AgentChannel:
             ]
             topics_text = ",".join(topic_strs) if topic_strs else "none"
             cwd_text = proj.cwd or "(none)"
+            repo_text = proj.repo or "(none)"
             lines.append(
-                f"- {pkey}: repo={proj.repo} {state} topics=[{topics_text}] cwd={cwd_text}"
+                f"- {pkey}: repo={repo_text} {state} topics=[{topics_text}] cwd={cwd_text}"
             )
         return "\n".join(lines)
 
-    async def _project_add(self, call: _ProjectCall) -> str:
-        """``/project add``: parse the repo, probe it, then write the record."""
-        event, args, store, home = call.event, call.args, call.store, call.home
+    async def _project_new(self, call: _ProjectCall) -> str:
+        """``/project new`` (alias ``add``): create a project with no agents.
+
+        ``/project new <name> [url]``: the name is the key and the folder name; with a URL
+        the repo is probed and cloned, without one the project is local-only.
+        """
+        args, store = call.args, call.store
         from swarmly.state.records import now_iso
         tokens = list(args[1:])
-        if not tokens or len(tokens) > 3:
-            return "Usage: /project add <github-url|owner/repo> [key] [here]"
-        repo = repo_owner_name(tokens[0])
-        explicit_key = ""
-        rest = tokens[1:]
-        if repo is None:
-            if len(tokens) < 2:
-                return (f"Invalid repo {tokens[0]!r}: expected a GitHub URL or "
-                        f"'owner/name'.")
-            # The earlier ``<key> <owner/repo> [here]`` form stays readable.
-            explicit_key, rest = tokens[0], tokens[1:]
-            repo = repo_owner_name(rest[0])
+        if not tokens or len(tokens) > 2:
+            return "Usage: /project new <name> [url]"
+        pkey = tokens[0].strip()
+        if not _PROJECT_NAME_RE.fullmatch(pkey):
+            return (f"Invalid project name {tokens[0]!r}: use lower-case letters, "
+                    "digits or '-'.")
+        repo = ""
+        if len(tokens) == 2:
+            repo = repo_owner_name(tokens[1])
             if repo is None:
-                return (f"Invalid repo {rest[0]!r}: expected a GitHub URL or "
+                return (f"Invalid repo {tokens[1]!r}: expected a GitHub URL or "
                         f"'owner/name'.")
-            rest = rest[1:]
-            if not _PROJECT_KEY_RE.fullmatch(explicit_key):
-                return (f"Invalid project key {explicit_key!r}: use letters, digits, "
-                        f"'.', '-' or '_'.")
-        bind_here = bool(rest) and rest[-1].lower() == "here"
-        if bind_here:
-            rest = rest[:-1]
-        if len(rest) > 1:
-            return "Usage: /project add <github-url|owner/repo> [key] [here]"
-        if rest:
-            explicit_key = rest[0].strip()
-        pkey = explicit_key or project_key_for(repo)
-        if not _PROJECT_KEY_RE.fullmatch(pkey):
-            return (f"Invalid project key {pkey!r}: use letters, digits, '.', '-' "
-                    f"or '_'.")
-        if bind_here and event.thread_id is None:
-            return ("Usage: /project add <github-url|owner/repo> [key] [here] "
-                    "('here' must be run inside a topic).")
         duplicate = self._project_duplicate(pkey, repo)
         if duplicate:
             return duplicate
         folder = created_project_cwd(self.config, pkey, repo)
         if not folder:
-            return (f"Cannot add project '{pkey}': set workspace.root so its folder "
+            return (f"Cannot create project '{pkey}': set workspace.root so its folder "
                     "can be created.")
-        if getattr(self.config, "github", None) and self.config.github.login:
+        if repo and getattr(self.config, "github", None) and self.config.github.login:
             # §5.4: the account that will poll and clone the repo must be able to read it.
             # A 15 s gh call; off the loop so a slow GitHub does not hold the transport.
             problem = await asyncio.to_thread(
@@ -17048,9 +17041,8 @@ class AgentChannel:
                 login=self.config.github.login)
             if problem:
                 return problem
-        topics_list = [self._project_topic_entry(event, home)] if bind_here else []
 
-        def build_add(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+        def build_new(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
             if current is not None:
                 return False, None, (
                     f"Project '{pkey}' already exists (repo {current.get('repo')}); "
@@ -17062,17 +17054,9 @@ class AgentChannel:
             duplicate = self._project_duplicate(pkey, repo)
             if duplicate:
                 return False, None, duplicate
-            if bind_here:
-                other = self.router.project_for(
-                    event.chat_id, event.thread_id, include_disabled=True
-                )
-                if other is not None and other.key != pkey:
-                    return False, None, (
-                        f"Topic {event.thread_id} is already bound to project '{other.key}'."
-                    )
             payload = {
                 "repo": repo,
-                "topics": topics_list,
+                "topics": [],
                 # §5.1 record v2: state is the word, enabled rides along for one release.
                 "state": "active",
                 "enabled": True,
@@ -17086,19 +17070,24 @@ class AgentChannel:
                 "updated_by": self.config.identity.alias,
                 "updated_at": now_iso(),
             }
-            suffix = f", bound topic {event.thread_id}" if bind_here else ""
-            return True, payload, f"Project '{pkey}' added (repo={repo}, state=active{suffix})"
+            return True, payload, ""
 
         async with self._project_add_lock:
-            _ok, reply = await self._project_cas_write(store, pkey, build_add)
-        if not _ok:
+            ok, reply = await self._project_cas_write(store, pkey, build_new)
+        if not ok:
             return reply
-        added = await self._ensure_project_folder(
+        no_agents = (f"It has no agents yet: add them with "
+                     f"/project assign {pkey} <bot> <role>.")
+        if not repo:
+            return (f"Project '{pkey}' created (state=active, no repo yet; "
+                    f"local-only). {no_agents}")
+        cloned = await self._ensure_project_folder(
             ProjectSettings(key=pkey, repo=repo, cwd=folder, topics=[]))
-        if added:
-            return f"{reply[:-1]}, folder={folder})."
-        return (f"{reply}; cloning into {folder} failed — it will retry on first "
-                "use.")
+        if cloned:
+            return (f"Project '{pkey}' created (repo={repo}, state=active, "
+                    f"folder={folder}). {no_agents}")
+        return (f"Project '{pkey}' created (repo={repo}, state=active); cloning into "
+                f"{folder} failed — it will retry on first use. {no_agents}")
 
     async def _ensure_project_folder(self, project: ProjectSettings) -> bool:
         """Create and clone a project's folder off the event loop (#744)."""
@@ -17886,9 +17875,9 @@ class AgentChannel:
             # Named a project the swarm does not know (or several): say so in the topic, so
             # nobody works on it in whatever folder the topic falls back to (live, 16 Dec).
             brief += (f"\n\n(No single project here matches '{asked.group(1)}', so this topic "
-                      "is not bound to a project and runs in the default folder. Bind it with "
-                      "/project add <key> <owner/repo> here, or /project bind <key>, before "
-                      "any work on that code.)")
+                      "is not bound to a project and runs in the default folder. Create and "
+                      "bind it with /project new <key> <owner/repo> and /project bind <key>, "
+                      "before any work on that code.)")
         logger.info("general gate: opening a topic for %s's request in General", asker)
         return await self._open_topic(event, title, brief)
 
