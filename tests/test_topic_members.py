@@ -330,12 +330,72 @@ class TestTopicRoster(TopicMembersCase):
         self.assertNotIn("Codex", self.topic_members(thread_id=TOPIC_A))
         self.assertNotIn("Codex", self.topic_members(thread_id=TOPIC_B))
 
-    def test_project_assign_does_not_add_to_existing_topics(self):
+    def test_project_assign_adds_to_existing_topics_with_the_project_roster(self):
         self.make_project(("Claudebot", "coordinator"))
         self.bind()
-        self.project("/project assign app Codex developer")
-        self.assertNotIn("Codex", self.topic_members())
+        reply = self.project("/project assign app Codex developer")
+        self.assertIn("Codex", self.topic_members())
         self.assertEqual(self.members()["Codex"], {"roles": ["developer"]})
+        self.assertNotIn("/topic assign", reply)
+
+    def test_project_assign_reaches_topics_that_match_the_project_roster(self):
+        self.make_project(("Claudebot", "coordinator"))
+        self.bind(thread_id=TOPIC_A)
+        self.bind(thread_id=TOPIC_B)
+        reply = self.project("/project assign app Codex developer")
+        self.assertIn("Assigned Codex", reply)
+        self.assertNotIn("/topic assign", reply)
+        for topic in (TOPIC_A, TOPIC_B):
+            self.assertEqual(self.topic_members(thread_id=topic),
+                             {"Claudebot": {"roles": ["coordinator"]},
+                              "Codex": {"roles": ["developer"]}})
+        self.assertEqual(self.channel._nonmember_topic(GROUP, TOPIC_A), "")
+        original = self.channel.config.identity.alias
+        try:
+            self.channel.config.identity.alias = "Codex"
+            self.assertEqual(self.channel._nonmember_topic(GROUP, TOPIC_A), "")
+        finally:
+            self.channel.config.identity.alias = original
+
+    def test_project_assign_keeps_a_custom_topic_roster_and_names_the_command(self):
+        self.make_project(("Claudebot", "coordinator"), ("Hermes", "developer"))
+        self.bind(thread_id=TOPIC_A)
+        self.bind(thread_id=TOPIC_B)
+        run(self.channel.handle_event(self.ev("/role@HermesBot reviewer", thread_id=TOPIC_A)))
+        self.assertEqual(self.topic_members(thread_id=TOPIC_A)["Hermes"],
+                         {"roles": ["reviewer"]})
+        reply = self.project("/project assign app Codex developer")
+        self.assertIn("Assigned Codex", reply)
+        # B still matched the project's roster, so it got the new member.
+        self.assertEqual(self.topic_members(thread_id=TOPIC_B),
+                         {"Claudebot": {"roles": ["coordinator"]},
+                          "Hermes": {"roles": ["developer"]},
+                          "Codex": {"roles": ["developer"]}})
+        # A had its own roster (Hermes's role differs): kept, and the reply says how.
+        self.assertNotIn("Codex", self.topic_members(thread_id=TOPIC_A))
+        self.assertEqual(self.topic_members(thread_id=TOPIC_A),
+                         {"Claudebot": {"roles": ["coordinator"]},
+                          "Hermes": {"roles": ["reviewer"]}})
+        self.assertIn(f"topic {TOPIC_A}", reply.lower())
+        self.assertIn("/topic assign Codex developer", reply)
+
+    def test_nonmember_notice_gives_topic_assign_for_a_topic_with_its_own_roster(self):
+        self.make_project(("Claudebot", "coordinator"))
+        self.bind(thread_id=TOPIC_A)
+        original_alias = self.channel.config.identity.alias
+        original_name = self.channel.config.identity.name
+        try:
+            self.channel.config.identity.alias = "Codex"
+            self.channel.config.identity.name = "CodexBot"
+            notice = self.ev("@CodexBot what is left?", thread_id=TOPIC_A)
+            run(self.channel._nonmember_notice(notice, "app"))
+            line = self.channel._test_sender.last
+        finally:
+            self.channel.config.identity.alias = original_alias
+            self.channel.config.identity.name = original_name
+        self.assertIn("not assigned to project app", line)
+        self.assertIn("/topic assign", line)
+        self.assertNotIn("/project assign", line)
 
     def test_agents_not_on_the_topic_list_ignore_that_topic(self):
         self.make_project(("Claudebot", "coordinator"), ("Codex", "developer"))

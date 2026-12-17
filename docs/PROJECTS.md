@@ -209,7 +209,9 @@ From any place the admin can use commands (or the dashboard's **New project**):
 
 `/project new <name>` without a URL creates a local-only project. A new project has no agents
 (`members: {}`) until one is assigned; assign exactly one `coordinator`, and `coordinator` +
-`developer` on one bot is refused. An existing name or repo is refused; when `github.login` is
+`developer` on one bot is refused. `/project assign` also updates bound topics whose own roster
+still matches the project's; a customized topic keeps its roster and the reply gives the
+`/topic assign <bot> <role>` command to run inside it. An existing name or repo is refused; when `github.login` is
 set, `/project new` also checks that the account can read the repo. `/project list` shows the
 projects; `/monitor@HermesBot <name> on|off` toggles GitHub monitoring; the dashboard selects a
 project's home topic and shows its members, state and monitoring.
