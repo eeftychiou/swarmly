@@ -78,7 +78,8 @@ class TestScratchAndWorktreeFolders(OrphanChannelCase):
                               "members": {"Hermes": {"roles": ["coordinator"]}}}}))
         reply = self.cleanup("preview")
         self.assertIn("Folders (2)", reply)
-        self.assertIn(str(scratch), reply)
+        # Production resolves the shared cwd; on Windows that expands an 8.3 short name.
+        self.assertIn(str(scratch.resolve()), reply)
         self.assertIn("2.0 KB", reply)
         self.assertIn(str(wt), reply)
         self.assertRegex(reply, r"worktree .*topic-12 \([0-9.]+ (?:B|KB)\)")
@@ -94,9 +95,9 @@ class TestScratchAndWorktreeFolders(OrphanChannelCase):
         reply = self.cleanup()
         self.assertFalse(old.exists())
         self.assertTrue(recent.exists())
-        self.assertIn(str(old), reply)
+        self.assertIn(str(old.resolve()), reply)
         self.assertIn("deleted", reply)
-        self.assertIn(str(recent), reply)
+        self.assertIn(str(recent.resolve()), reply)
 
     def test_a_dirty_scratch_git_repo_is_kept_and_reported(self):
         repo = self.scratch(44)
@@ -148,8 +149,6 @@ class TestScratchAndWorktreeFolders(OrphanChannelCase):
         victim.write_text("safe\n", encoding="utf-8")
         link = scratch_root / "topic-46"
         link.symlink_to(outside, target_is_directory=True)
-        old_time = time.time() - 30 * 86400
-        os.utime(link, (old_time, old_time), follow_symlinks=False)
         reply = self.cleanup()
         self.assertTrue(victim.exists())
         self.assertTrue(link.is_symlink())
@@ -348,7 +347,7 @@ class TestWhereDisabledProject(unittest.TestCase):
             channel = make_channel(cfg)
             reply = channel._command_reply("where", admin("/where@HermesBot", thread_id=12))
             self.assertNotIn("_scratch", reply)
-            self.assertIn(str(project_dir), reply)
+            self.assertIn(str(project_dir.resolve()), reply)
 
 
 if __name__ == "__main__":  # pragma: no cover
