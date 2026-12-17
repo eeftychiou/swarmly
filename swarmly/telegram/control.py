@@ -347,6 +347,9 @@ class Coverage:
 MENU_COVERAGE: Tuple[Coverage, ...] = (
     # The read commands: a panel of the page is their answer (slice 3, #344). /ping is the
     # pulse age on every bot card, which is what "is it there" asks.
+    Coverage("help", why=(
+        "answered in chat from the packaged user guide; the dashboard has no separate "
+        "help form")),
     Coverage("status", view="swarm"),
     Coverage("usage", view="usage"),
     Coverage("swarm", view="swarm"),

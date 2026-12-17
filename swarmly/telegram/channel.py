@@ -90,6 +90,7 @@ from swarmly.telegram import control_press as press_mod
 from swarmly.telegram import snapshot as snapshot_mod
 
 from swarmly.telegram import prices as prices_mod
+from swarmly.telegram import guide as guide_mod
 from swarmly.telegram import project_brief
 from swarmly.telegram import role_rules
 from swarmly.telegram import usage as usage_mod
@@ -2041,16 +2042,16 @@ class AgentChannel:
         # bare "/owed close" from the admin was dropped everywhere (live, 27 Oct). It runs
         # before the reply check, so a reply to the named bot carrying "/owed close @X" gives
         # that bot no turn either (#391): the command has one reader, the coordinator.
-        if (command is not None and not command[1] and command[0] in ("owed", "cleanup")
-                and not event.author_is_bot):
+        if (command is not None and not command[1]
+                and command[0] in ("owed", "cleanup", "help") and not event.author_is_bot):
             # In /owed an @name is an argument -- "/owed close @Codex" names the debtor -- so
             # it must not send the command to that bot (live, 27 Oct: the coordinator dropped
             # it as "addressed to another peer", and the named bot took it as a model turn).
-            if command[0] == "owed" or not self._peer_handles_named(text):
+            if command[0] in ("owed", "help") or not self._peer_handles_named(text):
                 if self._answers_for_swarm():
                     return True, "a bare swarm command; this bot coordinates"
-                if command[0] == "owed":
-                    return False, "a bare /owed: the coordinator answers it"
+                if command[0] in ("owed", "help"):
+                    return False, f"a bare /{command[0]}: the coordinator answers it"
 
         if event.replies_to_bot:
             # §6.4: a reply cannot carry a non-member into the project's turn either; the
@@ -2855,7 +2856,7 @@ class AgentChannel:
         command, target = parsed
         if command == "effort":
             command = "reasoning"
-        if command not in (*DIAG_COMMANDS, "model", "reasoning", "parallel",
+        if command not in (*DIAG_COMMANDS, "help", "model", "reasoning", "parallel",
                             *OWED_SETTING_KEYS, "scratch_days", "monitor_turns",
                             "monitor_turns_per_hour", "round", "wakes",
                             "owed", "usage", "memory", "drift", "storetest", "state", "topics"):
@@ -2870,8 +2871,10 @@ class AgentChannel:
                 return None
         elif not (self.mentions_me(event.text or "") or event.replies_to_bot
                   or self._direct_chat(event)
-                  or (command == "owed" and self._answers_for_swarm())):
+                  or (command in ("owed", "help") and self._answers_for_swarm())):
             return None                         # a bare /owed: the coordinator's table
+        if command == "help":
+            return guide_mod.help_reply(command_args(event.text or ""))
         if command == "model":
             return self._model_command(event)
         if command == "reasoning":
@@ -13829,6 +13832,7 @@ class AgentChannel:
                      "use only the tools this answer needs. Do not open topics or change "
                      "settings; to ask a project coordinator a question, start your reply "
                      "with POST_TO_TOPIC: <topic id>.]")
+        text = f"{text}\n\n{guide_mod.guide_line()}"
         incoming = IncomingMessage(
             # Keep every mention and paragraph, especially in multi-recipient messages.
             text=text, author_alias=author_alias, author_id=event.author_id,
@@ -18348,7 +18352,7 @@ class AgentChannel:
                 "Triage the backlog and assign work to the swarm as needed; do not open "
                 "a topic on your own.")
         incoming = IncomingMessage(
-            text=text, author_alias="GitHub",
+            text=f"{text}\n\n{guide_mod.guide_line()}", author_alias="GitHub",
             context_id=context_for(home, thread, home),
             project=project.key, project_repo=str(project.repo or ""))
         try:

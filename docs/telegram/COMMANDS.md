@@ -50,6 +50,7 @@ Any member may use these.
 
 | Command | What it shows |
 |---|---|
+| `/help@bot [words]` | Searches the user guide shipped in the package (`swarmly/telegram/guide/user-guide.md`): lists the entries whose title or keywords match, with each entry's command lines; a bare `/help` is answered once by the coordinator. The transport answers from the guide, no model turn. |
 | `/ping@bot` | That the bot answers (PONG). |
 | `/status@bot` | Three lines. The bot's state, running revision, model, effort and peers (up/held/frozen/DOWN), with the messages it held or dropped, plus the measured Telegram API line `api since <HH:00Z>: ...` (calls in the current UTC clock hour by method, topic and kind, 429s, conflicts). Then where it runs: the chat and topic ids, and the project, repository and working folder bound to this topic. Then transport facts for debugging: host, session, messages seen. |
 | `/where@bot`, `/diag@bot` | Other names for `/status`, with the same answer. Not in the `/` menu. |
