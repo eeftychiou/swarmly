@@ -945,6 +945,8 @@ function render(state) {
     // the admin types one after the URL.
     const add = controlsFor(state, "projects", "");
     if (add.childNodes.length) cards.append(add);
+    const newTopic = controlsFor(state, "topic", "");
+    if (newTopic.childNodes.length) cards.append(newTopic);
     projects.forEach((project) => cards.append(projectGroup(project, state)));
     if (unassigned.length) cards.append(unassignedGroup(unassigned));
   } else if (!(state.registry.topics || []).length) {

@@ -149,6 +149,10 @@ CONTROLS: Tuple[Control, ...] = (
     Control("swarm.remove", "Remove", confirm=True,
             note="takes the bot out of this roster"),
     Control("item.nudge", "Nudge", note="costs the owner a turn"),
+    # #820: opens a topic from the dashboard's Topics panel (a title with an optional project
+    # is typed there). It counts against the hourly cap and asks a second tap like a change.
+    Control("topic.new", "New topic", page_only=True, typed="title [project]",
+            note="opens a forum topic (bound to the named project, or an orphan)"),
     # #674: the approval card's own button. Its target is the card key, and the press records
     # the same governance entry `/approve` writes for the commit the card binds.
     Control("approval", "approve this commit", confirm=True, card_only=True,
@@ -353,11 +357,11 @@ MENU_COVERAGE: Tuple[Coverage, ...] = (
     Coverage("remove", actions=("swarm.remove",)),
     Coverage("sync", actions=("swarm.sync",)),
     # And the one that is deliberately *not* a control.
-    Coverage("topic", why=(
-        "/topic binds items to the topic it is typed in, and the page never publishes a "
-        "topic's thread id -- the one identifier a record may not carry -- so a press made "
-        "from it could not name the topic it would bind. It stays a command typed inside "
-        "that topic.")),
+    Coverage("topic", actions=("topic.new",), why=(
+        "/topic new opens a topic through the page's New topic button. /topic #N binds "
+        "items to the topic it is typed in, and the page never publishes a topic's thread "
+        "id -- the one identifier a record may not carry -- so that half stays a command "
+        "typed inside that topic.")),
     Coverage("approve", why=(
         "the card's Approve button is the request (#674): it names the PR and binds the "
         "exact commit, and its second tap writes the same entry `/approve` does. The card "

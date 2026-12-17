@@ -57,7 +57,7 @@ MENU_COMMANDS: Tuple[Tuple[str, str], ...] = (
     ("hold", "Admin: hold the swarm: answer, but start nothing"),
     ("release", "Admin: release a held swarm"),
     ("cli", "Admin: run a native CLI command, no tokens"),
-    ("topic", "Admin: these issues or PRs live in this topic"),
+    ("topic", "Admin: open a new topic, or pin these issues or PRs to this topic"),
     ("project", "Admin: list, new (with an optional URL), bind, enable/disable, assign "
                 "roles, order, or import projects"),
     ("approve", "Admin: approve or revoke a PR head touching protected files"),
