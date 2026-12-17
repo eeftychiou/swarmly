@@ -1297,6 +1297,35 @@ class DiagTests(unittest.TestCase):
         self.assertIn("session=" + ClaudeThreadAdapter.derived_session_id(
             "Hermes", "/w", "tg-7"), line)
 
+    def test_diag_names_the_topic_session_for_reasonix_and_dsh(self):
+        """#836: both adapters take the context id, so /diag reads their session instead
+        of catching an unhashable IncomingMessage and showing the configured conversation."""
+        from swarmly.telegram.adapters import build_adapter
+        for kind, session in (("reasonix", "session-reasonix"),
+                              ("dsh", "session-dsh")):
+            with self.subTest(kind=kind):
+                cfg = make_config(adapter={"type": kind, "cwd": "/w"},
+                                  sandbox={"backend": "off"})
+                adapter = build_adapter(cfg)
+                adapter._sessions["tg-7"] = session
+                channel = make_channel(cfg, adapter=adapter)
+                run(channel.handle_event(human("/diag@HermesBot", thread_id=7)))
+                line = channel._test_sender.sent[-1]["text"]
+                self.assertIn("context=tg-7", line)
+                self.assertIn("session=" + session, line)
+
+    def test_diag_falls_back_to_the_configured_conversation_without_a_topic_session(self):
+        from swarmly.telegram.adapters import build_adapter
+        cfg = make_config(adapter={"type": "reasonix", "cwd": "/w",
+                                   "conversation": "conv-1"},
+                          sandbox={"backend": "off"})
+        adapter = build_adapter(cfg)
+        channel = make_channel(cfg, adapter=adapter)
+        run(channel.handle_event(human("/diag@HermesBot", thread_id=7)))
+        line = channel._test_sender.sent[-1]["text"]
+        self.assertIn("session=conv-1", line)
+        self.assertNotIn("session=None", line)
+
 
 class Runner:
     """Holds each Claude call until released; records argv."""

@@ -407,8 +407,9 @@ class ClaudeThreadAdapter(ClaudeAdapter):
         return self.derived_session_id(self.alias, self.settings.cwd, context_id,
                                        self._generations.get(context_id, 0))
 
-    def session_for(self, message: IncomingMessage) -> str:
-        return self.topic_session(getattr(message, "context_id", None))
+    def session_for(self, context_id: Optional[str]) -> str:
+        """The session a discussion resumes; every adapter takes the context id (#836)."""
+        return self.topic_session(context_id)
 
     def forget_session(self, context_id: Optional[str]) -> bool:
         """A deleted topic's Claude session is dropped (issue #63).
@@ -528,7 +529,7 @@ class ClaudeThreadAdapter(ClaudeAdapter):
         lock = self._turns.setdefault(key, asyncio.Lock())
         rotate_now = False
         async with lock:
-            session = self.session_for(message)            # read under the lock (rotation)
+            session = self.session_for(getattr(message, "context_id", None))  # under the lock
             self._session.set(session)
             # A topic's session is usually new: create it first rather than fail a resume.
             # One that exists already (after a restart) refuses, and is then resumed.
