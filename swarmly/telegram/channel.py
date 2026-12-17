@@ -1433,39 +1433,50 @@ class AgentChannel:
             path.mkdir(parents=True, exist_ok=True)
         return path
 
+    def _local_project_cwd(self, key: str) -> Optional[Path]:
+        """The admin's explicit local ``projects.<key>.cwd`` override, if any."""
+        local = (getattr(self.config, "projects", None) or {}).get(key)
+        cwd = str(getattr(local, "cwd", "") or "").strip() if local is not None else ""
+        return Path(cwd).expanduser().resolve() if cwd else None
+
     def _project_checkout_path(self, project: Any) -> Optional[Path]:
         """This bot's checkout folder for *project*, deriving ``<cwd>/<key>`` when unset.
 
-        A project's worktree must never be made from the bare swarm root: a member with no
-        checkout yet clones it under its own root first (#837).
+        A project's worktree must never be made from the bare swarm root, nor from a path
+        outside it unless the admin's local ``projects.<key>.cwd`` names it: the key is
+        checked and the checkout contained before the cwd branch too (#837/#844).
         """
         if project is None:
             return None
-        cwd = str(getattr(project, "cwd", "") or "").strip()
-        if cwd:
-            return Path(cwd).expanduser().resolve()
         key = str(getattr(project, "key", "") or "").strip()
         if not key or not _PROJECT_KEY_RE.fullmatch(key):
             return None                               # #844: no dot keys as path segments
+        cwd = str(getattr(project, "cwd", "") or "").strip()
+        override = self._local_project_cwd(key)
+        if cwd and override is not None and Path(cwd).expanduser().resolve() == override:
+            return override                           # the admin's explicit local override
         root = str(getattr(getattr(self.config, "workspace", None), "root", "")
                    or getattr(self.config.adapter, "cwd", "") or "").strip()
         if not root:
             return None
         root_path = Path(root).expanduser().resolve()
-        derived_raw = created_project_cwd(self.config, key, project.repo or "")
-        if not derived_raw:
-            return None
-        derived = Path(derived_raw).expanduser().resolve()
-        if derived == root_path:
+        if cwd:
+            checkout = Path(cwd).expanduser().resolve()
+        else:
+            derived_raw = created_project_cwd(self.config, key, project.repo or "")
+            if not derived_raw:
+                return None
+            checkout = Path(derived_raw).expanduser().resolve()
+        if checkout == root_path:
             # created_project_cwd reuses adapter.cwd when that folder already is the project's
             # checkout; that reuse is safe only if the root really is the project's repo.
             repo = str(getattr(project, "repo", "") or "").strip().lower()
             if repo and checkout_repo(str(root_path)) == repo:
                 return root_path
             return None                               # never the bare root for anything else
-        if derived.parent != root_path:
+        if checkout.parent != root_path:
             return None                               # never outside the root
-        return derived
+        return checkout
 
     def _project_for_checkout(self, project: Any, base: Path) -> Any:
         """*project* with ``cwd`` set to its derived *base*, for the clone helper."""

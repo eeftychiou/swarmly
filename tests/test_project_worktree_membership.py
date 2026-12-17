@@ -136,6 +136,58 @@ class TestProjectWorktreeMembership(unittest.TestCase):
                     self.assertFalse((root / "_scratch").exists())
             self.assertTrue(_PROJECT_KEY_RE.fullmatch("app.v2"))
 
+    def test_effective_projects_drops_dot_and_invalid_store_project_keys(self):
+        from swarmly.state import keys as K
+        from tests.test_state_store import Clock as StoreClock, FakeGroup
+        from tests.test_swarm_projects import _make_store_channel
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as ws:
+            clock = StoreClock()
+            channel = _make_store_channel(
+                tmp_dir=Path(tmp), alias="Hermes", bot_name="HermesBot",
+                role="developer", group=FakeGroup(clock),
+                workspace={"root": ws}, fake_add_clone=False)
+            channel.is_coordinator = lambda **_kw: True
+            run(channel.state_link.store.start())
+            store = channel.state_link.store
+            record = {"repo": "org/app", "folder": "app", "topics": [12],
+                      "worktrees": True,
+                      "members": {"Hermes": {"roles": ["coordinator"]}}}
+            for key in ("..", ".", ".hidden", "app"):
+                run(store.write(K.project(key), record))
+            from swarmly.telegram.projects import merge_projects, read_store_projects
+            projects = channel.effective_projects()
+            self.assertIn("app", projects)
+            for bad in ("..", ".", ".hidden"):
+                self.assertNotIn(bad, projects)
+            self.assertEqual(set(read_store_projects(store)), {"app"})
+            merged = merge_projects(channel.config, {
+                "..": record, ".": record, ".hidden": record, "app": record})
+            self.assertEqual(set(merged), {"app"})
+
+    def test_project_checkout_path_rejects_a_cwd_outside_the_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "swarm"
+            root.mkdir()
+            outside = base / "outside"
+            outside.mkdir()
+            channel, calls = self._channel(
+                root, {"Hermes": {"roles": ["coordinator"]}})
+            for key, cwd in (("app", outside), ("..", root), (".", root),
+                             (".hidden", root)):
+                with self.subTest(key=key, cwd=cwd):
+                    project = ProjectSettings(
+                        key=key, repo="org/app", cwd=str(cwd), topics=[(None, 12)],
+                        worktrees=True,
+                        members={"Hermes": {"roles": ["coordinator"]}},
+                    )
+                    channel.router = ProjectRouter(
+                        [project], home_chat_id=GROUP, git=fake_git(calls))
+                    self.assertIsNone(channel._project_checkout_path(project))
+                    before = list(calls)
+                    run(channel.resolve_topic_folder(GROUP, 12))
+                    self.assertEqual(calls, before)
+
     def test_adapter_cwd_that_is_the_project_repo_is_reused_when_cwd_is_unset(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

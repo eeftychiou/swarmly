@@ -26,6 +26,14 @@ WORKTREES_DIRNAME = ".swarmly-worktrees"
 #: Where orphan topics keep their per-bot scratch folder: ``<cwd>/_scratch/topic-<id>``.
 SCRATCH_DIRNAME = "_scratch"
 _PLAIN_TOPIC_ID = re.compile(r"^[0-9]+$")
+#: A project key is the record's path segment: never starts with a dot (``.``/``..``/
+#: ``.hidden`` must never derive a checkout path, #844).
+PROJECT_KEY_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_.-]*$")
+
+
+def valid_project_key(key: Any) -> bool:
+    """Whether *key* is a safe project record/path segment (#844)."""
+    return isinstance(key, str) and bool(PROJECT_KEY_RE.fullmatch(key))
 
 
 def orphan_scratch_dir(base_cwd: Union[str, Path], thread_id: Any, *,
@@ -783,7 +791,9 @@ def read_store_projects(store: Any) -> Dict[str, Dict[str, Any]]:
     out: Dict[str, Dict[str, Any]] = {}
     for store_key in store.keys("project/"):
         pkey = K.project_of(store_key)
-        if not pkey:
+        if not pkey or not valid_project_key(pkey):
+            if pkey:
+                logger.warning("projects: ignoring record with invalid key %r", pkey)
             continue
         val = store.read(store_key)
         if isinstance(val, dict):
@@ -880,7 +890,8 @@ def merge_projects(
 
     if use_store:
         for pkey, rec in store_records.items():
-            if not isinstance(rec, Mapping):
+            if not isinstance(rec, Mapping) or not valid_project_key(pkey):
+                logger.warning("projects: ignoring record with invalid key %r", pkey)
                 continue
             local = config_projects.get(pkey)
             repo = str(rec.get("repo") or (local.repo if local else "") or "").strip()
@@ -949,7 +960,7 @@ def merge_projects(
             )
 
     for pkey, local in config_projects.items():
-        if pkey in merged:
+        if pkey in merged or not valid_project_key(pkey):
             continue
         cwd = local.cwd or (project_cwd_for(config, pkey, local.repo)
                             if project_assigns(local, alias) else "")
