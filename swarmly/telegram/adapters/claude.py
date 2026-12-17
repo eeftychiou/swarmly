@@ -50,7 +50,7 @@ import shutil
 import tempfile
 import uuid
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from swarmly.telegram.cli_defaults import reported_model
 from swarmly.telegram.adapters.base import (
