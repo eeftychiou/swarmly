@@ -2319,10 +2319,10 @@ class AgentConfig:
         _REPO_RE = re.compile(r"^[\w.-]+/[\w.-]+$")
         seen_topics: Dict[Tuple[Optional[int], int], str] = {}
         for pkey, proj in self.projects.items():
-            if not re.fullmatch(r"[A-Za-z0-9_.-]+", pkey):
+            if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", pkey):
                 # The key names state files and worktree branches.
                 problems.append(f"projects.{pkey!r}: use letters, digits, '.', '-' or '_' "
-                                "in a project key")
+                                "in a project key, not starting with '.'")
             if pkey.strip().lower() in ("_scratch", ".swarmly-worktrees"):
                 problems.append(f"projects.{pkey}: the name {pkey!r} is reserved for the "
                                 "per-topic folders under adapter.cwd")

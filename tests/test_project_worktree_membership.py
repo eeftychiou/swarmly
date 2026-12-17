@@ -110,6 +110,55 @@ class TestProjectWorktreeMembership(unittest.TestCase):
             self.assertFalse((root / "_scratch" / "topic-12").exists())
             self.assertFalse((root / ".swarmly-worktrees" / "topic-12").exists())
 
+    def test_dot_project_keys_never_derive_a_checkout_or_run_git(self):
+        from swarmly.telegram.channel import _PROJECT_KEY_RE
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "swarm"
+            root.mkdir()
+            for key in (".", "..", ".hidden"):
+                with self.subTest(key=key):
+                    self.assertFalse(_PROJECT_KEY_RE.fullmatch(key))
+                    channel, calls = self._channel(
+                        root, {"Hermes": {"roles": ["coordinator"]}})
+                    project = ProjectSettings(
+                        key=key, repo="org/app", cwd="", topics=[(None, 12)],
+                        worktrees=True, members={"Hermes": {"roles": ["coordinator"]}},
+                    )
+                    channel.router = ProjectRouter(
+                        [project], home_chat_id=GROUP, git=fake_git(calls))
+                    self.assertIsNone(channel._project_checkout_path(project))
+                    run(channel.resolve_topic_folder(GROUP, 12))
+                    self.assertEqual(calls, [])
+                    self.assertFalse((base / ".swarmly-worktrees").exists())
+                    self.assertFalse((root / ".swarmly-worktrees").exists())
+                    self.assertFalse((root / ".hidden").exists())
+                    self.assertFalse((root / "_scratch").exists())
+            self.assertTrue(_PROJECT_KEY_RE.fullmatch("app.v2"))
+
+    def test_a_derived_checkout_must_be_a_direct_child_of_the_root(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "swarm"
+            root.mkdir()
+            channel, _calls = self._channel(
+                root, {"Hermes": {"roles": ["coordinator"]}})
+            project = ProjectSettings(
+                key="app", repo="org/app", cwd="", topics=[(None, 12)],
+                worktrees=True, members={"Hermes": {"roles": ["coordinator"]}},
+            )
+            with mock.patch("swarmly.telegram.channel.created_project_cwd",
+                            return_value=str(base / "escape")):
+                self.assertIsNone(channel._project_checkout_path(project))
+            with mock.patch("swarmly.telegram.channel.created_project_cwd",
+                            return_value=str(root)):
+                self.assertIsNone(channel._project_checkout_path(project))
+            with mock.patch("swarmly.telegram.channel.created_project_cwd",
+                            return_value=str(root / "app")):
+                self.assertEqual(channel._project_checkout_path(project),
+                                 (root / "app").resolve())
+
     def test_a_member_with_a_derived_missing_checkout_clones_then_worktree(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

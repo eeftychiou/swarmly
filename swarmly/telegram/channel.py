@@ -746,8 +746,9 @@ class ProjectAction:
     alias: bool = False
 
 
-#: A project key: letters, digits, ``.``, ``-`` and ``_`` (it is the record's path segment).
-_PROJECT_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+#: A project key: letters, digits, ``.``, ``-`` and ``_``, never starting with a dot (it is
+#: the record's path segment; ``.``/``..``/``.hidden`` must never derive a checkout path).
+_PROJECT_KEY_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_.-]*$")
 #: A name created by ``/project new``: the key and the folder name, lower-case only (no
 #: path separators, dots or underscores). The design's reserved ``_scratch`` and
 #: ``.swarmly-worktrees`` folders are excluded by the same pattern.
@@ -1440,9 +1441,23 @@ class AgentChannel:
         if project is None:
             return None
         cwd = str(getattr(project, "cwd", "") or "").strip()
-        if not cwd:
-            cwd = created_project_cwd(self.config, project.key, project.repo)
-        return Path(cwd).expanduser().resolve() if cwd else None
+        if cwd:
+            return Path(cwd).expanduser().resolve()
+        key = str(getattr(project, "key", "") or "").strip()
+        if not key or not _PROJECT_KEY_RE.fullmatch(key):
+            return None                               # #844: no dot keys as path segments
+        root = str(getattr(getattr(self.config, "workspace", None), "root", "")
+                   or getattr(self.config.adapter, "cwd", "") or "").strip()
+        if not root:
+            return None
+        root_path = Path(root).expanduser().resolve()
+        derived_raw = created_project_cwd(self.config, key, project.repo or "")
+        if not derived_raw:
+            return None
+        derived = Path(derived_raw).expanduser().resolve()
+        if derived.parent != root_path:
+            return None                               # never the root itself or its parent
+        return derived
 
     def _project_for_checkout(self, project: Any, base: Path) -> Any:
         """*project* with ``cwd`` set to its derived *base*, for the clone helper."""
@@ -1512,12 +1527,11 @@ class AgentChannel:
         if not self._in_members(self._topic_members(project, chat_id, thread_id)):
             return None                                # #837: no folder for a non-member
         base = self._project_checkout_path(project)
-        if base is not None:
-            ensure_project_checkout(self._project_for_checkout(project, base),
-                                    create=True, git=self._sandbox_git(),
-                                    env=self._clone_env())
-        else:
-            base = self._shared_cwd()
+        if base is None:
+            return None                                # #844: invalid derived path refused
+        ensure_project_checkout(self._project_for_checkout(project, base),
+                                create=True, git=self._sandbox_git(),
+                                env=self._clone_env())
         name = self._worktree_name(int(chat_id), int(thread_id))
         key = (str(base), name)
         with self._topic_folders_lock:                 # one creation per topic, even raced
@@ -1546,6 +1560,8 @@ class AgentChannel:
         if not self._in_members(self._topic_members(project, chat_id, thread_id)):
             return                                     # #837: no setup for a non-member
         base = self._project_checkout_path(project)
+        if base is None:
+            return                                     # no valid project checkout to set up
         if self._parallel_turns <= 1:
             if base is not None and not base.exists():
                 await asyncio.to_thread(
@@ -1573,6 +1589,7 @@ class AgentChannel:
                     return base
                 return self.router.workdir_for(
                     self._project_for_checkout(project, base), thread_id, create=create)
+            return self._shared_cwd()
         if thread_id is not None:
             disabled = self.router.disabled_project_for(chat_id, thread_id)
             if disabled is not None:
