@@ -68,7 +68,8 @@ from swarmly.telegram.commands import (
 )
 from swarmly.telegram.config import (EFFORT_LEVELS, MAX_PARALLEL_TURNS, MAX_REPLY_PARTS,
                                      OWED_SETTING_KEYS, AgentConfig, MODEL_NAME, MODEL_TYPES,
-                                     OwedSettings, ProjectSettings, created_project_cwd,
+                                     OwedSettings, ProjectSettings, checkout_repo,
+                                     created_project_cwd,
                                      effort_problem, model_problem, owed_setting_problem,
                                      parallel_problem, scratch_days_problem)
 from swarmly.telegram import native as native_cli
@@ -1455,8 +1456,15 @@ class AgentChannel:
         if not derived_raw:
             return None
         derived = Path(derived_raw).expanduser().resolve()
+        if derived == root_path:
+            # created_project_cwd reuses adapter.cwd when that folder already is the project's
+            # checkout; that reuse is safe only if the root really is the project's repo.
+            repo = str(getattr(project, "repo", "") or "").strip().lower()
+            if repo and checkout_repo(str(root_path)) == repo:
+                return root_path
+            return None                               # never the bare root for anything else
         if derived.parent != root_path:
-            return None                               # never the root itself or its parent
+            return None                               # never outside the root
         return derived
 
     def _project_for_checkout(self, project: Any, base: Path) -> Any:

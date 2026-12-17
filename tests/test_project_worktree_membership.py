@@ -136,6 +136,29 @@ class TestProjectWorktreeMembership(unittest.TestCase):
                     self.assertFalse((root / "_scratch").exists())
             self.assertTrue(_PROJECT_KEY_RE.fullmatch("app.v2"))
 
+    def test_adapter_cwd_that_is_the_project_repo_is_reused_when_cwd_is_unset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "swarm"
+            (root / ".git").mkdir(parents=True)
+            (root / ".git" / "config").write_text(
+                '[remote "origin"]\n\turl = https://github.com/org/app.git\n',
+                encoding="utf-8")
+            channel, calls = self._channel(
+                root, {"Hermes": {"roles": ["coordinator"]}})
+            project = ProjectSettings(
+                key="app", repo="org/app", cwd="", topics=[(None, 12)],
+                worktrees=True, members={"Hermes": {"roles": ["coordinator"]}},
+            )
+            channel.router = ProjectRouter(
+                [project], home_chat_id=GROUP, git=fake_git(calls))
+            self.assertEqual(channel._project_checkout_path(project), root.resolve())
+            run(channel.resolve_topic_folder(GROUP, 12))
+            wt_call = next((path, args) for path, args in calls
+                           if args and args[0] == "worktree" and args[1] == "add")
+            self.assertEqual(wt_call[0].resolve(), root.resolve())
+            self.assertFalse((base / ".swarmly-worktrees").exists())
+
     def test_a_derived_checkout_must_be_a_direct_child_of_the_root(self):
         from unittest import mock
         with tempfile.TemporaryDirectory() as tmp:
