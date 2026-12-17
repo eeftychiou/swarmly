@@ -1,0 +1,271 @@
+# Swarmly projects and topics: full design
+
+Status: **approved by the admin for peer review** (17 Dec 2026). Tracking issue: #813.
+
+## Summary
+
+Topics are opened only by the admin, and a topic’s project decides its folder, repo, agents and roles. Today the swarm opens topics by itself from five places, and a topic belongs to a project only if one of those paths happens to bind it. That caused the 16 Dec presshub mix-up.
+
+This design merges the admin's earlier draft with every open and recent GitHub issue and PR on projects and topics (listed under Sources). It covers the model, commands, dashboard, GitHub monitoring, cross-topic messages, a clean-slate start and an eight-slice rollout.
+
+Scope: `swarmly/telegram` (topic opening, `/project`, `/topic`, routing, working folders), the dashboard Projects and Topics panels, and `swarmly/github/watch.py`. It builds on `docs/design/dashboard-v2.md` §5 and §6 and replaces the parts that conflict.
+
+Code checked on `main` at `b617764` (17 Dec 2026, with #811 and #812 merged).
+
+## Why: the 16 Dec presshub mix-up
+
+In General the admin wrote “@reasonix_dd_bot Start a new topic to work on project presshub”. Three things then went wrong:
+
+1. Topic 135257 opened with no project bound (`_bind_new_topic_to_project` returns early for General). It ran in Reasonix’s default folder, a swarmly checkout on an old branch.
+2. With no presshub code there, the talk turned to a swarmly bug (#744), and a bot opened topic 135359 with `NEW_TOPIC` to fix it.
+3. That topic’s brief carried the first topic’s plan (`_plan_copy`, #498), so every bot read swarmly work as presshub work.
+
+PR #811 (merged) patches the binding and plan-copy bugs. PR #812 (merged) stops a project record from holding one host’s absolute path. The root cause is the model itself: topics are opened by the swarm as a side effect, and nothing makes a topic’s project explicit.
+
+## Principles (admin, 16 and 17 Dec)
+
+1. **No automatic topic opening.** Only the admin opens topics.
+2. **A project is created by one command:** `/project new <name> [github url]`. It makes `<cwd>/<name>` and clones the repo there.
+3. **A topic is an orphan or belongs to exactly one project.** An orphan topic is for chat and small fixes, works in its own scratch folder, and every agent in the swarm can work in the topic. A project topic inherits the project’s folder, repo, agents and roles, and works in its own git worktree with the dev environment set up.
+4. **A new project has no agents.** The admin adds agents and gives each its roles.
+5. **Projects live in the store, not in `config.yaml`.** A bot’s config holds only its own `cwd`; project folders are `<cwd>/<name>`.
+6. **Fix the setting, not the code.** No code fallbacks around a wrong setting (parent folders, per-bot suffixes, work-tree guards). `check` warns or refuses instead.
+
+## Issues and PRs this design consolidates
+
+| Item | State | What it contributes | Where it lands here |
+| --- | --- | --- | --- |
+| #811 | merged 17 Dec | Binds a General-opened topic to the named project; no plan copy across projects | Stopgap until slice 1; its project-picking logic is reused for suggestion cards |
+| #812 | merged 17 Dec | Record stores `folder: <name>`; each bot resolves `<its cwd>/<name>` | Delivers most of slices 3 and 5 (fixes P1, P2) |
+| #744 | closed | Project folder and per-topic worktrees created automatically | Kept; folder moves under each bot’s own `cwd` |
+| #805, #807 | merged | `/project add` clones; new topics auto-bound with a worktree | #805’s shared folder replaced by #812; #807’s auto-bind replaced by explicit binding |
+| #804, #806 | merged | Dev environment set up per worktree before the first turn | Unchanged for project topics; not run for orphan scratch folders |
+| #611 (#605 to #610) | closed | Phase 4: record v2, pause/resume/archive, assign/roles, add from URL, per-bot checkout, desk actions | Foundation; members semantics change (P3) |
+| #593, #596 | open, closed | Dashboard grouped by project; reversible archive; stale topics collapsed | Topics panel groups by project, orphans in their own group |
+| #531 | open | Per-project GitHub monitoring; coordinator triages new issues | Becomes a project setting in the store; wakes land in the project’s home topic |
+| #663 | open | Cross-topic messages between coordinators | Allowed only within one project, or from an orphan to any topic |
+| #498 | closed | Coordinator posts into existing topics; plan follows | Posting kept; plan copy only within one project |
+| #670, #708, #709 | closed | Project brief skips closed and archived topics and links | Brief lists only that project’s topics |
+
+## Problems in today’s code that this design also fixes
+
+- **P1. A project stores one host’s absolute path.** `/project add` on Windows saved `C:\Users\<user>\swarm\presshub`, which does not exist for Reasonix on CT100. Fixed by #812.
+- **P2. One project folder shared by several bots.** #805 put the folder above every bot’s `cwd`, so bots on one host shared a checkout and its `topic-<id>` worktrees. Fixed by #812.
+- **P3. “No members” means “every bot”.** A new project with `members: {}` is open to all bots (`routing.py` `Facts.members`), which contradicts principle 4. Open.
+- **P4. `/project assign` races itself (live, 16 Dec).** Four assigns arriving within a second ran concurrently, and three were refused with “the project would have no coordinator”. Role checks must run inside the record’s CAS, with a per-project lock like `_project_add_lock`. Open.
+
+## The model
+
+### Places in the swarm group
+
+| Place | Used for | Model turns |
+| --- | --- | --- |
+| General | Commands, transport notices, setup chat | None for work. A work request gets a transport reply with buttons. The one exception is a read-only status turn for the swarm coordinator. |
+| Swarm pulse | Heartbeats and the state store | None (unchanged) |
+| Orphan topic | Chat, a quick question, a small one-off fix | Any agent |
+| Project topic | Work on one project | Only the topic’s agents |
+
+A topic’s kind is derived from the project records. A topic listed in a project’s `topics` is that project’s topic; every other forum topic is an orphan. There is no separate topic-kind field to keep in step.
+
+### Projects
+
+**Create.** `/project new <name> [github-url | owner/repo]`, admin only, from any place.
+
+- `name` is the key and the folder name: lower-case `[a-z0-9-]`, unique, not `_scratch` or `.swarmly-worktrees`.
+- The repo must be readable by the swarm’s GitHub account (existing check from #606).
+- The record stores `folder: "<name>"`, never an absolute path. A record from #805 with `cwd: <absolute path>` keeps only its last part (#812).
+- Each member bot clones the repo into its own `<cwd>/<name>` on first use (`ensure_project_checkout`), as a plain separate clone. A bot that is not a member never clones.
+- `members: {}`. The reply says so: “Project presshub created. It has no agents yet: add them with `/project assign presshub <bot> <role>`.”
+- `/project add` stays as an alias for one release.
+
+**Without a repo.** `/project new <name>` with no URL makes a local-only project. Its first member runs `git init` in `<cwd>/<name>` and holds the only copy, so it suits one agent’s early work. A second member that is assigned before publish gets a transport refusal ("presshub has no repo yet; publish it first") and never runs its own `git init`. `/project publish <name> [owner/repo]` creates a private repo with the swarm’s account (or links one), the holder pushes, and the other members clone on their next turn.
+
+**The working root.** Each bot’s own `adapter.cwd`, a plain folder that is not itself a checkout. `check` refuses two bots on one host with the same `cwd`, and warns when a `cwd` is a repo checkout. It finds the other bots the way `join.py` does, by reading every `~/.swarmly/*/config.yaml` on the host. `workspace.root` is removed: `cwd` is the only root (see open questions). `/where` shows the root. On one bot:
+
+**Sandbox on by default (admin, 17 Dec).** `sandbox.backend` defaults to `docker`, and `security.honeytokens` defaults to on. The container mounts `cwd` and nothing else from the host except its own home, so every project clone, topic worktree and `_scratch` folder runs inside it. A bot runs unsandboxed only when its config says `sandbox.backend: off`. If Docker is missing, `check` refuses to start the bot and names that setting. Adapter types that cannot run in the container (`UNSANDBOXABLE_TYPES` in `sandbox.py`: `codex_thread`, `antigravity_thread`) default to `off`, and `check` says so instead of failing. The plain `codex`, `antigravity`, `claude_thread` and `dsh` adapters run in the container (all four bots on the Windows host do today). Today both settings default to off.
+
+```
+C:\Users\<user>\swarm\claude\        this bot's cwd
+  presshub\                         its clone of eeftychiou/presshub
+    .swarmly-worktrees\topic-135400\ worktree for project topic 135400
+  swarmly\
+    .swarmly-worktrees\...
+  _scratch\topic-135500\            orphan topic's scratch folder
+```
+
+**Agents.** `/project assign <name> <bot> <role>[,<role>...]`, `/project unassign`, `/project order` keep the dashboard-v2 §6.1 rules: exactly one coordinator, and coordinator plus developer on one bot is refused. What changes:
+
+- An empty member list means nobody (fixes P3). In a project topic with no members, a person’s message gets one transport line, at most once per topic per hour: “presshub has no agents. Add one with `/project assign presshub <bot> <role>`.”
+- Assign, unassign and order for one project run one at a time under a per-project lock, and the role checks run inside the CAS against the latest record (fixes P4).
+
+**Settings a project carries**, which its topics inherit: `repo`, `folder`, `members` and roles, `worktrees` (default true), `setup` (devenv), `reply_chars`, `state` (active, paused, archived), `monitoring` (off or on, from #531), `home_topic` (optional, below), and the project coordinator lease (dashboard-v2 §6.3).
+
+### Topics
+
+**Opening.** Only on purpose:
+
+- The admin opens a topic in Telegram’s UI. It starts as an orphan.
+- `/topic new <title> [project]`, admin only, from anywhere. With a project, the topic is created and bound, and its first message names the project, folder and agents.
+- `/project bind <name>` inside an orphan topic makes it a project topic; `/project unbind <name>` makes it an orphan again. Rebinding never copies files; the old folder waits for cleanup.
+
+**Orphan topic.**
+
+- Folder: `<cwd>/_scratch/topic-<id>`, created empty on the first turn, one per bot. No dev environment is set up.
+- Agents: every agent in the swarm can work in the topic, with its own default role, model and effort. The swarm lease holder coordinates.
+- GitHub: no repo bound. A turn may clone any repo into its scratch folder, push a branch and open a PR. Anything bigger is a reason to bind the topic to a project.
+- No project brief.
+
+**Project topic.**
+
+- Folder: `<cwd>/<name>/.swarmly-worktrees/topic-<id>`, a detached worktree of `origin/HEAD` in this bot’s own clone. Worktrees are on by default for every project, so no two topics and no two bot instances ever work in the same tree. Turning them off (`worktrees: false`) is an explicit admin choice for a repo that cannot use worktrees; the bot then works in `<cwd>/<name>` one turn at a time.
+- Dev environment: set up in the worktree before the first turn (#804, #806).
+- Agents and roles: copied from the project when the topic is created or bound, into the topic’s own record. From then on the topic’s list counts. `/role@bot <role>` inside the topic changes only that topic.
+- Adding agents later: `/project assign` does not add the agent to existing topics. `/topic assign <bot> <role>` adds it to this topic, and to the project if it is not yet a member, but to no other topic. `/topic unassign <bot>` removes it from this topic only. `/project unassign` removes the bot from the project and from every topic of that project in one write. Every add, through either command, goes through the project role rules (one coordinator, no coordinator plus developer) inside the record's CAS. Agents not on the list ignore the topic (dashboard-v2 §6.4).
+- Coordinator: the project lease holder. The turn prompt is framed with the project and its brief, as today.
+
+**Home topic.** A project may name one of its topics as `home_topic` (`/project home <name>` inside the topic). It receives the project’s GitHub monitoring wakes and is the default target for reports about the project. It is optional; nothing opens one automatically.
+
+## Behaviour
+
+### What replaces automatic topic opening
+
+| Today | Instead |
+| --- | --- |
+| A person’s request in General opens a topic (`_general_request`, `_topic_for_general`) | Transport reply in General, no model turn: “General is for setup. Open a topic: `/topic new <title> [project]`”, with one button per active project and one for an orphan topic. A tap opens the topic and posts the request as its first message. |
+| A long reply or hand-off in General moves to a new topic (`limits.work_in_topics`) | Cannot happen: there are no work turns in General. |
+| A model reply starting `NEW_TOPIC: <title>` opens a topic (`topic_open.py`) | The transport turns it into a suggestion card for the admin in the same topic: “Claudebot suggests a topic «#812 review» in presshub. \[Open\] \[Dismiss\]”. Nothing opens until the admin taps Open. The card's title, project and brief are kept in the state store under the card id, because Telegram callback data holds only 64 bytes, so a card still works after a restart. |
+| The coordinator role opens one topic per tracking issue (`roles/coordinator.md`) | The coordinator works in the topic it was given and asks for a new one with `NEW_TOPIC`, which becomes a card. |
+| A brief naming a linked item goes to that item’s topic (`_topic_for_brief`) | Kept: posting into an existing topic is not opening one. It must stay within one project. |
+| A new topic’s brief carries the source plan (`_plan_copy`, #498) | Kept only for a card opened in the same project (#811’s rule). Otherwise the brief starts with a one-line pointer back. |
+
+**No bot opens a topic, the coordinator included (admin, 16 Dec).** Every past mix-up came from a bot deciding a new topic’s scope. On the card, the transport fills in the project (the source topic’s, picked by #811’s `_new_topic_project` logic), the agents (copied from the project) and the brief. The admin’s tap is the only decision. `REPORT_BACK` is unchanged.
+
+### Cross-topic messages (#663)
+
+`POST_TO_TOPIC: <thread id>` already lets a turn post into a known topic (#498). A future `TOPIC_MSG` (option B with C’s bounds in #663) follows the same scope rule:
+
+- A project topic may post only to topics of the same project, and to General as a transport notice.
+- An orphan topic may post to any topic, because it has no project to leak.
+- A post across projects is refused with a transport line naming both projects.
+- The swarm coordinator is the one exception: it may ask a question in any project topic (see below).
+
+The rest of #663 (loop guard, one message per turn per target, durable pointer) stays in that issue and is not part of this design’s slices.
+
+### Swarm coordinator and swarm status (proposal, admin 17 Dec)
+
+The swarm coordinator is the swarm lease holder (dashboard-v2 §6.3). It already coordinates orphan topics. It also owns the swarm-wide view: every project, topic, open issue and PR, and what is blocked.
+
+- **Status comes from the record, not from chat.** The overview is built from the store and GitHub: project records, the topic registry, owed rows, linked issues and PRs, last activity and the project briefs. Project coordinators keep that record current as part of their normal work. The swarm coordinator does not poll them with messages, which costs turns, can loop, and gives answers that go stale.
+- **`/status` in General** (admin) gets a transport-built overview with no model turn: one block per project (state, agents, open topics, open issues and PRs, blocked or stalled items), then orphan topics.
+- **“@coordinator status” in General** is the one model turn allowed there. The swarm coordinator reads the same data and answers with a summary and what needs the admin. It runs read-only and opens nothing.
+- **Asking a project coordinator.** When the record is not enough, the swarm coordinator may post one question into a project’s topic (cross-topic rule above, with #663’s loop guard). The answer comes back by `REPORT_BACK`.
+- **Unowned GitHub events.** If the admin prefers no home topics, the swarm coordinator receives them instead, and suggests a topic on a card or posts into an existing one.
+
+### GitHub monitoring (#531)
+
+- `monitoring` is a field on the project record in the store, not a `config.yaml` entry. Default on for new and existing projects; the rules below keep that from flooding the swarm.
+- When off, `GitHubWatcher.poll_once` skips the repo entirely: CI wake, rulebook check, notification backstop and tracking-close wake. Per-PR CI watches an agent registered itself stay.
+- When on, a new issue wakes the project coordinator once, in the project’s `home_topic`. With no home topic, the transport posts one card in General per poll, listing every new item: “2 new issues in presshub: #N, #M. \[Open topic\] \[Dismiss\]”. No topic opens by itself.
+- `/monitor@bot <project> on|off` and a dashboard switch write the same `CONTROL` line. Turning it on asks for confirmation.
+
+**No flood, by construction.** Whenever monitoring is switched on, the same three rules apply:
+
+1. **Baseline.** The first poll after switching on records every open issue, open PR and finished CI run as seen, and wakes nobody. Only events after that moment count.
+2. **Backlog is the admin’s call.** If the baseline holds open items, the transport posts one card: “presshub has 42 open issues and 3 open PRs. \[Triage backlog\] \[Ignore\]”. Triage backlog wakes the coordinator once, with the whole list, for one triage turn.
+3. **One turn per poll, with a cap.** New events in one poll are batched into a single wake listing all of them, not one turn per event. Each project also has an hourly cap on monitoring turns (`limits.monitor_turns_per_hour`, default 4). Events over the cap wait for the next allowed turn as one digest, and are never dropped.
+
+4. **No members, no polling.** A project with `members: {}` is not polled, since it has no coordinator to wake. The baseline is taken when its first member is assigned.
+
+With these rules a new project can default to monitoring on.
+
+### Project brief (#670, #708, #709)
+
+The brief lists only the project’s own topics and links, skipping closed and archived topics and closed tracking issues (already fixed). Orphan topics get no brief.
+
+### Dashboard (#593, #596, AGENTS.md §6)
+
+- **Projects panel:** “New project” (name, optional repo), a member and role editor, state (active, paused, archived), monitoring switch, home topic.
+- **Topics panel:** grouped by project, as #596 built. The “Other / unassigned” group is renamed **Orphan topics**. Each topic card shows its kind, project and agents, marking roles that differ from the project.
+- **Archive** stays reversible, as agreed on #593: a topic’s `archived` flag is separate from `open`/`closed`, and nothing is ever hard-deleted.
+- Each command that changes a setting gets its dashboard twin in the same slice.
+
+### Cleanup
+
+- An orphan topic’s scratch folder is deleted when the topic is deleted, or after `limits.scratch_days` (default 14) with no turn. A scratch folder that is a git repo with uncommitted changes or unpushed commits is never removed; it is reported, like a dirty worktree.
+- A project topic’s worktree is removed with `git worktree remove` when the topic is deleted or unbound, or the project is archived. A worktree with uncommitted changes is never removed; it is reported to the admin.
+- `/cleanup` lists both, with sizes.
+
+### Commands
+
+| Command | Who | What |
+| --- | --- | --- |
+| `/project new <name> [url]` | admin | Create a project with no agents. No URL: local-only. |
+| `/project publish <name> [owner/repo]` | admin | Put a local-only project on GitHub. |
+| `/project assign`, `unassign`, `order` | admin | As today, serialised per project. |
+| `/project bind`, `unbind <name>` | admin | Inside a topic: make it a project topic, or an orphan. |
+| `/project home <name>` | admin | Inside a project topic: make it the home topic. |
+| `/project pause`, `resume`, `archive`, `remove` | admin | As today. |
+| `/project list` | anyone | Projects with repo, folder, members, topics, state, monitoring. |
+| `/topic new <title> [project]` | admin | Open a topic, optionally bound. Counts against the hourly cap. |
+| `/topic assign <bot> <role>[,...]` | admin | Add an agent to this project topic, and to the project if new. |
+| `/topic unassign <bot>` | admin | Remove an agent from this topic only. |
+| `/monitor@bot <project> on\|off` | admin | GitHub monitoring for a project. |
+| `/where` | anyone | Kind, project, repo, folder, worktree, agents, roles, coordinator. |
+
+### Settings retired or changed
+
+| Setting | Change |
+| --- | --- |
+| `limits.work_in_topics` | Removed: no work turns in General. |
+| `limits.general_turns` | Removed: General is always transport-only. |
+| `projects:` in `config.yaml` | Retired. `check` refuses to start a bot with a leftover section; nothing is imported. |
+| `NEW_TOPIC` | Kept as the way a model asks; it never opens a topic. |
+| `MAX_TOPICS_PER_HOUR` (5) | Applies to `/topic new` and card taps. |
+| `limits.scratch_days` | New, default 14, with `/scratch_days@bot` and a dashboard control. |
+
+## Clean slate, no migration (admin, 17 Dec)
+
+Existing projects are not migrated. After deploy the swarm starts with no projects, and the admin creates each one again with `/project new` and assigns its agents.
+
+- **Old project records** (`project/<key>` in the store) are removed before deploy with `/project remove`. No code reads old record formats, so #812’s handling of a legacy absolute `cwd` can be dropped.
+- **Old topics** start as orphans. The admin binds the ones still in use with `/project bind <name>`.
+- **`projects:` in `config.yaml`** is not imported. `check` refuses to start a bot that still has the section.
+- **Old folders** on disk (for example `C:\Users\<user>\swarm\presshub` from #805, and the old `pr3-*` checkouts) are left alone for the admin to delete.
+- **Bot `cwd`** is already a plain folder on every bot (done by hand on 17 Dec on the Windows PC and on CT100).
+
+## Rollout
+
+Eight slices, one PR each, merged in order, each with tests that fail without it (the PR template’s Evidence block). Slices 1 and 2 alone stop the incident class. Slices 1 and 4 touch routing and roles, so they need the admin’s `/approve` and a non-author security review (dashboard-v2 §6.1).
+
+| # | Slice | Main changes | Key tests | Existing work |
+| --- | --- | --- | --- | --- |
+| 1 | Stop automatic opening | General gives the transport reply and buttons; remove the `moved` path; `NEW_TOPIC` becomes a suggestion card with Open and Dismiss; coordinator role text | A request in General opens no topic and runs no turn; `NEW_TOPIC` opens nothing until the admin taps; a non-admin tap is refused | #811 (merged) is the stopgap; its project picker moves onto the card |
+| 2 | `/topic new` | Command, hourly cap, optional bind, first message with project, folder and agents; dashboard button | Topic created and bound; unknown project refused; cap enforced | New |
+| 3 | `/project new` and folder names | `folder` on the record; resolve per bot; `/project add` alias | Two bots on different roots resolve their own folder | #812 (merged); `/project new` name and alias remain |
+| 4 | Members mean members (P3, P4) | Empty members means no turns; per-project lock and checks inside the CAS; topic agent list copied on create and bind; `/topic assign`, `unassign`; per-topic roles | No member: no turn, one line per hour; four concurrent assigns all land | New |
+| 5 | Folders under each bot’s `cwd` | `<cwd>/<name>`; `check` refuses two bots with one `cwd` on a host and warns on a checkout `cwd` | Two bots, one host, one topic: two clones, two worktrees | #812 (merged, resolution); `check` rules new |
+| 6 | Orphan scratch folders | `<cwd>/_scratch/topic-<id>`; all agents; swarm coordinator; no brief | An orphan turn runs in its scratch folder, never in `cwd`; bind moves later turns to the worktree | New |
+| 7 | Monitoring and home topic | `monitoring` on the record; `home_topic`; watcher gate; General card when no home topic; `/monitor`; dashboard switch | Unmonitored repo gets no wake; a new issue wakes once in the home topic; baseline wakes nobody | #531 |
+| 8 | Cleanup and docs | Scratch and worktree removal, `limits.scratch_days`, `/cleanup`; `docs/PROJECTS.md`, `COMMANDS.md`, `telegram-channel.md`, dashboard-v2 §5.3; retired settings warn in `check` | Dirty worktree kept and reported; a leftover projects: section stops check | New |
+
+The dashboard grouping from #596 needs only the rename to “Orphan topics” and the kind and agents on each card, which ride with slices 2 and 4. Cross-topic messages (#663) stay a separate feature; slice 1 adds only the same-project rule to the existing `POST_TO_TOPIC`.
+
+## Decisions and open questions
+
+Items marked Decided were settled by the admin on 17 Dec. Items still marked Proposed are open for peer review.
+
+1. **#811: merge as a stopgap, or close it?** Decided (admin, 17 Dec): merge it as a stopgap until slice 1; merged on 17 Dec. Its project picker is reused by the suggestion card.
+2. **Existing projects.** Decided (admin, 17 Dec): no migration. The swarm starts from a clean slate and projects are created again.
+3. **`workspace.root`.** #812 keeps it as an optional second root that overrides `cwd`. It is not needed: the Docker sandbox (`sandbox.backend: docker`, off by default today, on by default under this design) already mounts `cwd`, so projects under it work there too. Decided (admin, 17 Dec): remove `workspace.root`, so `cwd` is the only root, and have `check` refuse a config that still sets it.
+4. **Home topic for monitoring (#531).** Decided (admin, 17 Dec): wakes go to the project’s `home_topic`, and with none, to a card in General. Topics still get wakes for items linked to them.
+5. **Default monitoring.** Proposed: on for all projects, made safe by the baseline, the backlog card and the hourly cap.
+6. **Orphan coordinator.** Proposed: the swarm lease holder coordinates orphan topics. Alternative: no coordinator, every agent answers on its own alias only.
+7. **Scratch lifetime.** Proposed: `limits.scratch_days` 14.
+8. **Where this goes on GitHub.** Decided: a PR adding `docs/design/projects-and-topics.md`, plus a tracking issue listing the eight slices that links #531, #593 and #663 and supersedes #744’s remaining scope.
+
+## Sources
+
+- The admin's draft design (16 and 17 Dec)
+- Issues: [#498](https://github.com/eeftychiou/swarmly/issues/498), [#531](https://github.com/eeftychiou/swarmly/issues/531), [#593](https://github.com/eeftychiou/swarmly/issues/593), [#596](https://github.com/eeftychiou/swarmly/issues/596), [#611](https://github.com/eeftychiou/swarmly/issues/611), [#663](https://github.com/eeftychiou/swarmly/issues/663), [#670](https://github.com/eeftychiou/swarmly/issues/670), [#708](https://github.com/eeftychiou/swarmly/issues/708), [#744](https://github.com/eeftychiou/swarmly/issues/744), [#806](https://github.com/eeftychiou/swarmly/issues/806)
+- PRs: [#804](https://github.com/eeftychiou/swarmly/pull/804), [#805](https://github.com/eeftychiou/swarmly/pull/805), [#807](https://github.com/eeftychiou/swarmly/pull/807), [#811](https://github.com/eeftychiou/swarmly/pull/811), [#812](https://github.com/eeftychiou/swarmly/pull/812)
+- Code: `swarmly/telegram/channel.py`, `topic_open.py`, `config.py`, `projects.py`, `routing.py` on `main` at `b617764`
