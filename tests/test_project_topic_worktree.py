@@ -171,5 +171,114 @@ class TestProjectTopicWorktree(unittest.TestCase):
             )
 
 
+    def test_general_request_naming_a_project_binds_the_new_topic(self):
+        # Live, 16 Dec: "@reasonix_dd_bot Start a new topic to work on project presshub" in
+        # General opened a topic bound to nothing, which ran in the swarmly checkout.
+        with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as ws:
+            press = str(Path(ws) / "presshub")
+            channel = self._channel(
+                Path(d1), ws, FakeGroup(StoreClock()),
+                projects={"presshub": {"repo": "eeftychiou/presshub", "cwd": press,
+                                       "topics": [60]},
+                          "swarmly": {"repo": "eeftychiou/swarmly",
+                                      "cwd": str(Path(ws) / "swarmly"), "topics": [70]}},
+            )
+
+            async def go():
+                await channel.state_link.store.start()
+                await channel._open_topic(
+                    event("@HermesBot Start a new topic to work on project presshub",
+                          author_id=ADMIN_ID, username="admin", is_bot=False,
+                          thread_id=None, message_id=2),
+                    "Start a new topic to work on project presshub",
+                    "Request from @admin in General:\n\nStart a new topic to work on "
+                    "project presshub",
+                )
+
+            run(go())
+            project = channel.router.project_for(GROUP, 41)
+            self.assertIsNotNone(project, "the new topic was left unbound")
+            self.assertEqual(project.key, "presshub")
+            self.assertTrue((Path(press) / ".swarmly-worktrees" / "topic-41" / ".git").exists())
+
+    def test_general_request_naming_no_known_project_stays_unbound(self):
+        with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as ws:
+            channel = self._channel(
+                Path(d1), ws, FakeGroup(StoreClock()),
+                projects={"app": {"repo": "org/app", "cwd": str(Path(ws) / "app"),
+                                  "topics": [50]}},
+            )
+
+            async def go():
+                await channel.state_link.store.start()
+                await channel._open_topic(
+                    event("start work on project presshub", author_id=ADMIN_ID,
+                          username="admin", is_bot=False, thread_id=None, message_id=2),
+                    "start work on project presshub", "Request: start work on presshub",
+                )
+
+            run(go())
+            self.assertIsNone(channel.router.project_for(GROUP, 41))
+
+    def test_new_topic_for_another_repo_binds_there_without_the_source_plan(self):
+        # Live, 16 Dec: a swarmly fix (#744) opened from the presshub topic carried the
+        # presshub plan, and every bot in it read the swarmly work as presshub work.
+        with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as ws:
+            swarm = str(Path(ws) / "swarmly")
+            channel = self._channel(
+                Path(d1), ws, FakeGroup(StoreClock()),
+                projects={"presshub": {"repo": "eeftychiou/presshub",
+                                       "cwd": str(Path(ws) / "presshub"), "topics": [50]},
+                          "swarmly": {"repo": "eeftychiou/swarmly", "cwd": swarm,
+                                      "topics": [70]}},
+            )
+            channel._plan_copy = lambda _e: "The task: work on presshub settings epic #232"
+            sent = []
+            original_send = channel.send
+
+            async def send(text, **kw):
+                sent.append((kw.get("thread_id"), text))
+                return await original_send(text, **kw)
+            channel.send = send
+
+            async def go():
+                await channel.state_link.store.start()
+                await channel._open_topic(
+                    event("fix the binding first", author_id=ADMIN_ID, username="admin",
+                          is_bot=False, thread_id=50, message_id=2),
+                    "eeftychiou/swarmly#744 topic binding",
+                    "@CodexBot take eeftychiou/swarmly#744",
+                )
+
+            run(go())
+            project = channel.router.project_for(GROUP, 41)
+            self.assertEqual(project.key, "swarmly")
+            briefs = [t for tid, t in sent if tid == 41]
+            self.assertTrue(briefs)
+            self.assertFalse(any("settings epic" in t for t in briefs),
+                             "another project's plan was copied into the new topic")
+            self.assertTrue(any("eeftychiou/presshub" in t for t in briefs))
+
+    def test_new_topic_naming_another_project_by_word_stays_in_source_project(self):
+        with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as ws:
+            channel = self._channel(
+                Path(d1), ws, FakeGroup(StoreClock()),
+                projects={"presshub": {"repo": "eeftychiou/presshub",
+                                       "cwd": str(Path(ws) / "presshub"), "topics": [50]},
+                          "swarmly": {"repo": "eeftychiou/swarmly",
+                                      "cwd": str(Path(ws) / "swarmly"), "topics": [70]}},
+            )
+
+            async def go():
+                await channel.state_link.store.start()
+                await channel._open_topic(
+                    event("follow-up", author_id=ADMIN_ID, username="admin",
+                          is_bot=False, thread_id=50, message_id=2),
+                    "Follow-up", "@CodexBot the swarmly bot reported #12; take it",
+                )
+
+            run(go())
+            self.assertEqual(channel.router.project_for(GROUP, 41).key, "presshub")
+
 if __name__ == "__main__":       # pragma: no cover
     unittest.main()

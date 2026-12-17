@@ -200,6 +200,18 @@ def _next_actor_row(row: Any) -> bool:
     return str(getattr(row, "owes", "")).strip().startswith("a next step on ")
 
 
+def _project_key(project: Any) -> Optional[str]:
+    """A project's key, or None for no project (General, an unbound topic)."""
+    return getattr(project, "key", None) if project is not None else None
+
+
+def _project_label(project: Any) -> str:
+    """How a brief names a topic's project: its repository, its key, or "no project"."""
+    if project is None:
+        return "no project"
+    return getattr(project, "repo", "") or getattr(project, "key", "") or "no project"
+
+
 def _ref_state(state: Optional[str]) -> Optional[str]:
     """An issue or PR state from ``gh`` as /cleanup reads it: open, closed or merged."""
     word = (state or "").strip().lower()
@@ -17098,17 +17110,23 @@ class AgentChannel:
         return result is not None
 
     async def _bind_new_topic_to_project(
-        self, event: ChannelEvent, home: Any, thread_id: int
+        self, event: ChannelEvent, home: Any, thread_id: int,
+        project: Optional[Any] = None,
     ) -> Optional[str]:
-        """Bind a NEW_TOPIC to its source topic's project and create its worktree (#744).
+        """Bind a NEW_TOPIC to its project and create its worktree (#744).
 
-        The new topic lives in the home group; its worktree is created under the project's
-        folder when the project uses worktrees. Returns the project key bound, or ``None``
-        when the source topic has no enabled project or the state store is unavailable.
+        *project* is the one :meth:`_new_topic_project` chose; ``None`` falls back to the
+        source topic's project. The new topic lives in the home group; its worktree is
+        created under the project's folder when the project uses worktrees. Returns the
+        project key bound, or ``None`` when there is no enabled project or the state store
+        is unavailable.
         """
-        if event.thread_id is None or home is None:
+        if home is None:
             return None
-        project = self.router.project_for(event.chat_id, event.thread_id)
+        if project is None:
+            if event.thread_id is None:
+                return None
+            project = self.router.project_for(event.chat_id, event.thread_id)
         if project is None:
             return None
         pkey = project.key
@@ -17673,9 +17691,13 @@ class AgentChannel:
         self._topic_origins[(home, thread_id)] = (event.chat_id, event.thread_id)
         logger.info("opened topic %r (thread %s) for message %s", name, thread_id,
                     event.message_id)
-        # #744: a new topic opened from a project topic belongs to that project and gets
-        # its own worktree under the project folder, before the brief runs there.
-        await self._bind_new_topic_to_project(event, home, thread_id)
+        # #744: a new topic belongs to its project and gets its own worktree under the
+        # project folder, before the brief runs there. The project is the one the request
+        # names, else the source topic's (_new_topic_project).
+        source_project = (self.router.project_for(event.chat_id, event.thread_id)
+                          if event.thread_id is not None else None)
+        target_project = self._new_topic_project(event, title, brief, source_project)
+        await self._bind_new_topic_to_project(event, home, thread_id, target_project)
         if moved:
             # Mentions defused: quoting "@peer do X" must not hand the peer a second turn.
             quoted = defuse_mentions(" ".join((event.text or "").split())[:300])
@@ -17690,6 +17712,16 @@ class AgentChannel:
         # ``hands`` was read before the copy: the plan block would otherwise sit in front of a
         # peer's handle and turn a hand-off into the opener's own task (review B1).
         source_context = self._plan_copy(event)
+        if source_context and _project_key(source_project) != _project_key(target_project):
+            # The source discussion is about another project (live, 16 Dec: a swarmly fix
+            # opened from a presshub topic carried presshub's whole plan, and every bot in
+            # the new topic read it as presshub work). A pointer, not the plan.
+            logger.info("topic %s: not copying the plan of topic %s, another project's",
+                        thread_id, event.thread_id)
+            source_context = ""
+            brief = (f"Opened from {topic_link(event.chat_id, event.thread_id)}, which is "
+                     f"about {_project_label(source_project)}; this topic is about "
+                     f"{_project_label(target_project)}.\n\n{brief}")
         if source_context:
             brief = (f"Shared plan context from the coordinating topic:\n{source_context}"
                      f"\n\nAssignment for this topic:\n{brief}")
@@ -17710,6 +17742,25 @@ class AgentChannel:
             # A peer named further down (to confirm scope, say) still sees the brief.
             self._run_own_task(f"{SELF_TASK_NOTE}\n\n{brief}", home, thread_id, name)
         return sent
+
+    def _new_topic_project(self, event: ChannelEvent, title: str, brief: str,
+                           source: Optional[Any]) -> Optional[Any]:
+        """The project a topic opened now belongs to.
+
+        From General there is no source topic: the project the request names by key, short
+        repository name or ``owner/name`` decides ("start a new topic to work on project
+        presshub", live 16 Dec: the topic was left unbound and ran in the swarmly checkout).
+        From a topic, the source's project, unless the brief names another project's full
+        repository (``owner/name#12``): a fix to swarmly opened from a presshub topic is
+        swarmly work. A bare word never moves work out of its source project.
+        """
+        about = f"{title}\n{brief}\n{event.text or ''}"
+        if event.thread_id is None:
+            return self.router.project_named(about)
+        named = self.router.project_named(about, repo_only=True)
+        if named is not None and _project_key(named) != _project_key(source):
+            return named
+        return source
 
     def _topic_for_brief(self, about: str) -> Optional[Tuple[int, int]]:
         """Where a brief belongs when it names items a topic already has (#457, #472).
@@ -17830,6 +17881,14 @@ class AgentChannel:
         title = " ".join(words[:8])[:60] or "Request from General"
         asker = f"@{event.author_username}" if event.author_username else "the admin"
         brief = f"Request from {asker} in General:\n\n{text.strip()}"
+        asked = re.search(r"\bproject\s+[`\"']?([\w./-]+)", text, re.IGNORECASE)
+        if asked and self.router.project_named(text) is None:
+            # Named a project the swarm does not know (or several): say so in the topic, so
+            # nobody works on it in whatever folder the topic falls back to (live, 16 Dec).
+            brief += (f"\n\n(No single project here matches '{asked.group(1)}', so this topic "
+                      "is not bound to a project and runs in the default folder. Bind it with "
+                      "/project add <key> <owner/repo> here, or /project bind <key>, before "
+                      "any work on that code.)")
         logger.info("general gate: opening a topic for %s's request in General", asker)
         return await self._open_topic(event, title, brief)
 

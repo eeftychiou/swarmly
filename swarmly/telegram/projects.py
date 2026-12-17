@@ -659,6 +659,34 @@ class ProjectRouter:
                         return project
         return None
 
+    def project_named(self, text: str, *, repo_only: bool = False) -> Optional[ProjectSettings]:
+        """The one enabled project *text* names, or None when it names none or several.
+
+        A project is named by its full repository (``owner/name``, also in a ref such as
+        ``owner/name#12``) and, unless *repo_only*, by its key or the repository's short
+        name as a whole word ("work on project presshub"). Several projects named at once
+        decide nothing: the caller keeps its default rather than guess.
+        """
+        body = text or ""
+        found: List[ProjectSettings] = []
+        for project in self.enabled_projects():
+            names = []
+            repo = (project.repo or "").strip()
+            if repo:
+                names.append(repo)
+            if not repo_only:
+                names.append(project.key)
+                if "/" in repo:
+                    names.append(repo.split("/", 1)[1])
+            for name in names:
+                if not name:
+                    continue
+                pattern = r"(?<![\w./-])" + re.escape(name) + r"(?![\w/-]|\.\w)"
+                if re.search(pattern, body, re.IGNORECASE):
+                    found.append(project)
+                    break
+        return found[0] if len(found) == 1 else None
+
     def disabled_project_for(self, chat_id: int, thread_id: Optional[int]) -> Optional[ProjectSettings]:
         """Return the disabled ProjectSettings bound to (chat_id, thread_id), if any."""
         if self.project_for(chat_id, thread_id) is not None:

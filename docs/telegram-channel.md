@@ -952,7 +952,7 @@ topic, for example to research something in a separate context and report back. 
 with a first line `NEW_TOPIC: <title>` and the brief below it. The bot opens a topic named
 `<alias>: <title>` in the home group, posts the brief there, and links the topic where the
 work was asked for. When the source topic is bound to a project, the new topic is bound to that
-project too and gets its own worktree under the project folder. When a topic is already about an issue or PR the title or brief names,
+project too and gets its own worktree under the project folder, unless the brief names another project's full repository (`owner/name#12`): then the topic is bound to that project, and the source topic's plan is not copied in (only a link back to it). A topic opened for a request typed in General is bound to the one project the request names by key, repository or short repository name ("work on project presshub"); a request naming no known project says so in the new topic. When a topic is already about an issue or PR the title or brief names,
 no topic is opened: the brief is posted in that topic instead, with a "↪ continued in" link.
 A message that asks for a topic in plain words ("open a new topic to
 research X") reminds the agent of this format. A brief that opens by addressing a peer hands
