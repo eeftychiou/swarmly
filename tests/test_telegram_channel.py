@@ -28,6 +28,7 @@ from unittest.mock import patch
 from tests.aio import run  # noqa: F401  (other test modules import run from here)
 from tests.gitenv import git_env
 from swarmly.telegram.adapters import EchoAdapter, SubprocessAdapter, build_adapter
+from swarmly.telegram.guide import strip_guide_line
 from swarmly.telegram.adapters.antigravity import AntigravityAdapter, AntigravityThreadAdapter
 from swarmly.telegram.adapters.base import AdapterReply, IncomingMessage
 from swarmly.telegram.adapters.codex import CodexAdapter, CodexThreadAdapter
@@ -1077,11 +1078,25 @@ class TestAppendedHandleRouting(unittest.TestCase):
 # --------------------------------------------------------------------------------------
 # 4. Loop guard and pacing (Telegram requires both for bot-to-bot mode)
 # --------------------------------------------------------------------------------------
+class _DistinctReplies(EchoAdapter):
+    """Replies that differ every turn, so the drift duplicate check never absorbs a loop-guard
+    test's echo of the guide note in the brief."""
+
+    def __init__(self, alias="Hermes"):
+        super().__init__(alias)
+        self.count = 0
+
+    async def respond(self, message):
+        self.count += 1
+        return AdapterReply(text=f"[{self.alias}] reply {self.count}: "
+                                 f"{strip_guide_line(message.text).splitlines()[0]}")
+
+
 class TestLoopGuard(unittest.TestCase):
 
     def test_addressed_messages_are_never_cut_off(self):
         config = make_config(limits={"min_seconds_between_messages": 0})
-        channel = make_channel(config)
+        channel = make_channel(config, adapter=_DistinctReplies("Hermes"))
 
         for i in range(10):
             reply = run(channel.handle_event(event(f"@HermesBot turn {i}", message_id=i)))
@@ -1239,7 +1254,7 @@ class TestLoopGuard(unittest.TestCase):
         self.assertIsNotNone(reply, "Actionable peer bot request with question must be answered")
 
     def test_mixed_status_and_imperative_request_is_not_suppressed(self):
-        channel = make_channel()
+        channel = make_channel(adapter=_DistinctReplies("Hermes"))
         messages = (
             "@HermesBot: Acknowledged; please see issue #14.",
             "@HermesBot: Closing here; update the PR description.",
@@ -1269,7 +1284,7 @@ class TestLoopGuard(unittest.TestCase):
 
     def test_agent_turn_cooldown(self):
         config = make_config(limits={"min_seconds_between_agent_turns": 10.0, "min_seconds_between_messages": 0})
-        channel = make_channel(config)
+        channel = make_channel(config, adapter=_DistinctReplies("Hermes"))
         # Turn 1
         reply1 = run(channel.handle_event(event("@HermesBot hello 1", message_id=1)))
         self.assertIsNotNone(reply1)
@@ -1293,7 +1308,7 @@ class TestLoopGuard(unittest.TestCase):
         self.assertEqual(config.limits.min_seconds_between_agent_turns, 60.0)
         self.assertEqual(config.limits.max_messages_per_minute, 18)
 
-        channel = make_channel(config)
+        channel = make_channel(config, adapter=_DistinctReplies("Hermes"))
         # Turn 1
         reply1 = run(channel.handle_event(event("@HermesBot msg 1", message_id=1)))
         self.assertIsNotNone(reply1)
@@ -1949,7 +1964,8 @@ class _GatedAdapter(EchoAdapter):
         self.calls += 1
         self.entered.set()
         await self.release.wait()
-        return AdapterReply(text=f"[{self.alias}] received: {message.text}")
+        from swarmly.telegram.guide import strip_guide_line
+        return AdapterReply(text=f"[{self.alias}] received: {strip_guide_line(message.text)}")
 
 
 def gated_channel(config=None):

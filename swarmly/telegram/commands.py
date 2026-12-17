@@ -31,6 +31,7 @@ DIAG_COMMANDS = ("ping", "status", "diag", "where", "role")
 #: lists each command once per bot, so the rarer ones are left to docs/telegram/COMMANDS.md:
 #: /where and /diag (other names for /status), /storetest, /link, /unlink, /phase, /wakes.
 MENU_COMMANDS: Tuple[Tuple[str, str], ...] = (
+    ("help", "Search the user guide: how to use the swarm (projects, topics, roles, commands)"),
     ("status", "This bot's state, peers, and where it runs"),
     ("usage", "What this bot spent today; add 'all' for the swarm"),
     ("price", "Admin: show or edit the price book (rows, windows, sources)"),
@@ -91,6 +92,7 @@ _COMMAND_REPLY = re.compile(r"^(?:@\w+[\s:,]*)*(?:\[[^\]\n]{1,40}\]\s*)?"
                             r"|No approval was recorded for [A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+"
                             r"|No admin approvals recorded\."
                             r"|Admin approvals \(\d+\):"
+                            r"|Swarmly user guide: "
                             r"|Projects \(\d+\):"
                             r"|No projects configured\."
                             r"|No projects in config\.yaml to import\."
