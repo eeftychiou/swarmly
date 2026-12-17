@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime
+import asyncio
 import inspect
 import json
 import logging
@@ -657,8 +658,12 @@ class GitHubWatcher:
         finally:
             await adapter.close()
 
-    def _item_states(self, repo: str, issue: Any,
-                     refs: Optional[List[int]] = None) -> List[Tuple[int, Optional[str]]]:
+    async def _gh(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        """Run a synchronous GitHubClient call off the event loop (#833)."""
+        return await asyncio.to_thread(fn, *args, **kwargs)
+
+    async def _item_states(self, repo: str, issue: Any,
+                           refs: Optional[List[int]] = None) -> List[Tuple[int, Optional[str]]]:
         """``(number, why it blocks)`` for every item the issue's body lists (#65, #227).
 
         ``refs`` is the list to read; the default is the broad reading
@@ -676,7 +681,7 @@ class GitHubWatcher:
                                       int(getattr(issue, "number", 0) or 0))
         for number in refs:
             try:
-                answer = self.client.ref_kind_state(repo, number)
+                answer = await self._gh(self.client.ref_kind_state, repo, number)
                 if answer is None:
                     states.append((number, "unchecked"))
                     continue
@@ -688,12 +693,12 @@ class GitHubWatcher:
                 states.append((number, "unchecked"))
         return states
 
-    def _open_items(self, repo: str, issue: Any) -> List[str]:
+    async def _open_items(self, repo: str, issue: Any) -> List[str]:
         """The items of a tracking issue that still block its close (#65), as ``#12 open``."""
-        return [f"#{number} {why}" for number, why in self._item_states(repo, issue) if why]
+        return [f"#{number} {why}" for number, why in await self._item_states(repo, issue) if why]
 
-    def _close_finished_parent(self, repo: str, issue: Any,
-                               outcome: GitHubPollOutcome) -> bool:
+    async def _close_finished_parent(self, repo: str, issue: Any,
+                                     outcome: GitHubPollOutcome) -> bool:
         """Close a parent issue whose every listed slice has landed (#227 item 2).
 
         A parent states its slices as a checklist or as a "split into #a, #b" line, and it is
@@ -722,7 +727,7 @@ class GitHubWatcher:
             logger.debug("parent %s#%s states no slices (a mention is not a listing); left open",
                          repo, number)
             return False
-        states = self._item_states(repo, issue, refs)
+        states = await self._item_states(repo, issue, refs)
         if not states:
             return False                              # nothing to read: not a parent
         blockers = [(item, why) for item, why in states if why]
@@ -741,7 +746,7 @@ class GitHubWatcher:
         comment = "" if announced == landed and announced else (
             f"Every listed slice has landed ({landed}), so this parent closes itself. "
             f"— the transport")
-        if not self.client.close_issue(repo, number, comment):
+        if not await self._gh(self.client.close_issue, repo, number, comment):
             # The line goes out once per landing, not on every poll: a close that keeps
             # failing for the same reason is retried without re-posting its comment (#227
             # review). A landing that changed earns its own line (#238).
@@ -772,7 +777,7 @@ class GitHubWatcher:
             return
         repo = project.repo
         try:
-            issues = self.client.issues_with_label(repo, label)
+            issues = await self._gh(self.client.issues_with_label, repo, label)
         except GitHubError as exc:
             # Not "no round ended": a broken gh would silently swallow every round report.
             outcome.errors.append(f"{repo}: {exc}")
@@ -785,7 +790,7 @@ class GitHubWatcher:
         closed_by_us = set()
         for issue in list(issues):
             try:
-                if self._close_finished_parent(repo, issue, outcome):
+                if await self._close_finished_parent(repo, issue, outcome):
                     closed_by_us.add(int(getattr(issue, "number", 0) or 0))
             except GitHubError as exc:
                 outcome.errors.append(f"{repo}#{getattr(issue, 'number', '?')}: {exc}")
@@ -810,7 +815,7 @@ class GitHubWatcher:
             if report_key in self.state.round_reports:
                 continue
             issue = closed_now[number]
-            blockers = self._open_items(repo, issue)
+            blockers = await self._open_items(repo, issue)
             if blockers:
                 # Issue #65: a tracking issue closed with work still open is not a round
                 # end. Nothing is reported; the coordinator is told what is missing, once.
@@ -979,13 +984,13 @@ class GitHubWatcher:
         except (TypeError, ValueError):
             return 4
 
-    def _list_open(self, repo: str, names: Tuple[str, ...]) -> Optional[List[Dict[str, Any]]]:
+    async def _list_open(self, repo: str, names: Tuple[str, ...]) -> Optional[List[Dict[str, Any]]]:
         for name in names:
             fn = getattr(self.client, name, None)
             if not callable(fn):
                 continue
             try:
-                data = fn(repo)
+                data = await self._gh(fn, repo)
             except Exception as exc:                       # noqa: BLE001 - a poll must not die
                 logger.warning("monitoring: %s(%s) failed: %s", name, repo, exc)
                 return None
@@ -1038,11 +1043,11 @@ class GitHubWatcher:
                   else str(author_raw or ""))
         return author.strip().lstrip("@").lower() in names
 
-    def _monitor_lists(self, project: Any) -> Tuple[Optional[List[Dict[str, Any]]],
-                                                    Optional[List[Dict[str, Any]]]]:
+    async def _monitor_lists(self, project: Any) -> Tuple[Optional[List[Dict[str, Any]]],
+                                                           Optional[List[Dict[str, Any]]]]:
         repo = str(project.repo or "")
-        issues = self._list_open(repo, ("open_issues", "list_open_issues"))
-        prs = self._list_open(repo, ("open_prs", "list_open_prs"))
+        issues = await self._list_open(repo, ("open_issues", "list_open_issues"))
+        prs = await self._list_open(repo, ("open_prs", "list_open_prs"))
         if issues is None or prs is None:
             return None, None
         return issues, prs
@@ -1159,7 +1164,7 @@ class GitHubWatcher:
     async def _poll_monitoring(self, project: Any, router: Optional[ProjectRouter],
                                outcome: GitHubPollOutcome) -> None:
         pkey = str(project.key)
-        issues, prs = self._monitor_lists(project)
+        issues, prs = await self._monitor_lists(project)
         if issues is None or prs is None:
             outcome.errors.append(f"monitoring {project.repo}: could not list open items")
             return
@@ -1298,7 +1303,7 @@ class GitHubWatcher:
             await self._poll_repo_ci(project, router, outcome)
             await self._check_new_prs(project, router, outcome)
             try:
-                notifs = self.client.notifications(repo=repo)
+                notifs = await self._gh(self.client.notifications, repo=repo)
             except GitHubError as exc:
                 # Not "nothing to do": a logged-out or missing gh would otherwise hide every
                 # missed ping behind a quiet, successful-looking poll.
@@ -1339,7 +1344,7 @@ class GitHubWatcher:
                 if self._in_backlog(notif):
                     self.state.mark_processed(notif.id, notif.updated_at)
                     if self.config.github.mark_read:
-                        self.client.mark_notification_read(notif.id)
+                        await self._gh(self.client.mark_notification_read, notif.id)
                     outcome.backlog_skipped += 1
                     logger.info("notification %s is older than github.backlog_hours: marked "
                                 "read without a turn", notif.id)
@@ -1354,7 +1359,7 @@ class GitHubWatcher:
                         )
                         self.state.mark_processed(notif.id, notif.updated_at)
                         if self.config.github.mark_read:
-                            self.client.mark_notification_read(notif.id)
+                            await self._gh(self.client.mark_notification_read, notif.id)
                         outcome.turns_skipped += 1
                         continue
 
@@ -1362,7 +1367,7 @@ class GitHubWatcher:
                 user = "a contributor"
                 snippet = notif.subject_title
                 if notif.subject_type == "PullRequest" and num is not None:
-                    pr = self.client.pr_view(repo, num)
+                    pr = await self._gh(self.client.pr_view, repo, num)
                     if pr:
                         # #87 review: the *actor* is whoever spoke last, not the PR's author.
                         # Taking the author quieted a person's comment on a swarm-opened PR --
@@ -1373,7 +1378,7 @@ class GitHubWatcher:
                         said = last.body[:200] if last and last.body else ""
                         snippet = said or pr.title or snippet
                 elif num is not None:
-                    issue = self.client.issue_view(repo, num)
+                    issue = await self._gh(self.client.issue_view, repo, num)
                     if issue:
                         if issue.comments:
                             user = issue.comments[-1].author or issue.author or "a contributor"
@@ -1390,7 +1395,7 @@ class GitHubWatcher:
                 if quiet:
                     self.state.mark_processed(notif.id, notif.updated_at)
                     if self.config.github.mark_read:
-                        self.client.mark_notification_read(notif.id)
+                        await self._gh(self.client.mark_notification_read, notif.id)
                     outcome.quiet_skipped += 1
                     said = f"GitHub: {repo}#{num} — {quiet}; nothing to answer."
                     await self._quiet_notice(chat_id, thread_id, num, said)
@@ -1421,7 +1426,7 @@ class GitHubWatcher:
                         logger.debug("github: no topic lookup for #%s", num, exc_info=True)
                 turn_chat, turn_thread = where
                 try:
-                    ctx_ok = self._run_turn_precheck(turn_chat, turn_thread, notif, outcome)
+                    ctx_ok = await self._run_turn_precheck(turn_chat, turn_thread, notif, outcome)
                     if not ctx_ok:
                         continue
                     reply = await self._run_turn(project, turn_chat, turn_thread, turn_text)
@@ -1436,7 +1441,7 @@ class GitHubWatcher:
                         if attempts >= MAX_TURN_ATTEMPTS:
                             self.state.mark_processed(notif.id, notif.updated_at)
                             if self.config.github.mark_read:
-                                self.client.mark_notification_read(notif.id)
+                                await self._gh(self.client.mark_notification_read, notif.id)
                             outcome.errors.append(
                                 f"notification {notif.id}: gave up after {attempts} failed "
                                 f"turns: {failed}")
@@ -1452,7 +1457,7 @@ class GitHubWatcher:
 
                     self.state.mark_processed(notif.id, notif.updated_at)
                     if self.config.github.mark_read:
-                        self.client.mark_notification_read(notif.id)
+                        await self._gh(self.client.mark_notification_read, notif.id)
                     outcome.turns_queued += 1
                     outcome.delivered_topics.append((turn_chat, turn_thread))
                 except Exception as exc:
@@ -1557,8 +1562,8 @@ class GitHubWatcher:
         from swarmly.telegram.topics import context_block_reason
         return context_block_reason(chat_id, thread_id, self.config.identity.home_channel_id)
 
-    def _run_turn_precheck(self, chat_id: int, thread_id: Optional[int], notif: Notification,
-                           outcome: GitHubPollOutcome) -> bool:
+    async def _run_turn_precheck(self, chat_id: int, thread_id: Optional[int],
+                                 notif: Notification, outcome: GitHubPollOutcome) -> bool:
         """Refuse a turn that has no context id, loudly and not forever (issue #22 review):
         it would fall into the shared General session and mix another group's work into it."""
         blocked = self._refused_topic(chat_id, thread_id)
@@ -1566,7 +1571,7 @@ class GitHubWatcher:
             return True
         self.state.mark_processed(notif.id, notif.updated_at)
         if self.config.github.mark_read:
-            self.client.mark_notification_read(notif.id)
+            await self._gh(self.client.mark_notification_read, notif.id)
         outcome.errors.append(f"notification {notif.id}: refused: {blocked}")
         logger.error("notification %s refused: %s", notif.id, blocked)
         return False
@@ -1639,7 +1644,7 @@ class GitHubWatcher:
         if not callable(lister):
             return                                        # a client that cannot list PRs
         try:
-            found = lister(repo)
+            found = await self._gh(lister, repo)
         except Exception as exc:                          # a poll must never die on CI
             outcome.errors.append(f"repo CI {repo}: {exc}")
             logger.warning("repo CI %s could not be polled: %s", repo, exc)
@@ -1727,7 +1732,7 @@ class GitHubWatcher:
         if not callable(lister) or not repo:
             return
         try:
-            prs = lister(repo) or []
+            prs = await self._gh(lister, repo) or []
         except Exception as exc:                          # noqa: BLE001 - a poll must survive
             outcome.errors.append(f"PR checks {repo}: {exc}")
             return
@@ -1765,7 +1770,7 @@ class GitHubWatcher:
                                     + ", ".join(f"#{n}" for n in others)
                                     + ": one issue, one pull request")
             differ = getattr(self.client, "pr_diff", None)
-            diff = differ(repo, number) if callable(differ) else ""
+            diff = await self._gh(differ, repo, number) if callable(differ) else ""
             removed = len(self._TEST_REMOVED.findall(diff or ""))
             added = len(self._TEST_ADDED.findall(diff or ""))
             if removed > added:
@@ -1777,7 +1782,7 @@ class GitHubWatcher:
             text = (f"Transport check on #{number} at {head[:7]}: " + "; ".join(findings)
                     + ". (The rulebook, checked in transport space.)")
             try:
-                self.client.comment(repo, number, text)
+                await self._gh(self.client.comment, repo, number, text)
             except Exception:                             # noqa: BLE001 - the topic line stays
                 logger.warning("PR check: could not comment on %s#%s", repo, number)
             if self.channel is not None:
@@ -1835,7 +1840,7 @@ class GitHubWatcher:
                 classify = getattr(self.client, "ref_kind_state", None)
                 if callable(classify):
                     try:
-                        kind = classify(repo, number)
+                        kind = await self._gh(classify, repo, number)
                     except Exception as exc:             # a poll must never die on one watch
                         outcome.errors.append(f"CI watch {key}: {exc}")
                         logger.warning("CI watch %s could not be classified: %s", key, exc)
@@ -1858,7 +1863,7 @@ class GitHubWatcher:
                         watch["pr"] = True
                         changed = True
             try:
-                checks = self.client.pr_checks(repo, number)
+                checks = await self._gh(self.client.pr_checks, repo, number)
             except Exception as exc:                     # a poll must never die on one PR
                 outcome.errors.append(f"CI watch {key}: {exc}")
                 logger.warning("CI watch %s could not be polled: %s", key, exc)
