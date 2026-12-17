@@ -864,7 +864,7 @@ cross-role rules so every turn's prompt stays compact:
   test may pass for the wrong reason. Docs-only PRs and pure refactors state why there is no
   red step.
 - **Control lines (stripped by the transport before posting):**
-  - `NEW_TOPIC: #<n> <title>` — open a topic for a tracking issue.
+  - `NEW_TOPIC: #<n> <title>` — suggest a topic for a tracking issue (a card the admin taps Open to open; no topic opens by itself).
   - `LINK: <ref> [as work|reference|tracking] [— title]` — register a topic link (§11.3).
   - `ASSIGN: @<bot> <ref|L1> as <role>` — assign a linked item to an agent.
   - `PHASE: <ref|L1> <phase>` — update item phase (`research`, `design`, `development`,

@@ -208,7 +208,7 @@ class TestBuild12Report(unittest.TestCase):
 
 
 class TestShortHandoffsLeaveGeneral(unittest.TestCase):
-    """The group export showed short hand-offs (under the length limit) staying in General."""
+    """A reply in General never opens a topic by itself (#815 removed the moved path)."""
 
     def _channel(self, reply):
         from swarmly.telegram.adapters import EchoAdapter
@@ -223,12 +223,12 @@ class TestShortHandoffsLeaveGeneral(unittest.TestCase):
             return_value=mock.Mock(message_thread_id=900))
         return channel
 
-    def test_a_short_handoff_moves_to_a_topic(self):
+    def test_a_short_handoff_stays_in_general(self):
         channel = self._channel("@CodexBot please run the full suite on main.")
         run(channel.handle_event(event("@HermesBot get the suite run on main",
                                        author_id=ADMIN_ID, username="alice", is_bot=False)))
-        channel.bot.create_forum_topic.assert_awaited_once()
-        self.assertTrue(any("moved this to" in str(m) for m in channel._test_sender.sent))
+        channel.bot.create_forum_topic.assert_not_awaited()
+        self.assertFalse(any("moved this to" in str(m) for m in channel._test_sender.sent))
 
     def test_a_short_answer_to_the_asking_bot_stays(self):
         channel = self._channel("@CodexBot yes, #7 is closed.")

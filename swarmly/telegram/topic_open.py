@@ -1,15 +1,17 @@
 """
-Agent-opened forum topics: a bot moves a piece of work into its own discussion.
+Topic opening directives: a bot asks for a piece of work to have its own discussion.
 
 An agent starts its reply with ``NEW_TOPIC: <title>`` and the brief below it. The transport
-opens a forum topic named "<alias>: <title>" in the home group, posts the brief there, and
-links the topic where the work was asked for. A brief that mentions a peer hands the work
-over; one that mentions nobody becomes this agent's own task in the new topic. While working
-in a topic it opened, the agent can start a reply with ``REPORT_BACK: <summary>``: the reply
-is posted in the topic as usual and the summary also goes back where the work came from.
+posts a suggestion card (Open / Dismiss) for the admin (#815): only the admin opens a topic.
+The card's Open tap creates a forum topic named "<alias>: <title>" in the home group, posts
+the brief there, and links the topic where the work was asked for. A brief that mentions a
+peer hands the work over; one that mentions nobody becomes this agent's own task in the new
+topic. While working in a topic it opened, the agent can start a reply with
+``REPORT_BACK: <summary>``: the reply is posted in the topic as usual and the summary also
+goes back where the work came from.
 
 Telegram side: topics must be enabled in the group, and the bot needs the admin right to
-manage topics. Without either, the brief is posted where the agent was asked, with a note.
+manage topics (``check`` warns when it is missing).
 """
 
 from __future__ import annotations
@@ -150,7 +152,8 @@ REPORT_NOTE = ("The work in this topic you opened has gone quiet and you have no
 
 #: Added to a message that asks for a topic, so a model that skims the rules still opens one.
 TOPIC_ASKED_NOTE = ("[The sender asks for this work in its own topic: start your reply with a "
-                    "first line NEW_TOPIC: <short title>, then the brief for the work.]")
+                    "first line NEW_TOPIC: <short title>, then the brief for the work. Only the "
+                    "admin opens topics; your reply posts a suggestion card for the admin.]")
 
 _TOPIC_ASK = re.compile(r"(?i)\b(?:new|own|separate|dedicated)\s+(?:forum\s+)?topic\b"
                         r"|\bopen\s+(?:up\s+)?(?:a\s+)?topic\b|\bin\s+a\s+topic\b")
@@ -166,11 +169,6 @@ def hands_over(brief: str, peer_handle: "re.Pattern[str]") -> bool:
     later (to confirm scope, say) leaves the work with the opener."""
     return bool(peer_handle.match(brief.lstrip()))
 
-
-#: A reply in General longer than this is work, and moves to its own topic.
-GENERAL_REPLY_CHARS = 800
-#: The same for a reply to a peer bot: a one-line answer ("my role is ...") stays in General.
-GENERAL_PEER_REPLY_CHARS = 400
 
 _TITLE_NOISE = re.compile(r"^(?:\s*(?:@\w+|\[[^\]\n]{1,40}\])[:,]?)+\s*")
 

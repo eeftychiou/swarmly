@@ -1,0 +1,210 @@
+"""Admin-opened topic cards: NEW_TOPIC suggestions and General request choices (#815).
+
+No bot opens a topic. A model reply starting ``NEW_TOPIC: <title>`` posts a suggestion card in
+the same topic; the transport answers a person's request in General itself, with one button
+per active project and one for an orphan topic. Nothing opens until the admin taps Open.
+
+Telegram's callback_data is limited to 64 bytes, so the buttons carry only a short card id
+(``ntc:open:<id>``, ``ntc:dismiss:<id>``, ``ntc:pick:<id>:<index>``). The title, project, brief
+and source topic live in the card state file beside the bot's other state, so a card still
+works after a restart.
+"""
+
+from __future__ import annotations
+
+import secrets
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
+
+#: The callback-data prefix, so a button from another keyboard is ignored rather than parsed.
+PREFIX = "ntc:"
+
+#: Card kinds.
+SUGGESTION = "suggestion"
+GENERAL = "general"
+
+#: Card states.
+OPEN = "open"
+OPENED = "opened"
+DISMISSED = "dismissed"
+
+OPEN_LABEL = "Open"
+DISMISS_LABEL = "Dismiss"
+ORPHAN_LABEL = "Orphan topic"
+#: The button label for a project choice on a General card.
+PICK_LABEL = "project"
+#: The pick value that names an orphan topic (no project).
+ORPHAN_CHOICE = "o"
+
+#: Telegram's limit on one button's callback data.
+MAX_CALLBACK_BYTES = 64
+
+
+@dataclass
+class Card:
+    """One posted topic card and the state needed to open its topic after a tap."""
+
+    id: str
+    kind: str
+    chat_id: int
+    thread_id: Optional[int] = None
+    message_id: Optional[int] = None
+    title: str = ""
+    brief: str = ""
+    #: The suggestion's chosen project key, or "" for an orphan topic.
+    project: str = ""
+    #: A General card's project choices, in button order (keys); orphan is appended.
+    projects: List[str] = field(default_factory=list)
+    #: The source message and its author, so the opened topic can post the request and copy
+    #: the source plan. ``chat_id``/``thread_id`` above are where the card itself was posted.
+    source_chat_id: Optional[int] = None
+    source_thread_id: Optional[int] = None
+    source_message_id: Optional[int] = None
+    source_text: str = ""
+    author_id: Optional[int] = None
+    author_username: str = ""
+    author_is_bot: bool = False
+    state: str = OPEN
+    opened_thread_id: Optional[int] = None
+    opened_name: str = ""
+    created_at: float = 0.0
+    #: The Telegram user id of whoever was shown the card (the admin's, for the record).
+    opened_by: Optional[int] = None
+
+    @property
+    def is_open(self) -> bool:
+        return self.state == OPEN
+
+
+def new_id() -> str:
+    """A short card id: 10 hex characters, enough to name one card and fit callback_data."""
+    return secrets.token_hex(5)
+
+
+def callback_data(action: str, card_id: str, choice: str = "") -> str:
+    """The callback data for one card button, always inside Telegram's 64-byte budget."""
+    if action == "pick":
+        return f"{PREFIX}pick:{card_id}:{choice}"
+    return f"{PREFIX}{action}:{card_id}"
+
+
+def parse_callback(data: str) -> Optional[Tuple[str, str, str]]:
+    """``(action, card_id, choice)`` for a topic-card button, else None."""
+    text = str(data or "")
+    if not text.startswith(PREFIX):
+        return None
+    parts = text[len(PREFIX):].split(":")
+    if len(parts) == 2 and parts[0] in ("open", "dismiss") and parts[1]:
+        return parts[0], parts[1], ""
+    if len(parts) == 3 and parts[0] == "pick" and parts[1] and parts[2]:
+        return parts[0], parts[1], parts[2]
+    return None
+
+
+def too_long(data: str) -> bool:
+    return len(str(data).encode("utf-8")) > MAX_CALLBACK_BYTES
+
+
+def render_suggestion(card: Card, alias: str) -> str:
+    """The suggestion card body: who asks for which topic, in which project."""
+    where = f"in {card.project}" if card.project else "with no project"
+    lines = [f"{alias or 'The agent'} suggests a topic «{card.title}» {where}."]
+    brief = " ".join((card.brief or "").split())
+    if brief:
+        lines.append("Brief: " + (brief[:240] + "…" if len(brief) > 240 else brief))
+    if card.state == OPEN:
+        lines.append(f"Nothing opens until you tap {OPEN_LABEL}.")
+    return "\n".join(lines)
+
+
+def render_general(card: Card) -> str:
+    """The General reply body: setup-only, with the request's topic choices below."""
+    return ("General is for setup. Open a topic with /topic new <title> [project], "
+            "or pick one below for this request.")
+
+
+def choice_key(card: Card, choice: str) -> Optional[str]:
+    """The project key a General card pick names, ``""`` for orphan, None when invalid."""
+    if choice == ORPHAN_CHOICE:
+        return ""
+    try:
+        index = int(choice)
+    except (TypeError, ValueError):
+        return None
+    if index < 0 or index >= len(card.projects):
+        return None
+    return card.projects[index]
+
+
+def keyboard(card: Card) -> List[List[Dict[str, Any]]]:
+    """The card's buttons: Open/Dismiss for a suggestion, project choices for General."""
+    if not card.is_open:
+        return []
+    if card.kind == GENERAL:
+        rows = [[{"text": key, "callback_data": callback_data("pick", card.id, str(i))}]
+                for i, key in enumerate(card.projects)]
+        rows.append([{"text": ORPHAN_LABEL,
+                      "callback_data": callback_data("pick", card.id, ORPHAN_CHOICE)}])
+        return rows
+    return [[
+        {"text": OPEN_LABEL, "callback_data": callback_data("open", card.id)},
+        {"text": DISMISS_LABEL, "callback_data": callback_data("dismiss", card.id)},
+    ]]
+
+
+def card_to_dict(card: Card) -> Dict[str, Any]:
+    return {
+        "id": card.id, "kind": card.kind, "chat_id": card.chat_id,
+        "thread_id": card.thread_id, "message_id": card.message_id,
+        "title": card.title, "brief": card.brief, "project": card.project,
+        "projects": list(card.projects),
+        "source_chat_id": card.source_chat_id, "source_thread_id": card.source_thread_id,
+        "source_message_id": card.source_message_id, "source_text": card.source_text,
+        "author_id": card.author_id, "author_username": card.author_username,
+        "author_is_bot": card.author_is_bot, "state": card.state,
+        "opened_thread_id": card.opened_thread_id, "opened_name": card.opened_name,
+        "created_at": card.created_at, "opened_by": card.opened_by,
+    }
+
+
+def card_from_dict(row: Any) -> Optional[Card]:
+    if not isinstance(row, dict):
+        return None
+    try:
+        card_id = str(row.get("id") or "").strip()
+        kind = str(row.get("kind") or "").strip()
+        if not card_id or kind not in (SUGGESTION, GENERAL):
+            return None
+        chat_id = int(row.get("chat_id") or 0)
+        if not chat_id:
+            return None
+        projects = row.get("projects")
+        return Card(
+            id=card_id,
+            kind=kind,
+            chat_id=chat_id,
+            thread_id=(int(row["thread_id"]) if row.get("thread_id") is not None else None),
+            message_id=(int(row["message_id"]) if row.get("message_id") is not None else None),
+            title=str(row.get("title") or ""),
+            brief=str(row.get("brief") or ""),
+            project=str(row.get("project") or ""),
+            projects=[str(key) for key in (projects or ()) if str(key)],
+            source_chat_id=(int(row["source_chat_id"])
+                            if row.get("source_chat_id") is not None else None),
+            source_thread_id=(int(row["source_thread_id"])
+                              if row.get("source_thread_id") is not None else None),
+            source_message_id=(int(row["source_message_id"])
+                               if row.get("source_message_id") is not None else None),
+            source_text=str(row.get("source_text") or ""),
+            author_id=(int(row["author_id"]) if row.get("author_id") is not None else None),
+            author_username=str(row.get("author_username") or ""),
+            author_is_bot=bool(row.get("author_is_bot")),
+            state=str(row.get("state") or OPEN),
+            opened_thread_id=(int(row["opened_thread_id"])
+                              if row.get("opened_thread_id") is not None else None),
+            opened_name=str(row.get("opened_name") or ""),
+            created_at=float(row.get("created_at") or 0.0),
+            opened_by=(int(row["opened_by"]) if row.get("opened_by") is not None else None),
+        )
+    except (TypeError, ValueError):
+        return None

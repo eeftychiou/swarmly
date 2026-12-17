@@ -177,7 +177,8 @@ def plain(text: str, limit: int = 80) -> str:
 GENERAL_RULE = ("GENERAL: this message is in the group's General topic, which is for setup and "
                 "quick questions only. If answering takes real work (code, research, a review, "
                 "a plan, a discussion with peers), do not do it here: reply with a first line "
-                "NEW_TOPIC: <short title> and the brief, and the work continues in that topic.")
+                "NEW_TOPIC: <short title> and the brief. That posts a suggestion card for the "
+                "admin; only the admin opens a topic.")
 
 
 def discussion_line(message: Any) -> str:
@@ -398,7 +399,7 @@ _TAIL_RULES = [
     "- NO PING-PONG / NO ACK LOOPS: Stay silent ONLY for a pure acknowledgment, status confirmation or sign-off with NO question or requested action. Mixed status plus a request still requires a reply; these silence rules never cancel an action obligation.",
     "- An answer to a question you asked, a confirmation, or a peer's description of itself needs no reply unless it asks you something or hands you work.",
     f"- To stay silent, output exactly {NO_REPLY} and nothing else. Never post why you are not replying.",
-    "- To take work into its own topic (separate research, a side task), reply with a first line NEW_TOPIC: <short title> and the brief below it; mention a peer in the brief to hand it over. In a topic you opened, start your final reply with REPORT_BACK: <summary> to send the summary back where the work was asked for.",
+    "- To take work into its own topic (separate research, a side task), reply with a first line NEW_TOPIC: <short title> and the brief below it; that posts a suggestion card the admin taps to open (never an automatic topic). Mention a peer in the brief to hand it over. In a topic you opened, start your final reply with REPORT_BACK: <summary> to send the summary back where the work was asked for.",
 ]
 
 
@@ -555,7 +556,7 @@ def channel_envelope(message: Any) -> str:
         parts.append(f"discussion {context_id}{topic}")
     elif getattr(message, "general_is_for_setup", False):
         parts.append("in General: setup and quick questions only; move real work to its own "
-                     "topic with a first line NEW_TOPIC: <title>")
+                     "topic with a first line NEW_TOPIC: <title> (the admin gets a card to open)")
     elif getattr(message, "private_chat", False):
         parts.append("in the admin's private chat: no peer sees this")
     proj = plain(getattr(message, "project", None) or "")

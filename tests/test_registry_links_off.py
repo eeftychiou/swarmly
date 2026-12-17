@@ -108,23 +108,6 @@ class TestTheExplicitLinkMoves(unittest.TestCase):
         self.assertEqual(channel._topic_for_brief("re-review PR #12"), (HOME, 55))
         self.assertIsNone(channel._topic_for_brief("a brief about #999"))
 
-    def test_a_general_reply_goes_where_its_item_lives(self):
-        """The decision the General move takes, message and answer read together."""
-        channel = self.channel()
-        event = self.reply_in(None, "handing the review over")
-        self.assertEqual(channel._topic_for_general_work(event, "reviewed #12"), (HOME, 55))
-        self.assertIsNone(channel._topic_for_general_work(event, "reviewed #999"))
-
-    def test_a_general_handoff_moves_by_the_item_it_names(self):
-        """The other half of `_topic_for_general_work`: the ref is in the hand-off, not the
-        answer (a body-only version left every test green, #462 nit)."""
-        channel = self.channel()
-        handoff = self.reply_in(None, "handing #12 over, please take it")
-        self.assertEqual(channel._topic_for_general_work(handoff, "taking it"), (HOME, 55))
-        unknown = self.reply_in(None, "handing #999 over, please take it")
-        self.assertIsNone(channel._topic_for_general_work(unknown, "taking it"),
-                          "a hand-off naming an item nobody linked stays in General")
-
     def test_transport_only_still_moves_a_brief_on_a_link(self):
         """With General and pulse transport-only, a link still moves a brief (admin, 25 Oct)."""
         channel = self.channel()

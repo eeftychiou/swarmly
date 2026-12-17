@@ -37,12 +37,48 @@ class TopicBot:
     def __init__(self, fail=None):
         self.fail = fail
         self.created = []
+        self.sent = []
+        self.edits = []
+        self.next_id = 500
 
     async def create_forum_topic(self, chat_id, name):
         if self.fail:
             raise RuntimeError(self.fail)
         self.created.append((chat_id, name))
         return types.SimpleNamespace(message_thread_id=40 + len(self.created))
+
+    async def send_message(self, **kwargs):
+        self.sent.append(kwargs)
+        self.next_id += 1
+        return types.SimpleNamespace(message_id=self.next_id)
+
+    async def edit_message_text(self, **kwargs):
+        self.edits.append(kwargs)
+        return types.SimpleNamespace(message_id=kwargs.get("message_id"))
+
+
+def _buttons(markup):
+    rows = markup["inline_keyboard"] if isinstance(markup, dict) else markup.inline_keyboard
+    for row in rows:
+        for button in row:
+            if isinstance(button, dict):
+                yield button.get("text"), button.get("callback_data")
+            else:
+                yield getattr(button, "text", None), getattr(button, "callback_data", None)
+
+
+async def press_card(channel, label="Open", user=ADMIN_ID):
+    """Tap one button on the latest topic card the bot posted; returns the callback answers."""
+    data = next(data for text, data in _buttons(channel.bot.sent[-1]["reply_markup"])
+                if text == label)
+    answered = []
+
+    async def answer(text=""):
+        answered.append(text)
+
+    await channel._on_aiogram_callback(types.SimpleNamespace(
+        data=data, from_user=types.SimpleNamespace(id=user), answer=answer))
+    return answered
 
 
 def ask(text, **kw):
@@ -234,6 +270,9 @@ class TestOpenTopic(unittest.TestCase):
         async def scenario():
             await channel.handle_event(ask("@HermesBot look into the APIs"))
             await drain(channel)
+            self.assertEqual(channel.bot.created, [])
+            await press_card(channel)
+            await drain(channel)
         run(scenario())
         self.assertEqual(channel.bot.created, [(GROUP, "Hermes: research")])
         self.assertEqual(len(adapter.seen), 2)
@@ -250,14 +289,20 @@ class TestOpenTopic(unittest.TestCase):
         self.assertEqual(len(adapter.seen), 1)
         self.assertEqual(channel._self_tasks, set())
 
-    def test_failure_posts_the_brief_in_place(self):
+    def test_a_card_open_failure_is_answered_and_keeps_the_brief_out(self):
         adapter = Scripted("NEW_TOPIC: research\nCompare the two APIs.")
         channel = make_channel(adapter=adapter)
         channel.bot = TopicBot(fail="Bad Request: not enough rights")
-        run(channel.handle_event(ask("@HermesBot look into it")))
-        last = channel._test_sender.last
-        self.assertIn("Compare the two APIs.", last)
-        self.assertIn("not enough rights", last)
+
+        async def scenario():
+            await channel.handle_event(ask("@HermesBot look into it"))
+            await drain(channel)
+            return await press_card(channel)
+        answered = run(scenario())
+        self.assertEqual(channel.bot.created, [])
+        self.assertTrue(any("not enough rights" in text for text in answered), answered)
+        self.assertFalse(any("Compare the two APIs." in s["text"]
+                             for s in channel._test_sender.sent))
 
     def test_rate_limited(self):
         channel = make_channel(adapter=Scripted())
@@ -298,6 +343,8 @@ class TestBuild5Findings(unittest.TestCase):
         async def scenario():
             await channel.handle_event(ask("@HermesBot research the API"))
             await drain(channel)
+            await press_card(channel)
+            await drain(channel)
         run(scenario())
         self.assertEqual(len(adapter.seen), 2)              # the opener ran its own brief
 
@@ -309,6 +356,9 @@ class TestBuild5Findings(unittest.TestCase):
 
         async def scenario():
             await channel.handle_event(ask("@HermesBot get the API surveyed"))
+            await drain(channel)
+            await press_card(channel)
+            await drain(channel)
             # Codex works in the topic and reports; Hermes, named, chooses silence.
             await channel.handle_event(event("@HermesBot survey done: /search endpoint",
                                              thread_id=41, message_id=5))
@@ -324,7 +374,7 @@ class TestBuild5Findings(unittest.TestCase):
 
 
 class TestWorkInTopics(unittest.TestCase):
-    """General is for setup: bots coordinating there, and long answers, move to a topic."""
+    """General is for setup: NEW_TOPIC asks for a topic through a card, never automatically."""
 
     def test_title_from_the_request(self):
         from swarmly.telegram.topic_open import title_from
@@ -341,27 +391,26 @@ class TestWorkInTopics(unittest.TestCase):
         from swarmly.telegram.adapters.base import discussion_line
         self.assertIn("NEW_TOPIC", discussion_line(adapter.seen[0]))
 
-    def test_a_long_answer_to_a_person_moves_to_a_new_topic(self):
+    def test_a_long_answer_to_a_person_no_longer_opens_a_topic(self):
+        """#815 removed the moved path: a reply in General never opens a topic by itself."""
         adapter = Scripted("Here is the plan. " * 60)
         channel = make_channel(adapter=adapter)
         channel.bot = TopicBot()
         run(channel.handle_event(ask("@HermesBot @AntigravityBot plan the search feature")))
-        self.assertEqual(channel.bot.created, [(GROUP, "Hermes: plan the search feature")])
+        self.assertEqual(channel.bot.created, [])
         texts = [s["text"] for s in channel._test_sender.sent]
-        self.assertTrue(any(t.startswith("↪ moved this to topic") for t in texts), texts)
-        quote = next(t for t in texts if t.startswith("Moved here from General"))
-        self.assertNotIn("@AntigravityBot", quote)              # no second turn for the peer
-        self.assertEqual(len(adapter.seen), 1)                  # nothing more is run
+        self.assertFalse(any("moved this to topic" in t for t in texts), texts)
+        self.assertTrue(any("Here is the plan." in t for t in texts), texts)
+        self.assertEqual(len(adapter.seen), 1)
 
-    def test_a_peer_reply_about_a_linked_pr_goes_to_its_topic(self):
-        """#472: the topic is the one the item is **linked** in, not the one that named it."""
+    def test_a_peer_reply_in_general_never_opens_a_topic(self):
         channel = make_channel(adapter=Scripted("@CodexBot QA notes on the change: " + "x " * 250))
         channel.bot = TopicBot()
         channel.state_link.topic_for_refs = lambda refs: (GROUP, 77) if "#6" in refs else None
         run(channel.handle_event(event("@HermesBot please QA #6", message_id=4)))
         self.assertEqual(channel.bot.created, [])
         sent = channel._test_sender.sent
-        self.assertTrue(any(s["text"].startswith("↪ moved this to") for s in sent))
+        self.assertFalse(any(s["text"].startswith("↪ moved this to") for s in sent), sent)
 
     def test_a_peer_reply_with_no_topic_stays_in_general(self):
         channel = make_channel(adapter=Scripted("@CodexBot " + "a long status " * 60))
@@ -376,11 +425,11 @@ class TestWorkInTopics(unittest.TestCase):
         self.assertEqual(channel.bot.created, [])
         self.assertEqual(channel._test_sender.last.strip().split()[-1], "Reviewer.")
 
-    def test_a_long_answer_to_a_person_moves(self):
+    def test_a_long_answer_to_a_person_stays_in_general(self):
         channel = make_channel(adapter=Scripted("x " * 600))
         channel.bot = TopicBot()
         run(channel.handle_event(ask("@HermesBot design the cache layer")))
-        self.assertEqual(len(channel.bot.created), 1)
+        self.assertEqual(len(channel.bot.created), 0)
 
     def test_off_keeps_everything_in_general(self):
         from tests.test_telegram_channel import make_config
