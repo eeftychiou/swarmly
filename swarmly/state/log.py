@@ -28,10 +28,13 @@ import bisect
 import copy
 import hashlib
 import json
+import logging
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from swarmly.state import keys as K
+
+logger = logging.getLogger(__name__)
 
 SNAPSHOT_VERSION = 1
 
@@ -462,7 +465,14 @@ class StateLog:
             # The same term, claimed later by another bot that missed the first claim.
             return False
         merged = {k: copy.deepcopy(v) for k, v in newer.base.items()}
-        if not trust:
+        if trust:
+            for key, mine in self.entries.items():
+                if mine.pos <= newer.base_pos and key not in merged:
+                    logger.warning(
+                        "state: resync dropped local entry %s (term %s, pos %s); "
+                        "the pin at p%s does not have it",
+                        key, mine.term, mine.pos, newer.base_pos)
+        else:
             for key, mine in self.entries.items():
                 if mine.pos > newer.base_pos:
                     continue                           # an op after the snapshot: re-applied
