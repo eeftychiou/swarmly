@@ -282,6 +282,9 @@ swarmly-telegram --config config.yaml gh-poll --once --json
 ## 5. Troubleshooting
 
 ### Worktree creation failure fallback
+- A non-member of a project gets no checkout, worktree or turn folder there (#837). A member
+  whose project checkout is missing clones it under its own `<adapter.cwd>/<name>` first, then
+  creates the topic worktree from that checkout — never from the bare swarm root.
 - If a project topic's worktree is needed (`worktrees: true`, or while `max_parallel_turns` is
   above 1) but git worktree creation fails (e.g., bare clone, detached HEAD without origin, or
   disk permissions), Swarmly logs a warning and falls back to the project's base `cwd`.
