@@ -203,7 +203,11 @@ class ResyncTrustsPinTests(_PinnedPair):
         self.assertGreaterEqual(holder.snapshot_pos, mine.log.last_pos)
         self.assertNotEqual(mine.state_hash(), holder.state_hash())
 
-        self.assertTrue(asyncio.run(mine.resync()))
+        with self.assertLogs("swarmly.state.log", level="WARNING") as caught:
+            self.assertTrue(asyncio.run(mine.resync()))
+        said = "\n".join(caught.output)
+        self.assertIn(key, said, "the dropped key must be named at WARNING")
+        self.assertRegex(said, r"\(term \d+, pos \d+\)")
         self.assertIsNone(mine.read(key), "the pin dropped the entry it never had")
         self.assertEqual(mine.state_hash(), holder.state_hash())
 
