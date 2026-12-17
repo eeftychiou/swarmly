@@ -75,6 +75,7 @@ ACTION_TIERS: Dict[str, Tier] = {
     "bot.max_age_days": Tier.TUNE,
     "bot.max_lifetime_wakes": Tier.TUNE,
     "bot.scratch_days": Tier.TUNE,
+    "bot.stall_seconds": Tier.TUNE,
     "bot.settings": Tier.TUNE,
     "bot.cli": Tier.TUNE,
     "bot.memory": Tier.TUNE,

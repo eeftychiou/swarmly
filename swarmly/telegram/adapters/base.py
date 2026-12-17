@@ -785,12 +785,26 @@ class AgentAdapter(ABC):
 Runner = Callable[[Sequence[str], Optional[str], Dict[str, str], float], Awaitable[Any]]
 
 
+class _RunTimeout(asyncio.TimeoutError):
+    """A CLI timeout or stall carrying whatever output arrived before it was killed (#835)."""
+
+    def __init__(self, stdout: bytes = b"", stderr: bytes = b"", *,
+                 stalled: bool = False, elapsed: float = 0.0) -> None:
+        super().__init__()
+        self.stdout = stdout
+        self.stderr = stderr
+        self.stalled = stalled
+        self.elapsed = elapsed
+
+
 class SubprocessAdapter(AgentAdapter):
     """
     Runs an external CLI once per incoming message and returns its stdout.
 
     ``runner`` is injectable so tests never spawn a process.
     """
+
+    default_stall_seconds: float = 0.0
 
     def __init__(self, alias: str, settings: Optional[AdapterSettings] = None,
                  runner: Optional[Runner] = None,
@@ -954,11 +968,76 @@ class SubprocessAdapter(AgentAdapter):
             logger.warning("%s: could not record the CLI pid %s", self.alias,
                            getattr(process, "pid", None), exc_info=True)
         self._note_output()                                  # the run started: not silent yet
+        buffers = (bytearray(), bytearray())
+        raw_stall = getattr(self.settings, "stall_seconds", None)
+        stall = max(0.0, float(self.default_stall_seconds if raw_stall is None else raw_stall))
+        hard = float(self.settings.timeout_seconds)
+        comm_task = asyncio.ensure_future(self._communicate(process, buffers=buffers))
+        stalled = False
+
+        async def _watch_stall() -> None:
+            nonlocal stalled
+            while True:
+                last = self.last_output_at() or started
+                remaining = stall - (time.monotonic() - last)
+                if remaining <= 0:
+                    stalled = True
+                    return
+                await asyncio.sleep(min(remaining, 5.0))
+
+        stall_task = asyncio.ensure_future(_watch_stall()) if stall > 0 else None
         try:
-            stdout, stderr = await asyncio.wait_for(self._communicate(process),
-                                                    timeout=float(self.settings.timeout_seconds))
+            if stall_task is None:
+                stdout, stderr = await asyncio.wait_for(comm_task, timeout=hard)
+            else:
+                done, _ = await asyncio.wait(
+                    {comm_task, stall_task},
+                    timeout=hard,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if comm_task in done:
+                    stall_task.cancel()
+                    stdout, stderr = comm_task.result()
+                else:
+                    comm_task.cancel()
+                    try:
+                        await comm_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                    elapsed = time.monotonic() - started
+                    logger.warning(
+                        "%s: CLI run %s after %.1fs; killing pid %s",
+                        self.alias,
+                        f"stalled ({stall:g}s without output)" if stalled else "ended by TimeoutError",
+                        elapsed,
+                        getattr(process, "pid", "?"),
+                    )
+                    await _kill(process)
+                    self._forget_child(process)
+                    raise _RunTimeout(bytes(buffers[0]), bytes(buffers[1]),
+                                      stalled=stalled, elapsed=elapsed)
+        except asyncio.TimeoutError as exc:
+            if isinstance(exc, _RunTimeout):
+                raise
+            comm_task.cancel()
+            if stall_task is not None:
+                stall_task.cancel()
+            try:
+                await comm_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            elapsed = time.monotonic() - started
+            logger.warning("%s: CLI run ended by %s after %.1fs; killing pid %s", self.alias,
+                           type(exc).__name__, elapsed, getattr(process, "pid", "?"))
+            await _kill(process)
+            self._forget_child(process)
+            raise _RunTimeout(bytes(buffers[0]), bytes(buffers[1]),
+                              stalled=False, elapsed=elapsed) from None
         except BaseException as exc:
-            # A timeout or a /stop cancels the wait, not the program: end it too, or it keeps
+            comm_task.cancel()
+            if stall_task is not None:
+                stall_task.cancel()
+            # A /stop cancels the wait, not the program: end it too, or it keeps
             # running (and editing files) after the channel has moved on.
             logger.warning("%s: CLI run ended by %s after %.1fs; killing pid %s", self.alias,
                            type(exc).__name__, time.monotonic() - started,
@@ -987,7 +1066,8 @@ class SubprocessAdapter(AgentAdapter):
         self._forget_child(process)
         return process, stdout, stderr
 
-    async def _communicate(self, process: Any) -> Tuple[bytes, bytes]:
+    async def _communicate(self, process: Any,
+                           buffers: Optional[Tuple[bytearray, bytearray]] = None) -> Tuple[bytes, bytes]:
         """Read both pipes as they arrive, recording when the CLI last said anything.
 
         ``communicate()`` hands everything back at the end, so a turn that printed for twenty
@@ -1007,7 +1087,8 @@ class SubprocessAdapter(AgentAdapter):
         out, err = getattr(process, "stdout", None), getattr(process, "stderr", None)
         if out is None or err is None or not hasattr(out, "read") or not hasattr(err, "read"):
             return await process.communicate()
-        buffers = (bytearray(), bytearray())
+        if buffers is None:
+            buffers = (bytearray(), bytearray())
 
         tripped = []
 
@@ -1068,11 +1149,21 @@ class SubprocessAdapter(AgentAdapter):
         started = time.monotonic()
         try:
             process, stdout, stderr = await self._run(argv)
-        except asyncio.TimeoutError:
-            return AdapterReply(ok=False, error=f"{self.alias} timed out after "
-                                                f"{self.settings.timeout_seconds}s",
+        except asyncio.TimeoutError as exc:
+            partial_out = _decode(exc.stdout) if isinstance(exc, _RunTimeout) else ""
+            partial_err = _decode(exc.stderr) if isinstance(exc, _RunTimeout) else ""
+            stalled = bool(getattr(exc, "stalled", False))
+            extra_meta = self.partial_meta(partial_out, partial_err) if (partial_out or partial_err) else {}
+            partial = self.partial_text(partial_out) if partial_out else ""
+            raw_stall = getattr(self.settings, "stall_seconds", None)
+            stall = max(0.0, float(self.default_stall_seconds if raw_stall is None else raw_stall))
+            reason = (f"{self.alias} stalled after {stall:g}s with no output"
+                      if stalled else f"{self.alias} timed out after {self.settings.timeout_seconds}s")
+            return AdapterReply(ok=False,
+                                text=(self.trim(partial) if partial else ""),
+                                error=reason,
                                 duration_seconds=time.monotonic() - started,
-                                meta={"timed_out": True})
+                                meta={"timed_out": True, "stalled": stalled, **extra_meta})
         except FileNotFoundError as exc:
             return AdapterReply(ok=False, error=f"{self.alias} could not start: {exc}",
                                 duration_seconds=time.monotonic() - started)
@@ -1126,6 +1217,14 @@ class SubprocessAdapter(AgentAdapter):
         """One line saying why a run that exited non-zero failed."""
         detail = (err or out).strip().splitlines()
         return detail[-1] if detail else f"exit code {returncode}"
+
+    def partial_meta(self, out: str, err: str) -> Dict[str, Any]:
+        """Metadata salvaged from partial output when a run stalls or times out (#835)."""
+        return {}
+
+    def partial_text(self, out: str) -> str:
+        """Partial answer text salvaged when a run stalls or times out (#835)."""
+        return ""
 
     def parse_output(self, out: str, duration: float) -> AdapterReply:
         """Turn a successful run's stdout into the reply. Override for structured output."""

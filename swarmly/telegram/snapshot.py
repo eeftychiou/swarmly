@@ -91,6 +91,7 @@ class Snapshot:
     max_lifetime_wakes: Optional[int] = None
     monitor_turns_per_hour: Optional[int] = None
     scratch_days: Optional[float] = None
+    stall_seconds: Optional[float] = None
     #: The revision this bot is running, for /diag's "which build is that?".
     rev: str = ""
     uptime: float = 0.0
@@ -126,6 +127,7 @@ class Snapshot:
             "max_lifetime_wakes": self.max_lifetime_wakes,
             "monitor_turns_per_hour": self.monitor_turns_per_hour,
             "scratch_days": self.scratch_days,
+            "stall_seconds": self.stall_seconds,
             "uptime": self.uptime, "restarts": int(self.restarts),
             "term": int(self.term), "lease_ends": self.lease_ends,
             "drift_score": self.drift_score,
@@ -195,6 +197,8 @@ class Snapshot:
                                     else None),
             scratch_days=(float(data["scratch_days"])
                           if data.get("scratch_days") is not None else None),
+            stall_seconds=(float(data["stall_seconds"])
+                           if data.get("stall_seconds") is not None else None),
             rev=str(data.get("rev") or ""), uptime=_num(data.get("uptime")),
             restarts=int(_num(data.get("restarts"))), term=int(_num(data.get("term"))),
             lease_ends=_num(data.get("lease_ends")),

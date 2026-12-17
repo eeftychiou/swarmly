@@ -199,6 +199,15 @@ contains a git repo with uncommitted changes or unpushed commits is kept and rep
 dashboard has a matching Scratch days control and settings-form field; `/scratch_days@bot`
 shows or sets it and `default` returns to `config.yaml`.
 
+## Set adapter stall timeout
+- Keywords: stall seconds, stall_seconds, stall timeout, silent cli, settings
+- Commands: `/stall_seconds@bot <seconds|default>`, `/stall_seconds`
+Admin-only live setting for `adapter.stall_seconds` (default 300 for streaming `dsh`/`reasonix`
+adapters, `0` otherwise). Stops a silent CLI turn after this many seconds without output so
+resumable sessions can continue; `0` disables the stall watchdog. The dashboard has a matching
+Stall seconds control and settings-form field; `/stall_seconds@bot` shows or sets it and
+`default` returns to `config.yaml`.
+
 ## Stop, pause, hold, resume or release work
 - Keywords: stop, pause, resume, hold, release, cancel turn, freeze swarm
 - Commands: `/stop`, `/pause`, `/resume`, `/hold`, `/release`
