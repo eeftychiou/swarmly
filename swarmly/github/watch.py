@@ -21,7 +21,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 from swarmly.github.client import GitHubClient, GitHubError, Notification, PRChecks
 from swarmly.telegram.adapters.base import IncomingMessage
