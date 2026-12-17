@@ -1,8 +1,9 @@
 """General and Swarm pulse are transport-only (topic registry, phase 4).
 
 With ``limits.general_turns: never`` no model turn runs in General or Swarm pulse: an own
-brief goes to the last work topic, a person's request gets a topic of its own, the rest is
-dropped. The default ("allow") keeps today's behaviour.
+brief goes to the last work topic, a person's work request gets the transport's reply with
+buttons (never a topic of its own, #815), the rest is dropped. ``@coordinator status`` is the
+one read-only status turn allowed. The default ("allow") keeps today's behaviour.
 """
 
 import unittest
@@ -34,19 +35,20 @@ def admin(text, thread_id=None):
 
 
 class GeneralGateTests(unittest.TestCase):
-    def test_a_persons_request_in_general_opens_a_topic_instead_of_a_turn(self):
+    def test_a_persons_request_in_general_gets_transport_choices_not_a_topic_or_turn(self):
         channel, adapter, opened = channel_for()
         run(channel.handle_event(admin("@HermesBot please check the CI flakes on main")))
         self.assertEqual(adapter.prompts, [])
-        self.assertEqual(len(opened), 1)
-        title, brief = opened[0]
-        self.assertEqual(title, "please check the CI flakes on main")
-        self.assertIn("Request from @admin in General", brief)
+        self.assertEqual(opened, [])
+        self.assertTrue(any("General is for setup" in m["text"]
+                            for m in channel._test_sender.sent),
+                        channel._test_sender.sent)
+        self.assertNotIn("Request from @admin", channel._test_sender.last)
 
-    def test_only_the_coordinator_opens_it(self):
+    def test_only_the_coordinator_answers_it(self):
         channel, adapter, opened = channel_for(coordinator=False)
         run(channel.handle_event(admin("@HermesBot please check the CI flakes")))
-        self.assertEqual((adapter.prompts, opened), ([], []))
+        self.assertEqual((adapter.prompts, opened, channel._test_sender.sent), ([], [], []))
 
     def test_a_peers_message_in_general_starts_nothing(self):
         channel, adapter, opened = channel_for()
@@ -89,14 +91,15 @@ class GeneralGateTests(unittest.TestCase):
         self.assertEqual(adapter.prompts, [])
         self.assertTrue(channel._test_sender.sent, "the command was answered")
 
-    def test_a_request_naming_another_bot_still_gets_a_topic(self):
+    def test_a_request_naming_another_bot_gets_the_transport_choices(self):
         """Review: the coordinator's should_respond dropped "@CodexBot ..." as another peer's,
         and Codex left it to the coordinator -- nobody acted."""
         channel, adapter, opened = channel_for()
         run(channel.handle_event(admin("@CodexBot please check the CI flakes")))
         self.assertEqual(adapter.prompts, [])
-        self.assertEqual(len(opened), 1)
-        self.assertIn("@CodexBot please check the CI flakes", opened[0][1])
+        self.assertEqual(opened, [])
+        self.assertTrue(any("General is for setup" in m["text"]
+                            for m in channel._test_sender.sent), channel._test_sender.sent)
 
     def test_a_peers_request_in_general_is_still_acknowledged(self):
         channel, adapter, _ = channel_for()

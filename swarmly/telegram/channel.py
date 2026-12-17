@@ -80,6 +80,7 @@ if TYPE_CHECKING:  # pragma: no cover
 from swarmly.telegram.presence import Presence, Pulse, hold_action
 
 from swarmly.telegram import approval_card as approval_mod
+from swarmly.telegram import topic_cards as cards_mod
 from swarmly.telegram import authority
 from swarmly.telegram import control as control_mod
 from swarmly.telegram.control_center import ControlCenter
@@ -113,8 +114,7 @@ from swarmly.telegram.quota import describe_until, quota_resets_at, ttl_for
 from swarmly.telegram.model_list import available_models, cached_models, format_list
 from swarmly.telegram.redact import Redactor
 from swarmly import honeytokens as honeytokens_mod
-from swarmly.telegram.topic_open import (GENERAL_PEER_REPLY_CHARS, GENERAL_REPLY_CHARS,
-                                         MAX_POSTS_PER_HOUR, MAX_TOPICS_PER_HOUR,
+from swarmly.telegram.topic_open import (MAX_POSTS_PER_HOUR, MAX_TOPICS_PER_HOUR,
                                          REPORT_NOTE, SELF_TASK_NOTE,
                                          TOPIC_ASKED_NOTE, asks_for_topic, defuse_mentions,
                                          hands_over, issue_refs, parse_new_topic,
@@ -210,6 +210,11 @@ def _project_label(project: Any) -> str:
     if project is None:
         return "no project"
     return getattr(project, "repo", "") or getattr(project, "key", "") or "no project"
+
+
+#: ``_open_topic``/``_bind_new_topic_to_project`` sentinel: choose the project from the event
+#: (``_new_topic_project``); passing ``None`` means explicitly no project (an orphan topic).
+_AUTO_PROJECT = object()
 
 
 def _ref_state(state: Optional[str]) -> Optional[str]:
@@ -700,6 +705,7 @@ class ChannelEvent:
     reassembled: bool = False              # #29: the split parts of one reply, joined already
     from_model: bool = False               # a peer's post behind MODEL_MARK: a model's words
     real_ingress: bool = False             # set by event_from_aiogram: a Telegram update
+    general_status_turn: bool = False      # the read-only @coordinator status turn in General (#815)
 
 
 @dataclass(frozen=True)
@@ -1188,6 +1194,10 @@ class AgentChannel:
         # #674: the approval cards this bot posted, keyed by the commit they bind. Kept beside
         # the other state so a restart edits the live card instead of posting a second one.
         self._approval_cards: Dict[str, approval_mod.Card] = self._load_approval_cards()
+        # #815: the admin-opened topic cards (NEW_TOPIC suggestions and General request
+        # choices), keyed by their short card id, kept across restarts beside the other state.
+        self._topic_cards: Dict[str, cards_mod.Card] = self._load_topic_cards()
+        self._topic_card_lock = asyncio.Lock()
         #: The one PR lookup tried per commit and process, so a beat never shells out twice for
         #: the same card; empty is remembered too (a local-only branch is not retried at once).
         self._approval_pr_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
@@ -1843,6 +1853,11 @@ class AgentChannel:
             me = getattr(self.bot, "id", None)
             if me is not None and int(event.author_id) == int(me):
                 return False, "own message"
+
+        # #815: the read-only @coordinator status turn in General is the one model turn
+        # allowed there while General is transport-only; the coordinator answers it.
+        if getattr(event, "general_status_turn", False) and self.is_coordinator():
+            return True, "read-only status request in General"
 
         # Direct message from admin outside home channel is always answered
         in_home_channel = (self.config.identity.home_channel_id is None
@@ -13271,6 +13286,10 @@ class AgentChannel:
         text += self._memory_note(event)
         if not event.self_task and asks_for_topic(event.text or ""):
             text += f"\n\n{TOPIC_ASKED_NOTE}"
+        if getattr(event, "general_status_turn", False):
+            text += ("\n\n[Read-only status request in General: answer with a brief status of "
+                     "the swarm and what needs the admin. Do not open topics; to ask a project "
+                     "coordinator a question, start your reply with POST_TO_TOPIC: <topic id>.]")
         incoming = IncomingMessage(
             # Keep every mention and paragraph, especially in multi-recipient messages.
             text=text, author_alias=author_alias, author_id=event.author_id,
@@ -13288,7 +13307,8 @@ class AgentChannel:
             # Issue #31: this topic's reply budget -- the project's own, else the channel's.
             reply_chars=((project_settings.reply_chars if project_settings is not None else None)
                          or self.config.limits.reply_chars),
-            general_is_for_setup=self._work_moves_to_topics(event),
+            general_is_for_setup=(self._work_moves_to_topics(event)
+                                  and not getattr(event, "general_status_turn", False)),
             # #425: the admin's private chat: no peer sees a reply there, so its hand-offs
             # are placed by the transport (see _private_chat_handoffs).
             private_chat=is_admin_dm,
@@ -15561,35 +15581,10 @@ class AgentChannel:
         self.stats.handled += 1
         opened = parse_new_topic(body)
         if opened is not None:
-            return await self._open_topic(event, *opened)
+            return await self._suggest_topic(event, *opened)
         directed = parse_post_to_topic(body)
         if directed is not None:
             return await self._post_to_known_topic(event, *directed)
-        limit = GENERAL_PEER_REPLY_CHARS if event.author_is_bot else GENERAL_REPLY_CHARS
-        hands_off = bool(self._work_moves_to_topics(event) and [
-            p for p in self.assigned_peers(body)
-            if p.lower() != (self._asker(event) or "").lstrip("@").lower()
-            and str(self.config.peers.get(p, "")).lstrip("@").lower()
-            != (self._asker(event) or "").lstrip("@").lower()])
-        if self._work_moves_to_topics(event) and not is_command_reply(body) \
-                and (len(body) > limit or hands_off):
-            # Work in General: a substantial reply to a peer, or a long answer. It goes to the
-            # topic already about the same issue or PR when there is one, else a new topic
-            # (Efty: General is for setup, not development). Short answers stay.
-            known = self._topic_for_general_work(event, body)
-            if known is not None:
-                return await self._post_in_known_topic(event, body, known)
-            if (not event.author_is_bot or hands_off) and not _is_bus_echo(event):
-                # A bus echo is a step in work that is already going on somewhere: a fresh
-                # topic for the answer to it starts that work over without its context
-                # (round 2 export: three topics opened this way).
-                # A person's request is a new work item: it gets its own topic, and so does a
-                # hand-off (the export of a live test showed short hand-offs staying in
-                # General). Otherwise, between bots a topic is opened on purpose (NEW_TOPIC),
-                # never as a reaction to a reply: that spawned a topic per hop in a live
-                # test, each with a fresh context.
-                return await self._open_topic(event, title_from(event.text or ""), body,
-                                              moved=True)
         # With registry routing a reply is posted in its turn's topic, always: where a post goes
         # is the transport's decision in code, never one the reply's words steer (admin, 25 Oct:
         # a reply that named an item was moved into Swarm pulse).
@@ -15602,7 +15597,8 @@ class AgentChannel:
         suffix = f"\n\n({elapsed:.0f}s)" if elapsed >= 60 else ""
         reply_to_message_id = event.message_id if event.replies_to_bot else None
         shown = strip_report_marker(body) if report is not None else body
-        barred = self.token_barred(event.chat_id, event.thread_id)
+        status_turn = bool(getattr(event, "general_status_turn", False))
+        barred = None if status_turn else self.token_barred(event.chat_id, event.thread_id)
         if barred is not None:
             # Not posted, so not remembered or mirrored either (the gate keeps turns out of
             # here; this is the backstop when something gets past it).
@@ -15613,7 +15609,7 @@ class AgentChannel:
             sent = await self.send(f"{shown}{suffix}",
                                    reply_to_message_id=reply_to_message_id,
                                    chat_id=event.chat_id, thread_id=event.thread_id,
-                                   token=True)
+                                   token=not status_turn)
         self._log_topic(event.chat_id, event.thread_id, self.config.identity.alias, shown,
                         self.last_first_message_id)
         # #425: in the admin's private chat a hand-off is placed by the transport -- in the
@@ -17100,19 +17096,19 @@ class AgentChannel:
 
     async def _bind_new_topic_to_project(
         self, event: ChannelEvent, home: Any, thread_id: int,
-        project: Optional[Any] = None,
+        project: Any = _AUTO_PROJECT,
     ) -> Optional[str]:
-        """Bind a NEW_TOPIC to its project and create its worktree (#744).
+        """Bind a new topic to its project and create its worktree (#744).
 
-        *project* is the one :meth:`_new_topic_project` chose; ``None`` falls back to the
-        source topic's project. The new topic lives in the home group; its worktree is
-        created under the project's folder when the project uses worktrees. Returns the
-        project key bound, or ``None`` when there is no enabled project or the state store
-        is unavailable.
+        *project* is the one :meth:`_new_topic_project` chose; ``None`` is an orphan topic (no
+        project). The default sentinel falls back to the source topic's project for older
+        callers. The new topic lives in the home group; its worktree is created under the
+        project's folder when the project uses worktrees. Returns the project key bound, or
+        ``None`` when there is no project or the state store is unavailable.
         """
         if home is None:
             return None
-        if project is None:
+        if project is _AUTO_PROJECT:
             if event.thread_id is None:
                 return None
             project = self.router.project_for(event.chat_id, event.thread_id)
@@ -17557,23 +17553,43 @@ class AgentChannel:
                                chat_id=event.chat_id, thread_id=event.thread_id,
                                reply_to_message_id=event.message_id, notice=True)
 
-    def _topic_post_refusal(self, thread_id: Optional[int]) -> Optional[str]:
+    def _topic_post_refusal(self, event: ChannelEvent,
+                            thread_id: Optional[int]) -> Optional[str]:
         """Why ``POST_TO_TOPIC: <thread_id>`` cannot be carried out, or None when it can.
 
         The same checks the other routes make before a post goes into a topic: the target is
         known, is a work topic (never Swarm pulse), has not been found gone, and this agent
-        is the coordinator -- a plan spanning topics is the coordinator's, and any other
-        agent's post stays where its turn runs.
+        is the coordinator of where the turn runs (or the swarm coordinator) -- a plan
+        spanning topics is the coordinator's, and any other agent's post stays where its turn
+        runs. A post from a project topic stays within that project (slice 1's scope rule);
+        the swarm coordinator is the one exception, and General or an orphan has no project
+        to leak.
         """
         home = int(self.config.identity.home_channel_id or 0)
         if thread_id is None:
             return "it needs the numeric id of the topic, on the directive's own line"
-        if not self.is_coordinator():
+        swarm_coord = self.is_coordinator()
+        me = str(self.config.identity.alias or "").strip().lower()
+        try:
+            source_coord = str(self.routing_coordinator(event.chat_id, event.thread_id)
+                               or "").strip().lower()
+        except Exception:                          # noqa: BLE001 - unknown is not this bot
+            source_coord = ""
+        if not swarm_coord and source_coord != me:
             return "only the coordinator posts an assignment into another topic"
         if not self.topics.name(home, thread_id):
             return f"topic {thread_id} is not a topic this bot knows"
         if not self._work_topic((home, thread_id)) or (home, thread_id) in self._gone_topics:
             return f"topic {thread_id} is gone, or is not a work topic"
+        source_project = (self.router.project_for(event.chat_id, event.thread_id)
+                          if event.thread_id is not None else None)
+        target_project = self.router.project_for(home, thread_id)
+        if source_project is not None \
+                and _project_key(target_project) != _project_key(source_project) \
+                and not swarm_coord:
+            target = _project_key(target_project) or "none"
+            return (f"topic {thread_id} is in project {target}; "
+                    f"{source_project.key} cannot post across projects")
         now = self._clock()
         self._topic_posts = [t for t in self._topic_posts if now - t < 3600]
         if len(self._topic_posts) >= MAX_POSTS_PER_HOUR:
@@ -17590,7 +17606,7 @@ class AgentChannel:
         topic on the coordinator's own path -- an unlinked peer takes no turn there, which
         is the half of "carry the assignment over" a post alone does not do.
         """
-        refusal = self._topic_post_refusal(thread_id)
+        refusal = self._topic_post_refusal(event, thread_id)
         if refusal is not None:
             logger.info("POST_TO_TOPIC refused in topic %s: %s", event.thread_id, refusal)
             return await self.send(f"⚠️ POST_TO_TOPIC refused: {refusal}.",
@@ -17607,22 +17623,33 @@ class AgentChannel:
             event, message, (home, int(thread_id)), notice_verb="posted in")
 
     def _work_moves_to_topics(self, event: ChannelEvent) -> bool:
-        """Whether this message is in the home group's General with limits.work_in_topics on
-        (and a Telegram connection that can open topics)."""
+        """Whether this turn is in the home group's General, where the prompt says General is
+        for setup and work asks for a topic with NEW_TOPIC (#815: that now posts a card)."""
         home = self.config.identity.home_channel_id
         return (bool(getattr(self.config.limits, "work_in_topics", False))
                 and event.thread_id is None and home is not None
                 and int(event.chat_id) == int(home) and not event.self_task
                 and self.bot is not None)
 
-    async def _open_topic(self, event: ChannelEvent, title: str, brief: str,
-                          moved: bool = False) -> Any:
-        """NEW_TOPIC: open a forum topic for the brief (topic_open.py), or say why not.
-        ``moved``: the brief is this agent's reply to work started in General, posted in the
-        new topic instead; it already is the work, so nothing more is run."""
+    async def _open_topic(self, event: ChannelEvent, title: str, brief: str, *,
+                          project: Any = _AUTO_PROJECT,
+                          check_known: bool = True,
+                          from_card: bool = False,
+                          outcome: Optional[Dict[str, Any]] = None) -> Any:
+        """Open a forum topic for the brief (topic_open.py), or say why not.
+
+        A model reply never reaches this directly: ``NEW_TOPIC:`` posts a suggestion card and
+        the admin's Open tap opens the topic (#815). ``project`` overrides the project choice
+        (``None`` is an orphan topic); ``check_known`` skips the already-about-this-item rule
+        for a card whose brief was checked when the card was posted; ``from_card`` leaves a
+        failure to the card's callback answer instead of posting the brief in place.
+        """
         home = self.config.identity.home_channel_id
+        if outcome is not None:
+            outcome.clear()
+            outcome.update({"opened": False, "reason": "", "continued": None})
         hands = hands_over(brief, self._peer_handle())
-        if not moved:
+        if check_known:
             # A topic already about the same issue or PR takes the work (round 2 export:
             # "PR #37 re-review" was opened while a topic about #37 existed). With General and
             # pulse transport-only, only a topic explicitly linked to the item does: the
@@ -17632,6 +17659,8 @@ class AgentChannel:
             if known is not None and known not in self._dead_topics:
                 sent = await self._continue_in_topic(event, brief, known)
                 if known not in self._dead_topics:
+                    if outcome is not None:
+                        outcome["continued"] = known
                     return sent
                 # That topic turned out to be gone (deleted since): the work gets a topic of
                 # its own instead of being lost (live, 25 Oct: a round's assignment went to
@@ -17641,11 +17670,6 @@ class AgentChannel:
         self._topics_opened = [t for t in self._topics_opened if now - t < 3600]
         reason = ""
         thread_id: Optional[int] = None
-        refs = issue_refs(f"{title}\n{event.text or ''}\n{brief}" if moved else title)
-        if moved and refs and refs[0] not in title:
-            # Named after the item, not the first words of the message (round 2 export:
-            # "Copy — QA ready for 34").
-            title = f"{refs[0]} {title}"
         name = topic_name(self.config.identity.alias, title)
         if len(self._topics_opened) >= MAX_TOPICS_PER_HOUR:
             reason = f"{MAX_TOPICS_PER_HOUR} topics opened in the last hour already"
@@ -17657,15 +17681,12 @@ class AgentChannel:
                 thread_id = int(topic.message_thread_id)
             except Exception as exc:                       # noqa: BLE001 - reported in chat
                 reason = str(exc)
-        if (thread_id is None or home is None) and moved:
-            logger.warning("could not move work to topic %r: %s", name, reason)
-            sent = await self.send(brief, chat_id=event.chat_id, thread_id=event.thread_id,
-                                   token=True)
-            self._mirror_handoffs(brief, event.chat_id, event.thread_id,
-                                  self.last_first_message_id, asker=self._asker(event))
-            return sent
         if thread_id is None or home is None:
             logger.warning("could not open topic %r: %s", name, reason)
+            if outcome is not None:
+                outcome["reason"] = reason or "no Telegram connection"
+            if from_card:
+                return None
             why = (f"could not open a topic for this: {reason}; turn on Topics in the group "
                    "and give the bot the admin right to manage topics")
             if self.token_barred(event.chat_id, event.thread_id) is not None:
@@ -17681,20 +17702,13 @@ class AgentChannel:
         logger.info("opened topic %r (thread %s) for message %s", name, thread_id,
                     event.message_id)
         # #744: a new topic belongs to its project and gets its own worktree under the
-        # project folder, before the brief runs there. The project is the one the request
-        # names, else the source topic's (_new_topic_project).
+        # project folder, before the brief runs there. The project is the one the card
+        # stored, else the one the request names or the source topic's (_new_topic_project).
         source_project = (self.router.project_for(event.chat_id, event.thread_id)
                           if event.thread_id is not None else None)
-        target_project = self._new_topic_project(event, title, brief, source_project)
+        target_project = (self._new_topic_project(event, title, brief, source_project)
+                          if project is _AUTO_PROJECT else project)
         await self._bind_new_topic_to_project(event, home, thread_id, target_project)
-        if moved:
-            # Mentions defused: quoting "@peer do X" must not hand the peer a second turn.
-            quoted = defuse_mentions(" ".join((event.text or "").split())[:300])
-            await self.send(f"Moved here from General. The request:\n> {quoted}",
-                            chat_id=home, thread_id=thread_id, silent=True)
-            # A bot never receives its own posts: its topic memory learns the task here.
-            self._log_topic(home, thread_id, self._alias_for(event), event.text or "",
-                            self.last_first_message_id)
         # Carry the source discussion's shared plan into the new topic's opening brief (#498).
         # Topic sessions stay isolated, so the coordinator's plan is copied deliberately when
         # it opens a work topic, and later turns there do not depend on the source session.
@@ -17719,13 +17733,12 @@ class AgentChannel:
                         self.last_first_message_id)
         self._mirror_handoffs(brief, home, thread_id, self.last_first_message_id,
                               asker=self._asker(event))
-        verb = "moved this to" if moved else "opened"
-        sent = await self.send(f"↪ {verb} topic «{name}»: {topic_link(home, thread_id)}",
+        sent = await self.send(f"↪ opened topic «{name}»: {topic_link(home, thread_id)}",
                                chat_id=event.chat_id, thread_id=event.thread_id,
-                               reply_to_message_id=event.message_id if moved else None,
                                notice=True)
-        if moved:
-            return sent
+        if outcome is not None:
+            outcome.update({"opened": True, "thread_id": thread_id, "name": name,
+                            "project": _project_key(target_project)})
         if not hands:
             # Not addressed to a peer: the brief is this agent's own task, in the new topic.
             # A peer named further down (to confirm scope, say) still sees the brief.
@@ -17759,15 +17772,6 @@ class AgentChannel:
         """
         return self._linked_topic(about)
 
-    def _topic_for_general_work(self, event: ChannelEvent,
-                                body: str) -> Optional[Tuple[int, int]]:
-        """Where a substantial reply in General belongs: the topic its items already have.
-
-        The message and the answer are read together -- an answer naming the item is about it
-        even when the hand-off did not (#457) -- through the same helper a brief uses.
-        """
-        return self.topic_for_text(f"{event.text or ''}\n{body}")
-
     def _transport_only_on(self) -> bool:
         """General and Swarm pulse are transport-only -- no model turn there, nothing from token
         space posted there -- with ``limits.general_turns: never``, and always on a bot that
@@ -17799,11 +17803,282 @@ class AgentChannel:
         None: it may be posted."""
         return self._home_place(chat_id, thread_id) if self._transport_only_on() else None
 
+    # -- admin-opened topic cards (#815) --------------------------------------------------
+    def _topic_cards_path(self) -> Optional[Path]:
+        return _state_file(self.config, "topic-cards")
+
+    def _load_topic_cards(self) -> Dict[str, cards_mod.Card]:
+        """Cards this bot posted before a restart, so an admin tap still opens their topic."""
+        path = self._topic_cards_path()
+        if path is None or not path.is_file():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            logger.warning("topic cards: unreadable %s; starting fresh", path)
+            return {}
+        rows = data.get("cards") if isinstance(data, dict) else None
+        out: Dict[str, cards_mod.Card] = {}
+        for row in rows or ():
+            card = cards_mod.card_from_dict(row)
+            if card is not None:
+                out[card.id] = card
+        return out
+
+    def _save_topic_cards(self) -> None:
+        path = self._topic_cards_path()
+        if path is None:
+            return
+        try:
+            rows = [cards_mod.card_to_dict(card)
+                    for card in list(self._topic_cards.values())[-200:]]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(f".tmp-{os.getpid()}")
+            tmp.write_text(json.dumps({"cards": rows}, indent=1, sort_keys=True),
+                           encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            logger.warning("topic cards: could not save %s", path, exc_info=True)
+
+    def _topic_card_text(self, card: cards_mod.Card) -> str:
+        if card.kind == cards_mod.GENERAL:
+            return cards_mod.render_general(card)
+        return cards_mod.render_suggestion(card, self.config.identity.alias)
+
+    async def _send_topic_card(self, card: cards_mod.Card, text: str) -> Optional[int]:
+        """Post a card with its buttons; without a Telegram connection the words still go out."""
+        rows = cards_mod.keyboard(card)
+        bot = getattr(self, "bot", None)
+        message_id: Optional[int] = None
+        if bot is not None and callable(getattr(bot, "send_message", None)):
+            kwargs: Dict[str, Any] = {
+                "chat_id": int(card.chat_id),
+                "text": self.format_outgoing(text),
+                "reply_markup": self._markup(rows),
+                "disable_web_page_preview": True,
+            }
+            if card.thread_id is not None:
+                kwargs["message_thread_id"] = int(card.thread_id)
+            try:
+                with _api_kind("other"):
+                    sent = await bot.send_message(**kwargs)
+            except Exception:                       # noqa: BLE001 - the words still go out
+                logger.warning("topic cards: could not post card %s", card.id, exc_info=True)
+            else:
+                message_id = getattr(sent, "message_id", None)
+        if message_id is not None:
+            card.message_id = int(message_id)
+            return card.message_id
+        return await self.send(
+            text + "\n\n(The buttons could not be delivered; the admin can still ask for a "
+                   "topic with the command.)",
+            chat_id=card.chat_id, thread_id=card.thread_id, notice=True)
+
+    async def _edit_topic_card(self, card: cards_mod.Card, text: str) -> None:
+        bot = getattr(self, "bot", None)
+        if bot is None or not card.message_id \
+                or not callable(getattr(bot, "edit_message_text", None)):
+            return
+        try:
+            with _api_kind("other"):
+                await bot.edit_message_text(
+                    chat_id=int(card.chat_id), message_id=int(card.message_id),
+                    text=self.format_outgoing(text),
+                    reply_markup=self._markup(cards_mod.keyboard(card)),
+                    disable_web_page_preview=True)
+        except Exception:                           # noqa: BLE001 - the card still stands
+            logger.warning("topic cards: could not edit card %d", card.message_id,
+                           exc_info=True)
+
+    async def _suggest_topic(self, event: ChannelEvent, title: str, brief: str) -> Any:
+        """NEW_TOPIC: post a suggestion card; only the admin's Open tap opens the topic."""
+        about = f"{title}\n{brief}"
+        known = self._topic_for_brief(about)
+        if known is not None and known not in self._dead_topics:
+            sent = await self._continue_in_topic(event, brief, known)
+            if known not in self._dead_topics:
+                return sent
+            logger.info("topic %s is gone; posting a suggestion card for the work", known[1])
+        source_project = (self.router.project_for(event.chat_id, event.thread_id)
+                          if event.thread_id is not None else None)
+        target_project = self._new_topic_project(event, title, brief, source_project)
+        card = cards_mod.Card(
+            id=cards_mod.new_id(), kind=cards_mod.SUGGESTION,
+            chat_id=int(event.chat_id), thread_id=event.thread_id,
+            title=title, brief=brief, project=_project_key(target_project) or "",
+            source_chat_id=int(event.chat_id), source_thread_id=event.thread_id,
+            source_message_id=event.message_id, source_text=event.text or "",
+            author_id=event.author_id, author_username=event.author_username or "",
+            author_is_bot=bool(event.author_is_bot), created_at=self._clock(),
+        )
+        while card.id in self._topic_cards:
+            card.id = cards_mod.new_id()
+        self._topic_cards[card.id] = card
+        sent = await self._send_topic_card(
+            card, cards_mod.render_suggestion(card, self.config.identity.alias))
+        self._save_topic_cards()
+        logger.info("topic card %s suggests %r (project %r)", card.id, title,
+                    card.project or "none")
+        return sent
+
+    def _coordinator_status_request(self, event: ChannelEvent) -> bool:
+        """Whether a person asks the coordinator for status in General (the one allowed turn)."""
+        text = event.text or ""
+        if not re.search(r"(?i)\bstatus\b", text):
+            return False
+        if re.search(r"(?i)(?:^|\s)@?coordinator\b", text):
+            return True
+        low = text.lower()
+        names = {str(getattr(self.config.identity, "name", "") or "").lstrip("@").lower(),
+                 str(getattr(self.config.identity, "alias", "") or "").lower()}
+        return any(name and re.search(r"@" + re.escape(name) + r"\b", low)
+                   for name in names)
+
+    async def _general_work_reply(self, event: ChannelEvent) -> Any:
+        """A person's work request in General: transport reply with buttons, no topic, no turn."""
+        text = event.text or ""
+        title = title_from(text) or "Request from General"
+        asker = f"@{event.author_username}" if event.author_username else "the admin"
+        brief = f"Request from {asker} in General:\n\n{text.strip()}"
+        asked = re.search(r"\bproject\s+[`\"']?([\w./-]+)", text, re.IGNORECASE)
+        if asked and self.router.project_named(text) is None:
+            # Named a project the swarm does not know (or several): say so in the topic, so
+            # nobody works on it in whatever folder the topic falls back to (live, 16 Dec).
+            brief += (f"\n\n(No single project here matches '{asked.group(1)}', so this topic "
+                      "is not bound to a project and runs in the default folder. Create and "
+                      "bind it with /project new <key> <owner/repo> and /project bind <key>, "
+                      "before any work on that code.)")
+        projects = sorted(
+            key for key, proj in self.effective_projects().items()
+            if getattr(proj, "enabled", True))
+        card = cards_mod.Card(
+            id=cards_mod.new_id(), kind=cards_mod.GENERAL,
+            chat_id=int(event.chat_id), thread_id=None,
+            title=title, brief=brief, projects=projects,
+            source_chat_id=int(event.chat_id), source_thread_id=None,
+            source_message_id=event.message_id, source_text=text,
+            author_id=event.author_id, author_username=event.author_username or "",
+            author_is_bot=False, created_at=self._clock(),
+        )
+        while card.id in self._topic_cards:
+            card.id = cards_mod.new_id()
+        self._topic_cards[card.id] = card
+        sent = await self._send_topic_card(card, cards_mod.render_general(card))
+        self._save_topic_cards()
+        logger.info("general gate: replied with topic choices for %s's request in General",
+                    asker)
+        return sent
+
+    async def handle_topic_card_press(self, data: str, user_id: Any) -> str:
+        """One press on a topic card: admin-only, Open/Dismiss or a General project pick."""
+        parsed = cards_mod.parse_callback(data)
+        if parsed is None:
+            return "That button is not a topic card."
+        try:
+            is_admin = int(user_id) == int(self.config.identity.admin_user_id)
+        except (TypeError, ValueError):
+            is_admin = False
+        if not is_admin:
+            self.stats.ignored += 1
+            return "Only the admin can open topics."
+        action, card_id, choice = parsed
+        async with self._topic_card_lock:
+            card = self._topic_cards.get(card_id)
+            if card is None:
+                return "That topic card is no longer live."
+            if card.state == cards_mod.OPENED:
+                return f"That card is already opened: topic {card.opened_thread_id}."
+            if card.state == cards_mod.DISMISSED:
+                return "That card was dismissed."
+            if action == "dismiss":
+                if card.kind == cards_mod.GENERAL:
+                    return "This card has no dismiss button."
+                card.state = cards_mod.DISMISSED
+                self._save_topic_cards()
+                await self._edit_topic_card(
+                    card, self._topic_card_text(card) + "\n\n✖️ Dismissed by the admin.")
+                logger.info("topic card %s dismissed by %s", card.id, user_id)
+                return "Dismissed."
+            if card.kind == cards_mod.SUGGESTION:
+                if action != "open":
+                    return "That action is not for this card."
+                return await self._open_suggestion_card(card, user_id)
+            if card.kind == cards_mod.GENERAL:
+                if action != "pick":
+                    return "Pick a project or an orphan topic on the card."
+                return await self._open_general_card(card, choice, user_id)
+            return "That card is not valid."
+
+    def _card_event(self, card: cards_mod.Card) -> ChannelEvent:
+        """The source message's event, rebuilt for a card's Open tap."""
+        return ChannelEvent(
+            text=card.source_text,
+            chat_id=int(card.source_chat_id or card.chat_id),
+            author_id=card.author_id,
+            author_username=card.author_username or None,
+            author_is_bot=card.author_is_bot,
+            message_id=card.source_message_id,
+            thread_id=card.source_thread_id,
+            general_status_turn=False,
+        )
+
+    def _card_project(self, key: str) -> Tuple[Optional[Any], str]:
+        """``(project, refusal)`` for a stored project key; ``""`` means orphan (no project)."""
+        if not key:
+            return None, ""
+        project = self.effective_projects().get(key)
+        if project is None or not getattr(project, "enabled", True):
+            return None, f"Project '{key}' is no longer active."
+        return project, ""
+
+    async def _card_open(self, card: cards_mod.Card, project: Optional[Any],
+                         user_id: Any) -> str:
+        """Open the card's topic; on success mark and edit the card, else answer the reason."""
+        outcome: Dict[str, Any] = {}
+        await self._open_topic(self._card_event(card), card.title, card.brief,
+                               project=project, check_known=False, from_card=True,
+                               outcome=outcome)
+        if not outcome.get("opened"):
+            reason = outcome.get("reason") or "unknown error"
+            return f"Could not open the topic: {reason}."
+        card.state = cards_mod.OPENED
+        card.opened_thread_id = int(outcome["thread_id"])
+        card.opened_name = str(outcome.get("name") or "")
+        try:
+            card.opened_by = int(user_id)
+        except (TypeError, ValueError):
+            card.opened_by = None
+        self._save_topic_cards()
+        link = topic_link(card.chat_id, card.opened_thread_id)
+        await self._edit_topic_card(
+            card, self._topic_card_text(card) + f"\n\n✅ Opened: {link}")
+        return f"Opened topic «{card.opened_name}»."
+
+    async def _open_suggestion_card(self, card: cards_mod.Card, user_id: Any) -> str:
+        project, refusal = self._card_project(card.project)
+        if refusal:
+            return refusal
+        return await self._card_open(card, project, user_id)
+
+    async def _open_general_card(self, card: cards_mod.Card, choice: str,
+                                 user_id: Any) -> str:
+        key = cards_mod.choice_key(card, choice)
+        if key is None:
+            return "That choice is not on this card."
+        project, refusal = self._card_project(key)
+        if refusal:
+            return refusal
+        card.project = key
+        return await self._card_open(card, project, user_id)
+
     async def _general_request(self, event: ChannelEvent) -> Optional[Any]:
-        """A person's message in General, with limits.general_turns "never": the coordinator
-        opens a topic for it whichever bot it names (the named bot is addressed again in the
-        topic, by the request quoted there); every other bot leaves it to the coordinator.
-        None: not such a message, the normal path goes on."""
+        """A person's message in General while it is transport-only.
+
+        A work request gets the transport's own reply with buttons (one per active project and
+        one for an orphan topic), never a topic or a model turn. The one exception is
+        ``@coordinator status``: a read-only status turn for the coordinator. Other bots leave
+        the message to the coordinator. None: not such a message, the normal path goes on.
+        """
         if not self._transport_only_on():
             return None
         if event.self_task or event.author_is_bot or \
@@ -17812,10 +18087,15 @@ class AgentChannel:
         if parse_command(event.text or "") is not None or not self._may_start_turns(event):
             return None                                    # commands and strangers as today
         if not self.is_coordinator():
-            logger.info("general gate: a person's request in General -- the coordinator "
-                        "opens a topic for it")
+            logger.info("general gate: a person's message in General -- the coordinator "
+                        "answers it")
             return ""
-        return await self._topic_for_general(event)
+        if self._coordinator_status_request(event):
+            logger.info("general gate: read-only status request for the coordinator")
+            event.general_status_turn = True
+            return None
+        sent = await self._general_work_reply(event)
+        return "" if sent is None else sent
 
     async def _general_gate(self, event: ChannelEvent) -> Optional[Any]:
         """None: the turn may run here. Otherwise this message gets no turn where it is, and
@@ -17830,6 +18110,8 @@ class AgentChannel:
         where = self._transport_only_place(event)
         if where is None:
             return None
+        if getattr(event, "general_status_turn", False) and where == "General":
+            return None if self.is_coordinator() else ""
         if event.self_task:
             place = self._work_place()
             if place is not None:
@@ -17858,28 +18140,10 @@ class AgentChannel:
             return ""
         if not self.is_coordinator():
             logger.info("general gate: a person's request in General -- the coordinator "
-                        "opens a topic for it")
+                        "answers it")
             return ""
-        return await self._topic_for_general(event)
-
-    async def _topic_for_general(self, event: ChannelEvent) -> Any:
-        """A person typed work in General: open a topic for it, link the coordinator (this
-        bot), take the request there as the first message, and say so in General."""
-        text = event.text or ""
-        words = [w for w in text.split() if not w.startswith("@")]   # the title, not the bots
-        title = " ".join(words[:8])[:60] or "Request from General"
-        asker = f"@{event.author_username}" if event.author_username else "the admin"
-        brief = f"Request from {asker} in General:\n\n{text.strip()}"
-        asked = re.search(r"\bproject\s+[`\"']?([\w./-]+)", text, re.IGNORECASE)
-        if asked and self.router.project_named(text) is None:
-            # Named a project the swarm does not know (or several): say so in the topic, so
-            # nobody works on it in whatever folder the topic falls back to (live, 16 Dec).
-            brief += (f"\n\n(No single project here matches '{asked.group(1)}', so this topic "
-                      "is not bound to a project and runs in the default folder. Create and "
-                      "bind it with /project new <key> <owner/repo> and /project bind <key>, "
-                      "before any work on that code.)")
-        logger.info("general gate: opening a topic for %s's request in General", asker)
-        return await self._open_topic(event, title, brief)
+        sent = await self._general_work_reply(event)
+        return "" if sent is None else sent
 
     async def _continue_in_topic(self, event: ChannelEvent, brief: str,
                                  topic: Tuple[int, int]) -> Any:
@@ -20044,6 +20308,20 @@ class AgentChannel:
         Telegram button that is never answered spins for the presser until it times out.
         """
         data = str(getattr(callback, "data", "") or "")
+        if data.startswith(cards_mod.PREFIX):
+            # #815: a topic card (NEW_TOPIC suggestion or General request choices). Admin
+            # only; answered in the chat like every other button, and the card state decides
+            # what the tap does.
+            user = getattr(callback, "from_user", None)
+            user_id = int(getattr(user, "id", 0) or 0)
+            text = await self.handle_topic_card_press(data, user_id)
+            answer = getattr(callback, "answer", None)
+            if answer is not None:
+                try:
+                    await answer(text[:200])
+                except Exception:       # noqa: BLE001 - the press already happened
+                    logger.warning("topic cards: could not answer the press", exc_info=True)
+            return
         if not data.startswith(press_mod.PREFIX):
             return                          # somebody else's keyboard: not ours to answer
         user = getattr(callback, "from_user", None)
@@ -20220,12 +20498,6 @@ GROUP_MESSAGES_PER_MINUTE = 18
 HANDOFF_NOTE_SECONDS = 1800.0
 
 
-def _is_bus_echo(event: "ChannelEvent") -> bool:
-    """A peer's answer to bus mail, as poll.py posts it ("[gitbus ← sender] ...")."""
-    return bool(event.author_is_bot) and _BUS_ECHO.match(event.text or "") is not None
-
-
-_BUS_ECHO = re.compile(r"^\s*(?:@\w+[\s:,]*)*(?:\[[^\]\n]{1,40}\]\s*)?\[gitbus \u2190 ")
 #: Progress a topic's bot-turn cap resets on (see ``_note_progress``).
 _COMMIT_LINK = re.compile(r"github\.com/[\w.-]+/[\w.-]+/commit/([0-9a-f]{7,40})")
 #: Run by the bot that handed work to a peer that never answered (check_stalled_handoffs).

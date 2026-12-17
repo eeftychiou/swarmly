@@ -1,0 +1,393 @@
+"""Admin-only topic opening (#815): General reply buttons and NEW_TOPIC suggestion cards.
+
+No bot opens a topic. A person's request in General is answered by the transport itself with
+buttons (one per active project and one for an orphan topic); a model's ``NEW_TOPIC:`` reply
+posts an Open/Dismiss suggestion card in the same place; only the admin's tap opens the topic,
+and a non-admin tap is refused. Card state (title, project, brief) lives beside the bot's state
+so a card survives a restart, while callback_data carries only a short card id.
+"""
+
+from __future__ import annotations
+
+import types
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from swarmly.telegram.adapters.base import AdapterReply
+from tests.test_telegram_channel import ADMIN_ID, GROUP, event, make_channel, make_config, run
+from tests.test_topic_open import Scripted, ask, drain
+
+
+class CardBot:
+    """The Telegram calls the card flow makes, recorded instead of sent."""
+
+    def __init__(self):
+        self.id = None
+        self.sent = []
+        self.edits = []
+        self.created = []
+        self.next_id = 500
+        self.fail = None
+
+    async def create_forum_topic(self, chat_id, name):
+        if self.fail:
+            raise RuntimeError(self.fail)
+        self.created.append((chat_id, name))
+        return types.SimpleNamespace(message_thread_id=40 + len(self.created))
+
+    async def send_message(self, **kwargs):
+        self.sent.append(kwargs)
+        self.next_id += 1
+        return types.SimpleNamespace(message_id=self.next_id)
+
+    async def edit_message_text(self, **kwargs):
+        self.edits.append(kwargs)
+        return types.SimpleNamespace(message_id=kwargs.get("message_id"))
+
+
+def flatten(markup):
+    """``[(label, callback_data)]`` for a plain-dict or aiogram markup."""
+    rows = markup["inline_keyboard"] if isinstance(markup, dict) else markup.inline_keyboard
+    out = []
+    for row in rows:
+        for button in row:
+            if isinstance(button, dict):
+                out.append((button.get("text"), button.get("callback_data")))
+            else:
+                out.append((getattr(button, "text", None),
+                            getattr(button, "callback_data", None)))
+    return out
+
+
+def callback(data, user=ADMIN_ID):
+    answered = []
+
+    async def answer(text=""):
+        answered.append(text)
+
+    return (types.SimpleNamespace(data=data, from_user=types.SimpleNamespace(id=user),
+                                  answer=answer), answered)
+
+
+def channel_with(adapter, config=None, **overrides):
+    if config is None:
+        limits = {"general_turns": "never", "min_seconds_between_messages": 0}
+        limits.update(overrides.pop("limits", {}))
+        config = make_config(limits=limits, **overrides)
+    channel = make_channel(config, adapter=adapter)
+    channel.is_coordinator = lambda *a, **k: True
+    bot = CardBot()
+    channel.bot = bot
+    return channel, bot
+
+
+class SuggestionCardTests(unittest.TestCase):
+    """NEW_TOPIC: posts a card; only the admin's Open tap opens a topic."""
+
+    def scenario(self, adapter=None, config=None, **overrides):
+        adapter = adapter or Scripted("NEW_TOPIC: research\nCompare the two APIs.",
+                                      "REPORT_BACK: done")
+        channel, bot = channel_with(adapter, config=config, **overrides)
+        return channel, bot, adapter
+
+    def test_new_topic_posts_a_card_and_opens_nothing_until_the_admin_taps(self):
+        channel, bot, adapter = self.scenario()
+
+        async def go():
+            await channel.handle_event(ask("@HermesBot look into the APIs", thread_id=9400,
+                                           message_id=7))
+            await drain(channel)
+        run(go())
+        self.assertEqual(bot.created, [], "NEW_TOPIC opened a topic on its own")
+        self.assertEqual(len(adapter.seen), 1, "the brief must not run before the admin opens")
+        card = bot.sent[-1]
+        self.assertIn("research", card["text"])
+        buttons = flatten(card["reply_markup"])
+        self.assertEqual([label for label, _ in buttons], ["Open", "Dismiss"])
+        self.assertTrue(all(len(str(data).encode()) <= 64 for _, data in buttons), buttons)
+        self.assertNotIn("research", buttons[0][1])
+        self.assertNotIn("Compare", buttons[0][1])
+
+        cb, answered = callback(buttons[0][1])
+
+        async def tap():
+            await channel._on_aiogram_callback(cb)
+            await drain(channel)
+        run(tap())
+        self.assertEqual(bot.created, [(GROUP, "Hermes: research")])
+        self.assertEqual(len(adapter.seen), 2)
+        self.assertIn("You opened this topic", adapter.seen[1].text)
+        self.assertTrue(answered, "the callback was never answered")
+        # A second tap on the opened card opens no second topic.
+        cb2, answered2 = callback(buttons[0][1])
+        run(channel._on_aiogram_callback(cb2))
+        self.assertEqual(len(bot.created), 1)
+        self.assertTrue(answered2 and "already" in answered2[0].lower(), answered2)
+
+    def test_a_non_admin_tap_is_refused_and_opens_nothing(self):
+        channel, bot, _ = self.scenario()
+
+        async def go():
+            await channel.handle_event(ask("@HermesBot look into the APIs", thread_id=9400,
+                                           message_id=7))
+            await drain(channel)
+        run(go())
+        self.assertTrue(bot.sent, "no suggestion card was posted")
+        buttons = flatten(bot.sent[-1]["reply_markup"])
+        cb, answered = callback(buttons[0][1], user=42)
+
+        async def tap():
+            await channel._on_aiogram_callback(cb)
+        run(tap())
+        self.assertEqual(bot.created, [])
+        self.assertTrue(answered and "admin" in answered[0].lower(), answered)
+
+    def test_dismiss_closes_the_card_and_opens_nothing(self):
+        channel, bot, _ = self.scenario()
+
+        async def go():
+            await channel.handle_event(ask("@HermesBot look into the APIs", thread_id=9400,
+                                           message_id=7))
+            await drain(channel)
+        run(go())
+        buttons = flatten(bot.sent[-1]["reply_markup"])
+        cb, answered = callback(buttons[1][1])
+
+        async def tap():
+            await channel._on_aiogram_callback(cb)
+        run(tap())
+        self.assertEqual(bot.created, [])
+        self.assertTrue(answered, "the callback was never answered")
+        self.assertTrue(bot.edits, "the dismissed card was not edited")
+        self.assertEqual(flatten(bot.edits[-1]["reply_markup"]), [])
+
+    def test_the_card_survives_a_restart(self):
+        with TemporaryDirectory() as tmp:
+            config = make_config(
+                limits={"general_turns": "never", "min_seconds_between_messages": 0},
+                state={"dir": tmp},
+            )
+            config.source_path = Path(tmp) / "config.yaml"
+            first, bot = channel_with(Scripted("NEW_TOPIC: research\nCompare the two APIs."),
+                                      config=config)
+            run(first.handle_event(ask("@HermesBot look into the APIs", thread_id=9400,
+                                       message_id=7)))
+            self.assertTrue(bot.sent, "no suggestion card was posted")
+            open_data = flatten(bot.sent[-1]["reply_markup"])[0][1]
+
+            second, bot2 = channel_with(Scripted("REPORT_BACK: done"), config=config)
+            cb, _ = callback(open_data)
+            run(second._on_aiogram_callback(cb))
+            self.assertEqual(bot2.created, [(GROUP, "Hermes: research")],
+                             "a card posted before a restart could not be opened")
+
+
+class GeneralCardTests(unittest.TestCase):
+    """A person's request in General: transport reply with buttons, no work turn."""
+
+    def test_general_replies_with_buttons_and_opens_no_topic_or_turn(self):
+        with TemporaryDirectory() as tmp:
+            adapter = Scripted("a model turn must not run")
+            channel, bot = channel_with(
+                adapter,
+                projects={"presshub": {"repo": "eeftychiou/presshub", "cwd": tmp}},
+            )
+            channel.sent = []
+            original_send = channel.send
+
+            async def capture(text, **kw):
+                channel.sent.append((text, kw))
+                return await original_send(text, **kw)
+            channel.send = capture
+
+            async def go():
+                await channel.handle_event(ask("@HermesBot start work on project presshub"))
+                await drain(channel)
+            run(go())
+            self.assertEqual(adapter.seen, [], "a work turn ran in General")
+            self.assertEqual(bot.created, [], "General opened a topic on its own")
+            card = bot.sent[-1]
+            self.assertIn("General is for setup", card["text"])
+            buttons = flatten(card["reply_markup"])
+            labels = [label for label, _ in buttons]
+            self.assertIn("presshub", labels)
+            self.assertEqual(labels[-1], "Orphan topic")
+            self.assertTrue(all(len(str(data).encode()) <= 64 for _, data in buttons))
+            self.assertFalse(any("presshub" in str(data) for _, data in buttons),
+                             "the project key rides in card state, not callback_data")
+            orphan = buttons[-1]
+            cb, answered = callback(orphan[1])
+
+            async def tap():
+                await channel._on_aiogram_callback(cb)
+                await drain(channel)
+            run(tap())
+            self.assertEqual(len(bot.created), 1, "the admin's tap did not open a topic")
+            self.assertTrue(answered)
+            thread = bot.created[0] and 41
+            first = [(text, kw) for text, kw in channel.sent
+                     if kw.get("thread_id") == thread and "Request from @alice" in text]
+            self.assertTrue(first, "the request was not posted as the topic's first message")
+
+    def test_the_project_button_binds_the_topic_to_that_project(self):
+        with TemporaryDirectory() as tmp:
+            adapter = Scripted("no turn")
+            channel, bot = channel_with(
+                adapter, projects={"presshub": {"repo": "eeftychiou/presshub", "cwd": tmp}})
+            bound = []
+            original_bind = channel._bind_new_topic_to_project
+
+            async def capture_bind(ev, home, thread_id, project=None):
+                bound.append((thread_id, getattr(project, "key", None)))
+                return await original_bind(ev, home, thread_id, project)
+            channel._bind_new_topic_to_project = capture_bind
+            run(channel.handle_event(ask("@HermesBot start work on project presshub")))
+            card = bot.sent[-1]
+            data = next(data for label, data in flatten(card["reply_markup"])
+                        if label == "presshub")
+            cb, answered = callback(data)
+
+            async def tap():
+                await channel._on_aiogram_callback(cb)
+                await drain(channel)
+            run(tap())
+            self.assertTrue(answered)
+            self.assertEqual(bot.created, [(GROUP, "Hermes: start work on project presshub")])
+            self.assertEqual(bound, [(41, "presshub")])
+
+    def test_a_non_admin_tap_on_the_general_card_is_refused(self):
+        with TemporaryDirectory() as tmp:
+            channel, bot = channel_with(
+                Scripted("no turn"), projects={"presshub": {"repo": "org/presshub", "cwd": tmp}})
+            run(channel.handle_event(ask("@HermesBot start work on project presshub")))
+            buttons = flatten(bot.sent[-1]["reply_markup"])
+            cb, answered = callback(buttons[0][1], user=42)
+            run(channel._on_aiogram_callback(cb))
+            self.assertEqual(bot.created, [])
+            self.assertTrue(answered and "admin" in answered[0].lower(), answered)
+
+    def test_an_unknown_project_hint_names_project_new_not_add(self):
+        channel, bot = channel_with(Scripted("no turn"))
+        channel.sent = []
+        original_send = channel.send
+
+        async def capture(text, **kw):
+            result = await original_send(text, **kw)
+            channel.sent.append((text, kw, result))
+            return result
+        channel.send = capture
+
+        async def go():
+            await channel.handle_event(ask("@HermesBot start work on project presshub"))
+            await drain(channel)
+        run(go())
+        buttons = flatten(bot.sent[-1]["reply_markup"])
+        cb, _ = callback(buttons[-1][1])
+
+        async def tap():
+            await channel._on_aiogram_callback(cb)
+            await drain(channel)
+        run(tap())
+        briefs = [text for text, kw, result in channel.sent
+                  if kw.get("thread_id") == 41 and result is not None]
+        self.assertTrue(briefs, channel.sent)
+        self.assertIn("/project new", briefs[0])
+        self.assertNotIn("/project add", briefs[0])
+
+    def test_only_the_coordinator_answers_a_persons_request_in_general(self):
+        adapter = Scripted("no turn")
+        channel, bot = channel_with(adapter)
+        channel.is_coordinator = lambda *a, **k: False
+        run(channel.handle_event(ask("@HermesBot start work on project presshub")))
+        self.assertEqual(adapter.seen, [])
+        self.assertEqual(bot.sent, [])
+        self.assertEqual(bot.created, [])
+
+
+class StatusExceptionTests(unittest.TestCase):
+    """@coordinator status is the one model turn allowed in General (read-only)."""
+
+    def test_coordinator_status_runs_in_general_and_can_ask_a_topic(self):
+        adapter = Scripted("Swarm status: all clear.",
+                           "POST_TO_TOPIC: 42\n@CodexBot how is the work on #12 going?")
+        channel, bot = channel_with(adapter)
+        channel.topics.remember(GROUP, 42, "presshub work")
+        channel.sent = []
+        original_send = channel.send
+
+        async def capture(text, **kw):
+            result = await original_send(text, **kw)
+            channel.sent.append((text, kw, result))
+            return result
+        channel.send = capture
+
+        async def go():
+            await channel.handle_event(ask("@coordinator status", message_id=1))
+            await channel.handle_event(ask("@coordinator status again", message_id=2))
+            await drain(channel)
+        run(go())
+        self.assertEqual(len(adapter.seen), 2, "the coordinator's status turn did not run")
+        self.assertEqual(bot.created, [])
+        general = [(text, kw) for text, kw, result in channel.sent
+                   if kw.get("thread_id") is None and result is not None
+                   and "Swarm status" in text]
+        self.assertTrue(general, "the status answer was not posted in General")
+        self.assertTrue(any("Swarm status" in s["text"]
+                            for s in channel._test_sender.sent),
+                        "the General send was refused, not posted")
+        posted = [(text, kw) for text, kw, result in channel.sent
+                  if kw.get("thread_id") == 42 and result is not None]
+        self.assertTrue(any("how is the work on #12 going?" in t for t, _ in posted), posted)
+
+    def test_a_non_coordinator_answers_no_status_request(self):
+        adapter = Scripted("I should not answer.")
+        channel, bot = channel_with(adapter)
+        channel.is_coordinator = lambda *a, **k: False
+        run(channel.handle_event(ask("@coordinator status", message_id=1)))
+        self.assertEqual(adapter.seen, [])
+        self.assertEqual(bot.sent, [])
+
+
+class PostToTopicScopeTests(unittest.TestCase):
+    """A project coordinator may post only inside its project; the swarm coordinator is the
+    one exception, and General or an orphan topic has no project to leak."""
+
+    def channel(self):
+        with TemporaryDirectory() as tmp:
+            channel, _ = channel_with(
+                Scripted("no turn"),
+                projects={
+                    "alpha": {"repo": "org/alpha", "cwd": tmp, "topics": [42, 44]},
+                    "beta": {"repo": "org/beta", "cwd": tmp, "topics": [43]},
+                },
+            )
+        channel.is_coordinator = lambda *a, **k: False
+        channel.routing_coordinator = lambda chat_id, thread_id: "Hermes"
+        for thread in (42, 43, 44, 46):
+            channel.topics.remember(GROUP, thread, f"topic {thread}")
+        return channel
+
+    def test_a_project_coordinator_cannot_cross_projects(self):
+        channel = self.channel()
+        source = event("@HermesBot dispatch", author_id=ADMIN_ID, username="admin",
+                       is_bot=False, thread_id=42)
+        self.assertIn("across projects", channel._topic_post_refusal(source, 43) or "")
+        self.assertIsNone(channel._topic_post_refusal(source, 44))
+
+    def test_the_swarm_coordinator_may_ask_across_projects(self):
+        channel = self.channel()
+        channel.is_coordinator = lambda *a, **k: True
+        source = event("@HermesBot dispatch", author_id=ADMIN_ID, username="admin",
+                       is_bot=False, thread_id=42)
+        self.assertIsNone(channel._topic_post_refusal(source, 43))
+
+    def test_an_orphan_source_may_post_to_a_project_topic(self):
+        channel = self.channel()
+        source = event("@HermesBot dispatch", author_id=ADMIN_ID, username="admin",
+                       is_bot=False, thread_id=46)
+        self.assertIsNone(channel._topic_post_refusal(source, 43))
+
+
+if __name__ == "__main__":
+    unittest.main()

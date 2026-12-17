@@ -16,7 +16,7 @@ from swarmly.telegram.poll import _echo_reply, bus_poll_once
 from tests.test_bus_live_fixes import channel_for
 from tests.test_handoff_mirror import mirror
 from tests.test_telegram_channel import GROUP, event, make_channel, make_config, run
-from tests.test_topic_open import Scripted, TopicBot, ask, drain
+from tests.test_topic_open import Scripted, TopicBot, ask, drain, press_card
 
 
 def linked(thread, *refs):
@@ -51,22 +51,19 @@ class TestNewTopicChecksKnownTopics(unittest.TestCase):
         self.assertEqual(channel.bot.created, [])
         self.assertEqual(len(adapter.seen), 2)
 
-    def test_new_topic_for_a_new_item_still_opens_one(self):
+    def test_new_topic_for_a_new_item_posts_a_card_the_admin_opens(self):
         adapter = Scripted("NEW_TOPIC: research\n@CodexBot compare the two APIs.")
         channel = make_channel(adapter=adapter)
         channel.bot = TopicBot()
         channel.state_link.topic_for_refs = linked(77, "#37")
         run(channel.handle_event(ask("@HermesBot look into the APIs", message_id=4)))
+        self.assertEqual(channel.bot.created, [])
+
+        async def tap():
+            await press_card(channel)
+            await drain(channel)
+        run(tap())
         self.assertEqual(len(channel.bot.created), 1)
-
-
-class TestMovedTopicsAreNamedAfterTheItem(unittest.TestCase):
-
-    def test_a_moved_topic_title_leads_with_the_pr(self):
-        channel = make_channel(adapter=Scripted("@CodexBot " + "QA notes " * 60))
-        channel.bot = TopicBot()
-        run(channel.handle_event(ask("@HermesBot Copy, QA ready for PR 34")))
-        self.assertEqual(channel.bot.created, [(GROUP, "Hermes: #34 Copy, QA ready for PR 34")])
 
 
 class TestABusEchoOpensNoTopic(unittest.TestCase):
@@ -77,7 +74,7 @@ class TestABusEchoOpensNoTopic(unittest.TestCase):
         run(channel.handle_event(event("[Codex] [gitbus ← hermes] @HermesBot QA ready, over to you")))
         self.assertEqual(channel.bot.created, [])
 
-    def test_it_still_goes_to_the_topic_about_its_item(self):
+    def test_a_bus_echo_in_general_stays_in_general(self):
         channel = make_channel(adapter=Scripted("@CodexBot " + "next step " * 60))
         channel.bot = TopicBot()
         channel.state_link.topic_for_refs = linked(77, "#37")
@@ -85,7 +82,8 @@ class TestABusEchoOpensNoTopic(unittest.TestCase):
                                        message_id=4)))
         self.assertEqual(channel.bot.created, [])
         sent = channel._test_sender.sent
-        self.assertTrue(any(s["text"].startswith("↪ moved this to") for s in sent), sent)
+        self.assertFalse(any("moved this to" in s["text"] for s in sent), sent)
+        self.assertTrue(any("next step" in s["text"] for s in sent), sent)
 
 
 class TestBusRepliesGoToTheirTopic(unittest.TestCase):

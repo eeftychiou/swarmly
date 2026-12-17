@@ -909,17 +909,13 @@ happens.
 
 **General is for setup; work goes to topics.** With `limits.work_in_topics: true` (the
 default), every turn in the home group's General is told that General is for setup and quick
-questions, and that real work goes to its own topic (`NEW_TOPIC:`, below). The transport also
-enforces it: a reply in General longer than 800 characters (400 when it answers a peer bot)
-goes to the topic already about the same issue or PR (`#12`, `PR 12`, `.../pull/12`) when
-there is one. Otherwise a person's request gets a new topic named after it (leading with the
-issue or PR it names), with the request quoted there and a "↪ moved this to topic" link in
-General; between bots no topic is opened as a reaction (they open one on purpose with
-`NEW_TOPIC:`), and an answer to a `[gitbus ← …]` echo never opens one. Which topic is about
-which issue or PR is kept in `topic-refs-<alias>.json` beside the other state, so it survives
-a restart; an item nobody mentions for a week, or whose topic is closed, is let go. An agent's
-answer to bus mail whose hand-off names no topic is posted in the topic about its issue or PR
-when there is one, else in General. Short answers stay in General. The same holds between
+questions, and that real work goes to its own topic (`NEW_TOPIC:`, below, now a suggestion
+card the admin opens). The transport no longer opens a topic from a reply in General: the
+moved path is gone (#815), so long replies and hand-offs stay where they were asked. Which
+topic is about which issue or PR is kept in `topic-refs-<alias>.json` beside the other state,
+so it survives a restart; an item nobody mentions for a week, or whose topic is closed, is let
+go. An agent's answer to bus mail whose hand-off names no topic is posted in the topic about
+its issue or PR when there is one, else in General. The same holds between
 topics: a reply posted in one topic that names only issues or PRs another topic is about goes
 to that topic, with a "↪ moved this to" link where it was asked, so work that started in the
 wrong topic follows its items instead of staying put. A number no topic is about yet (a new
@@ -936,9 +932,12 @@ that names this bot only inside a list of three or more bots is not taken as add
 
 **`limits.general_turns: never` keeps General and Swarm pulse transport-only.** No model turn
 runs in either place at all: an agent's own brief goes to the last work topic it used, a
-person's request gets a topic of its own (the coordinator opens it), and anything else is
-dropped. It supersedes `work_in_topics` (nothing is *moved* out of General, because nothing
-there runs), leaves commands answered, and leaves work topics untouched. A peer bot whose
+person's work request gets the transport's own reply with buttons (one per active project
+and one for an orphan topic), and only the admin's tap opens the topic; anything else is
+dropped. `@coordinator status` is the one read-only model turn allowed there: it opens
+nothing, and the swarm coordinator may ask a project coordinator a question with
+`POST_TO_TOPIC`. It supersedes `work_in_topics` (nothing is *moved* out of General, because
+nothing there runs), leaves commands answered, and leaves work topics untouched. A peer bot whose
 hand-off it drops is told so — one `⚠️ … took no turn` notice per window, naming the handle
 and the reason (#327) — because a hand-off that vanishes reads as a taken job. That notice says what will actually
 help — send it in a work topic, since addressing one handle alone cannot reach a place that
@@ -947,13 +946,17 @@ handles alone" advice; a peer's notice, command answer or sign-off is machine tr
 nothing back. The default is `allow`,
 which keeps the behaviour above.
 
-**Agents open their own topics.** An agent can move a piece of work into its own forum
-topic, for example to research something in a separate context and report back. It replies
-with a first line `NEW_TOPIC: <title>` and the brief below it. The bot opens a topic named
+**Agents ask for their own topics; only the admin opens one.** An agent can move a piece of
+work into its own forum topic, for example to research something in a separate context and
+report back. It replies with a first line `NEW_TOPIC: <title>` and the brief below it. The
+transport posts a suggestion card (Open / Dismiss) in that same place, keeping the card's
+title, project and brief in `topic-cards-<alias>.json` beside the other state so the card
+still works after a restart; Telegram callback data carries only a short card id. Nothing
+opens until the admin taps Open, and a non-admin tap is refused. The tap opens a topic named
 `<alias>: <title>` in the home group, posts the brief there, and links the topic where the
 work was asked for. When the source topic is bound to a project, the new topic is bound to that
-project too and gets its own worktree under the project folder, unless the brief names another project's full repository (`owner/name#12`): then the topic is bound to that project, and the source topic's plan is not copied in (only a link back to it). A topic opened for a request typed in General is bound to the one project the request names by key, repository or short repository name ("work on project presshub"); a request naming no known project says so in the new topic. When a topic is already about an issue or PR the title or brief names,
-no topic is opened: the brief is posted in that topic instead, with a "↪ continued in" link.
+project too and gets its own worktree under the project folder, unless the brief names another project's full repository (`owner/name#12`): then the topic is bound to that project, and the source topic's plan is not copied in (only a link back to it). A General card's project button binds the topic to that project and its Orphan topic button leaves it unbound. When a topic is already about an issue or PR the title or brief names,
+no card is posted: the brief is posted in that topic instead, with a "↪ continued in" link.
 A message that asks for a topic in plain words ("open a new topic to
 research X") reminds the agent of this format. A brief that opens by addressing a peer hands
 the work over; any other brief becomes the agent's own task, run at once in the new topic (a
@@ -965,9 +968,10 @@ summary stays where it is. In the `#486`/`#488` live test the coordinator's topi
 from topic A, and B's summary — its token and each agent's B worktree path — was relayed into
 A, which an agent later quoted as A's own. General (when it takes turns) still gets the
 summary. When the opener's turn in its topic ends in silence before it reported
-back, it is asked once for that summary. Each agent opens at most 5 topics an hour. Topics must be turned
-on in the group and the bot needs the admin right to manage topics (`check` warns when it is
-missing); without them the brief is posted in place with a note.
+back, it is asked once for that summary. Each agent opens at most 5 topics an hour (a card
+tap beyond that is refused). Topics must be turned on in the group and the bot needs the admin
+right to manage topics (`check` warns when it is missing); without them the card tap is
+answered with the reason and the card stays open.
 
 The coordinator can also post an assignment from any of its turns into a known coordinated
 topic by starting its reply with `POST_TO_TOPIC: <topic id>` and putting the assignment on the
@@ -975,10 +979,12 @@ next line. The transport checks the destination against its topic registry — t
 known, a work topic, not one found gone — posts there, and **links the peers the assignment
 names in that topic** on the coordinator's path, *before* the post goes out: a peer that reads
 the assignment the moment it lands must already be linked, or its turn is refused as unlinked
-and the assignment is lost in the gap. Only the coordinator may use it (any other agent's post stays in the topic its turn
+and the assignment is lost in the gap. Only the coordinator (or the swarm coordinator) may use it (any other agent's post stays in the topic its turn
 runs in), and a directive it cannot carry out is answered with a `POST_TO_TOPIC refused` notice
 rather than posted as prose; at most 20 assignments an hour, since each one wakes the peers it
-names. When the coordinator opens a topic from another topic, the source topic's task, progress
+names. A post from a project topic stays within that project (the swarm coordinator is the one
+exception; General and orphan topics have no project to leak), and the read-only
+`@coordinator status` turn in General may use it to ask a project coordinator a question. When the coordinator opens a topic from another topic, the source topic's task, progress
 and latest messages are copied into the new topic's opening brief as shared plan context — read
 the way a fresh turn reads that topic, whatever runtime it runs, so a coordinator on a session
 runtime gets the plan too — and that pinned brief is available to every later turn there.

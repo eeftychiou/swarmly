@@ -9,7 +9,8 @@ transport-only (``limits.general_turns: never``, or registry routing):
   own post from its shell -- is refused in General and Swarm pulse, whatever route it took;
 - a reply is never moved to another topic by the items it names, and nothing is learned
   about items from the chatter in Swarm pulse;
-- NEW_TOPIC opens the topic it asks for, not an older one the brief's numbers point at.
+- NEW_TOPIC posts a suggestion card for the admins tap, not a topic for an older one
+  the brief's numbers point at.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ from unittest import mock
 from swarmly.telegram.adapters.base import AdapterReply
 from tests.test_telegram_channel import (ADMIN_ID, GROUP, event, make_channel, make_config,
                                          run)
-from tests.test_topic_open import Scripted, TopicBot, drain
+from tests.test_topic_open import Scripted, TopicBot, drain, press_card
 
 PULSE = 3418
 
@@ -173,9 +174,15 @@ class NewTopicOpensTheTopicItAsksForTests(unittest.TestCase):
         run(go())
         return channel
 
-    def test_transport_only_opens_it(self):
-        """Nothing links the item, so the brief gets a topic of its own."""
+    def test_transport_only_posts_a_card_and_the_admins_tap_opens_it(self):
+        """Nothing links the item, so the brief gets a suggestion card and the admin opens."""
         channel = self.scenario("never", link=False)
+        self.assertEqual(channel.bot.created, [])
+
+        async def tap():
+            await press_card(channel)
+            await drain(channel)
+        run(tap())
         self.assertEqual(channel.bot.created, [(GROUP, "Hermes: Round on #300")])
         texts = [s["text"] for s in channel._test_sender.sent]
         self.assertFalse(any("continued in" in t for t in texts), texts)
@@ -236,15 +243,15 @@ class ReportBackToGeneralTests(unittest.TestCase):
 
 class ARequestInGeneralWithNoTopicTests(unittest.TestCase):
 
-    def test_general_hears_why_but_not_the_brief(self):
+    def test_general_gets_the_choices_and_not_the_brief(self):
         channel = channel_for()
         channel.is_coordinator = lambda now=None: True
-        channel.bot = TopicBot(fail="Bad Request: not enough rights")
+        channel.bot = TopicBot()
         run(channel.handle_event(admin("@HermesBot please check the CI flakes")))
-        last = channel._test_sender.last
-        self.assertIn("could not open a topic", last)
-        self.assertIn("not enough rights", last)
-        self.assertNotIn("Request from", last)
+        self.assertEqual(channel.bot.created, [])
+        card = channel.bot.sent[-1]["text"]
+        self.assertIn("General is for setup", card)
+        self.assertNotIn("Request from", card)
 
 
 class BusEchoesTests(unittest.TestCase):
