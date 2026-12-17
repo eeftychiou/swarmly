@@ -69,6 +69,7 @@ ACTION_TIERS: Dict[str, Tier] = {
     "bot.model": Tier.TUNE,
     "bot.effort": Tier.TUNE,
     "bot.parallel": Tier.TUNE,
+    "bot.monitor_turns": Tier.TUNE,
     "bot.adopt_max_age_hours": Tier.TUNE,
     "bot.unreachable_checks": Tier.TUNE,
     "bot.max_age_days": Tier.TUNE,
@@ -83,6 +84,7 @@ ACTION_TIERS: Dict[str, Tier] = {
     "swarm.cleanup": Tier.TUNE,
     "item.nudge": Tier.TUNE,
     "topic.new": Tier.TUNE,
+    "project.monitor": Tier.TUNE,
     # tier 2 -- resume/restart
     "bot.resume": Tier.RESTART,
     "bot.restart": Tier.RESTART,
@@ -98,9 +100,14 @@ ACTION_TIERS: Dict[str, Tier] = {
     "approval_dismiss": Tier.RELEASE,
 }
 
+_TIER_ALIASES = {"project.monitoring": "project.monitor",
+                 "bot.monitor_turns_per_hour": "bot.monitor_turns"}
+
+
 def tier_of(action: str) -> Optional[Tier]:
     """The tier of *action*, or None when this build does not know it."""
-    return ACTION_TIERS.get(str(action or "").strip())
+    name = str(action or "").strip()
+    return ACTION_TIERS.get(_TIER_ALIASES.get(name, name))
 
 
 def may_command(principal: Optional[Principal], action: str) -> bool:

@@ -930,6 +930,8 @@ class ChannelLimits:
     #: one dropped (with a word in the topic), which is the order the queue is drained in anyway.
     busy_held_max: int = 50                             # matches the inbox's own MAX_ENTRIES
     max_parallel_turns: int = 1                         # forum topics running a turn at once
+    #: #827 / #531: monitoring wake turns one project may spend per hour (0 = no wakes).
+    monitor_turns_per_hour: int = 4
     allow_shared_cwd: bool = False                      # opt in: parallel topics may share a folder
     max_peer_turns_per_topic: int = 8                   # peer turns in a row per forum topic
     work_in_topics: bool = True                         # General is for setup; work moves to a topic
@@ -1082,6 +1084,11 @@ class ChannelLimits:
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ConfigError(f"limits.{key} must be a whole number of at least 1 "
                                   f"(got {value!r}).")
+        if isinstance(self.monitor_turns_per_hour, bool) \
+                or not isinstance(self.monitor_turns_per_hour, int) \
+                or self.monitor_turns_per_hour < 0:
+            raise ConfigError("limits.monitor_turns_per_hour must be a whole number of "
+                              f"turns per hour, 0 or more (got {self.monitor_turns_per_hour!r}).")
         # Issue #31: a reply budget above one Telegram message cannot be delivered as one
         # message, so it is refused rather than promised to the agent and then split. The
         # *default* is not an operated setting: a host that lowered max_message_chars below
@@ -1341,6 +1348,10 @@ class ProjectSettings:
     cwd: str
     topics: List[Tuple[Optional[int], int]]   # (chat_id or None for home group, thread_id)
     worktrees: bool = False
+    #: #827 / #531: GitHub monitoring for this project's repository (on by default).
+    monitoring: bool = True
+    #: The project's home topic (thread id in the home group), or None.
+    home_topic: Optional[int] = None
     #: Issue #31: this project's topics get this reply budget instead of ``limits.reply_chars``.
     #: None (the default) keeps the global one, so a config without it behaves as before.
     reply_chars: Optional[int] = None

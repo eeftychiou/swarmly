@@ -141,6 +141,10 @@ class DeskActions:
             {"key": "max_parallel_turns", "label": "Max parallel turns",
              "value": str(row.max_parallel_turns or ""),
              "choices": _pairs(PARALLEL_CHOICES)},
+            {"key": "monitor_turns_per_hour", "label": "Monitoring turns per hour",
+             "value": ("" if getattr(row, "monitor_turns_per_hour", None) is None
+                       else str(row.monitor_turns_per_hour)),
+             "choices": _pairs(("0", "1", "2", "3", "4", "5", "6", "8", "10", "12", "24"))},
         ]
 
     def _per_bot_choices(self, action: str,
@@ -153,6 +157,8 @@ class DeskActions:
                 out[alias] = _pairs(row.efforts)
             elif action == "bot.parallel":
                 out[alias] = _pairs(PARALLEL_CHOICES)
+            elif action == "bot.monitor_turns":
+                out[alias] = _pairs(("0", "1", "2", "3", "4", "5", "6", "8", "10", "12", "24"))
             else:
                 out[alias] = []
         return out
@@ -286,7 +292,8 @@ class DeskActions:
                 return False, None, duplicate
             payload = self._stamped({
                 "repo": repo, "topics": [], "state": "active", "enabled": True,
-                "members": {}, "worktrees": False, "reply_chars": None})
+                "members": {}, "worktrees": False, "reply_chars": None,
+                "monitoring": True, "home_topic": None})
             return True, payload, f"Project '{key}' added (repo={repo}, state=active)."
 
         # §5.4 parity with ``/project new``: check duplicates and readability first, then
@@ -518,6 +525,20 @@ class DeskActions:
             if problem:
                 return self._answer(problem, refused=press_mod.ACTION_REFUSED,
                                     action=action, target=target)
+        if action == "project.monitor":
+            if not target or target.strip().lower() == "self":
+                return self._answer("that control needs a project; pick one from its card",
+                                    refused=press_mod.TARGET, action=action, target=target)
+            if value not in ("on", "off"):
+                return self._answer("Usage: /monitor@<bot> <project> on|off",
+                                    refused=press_mod.ACTION_REFUSED, action=action,
+                                    target=target)
+            keys = {str(row.get("key") or "") for row in
+                    (self.state.projects() if self.state is not None else [])}
+            if target not in keys:
+                return self._answer(f"Unknown project '{target}'.",
+                                    refused=press_mod.ACTION_REFUSED, action=action,
+                                    target=target)
         quarantined = {str(name).strip().lower() for name in self.quarantine()}
         if action and not action.startswith("swarm.") and action != "topic.new" and (
                 not target or target.strip().lower() == "self"):

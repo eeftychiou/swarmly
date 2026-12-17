@@ -105,6 +105,30 @@ topics at once never has two turns in one folder.
   The `.swarmly-worktrees/` directory is automatically ignored in `.git/info/exclude` (so the repository's tracked `.gitignore` is never modified).
   If worktree creation fails (for instance in an uninitialized git repo), Swarmly logs a warning and falls back to the project's `cwd` without dropping or failing the turn; a turn there then runs **alone** under the shared lock, never beside another turn. Orphan topics never fall back to `adapter.cwd`; they always use their scratch folder.
 
+### GitHub monitoring and the home topic (#827 / #531)
+
+Every project record carries `monitoring` (on by default for new and existing projects)
+and an optional `home_topic`. GitHub polling is per project:
+
+- **Monitoring off:** `GitHubWatcher.poll_once` skips the repository entirely -- repo CI wakes,
+  the rulebook PR check, the notifications backstop and tracking-close wakes all stop.
+  Per-PR CI watches that an agent registered itself keep working.
+- **Monitoring on:** the first poll records a baseline of everything currently open (and
+  finished CI runs) without waking anyone; if the baseline has open items, the transport posts
+  one backlog card in General (or the home topic) with **Triage backlog** and **Ignore**.
+  Only items that appear after the baseline wake the coordinator, once per poll, batched into
+  one turn in the project's `home_topic`, or posted as one General card per poll listing every
+  new item with **Open topic** and **Dismiss** when no home topic is set. No topic opens by
+  itself. A project with `members: {}` is not polled; its baseline is taken when its first
+  member is assigned.
+- **No flood:** `limits.monitor_turns_per_hour` (default 4, live `/monitor_turns@bot <n>` and
+  dashboard control) caps monitoring wake turns per project per hour. Events over the cap wait
+  for the next allowed turn as one digest and are never dropped.
+- **Commands and dashboard:** `/project home <key>` inside a project topic makes that topic the
+  home topic. `/monitor@bot <key> on|off` and the Projects panel's **Monitoring** switch write
+  the same `CONTROL project.monitor` line; turning monitoring on asks for confirmation.
+  The Projects panel shows each project's monitoring state and whether it has a home topic.
+
 ---
 
 ## 2. Configuration (`config.yaml`)

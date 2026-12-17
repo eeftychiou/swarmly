@@ -1,0 +1,387 @@
+"""#827 / slice 7: per-project GitHub monitoring, home topic, baseline and cap (#531)."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from swarmly.github.client import Issue, Notification
+from swarmly.github.watch import GitHubWatcher
+from swarmly.telegram.adapters.base import AdapterReply
+from swarmly.telegram.config import AgentConfig, ProjectSettings
+from swarmly.telegram.projects import ProjectRouter
+from tests.aio import run
+from tests.test_state_store import Clock as StoreClock, FakeGroup
+from tests.test_swarm_projects import _make_store_channel
+from tests.test_telegram_channel import ADMIN_ID, GROUP, event, make_config
+
+TOPIC = 42
+REPO = "org/app"
+
+
+class Recording:
+    def __init__(self):
+        self.received = []
+
+    async def respond(self, message):
+        self.received.append(message)
+        return AdapterReply(text=f"ACK {message.text[:40]}")
+
+
+class WatcherChannel:
+    """The small channel surface the watcher touches, with recorded sends and cards."""
+
+    def __init__(self, project, adapter, cap=4, clock=None):
+        self.project = project
+        self.adapter = adapter
+        self.sent = []
+        self.cards = []
+        self._clock = clock or (lambda: 1000.0)
+        self.config = SimpleNamespace(
+            identity=SimpleNamespace(alias="Hermes", name="HermesBot",
+                                     home_channel_id=GROUP),
+            limits=SimpleNamespace(monitor_turns_per_hour=cap),
+        )
+        self.router = ProjectRouter([project], home_chat_id=GROUP)
+
+    def effective_projects(self):
+        return {self.project.key: self.project}
+
+    def is_coordinator(self, **_kw):
+        return True
+
+    def lease_fence(self):
+        return True
+
+    def _adapter_for(self, chat_id, thread_id):
+        return self.adapter
+
+    @contextlib.asynccontextmanager
+    async def admitted(self, chat_id=None, thread_id=None):
+        yield
+
+    async def send(self, text, chat_id=None, thread_id=None, **kw):
+        self.sent.append((text, chat_id, thread_id, kw))
+        return SimpleNamespace(message_id=len(self.sent))
+
+    def topic_for_text(self, text):
+        return None
+
+    def has_recent_ref(self, chat_id, thread_id, repo, number):
+        return False
+
+    def monitor_turns_per_hour(self):
+        return int(self.config.limits.monitor_turns_per_hour)
+
+    async def post_monitoring_card(self, *, project, kind, items, issue_count=0,
+                                   pr_count=0, repo="", text="", chat_id=None,
+                                   thread_id=None):
+        self.cards.append({"project": project.key, "kind": kind, "items": list(items),
+                           "issue_count": issue_count, "pr_count": pr_count,
+                           "repo": repo, "text": text, "chat_id": chat_id,
+                           "thread_id": thread_id})
+        return SimpleNamespace(message_id=len(self.cards))
+
+
+class FakeClient:
+    def __init__(self):
+        self.issues = []
+        self.prs = []
+        self.notifs = []
+        self.notification_calls = []
+        self.pr_checks_calls = 0
+
+    def open_issues(self, repo, limit=100):
+        return list(self.issues)
+
+    def open_prs(self, repo, limit=30):
+        return list(self.prs)
+
+    def open_pr_checks(self, repo, limit=30):
+        self.pr_checks_calls += 1
+        return []
+
+    def notifications(self, repo=None):
+        self.notification_calls.append(repo)
+        return list(self.notifs)
+
+    def issues_with_label(self, repo, label, state="all"):
+        return []
+
+    def mark_notification_read(self, notification_id):
+        return True
+
+
+def watch_config(tmp: Path) -> AgentConfig:
+    return AgentConfig.from_dict({
+        "agent": {
+            "name": "HermesBot", "alias": "Hermes", "bot_token": "123:TEST",
+            "home_channel_id": GROUP, "admin_user_id": ADMIN_ID,
+        },
+        "github": {"login": "test-bot", "poll_minutes": 5},
+    })
+
+
+def project(tmp: str, *, members=None, monitoring=True, home_topic=None):
+    p = ProjectSettings(
+        key="app", repo=REPO, cwd=tmp, topics=[(None, TOPIC)],
+        members=members if members is not None else
+        {"Hermes": {"roles": ["coordinator"]}},
+    )
+    p.monitoring = monitoring
+    p.home_topic = home_topic
+    return p
+
+
+class MonitoringWatcherTests(unittest.IsolatedAsyncioTestCase):
+    async def make_watcher(self, tmp, *, members=None, monitoring=True,
+                           home_topic=None, cap=4, clock=None):
+        proj = project(tmp, members=members, monitoring=monitoring,
+                       home_topic=home_topic)
+        adapter = Recording()
+        channel = WatcherChannel(proj, adapter, cap=cap, clock=clock)
+        client = FakeClient()
+        watcher = GitHubWatcher(watch_config(Path(tmp)), client=client,
+                                state_path=Path(tmp) / "gh.json", channel=channel)
+        watcher._clock = clock or (lambda: 1000.0)
+        return watcher, proj, channel, client, adapter
+
+    async def test_an_unmonitored_repo_is_not_polled_at_all(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            watcher, proj, channel, client, adapter = await self.make_watcher(
+                tmp, monitoring=False)
+            client.issues = [{"number": 12, "title": "Old"}]
+            client.notifs = [Notification(
+                id="n1", reason="mention", repo=REPO, subject_title="Hello",
+                subject_type="Issue",
+                subject_url="https://api.github.com/repos/org/app/issues/12",
+                number=12, updated_at="2026-12-17T00:00:00Z")]
+            outcome = await watcher.poll_once()
+            self.assertEqual(client.notification_calls, [])
+            self.assertEqual(client.pr_checks_calls, 0)
+            self.assertEqual(adapter.received, [])
+            self.assertEqual(channel.cards, [])
+            self.assertEqual(outcome.polled_repos, [])
+
+    async def test_a_project_without_members_is_not_polled_until_its_first_member(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            watcher, proj, channel, client, adapter = await self.make_watcher(
+                tmp, members={}, home_topic=TOPIC)
+            client.issues = [{"number": 12, "title": "Old"}]
+            first = await watcher.poll_once()
+            self.assertEqual(first.polled_repos, [])
+            self.assertEqual(client.notification_calls, [])
+            self.assertEqual(client.pr_checks_calls, 0)
+            # First member assigned: the baseline is taken now, and wakes nobody.
+            proj.members = {"Hermes": {"roles": ["coordinator"]}}
+            await watcher.poll_once()
+            self.assertEqual(adapter.received, [])
+            self.assertEqual(len(channel.cards), 1)
+            self.assertEqual(channel.cards[0]["kind"], "backlog")
+            # Only items after that baseline wake.
+            client.issues.append({"number": 13, "title": "New issue"})
+            await watcher.poll_once()
+            self.assertEqual(len(adapter.received), 1)
+            self.assertIn("13", adapter.received[0].text)
+
+    async def test_the_baseline_wakes_nobody_and_shows_the_backlog_card(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            watcher, proj, channel, client, adapter = await self.make_watcher(
+                tmp, home_topic=TOPIC)
+            client.issues = [{"number": 12, "title": "Old issue"}]
+            client.prs = [{"number": 20, "title": "Old PR"}]
+            outcome = await watcher.poll_once()
+            self.assertEqual(adapter.received, [], "the baseline woke a turn")
+            self.assertEqual(outcome.turns_queued, 0)
+            self.assertEqual(len(channel.cards), 1)
+            card = channel.cards[0]
+            self.assertEqual(card["kind"], "backlog")
+            self.assertEqual((card["issue_count"], card["pr_count"]), (1, 1))
+            self.assertIn("app has 1 open issues and 1 open PRs", card["text"])
+
+    async def test_a_new_issue_wakes_once_in_the_home_topic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            watcher, proj, channel, client, adapter = await self.make_watcher(
+                tmp, home_topic=TOPIC)
+            await watcher.poll_once()                 # baseline (empty)
+            client.issues.append({"number": 13, "title": "Login is broken"})
+            outcome = await watcher.poll_once()
+            self.assertEqual(len(adapter.received), 1)
+            self.assertIn("13", adapter.received[0].text)
+            self.assertIn("Login is broken", adapter.received[0].text)
+            self.assertEqual(adapter.received[0].context_id, f"tg-{TOPIC}")
+            self.assertEqual(outcome.turns_queued, 1)
+            # The same issue on a later poll does not wake again.
+            await watcher.poll_once()
+            self.assertEqual(len(adapter.received), 1)
+
+    async def test_without_a_home_topic_a_new_item_is_a_general_card_not_a_turn(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            watcher, proj, channel, client, adapter = await self.make_watcher(
+                tmp, home_topic=None)
+            await watcher.poll_once()                 # baseline (empty)
+            client.issues.append({"number": 13, "title": "Login is broken"})
+            await watcher.poll_once()
+            self.assertEqual(adapter.received, [])
+            self.assertEqual(len(channel.cards), 1)
+            card = channel.cards[0]
+            self.assertEqual(card["kind"], "monitor")
+            self.assertIn("1 new issue in app: #13", card["text"])
+            self.assertEqual(card["thread_id"], None)
+
+    async def test_the_cap_batches_extra_events_into_one_digest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = [1000.0]
+            watcher, proj, channel, client, adapter = await self.make_watcher(
+                tmp, home_topic=TOPIC, cap=1, clock=lambda: clock[0])
+            await watcher.poll_once()                 # baseline (empty)
+            client.issues.append({"number": 13, "title": "First"})
+            await watcher.poll_once()
+            self.assertEqual(len(adapter.received), 1)
+            self.assertIn("13", adapter.received[-1].text)
+            # Over the hour's cap: two more events wait, and are not woken separately.
+            client.issues.append({"number": 14, "title": "Second"})
+            await watcher.poll_once()
+            self.assertEqual(len(adapter.received), 1)
+            client.issues.append({"number": 15, "title": "Third"})
+            await watcher.poll_once()
+            self.assertEqual(len(adapter.received), 1)
+            # Next allowed turn: both waiting events arrive as one digest, not two turns.
+            clock[0] += 3601.0
+            await watcher.poll_once()
+            self.assertEqual(len(adapter.received), 2)
+            digest = adapter.received[-1].text
+            self.assertIn("digest", digest.lower())
+            self.assertIn("14", digest)
+            self.assertIn("15", digest)
+
+
+class MonitoringCommandTests(unittest.TestCase):
+    def channel(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        state_dir = Path(tmp.name) / "state"
+        state_dir.mkdir()
+        ws = Path(tmp.name) / "ws"
+        ws.mkdir()
+        group = FakeGroup(StoreClock())
+        channel = _make_store_channel(
+            tmp_dir=state_dir, alias="Hermes", bot_name="HermesBot", role="coordinator",
+            group=group, peers={}, workspace={"root": str(ws)})
+        channel.is_coordinator = lambda **_kw: True
+        run(channel.state_link.store.start())
+        return channel, tmp.name
+
+    @staticmethod
+    def say(channel, text, **kw):
+        async def go():
+            await channel.handle_event(event(
+                text, author_id=ADMIN_ID, username="admin", is_bot=False,
+                message_id=kw.get("message_id", 1), thread_id=kw.get("thread_id")))
+            for _ in range(20):
+                await asyncio.sleep(0)
+        run(go())
+
+    def test_project_home_monitor_commands_and_limit_setting(self):
+        channel, tmp = self.channel()
+        self.say(channel, "/project new app org/app", thread_id=50, message_id=1)
+        self.say(channel, "/project bind app", thread_id=50, message_id=2)
+        rec = channel.state_link.store.read("project/app")
+        self.assertTrue(rec.get("monitoring", False), "new projects monitor by default")
+        self.say(channel, "/project home app", thread_id=50, message_id=3)
+        rec = channel.state_link.store.read("project/app")
+        self.assertEqual(rec.get("home_topic"), 50)
+
+        self.say(channel, "/monitor@HermesBot app off", thread_id=50, message_id=4)
+        self.assertFalse(channel.state_link.store.read("project/app").get("monitoring"))
+        self.say(channel, "/monitor@HermesBot app on", thread_id=50, message_id=5)
+        self.assertTrue(channel.state_link.store.read("project/app").get("monitoring"))
+
+        self.say(channel, "/monitor_turns@HermesBot 2", message_id=6)
+        self.assertEqual(channel.monitor_turns_per_hour(), 2)
+        self.say(channel, "/monitor_turns@HermesBot default", message_id=7)
+        self.assertEqual(channel.monitor_turns_per_hour(), 4)
+        texts = [m["text"] for m in channel._test_sender.sent]
+        self.assertTrue(any("CONTROL project.monitor" in t for t in texts), texts)
+
+
+class MonitoringCardTests(unittest.TestCase):
+    def test_general_card_buttons_and_actions(self):
+        from tests.test_topic_cards import CardBot, callback, flatten
+        from tests.test_topic_open import Scripted
+        from tests.test_telegram_channel import make_channel, make_config, run
+        with tempfile.TemporaryDirectory() as tmp:
+            project = ProjectSettings(
+                key="app", repo=REPO, cwd=tmp, topics=[(None, TOPIC)],
+                members={"Hermes": {"roles": ["coordinator"]}},
+            )
+            adapter = Scripted("triaged")
+            channel = make_channel(make_config(
+                agent={"alias": "Hermes", "name": "HermesBot",
+                       "admin_user_id": ADMIN_ID},
+                adapter={"type": "echo", "cwd": tmp}), adapter=adapter)
+            channel.is_coordinator = lambda *a, **k: True
+            channel.bot = CardBot()
+            channel.effective_projects = lambda: {"app": project}
+            run(channel.post_monitoring_card(
+                project=project, kind="monitor", items=["#13 Login is broken (issue)"],
+                text="1 new issue in app: #13.", chat_id=GROUP, thread_id=None))
+            sent = channel.bot.sent[-1]
+            self.assertIn("1 new issue in app: #13.", sent["text"])
+            buttons = flatten(sent["reply_markup"])
+            self.assertEqual([label for label, _ in buttons], ["Open topic", "Dismiss"])
+
+            run(channel.post_monitoring_card(
+                project=project, kind="backlog", items=["#13 Login is broken"],
+                issue_count=1, pr_count=0,
+                text="app has 1 open issues and 0 open PRs.", chat_id=GROUP, thread_id=None))
+            backlog = channel.bot.sent[-1]
+            buttons = flatten(backlog["reply_markup"])
+            self.assertEqual([label for label, _ in buttons], ["Triage backlog", "Ignore"])
+            self.assertEqual(buttons[0][1].split(":")[1], "triage")
+            # Triage runs one turn with the backlog list.
+            cb, _ = callback(buttons[0][1])
+            run(channel._on_aiogram_callback(cb))
+            self.assertEqual(len(adapter.seen), 1)
+            self.assertIn("#13 Login is broken", adapter.seen[0].text)
+
+    def test_dashboard_control_exists_and_writes_control_note(self):
+        from swarmly.telegram import control
+        from swarmly.telegram.desk.actions import DeskActions
+        from tests.test_desk_web import desk_config, real_state
+        self.assertIsNotNone(control.control("project.monitor"))
+        self.assertIsNotNone(control.control("bot.monitor_turns"))
+        self.assertIn(("monitor_turns_per_hour", "bot.monitor_turns"),
+                      control.SETTING_ACTIONS)
+        with tempfile.TemporaryDirectory() as tmp:
+            state = real_state(tmp)
+            run(state.link.store.start())
+            notes = []
+            async def send_note(text):
+                notes.append(text)
+            actions = DeskActions(desk_config(tmp), state=state, send_note=send_note)
+            rows = {row["action"]: row for row in actions.controls()["controls"]}
+            self.assertIn("project.monitor", rows)
+            self.assertEqual(rows["project.monitor"]["where"], "project")
+            run(state.link.admin_write("project/app", {
+                "repo": REPO, "state": "active", "enabled": True, "members": {},
+                "topics": [], "monitoring": True, "home_topic": None}))
+            first = run(actions.act({"action": "project.monitor", "target": "app",
+                                     "value": "on"}))
+            self.assertTrue(first.get("confirm"), first)
+            done = run(actions.act({"code": first["confirm"]}))
+            self.assertTrue(done.get("ok"), done)
+            self.assertTrue(any("CONTROL project.monitor" in n and "target=app" in n
+                                for n in notes), notes)
+            # Turning monitoring off is the safe direction: one tap, no second confirmation.
+            notes.clear()
+            off = run(actions.act({"action": "project.monitor", "target": "app",
+                                   "value": "off"}))
+            self.assertTrue(off.get("ok"), off)
+            self.assertNotIn("confirm", off)
+            self.assertTrue(any("CONTROL project.monitor" in n and "value=off" in n
+                                for n in notes), notes)

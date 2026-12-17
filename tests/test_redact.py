@@ -546,7 +546,8 @@ class TestRefusedTopicTurns(SecretSandbox):
                       "home_channel_id": GROUP, "admin_user_id": ADMIN_ID},
             "adapter": {"type": "echo", "cwd": tmp},
             "projects": {"webapp": {"repo": "example-org/webapp", "cwd": tmp,
-                                    "topics": topic}},
+                                    "topics": topic,
+                                    "members": {"Hermes": {"roles": ["coordinator"]}}}},
             "github": {"login": "hermes-bot", "poll_minutes": 5},
         })
 

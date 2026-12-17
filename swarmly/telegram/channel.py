@@ -106,6 +106,8 @@ from swarmly.telegram.projects import (
     parse_store_topics,
     parse_topic_members,
     project_assigns,
+    project_home_topic,
+    project_monitoring,
     project_members,
     project_state,
     project_to_record,
@@ -746,6 +748,7 @@ PROJECT_ACTIONS: Dict[str, ProjectAction] = {
     "add": ProjectAction("/project add <name> [url]", "_project_new", alias=True),
     "bind": ProjectAction("/project bind <key>", "_project_bind"),
     "unbind": ProjectAction("/project unbind <key>", "_project_bind"),
+    "home": ProjectAction("/project home <key>", "_project_home"),
     "pause": ProjectAction("/project pause <key>", "_project_state"),
     "resume": ProjectAction("/project resume <key>", "_project_state"),
     "archive": ProjectAction("/project archive <key>", "_project_state"),
@@ -847,6 +850,13 @@ class AgentChannel:
         parallel = (self._parallel_override if self._parallel_override is not None
                     else int(getattr(config.limits, "max_parallel_turns", 1) or 1))
         self._parallel_turns = max(parallel, 1)
+        # #827 / #531: the live monitor-turns-per-hour setting (AGENTS.md §6), kept in state.
+        self._monitor_turns_path = _state_file(config, "monitor-turns")
+        self._monitor_turns_override: Optional[int] = None
+        _saved_monitor = load_state(self._monitor_turns_path, "monitor turns")
+        _saved_mt = _saved_monitor.get("monitor_turns_per_hour")
+        if isinstance(_saved_mt, int) and not isinstance(_saved_mt, bool) and _saved_mt >= 0:
+            self._monitor_turns_override = _saved_mt
         # Issue #123: only the long-running transport may arm the fail-fast gate;
         # it calls `AgentChannel(config, transport=True)` from cli._run.
         self.adapter = adapter or build_adapter(config, transport=transport)
@@ -2819,7 +2829,8 @@ class AgentChannel:
         if command == "effort":
             command = "reasoning"
         if command not in (*DIAG_COMMANDS, "model", "reasoning", "parallel",
-                            *OWED_SETTING_KEYS, "round", "wakes",
+                            *OWED_SETTING_KEYS, "monitor_turns", "monitor_turns_per_hour",
+                            "round", "wakes",
                             "owed", "usage", "memory", "drift", "storetest", "state", "topics"):
             return None
         if target:
@@ -2842,6 +2853,8 @@ class AgentChannel:
             return self._parallel_command(event)
         if command in OWED_SETTING_KEYS:
             return self._owed_setting_command(command, event)
+        if command in ("monitor_turns", "monitor_turns_per_hour"):
+            return self._monitor_turns_command(event)
         if command == "round":
             return self._round_summary(event)
         if command == "wakes":
@@ -3067,6 +3080,65 @@ class AgentChannel:
         author = str(event.author_id or "0")
         line = press_mod.PressPolicy.log_line(f"bot.{key}", "self", author, time.time(),
                                               done=True, value=value)
+        self._notice_soon(format_message(Envelope(
+            type=MessageType.NOTE, to="*", intent="CONTROL", ref=self._alias_ref()), line))
+
+    def monitor_turns_per_hour(self) -> int:
+        """The monitoring-turn hourly cap in force for this bot (#827 / #531)."""
+        if self._monitor_turns_override is not None:
+            return int(self._monitor_turns_override)
+        return int(getattr(self.config.limits, "monitor_turns_per_hour", 4) or 0)
+
+    def _monitor_turns_choices(self) -> Tuple[str, ...]:
+        return ("0", "1", "2", "3", "4", "5", "6", "8", "10", "12", "24")
+
+    def _monitor_turns_command(self, event: ChannelEvent, log: bool = True) -> str:
+        """``/monitor_turns [<n>|default]``: show or set the project monitoring cap."""
+        alias = self.config.identity.alias
+        args = command_args(event.text or "")
+        current = self.monitor_turns_per_hour()
+        if not args:
+            source = ("a runtime pick" if self._monitor_turns_override is not None
+                      else "config.yaml")
+            return (f"{alias} uses monitor_turns_per_hour={current} ({source}). The admin can "
+                    f"change it with /monitor_turns@{self.config.identity.name} <n>.")
+        if not self._is_admin_event(event):
+            logger.warning("/monitor_turns from @%s ignored: only the admin changes it",
+                           event.author_username)
+            return f"{alias}: only the admin can change monitor_turns_per_hour."
+        if len(args) > 1:
+            return f"{alias}: /monitor_turns takes a whole number 0 or more (or default)."
+        raw = args[0].strip()
+        if raw.lower() == "default":
+            self._monitor_turns_override = None
+            save_state(self._monitor_turns_path, {}, "monitor turns")
+            cfg_val = int(getattr(self.config.limits, "monitor_turns_per_hour", 4) or 0)
+            if log:
+                self._log_control_monitor_turns(event, "default")
+            self._beat_soon("monitor turns changed")
+            return f"{alias} goes back to monitor_turns_per_hour={cfg_val} (from config.yaml)."
+        try:
+            if isinstance(raw, bool):
+                raise ValueError(raw)
+            value = int(raw)
+        except (TypeError, ValueError):
+            return (f"{alias} kept monitor_turns_per_hour={current}: it must be a whole "
+                    "number 0 or more.")
+        if value < 0:
+            return (f"{alias} kept monitor_turns_per_hour={current}: it must be a whole "
+                    "number 0 or more.")
+        self._monitor_turns_override = value
+        save_state(self._monitor_turns_path, {"monitor_turns_per_hour": value},
+                   "monitor turns")
+        if log:
+            self._log_control_monitor_turns(event, str(value))
+        self._beat_soon("monitor turns changed")
+        return f"{alias} uses monitor_turns_per_hour={value} from now."
+
+    def _log_control_monitor_turns(self, event: ChannelEvent, value: str) -> None:
+        author = str(event.author_id or "0")
+        line = press_mod.PressPolicy.log_line("bot.monitor_turns", "self", author,
+                                              time.time(), done=True, value=value)
         self._notice_soon(format_message(Envelope(
             type=MessageType.NOTE, to="*", intent="CONTROL", ref=self._alias_ref()), line))
 
@@ -5434,6 +5506,7 @@ class AgentChannel:
             unreachable_checks=self.unreachable_checks(),
             max_age_days=self.max_age_days(),
             max_lifetime_wakes=self.max_lifetime_wakes(),
+            monitor_turns_per_hour=self.monitor_turns_per_hour(),
             rev=str(self._running_revision or ""),
             uptime=max(0.0, self._clock() - self._booted_at), restarts=max(0, self._boots - 1),
             term=term, lease_ends=lease_ends,
@@ -6491,7 +6564,10 @@ class AgentChannel:
             # The presser's bot wrote "self" about itself: it names the sender, never the bot
             # reading it (a dashboard Pause, pressed for the coordinator, froze every peer).
             target = str(sender or "").strip().lower()
-        if target not in ("*", me.lower()):
+        if note.action == "project.monitor":
+            if target in ("", "*", me.lower()):
+                return f"for {note.target}: not a project"
+        elif target not in ("*", me.lower()):
             return f"for {note.target}: not mine"
         if not self._is_my_admin(note.by):
             logger.warning("control note for %s refused: by=%s is not the admin",
@@ -6524,7 +6600,7 @@ class AgentChannel:
             # need an event loop of its own to hold a bot. A control that schedules its work
             # (a hand-over's claim is git work) answers with its own words instead of True,
             # so this path never reports "applied" for something still in flight (#154).
-            done = self._run_control_now(note.action, note.value)
+            done = self._run_control_now(note.action, note.value, target=target)
         except ControlRefused as exc:           # a security stop only the typed command lifts
             logger.warning("control note: %s refused: %s", note.action, exc)
             return str(exc)
@@ -6549,7 +6625,8 @@ class AgentChannel:
             return False
 
     def _run_control_now(self, action: str, value: str = "", *,
-                         pending: Optional[Dict[str, Any]] = None) -> Any:
+                         pending: Optional[Dict[str, Any]] = None,
+                         target: str = "") -> Any:
         """The synchronous half of :meth:`_run_control`: the controls that only set state.
 
         Returns whether it actually carried the action out. That matters more than it looks:
@@ -6564,6 +6641,20 @@ class AgentChannel:
         A security stop that only the typed command may lift raises :class:`ControlRefused`,
         so the presser is told why and no ``state=done`` note is posted (#564).
         """
+        if action == "project.monitor":
+            # #827: a project monitoring switch from the desk/page. Only the coordinator
+            # writes the shared record (the switch is swarm-wide, not per bot).
+            if not (self.is_coordinator() or self._answers_for_swarm()):
+                return (f"ignored: {self.config.identity.alias} is not the coordinator")
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return "failed: project.monitor needs the transport's event loop"
+            task = loop.create_task(self._monitor_project_set(
+                str(target or "").strip(), str(value or "").strip().lower()))
+            self._self_tasks.add(task)
+            self._self_tasks = {t for t in self._self_tasks if not t.done()}
+            return "accepted: project.monitor"
         if action == "topic.new":
             # A dashboard press arriving as a recorded CONTROL note: only the coordinator
             # opens the topic, on its event loop (creating a forum topic is async).
@@ -6654,6 +6745,17 @@ class AgentChannel:
         value = str(value or "").strip()
         if not value:
             return False
+        if action == "bot.monitor_turns":
+            before = self.monitor_turns_per_hour()
+            said = self._monitor_turns_command(self._control_event("monitor_turns", value),
+                                               log=False)
+            after = self.monitor_turns_per_hour()
+            if after != before:
+                return True
+            if str(after) == value:
+                return (f"accepted: {action} -- {self.config.identity.alias} was already at "
+                        f"monitor_turns_per_hour {after}; nothing changed")
+            return False
         if action.startswith("bot.") and action[4:] in OWED_SETTING_KEYS:
             key = action[4:]
             before = self._format_owed_setting(key, self._owed_setting_value(key))
@@ -6724,6 +6826,11 @@ class AgentChannel:
                 # post a CONTROL line of its own here (#491 review: one press, one line).
                 said = self._parallel_command(self._control_event("parallel", wanted), log=False)
                 after = str(self.max_parallel_turns())
+            elif key == "monitor_turns_per_hour":
+                before = str(self.monitor_turns_per_hour())
+                said = self._monitor_turns_command(
+                    self._control_event("monitor_turns", wanted), log=False)
+                after = str(self.monitor_turns_per_hour())
             elif key in OWED_SETTING_KEYS:
                 before = self._format_owed_setting(key, self._owed_setting_value(key))
                 said = self._owed_setting_command(key, self._control_event(key, wanted), log=False)
@@ -6797,14 +6904,14 @@ class AgentChannel:
         (#451): the chat keyboard leaves it out, the dashboard draws it as one form.
         """
         return ("bot.pause", "bot.resume", "bot.restart", "bot.offline", "bot.stop_turn",
-                "bot.model", "bot.effort", "bot.parallel",
+                "bot.model", "bot.effort", "bot.parallel", "bot.monitor_turns",
                 "bot.adopt_max_age_hours", "bot.unreachable_checks",
                 "bot.max_age_days", "bot.max_lifetime_wakes",
                 "bot.settings", "bot.cli", "bot.memory",
                 "swarm.pause_all", "swarm.sync", "swarm.cleanup", "swarm.role",
                 "swarm.lease", "swarm.failback",
                 "swarm.hold", "swarm.release", "swarm.admit", "swarm.remove",
-                "item.nudge", "topic.new")
+                "item.nudge", "topic.new", "project.monitor")
 
     #: The controls that only *report*, read off the one table in
     #: :mod:`swarmly.telegram.control`: they change nothing, so they need no second tap and
@@ -6883,7 +6990,7 @@ class AgentChannel:
         unreadable list is an empty one, and the press then says there is nothing to pick.
         """
         adapter = self.config.adapter
-        if (action in ("bot.model", "bot.effort", "bot.parallel")
+        if (action in ("bot.model", "bot.effort", "bot.parallel", "bot.monitor_turns")
                 or (action.startswith("bot.") and action[4:] in OWED_SETTING_KEYS)) \
                 and not self.own_target(target):
             # A pick aimed at another bot offers *that* bot's list, as its own beat reported
@@ -6899,6 +7006,8 @@ class AgentChannel:
             return [(level, level) for level in EFFORT_LEVELS]
         if action == "bot.parallel":
             return [(str(k), str(k)) for k in self.parallel_choices()][:12]
+        if action == "bot.monitor_turns":
+            return [(c, c) for c in self._monitor_turns_choices()][:12]
         if action == "swarm.lease":
             # Who may take the role: every peer and this bot -- minus itself, because a
             # hand-over to the current holder is not a hand-over (#154).
@@ -6929,7 +7038,10 @@ class AgentChannel:
         """
         wanted = self.canonical_peer(alias).strip().lstrip("@").lower()
         owed_key = action[4:] if action.startswith("bot.") and action[4:] in OWED_SETTING_KEYS else ""
-        field = owed_key or ("parallels" if action == "bot.parallel" else ("models" if action == "bot.model" else "efforts"))
+        if action == "bot.monitor_turns":
+            field = "monitor_turns_per_hour"
+        else:
+            field = owed_key or ("parallels" if action == "bot.parallel" else ("models" if action == "bot.model" else "efforts"))
         try:
             peers = self.presence().peers or {}
         except Exception:                      # noqa: BLE001 - no table, no choices
@@ -6943,6 +7055,9 @@ class AgentChannel:
                 return ()
             if owed_key:
                 return self._OWED_SETTING_META[owed_key][1] if getattr(row, owed_key, None) is not None else ()
+            if action == "bot.monitor_turns":
+                return (self._monitor_turns_choices()
+                        if getattr(row, "monitor_turns_per_hour", None) is not None else ())
             return tuple(getattr(row, field) or ())
         return ()
 
@@ -7173,7 +7288,10 @@ class AgentChannel:
         press that changes nothing.
         """
         owed_key = action[4:] if action.startswith("bot.") and action[4:] in OWED_SETTING_KEYS else ""
-        field = owed_key or ("max_parallel_turns" if action == "bot.parallel" else ("effort" if action == "bot.effort" else "model"))
+        if action == "bot.monitor_turns":
+            field = "monitor_turns_per_hour"
+        else:
+            field = owed_key or ("max_parallel_turns" if action == "bot.parallel" else ("effort" if action == "bot.effort" else "model"))
         wanted = self.canonical_peer(alias).strip().lstrip("@").lower()
         if not wanted:
             return ""
@@ -7184,6 +7302,8 @@ class AgentChannel:
                     val = getattr(row, field, None)
                     if owed_key:
                         return "" if val is None else self._format_owed_setting(owed_key, val)
+                    if action == "bot.monitor_turns":
+                        return "" if val is None else str(val)
                     return str(val or "").strip()
         except Exception:                      # noqa: BLE001 - no rows, no answer
             return ""
@@ -7253,6 +7373,9 @@ class AgentChannel:
             elif mine and key == "max_parallel_turns":
                 value = str(self.max_parallel_turns())
                 choices = [(str(k), str(k)) for k in self.parallel_choices()]
+            elif mine and key == "monitor_turns_per_hour":
+                value = str(self.monitor_turns_per_hour())
+                choices = [(c, c) for c in self._monitor_turns_choices()]
             elif mine and key in OWED_SETTING_KEYS:
                 value = self._format_owed_setting(key, self._owed_setting_value(key))
                 choices = self.control_choices(action)
@@ -7262,6 +7385,8 @@ class AgentChannel:
                 choices = [(name, name) for name in self.peer_choices(action, alias)]
             if key == "max_parallel_turns":
                 label = "Max parallel turns"
+            elif key == "monitor_turns_per_hour":
+                label = "Monitoring turns per hour"
             elif key in self._OWED_SETTING_META:
                 label = self._OWED_SETTING_META[key][0]
             else:
@@ -7323,6 +7448,11 @@ class AgentChannel:
                 # The form posts its own `bot.settings` CONTROL line: the command stays quiet.
                 said = self._parallel_command(self._control_event("parallel", wanted), log=False)
                 after = str(self.max_parallel_turns())
+            elif key == "monitor_turns_per_hour":
+                before = str(self.monitor_turns_per_hour())
+                said = self._monitor_turns_command(
+                    self._control_event("monitor_turns", wanted), log=False)
+                after = str(self.monitor_turns_per_hour())
             elif key in OWED_SETTING_KEYS:
                 before = self._format_owed_setting(key, self._owed_setting_value(key))
                 said = self._owed_setting_command(key, self._control_event(key, wanted), log=False)
@@ -8002,6 +8132,8 @@ class AgentChannel:
         # a peer's card would set *this* bot, and answering it later would let a press get one
         # tap too far (review, #345).
         self._refuse_peer_self_only(action, target)
+        if action == "project.monitor":
+            return await self._monitor_project_set(target, value)
         if action == "topic.new":
             return await self._topic_new_from_control(value)
         if action == approval_mod.ACTION:
@@ -13022,6 +13154,16 @@ class AgentChannel:
                                    chat_id=event.chat_id, thread_id=event.thread_id,
                                    allow_when_frozen=True, address_peers=False)
 
+        # /monitor@bot <project> on|off: per-project GitHub monitoring (#827 / #531).
+        monitor_reply = await self._handle_monitor_command(event)
+        if monitor_reply == "":
+            return None
+        if monitor_reply is not None:
+            self.stats.handled += 1
+            return await self.send(monitor_reply, reply_to_message_id=event.message_id,
+                                   chat_id=event.chat_id, thread_id=event.thread_id,
+                                   allow_when_frozen=True, address_peers=False)
+
         # /project list|add|bind|unbind|disable|enable|remove|import: swarm-managed projects.
         project_reply = await self._handle_project(event)
         if project_reply == "":
@@ -17542,8 +17684,12 @@ class AgentChannel:
             topics_text = ",".join(topic_strs) if topic_strs else "none"
             cwd_text = proj.cwd or "(none)"
             repo_text = proj.repo or "(none)"
+            monitoring = "on" if project_monitoring(proj) else "off"
+            home = project_home_topic(proj)
+            home_text = str(home) if home is not None else "none"
             lines.append(
-                f"- {pkey}: repo={repo_text} {state} topics=[{topics_text}] cwd={cwd_text}"
+                f"- {pkey}: repo={repo_text} {state} topics=[{topics_text}] cwd={cwd_text} "
+                f"monitoring={monitoring} home={home_text}"
             )
         return "\n".join(lines)
 
@@ -17607,6 +17753,9 @@ class AgentChannel:
                 # #744: a dedicated worktree per topic under the project folder.
                 "worktrees": True,
                 "reply_chars": None,
+                # #827 / #531: monitoring defaults on for new and existing projects.
+                "monitoring": True,
+                "home_topic": None,
                 # The folder's *name*: each bot keeps its own checkout under its own root
                 # (admin, 17 Dec). An absolute path is one host's and no other bot's.
                 "folder": pkey,
@@ -17793,11 +17942,234 @@ class AgentChannel:
             elif action == "unbind":
                 mapping.pop(pair, None)
             base["topic_members"] = format_topic_members(mapping, home)
+            if action == "unbind" and project_home_topic(base) == int(event.thread_id):
+                base["home_topic"] = None
             base["updated_by"] = self.config.identity.alias
             base["updated_at"] = now_iso()
             return True, base, msg
 
         _ok, reply = await self._project_cas_write(store, pkey, build_bind)
+        return reply
+
+    async def _monitor_project_set(self, target: str, value: str) -> str:
+        """Set one project's GitHub monitoring on/off in the store (#827 / #531)."""
+        key = str(target or "").strip().lstrip("@")
+        state = str(value or "").strip().lower()
+        if state not in ("on", "off"):
+            return "Usage: /monitor@<bot> <project> on|off"
+        if not key:
+            return "Usage: /monitor@<bot> <project> on|off"
+        store = self.state_link.store
+        if not self.state_link.enabled or store is None or not store.ready:
+            return "State store is not ready yet; try again in a moment."
+        projects = self.effective_projects()
+        project = next((p for k, p in projects.items() if k.lower() == key.lower()), None)
+        if project is None:
+            return f"Unknown project '{key}'."
+        pkey = project.key
+        want = state == "on"
+
+        def build(current: Optional[Dict[str, Any]]
+                  ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            from swarmly.state.records import now_iso
+            if current is None:
+                base = project_to_record(project, updated_by=self.config.identity.alias,
+                                         updated_at=now_iso(),
+                                         home_chat_id=self.config.identity.home_channel_id)
+            else:
+                base = dict(current)
+            if project_monitoring(base) == want:
+                return False, None, f"Monitoring for '{pkey}' is already {state}."
+            base["monitoring"] = want
+            base["updated_by"] = self.config.identity.alias
+            base["updated_at"] = now_iso()
+            return True, base, f"Monitoring for '{pkey}' is now {state}."
+
+        _ok, reply = await self._project_cas_write(store, pkey, build)
+        return reply
+
+    async def post_monitoring_card(self, *, project: Any, kind: str, items: List[str],
+                                   issue_count: int = 0, pr_count: int = 0,
+                                   repo: str = "", text: str = "",
+                                   chat_id: Optional[int] = None,
+                                   thread_id: Optional[int] = None) -> Any:
+        """Post a #827 monitoring card (General new-items or backlog) with its buttons."""
+        chat = int(chat_id if chat_id is not None else
+                   (self.config.identity.home_channel_id or 0))
+        if not chat:
+            return None
+        pkey = str(getattr(project, "key", "") or "")
+        repo_text = repo or str(getattr(project, "repo", "") or "")
+        if kind == cards_mod.BACKLOG:
+            title = f"Backlog in {pkey}"
+            body = text or (f"{pkey} has {issue_count} open issues and {pr_count} open PRs.")
+            brief = (f"Open items in {pkey} ({repo_text}):\n"
+                     + "\n".join(f"- {item}" for item in items)).strip()
+        else:
+            title = f"New items in {pkey}"
+            body = text or cards_mod.render_monitor(
+                cards_mod.Card(id="", kind=cards_mod.MONITOR, chat_id=chat,
+                               project=pkey, items=list(items)))
+            brief = (f"New GitHub items in {pkey} ({repo_text}):\n"
+                     + "\n".join(f"- {item}" for item in items)).strip()
+        while True:
+            card = cards_mod.Card(
+                id=cards_mod.new_id(), kind=kind, chat_id=chat, thread_id=thread_id,
+                title=title, brief=brief, project=pkey, repo=repo_text,
+                items=list(items), text=body, issue_count=int(issue_count),
+                pr_count=int(pr_count), source_chat_id=chat,
+                source_thread_id=thread_id, source_text=brief,
+                author_id=self.config.identity.admin_user_id,
+                author_username="admin", author_is_bot=False,
+                created_at=time.time())
+            if card.id not in self._topic_cards:
+                break
+        self._topic_cards[card.id] = card
+        sent = await self._send_topic_card(card, body)
+        self._save_topic_cards()
+        return sent
+
+    async def _triage_monitoring_backlog(self, card: cards_mod.Card) -> Any:
+        """Wake the coordinator once for one backlog-triage turn (#827 / #531)."""
+        project = self.effective_projects().get(card.project)
+        if project is None or not getattr(project, "enabled", True):
+            return None
+        home = int(self.config.identity.home_channel_id or 0)
+        thread = project_home_topic(project)
+        from swarmly.telegram.topics import context_for
+        text = (f"GitHub monitoring backlog for {card.project} ({card.repo}): "
+                f"{card.issue_count} open issues and {card.pr_count} open PRs: "
+                + "; ".join(card.items)
+                + ". Triage the backlog and assign work to the swarm as needed; do not open "
+                  "a topic on your own.")
+        incoming = IncomingMessage(
+            text=text, author_alias="GitHub",
+            context_id=context_for(home, thread, home),
+            project=project.key, project_repo=str(project.repo or ""))
+        try:
+            adapter = self._adapter_for(home, thread)
+            async with self.admitted(home, thread):
+                reply = await adapter.respond(incoming)
+            if reply and getattr(reply, "text", None):
+                await self.send(reply.text, chat_id=home, thread_id=thread, token=True)
+            return reply
+        except Exception:                      # noqa: BLE001 - a card press must not break the bot
+            logger.warning("monitoring: backlog triage turn failed", exc_info=True)
+            return None
+
+    async def _project_home(self, call: _ProjectCall) -> str:
+        """``/project home <key>``: make this project topic the project's home topic (#827)."""
+        event, args, store, home = call.event, call.args, call.store, call.home
+        from swarmly.state.records import now_iso
+        if len(args) != 2:
+            return "Usage: /project home <key>"
+        if event.thread_id is None:
+            return "Run /project home <key> inside a project topic."
+        pkey = args[1].strip()
+        if not _PROJECT_KEY_RE.fullmatch(pkey):
+            return f"Unknown project '{pkey}'."
+        bound = self.router.project_for(event.chat_id, event.thread_id, include_disabled=True)
+        if bound is None or bound.key != pkey:
+            return f"This topic is not bound to project '{pkey}'."
+
+        def build_home(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            base = current
+            if base is None:
+                local = self.config.projects.get(pkey)
+                if local is None:
+                    return False, None, f"Unknown project '{pkey}'."
+                base = project_to_record(
+                    local, updated_by=self.config.identity.alias,
+                    updated_at=now_iso(), home_chat_id=home)
+            else:
+                base = dict(base)
+            base["home_topic"] = int(event.thread_id)
+            base["updated_by"] = self.config.identity.alias
+            base["updated_at"] = now_iso()
+            return True, base, f"Home topic for project '{pkey}' is now this topic."
+
+        _ok, reply = await self._project_cas_write(store, pkey, build_home)
+        return reply
+
+    async def _handle_monitor_command(self, event: ChannelEvent) -> Optional[str]:
+        """``/monitor@bot <project> on|off``: turn GitHub monitoring on or off (#827)."""
+        parsed = parse_command(event.text or "")
+        if not parsed or parsed[0] != "monitor":
+            return None
+        _command, target = parsed
+        mine = bool(target) and target.lstrip("@").lower() == \
+            self.config.identity.name.lstrip("@").lower()
+        if target and not mine:
+            return ""
+        if event.author_is_bot:
+            return ""
+        speaks = mine or (target is None and (self._answers_for_swarm()
+                                              or self._direct_chat(event)
+                                              or (not self.config.peers
+                                                  and not self._peer_handles_named(event.text or ""))))
+        if not speaks:
+            return ""
+        if not self._is_admin_event(event):
+            return "⛔ only the admin can change monitoring."
+        args = command_args(event.text or "")
+        if not args:
+            projects = self.effective_projects()
+            if not projects:
+                return "No projects configured."
+            lines = ["Monitoring:"]
+            for pkey in sorted(projects):
+                proj = projects[pkey]
+                home = project_home_topic(proj)
+                lines.append(f"- {pkey}: monitoring "
+                             f"{'on' if project_monitoring(proj) else 'off'}"
+                             f" home={home if home is not None else 'none'}")
+            return "\n".join(lines)
+        if len(args) != 2:
+            return "Usage: /monitor@<bot> <project> on|off"
+        wanted, raw_state = args[0].strip(), args[1].strip().lower()
+        state = "on" if raw_state == "default" else raw_state
+        if state not in ("on", "off"):
+            return "Usage: /monitor@<bot> <project> on|off"
+        store = self.state_link.store
+        if not self.state_link.enabled or store is None or not store.ready:
+            return "State store is not ready yet; try again in a moment."
+        projects = self.effective_projects()
+        wanted_l = wanted.lstrip("@").lower()
+        matches = [p for key, p in projects.items()
+                   if wanted_l in {key.lower(), str(p.repo or "").lower(),
+                                   str(p.repo or "").split("/")[-1].lower()}]
+        if not matches:
+            return f"Unknown project '{wanted}'."
+        if len(matches) > 1:
+            return f"'{wanted}' names more than one project; pass the project key."
+        project = matches[0]
+        pkey = project.key
+        want = state == "on"
+
+        def build_monitor(current: Optional[Dict[str, Any]]
+                          ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            if current is None:
+                base = project_to_record(project, updated_by=self.config.identity.alias,
+                                         updated_at=now_iso(), home_chat_id=self.config.identity.home_channel_id)
+            else:
+                base = dict(current)
+            was = project_monitoring(base)
+            if was == want:
+                return False, None, f"Monitoring for '{pkey}' is already {state}."
+            base["monitoring"] = want
+            base["updated_by"] = self.config.identity.alias
+            base["updated_at"] = now_iso()
+            return True, base, f"Monitoring for '{pkey}' is now {state}."
+
+        from swarmly.state.records import now_iso
+        ok, reply = await self._project_cas_write(store, pkey, build_monitor)
+        if ok:
+            author = str(event.author_id or "0")
+            line = press_mod.PressPolicy.log_line(
+                "project.monitor", pkey, author, time.time(), done=True, value=state)
+            self._notice_soon(format_message(Envelope(
+                type=MessageType.NOTE, to="*", intent="CONTROL",
+                ref=self._alias_ref()), line))
         return reply
 
     async def _project_toggle(self, call: _ProjectCall) -> str:
@@ -18434,6 +18806,10 @@ class AgentChannel:
     def _topic_card_text(self, card: cards_mod.Card) -> str:
         if card.kind == cards_mod.GENERAL:
             return cards_mod.render_general(card)
+        if card.kind == cards_mod.MONITOR:
+            return cards_mod.render_monitor(card)
+        if card.kind == cards_mod.BACKLOG:
+            return cards_mod.render_backlog(card)
         return cards_mod.render_suggestion(card, self.config.identity.alias)
 
     async def _send_topic_card(self, card: cards_mod.Card, text: str) -> Optional[int]:
@@ -18598,6 +18974,37 @@ class AgentChannel:
                 return f"That card is already opened: topic {card.opened_thread_id}."
             if card.state == cards_mod.DISMISSED:
                 return "That card was dismissed."
+            if getattr(cards_mod, "HANDLED", "handled") == card.state:
+                return "That card was already handled."
+            if card.kind == cards_mod.BACKLOG:
+                if action == "ignore":
+                    card.state = cards_mod.DISMISSED
+                    self._save_topic_cards()
+                    await self._edit_topic_card(
+                        card, self._topic_card_text(card) + "\n\n✖️ Ignored by the admin.")
+                    return "Ignored."
+                if action == "triage":
+                    card.state = getattr(cards_mod, "HANDLED", "handled")
+                    self._save_topic_cards()
+                    await self._edit_topic_card(
+                        card, self._topic_card_text(card)
+                        + "\n\n✅ Triage requested: the coordinator will triage the backlog.")
+                    await self._triage_monitoring_backlog(card)
+                    return "Triage requested."
+                return "That action is not for this card."
+            if card.kind == cards_mod.MONITOR:
+                if action == "dismiss":
+                    card.state = cards_mod.DISMISSED
+                    self._save_topic_cards()
+                    await self._edit_topic_card(
+                        card, self._topic_card_text(card) + "\n\n✖️ Dismissed by the admin.")
+                    return "Dismissed."
+                if action == "open":
+                    project, refusal = self._card_project(card.project)
+                    if refusal:
+                        return refusal
+                    return await self._card_open(card, project, user_id)
+                return "That action is not for this card."
             if action == "dismiss":
                 if card.kind == cards_mod.GENERAL:
                     return "This card has no dismiss button."
