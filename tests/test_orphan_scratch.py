@@ -104,7 +104,7 @@ class TestOrphanScratchTurn(unittest.TestCase):
             self.assertEqual(channel._nonmember_topic(GROUP, 42), "")
 
             run(channel.handle_event(ev))
-            scratch = root / SCRATCH / "topic-42"
+            scratch = (root / SCRATCH / "topic-42").resolve()
             self.assertTrue(scratch.is_dir())
             self.assertIn(str(scratch), channel._project_adapters)
 
