@@ -60,6 +60,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional
 
 from swarmly.telegram.adapters.base import load_state, save_state
 from swarmly.telegram.commands import command_args, parse_command
+from swarmly.telegram import role_rules
 from swarmly.telegram.roster import ALIAS_RE
 from swarmly.telegram.wire import Envelope, MessageType, format_message
 
@@ -945,12 +946,14 @@ class Membership:
                 await self._answer(event, "⚠️ A role change takes one bot and one role: "
                                           "/role @bot <role>, or /role@bot <role>")
             return True
-        role = roles[0].lower()
+        role = role_rules.canonical_role(roles[0])
         if role not in self._role_names():
             logger.warning("/role: unknown role %r", role)
             if speaks:
-                await self._answer(event, f"⚠️ There is no role {role}; the roles are "
-                                          f"{', '.join(self._role_names()) or 'none'}")
+                suggestion = role_rules.suggest_role(role, sorted(self._role_names()))
+                hint = f"; did you mean {suggestion}?" if suggestion else ""
+                await self._answer(event, f"⚠️ There is no role {role}{hint}; the roles "
+                                          f"are {', '.join(self._role_names()) or 'none'}")
             return True
         mine = handles[0].lower() == self._me()
         alias = self.alias if mine else self.cfg.peer_alias_for(handles[0])

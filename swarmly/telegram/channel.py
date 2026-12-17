@@ -16647,8 +16647,7 @@ class AgentChannel:
             try:
                 roles = role_rules.normalize_roles(args[2:])
             except role_rules.UnknownRole as exc:
-                return (f"Unknown role '{exc}'. Roles: "
-                        f"{', '.join(role_rules.ROLES)}.")
+                return role_rules.unknown_role_line(str(exc), role_rules.ROLES)
             if not roles:
                 return "Usage: /topic assign <bot> <role>[,<role>...]"
         pkey = project.key
@@ -16773,10 +16772,12 @@ class AgentChannel:
                 await say("⚠️ A role change takes one bot and one role: "
                           "/role @bot <role>, or /role@bot <role>")
             return True
-        role = roles[0].lower()
+        role = role_rules.canonical_role(roles[0])
         if role not in role_rules.ROLES:
             if speaker:
-                await say(f"⚠️ There is no role {role}; the roles are "
+                suggestion = role_rules.suggest_role(role, role_rules.ROLES)
+                hint = f"; did you mean {suggestion}?" if suggestion else ""
+                await say(f"⚠️ There is no role {role}{hint}; the roles are "
                           f"{', '.join(role_rules.ROLES)}")
             return True
         if not self.config.is_admin(event.author_id):
@@ -18672,8 +18673,7 @@ class AgentChannel:
             try:
                 roles = role_rules.normalize_roles(args[3:])
             except role_rules.UnknownRole as exc:
-                return (f"Unknown role '{exc}'. Roles: "
-                        f"{', '.join(role_rules.ROLES)}.")
+                return role_rules.unknown_role_line(str(exc), role_rules.ROLES)
             if not roles:
                 return "Usage: /project assign <key> <bot> <role>[,<role>...]"
 

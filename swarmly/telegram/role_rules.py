@@ -46,8 +46,42 @@ FORBIDDEN_REASONS: Dict[FrozenSet[str], str] = {
 }
 
 
+#: The short forms operators type in `/project assign` and `/role` (#838), lower case.
+ROLE_ALIASES: Dict[str, str] = {
+    "qa": "qa-tester",
+    "security": "security-reviewer",
+}
+
+
 class UnknownRole(ValueError):
     """A role the design does not define; the reply names it and lists the real ones."""
+
+
+def canonical_role(value: object) -> str:
+    """The role name for *value*: lower case, with the common short forms expanded."""
+    name = str(value or "").strip().lower()
+    return ROLE_ALIASES.get(name, name)
+
+
+def suggest_role(value: object,
+                 roles: Sequence[str] = ROLES) -> Optional[str]:
+    """The closest known role to *value*, for a ``did you mean ...?`` hint (#838)."""
+    from difflib import get_close_matches
+    name = canonical_role(value)
+    if not name:
+        return None
+    matches = get_close_matches(name, list(roles), n=1, cutoff=0.5)
+    return matches[0] if matches else None
+
+
+def unknown_role_line(value: object, roles: Sequence[str] = ROLES) -> str:
+    """The rejection line: names the role, suggests a close match, and lists the real ones."""
+    name = str(value or "").strip().lower()
+    hint = ""
+    suggestion = suggest_role(name, roles)
+    if suggestion:
+        hint = f" Did you mean {suggestion}?"
+    return (f"Unknown role '{name}'.{hint} Roles: {', '.join(roles)}.")
 
 
 def compatible(one: str, other: str) -> bool:
@@ -84,7 +118,7 @@ def normalize_roles(values: Iterable[str]) -> List[str]:
     roles: List[str] = []
     for raw in values:
         for part in str(raw or "").replace(",", " ").split():
-            name = part.strip().lower()
+            name = canonical_role(part)
             if not name:
                 continue
             if name not in ROLES:
