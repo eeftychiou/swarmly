@@ -53,7 +53,7 @@ PARALLEL_CHOICES: Tuple[str, ...] = tuple(str(n) for n in range(1, 9))
 PROJECT_ACTIONS: Tuple[str, ...] = (
     "project.add", "project.assign", "project.unassign", "project.order",
     "project.pause", "project.resume", "project.archive")
-PROJECT_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+PROJECT_KEY_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_.-]*$")
 #: What the page draws for a project: one typed field per action, pressed with the key as
 #: its target. The add row is drawn once in the Projects panel, the rest on each card.
 PROJECT_ROWS: Tuple[Tuple[str, str, str, str, str], ...] = (
@@ -295,8 +295,8 @@ class DeskActions:
                     False, "")
         key = tokens[1] if len(tokens) == 2 else project_key_for(repo)
         if not PROJECT_KEY_RE.fullmatch(key):
-            return (f"Invalid project key {key!r}: use letters, digits, '.', '-' or '_'.",
-                    False, key)
+            return (f"Invalid project key {key!r}: use letters, digits, '.', '-' or '_' "
+                    "and do not start with '.'.", False, key)
 
         def build(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
             duplicate = self._duplicate_project(key, repo, current)

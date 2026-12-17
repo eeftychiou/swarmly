@@ -78,7 +78,8 @@ class TestOneWorkingCopyPerTopic(unittest.TestCase):
                     adapter={"type": "echo", "cwd": elsewhere},
                     limits=PARALLEL,
                     projects={"webapp": {"repo": "example-org/webapp", "cwd": repo,
-                                         "topics": [12, 15], "worktrees": False}}),
+                                         "topics": [12, 15], "worktrees": False,
+                                         "members": {"Hermes": {"roles": ["coordinator"]}}}}),
                 sender=FakeSender())
             resolved(channel, (GROUP, 12), (GROUP, 15))
             first = channel._workdir_for(GROUP, 12)
@@ -118,7 +119,8 @@ class TestOneWorkingCopyPerTopic(unittest.TestCase):
             channel = AgentChannel(
                 make_config(adapter={"type": "echo", "cwd": tmp}, limits=PARALLEL,
                             projects={"app": {"repo": "org/app", "cwd": tmp,
-                                              "topics": [12, 15], "worktrees": True}}),
+                                              "topics": [12, 15], "worktrees": True,
+                                              "members": {"Hermes": {"roles": ["coordinator"]}}}}),
                 sender=FakeSender())
             resolved(channel, (GROUP, 12), (GROUP, 15))
             self.assertEqual(channel._workdir_for(GROUP, 12), Path(tmp).resolve())
@@ -225,7 +227,8 @@ class TestTwoChatsAreTwoFolders(unittest.TestCase):
             channel = AgentChannel(
                 make_config(adapter={"type": "echo", "cwd": repo}, limits=PARALLEL,
                             projects={"app": {"repo": "org/app", "cwd": repo,
-                                              "topics": [12], "worktrees": True}}),
+                                              "topics": [12], "worktrees": True,
+                                              "members": {"Hermes": {"roles": ["coordinator"]}}}}),
                 sender=FakeSender())
             with mock.patch.object(channel_mod, "ensure_topic_worktree") as made:
                 self.assertEqual(channel._workdir_for(GROUP, 12), Path(repo).resolve())
@@ -239,7 +242,7 @@ class TestTwoChatsAreTwoFolders(unittest.TestCase):
                 make_config(
                     adapter={"type": "echo", "cwd": repo}, limits=PARALLEL,
                     projects={"webapp": {"repo": "example-org/webapp", "cwd": repo,
-                                         "topics": [12, 15]}}),
+                                         "topics": [12, 15], "members": {"Hermes": {"roles": ["coordinator"]}}}}),
                 sender=FakeSender())
             resolved(channel, (GROUP, 12), (OTHER, 12))
             # project_for binds by (chat_id, thread_id): topic 12 in the *other* chat is not
@@ -258,7 +261,8 @@ class TestOneResolutionPerTopic(unittest.TestCase):
                 make_config(
                     adapter={"type": "echo", "cwd": tmp}, limits=PARALLEL,
                     projects={"webapp": {"repo": "example-org/webapp", "cwd": not_git,
-                                         "topics": [12], "worktrees": False}}),
+                                         "topics": [12], "worktrees": False,
+                                         "members": {"Hermes": {"roles": ["coordinator"]}}}}),
                 sender=FakeSender())
             with mock.patch.object(channel_mod, "ensure_topic_worktree",
                                    return_value=None) as made:
@@ -275,7 +279,8 @@ class TestOneResolutionPerTopic(unittest.TestCase):
             channel = AgentChannel(
                 make_config(adapter={"type": "echo", "cwd": repo}, limits=PARALLEL,
                             projects={"app": {"repo": "org/app", "cwd": repo,
-                                              "topics": [12], "worktrees": True}}),
+                                              "topics": [12], "worktrees": True,
+                                              "members": {"Hermes": {"roles": ["coordinator"]}}}}),
                 sender=FakeSender())
             threads = []
             real = channel_mod.ensure_topic_worktree

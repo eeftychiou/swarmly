@@ -68,7 +68,8 @@ from swarmly.telegram.commands import (
 )
 from swarmly.telegram.config import (EFFORT_LEVELS, MAX_PARALLEL_TURNS, MAX_REPLY_PARTS,
                                      OWED_SETTING_KEYS, AgentConfig, MODEL_NAME, MODEL_TYPES,
-                                     OwedSettings, ProjectSettings, created_project_cwd,
+                                     OwedSettings, ProjectSettings, checkout_repo,
+                                     created_project_cwd,
                                      effort_problem, model_problem, owed_setting_problem,
                                      parallel_problem, scratch_days_problem,
                                      stall_seconds_problem)
@@ -747,8 +748,9 @@ class ProjectAction:
     alias: bool = False
 
 
-#: A project key: letters, digits, ``.``, ``-`` and ``_`` (it is the record's path segment).
-_PROJECT_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+#: A project key: letters, digits, ``.``, ``-`` and ``_``, never starting with a dot (it is
+#: the record's path segment; ``.``/``..``/``.hidden`` must never derive a checkout path).
+_PROJECT_KEY_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_.-]*$")
 #: A name created by ``/project new``: the key and the folder name, lower-case only (no
 #: path separators, dots or underscores). The design's reserved ``_scratch`` and
 #: ``.swarmly-worktrees`` folders are excluded by the same pattern.
@@ -1434,11 +1436,62 @@ class AgentChannel:
             path.mkdir(parents=True, exist_ok=True)
         return path
 
+    def _local_project_cwd(self, key: str) -> Optional[Path]:
+        """The admin's explicit local ``projects.<key>.cwd`` override, if any."""
+        local = (getattr(self.config, "projects", None) or {}).get(key)
+        cwd = str(getattr(local, "cwd", "") or "").strip() if local is not None else ""
+        return Path(cwd).expanduser().resolve() if cwd else None
+
+    def _project_checkout_path(self, project: Any) -> Optional[Path]:
+        """This bot's checkout folder for *project*, deriving ``<cwd>/<key>`` when unset.
+
+        A project's worktree must never be made from the bare swarm root, nor from a path
+        outside it unless the admin's local ``projects.<key>.cwd`` names it: the key is
+        checked and the checkout contained before the cwd branch too (#837/#844).
+        """
+        if project is None:
+            return None
+        key = str(getattr(project, "key", "") or "").strip()
+        if not key or not _PROJECT_KEY_RE.fullmatch(key):
+            return None                               # #844: no dot keys as path segments
+        cwd = str(getattr(project, "cwd", "") or "").strip()
+        override = self._local_project_cwd(key)
+        if cwd and override is not None and Path(cwd).expanduser().resolve() == override:
+            return override                           # the admin's explicit local override
+        root = str(getattr(getattr(self.config, "workspace", None), "root", "")
+                   or getattr(self.config.adapter, "cwd", "") or "").strip()
+        if not root:
+            return None
+        root_path = Path(root).expanduser().resolve()
+        if cwd:
+            checkout = Path(cwd).expanduser().resolve()
+        else:
+            derived_raw = created_project_cwd(self.config, key, project.repo or "")
+            if not derived_raw:
+                return None
+            checkout = Path(derived_raw).expanduser().resolve()
+        if checkout == root_path:
+            # created_project_cwd reuses adapter.cwd when that folder already is the project's
+            # checkout; that reuse is safe only if the root really is the project's repo.
+            repo = str(getattr(project, "repo", "") or "").strip().lower()
+            if repo and checkout_repo(str(root_path)) == repo:
+                return root_path
+            return None                               # never the bare root for anything else
+        if checkout.parent != root_path:
+            return None                               # never outside the root
+        return checkout
+
+    def _project_for_checkout(self, project: Any, base: Path) -> Any:
+        """*project* with ``cwd`` set to its derived *base*, for the clone helper."""
+        if str(getattr(project, "cwd", "") or "").strip():
+            return project
+        return dataclasses.replace(project, cwd=str(base))
+
     def _topic_base(self, chat_id: int, thread_id: int) -> Path:
         """The checkout a topic's copy is made from: its project's, or ``adapter.cwd``."""
         project = self.router.project_for(chat_id, thread_id)
-        return (Path(project.cwd).expanduser().resolve()
-                if project is not None and project.cwd else self._shared_cwd())
+        base = self._project_checkout_path(project)
+        return base if base is not None else self._shared_cwd()
 
     def _in_home_chat(self, chat_id: int) -> bool:
         """Whether *chat_id* is this bot's home chat (whose state files keep their old names)."""
@@ -1493,10 +1546,14 @@ class AgentChannel:
         project = self.router.project_for(chat_id, thread_id)
         if project is None:
             return self._orphan_workdir(chat_id, thread_id)
-        if project is not None and project.cwd:
-            ensure_project_checkout(project, create=True, git=self._sandbox_git(),
-                                    env=self._clone_env())
-        base = self._topic_base(chat_id, thread_id)
+        if not self._in_members(self._topic_members(project, chat_id, thread_id)):
+            return None                                # #837: no folder for a non-member
+        base = self._project_checkout_path(project)
+        if base is None:
+            return None                                # #844: invalid derived path refused
+        ensure_project_checkout(self._project_for_checkout(project, base),
+                                create=True, git=self._sandbox_git(),
+                                env=self._clone_env())
         name = self._worktree_name(int(chat_id), int(thread_id))
         key = (str(base), name)
         with self._topic_folders_lock:                 # one creation per topic, even raced
@@ -1522,14 +1579,19 @@ class AgentChannel:
             # An orphan topic's scratch folder is created empty on its first turn; there is
             # no git checkout or dev environment to resolve ahead of it.
             return
+        if not self._in_members(self._topic_members(project, chat_id, thread_id)):
+            return                                     # #837: no setup for a non-member
+        base = self._project_checkout_path(project)
+        if base is None:
+            return                                     # no valid project checkout to set up
         if self._parallel_turns <= 1:
-            if project is not None and project.cwd and not Path(project.cwd).expanduser().exists():
+            if base is not None and not base.exists():
                 await asyncio.to_thread(
-                    ensure_project_checkout, project, create=True,
-                    git=self._sandbox_git(), env=self._clone_env(),
+                    ensure_project_checkout, self._project_for_checkout(project, base),
+                    create=True, git=self._sandbox_git(), env=self._clone_env(),
                 )
             return
-        key = (str(self._topic_base(chat_id, thread_id)),
+        key = (str(base if base is not None else self._shared_cwd()),
                self._worktree_name(int(chat_id), int(thread_id)))
         if key in self._topic_folders:
             return
@@ -1542,10 +1604,14 @@ class AgentChannel:
         if isolated is not None:
             return isolated
         project = self.router.project_for(chat_id, thread_id)
-        if project is not None and project.cwd and thread_id is not None:
-            if self._parallel_turns > 1:      # the copy was asked for above and is not there
-                return self._topic_base(chat_id, thread_id)
-            return self.router.workdir_for(project, thread_id, create=create)
+        if project is not None and thread_id is not None:
+            base = self._project_checkout_path(project)
+            if base is not None:
+                if self._parallel_turns > 1:  # the copy was asked for above and is not there
+                    return base
+                return self.router.workdir_for(
+                    self._project_for_checkout(project, base), thread_id, create=create)
+            return self._shared_cwd()
         if thread_id is not None:
             disabled = self.router.disabled_project_for(chat_id, thread_id)
             if disabled is not None:
