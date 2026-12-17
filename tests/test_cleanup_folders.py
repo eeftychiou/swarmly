@@ -61,6 +61,22 @@ class OrphanChannelCase(unittest.TestCase):
         folder.mkdir(parents=True, exist_ok=True)
         return folder
 
+    def _git_repo(self, folder: Path, *, dirty: bool = False) -> Path:
+        folder.mkdir(parents=True, exist_ok=True)
+        git(folder, "init", "-q")
+        git(folder, "config", "user.name", "Test")
+        git(folder, "config", "user.email", "test@example.invalid")
+        (folder / "tracked.txt").write_text("base\n", encoding="utf-8")
+        git(folder, "add", "tracked.txt")
+        git(folder, "commit", "-qm", "init")
+        if dirty:
+            (folder / "wip.txt").write_text("wip\n", encoding="utf-8")
+        return folder
+
+    def _age(self, folder: Path) -> None:
+        old_time = time.time() - 20 * 86400
+        os.utime(folder, (old_time, old_time))
+
 
 class TestScratchAndWorktreeFolders(OrphanChannelCase):
     def test_preview_lists_both_kinds_with_sizes_and_deletes_nothing(self):
@@ -188,6 +204,17 @@ class TestScratchAndWorktreeFolders(OrphanChannelCase):
         remove_tree_no_follow(scratch, self.root / "_scratch")
         self.assertFalse(scratch.exists())
         self.assertTrue(victim.exists())
+
+    def test_removal_deletes_a_readonly_file_inside_scratch(self):
+        from stat import S_IREAD
+        scratch = self.scratch(56)
+        locked = scratch / "locked.txt"
+        locked.write_text("x\n", encoding="utf-8")
+        os.chmod(locked, S_IREAD)
+        self._age(scratch)
+        reply = self.cleanup()
+        self.assertFalse(scratch.exists(), reply)
+        self.assertIn("deleted", reply)
 
     def test_scratch_days_zero_disables_age_cleanup_and_negative_is_refused(self):
         old = self.scratch(42)
@@ -415,22 +442,6 @@ class TestDeletedTopicFolders(OrphanChannelCase):
         self.assertIn("kept: uncommitted changes", reply)
 
 
-    def _git_repo(self, folder: Path, *, dirty: bool = False) -> Path:
-        folder.mkdir(parents=True, exist_ok=True)
-        git(folder, "init", "-q")
-        git(folder, "config", "user.name", "Test")
-        git(folder, "config", "user.email", "test@example.invalid")
-        (folder / "tracked.txt").write_text("base\n", encoding="utf-8")
-        git(folder, "add", "tracked.txt")
-        git(folder, "commit", "-qm", "init")
-        if dirty:
-            (folder / "wip.txt").write_text("wip\n", encoding="utf-8")
-        return folder
-
-    def _age(self, folder: Path) -> None:
-        old_time = time.time() - 20 * 86400
-        os.utime(folder, (old_time, old_time))
-
     def test_nested_clone_with_uncommitted_work_is_kept_and_reported(self):
         scratch = self.scratch(51)
         clone = self._git_repo(scratch / "app", dirty=True)
@@ -460,13 +471,14 @@ class TestDeletedTopicFolders(OrphanChannelCase):
         git(seed, "add", "a.txt")
         git(seed, "commit", "-qm", "init")
         git(self.root, "init", "--bare", "-q", str(upstream))
+        git(upstream, "symbolic-ref", "HEAD", "refs/heads/main")
         git(seed, "remote", "add", "origin", str(upstream))
         git(seed, "push", "-q", "-u", "origin", "main")
         git(scratch, "clone", "-q", str(upstream), "app")
         self.assertTrue((scratch / "app" / ".git").exists())
         self._age(scratch)
         reply = self.cleanup()
-        self.assertFalse(scratch.exists())
+        self.assertFalse(scratch.exists(), reply)
         self.assertIn("deleted", reply)
 
     def test_nested_git_link_keeps_scratch_folder(self):

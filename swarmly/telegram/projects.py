@@ -312,6 +312,28 @@ def _unlink_link(path: Path) -> None:
         os.rmdir(path)
 
 
+def _unlink_file(path: Path) -> None:
+    """Delete a file, clearing a Windows read-only bit (git object files carry it)."""
+    try:
+        os.unlink(path)
+    except PermissionError:
+        if os.name != "nt":
+            raise
+        os.chmod(path, stat.S_IWRITE)
+        os.unlink(path)
+
+
+def _rmdir_force(path: Path) -> None:
+    """Remove an empty directory, clearing a Windows read-only bit on the folder."""
+    try:
+        os.rmdir(path)
+    except PermissionError:
+        if os.name != "nt":
+            raise
+        os.chmod(path, stat.S_IWRITE)
+        os.rmdir(path)
+
+
 def folder_size(path: Union[str, Path]) -> int:
     """Total bytes under *path*, never following symlinks or Windows junctions."""
     total = 0
@@ -363,8 +385,8 @@ def remove_tree_no_follow(path: Union[str, Path], root: Union[str, Path]) -> Non
                 elif entry.is_dir(follow_symlinks=False):
                     _remove(child)
                 else:
-                    os.unlink(child)
-        os.rmdir(folder)
+                    _unlink_file(child)
+        _rmdir_force(folder)
 
     _remove(target)
 
