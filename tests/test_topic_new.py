@@ -14,7 +14,8 @@ from pathlib import Path
 
 from swarmly.state import keys as K
 from swarmly.telegram import webui
-from swarmly.telegram.control_press import parse_note
+from swarmly.telegram.control_press import PressPolicy, parse_note
+from swarmly.telegram.wire import Envelope, MessageType, format_message
 from swarmly.telegram.desk.actions import DeskActions
 from swarmly.telegram.projects import parse_store_topics
 from tests.aio import run
@@ -325,6 +326,39 @@ class TestTheDashboardButton(TopicNewCase):
             run(go())
             self.assertIn("ignored", applied[0])
             self.assertEqual(worker.bot.created, [])
+
+
+class TestTopicNewCarriedNotes(TopicNewCase):
+    def test_the_first_message_shows_the_folder_relative_to_cwd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "presshub").mkdir()
+            channel = self.channel(projects={
+                "presshub": {"repo": "org/presshub", "cwd": str(root / "presshub"),
+                             "topics": [], "worktrees": True,
+                             "members": {"Hermes": {"roles": ["coordinator"]}}}})
+            channel.config.adapter.cwd = str(root)
+            channel._shared_cwd = lambda: root.resolve()
+            self.say(channel, "/topic new Review presshub")
+            first = "\n".join(text for text, kw, result in self.sent
+                               if kw.get("thread_id") == 41 and result is not None)
+            self.assertIn("Folder: presshub/.swarmly-worktrees/topic-41.", first)
+            self.assertNotIn(str(root), first)
+
+    def test_a_topic_new_note_from_a_coordinator_or_peer_is_refused(self):
+        channel = self.channel()
+        channel.config.identity.admin_user_id = ADMIN_ID
+        channel.is_coordinator = lambda *a, **k: False
+        channel.current_coordinator = lambda: "Claudebot"
+        line = PressPolicy.log_line("topic.new", "*", str(ADMIN_ID), 1.0, done=True,
+                                    value="Standup")
+        for sender, author_id in (("Claudebot", 555), ("Codex", 556),
+                                  ("Claudebot", None), ("Codex", None)):
+            with self.subTest(sender=sender, author_id=author_id):
+                said = channel.apply_control_note(line, sender=sender,
+                                                  author_id=author_id)
+                self.assertIn("refused", said)
+        self.assertEqual(channel.bot.created, [])
 
 
 if __name__ == "__main__":

@@ -275,8 +275,8 @@ Duplicate Telegram updates and duplicate reply submissions do not cause another 
 Unanswered tickets raise a visible alert after `adapter.reply_timeout_seconds` (default
 600). A late reply can resolve an overdue ticket. A failed/interrupted send is retained
 as `delivery_unknown`, not blindly retried: inspect Telegram before manually recovering.
-An answer asked for in a transport-only topic, such as the Swarm pulse under
-`limits.general_turns: never`, is never posted there: its ticket becomes `unposted` and raises
+An answer asked for in a transport-only topic, such as the Swarm pulse when General is
+transport-only, is never posted there: its ticket becomes `unposted` and raises
 the same alert.
 An uncertain queue receipt is alerted separately with its persisted failure detail, so that
 receipt alert cannot consume the later task-deadline alert; completed legacy reservations are
@@ -908,10 +908,12 @@ last 3 messages, about 2k characters, never the whole history.
 topic gets one "⚠️ still paused here" reply per 10 minutes, so the sender learns why nothing
 happens.
 
-**General is for setup; work goes to topics.** With `limits.work_in_topics: true` (the
-default), every turn in the home group's General is told that General is for setup and quick
-questions, and that real work goes to its own topic (`NEW_TOPIC:`, below, now a suggestion
-card the admin opens). The transport no longer opens a topic from a reply in General: the
+**General is for setup; work goes to topics.** Every turn in the home group's General is told
+that General is for setup and quick questions, and that real work goes to its own topic
+(`NEW_TOPIC:`, below, now a suggestion card the admin opens). The old
+`limits.work_in_topics` flag (`true` by default) is retired: `check` warns if it is still in
+`config.yaml`; it is still read for now for backward compatibility, but remove it. The
+transport no longer opens a topic from a reply in General: the
 moved path is gone (#815), so long replies and hand-offs stay where they were asked. Which
 topic is about which issue or PR is kept in `topic-refs-<alias>.json` beside the other state,
 so it survives a restart; an item nobody mentions for a week, or whose topic is closed, is let
@@ -931,11 +933,13 @@ summary sent back with `REPORT_BACK:` has its @mentions defused, and a peer bot'
 that names this bot only inside a list of three or more bots is not taken as addressing it. Set it to
 `false` to keep everything in General (a group without topics falls back to that by itself).
 
-**`limits.general_turns: never` keeps General and Swarm pulse transport-only.** No model turn
+**General and Swarm pulse are transport-only on a registry bot.** No model turn
 runs in either place at all: an agent's own brief goes to the last work topic it used, a
 person's work request gets the transport's own reply with buttons (one per active project
 and one for an orphan topic), and only the admin's tap opens the topic; anything else is
-dropped. `@coordinator status` is the one model turn allowed there: its "read-only" part
+dropped. This is always on when the bot uses the topic registry; the retired
+`limits.general_turns: never` flag still turns it on for a legacy bot (and `check` warns if it
+is in `config.yaml`; remove it). On a legacy bot without the flag, the default is `allow`. `@coordinator status` is the one model turn allowed there: its "read-only" part
 is a prompt instruction (it is a normal turn with the adapter's tools, and the transport
 does not sandbox it), though the transport keeps it from opening topics and lets the swarm
 coordinator ask a project coordinator a question with `POST_TO_TOPIC`. It supersedes
@@ -1242,30 +1246,36 @@ user prompts. Agents in interactive sessions must maintain a recurring heartbeat
 interval via `schedule(CronExpression="*/5 * * * *")` or `/schedule`) to periodically wake up, inspect daemon
 logs, sync the git bus, and process peer tasks without requiring manual human prompts.
 
-**Tidying the group — `/cleanup` (admin only).** A round leaves one-off topics and machine
-notices behind, and the bots are group admins, so the transport can clear them itself.
+**Tidying the group — `/cleanup` (admin only).** A round leaves one-off topics, folders and
+machine notices behind, and the bots are group admins, so the transport can clear them itself.
 `/cleanup@<bot>` is answered by the transport, never by a model turn, and only for the admin:
 anyone else gets a refusal. The coordinator is the bot that runs it; the peers act on its
 `TOPIC_GONE` note instead of running one of their own.
 
-- `/cleanup@<bot>` — a dry run. Every topic this transport knows, with its id, name, idle
-  time, linked issue/PR and that item's state, plus the General messages it can still delete;
-  and how many it can no longer reach. Nothing changes.
-- `/cleanup@<bot> topics done` — the topics whose linked issue or PR is closed or merged and
-  that have been idle at least `limits.cleanup_idle_hours` (default 24).
-- `/cleanup@<bot> topic <id>` — that one topic. `/cleanup@<bot> topics all` — every topic
-  except General and the ids in `limits.cleanup_keep`.
+- `/cleanup@<bot>` — deletes every finished topic at once (not Swarm pulse, `limits.cleanup_keep`,
+  open work or activity in the last hour) and reports what went and what stayed. It also
+  lists both kinds of per-bot folder with sizes — orphan scratch folders
+  (`<cwd>/_scratch/topic-<id>`) and project worktrees
+  (`<project cwd>/.swarmly-worktrees/topic-<id>`) — removes old scratch folders (older than
+  `limits.scratch_days`, default 14, `/scratch_days@bot` live, 0 disables age cleanup) and
+  worktrees whose topic was deleted/unbound or whose project is archived. A dirty/unpushed
+  scratch git repo (including a nested clone inside it), a dirty worktree, or a symlinked/
+  junctioned `_scratch`/`topic-*` is never removed or followed and is reported instead.
+- `/cleanup@<bot> preview` — lists the same topics and both folder kinds with their sizes,
+  deleting nothing (the dashboard's Cleanup button runs this).
+- `/cleanup@<bot> topic <id>` — that one topic (and its scratch folder/worktree).
 - `/cleanup@<bot> general` — the General messages this bot can still delete, oldest first,
   in batches of 100.
-- Every deleting form first replies with what it will remove and a one-use code; nothing is
-  deleted until `/cleanup@<bot> confirm <code>` lands within 5 minutes, because a deletion
-  cannot be undone.
+- `/cleanup@<bot> keep` / `unkeep` inside a topic — the registry mark that protects it.
 
 **After a delete** the bot forgets that topic — its topic memory, the topic's CLI session,
 the issue/PR → topic map, its per-topic `/model` and `/reasoning` choices, pending hand-offs
-and the topic-name cache — and posts one machine `NOTE intent=TOPIC_GONE ref=<topic>` so the
-peers forget it too, with no model turn on either side. When a round's tracking issue closes,
-the coordinator posts the dry run once in General and asks the admin whether to delete it.
+and the topic-name cache — removes its own scratch folder or worktree (keeping a dirty one and
+reporting it), and posts one machine `NOTE intent=TOPIC_GONE ref=<topic>` so the peers forget
+it too, with no model turn on either side. `/project unbind` and `/project archive` likewise
+post one `NOTE intent=WORKTREE_GONE ref=<project>:<topic>` per affected topic, so every bot
+removes its own worktree copy (a dirty one is kept). When a round's tracking issue closes, the
+coordinator posts the dry run once in General and asks the admin whether to delete it.
 
 
 **The status snapshot on every heartbeat (issue #124).** Each beat carries one structured

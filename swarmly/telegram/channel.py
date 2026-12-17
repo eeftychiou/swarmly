@@ -54,8 +54,8 @@ from swarmly.telegram.adapters.base import (NO_REPLY, AdapterReply, drop_stray_s
                                             topic_mode)
 from swarmly.telegram.children import reap_orphans
 from swarmly.telegram.owed_wake import PARKED_FLAGS
-from swarmly.telegram.cleanup import (Cleanup, DeleteUnavailable, GeneralLedger, TopicInfo,
-                                     delete_message_ids)
+from swarmly.telegram.cleanup import (Cleanup, DeleteUnavailable, FolderEntry, GeneralLedger,
+                                     TopicInfo, delete_message_ids)
 from swarmly.telegram.commands import (
     DIAG_COMMANDS,
     command_args,
@@ -70,7 +70,7 @@ from swarmly.telegram.config import (EFFORT_LEVELS, MAX_PARALLEL_TURNS, MAX_REPL
                                      OWED_SETTING_KEYS, AgentConfig, MODEL_NAME, MODEL_TYPES,
                                      OwedSettings, ProjectSettings, created_project_cwd,
                                      effort_problem, model_problem, owed_setting_problem,
-                                     parallel_problem)
+                                     parallel_problem, scratch_days_problem)
 from swarmly.telegram import native as native_cli
 from swarmly.telegram import topic_filter
 from swarmly.telegram.poll import bus_poll_once
@@ -97,8 +97,11 @@ from swarmly.telegram.pulsebus import PulseBus, notes_from
 from swarmly.telegram.projects import (
     ProjectRouter,
     SCRATCH_DIRNAME,
+    WORKTREES_DIRNAME,
+    _is_link,
     ensure_project_checkout,
     ensure_topic_worktree,
+    folder_size,
     format_store_topics,
     format_topic_members,
     merge_projects,
@@ -112,10 +115,14 @@ from swarmly.telegram.projects import (
     project_members,
     project_state,
     project_to_record,
-    topic_members_for,
     read_store_projects,
+    remove_tree_no_follow,
+    remove_worktree_folder,
     repo_owner_name,
     repo_readable,
+    scratch_folder_problem,
+    topic_members_for,
+    worktree_folder_problem,
     topic_worktree_path,
 )
 from swarmly.telegram.quota import describe_until, quota_resets_at, ttl_for
@@ -139,6 +146,9 @@ from swarmly.telegram.wire import (MACHINE_NOTE_INTENTS, MACHINE_STATUS_INTENTS,
                                markdown_entities, markdown_html, parse_message,
                                strip_autolinks,
                                utf16_length)
+
+#: Settings kept in the runtime override file: the owed bounds plus the slice-8 scratch life.
+_RUNTIME_SETTING_KEYS: Tuple[str, ...] = OWED_SETTING_KEYS + ("scratch_days",)
 
 logger = logging.getLogger("swarmly.telegram")
 
@@ -542,7 +552,8 @@ _MODEL_MARKED = re.compile(r"^(\s*\[[A-Za-z0-9_-]{1,32}\] )" + re.escape(MODEL_M
 #: control, membership.
 _TRANSPORT_INTENTS = frozenset({
     "ONLINE", "OFFLINE", "SEEN", "PULSE", "FROZEN", "RESUMED", "FREEZE", "RESUME", "QUEUED",
-    "CONTROL", "WELCOME", "JOIN", "PRESENT", "TOPIC_GONE", "SYNC", "ROLE", "UNAUTHORIZED",
+    "CONTROL", "WELCOME", "JOIN", "PRESENT", "TOPIC_GONE", "WORKTREE_GONE", "SYNC", "ROLE",
+    "UNAUTHORIZED",
     "RECEIPT_FAILED", "OVERDUE", "OVERDUE_DIGEST", "RECEIPT", "STATE", "SNAPSHOT", "PROBE",
     "ALERT"})
 #: The machine notes a model may still write: a sign-off (its own tickets only) and an FYI.
@@ -1046,7 +1057,11 @@ class AgentChannel:
         _raw_owed_cfg = load_state(self._owed_settings_path, "owed settings")
         self._owed_overrides: Dict[str, Any] = {}
         for _okey, _oval in _raw_owed_cfg.items():
-            if _okey in OWED_SETTING_KEYS and owed_setting_problem(_okey, _oval) is None:
+            if _okey not in _RUNTIME_SETTING_KEYS:
+                continue
+            _problem = (scratch_days_problem(_oval) if _okey == "scratch_days"
+                        else owed_setting_problem(_okey, _oval))
+            if _problem is None:
                 self._owed_overrides[_okey] = (
                     int(_oval) if _okey in ("unreachable_checks", "max_lifetime_wakes")
                     else float(_oval)
@@ -1321,6 +1336,8 @@ class AgentChannel:
         self.cleanup = Cleanup(
             self, self.ledger, handle=config.identity.alias,
             keep=getattr(config.limits, "cleanup_keep", ()) or (), sleep=self._sleep)
+        #: Reports from folder cleanup triggered by a topic delete/unbind/archive (#813 slice 8).
+        self._cleanup_folder_notes: List[str] = []
         self._gh_client: Any = None
         self._github_task: Optional[asyncio.Task] = None
         self._github_last_poll: Optional[str] = None
@@ -1456,6 +1473,8 @@ class AgentChannel:
             return None
         project = self.router.project_for(chat_id, thread_id)
         if project is None:
+            if self.router.disabled_project_for(chat_id, thread_id) is not None:
+                return None                    # a paused/archived project is not an orphan
             return self._orphan_workdir(chat_id, thread_id, create=create)
         base = self._topic_base(chat_id, thread_id)
         name = self._worktree_name(int(chat_id), int(thread_id))
@@ -1524,6 +1543,13 @@ class AgentChannel:
                 return self._topic_base(chat_id, thread_id)
             return self.router.workdir_for(project, thread_id, create=create)
         if thread_id is not None:
+            disabled = self.router.disabled_project_for(chat_id, thread_id)
+            if disabled is not None:
+                # #825 carry: /where must not name an orphan scratch folder for a topic in a
+                # paused/archived project (even one whose cwd is not resolved yet).
+                if disabled.cwd:
+                    return self.router.workdir_for(disabled, int(thread_id), create=create)
+                return self._shared_cwd()
             return self._orphan_workdir(chat_id, thread_id, create=create)
         return self._shared_cwd()
 
@@ -2830,8 +2856,8 @@ class AgentChannel:
         if command == "effort":
             command = "reasoning"
         if command not in (*DIAG_COMMANDS, "model", "reasoning", "parallel",
-                            *OWED_SETTING_KEYS, "monitor_turns", "monitor_turns_per_hour",
-                            "round", "wakes",
+                            *OWED_SETTING_KEYS, "scratch_days", "monitor_turns",
+                            "monitor_turns_per_hour", "round", "wakes",
                             "owed", "usage", "memory", "drift", "storetest", "state", "topics"):
             return None
         if target:
@@ -2852,7 +2878,7 @@ class AgentChannel:
             return self._reasoning_command(event)
         if command == "parallel":
             return self._parallel_command(event)
-        if command in OWED_SETTING_KEYS:
+        if command in _RUNTIME_SETTING_KEYS:
             return self._owed_setting_command(command, event)
         if command in ("monitor_turns", "monitor_turns_per_hour"):
             return self._monitor_turns_command(event)
@@ -3007,11 +3033,19 @@ class AgentChannel:
                          "a non-negative number of days"),
         "max_lifetime_wakes": ("Max lifetime wakes", ("1", "2", "3", "5", "10"),
                                "a whole number >= 1"),
+        "scratch_days": ("Scratch days (d)", ("7", "14", "30", "0"),
+                         "a non-negative number of days"),
     }
 
     def _owed_config_default(self, key: str) -> Any:
+        if key == "scratch_days":
+            return getattr(self.config.limits, "scratch_days", 14.0)
         owed_cfg = getattr(self.config, "owed", None) or OwedSettings()
         return getattr(owed_cfg, key)
+
+    def scratch_days(self) -> float:
+        """``limits.scratch_days`` or its live override; 0 disables age cleanup."""
+        return float(self._owed_setting_value("scratch_days"))
 
     def _owed_setting_value(self, key: str) -> Any:
         if key in self._owed_overrides:
@@ -3064,7 +3098,8 @@ class AgentChannel:
                 self._log_control_owed_setting(key, event, "default")
             self._beat_soon(f"{key} changed")
             return f"{alias} goes back to {key}={cfg_str} (from config.yaml)."
-        problem = owed_setting_problem(key, raw)
+        problem = (scratch_days_problem(raw) if key == "scratch_days"
+                   else owed_setting_problem(key, raw))
         if problem:
             return f"{alias} kept {key}={cur_str}: {problem}"
         val: Any = (int(raw) if key in ("unreachable_checks", "max_lifetime_wakes")
@@ -3551,6 +3586,216 @@ class AgentChannel:
         home = self.config.identity.home_channel_id
         return int(home) if home is not None else None
 
+    def cleanup_scratch_days(self) -> float:
+        """The live orphan scratch lifetime (#813 slice 8)."""
+        return self.scratch_days()
+
+    def cleanup_take_folder_notes(self) -> List[str]:
+        notes = list(self._cleanup_folder_notes)
+        self._cleanup_folder_notes.clear()
+        return notes
+
+    def _note_folder(self, kind: str, path: Path, status: str) -> None:
+        self._cleanup_folder_notes.append(f"🧹 {kind} {path}: {status}")
+
+    def _cleanup_adapters_for(self, path: Path) -> None:
+        try:
+            key = str(path.resolve())
+            resolved = path.resolve()
+        except OSError:
+            key = str(path)
+            resolved = path
+        self._project_adapters.pop(key, None)
+        for cache_key in list(self._topic_folders):
+            base, name = cache_key
+            try:
+                candidate = (Path(base) / WORKTREES_DIRNAME / name).resolve()
+            except OSError:
+                candidate = Path(base) / WORKTREES_DIRNAME / name
+            if candidate == resolved:
+                self._topic_folders.pop(cache_key, None)
+
+    def cleanup_folders(self) -> List[FolderEntry]:
+        """Every scratch and project-worktree folder this bot owns, with sizes (#813 slice 8)."""
+        entries: List[FolderEntry] = []
+        now = time.time()
+        home = self.config.identity.home_channel_id
+        git = self._sandbox_git()
+        # Orphan topics' scratch folders under <cwd>/_scratch.
+        shared = self._shared_cwd()
+        scratch_root = shared / SCRATCH_DIRNAME
+        if _is_link(scratch_root):
+            entries.append(FolderEntry(
+                kind="scratch", path=scratch_root, label="_scratch", base=scratch_root,
+                reason="symlink not followed"))
+        elif scratch_root.is_dir():
+            try:
+                scanned = list(os.scandir(scratch_root))
+            except OSError:
+                scanned = []
+            for item in sorted(scanned, key=lambda e: e.name):
+                name = item.name
+                if not name.startswith("topic-"):
+                    continue
+                path = Path(item.path)
+                nums = re.findall(r"\d+", name)
+                topic = (None if name.startswith("topic-invalid-")
+                         else int(nums[-1]) if nums else None)
+                if _is_link(item):
+                    entries.append(FolderEntry(
+                        kind="scratch", path=path, label=f"scratch {name}",
+                        base=scratch_root, topic=topic, reason="symlink not followed"))
+                    continue
+                try:
+                    if not item.is_dir(follow_symlinks=False):
+                        continue
+                    last = path.stat(follow_symlinks=False).st_mtime
+                    if topic is not None and home is not None:
+                        try:
+                            seen = self.topics.last_seen(int(home), topic)
+                        except Exception:          # noqa: BLE001 - mtime still tells
+                            seen = None
+                        if seen is not None:
+                            last = max(last, float(seen))
+                    age = max(0.0, now - float(last)) / 86400.0
+                    size = folder_size(path)
+                    trouble = scratch_folder_problem(path, git)
+                except OSError:
+                    continue
+                entries.append(FolderEntry(
+                    kind="scratch", path=path, label=f"scratch {name}", size=size,
+                    base=scratch_root, topic=topic, age_days=age, reason=trouble))
+        # Project topic worktrees under <project cwd>/.swarmly-worktrees.
+        try:
+            projects = list(self.effective_projects().values())
+        except Exception:                              # noqa: BLE001 - no projects, no copies
+            projects = []
+        for project in projects:
+            if not project.cwd:
+                continue
+            base = Path(project.cwd).expanduser()
+            root = base / WORKTREES_DIRNAME
+            if _is_link(root):
+                entries.append(FolderEntry(
+                    kind="worktree", path=root, label=f"{project.key} {WORKTREES_DIRNAME}",
+                    base=base, project=project.key, reason="symlink not followed"))
+                continue
+            if not root.is_dir():
+                continue
+            active = set()
+            for cid, tid in project.topics:
+                chat = (int(home) if home is not None else 0) if cid is None else int(cid)
+                active.add(self._worktree_name(chat, int(tid)))
+            archived = project_state(project) == "archived"
+            try:
+                scanned = list(os.scandir(root))
+            except OSError:
+                scanned = []
+            for item in sorted(scanned, key=lambda e: e.name):
+                name = item.name
+                if not name.startswith("topic-"):
+                    continue
+                path = Path(item.path)
+                nums = re.findall(r"\d+", name)
+                topic = int(nums[-1]) if nums else None
+                if _is_link(item):
+                    entries.append(FolderEntry(
+                        kind="worktree", path=path, label=f"{project.key} {name}",
+                        base=base, project=project.key, topic=topic,
+                        reason="symlink not followed"))
+                    continue
+                try:
+                    if not item.is_dir(follow_symlinks=False):
+                        continue
+                    size = folder_size(path)
+                    trouble = worktree_folder_problem(path, git)
+                except OSError:
+                    continue
+                entries.append(FolderEntry(
+                    kind="worktree", path=path, label=f"{project.key} {name}", size=size,
+                    base=base, project=project.key, topic=topic,
+                    removable=archived or name not in active, reason=trouble))
+        return entries
+
+    async def cleanup_remove_folder(self, entry: FolderEntry) -> Tuple[bool, str]:
+        """Remove one folder safely; never follows symlinks, never deletes a dirty git tree."""
+        path = Path(entry.path)
+        if _is_link(path):
+            return False, "symlink not followed"
+        if entry.kind == "scratch":
+            base = Path(entry.base or (self._shared_cwd() / SCRATCH_DIRNAME))
+            if _is_link(base):
+                return False, "symlink not followed"
+            trouble = await asyncio.to_thread(
+                scratch_folder_problem, path, self._sandbox_git())
+            if trouble:
+                return False, trouble
+            try:
+                await asyncio.to_thread(remove_tree_no_follow, path, base)
+            except OSError as exc:
+                return False, str(exc) or "not removed"
+            self._cleanup_adapters_for(path)
+            return True, ""
+        if entry.kind == "worktree":
+            base = Path(entry.base or "")
+            ok, why = await asyncio.to_thread(
+                remove_worktree_folder, base, path, self._sandbox_git())
+            if ok:
+                self._cleanup_adapters_for(path)
+            return ok, why
+        return False, "unknown folder kind"
+
+    async def _remove_worktree_for(self, project: Any, chat_id: int,
+                                   thread_id: int) -> str:
+        """Remove one topic's worktree after unbind/archive/delete; returns a report line."""
+        return await asyncio.to_thread(
+            self._drop_worktree_folder_sync, project, int(chat_id), int(thread_id))
+
+    def _drop_worktree_folder_sync(self, project: Any, chat_id: int,
+                                   thread_id: int, *, record: bool = False) -> str:
+        """Remove one topic's worktree for *project*; returns a report line (or "")."""
+        if project is None or not getattr(project, "cwd", ""):
+            return ""
+        base = Path(project.cwd).expanduser()
+        path = topic_worktree_path(base, self._worktree_name(int(chat_id), int(thread_id)))
+        if not path.exists() and not _is_link(path):
+            return ""
+        ok, why = remove_worktree_folder(base, path, self._sandbox_git())
+        if ok:
+            self._cleanup_adapters_for(path)
+            if record:
+                self._note_folder("worktree", path, "removed")
+            return f"Removed worktree {path}."
+        if record:
+            self._note_folder("worktree", path, f"kept: {why}")
+        return f"Worktree {path} kept: {why}."
+
+    def _drop_topic_folder_sync(self, chat_id: int, thread_id: int) -> None:
+        """On a deleted topic: drop its worktree or scratch folder, keeping a dirty one."""
+        project = self.router.project_for(chat_id, thread_id, include_disabled=True)
+        git = self._sandbox_git()
+        if project is not None:
+            self._drop_worktree_folder_sync(project, chat_id, thread_id, record=True)
+            return
+        base = self._shared_cwd() / SCRATCH_DIRNAME
+        path = self._orphan_workdir(chat_id, thread_id, create=False)
+        if not path.exists() and not _is_link(path):
+            return
+        if _is_link(path) or _is_link(base):
+            self._note_folder("scratch", path, "kept: symlink not followed")
+            return
+        trouble = scratch_folder_problem(path, git)
+        if trouble:
+            self._note_folder("scratch", path, f"kept: {trouble}")
+            return
+        try:
+            remove_tree_no_follow(path, base)
+        except OSError as exc:
+            self._note_folder("scratch", path, f"kept: {exc}")
+            return
+        self._cleanup_adapters_for(path)
+        self._note_folder("scratch", path, "removed")
+
     def cleanup_topics(self) -> List[TopicInfo]:
         """Every topic this transport knows in the home group, with what /cleanup decides by.
 
@@ -3839,6 +4084,19 @@ class AgentChannel:
         except Exception:                                  # noqa: BLE001 - best effort
             logger.exception("could not announce the deletion of topic %s", thread_id)
 
+    async def _announce_worktree_gone(self, chat_id: int, pkey: str,
+                                      thread_id: int) -> None:
+        """One ``NOTE intent=WORKTREE_GONE ref=<key>:<topic>``: peers drop their own copy."""
+        try:
+            await self.send(format_message(Envelope(
+                type=MessageType.NOTE, to="*", intent="WORKTREE_GONE",
+                ref=f"{pkey}:{int(thread_id)}", rev=self._running_revision)),
+                chat_id=int(chat_id), thread_id=None, silent=True, allow_when_frozen=True,
+                notice=True)
+        except Exception:                                  # noqa: BLE001 - best effort
+            logger.exception("could not announce the worktree removal for %s topic %s",
+                             pkey, thread_id)
+
     def close_owed_for_gone_topic(self, chat_id: int, thread_id: Optional[int],
                                   context: Optional[str] = None) -> int:
         """A deleted topic answers its hand-offs: nobody can reply there any more, so its open
@@ -3960,6 +4218,7 @@ class AgentChannel:
         if thread_id is None:
             return                       # General is not a topic and is never deleted
         chat_id, thread_id = int(chat_id), int(thread_id)
+        self._drop_topic_folder_sync(chat_id, thread_id)
         key = (chat_id, thread_id)
         context = self.topics.context(chat_id, thread_id)
         self.close_owed_for_gone_topic(chat_id, thread_id, context)
@@ -5508,6 +5767,7 @@ class AgentChannel:
             max_age_days=self.max_age_days(),
             max_lifetime_wakes=self.max_lifetime_wakes(),
             monitor_turns_per_hour=self.monitor_turns_per_hour(),
+            scratch_days=self.scratch_days(),
             rev=str(self._running_revision or ""),
             uptime=max(0.0, self._clock() - self._booted_at), restarts=max(0, self._boots - 1),
             term=term, lease_ends=lease_ends,
@@ -6757,7 +7017,7 @@ class AgentChannel:
                 return (f"accepted: {action} -- {self.config.identity.alias} was already at "
                         f"monitor_turns_per_hour {after}; nothing changed")
             return False
-        if action.startswith("bot.") and action[4:] in OWED_SETTING_KEYS:
+        if action.startswith("bot.") and action[4:] in _RUNTIME_SETTING_KEYS:
             key = action[4:]
             before = self._format_owed_setting(key, self._owed_setting_value(key))
             said = self._owed_setting_command(key, self._control_event(key, value), log=False)
@@ -6832,7 +7092,7 @@ class AgentChannel:
                 said = self._monitor_turns_command(
                     self._control_event("monitor_turns", wanted), log=False)
                 after = str(self.monitor_turns_per_hour())
-            elif key in OWED_SETTING_KEYS:
+            elif key in _RUNTIME_SETTING_KEYS:
                 before = self._format_owed_setting(key, self._owed_setting_value(key))
                 said = self._owed_setting_command(key, self._control_event(key, wanted), log=False)
                 after = self._format_owed_setting(key, self._owed_setting_value(key))
@@ -6845,7 +7105,7 @@ class AgentChannel:
             if after != before:
                 changed.append(f"{key} → {after}")
             elif (str(after or "").strip().lower() == wanted.strip().lower()
-                  or (key in OWED_SETTING_KEYS and self._owed_values_equal(key, after, wanted))):
+                  or (key in _RUNTIME_SETTING_KEYS and self._owed_values_equal(key, after, wanted))):
                 already.append(f"{key} was already {wanted}")
             else:
                 refused.append(f"{key}: {said}")
@@ -6907,7 +7167,7 @@ class AgentChannel:
         return ("bot.pause", "bot.resume", "bot.restart", "bot.offline", "bot.stop_turn",
                 "bot.model", "bot.effort", "bot.parallel", "bot.monitor_turns",
                 "bot.adopt_max_age_hours", "bot.unreachable_checks",
-                "bot.max_age_days", "bot.max_lifetime_wakes",
+                "bot.max_age_days", "bot.max_lifetime_wakes", "bot.scratch_days",
                 "bot.settings", "bot.cli", "bot.memory",
                 "swarm.pause_all", "swarm.sync", "swarm.cleanup", "swarm.role",
                 "swarm.lease", "swarm.failback",
@@ -6992,13 +7252,13 @@ class AgentChannel:
         """
         adapter = self.config.adapter
         if (action in ("bot.model", "bot.effort", "bot.parallel", "bot.monitor_turns")
-                or (action.startswith("bot.") and action[4:] in OWED_SETTING_KEYS)) \
+                or (action.startswith("bot.") and action[4:] in _RUNTIME_SETTING_KEYS)) \
                 and not self.own_target(target):
             # A pick aimed at another bot offers *that* bot's list, as its own beat reported
             # it (#373): one bot's models are never offered for another, and a bot whose
             # runtime cannot say offers nothing rather than a guess.
             return [(name, name) for name in self.peer_choices(action, target)][:12]
-        if action.startswith("bot.") and action[4:] in OWED_SETTING_KEYS:
+        if action.startswith("bot.") and action[4:] in _RUNTIME_SETTING_KEYS:
             return [(c, c) for c in self._OWED_SETTING_META[action[4:]][1]][:12]
         if action == "bot.model":
             names = cached_models(adapter.type) or []
@@ -7038,7 +7298,7 @@ class AgentChannel:
         then offers nothing, which is the truth, rather than this bot's own list.
         """
         wanted = self.canonical_peer(alias).strip().lstrip("@").lower()
-        owed_key = action[4:] if action.startswith("bot.") and action[4:] in OWED_SETTING_KEYS else ""
+        owed_key = action[4:] if action.startswith("bot.") and action[4:] in _RUNTIME_SETTING_KEYS else ""
         if action == "bot.monitor_turns":
             field = "monitor_turns_per_hour"
         else:
@@ -7288,7 +7548,7 @@ class AgentChannel:
         that asks for the value already there can answer "already set" instead of sending a
         press that changes nothing.
         """
-        owed_key = action[4:] if action.startswith("bot.") and action[4:] in OWED_SETTING_KEYS else ""
+        owed_key = action[4:] if action.startswith("bot.") and action[4:] in _RUNTIME_SETTING_KEYS else ""
         if action == "bot.monitor_turns":
             field = "monitor_turns_per_hour"
         else:
@@ -7377,7 +7637,7 @@ class AgentChannel:
             elif mine and key == "monitor_turns_per_hour":
                 value = str(self.monitor_turns_per_hour())
                 choices = [(c, c) for c in self._monitor_turns_choices()]
-            elif mine and key in OWED_SETTING_KEYS:
+            elif mine and key in _RUNTIME_SETTING_KEYS:
                 value = self._format_owed_setting(key, self._owed_setting_value(key))
                 choices = self.control_choices(action)
             else:
@@ -7454,7 +7714,7 @@ class AgentChannel:
                 said = self._monitor_turns_command(
                     self._control_event("monitor_turns", wanted), log=False)
                 after = str(self.monitor_turns_per_hour())
-            elif key in OWED_SETTING_KEYS:
+            elif key in _RUNTIME_SETTING_KEYS:
                 before = self._format_owed_setting(key, self._owed_setting_value(key))
                 said = self._owed_setting_command(key, self._control_event(key, wanted), log=False)
                 after = self._format_owed_setting(key, self._owed_setting_value(key))
@@ -7467,7 +7727,7 @@ class AgentChannel:
             if after != before:
                 changed.append(f"{key} → {after}")
             elif (str(after or "").strip().lower() == wanted.strip().lower()
-                  or (key in OWED_SETTING_KEYS and self._owed_values_equal(key, after, wanted))):
+                  or (key in _RUNTIME_SETTING_KEYS and self._owed_values_equal(key, after, wanted))):
                 unchanged.append(f"{key} was already {wanted}")
             else:
                 # The command refused it: its own words say why, and this press says so too.
@@ -7552,7 +7812,7 @@ class AgentChannel:
                     pending["unchanged"] = True
                 return f"max_parallel_turns was already {value}: nothing changed, so nothing was sent"
             return said
-        if action.startswith("bot.") and action[4:] in OWED_SETTING_KEYS:
+        if action.startswith("bot.") and action[4:] in _RUNTIME_SETTING_KEYS:
             key = action[4:]
             before = self._format_owed_setting(key, self._owed_setting_value(key))
             said = self._owed_setting_command(key, self._control_event(key, value), log=False)
@@ -8764,6 +9024,22 @@ class AgentChannel:
         if envelope.type == MessageType.NOTE and (envelope.intent or "").upper() == "PROBE":
             # /storetest (topic registry, phase 0): a peer's probe line, machine traffic only.
             self.store_probe.observe(envelope, event)
+        if (envelope.type == MessageType.NOTE
+                and (envelope.intent or "").upper() == "WORKTREE_GONE" and envelope.ref):
+            # #829: the lease holder unbound a topic or archived its project; every bot drops
+            # its own worktree copy for that topic (a dirty one is kept).
+            pkey, _, tid_text = str(envelope.ref).rpartition(":")
+            try:
+                tid = int(tid_text)
+            except (TypeError, ValueError):
+                tid = None
+            if pkey and tid is not None:
+                project = self.effective_projects().get(pkey)
+                if project is None:
+                    project = self.router.project_for(event.chat_id, tid,
+                                                      include_disabled=True)
+                if project is not None:
+                    self._drop_worktree_folder_sync(project, event.chat_id, tid)
         if (envelope.type == MessageType.NOTE
                 and (envelope.intent or "").upper() == "TOPIC_GONE" and envelope.ref):
             # Issue #63: one bot ran /cleanup and deleted a topic; every peer forgets it here,
@@ -16139,7 +16415,18 @@ class AgentChannel:
         folder = ""
         if thread_id is not None:
             try:
-                folder = str(self.router.workdir_for(project, int(thread_id), create=False))
+                target = self.router.workdir_for(project, int(thread_id), create=False)
+                try:
+                    rel = Path(target).resolve().relative_to(self._shared_cwd())
+                    folder = rel.as_posix() if str(rel) != "." else "."
+                except ValueError:
+                    folder = str(getattr(project, "cwd", "") or "")
+                    try:
+                        rel = Path(target).resolve().relative_to(
+                            Path(getattr(project, "cwd", "") or "").resolve())
+                        folder = (Path(".") / rel).as_posix()
+                    except (ValueError, OSError):
+                        pass
             except Exception:                      # noqa: BLE001 - the brief still goes out
                 folder = str(getattr(project, "cwd", "") or "")
         repo = str(getattr(project, "repo", "") or "").strip() or "no repo yet"
@@ -17949,7 +18236,17 @@ class AgentChannel:
             base["updated_at"] = now_iso()
             return True, base, msg
 
+        unbound = self.router.project_for(event.chat_id, event.thread_id,
+                                          include_disabled=True) if action == "unbind" else None
         _ok, reply = await self._project_cas_write(store, pkey, build_bind)
+        if _ok and action == "unbind" and event.thread_id is not None:
+            if unbound is not None:
+                note = await self._remove_worktree_for(unbound, event.chat_id,
+                                                       int(event.thread_id))
+                if note:
+                    reply = f"{reply} {note}"
+            await self._announce_worktree_gone(int(event.chat_id), pkey,
+                                               int(event.thread_id))
         return reply
 
     async def _monitor_project_set(self, target: str, value: str) -> str:
@@ -18252,6 +18549,18 @@ class AgentChannel:
             return True, base, f"Project '{pkey}' {word}."
 
         _ok, reply = await self._project_cas_write(store, pkey, build_state)
+        if _ok and action == "archive":
+            archived = self.effective_projects().get(pkey)
+            if archived is not None:
+                notes: List[str] = []
+                for cid, tid in archived.topics:
+                    chat = (self.config.identity.home_channel_id or 0) if cid is None else cid
+                    note = await self._remove_worktree_for(archived, int(chat), int(tid))
+                    if note:
+                        notes.append(note)
+                    await self._announce_worktree_gone(int(chat), pkey, int(tid))
+                if notes:
+                    reply = f"{reply} " + " ".join(notes)
         return reply
 
     async def _project_members(self, call: _ProjectCall) -> str:

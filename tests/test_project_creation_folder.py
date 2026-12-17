@@ -272,12 +272,13 @@ class TestExplicitBindingsUnchanged(unittest.TestCase):
 
 
 class TestLegacyHostPath(unittest.TestCase):
-    def test_a_legacy_absolute_cwd_keeps_only_its_name(self):
-        # #805 stored the adding bot's absolute path; another host keeps only its last part.
+    def test_a_legacy_absolute_cwd_is_not_read(self):
+        # #813 slice 8 clean slate: only the new ``folder`` name is read; a #805 ``cwd``
+        # record field is ignored (the record would be removed before deploy).
         from swarmly.telegram.config import project_folder_name, stored_project_cwd
         self.assertEqual(project_folder_name(
             {"cwd": "C:\\Users\\eftyc\\swarm\\presshub"}, "presshub"), "presshub")
-        self.assertEqual(project_folder_name({"cwd": "/home/hermes/work/app/"}, "x"), "app")
+        self.assertEqual(project_folder_name({"cwd": "/home/hermes/work/app/"}, "x"), "x")
         self.assertEqual(project_folder_name({"folder": "../etc"}, "app"), "app")
         self.assertEqual(project_folder_name({"folder": ".."}, "app"), "app")
         self.assertEqual(project_folder_name({}, "app"), "app")

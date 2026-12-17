@@ -128,6 +128,7 @@ CONTROLS: Tuple[Control, ...] = (
     Control("bot.unreachable_checks", "Unreachable checks", report=True),
     Control("bot.max_age_days", "Owed max age", report=True),
     Control("bot.max_lifetime_wakes", "Max lifetime wakes", report=True),
+    Control("bot.scratch_days", "Scratch days", report=True),
     # #451: the whole settings form as one press. Only the fields that changed are in the
     # value, so one Apply is one line -- and no second tap: setting a model or an effort
     # starts nothing, and the admin's complaint was that it took two presses.
@@ -215,7 +216,8 @@ SETTING_ACTIONS: Tuple[Tuple[str, str], ...] = (("model", "bot.model"),
                                                 ("adopt_max_age_hours", "bot.adopt_max_age_hours"),
                                                 ("unreachable_checks", "bot.unreachable_checks"),
                                                 ("max_age_days", "bot.max_age_days"),
-                                                ("max_lifetime_wakes", "bot.max_lifetime_wakes"))
+                                                ("max_lifetime_wakes", "bot.max_lifetime_wakes"),
+                                                ("scratch_days", "bot.scratch_days"))
 
 SETTING_KEYS: Tuple[str, ...] = tuple(key for key, _ in SETTING_ACTIONS)
 
@@ -301,7 +303,7 @@ REMOTE_PICKS: Tuple[str, ...] = ("bot.model", "bot.effort", "bot.parallel",
                                     "bot.monitor_turns",
                                     "bot.adopt_max_age_hours", "bot.unreachable_checks",
                                     "bot.max_age_days", "bot.max_lifetime_wakes",
-                                    "bot.settings")
+                                    "bot.scratch_days", "bot.settings")
 
 
 def remote_pick(action: str) -> bool:
@@ -364,6 +366,7 @@ MENU_COVERAGE: Tuple[Coverage, ...] = (
     Coverage("unreachable_checks", actions=("bot.unreachable_checks",)),
     Coverage("max_age_days", actions=("bot.max_age_days",)),
     Coverage("max_lifetime_wakes", actions=("bot.max_lifetime_wakes",)),
+    Coverage("scratch_days", actions=("bot.scratch_days",)),
     Coverage("memory", actions=("bot.memory",)),
     Coverage("role", actions=("swarm.role",)),
     Coverage("stop", actions=("bot.stop_turn",)),
@@ -478,6 +481,7 @@ PICKERS: Tuple[str, ...] = ("bot.model", "bot.effort", "bot.parallel",
                            "bot.monitor_turns",
                            "bot.adopt_max_age_hours", "bot.unreachable_checks",
                            "bot.max_age_days", "bot.max_lifetime_wakes",
+                           "bot.scratch_days",
                            "swarm.role", "swarm.lease")
 
 

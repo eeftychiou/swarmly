@@ -87,6 +87,33 @@ class TestRetiredSections(unittest.TestCase):
         self.assertIn("workspace.root", out)
         self.assertIn("docs/design/projects-and-topics.md", out)
 
+    def test_a_leftover_projects_section_stops_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yaml"
+            cfg = AgentConfig.from_dict({
+                "agent": dict(AGENT),
+                "adapter": {"type": "echo", "cwd": tmp},
+                "projects": {"app": {"repo": "org/app", "cwd": tmp, "topics": [12]}},
+            }, source_path=path)
+            code, out = _check_text(cfg)
+        self.assertEqual(code, 1, out)
+        self.assertIn("`projects:`", out)
+
+    def test_retired_limits_warn_in_check_without_failing_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yaml"
+            cfg = AgentConfig.from_dict({
+                "agent": dict(AGENT),
+                "adapter": {"type": "echo", "cwd": tmp},
+                "limits": {"work_in_topics": True, "general_turns": "never"},
+            }, source_path=path)
+            code, out = _check_text(cfg)
+        self.assertEqual(code, 0, out)
+        self.assertIn("limits.work_in_topics is retired", out)
+        self.assertIn("limits.general_turns is retired", out)
+        self.assertIn("still honored for now", out)
+        self.assertIn("remove it from config.yaml", out)
+
 
 class TestSharedCwdOnOneHost(unittest.TestCase):
     def test_two_bots_with_the_same_cwd_are_refused(self):
