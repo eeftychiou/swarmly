@@ -804,6 +804,8 @@ class SubprocessAdapter(AgentAdapter):
     ``runner`` is injectable so tests never spawn a process.
     """
 
+    default_stall_seconds: float = 0.0
+
     def __init__(self, alias: str, settings: Optional[AdapterSettings] = None,
                  runner: Optional[Runner] = None,
                  git_identity: Optional[Tuple[str, str]] = None):
@@ -967,7 +969,8 @@ class SubprocessAdapter(AgentAdapter):
                            getattr(process, "pid", None), exc_info=True)
         self._note_output()                                  # the run started: not silent yet
         buffers = (bytearray(), bytearray())
-        stall = max(0.0, float(getattr(self.settings, "stall_seconds", 0) or 0))
+        raw_stall = getattr(self.settings, "stall_seconds", None)
+        stall = max(0.0, float(self.default_stall_seconds if raw_stall is None else raw_stall))
         hard = float(self.settings.timeout_seconds)
         comm_task = asyncio.ensure_future(self._communicate(process, buffers=buffers))
         stalled = False
@@ -1152,7 +1155,9 @@ class SubprocessAdapter(AgentAdapter):
             stalled = bool(getattr(exc, "stalled", False))
             extra_meta = self.partial_meta(partial_out, partial_err) if (partial_out or partial_err) else {}
             partial = self.partial_text(partial_out) if partial_out else ""
-            reason = (f"{self.alias} stalled after {self.settings.stall_seconds}s with no output"
+            raw_stall = getattr(self.settings, "stall_seconds", None)
+            stall = max(0.0, float(self.default_stall_seconds if raw_stall is None else raw_stall))
+            reason = (f"{self.alias} stalled after {stall:g}s with no output"
                       if stalled else f"{self.alias} timed out after {self.settings.timeout_seconds}s")
             return AdapterReply(ok=False,
                                 text=(self.trim(partial) if partial else ""),

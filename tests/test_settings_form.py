@@ -49,7 +49,7 @@ class TestTheSettingsTable(unittest.TestCase):
                                            "monitor_turns_per_hour",
                                            "adopt_max_age_hours", "unreachable_checks",
                                            "max_age_days", "max_lifetime_wakes",
-                                           "scratch_days"))
+                                           "scratch_days", "stall_seconds"))
         for key, action in ct.SETTING_ACTIONS:
             self.assertEqual(ct.control(action).action, action)
             self.assertEqual(ct.setting_action(key), action)
@@ -386,7 +386,7 @@ class TestTheSettingsViewOnThePage(unittest.TestCase):
         self.assertEqual(sorted(fields), [
             "adopt_max_age_hours", "effort", "max_age_days", "max_lifetime_wakes",
             "max_parallel_turns", "model", "monitor_turns_per_hour", "scratch_days",
-            "unreachable_checks",
+            "stall_seconds", "unreachable_checks",
         ])
         self.assertIn("choices", fields["model"])
 
