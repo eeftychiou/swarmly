@@ -317,6 +317,39 @@ class DshAdapter(ReasonixAdapter):
                 return str(event["message"])[:200]
         return SubprocessAdapter.failure_summary(self, out, err, returncode)
 
+    def partial_meta(self, out: str, err: str) -> Dict[str, Any]:
+        events, final = parse_events(out)
+        if not events:
+            return {}
+        meta: Dict[str, Any] = {}
+        session = (final or {}).get("sessionId") or next(
+            (e.get("sessionId") for e in events if e.get("type") == "session"), None)
+        if session:
+            meta["session_id"] = str(session)
+        totals: Dict[str, int] = {}
+        steps = 0
+        for event in events:
+            if event.get("type") == "status" and event.get("phase") == "step_end":
+                steps += 1
+                for key, value in usage_tokens(event).items():
+                    totals[key] = totals.get(key, 0) + value
+        meta.update(totals)
+        if steps:
+            meta["num_turns"] = steps
+        return meta
+
+    def partial_text(self, out: str) -> str:
+        events, final = parse_events(out)
+        if final is not None and final.get("text"):
+            return str(final["text"]).strip()
+        chunks: List[str] = []
+        for event in events:
+            if event.get("type") == "text":
+                piece = event.get("text") or event.get("delta") or event.get("content") or ""
+                if piece:
+                    chunks.append(str(piece))
+        return "".join(chunks).strip()
+
     def parse_output(self, out: str, duration: float) -> AdapterReply:
         events, final = parse_events(out)
         if not events:

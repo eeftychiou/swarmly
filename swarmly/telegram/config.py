@@ -243,7 +243,7 @@ KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
     "agent": ("name", "alias", "bot_token", "bot_token_env", "home_channel_id",
               "admin_user_id", "maintainer_username", "allowed_users", "git_name",
               "git_email", "role"),
-    "adapter": ("type", "cwd", "timeout_seconds", "command", "extra_env",
+    "adapter": ("type", "cwd", "timeout_seconds", "stall_seconds", "command", "extra_env",
                 "max_output_chars", "enabled", "conversation", "conversation_id",
                 "reply_state_path", "reply_timeout_seconds", "permissions", "model",
                 "allow_commands", "pass_env", "effort", "git_sync", "session_token_limit", "session_turn_limit"),
@@ -540,6 +540,7 @@ class AdapterSettings:
     type: str = "echo"
     cwd: Optional[str] = None
     timeout_seconds: int = 900
+    stall_seconds: float = 300.0
     command: Optional[str] = None        # overrides the default template for the type
     extra_env: Dict[str, str] = field(default_factory=dict)
     max_output_chars: int = 3500
@@ -1675,6 +1676,8 @@ class AgentConfig:
             cwd=adapter_raw.get("cwd"),
             timeout_seconds=_parse_int("adapter.timeout_seconds",
                                        adapter_raw.get("timeout_seconds"), 900, positive=True),
+            stall_seconds=_parse_int("adapter.stall_seconds",
+                                     adapter_raw.get("stall_seconds"), 300),
             command=adapter_raw.get("command"),
             extra_env={str(k): str(v) for k, v in (adapter_raw.get("extra_env") or {}).items()},
             max_output_chars=_parse_int("adapter.max_output_chars",

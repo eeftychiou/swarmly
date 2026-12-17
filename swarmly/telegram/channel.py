@@ -16024,7 +16024,10 @@ class AgentChannel:
                             chat_id=event.chat_id, thread_id=event.thread_id,
                             reply_to_message_id=event.message_id, notice=True)
             if resume and not self._busy_waiting_by.get((event.chat_id, event.thread_id)):
-                self._run_own_task(CONTINUE_NOTE, event.chat_id, event.thread_id,
+                note = CONTINUE_NOTE
+                if reply.text:
+                    note = f"{CONTINUE_NOTE}\n\nPartial output before timeout:\n{reply.text[:1000]}"
+                self._run_own_task(note, event.chat_id, event.thread_id,
                                    self.topics.name(event.chat_id, event.thread_id))
             return None
 

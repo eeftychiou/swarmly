@@ -263,7 +263,7 @@ class ReasonixAdapter(SubprocessAdapter):
                     message = dataclasses.replace(
                         message, text=NO_HANDOVER_LEAD + message.fresh_text)
                 reply = await self._run_in(message, "")
-            if reply is not None and reply.ok:
+            if reply is not None and (reply.ok or (reply.meta or {}).get("timed_out")):
                 found = str((reply.meta or {}).get("session_id") or "")
                 digest = self._rules_digest(message)
                 if _SESSION_ID.fullmatch(found) and (
@@ -272,6 +272,7 @@ class ReasonixAdapter(SubprocessAdapter):
                     if found != self.session_for(context_id):
                         self._session_turns.pop(context_id, None)
                     self._remember(context_id, found, digest)
+            if reply is not None and reply.ok:
                 if taking_over:
                     self._handovers.done(context_id)
                 if self.session_for(context_id) and self._count_turn(context_id):
