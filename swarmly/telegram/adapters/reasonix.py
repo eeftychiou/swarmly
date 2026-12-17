@@ -156,7 +156,10 @@ class ReasonixAdapter(SubprocessAdapter):
             return "session"
         return "fresh"
 
-    def session_for(self, context_id: Optional[str]) -> Optional[str]:
+    def session_for(self, target: Any) -> Optional[str]:
+        """The topic's session id, given either a ``context_id`` string or an ``IncomingMessage``."""
+        context_id = (target if (target is None or isinstance(target, str))
+                      else getattr(target, "context_id", None))
         return self._sessions.get(context_id) if context_id else None
 
     def forget_session(self, context_id: Optional[str]) -> bool:
