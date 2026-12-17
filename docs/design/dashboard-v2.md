@@ -437,7 +437,8 @@ drops a message before a turn (`router.disabled_project_for`, `channel.py`). So:
   is not a member, `IGNORE`**, whoever wrote the message (peer bot, coordinator or `ASSIGN:`).
   No turn, no reply, no notice, zero tokens.
 - One exception: the **admin** naming a non-member gets a single transport line (no model): "I'm
-  not assigned to project X. `/project assign X <bot> <role>` adds me." Rate-limited to once per
+  not assigned to project X. `/topic assign <bot> <role>` in this topic adds me (or
+  `/project assign X <bot> <role>` where the topic has no own roster)." Rate-limited to once per
   topic per hour.
 - The bot still receives the Telegram update (Telegram delivers every group message to every bot
   with privacy mode off); it is dropped on arrival. Membership is also enforced for owed rows,

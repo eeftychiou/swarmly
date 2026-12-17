@@ -2170,6 +2170,16 @@ class AgentChannel:
             return own
         return project_members(None, getattr(project, "members", None))
 
+    def _topic_has_own_roster(self, chat_id: int, thread_id: Optional[int]) -> bool:
+        """Whether this topic has its own copied roster (even empty), not the fallback."""
+        if thread_id is None:
+            return False
+        project = self.router.project_for(chat_id, thread_id, include_disabled=True)
+        if project is None:
+            return False
+        return topic_members_for(project, chat_id, thread_id,
+                                 self.config.identity.home_channel_id) is not None
+
     def _in_members(self, members: Dict[str, Dict[str, List[str]]]) -> bool:
         """Whether this bot is in a member roster (empty means nobody, #824/P3)."""
         mine = {str(self.config.identity.alias or "").strip().lstrip("@").lower(),
@@ -2196,10 +2206,20 @@ class AgentChannel:
         target = self._place_target(topic)
         return "" if target is None else self._nonmember_topic(target[0], target[1])
 
-    def _nonmember_line(self, key: str) -> str:
-        """The one transport line a non-member may post about a project (§6.4)."""
+    def _nonmember_line(self, key: str, chat_id: Optional[int] = None,
+                        thread_id: Optional[int] = None) -> str:
+        """The one transport line a non-member may post about a project (§6.4).
+
+        A topic with its own roster is fixed inside that topic by `/topic assign`; a topic
+        that still follows the project's members is fixed by `/project assign` (#839).
+        """
+        alias = self.config.identity.alias
+        if chat_id is not None and thread_id is not None \
+                and self._topic_has_own_roster(chat_id, thread_id):
+            return (f"⚠️ I'm not assigned to project {key}. "
+                    f"`/topic assign {alias} <role>` in this topic adds me.")
         return (f"⚠️ I'm not assigned to project {key}. "
-                f"`/project assign {key} {self.config.identity.alias} <role>` adds me.")
+                f"`/project assign {key} {alias} <role>` adds me.")
 
     def _nonmember_tell(self, chat_id: int, thread_id: Optional[int], *,
                         now: Optional[float] = None) -> bool:
@@ -2232,9 +2252,13 @@ class AgentChannel:
                 return                    # one speaker in a live swarm: the coordinator
             if not self._nonmember_tell(event.chat_id, event.thread_id):
                 return
+            if (self._topic_has_own_roster(event.chat_id, event.thread_id)
+                    and project_members(None, getattr(project, "members", None))):
+                hint = "`/topic assign <bot> <role>` in this topic"
+            else:
+                hint = f"`/project assign {key} <bot> <role>`"
             await self.send(
-                f"⚠️ {key} has no agents. Add one with "
-                f"`/project assign {key} <bot> <role>`.",
+                f"⚠️ {key} has no agents. Add one with {hint}.",
                 reply_to_message_id=event.message_id, chat_id=event.chat_id,
                 thread_id=event.thread_id, notice=True)
             return
@@ -2246,7 +2270,7 @@ class AgentChannel:
         if not self._nonmember_tell(event.chat_id, event.thread_id):
             return
         await self.send(
-            self._nonmember_line(key),
+            self._nonmember_line(key, event.chat_id, event.thread_id),
             reply_to_message_id=event.message_id, chat_id=event.chat_id,
             thread_id=event.thread_id, notice=True)
 
@@ -11400,7 +11424,9 @@ class AgentChannel:
                 f"{len(expired)} owed row(s) expired (>{days_str}d): {listed}{more}")
         for project_key, chat_id, thread_id in foreign:
             if self._nonmember_tell(chat_id, thread_id, now=moment):
-                self._post_notice(self._nonmember_line(project_key), chat_id, thread_id)
+                self._post_notice(
+                    self._nonmember_line(project_key, chat_id, thread_id),
+                    chat_id, thread_id)
         done = [f"closed {row.id} ({row.closed_by})" for row in closed]
         logger.info("owed: %s", "; ".join(done[:8]))
         return done
@@ -16513,6 +16539,22 @@ class AgentChannel:
         return {name: {"roles": list(self._topic_roles({name: spec}, name))}
                 for name, spec in roster.items()}
 
+    def _roster_signature(self, roster: Dict[str, Any]) -> Dict[str, Tuple[str, ...]]:
+        clean = self._roster_copy(roster or {})
+        return {
+            str(name).strip().lstrip("@").lower():
+                tuple(sorted(str(role).strip().lower()
+                             for role in (spec or {}).get("roles", [])))
+            for name, spec in clean.items()
+        }
+
+    def _same_roster(self, roster: Dict[str, Any], members: Dict[str, Any]) -> bool:
+        return self._roster_signature(roster) == self._roster_signature(members)
+
+    @staticmethod
+    def _roster_topic_label(pair: Tuple[Optional[int], int]) -> str:
+        return str(pair[1]) if pair[0] is None else f"{pair[0]}/{pair[1]}"
+
     async def _handle_topic_members(self, event: ChannelEvent) -> Optional[str]:
         """``/topic assign <bot> <role>[,...]`` / ``/topic unassign <bot>`` (#824).
 
@@ -18640,8 +18682,19 @@ class AgentChannel:
                 ordered = {name: members[name] for name in wanted}
             else:
                 ordered = dict(members)
+                kept_topics: List[Tuple[Optional[int], int]] = []
                 if action == "assign":
                     ordered[alias] = {"roles": list(roles)}
+                    # #839: a topic whose roster still matches the project gains the
+                    # change; a topic with its own roster keeps it and is reported below.
+                    mapping = parse_topic_members(base.get("topic_members"), home)
+                    if mapping:
+                        for pair, roster in list(mapping.items()):
+                            if self._same_roster(roster, members):
+                                mapping[pair] = self._roster_copy(ordered)
+                            else:
+                                kept_topics.append(pair)
+                        base["topic_members"] = format_topic_members(mapping, home)
                 else:
                     if alias not in ordered:
                         return False, None, (f"Cannot unassign {alias}: not a member "
@@ -18683,6 +18736,18 @@ class AgentChannel:
             base["updated_at"] = now_iso()
             if action == "assign":
                 msg = f"Assigned {alias} to '{pkey}' as {', '.join(roles)}."
+                cmd_roles = ",".join(roles)
+                if len(kept_topics) == 1:
+                    msg += (f" Topic {self._roster_topic_label(kept_topics[0])} keeps its own "
+                            f"roster; run `/topic assign {alias} {cmd_roles}` inside it "
+                            f"to add or update {alias} there.")
+                elif kept_topics:
+                    parts = "; ".join(
+                        f"topic {self._roster_topic_label(pair)}: "
+                        f"`/topic assign {alias} {cmd_roles}`"
+                        for pair in sorted(kept_topics, key=lambda item: item[1]))
+                    msg += (f" {len(kept_topics)} topics keep their own roster; run "
+                            f"{parts} inside each to add or update {alias} there.")
             elif action == "unassign":
                 msg = f"Unassigned {alias} from '{pkey}'."
             else:
@@ -19993,7 +20058,9 @@ class AgentChannel:
             # §6.4: a poll event for a project this bot is not in runs no turn. It is
             # "delivered" (dropped) so the poller does not retry it.
             if self._nonmember_tell(chat_id, thread_id):
-                self._post_notice(self._nonmember_line(nonmember), chat_id, thread_id)
+                self._post_notice(
+                    self._nonmember_line(nonmember, chat_id, thread_id),
+                    chat_id, thread_id)
             return types.SimpleNamespace(ok=True, text="", error="")
         task = ChannelEvent(text=text, chat_id=chat_id, thread_id=thread_id,
                             topic_name=self.topics.name(chat_id, thread_id), self_task=True,
