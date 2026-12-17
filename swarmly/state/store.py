@@ -130,14 +130,16 @@ class StateStore:
         backlog a bot may re-read, and the fold it built without that line is wrong for ever --
         a write it rejected stays rejected, a key it never saw stays unset. The snapshot is the
         holder's fold of everything up to a position, so loading it again is the one repair
-        there is. True when it rebuilt; the ops after the pin arrive as usual.
+        there is. The pin is authoritative up to its position: entries this bot holds that the
+        holder never folded are dropped, not kept (which is how the repair heals a split in
+        either direction). True when it rebuilt; the ops after the pin arrive as usual.
 
         A divergence at a position *above* the pin cannot be repaired this way: the pin is the
         newest fold there is, so the caller is told (False) and says so rather than pretending.
         """
         before = self.log.state_hash()
         self._want_pinned()
-        await self._load_snapshot()
+        await self._load_snapshot(trust=True)
         await self.refresh()
         return self.log.state_hash() != before
 
@@ -290,7 +292,7 @@ class StateStore:
     async def _pull(self) -> List[Op]:
         return []
 
-    async def _load_snapshot(self) -> None:
+    async def _load_snapshot(self, *, trust: bool = False) -> None:
         return None
 
     async def publish_snapshot(self, *, now: Optional[float] = None,
@@ -339,9 +341,9 @@ class MemoryStore(StateStore):
             self.observe_time(fresh[-1].at)
         return fresh
 
-    async def _load_snapshot(self) -> None:
+    async def _load_snapshot(self, *, trust: bool = False) -> None:
         if self.shared.snapshot:
-            self.log.rebase(self.shared.snapshot)
+            self.log.rebase(self.shared.snapshot, trust=trust)
             self._seen = max(self._seen, self.log.base_pos)
 
     async def publish_snapshot(self, *, now: Optional[float] = None,
@@ -409,7 +411,7 @@ class DirStore(StateStore):
             self._seen = out[-1].pos
         return out
 
-    async def _load_snapshot(self) -> None:
+    async def _load_snapshot(self, *, trust: bool = False) -> None:
         path = self.root / "snapshot.json"
         if not path.exists():
             return
@@ -417,7 +419,7 @@ class DirStore(StateStore):
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return
-        self.log.rebase(data)
+        self.log.rebase(data, trust=trust)
         self._seen = max(self._seen, self.log.base_pos)
 
     async def publish_snapshot(self, *, now: Optional[float] = None,
