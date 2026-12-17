@@ -131,7 +131,7 @@ class TestTheCommandsWriteState(unittest.TestCase):
             async def go():
                 await channel.state_link.store.start()
                 await channel.handle_event(event(
-                    "/project add app org/app here", author_id=ADMIN_ID,
+                    "/project new app org/app", author_id=ADMIN_ID,
                     username="admin", is_bot=False, thread_id=50, message_id=1))
                 record = channel.state_link.store.read(K.project("app"))
                 self.assertEqual(record.get("state"), "active")
@@ -163,7 +163,7 @@ class TestTheCommandsWriteState(unittest.TestCase):
             async def go():
                 await channel.state_link.store.start()
                 await channel.handle_event(event(
-                    "/project add app org/app here", author_id=ADMIN_ID,
+                    "/project new app org/app", author_id=ADMIN_ID,
                     username="admin", is_bot=False, thread_id=50, message_id=1))
                 record = channel.state_link.store.read(K.project("app"))
                 record = dict(record, members={"Codex": {"roles": ["developer"]}})

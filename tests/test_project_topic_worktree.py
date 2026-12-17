@@ -1,7 +1,7 @@
 """A new topic opened from a project topic is bound to that project and gets a worktree (#744).
 
-Acceptance: a project added with ``/project add`` defaults to one worktree per topic, and a
-new topic opened (``NEW_TOPIC``) from a topic bound to a project is bound to the same
+Acceptance: a project created with ``/project new`` defaults to one worktree per topic, and
+a new topic opened (``NEW_TOPIC``) from a topic bound to a project is bound to the same
 project and gets its own worktree under the project folder, automatically. Config-only
 projects bind the new topic through a new store record.
 """
@@ -70,15 +70,20 @@ class TestProjectTopicWorktree(unittest.TestCase):
             async def go():
                 await channel.state_link.store.start()
                 await channel.handle_event(event(
-                    "/project add presshub eeftychiou/presshub here",
+                    "/project new presshub eeftychiou/presshub",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
                     thread_id=50, message_id=1,
+                ))
+                await channel.handle_event(event(
+                    "/project bind presshub",
+                    author_id=ADMIN_ID, username="admin", is_bot=False,
+                    thread_id=50, message_id=2,
                 ))
 
             run(go())
             record = channel.state_link.store.read(K.project("presshub"))
             self.assertTrue(record.get("worktrees"),
-                            "a project added by /project add should default to worktrees")
+                            "a project created by /project new should default to worktrees")
             self.assertTrue((Path(ws) / "presshub" / ".git").is_dir())
 
     def test_new_topic_from_project_topic_is_bound_and_gets_a_worktree(self):
@@ -88,13 +93,18 @@ class TestProjectTopicWorktree(unittest.TestCase):
             async def go():
                 await channel.state_link.store.start()
                 await channel.handle_event(event(
-                    "/project add presshub eeftychiou/presshub here",
+                    "/project new presshub eeftychiou/presshub",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
                     thread_id=50, message_id=1,
                 ))
+                await channel.handle_event(event(
+                    "/project bind presshub",
+                    author_id=ADMIN_ID, username="admin", is_bot=False,
+                    thread_id=50, message_id=2,
+                ))
                 await channel._open_topic(
                     event("open a follow-up", author_id=ADMIN_ID, username="admin",
-                          is_bot=False, thread_id=50, message_id=2),
+                          is_bot=False, thread_id=50, message_id=3),
                     "Follow-up work", "@CodexBot take this",
                 )
 

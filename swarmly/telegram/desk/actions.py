@@ -289,7 +289,7 @@ class DeskActions:
                 "members": {}, "worktrees": False, "reply_chars": None})
             return True, payload, f"Project '{key}' added (repo={repo}, state=active)."
 
-        # §5.4 parity with ``/project add``: check duplicates and readability first, then
+        # §5.4 parity with ``/project new``: check duplicates and readability first, then
         # re-check the duplicate under the lock inside the CAS (the store CAS is per key,
         # so two adds of one repo under different keys need this lock).
         await self.state.link.store.refresh()

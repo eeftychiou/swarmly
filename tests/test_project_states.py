@@ -43,10 +43,11 @@ class TestPause(ProjectStatesCase):
 
         async def go():
             await channel.state_link.store.start()
-            await channel.handle_event(self.message("/project add app org/app here", 50, 1))
+            await channel.handle_event(self.message("/project new app org/app", 50, 1))
             quoted = channel._test_sender.sent[-1]["text"]
             self.assertIn("state=active", quoted)
-            await channel.handle_event(self.message("/project pause app", 50, 2))
+            await channel.handle_event(self.message("/project bind app", 50, 2))
+            await channel.handle_event(self.message("/project pause app", 50, 3))
             paused = channel._test_sender.sent[-1]["text"]
             self.assertIn("Project 'app' paused", paused)
             record = channel.state_link.store.read(K.project("app"))
@@ -56,11 +57,11 @@ class TestPause(ProjectStatesCase):
             self.assertEqual(channel.router.disabled_project_for(GROUP, 50).key, "app")
 
             sent = len(channel._test_sender.sent)
-            await channel.handle_event(self.message("@ClaudeBot please pick this up", 50, 3))
+            await channel.handle_event(self.message("@ClaudeBot please pick this up", 50, 4))
             self.assertEqual(len(channel._test_sender.sent), sent + 1)   # the paused notice
             self.assertIn("project app is paused", channel._test_sender.sent[-1]["text"])
             # One notice per pause, not one per message.
-            await channel.handle_event(self.message("@ClaudeBot again", 50, 4))
+            await channel.handle_event(self.message("@ClaudeBot again", 50, 5))
             self.assertEqual(len(channel._test_sender.sent), sent + 1)
 
         run(go())
@@ -70,9 +71,10 @@ class TestPause(ProjectStatesCase):
 
         async def go():
             await channel.state_link.store.start()
-            await channel.handle_event(self.message("/project add app org/app here", 50, 1))
-            await channel.handle_event(self.message("/project pause app", 50, 2))
-            await channel.handle_event(self.message("/project resume app", 50, 3))
+            await channel.handle_event(self.message("/project new app org/app", 50, 1))
+            await channel.handle_event(self.message("/project bind app", 50, 2))
+            await channel.handle_event(self.message("/project pause app", 50, 3))
+            await channel.handle_event(self.message("/project resume app", 50, 4))
             self.assertIn("Project 'app' resumed", channel._test_sender.sent[-1]["text"])
             record = channel.state_link.store.read(K.project("app"))
             self.assertEqual(record.get("state"), "active")
@@ -88,8 +90,9 @@ class TestArchive(ProjectStatesCase):
 
         async def go():
             await channel.state_link.store.start()
-            await channel.handle_event(self.message("/project add app org/app here", 50, 1))
-            await channel.handle_event(self.message("/project archive app", 50, 2))
+            await channel.handle_event(self.message("/project new app org/app", 50, 1))
+            await channel.handle_event(self.message("/project bind app", 50, 2))
+            await channel.handle_event(self.message("/project archive app", 50, 3))
             self.assertIn("Project 'app' archived", channel._test_sender.sent[-1]["text"])
             record = channel.state_link.store.read(K.project("app"))
             self.assertEqual(record.get("state"), "archived")
@@ -98,11 +101,11 @@ class TestArchive(ProjectStatesCase):
 
             # Hidden: a message there is ignored, with no notice at all.
             sent = len(channel._test_sender.sent)
-            await channel.handle_event(self.message("@ClaudeBot anybody home?", 50, 3))
+            await channel.handle_event(self.message("@ClaudeBot anybody home?", 50, 4))
             self.assertEqual(len(channel._test_sender.sent), sent)
             self.assertEqual(channel.router.disabled_project_for(GROUP, 50).state, "archived")
 
-            await channel.handle_event(self.message("/project restore app", 50, 4))
+            await channel.handle_event(self.message("/project restore app", 50, 5))
             self.assertIn("Project 'app' restored", channel._test_sender.sent[-1]["text"])
             record = channel.state_link.store.read(K.project("app"))
             self.assertEqual(record.get("state"), "active")
@@ -115,11 +118,12 @@ class TestArchive(ProjectStatesCase):
 
         async def go():
             await channel.state_link.store.start()
-            await channel.handle_event(self.message("/project add app org/app here", 50, 1))
+            await channel.handle_event(self.message("/project new app org/app", 50, 1))
+            await channel.handle_event(self.message("/project bind app", 50, 2))
             record = channel.state_link.store.read(K.project("app"))
             record = dict(record, members={"Codex": {"roles": ["developer"]}})
             await channel.state_link.store.write(K.project("app"), record)
-            await channel.handle_event(self.message("/project archive app", 50, 2))
+            await channel.handle_event(self.message("/project archive app", 50, 3))
             after = channel.state_link.store.read(K.project("app"))
             self.assertEqual(after.get("members"), {"Codex": {"roles": ["developer"]}})
             self.assertEqual(after.get("repo"), "org/app")
