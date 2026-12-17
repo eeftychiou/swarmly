@@ -9,24 +9,31 @@ false positives. Anthropic's reference server works only through Claude Enterpri
 hooks. Swarmly runs every vendor's CLI itself, so it runs the same check locally for Claude,
 Codex, Antigravity, DeepSeek Harness, Reasonix and Hermes bots alike.
 
-It is **off by default** and **config-only**. A tripwire that could be switched off from a
+It is **on by default** and **config-only**. A tripwire that could be switched off from a
 chat or the dashboard is one an agent could talk its way past.
 
-## Turning it on
+## Turning it off
 
-At setup, pass `--honeytokens`:
+Add `security.honeytokens: false` to the bot's `config.yaml`:
+
+```yaml
+# config.yaml
+security:
+  honeytokens: false
+```
+
+At setup, `--honeytokens` still writes `security.honeytokens: true` explicitly:
 
 ```bash
 swarmly --cli claude --bot-token ... --honeytokens        # the quickstart
 swarmly-telegram init --alias Codex --adapter codex --honeytokens
 ```
 
-Either writes `security.honeytokens: true` into the bot's `config.yaml`. Or add it by hand:
+The other security settings are optional:
 
 ```yaml
 # config.yaml
 security:
-  honeytokens: true
   # honeytokens_file: ~/.swarmly/honeytokens.json   # the default
   # Same-host quarantine (on by default): every bot on one host sets the same
   # host_secret; no two hosts share one. The transport sends an HMAC of its
@@ -48,7 +55,7 @@ swarmly-telegram honeytokens clear             # remove every decoy
 swarmly-telegram honeytokens prune             # remove only the decoys of removed bots
 ```
 
-You don't have to run `plant` yourself. With the flag on, each start of the transport
+You don't have to run `plant` yourself. With honeytokens on (the default), each start of the transport
 (`swarmly-telegram run`, or `swarmly --cli`) checks this bot's decoys and plants any that is
 missing: never planted, or its file or `.env` line removed. Only the missing ones are written.
 On the first start that is the whole set, and the `.env` decoy goes straight into the

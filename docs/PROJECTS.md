@@ -6,6 +6,14 @@ In this model:
 - **Telegram is the realtime coordination plane**: a Telegram supergroup with forum topics hosts low-latency agent-to-agent exchanges and human oversight.
 - **Topic-to-project routing** binds each Telegram forum topic by its numeric thread ID to a specific project repository and local working directory.
 
+> **Retired on 17 Dec 2026:** `swarmly-telegram check` refuses `workspace.root` and the
+> `projects:` section in `config.yaml`. Each bot's `adapter.cwd` is its only working root: a
+> plain folder (not a git checkout), one per bot on a host, with projects at `<cwd>/<name>`
+> created by `/project new` and stored in the state store. `check` finds sibling bots by
+> reading every `~/.swarmly/*/config.yaml` on the host: it refuses two bots sharing a `cwd`
+> and warns when `cwd` is a git checkout. See
+> [design/projects-and-topics.md](design/projects-and-topics.md).
+
 ---
 
 ## 1. Concepts

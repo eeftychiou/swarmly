@@ -403,6 +403,11 @@ async def _check(config: AgentConfig, live: bool = False) -> int:
         if config.identity.role:
             print("sandbox note    : the role guard (gh/git wrappers) does not run inside "
                   "the container")
+    elif config.adapter.type in UNSANDBOXABLE_TYPES:
+        print(f"sandbox         : off ({config.adapter.type} cannot run in a container; "
+              "defaulting to the host)")
+    else:
+        print("sandbox         : off (sandbox.backend: off)")
     if command_line and config.adapter.type in _CLI_ADAPTER_TYPES:
         from swarmly.telegram.config import project_cwd_for
         cwds_to_check = [(config.adapter.cwd, "adapter.cwd")]
@@ -443,6 +448,7 @@ async def _check(config: AgentConfig, live: bool = False) -> int:
             print(f"project {pkey:<7} : {p_cwd or '(none)'} ({proj.repo})")
     print(f"peers           : {', '.join(config.peers) or '(none configured)'}")
     notes: list = []
+    notes.extend(config.check_notes())
     github = config.github
     if github is not None and github.token_env \
             and not re.search(r"\b(ghp|gho|ghu|ghs|ghr)_|github_pat_", github.token_env):

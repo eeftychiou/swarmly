@@ -45,7 +45,8 @@ class FakeAdapter:
         pass
 
 
-def make_test_config(cwd: str, role: str | None = None, **github_kwargs) -> AgentConfig:
+def make_test_config(cwd: str, role: str | None = None, projects: bool = True,
+                     **github_kwargs) -> AgentConfig:
     data = {
         "agent": {
             "name": "AntigravityBot",
@@ -55,20 +56,21 @@ def make_test_config(cwd: str, role: str | None = None, **github_kwargs) -> Agen
             "admin_user_id": 99999,
             **({"role": role} if role else {}),
         },
-        "projects": {
-            "webapp": {
-                "repo": "example-org/webapp",
-                "cwd": cwd,
-                "topics": [12],
-                "worktrees": False,
-            }
-        },
         "github": {
             "login": "test-bot",
             "poll_minutes": 5,
             **github_kwargs,
         },
     }
+    if projects:
+        data["projects"] = {
+            "webapp": {
+                "repo": "example-org/webapp",
+                "cwd": cwd,
+                "topics": [12],
+                "worktrees": False,
+            }
+        }
     return AgentConfig.from_dict(data)
 
 
@@ -359,7 +361,7 @@ class TestGitHubWatch(unittest.IsolatedAsyncioTestCase):
 
     async def test_cli_gh_poll_once(self):
         with TemporaryDirectory() as tmp:
-            cfg = make_test_config(tmp)
+            cfg = make_test_config(tmp, projects=False)
             from swarmly.telegram.cli import _gh_poll
 
             # Without --once: returns exit code 2
@@ -414,7 +416,7 @@ class TestBackstopFixes(unittest.IsolatedAsyncioTestCase):
         from swarmly.github.watch import GitHubPollOutcome
         from swarmly.telegram import cli
         with TemporaryDirectory() as tmp:
-            cfg = make_test_config(tmp)
+            cfg = make_test_config(tmp, projects=False)
             failed = GitHubPollOutcome(polled_repos=["example-org/webapp"], errors=["x: boom"])
             with patch("swarmly.github.watch.github_poll_once", AsyncMock(return_value=failed)):
                 code = await cli._gh_poll(cfg, argparse.Namespace(once=True, json=False,

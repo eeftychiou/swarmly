@@ -120,7 +120,8 @@ class TestConfig(unittest.TestCase):
                 text = path.read_text(encoding="utf-8")
                 self.assertIn("limits:", text)
                 self.assertIn("reply_chars:", text)      # the global budget
-                self.assertIn("reply_chars: 1500", text)  # and the per-project override
+                # Per-project overrides in config.yaml went with the retired projects: section.
+                self.assertNotIn("# projects:", text)
 
 
 class TestTurnRules(unittest.TestCase):

@@ -32,8 +32,13 @@ def config(adapter_type="codex", sandbox=None, cwd=None, projects=None):
 
 class TestSettings(unittest.TestCase):
 
-    def test_off_by_default(self):
+    def test_on_by_default(self):
         cfg = config()
+        self.assertTrue(cfg.sandbox.enabled)
+        self.assertEqual(cfg.sandbox.backend, "docker")
+
+    def test_off_when_the_config_says_so(self):
+        cfg = config(sandbox={"backend": "off"})
         self.assertFalse(cfg.sandbox.enabled)
         self.assertEqual(cfg.sandbox.backend, "off")
 
@@ -129,6 +134,15 @@ class TestContainer(unittest.TestCase):
         self.assertIn("--user 1000:1000", joined)
         self.assertEqual(args[-3:], [sb.DEFAULT_IMAGE, "sleep", "infinity"])
 
+    def test_write_home_file_creates_a_missing_home(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "nested" / "home"
+            box = sb.DockerSandbox(sb.parse_settings({"backend": "docker", "home": str(home)}),
+                                   "Codex")
+            box.write_home_file(".dsh/swarmly", "patch.yml", "x: 1\n")
+            self.assertEqual((home / ".dsh" / "swarmly" / "patch.yml").read_text(),
+                             "x: 1\n")
+
     def test_control_commands_run_nothing_from_the_agents_path(self):
         """The image's PATH starts with the agent-writable home: a planted `setsid`, `kill`
         helper or `git` there could keep a turn out of reach of /stop or spoof git."""
@@ -205,7 +219,7 @@ class TestContainer(unittest.TestCase):
     def test_one_object_per_agent(self):
         s = settings()
         self.assertIs(sb.for_agent(s, "Codex"), sb.for_agent(s, "Codex"))
-        self.assertIsNone(sb.for_agent(sb.SandboxSettings(), "Codex"))
+        self.assertIsNone(sb.for_agent(sb.SandboxSettings(backend="off"), "Codex"))
 
 
 class FakeProcess:
@@ -235,7 +249,9 @@ class TestAdapterWiring(unittest.TestCase):
         adapter = build_adapter(cfg)
         self.assertIsInstance(adapter.sandbox, sb.DockerSandbox)
         self.assertIs(build_adapter(cfg).sandbox, adapter.sandbox)
-        self.assertIsNone(build_adapter(config()).sandbox)
+        self.assertIsInstance(build_adapter(config()).sandbox, sb.DockerSandbox)
+        off = config(sandbox={"backend": "off"})
+        self.assertIsNone(build_adapter(off).sandbox)
         self.assertIsNone(build_adapter(config("echo", sandbox={"backend": "docker"})).sandbox)
 
     def test_transcripts_and_state_are_read_from_the_sandbox_home(self):
@@ -569,7 +585,7 @@ class TestHostSafety(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp, "config.yaml")
             on = config(sandbox={"backend": "docker"})
-            off = config()
+            off = config(sandbox={"backend": "off"})
             on.source_path = off.source_path = src
             with mock.patch.dict(os.environ, {"SWARMLY_STATE_ROOT": tmp}):
                 self.assertIn("codex-sessions-sandbox-", _state_file(on, "codex-sessions").name)

@@ -21,7 +21,8 @@ def config(tmp, **adapter):
     return AgentConfig.from_dict({
         "agent": {"name": "deepseek_bot", "alias": "DeepSeek", "bot_token": "1:x",
                   "home_channel_id": -1, "admin_user_id": 1, "role": "developer"},
-        "adapter": {"type": "dsh", "cwd": tmp, **adapter}})
+        "adapter": {"type": "dsh", "cwd": tmp, **adapter},
+        "sandbox": {"backend": "off"}})
 
 
 def run_output(session="session-0d75cc6f", text="hello", kind="completed"):
