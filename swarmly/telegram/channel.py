@@ -552,7 +552,8 @@ _MODEL_MARKED = re.compile(r"^(\s*\[[A-Za-z0-9_-]{1,32}\] )" + re.escape(MODEL_M
 #: control, membership.
 _TRANSPORT_INTENTS = frozenset({
     "ONLINE", "OFFLINE", "SEEN", "PULSE", "FROZEN", "RESUMED", "FREEZE", "RESUME", "QUEUED",
-    "CONTROL", "WELCOME", "JOIN", "PRESENT", "TOPIC_GONE", "SYNC", "ROLE", "UNAUTHORIZED",
+    "CONTROL", "WELCOME", "JOIN", "PRESENT", "TOPIC_GONE", "WORKTREE_GONE", "SYNC", "ROLE",
+    "UNAUTHORIZED",
     "RECEIPT_FAILED", "OVERDUE", "OVERDUE_DIGEST", "RECEIPT", "STATE", "SNAPSHOT", "PROBE",
     "ALERT"})
 #: The machine notes a model may still write: a sign-off (its own tickets only) and an FYI.
@@ -3747,18 +3748,26 @@ class AgentChannel:
     async def _remove_worktree_for(self, project: Any, chat_id: int,
                                    thread_id: int) -> str:
         """Remove one topic's worktree after unbind/archive/delete; returns a report line."""
+        return await asyncio.to_thread(
+            self._drop_worktree_folder_sync, project, int(chat_id), int(thread_id))
+
+    def _drop_worktree_folder_sync(self, project: Any, chat_id: int,
+                                   thread_id: int, *, record: bool = False) -> str:
+        """Remove one topic's worktree for *project*; returns a report line (or "")."""
         if project is None or not getattr(project, "cwd", ""):
             return ""
         base = Path(project.cwd).expanduser()
-        name = self._worktree_name(int(chat_id), int(thread_id))
-        path = topic_worktree_path(base, name)
+        path = topic_worktree_path(base, self._worktree_name(int(chat_id), int(thread_id)))
         if not path.exists() and not _is_link(path):
             return ""
-        ok, why = await asyncio.to_thread(
-            remove_worktree_folder, base, path, self._sandbox_git())
+        ok, why = remove_worktree_folder(base, path, self._sandbox_git())
         if ok:
             self._cleanup_adapters_for(path)
+            if record:
+                self._note_folder("worktree", path, "removed")
             return f"Removed worktree {path}."
+        if record:
+            self._note_folder("worktree", path, f"kept: {why}")
         return f"Worktree {path} kept: {why}."
 
     def _drop_topic_folder_sync(self, chat_id: int, thread_id: int) -> None:
@@ -3766,18 +3775,7 @@ class AgentChannel:
         project = self.router.project_for(chat_id, thread_id, include_disabled=True)
         git = self._sandbox_git()
         if project is not None:
-            if not getattr(project, "cwd", ""):
-                return
-            base = Path(project.cwd).expanduser()
-            path = topic_worktree_path(base, self._worktree_name(int(chat_id), int(thread_id)))
-            if not path.exists() and not _is_link(path):
-                return
-            ok, why = remove_worktree_folder(base, path, git)
-            if ok:
-                self._cleanup_adapters_for(path)
-                self._note_folder("worktree", path, "removed")
-            else:
-                self._note_folder("worktree", path, f"kept: {why}")
+            self._drop_worktree_folder_sync(project, chat_id, thread_id, record=True)
             return
         base = self._shared_cwd() / SCRATCH_DIRNAME
         path = self._orphan_workdir(chat_id, thread_id, create=False)
@@ -4085,6 +4083,19 @@ class AgentChannel:
                 notice=True)
         except Exception:                                  # noqa: BLE001 - best effort
             logger.exception("could not announce the deletion of topic %s", thread_id)
+
+    async def _announce_worktree_gone(self, chat_id: int, pkey: str,
+                                      thread_id: int) -> None:
+        """One ``NOTE intent=WORKTREE_GONE ref=<key>:<topic>``: peers drop their own copy."""
+        try:
+            await self.send(format_message(Envelope(
+                type=MessageType.NOTE, to="*", intent="WORKTREE_GONE",
+                ref=f"{pkey}:{int(thread_id)}", rev=self._running_revision)),
+                chat_id=int(chat_id), thread_id=None, silent=True, allow_when_frozen=True,
+                notice=True)
+        except Exception:                                  # noqa: BLE001 - best effort
+            logger.exception("could not announce the worktree removal for %s topic %s",
+                             pkey, thread_id)
 
     def close_owed_for_gone_topic(self, chat_id: int, thread_id: Optional[int],
                                   context: Optional[str] = None) -> int:
@@ -9013,6 +9024,22 @@ class AgentChannel:
         if envelope.type == MessageType.NOTE and (envelope.intent or "").upper() == "PROBE":
             # /storetest (topic registry, phase 0): a peer's probe line, machine traffic only.
             self.store_probe.observe(envelope, event)
+        if (envelope.type == MessageType.NOTE
+                and (envelope.intent or "").upper() == "WORKTREE_GONE" and envelope.ref):
+            # #829: the lease holder unbound a topic or archived its project; every bot drops
+            # its own worktree copy for that topic (a dirty one is kept).
+            pkey, _, tid_text = str(envelope.ref).rpartition(":")
+            try:
+                tid = int(tid_text)
+            except (TypeError, ValueError):
+                tid = None
+            if pkey and tid is not None:
+                project = self.effective_projects().get(pkey)
+                if project is None:
+                    project = self.router.project_for(event.chat_id, tid,
+                                                      include_disabled=True)
+                if project is not None:
+                    self._drop_worktree_folder_sync(project, event.chat_id, tid)
         if (envelope.type == MessageType.NOTE
                 and (envelope.intent or "").upper() == "TOPIC_GONE" and envelope.ref):
             # Issue #63: one bot ran /cleanup and deleted a topic; every peer forgets it here,
@@ -18212,11 +18239,14 @@ class AgentChannel:
         unbound = self.router.project_for(event.chat_id, event.thread_id,
                                           include_disabled=True) if action == "unbind" else None
         _ok, reply = await self._project_cas_write(store, pkey, build_bind)
-        if _ok and action == "unbind" and unbound is not None:
-            note = await self._remove_worktree_for(unbound, event.chat_id,
-                                                   int(event.thread_id))
-            if note:
-                reply = f"{reply} {note}"
+        if _ok and action == "unbind" and event.thread_id is not None:
+            if unbound is not None:
+                note = await self._remove_worktree_for(unbound, event.chat_id,
+                                                       int(event.thread_id))
+                if note:
+                    reply = f"{reply} {note}"
+            await self._announce_worktree_gone(int(event.chat_id), pkey,
+                                               int(event.thread_id))
         return reply
 
     async def _monitor_project_set(self, target: str, value: str) -> str:
@@ -18528,6 +18558,7 @@ class AgentChannel:
                     note = await self._remove_worktree_for(archived, int(chat), int(tid))
                     if note:
                         notes.append(note)
+                    await self._announce_worktree_gone(int(chat), pkey, int(tid))
                 if notes:
                     reply = f"{reply} " + " ".join(notes)
         return reply

@@ -129,10 +129,10 @@ _COMMAND_REPLY = re.compile(r"^(?:@\w+[\s:,]*)*(?:\[[^\]\n]{1,40}\]\s*)?"
 _SETTING_REPLY = re.compile(
     r"^(?:@\w+[\s:,]*)*(?:\[[^\]\n]{1,40}\])?[\w .-]{0,40}?"
     r"(?: (?:runs|reasons at|goes back to) [^\n]{1,60}? (?:here (?:\(|from the next turn)|parallel turn)"
-    r"| (?:uses|goes back to) (?:adopt_max_age_hours|unreachable_checks|max_age_days|max_lifetime_wakes|monitor_turns_per_hour)="
+    r"| (?:uses|goes back to) (?:adopt_max_age_hours|unreachable_checks|max_age_days|max_lifetime_wakes|monitor_turns_per_hour|scratch_days)="
     r"| kept [^\n]{1,60}?: | cannot (?:switch models|set reasoning effort):"
-    r"|: only the admin can (?:switch my model|set my reasoning effort|change (?:parallel turns|adopt_max_age_hours|unreachable_checks|max_age_days|max_lifetime_wakes|monitor_turns_per_hour))"
-    r"|: /(?:model|reasoning|parallel|adopt_max_age_hours|unreachable_checks|max_age_days|max_lifetime_wakes|monitor_turns) takes)")
+    r"|: only the admin can (?:switch my model|set my reasoning effort|change (?:parallel turns|adopt_max_age_hours|unreachable_checks|max_age_days|max_lifetime_wakes|monitor_turns_per_hour|scratch_days))"
+    r"|: /(?:model|reasoning|parallel|adopt_max_age_hours|unreachable_checks|max_age_days|max_lifetime_wakes|scratch_days|monitor_turns) takes)")
 
 
 def is_command_reply(text: str) -> bool:

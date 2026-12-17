@@ -111,6 +111,8 @@ class TestRetiredSections(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("limits.work_in_topics is retired", out)
         self.assertIn("limits.general_turns is retired", out)
+        self.assertIn("still honored for now", out)
+        self.assertIn("remove it from config.yaml", out)
 
 
 class TestSharedCwdOnOneHost(unittest.TestCase):

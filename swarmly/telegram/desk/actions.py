@@ -146,7 +146,8 @@ class DeskActions:
                        else str(row.monitor_turns_per_hour)),
              "choices": _pairs(("0", "1", "2", "3", "4", "5", "6", "8", "10", "12", "24"))},
             {"key": "scratch_days", "label": "Scratch days",
-             "value": ("14" if row.scratch_days is None else str(row.scratch_days)),
+             "value": ("" if getattr(row, "scratch_days", None) is None
+                       else str(row.scratch_days)),
              "choices": _pairs(("7", "14", "30", "0"))},
         ]
 

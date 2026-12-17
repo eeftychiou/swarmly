@@ -206,20 +206,42 @@ class TestScratchAndWorktreeFolders(OrphanChannelCase):
             cfg = make_config(adapter={"type": "echo", "cwd": tmp},
                               limits={"scratch_days": 14})
             cfg.source_path = Path(tmp) / "config.yaml"
+            from swarmly.telegram.commands import is_command_reply
             channel = make_channel(cfg)
             self.assertEqual(channel.scratch_days(), 14.0)
-            show = run(channel.handle_event(admin("/scratch_days@HermesBot")))
-            self.assertIn("scratch_days=14", channel._test_sender.last)
+            run(channel.handle_event(admin("/scratch_days@HermesBot")))
+            show = channel._test_sender.last
+            self.assertIn("scratch_days=14", show)
+            self.assertTrue(is_command_reply(show), show)
             run(channel.handle_event(admin("/scratch_days@HermesBot 3")))
             self.assertEqual(channel.scratch_days(), 3.0)
-            self.assertTrue(any("scratch_days=3" in m["text"]
-                                for m in channel._test_sender.sent),
-                            channel._test_sender.sent)
+            set_text = next(m["text"] for m in reversed(channel._test_sender.sent)
+                            if "scratch_days=3" in m["text"])
+            self.assertTrue(is_command_reply(set_text), set_text)
+            run(channel.handle_event(admin("/scratch_days@HermesBot -1")))
+            bad = channel._test_sender.last
+            self.assertIn("kept scratch_days=3", bad)
+            self.assertTrue(is_command_reply(bad), bad)
+            run(channel.handle_event(admin("/scratch_days@HermesBot 1 2")))
+            usage = channel._test_sender.last
+            self.assertIn("/scratch_days takes", usage)
+            self.assertTrue(is_command_reply(usage), usage)
+            refusal = channel._owed_setting_command(
+                "scratch_days",
+                event("/scratch_days@HermesBot 5", author_id=999999,
+                      username="other", is_bot=False, thread_id=None, message_id=2))
+            self.assertIn("only the admin can change scratch_days", refusal)
+            self.assertTrue(is_command_reply(refusal), refusal)
             # Persisted across a restart, and 'default' returns to config.yaml.
             again = make_channel(cfg)
             self.assertEqual(again.scratch_days(), 3.0)
             run(again.handle_event(admin("/scratch_days@HermesBot default")))
             self.assertEqual(again.scratch_days(), 14.0)
+            default_text = next(
+                (m["text"] for m in reversed(again._test_sender.sent)
+                 if "goes back to scratch_days=14" in m["text"]), "")
+            self.assertIn("goes back to scratch_days=14", default_text)
+            self.assertTrue(is_command_reply(default_text), default_text)
             # Dashboard parity: one control, one settings-form field.
             self.assertIsNotNone(ct.control("bot.scratch_days"))
             self.assertEqual(authority.tier_of("bot.scratch_days"), authority.Tier.TUNE)
@@ -234,6 +256,14 @@ class TestScratchAndWorktreeFolders(OrphanChannelCase):
             self.assertEqual(fields["scratch_days"]["value"], "14")
             self.assertEqual(fields["scratch_days"]["choices"],
                              [["7", "7"], ["14", "14"], ["30", "30"], ["0", "0"]])
+
+
+    def test_desk_settings_form_reports_unknown_scratch_days_as_empty(self):
+        from swarmly.telegram.desk.actions import DeskActions
+        from swarmly.telegram.snapshot import Snapshot
+        fields = {f["key"]: f for f in DeskActions._settings_fields(
+            Snapshot(alias="Peer", state="idle"))}
+        self.assertEqual(fields["scratch_days"]["value"], "")
 
 
 class TestProjectWorktreesCleanup(unittest.TestCase):
@@ -274,6 +304,56 @@ class TestProjectWorktreesCleanup(unittest.TestCase):
         self.assertFalse(clean.exists())
         self.assertNotIn(str(clean), git(self.repo, "worktree", "list").stdout)
         self.assertIn("Removed worktree", reply)
+
+    def _deliver_peer_note(self, peer, text: str) -> None:
+        from swarmly.telegram.channel import ChannelEvent
+        run(peer.handle_event(ChannelEvent(
+            text=text, chat_id=GROUP, author_id=999, author_username="HermesBot",
+            author_is_bot=True, message_id=901)))
+
+    def test_unbind_tells_peers_to_drop_their_own_worktrees(self):
+        wt = make_worktree(self.repo, 12)
+        peer_repo = real_repo(self.root / "peer-app")
+        peer_wt = make_worktree(peer_repo, 12)
+        peer = make_channel(make_config(
+            adapter={"type": "echo", "cwd": str(self.root)},
+            projects={"app": {"repo": REPO, "cwd": str(peer_repo), "topics": [12],
+                              "worktrees": True,
+                              "members": {"Hermes": {"roles": ["coordinator"]}}}}))
+        reply = self.project("/project unbind app", thread_id=12)
+        self.assertIn("Removed worktree", reply)
+        self.assertFalse(wt.exists())
+        notes = [m["text"] for m in self.channel._test_sender.sent
+                 if "intent=WORKTREE_GONE" in m["text"]]
+        self.assertEqual(len(notes), 1)
+        self.assertIn("ref=app:12", notes[0])
+        self.assertTrue(peer_wt.exists())
+        self._deliver_peer_note(peer, notes[0])
+        self.assertFalse(peer_wt.exists())
+        self.assertNotIn(str(peer_wt), git(peer_repo, "worktree", "list").stdout)
+
+    def test_archive_tells_peers_to_drop_clean_worktrees_and_keep_dirty_ones(self):
+        make_worktree(self.repo, 12)
+        make_worktree(self.repo, 13)
+        peer_repo = real_repo(self.root / "peer-archive")
+        peer_clean = make_worktree(peer_repo, 12)
+        peer_dirty = make_worktree(peer_repo, 13)
+        (peer_dirty / "wip.txt").write_text("wip\n", encoding="utf-8")
+        peer = make_channel(make_config(
+            adapter={"type": "echo", "cwd": str(self.root)},
+            projects={"app": {"repo": REPO, "cwd": str(peer_repo), "topics": [12, 13],
+                              "worktrees": True,
+                              "members": {"Hermes": {"roles": ["coordinator"]}}}}))
+        self.project("/project archive app")
+        notes = [m["text"] for m in self.channel._test_sender.sent
+                 if "intent=WORKTREE_GONE" in m["text"]]
+        self.assertEqual(len(notes), 2)
+        refs = sorted(n.split("ref=")[1].split()[0] for n in notes)
+        self.assertEqual(refs, ["app:12", "app:13"])
+        for note in notes:
+            self._deliver_peer_note(peer, note)
+        self.assertFalse(peer_clean.exists())
+        self.assertTrue(peer_dirty.exists())
 
     def test_a_dirty_active_worktree_is_kept_and_reported_in_cleanup_listing(self):
         wt = make_worktree(self.repo, 12)

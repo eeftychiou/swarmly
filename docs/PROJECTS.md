@@ -41,7 +41,7 @@ In multi-agent engineering workflows, high-bandwidth collaboration requires two 
 
 ### Topic-to-project binding
 
-Instead of binding an entire agent process to a single checkout, the `projects:` section in `config.yaml` maps Telegram forum topics (by numeric topic ID) to specific GitHub repositories and local directories.
+Instead of binding an entire agent process to a single checkout, project records in the state store (`project/<key>`) bind Telegram forum topics (by numeric topic ID) to specific GitHub repositories and working folders.
 
 When a message arrives in a topic:
 - The router checks if the topic ID is registered to a project.
@@ -74,8 +74,9 @@ What replaces `bus.repo`:
 `bus.repo` still decides where a **project's** role files and this bot's state files were looked
 up when a bus exists. With no bus, roles come from the built-ins unless `agent.role` names a path,
 and the state files (the store's cache, sessions, the topic map) sit under `state.dir` — unset, in
-the folder that holds `config.yaml`. Topic-to-project routing (`projects:`) and the GitHub
-backstop work the same either way: they need no gitbus, only the repository name and a token.
+the folder that holds `config.yaml`. Topic-to-project routing (`project/<key>` records in the
+state store) and the GitHub backstop work the same either way: they need no gitbus, only the
+repository name and a token.
 
 ### Git worktrees vs shared working copy
 
@@ -144,8 +145,10 @@ and an optional `home_topic`. GitHub polling is per project:
 
 ## 2. Configuration (`config.yaml`)
 
-Add the `github:` section to your agent's `config.yaml` (the `projects:` section is retired
-and refused by `check`; create projects in the state store with `/project new`):
+Projects are **not** configured in `config.yaml`: the `projects:` section is retired and `check`
+refuses a config that still has it (`workspace.root` is refused too). Create and manage projects
+in the shared state store (`state.backend: telegram`) with `/project new` and the dashboard.
+Configure the `github:` section in your agent's `config.yaml`:
 
 ```yaml
 agent:
@@ -162,22 +165,6 @@ peers:
 adapter:
   type: hermes
   cwd: ~/projects/default-workspace    # General's folder, and base of orphan scratch
-  timeout_seconds: 900
-
-# Project bindings
-projects:
-  webapp:
-    repo: example-org/webapp          # owner/name on GitHub (required)
-    cwd: ~/projects/webapp           # local checkout (must exist on disk)
-    topics: [12, 15]                   # topic IDs in the home group (integers)
-    # External group topics can be specified as "<chat_id>/<thread_id>"
-    worktrees: true                    # one isolated git worktree per topic
-
-  shop:
-    repo: example-org/shop
-    cwd: ~/projects/shop
-    topics: [21]
-    worktrees: false                   # operates directly in cwd
 
 # GitHub durable plane and notification backstop
 github:
@@ -198,59 +185,61 @@ github:
 
 ---
 
-## 3. Step-by-Step Migration Guide
+## 3. Creating projects and binding topics
 
-### Keeping existing single-project behaviour
+Projects live in the shared state store (`project/<key>` records), not in `config.yaml`.
+There is no migration from the old `projects:` config section or old absolute checkouts (clean
+slate): old `projects:` is refused by `check`, old project records are removed with
+`/project remove` before deploy, and old topics start as orphans.
 
-If your agent only works on a single codebase:
-- Simply omit the `projects:` and `github:` sections from `config.yaml`.
-- All turns, including forum topics and General messages, continue to run in `adapter.cwd` as before.
-- Full backward compatibility is preserved.
+#### Step 1: Prepare each bot's root
+Each bot's `adapter.cwd` is a plain folder. A project record stores only its `folder` name,
+never an absolute path: each bot keeps its own checkout at `<its adapter.cwd>/<name>`, cloned on
+first use. `/project new <name> <owner/repo>` creates and clones `<adapter.cwd>/<name>` on the
+bot that handles the command; if `adapter.cwd` already is that repository it is reused.
 
-### Migrating an agent to multiple projects
+#### Step 2: Create the project and assign its agents
+From any place the admin can use commands (or the dashboard's **New project**):
 
-Follow these steps to configure multi-project routing:
-
-#### Step 1: Prepare local checkouts
-Ensure the local repositories exist on the agent's host:
-```bash
-git clone https://github.com/example-org/webapp ~/projects/webapp
-git clone https://github.com/example-org/shop ~/projects/shop
+```text
+/project new webapp example-org/webapp
+/project assign webapp Hermes coordinator
+/project assign webapp Codex developer
 ```
 
-#### Step 2: Create Telegram forum topics
-In your Telegram supergroup (which must have Topics enabled in group settings):
-- Create a new topic for each stream of work, e.g., "Webapp Development", "Shop".
+`/project new <name>` without a URL creates a local-only project. A new project has no agents
+(`members: {}`) until one is assigned; assign exactly one `coordinator`, and `coordinator` +
+`developer` on one bot is refused. An existing name or repo is refused; when `github.login` is
+set, `/project new` also checks that the account can read the repo. `/project list` shows the
+projects; `/monitor@HermesBot <name> on|off` toggles GitHub monitoring; the dashboard selects a
+project's home topic and shows its members, state and monitoring.
 
-#### Step 3: Discover numeric topic IDs with `/where`
-Topic names are display labels and can change. Swarmly binds topics strictly by their **numeric thread ID**.
-To find the topic ID:
-1. In the Telegram topic, send:
-   ```text
-   /where@HermesBot
-   ```
-2. The bot will respond immediately:
-   ```text
-   WHERE Hermes chat=-1001234567890 topic=12 not bound: Telegram only
-   ```
-3. Take note of the `topic=12` number.
+#### Step 3: Create Telegram topics and bind them
+In your Telegram supergroup (Topics enabled), create a topic for each stream of work, then
+inside it send:
 
-#### Step 4: Update `config.yaml`
-Add the `projects:` mapping with the discovered numeric topic IDs, and configure `github:` with the agent's bot identity.
+```text
+/project bind webapp
+```
 
-#### Step 5: Verify configuration with `check`
-Run the CLI check command to validate the configuration:
+The topic's numeric thread ID is bound to the project; display names can change. `/where@HermesBot`
+inside a topic prints its numeric ID and current binding. Bind a project topic's home topic with
+`/project home webapp` inside that topic (it receives monitoring wakes and round reports).
+Disabling a project stops routing, GitHub polling and owed wakes on the next heartbeat;
+`/project archive webapp` also removes clean topic worktrees, on every bot via a machine note
+(any dirty worktree is kept and reported).
+
+#### Step 4: Verify configuration with `check`
+Run the CLI check command to validate the bot's configuration:
 ```bash
 swarmly-telegram --config config.yaml check
 ```
-The check command verifies:
-- All project `cwd` paths exist on disk, and each `repo` is `owner/name`.
-- Topic IDs are positive integers and not bound to multiple projects.
-- `github.login` is present when the backstop polls (`github.poll_minutes` above 0).
-- The adapter's CLI resolves in every project's working directory.
-
-`check` does not call GitHub. Prove the token with one backstop cycle, which exits 1 when
-GitHub cannot be reached:
+`check` refuses a leftover `projects:` section or `workspace.root`, warns about the retired
+`limits.work_in_topics` and `limits.general_turns` flags, checks `github.login` when the backstop
+polls (`github.poll_minutes` above 0), and resolves the adapter's CLI. Project records are
+validated by the commands that write them (duplicate name/repo, repo format, exactly one
+coordinator, folder name). `check` does not call GitHub; prove the token with one backstop
+cycle, which exits 1 when GitHub cannot be reached:
 ```bash
 swarmly-telegram --config config.yaml gh-poll --once
 ```
@@ -265,7 +254,7 @@ Sends an immediate diagnostic reply indicating the active routing:
   `WHERE Hermes chat=-1001234567890 topic=99 not bound: Telegram only workdir=<adapter.cwd>/_scratch/topic-99`
   (the folder is named without being created).
 - **In a bound topic**:
-  `WHERE Hermes chat=-1001234567890 topic=12 project=webapp repo=example-org/webapp workdir=/home/user/projects/webapp/.swarmly-worktrees/topic-12`
+  `WHERE Hermes chat=-1001234567890 topic=12 project=webapp repo=example-org/webapp workdir=<adapter.cwd>/webapp/.swarmly-worktrees/topic-12`
 
 ### `/status`
 Reports agent health, message limits, and routing state:
@@ -299,10 +288,12 @@ swarmly-telegram --config config.yaml gh-poll --once --json
   time. Turns are never aborted due to worktree provisioning issues. Orphan topics are not
   worktrees and never fall back to `adapter.cwd`.
 
-### Missing repo or cwd at startup
-- `swarmly-telegram check` catches missing directories or invalid `owner/repo` formats immediately.
-- If a project `cwd` does not exist, validation fails with:
-  `projects.<key>.cwd does not exist: <path>`
+### Missing repo or cwd
+- `swarmly-telegram check` refuses a leftover `projects:` section or `workspace.root`; projects
+  are state-store records created with `/project new`.
+- Records carry a folder name, not an absolute path; each bot resolves it under its own
+  `adapter.cwd` and clones on first use. If a checkout fails, the failure is logged and retried
+  on the next use; make sure `adapter.cwd` exists and the bot can read the repository.
 
 ### Notifications backstop deduplication & lag
 - The notifications backstop polls every `github.poll_minutes` (default 5 minutes).
