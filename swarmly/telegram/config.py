@@ -43,7 +43,7 @@ import shlex
 import subprocess
 from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from swarmly.telegram.devenv import DevenvSettings
 from swarmly.telegram.devenv import parse_settings as parse_devenv
@@ -1104,12 +1104,11 @@ class WorkspaceSettings:
     root: Optional[str] = None
 
 
-def default_project_cwd(root: Optional[str], key: str, alias: str) -> str:
-    """Default local checkout path for project *key* on this bot: ``<root>/<key>-<alias>``."""
+def default_project_cwd(root: Optional[str], key: str, alias: str = "") -> str:
+    """This bot's folder for project *key*: ``<root>/<key>`` (admin, 17 Dec: CWD/<name>)."""
     if not root:
         return ""
-    slug = re.sub(r"[^a-z0-9_.-]+", "-", str(alias or "").strip().lower()).strip("-._") or "agent"
-    return str(Path(root).expanduser() / f"{key}-{slug}")
+    return str(Path(root).expanduser() / str(key).strip())
 
 
 _ORIGIN_REPO = re.compile(r"github\.com[:/]+([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$")
@@ -1151,44 +1150,23 @@ def checkout_repo(path: Optional[str]) -> str:
     return ""
 
 
-def _inside_git_work_tree(path: Path) -> bool:
-    """Whether *path* is a git work tree, or lies inside one (a ``.git`` entry above it)."""
-    current = path.expanduser()
-    while True:
-        if (current / ".git").exists():
-            return True
-        parent = current.parent
-        if parent == current:               # the filesystem root: nothing above it
-            return False
-        current = parent
-
-
 def _project_workspace_root(config: Any, adapter_cwd: str) -> Optional[str]:
-    """The swarm workspace root this bot uses for project folders, or ``None``.
+    """The folder this bot keeps project folders under, or ``None``.
 
-    ``workspace.root`` when set; otherwise the folder that holds ``adapter.cwd`` stands in
-    for it on a bot that is not sandboxed, provided it is not inside a git work tree (a
-    container mounts only its configured roots, so a sandboxed bot needs ``workspace.root``).
+    ``workspace.root`` when set, else ``adapter.cwd`` (admin, 17 Dec: every project lives at
+    ``CWD/<name>``; each bot's cwd is its own plain folder). A sandbox mounts ``adapter.cwd``,
+    so its project folders are inside the container too.
     """
-    root = getattr(getattr(config, "workspace", None), "root", None)
-    sandboxed = bool(getattr(getattr(config, "sandbox", None), "enabled", False))
-    if not root and adapter_cwd and not sandboxed:
-        candidate = Path(adapter_cwd).expanduser().parent
-        # §5.3: the fallback must never resolve inside a git work tree -- a topic worktree
-        # or a sub-folder of a checkout does not stand in for a workspace root.
-        if not _inside_git_work_tree(candidate):
-            root = str(candidate)
-    return str(root) if root else None
+    root = getattr(getattr(config, "workspace", None), "root", None) or adapter_cwd
+    return str(Path(root).expanduser()) if root else None
 
 
 def project_cwd_for(config: Any, key: str, repo: str) -> str:
     """Where this bot keeps project *key* when config.yaml names no ``projects.<key>.cwd``.
 
     The bot's own ``adapter.cwd`` when that checkout is already *repo* (no second clone of
-    the repo the bot works in); else ``<workspace.root>/<key>-<alias>``; and with no
-    ``workspace.root``, the folder that holds ``adapter.cwd`` stands in for it on a bot that
-    is not sandboxed, so a project added with ``/project add`` needs no config edit there
-    (admin, 8 Dec)."""
+    the repo the bot works in); else ``<root>/<key>``, the root being ``workspace.root`` or
+    ``adapter.cwd`` (admin, 17 Dec: CWD/PROJECTNAME)."""
     adapter_cwd = str(getattr(getattr(config, "adapter", None), "cwd", None) or "").strip()
     alias = str(getattr(getattr(config, "identity", None), "alias", "") or "")
     if adapter_cwd and repo and checkout_repo(adapter_cwd) == str(repo).strip().lower():
@@ -1197,13 +1175,45 @@ def project_cwd_for(config: Any, key: str, repo: str) -> str:
     return default_project_cwd(root, key, alias)
 
 
-def created_project_cwd(config: Any, key: str, repo: str) -> str:
-    """Shared folder for a project created with ``/project add`` (#744): ``<root>/<key>``.
+_FOLDER_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 
-    Named after the project key under the swarm workspace root (``workspace.root``, or the
-    folder holding ``adapter.cwd`` when not sandboxed) so the repo is cloned once when the
-    project is created, not once per bot. Reuses ``adapter.cwd`` when it already is *repo*.
-    Returns ``""`` when no workspace root can be derived."""
+
+def project_folder_name(record: Any, key: str) -> str:
+    """The folder name a project record names for its checkout, never a path.
+
+    ``folder`` when the record has one; else the last part of a legacy ``cwd`` (#805 stored
+    the adding bot's absolute path, which no other host can use); else the project key.
+    Anything that is not one plain name (a ``..``, a separator) falls back to the key."""
+    raw = ""
+    if isinstance(record, Mapping):
+        raw = str(record.get("folder") or "").strip()
+        if not raw:
+            legacy = str(record.get("cwd") or "").strip().rstrip("/\\")
+            raw = re.split(r"[\\/]", legacy)[-1] if legacy else ""
+    if raw and _FOLDER_NAME.fullmatch(raw) and raw not in (".", ".."):
+        return raw
+    return str(key).strip()
+
+
+def stored_project_cwd(config: Any, folder: str, repo: str) -> str:
+    """This bot's checkout of a store project: ``<root>/<folder>`` on this host.
+
+    ``adapter.cwd`` when that checkout already is *repo* (no second clone). ``""`` when this
+    bot has no root to put it under."""
+    adapter_cwd = str(getattr(getattr(config, "adapter", None), "cwd", None) or "").strip()
+    if adapter_cwd and repo and checkout_repo(adapter_cwd) == str(repo).strip().lower():
+        return adapter_cwd
+    root = _project_workspace_root(config, adapter_cwd)
+    if not root or not folder:
+        return ""
+    return str(Path(root).expanduser() / folder)
+
+
+def created_project_cwd(config: Any, key: str, repo: str) -> str:
+    """This bot's folder for a project created with ``/project add``: ``<root>/<key>``.
+
+    The root is ``workspace.root`` or ``adapter.cwd``. Reuses ``adapter.cwd`` when it already
+    is *repo*. Returns ``""`` when there is no root."""
     adapter_cwd = str(getattr(getattr(config, "adapter", None), "cwd", None) or "").strip()
     if adapter_cwd and repo and checkout_repo(adapter_cwd) == str(repo).strip().lower():
         return adapter_cwd

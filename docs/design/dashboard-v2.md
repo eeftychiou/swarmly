@@ -282,10 +282,12 @@ updated_at}` (#551). Extend it:
 - Path (R2): keep #551's `<workspace.root>/<key>-<alias>` (`config.default_project_cwd()`), so no
   existing checkout moves. `adapter.cwd` is reused when it already is the project's repo (no second
   clone). The fallback when `workspace.root` is unset must never resolve inside a git work tree.
-- #744: a project created with `/project add` gets the shared folder `<workspace root>/<key>`
-  (named after the project key, created and cloned when the project is added) and stores it as
-  `cwd` on the project record, so every bot resolves the same checkout. `projects.<key>.cwd` stays
-  a local override and wins over the stored folder.
+- #744, revised 17 Dec (admin): a project created with `/project add` stores only its folder
+  *name* (`folder: <key>`) on the record, never a path. Each bot keeps its own checkout at
+  `<its root>/<key>`: `workspace.root` when set, else `adapter.cwd` (CWD/PROJECTNAME). Each
+  bot's `cwd` is its own plain folder, set in its config. No two bots share one checkout, and no bot gets another
+  host's path. A record from #805 that stored an absolute `cwd` keeps only its last part.
+  `projects.<key>.cwd` stays a local override.
 - For projects without a stored `cwd`, a bot clones on the first beat after it is assigned, never
   at add time; an unassigned bot never clones.
 - #744: `/project add` records `worktrees: true` for new projects, and a new topic opened

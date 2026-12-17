@@ -17080,9 +17080,9 @@ class AgentChannel:
                 # #744: a dedicated worktree per topic under the project folder.
                 "worktrees": True,
                 "reply_chars": None,
-                # #744: the shared folder created for this project, so every bot resolves
-                # the same checkout.
-                "cwd": folder,
+                # The folder's *name*: each bot keeps its own checkout under its own root
+                # (admin, 17 Dec). An absolute path is one host's and no other bot's.
+                "folder": pkey,
                 "updated_by": self.config.identity.alias,
                 "updated_at": now_iso(),
             }
