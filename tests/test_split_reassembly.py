@@ -38,6 +38,7 @@ def receiver() -> tuple:
     channel = make_channel()
     adapter = RecordingEcho()
     channel.adapter = adapter
+    channel._topic_adapter = lambda workdir, suffix: adapter
     return channel, adapter
 
 

@@ -95,10 +95,12 @@ from swarmly.telegram import usage as usage_mod
 from swarmly.telegram.pulsebus import PulseBus, notes_from
 from swarmly.telegram.projects import (
     ProjectRouter,
+    SCRATCH_DIRNAME,
     ensure_project_checkout,
     ensure_topic_worktree,
     format_store_topics,
     merge_projects,
+    orphan_scratch_dir,
     parse_store_topics,
     project_assigns,
     project_key_for,
@@ -1373,6 +1375,26 @@ class AgentChannel:
         """The folder a turn outside any per-topic copy runs in (``adapter.cwd``)."""
         return Path(self.config.adapter.cwd or ".").expanduser().resolve()
 
+    def _orphan_workdir(self, chat_id: int, thread_id: Any, *,
+                        create: bool = True) -> Path:
+        """An orphan topic's folder: ``<cwd>/_scratch/topic-<id>`` (#813 slice 6).
+
+        Created empty on its first use and never ``adapter.cwd`` itself. A non-integer id
+        is hashed into a safe folder under ``_scratch`` rather than used as a path segment.
+        """
+        base = self._shared_cwd()
+        path = orphan_scratch_dir(
+            base, thread_id, chat_id=chat_id,
+            home_chat_id=self.config.identity.home_channel_id)
+        if path is None:
+            digest = hashlib.sha256(str(thread_id).encode("utf-8", "replace")).hexdigest()[:12]
+            path = base / SCRATCH_DIRNAME / f"topic-invalid-{digest}"
+            logger.warning("orphan topic id %r is not a plain integer; using %s",
+                           thread_id, path.name)
+        if create:
+            path.mkdir(parents=True, exist_ok=True)
+        return path
+
     def _topic_base(self, chat_id: int, thread_id: int) -> Path:
         """The checkout a topic's copy is made from: its project's, or ``adapter.cwd``."""
         project = self.router.project_for(chat_id, thread_id)
@@ -1401,11 +1423,10 @@ class AgentChannel:
         shared folder.
 
         Above ``limits.max_parallel_turns`` 1 two turns can run at once, so **every** forum
-        topic works in a copy of its own: the project's per-topic worktree, or, for a topic
-        with no project, one made from ``adapter.cwd`` the same way. General (no thread) and
-        bus turns keep the shared folder -- they run one at a time under the shared lock --
-        and so does a topic whose copy cannot be made: it then runs *alone* there, never
-        beside another turn. ``create=False`` names the folder without making it.
+        topic works in a copy of its own: the project's per-topic worktree, or, for an
+        orphan topic, its own scratch folder ``<cwd>/_scratch/topic-<id>`` (#813 slice 6).
+        General (no thread) and bus turns keep the shared folder -- they run one at a time
+        under the shared lock. ``create=False`` names the folder without making it.
 
         A plain read of ``_topic_folders``, never a creation and never a lock: this is called
         on the event loop, where waiting on another topic's ``git fetch`` would freeze the
@@ -1415,6 +1436,9 @@ class AgentChannel:
         """
         if self._parallel_turns <= 1 or thread_id is None:
             return None
+        project = self.router.project_for(chat_id, thread_id)
+        if project is None:
+            return self._orphan_workdir(chat_id, thread_id, create=create)
         base = self._topic_base(chat_id, thread_id)
         name = self._worktree_name(int(chat_id), int(thread_id))
         if not create:                                 # /status and /where: name it only
@@ -1426,6 +1450,8 @@ class AgentChannel:
         fetch`` and ``git worktree add`` block for up to 30 s each and must not hold the loop.
         """
         project = self.router.project_for(chat_id, thread_id)
+        if project is None:
+            return self._orphan_workdir(chat_id, thread_id)
         if project is not None and project.cwd:
             ensure_project_checkout(project, create=True, git=self._sandbox_git(),
                                     env=self._clone_env())
@@ -1451,6 +1477,10 @@ class AgentChannel:
         if self.router.disabled_project_for(chat_id, thread_id) is not None:
             return
         project = self.router.project_for(chat_id, thread_id)
+        if project is None:
+            # An orphan topic's scratch folder is created empty on its first turn; there is
+            # no git checkout or dev environment to resolve ahead of it.
+            return
         if self._parallel_turns <= 1:
             if project is not None and project.cwd and not Path(project.cwd).expanduser().exists():
                 await asyncio.to_thread(
@@ -1475,6 +1505,8 @@ class AgentChannel:
             if self._parallel_turns > 1:      # the copy was asked for above and is not there
                 return self._topic_base(chat_id, thread_id)
             return self.router.workdir_for(project, thread_id, create=create)
+        if thread_id is not None:
+            return self._orphan_workdir(chat_id, thread_id, create=create)
         return self._shared_cwd()
 
     def _topic_adapter(self, workdir: Path, suffix: str) -> AgentAdapter:
@@ -1498,9 +1530,9 @@ class AgentChannel:
         return adapter
 
     def _adapter_for(self, chat_id: int, thread_id: Optional[int]) -> AgentAdapter:
-        project = self.router.project_for(chat_id, thread_id)
-        if thread_id is None or (project is None and self._parallel_turns <= 1):
+        if thread_id is None:
             return self.adapter
+        project = self.router.project_for(chat_id, thread_id)
         workdir = self._workdir_for(chat_id, thread_id)
         if project is None and workdir == self._shared_cwd():
             return self.adapter              # no copy to be had: the shared folder's adapter
@@ -2437,12 +2469,11 @@ class AgentChannel:
         chat_id = event.chat_id if event is not None else int(self.config.identity.home_channel_id or 0)
         thread_id = event.thread_id if event is not None else None
         project = self.router.project_for(chat_id, thread_id)
-        # create=False: /status must not fetch or add a worktree (only a turn does). #486: a
-        # topic with no project names the copy a turn there would use -- above N=1, where it
-        # has one; at N=1 it shares adapter.cwd like it always did.
+        # create=False: /status must not make a folder or add a worktree (only a turn does).
+        # Every forum topic names the folder a turn there would use: the project's copy, or
+        # the orphan topic's scratch folder (#813 slice 6).
         workdir = (str(self._workdir_for(chat_id, thread_id, create=False))
-                   if thread_id is not None
-                   and (project is not None or self._parallel_turns > 1) else None)
+                   if thread_id is not None else None)
         return where_reply(
             alias=alias,
             chat_id=chat_id,
@@ -13283,8 +13314,8 @@ class AgentChannel:
         ticket = None
         instructions = ""
         workdir = (str(self._workdir_for(event.chat_id, event.thread_id))
-                   if event.thread_id is not None
-                   and (project_settings is not None or self._parallel_turns > 1) else None)
+                   if event.thread_id is not None else None)
+        orphan_topic = event.thread_id is not None and project_settings is None
         if self.replies is not None:
             from swarmly.telegram.replies import reply_instructions
             ticket, created = self.replies.register(
@@ -13412,10 +13443,11 @@ class AgentChannel:
                 held = True
             if self._peer_turns_capped(event):
                 return await self._paused(event)
-            incoming = await self._with_git_state(
-                incoming, str(workdir) if workdir is not None else None)
-            incoming = await self._with_dev_env(
-                incoming, str(workdir) if workdir is not None else None)
+            if not orphan_topic:
+                incoming = await self._with_git_state(
+                    incoming, str(workdir) if workdir is not None else None)
+                incoming = await self._with_dev_env(
+                    incoming, str(workdir) if workdir is not None else None)
             return await self._run_turn(event, envelope, incoming, ticket)
         finally:
             if held:

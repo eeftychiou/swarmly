@@ -65,6 +65,7 @@ def receiver(config):
     channel = make_channel(config)
     adapter = RecordingEcho()
     channel.adapter = adapter
+    channel._topic_adapter = lambda workdir, suffix: adapter
     return channel, adapter
 
 

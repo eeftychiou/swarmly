@@ -353,7 +353,7 @@ class TestApproveCommand(unittest.TestCase):
                 ))
                 self.assertTrue(ap_file.is_file())
                 self.assertTrue(gov.has_approval(gov.load_approvals(ap_file), HEAD))
-                self.assertEqual(ch.adapter.approvals_path, str(ap_file))
+                self.assertEqual(ch._adapter_for(GROUP, 77).approvals_path, str(ap_file))
 
             run(go())
 

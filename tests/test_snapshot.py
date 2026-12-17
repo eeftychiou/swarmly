@@ -31,6 +31,8 @@ def live_channel(**limits):
     channel._wall = lambda: wall["t"]
     channel._clock = lambda: mono["t"]
     channel._test_wall, channel._test_mono = wall, mono
+    # These snapshots patch channel.adapter's output clock; route topic adapters to it too.
+    channel._topic_adapter = lambda workdir, suffix: channel.adapter
     return channel
 
 
