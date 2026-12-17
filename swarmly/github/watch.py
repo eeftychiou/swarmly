@@ -28,6 +28,7 @@ from swarmly.telegram.adapters.base import IncomingMessage
 from swarmly.telegram.config import AgentConfig, ProjectSettings
 from swarmly.telegram.projects import (ProjectRouter, project_home_topic,
                                        project_members)
+from swarmly.github.monitor_text import fenced_titles, safe_title
 from swarmly.telegram.redact import Redactor
 
 if TYPE_CHECKING:
@@ -1055,7 +1056,9 @@ class GitHubWatcher:
             return None
         if number <= 0:
             return None
-        title = str(raw.get("title") or "").strip()
+        # #827 security: anyone with issue/PR access controls this title. It is inert
+        # data here: one line, capped, neutralised before it reaches a wake/card/brief.
+        title = safe_title(raw.get("title") or "")
         kind_word = "issue" if kind == "issue" else "PR"
         label = f"#{number}" + (f" {title}" if title else "")
         token = f"{kind}:{number}"
@@ -1066,9 +1069,9 @@ class GitHubWatcher:
         repo = str(project.repo or "")
         lead = (f"GitHub monitoring digest for {project.key} ({repo})" if digest
                 else f"GitHub monitoring for {project.key} ({repo})")
-        return (f"{lead}: new events: " + "; ".join(events)
-                + ". Triage these items and assign them to the swarm as needed; do not open a "
-                  "topic on your own.")
+        return (f"{lead}: new events.\n{fenced_titles(events)}\n"
+                "Triage these items and assign them to the swarm as needed; do not open a "
+                "topic on your own.")
 
     @staticmethod
     def _new_items_text(project: Any, events: List[str]) -> str:
@@ -1086,7 +1089,8 @@ class GitHubWatcher:
             label = "new PR" if len(events) == 1 else "new PRs"
         else:
             label = "new item" if len(events) == 1 else "new items"
-        return f"{len(events)} {label} in {project.key}: " + ", ".join(numbers) + "."
+        return (f"{len(events)} {label} in {project.key}: "
+                + ", ".join(numbers) + ".\n\n" + fenced_titles(events))
 
     async def _post_monitor_card(self, project: Any, kind: str, *, items: List[str],
                                  text: str, issue_count: int = 0, pr_count: int = 0,
@@ -1181,7 +1185,7 @@ class GitHubWatcher:
             if issue_details or pr_details:
                 open_items = [d[0][1] for d in issue_details] + [d[0][1] for d in pr_details]
                 text = (f"{project.key} has {len(issue_details)} open issues and "
-                        f"{len(pr_details)} open PRs.")
+                        f"{len(pr_details)} open PRs.\n\n" + fenced_titles(open_items))
                 home = self._home_place(project)
                 await self._post_monitor_card(
                     project, "backlog", items=open_items, issue_count=len(issue_details),

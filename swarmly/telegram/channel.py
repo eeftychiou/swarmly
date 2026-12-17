@@ -81,6 +81,7 @@ from swarmly.telegram.presence import Presence, Pulse, hold_action
 
 from swarmly.telegram import approval_card as approval_mod
 from swarmly.telegram import topic_cards as cards_mod
+from swarmly.github.monitor_text import fenced_titles, has_fence, safe_title
 from swarmly.telegram import authority
 from swarmly.telegram import control as control_mod
 from swarmly.telegram.control_center import ControlCenter
@@ -18000,27 +18001,33 @@ class AgentChannel:
             return None
         pkey = str(getattr(project, "key", "") or "")
         repo_text = repo or str(getattr(project, "repo", "") or "")
+        clean_items = [safe_title(item) for item in items if str(item).strip()]
         if kind == cards_mod.BACKLOG:
             title = f"Backlog in {pkey}"
             body = text or (f"{pkey} has {issue_count} open issues and {pr_count} open PRs.")
-            brief = (f"Open items in {pkey} ({repo_text}):\n"
-                     + "\n".join(f"- {item}" for item in items)).strip()
+            brief = (f"GitHub monitoring backlog for {pkey} ({repo_text}):\n\n"
+                     + fenced_titles(clean_items))
         else:
             title = f"New items in {pkey}"
             body = text or cards_mod.render_monitor(
                 cards_mod.Card(id="", kind=cards_mod.MONITOR, chat_id=chat,
-                               project=pkey, items=list(items)))
-            brief = (f"New GitHub items in {pkey} ({repo_text}):\n"
-                     + "\n".join(f"- {item}" for item in items)).strip()
+                               project=pkey, items=clean_items))
+            brief = (f"New GitHub items in {pkey} ({repo_text}):\n\n"
+                     + fenced_titles(clean_items))
+        # #827 security: never let a raw GitHub title reach the visible card. Put it inside
+        # the untrusted-data fence (and cap/neutralise it) even for a direct caller.
+        if not has_fence(body):
+            body = body.rstrip() + "\n\n" + fenced_titles(clean_items)
         while True:
             card = cards_mod.Card(
                 id=cards_mod.new_id(), kind=kind, chat_id=chat, thread_id=thread_id,
                 title=title, brief=brief, project=pkey, repo=repo_text,
-                items=list(items), text=body, issue_count=int(issue_count),
+                items=clean_items, text=body, issue_count=int(issue_count),
                 pr_count=int(pr_count), source_chat_id=chat,
                 source_thread_id=thread_id, source_text=brief,
-                author_id=self.config.identity.admin_user_id,
-                author_username="admin", author_is_bot=False,
+                # #827 security: the card's source is GitHub, never the admin; the admin is
+                # only the person who pressed the button (recorded as opened_by).
+                author_id=None, author_username="GitHub", author_is_bot=False,
                 created_at=time.time())
             if card.id not in self._topic_cards:
                 break
@@ -18037,11 +18044,12 @@ class AgentChannel:
         home = int(self.config.identity.home_channel_id or 0)
         thread = project_home_topic(project)
         from swarmly.telegram.topics import context_for
+        clean_items = [safe_title(item) for item in card.items]
         text = (f"GitHub monitoring backlog for {card.project} ({card.repo}): "
-                f"{card.issue_count} open issues and {card.pr_count} open PRs: "
-                + "; ".join(card.items)
-                + ". Triage the backlog and assign work to the swarm as needed; do not open "
-                  "a topic on your own.")
+                f"{card.issue_count} open issues and {card.pr_count} open PRs.\n"
+                + fenced_titles(clean_items) + "\n"
+                "Triage the backlog and assign work to the swarm as needed; do not open "
+                "a topic on your own.")
         incoming = IncomingMessage(
             text=text, author_alias="GitHub",
             context_id=context_for(home, thread, home),
@@ -19026,12 +19034,16 @@ class AgentChannel:
 
     def _card_event(self, card: cards_mod.Card) -> ChannelEvent:
         """The source message's event, rebuilt for a card's Open tap."""
+        github_card = card.kind in (cards_mod.MONITOR, cards_mod.BACKLOG)
         return ChannelEvent(
             text=card.source_text,
             chat_id=int(card.source_chat_id or card.chat_id),
-            author_id=card.author_id,
-            author_username=card.author_username or None,
-            author_is_bot=card.author_is_bot,
+            # #827 security: a monitoring card's text comes from GitHub users, never from
+            # the admin, even for a card saved before this rule.
+            author_id=(None if github_card else card.author_id),
+            author_username=("GitHub" if github_card
+                             else (card.author_username or None)),
+            author_is_bot=(False if github_card else card.author_is_bot),
             message_id=card.source_message_id,
             thread_id=card.source_thread_id,
             general_status_turn=False,
