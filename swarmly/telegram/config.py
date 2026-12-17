@@ -748,6 +748,117 @@ def _is_git_checkout(folder: Optional[str]) -> bool:
     return res.returncode == 0 and res.stdout.strip() == "true"
 
 
+#: How ``check`` finds the other bots on this host: the same ``~/.swarmly/*/config.yaml``
+#: layout ``swarmly --cli`` (join.py) writes, one folder per bot.
+SIBLING_CONFIG_GLOB = "~/.swarmly/*/config.yaml"
+_DESIGN_POINTER = "docs/design/projects-and-topics.md"
+
+
+def _cwd_key(path: Any) -> str:
+    text = str(path or "").strip()
+    if not text:
+        return ""
+    try:
+        resolved = Path(text).expanduser().resolve()
+    except Exception:                              # noqa: BLE001 - unreadable path: compare text
+        resolved = Path(os.path.abspath(os.path.expanduser(text)))
+    return os.path.normcase(str(resolved))
+
+
+def _sibling_config_paths(home: Optional[Path] = None) -> List[Path]:
+    root = Path(home).expanduser() if home is not None else Path("~/.swarmly").expanduser()
+    try:
+        return sorted(root.glob("*/config.yaml")) if root.is_dir() else []
+    except OSError:
+        return []
+
+
+def _sibling_bot_config(path: Path) -> Optional[Tuple[str, str]]:
+    """``(alias, adapter.cwd)`` from another bot's config.yaml, or None when unreadable."""
+    if not HAS_YAML:
+        return None
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except Exception:                              # noqa: BLE001 - a broken sibling is not ours
+        return None
+    if not isinstance(data, dict):
+        return None
+    agent = data.get("agent") or {}
+    adapter = data.get("adapter") or {}
+    if not isinstance(agent, dict) or not isinstance(adapter, dict):
+        return None
+    alias = str(agent.get("alias") or agent.get("name") or path.parent.name).strip().lstrip("@")
+    cwd = str(adapter.get("cwd") or "").strip()
+    if not alias or not cwd:
+        return None
+    return alias, cwd
+
+
+def same_host_cwd_problems(config: Any, *, home: Optional[Path] = None) -> List[str]:
+    """Problems with two bots on this host sharing one ``adapter.cwd`` (#819).
+
+    Reads every ``~/.swarmly/*/config.yaml`` the way ``join.py`` finds sibling bots, plus
+    the current config (skipped by its resolved source path or its alias/name).
+    """
+    my_cwd = str(getattr(getattr(config, "adapter", None), "cwd", "") or "").strip()
+    if not my_cwd:
+        return []
+    my_key = _cwd_key(my_cwd)
+    if not my_key:
+        return []
+    identity = getattr(config, "identity", None)
+    me = str(getattr(identity, "alias", "") or getattr(identity, "name", "") or "this bot").strip()
+    my_names = {
+        str(getattr(identity, "alias", "") or "").strip().lstrip("@").lower(),
+        str(getattr(identity, "name", "") or "").strip().lstrip("@").lower(),
+    }
+    my_names.discard("")
+    source = getattr(config, "source_path", None)
+    my_source: Optional[Path] = None
+    if source is not None:
+        try:
+            my_source = Path(source).expanduser().resolve()
+        except OSError:
+            my_source = Path(source)
+    problems: List[str] = []
+    for path in _sibling_config_paths(home):
+        try:
+            resolved_path = path.expanduser().resolve()
+        except OSError:
+            resolved_path = path
+        if my_source is not None and resolved_path == my_source:
+            continue
+        info = _sibling_bot_config(path)
+        if info is None:
+            continue
+        other, other_cwd = info
+        if other.lower() in my_names:
+            continue
+        if _cwd_key(other_cwd) != my_key:
+            continue
+        problems.append(
+            f"adapter.cwd {my_cwd} of {me} is the same cwd as {other} on this host: each bot "
+            f"on one host needs its own plain folder (found by reading "
+            f"{SIBLING_CONFIG_GLOB}; see {_DESIGN_POINTER})")
+    return problems
+
+
+def cwd_checkout_warning(config: Any) -> Optional[str]:
+    """The warning for a bot whose ``adapter.cwd`` is itself a git checkout (#819)."""
+    cwd = str(getattr(getattr(config, "adapter", None), "cwd", "") or "").strip()
+    if not cwd:
+        return None
+    path = Path(cwd).expanduser()
+    try:
+        checkout = (path / ".git").exists()
+    except OSError:
+        checkout = False
+    if not checkout:
+        return None
+    return (f"adapter.cwd {cwd} is itself a git checkout: point adapter.cwd at a plain folder "
+            f"(not a checkout); projects live in <cwd>/<name> (see {_DESIGN_POINTER})")
+
+
 def parallel_problem(adapter: "AdapterSettings", limits: "ChannelLimits", n: Any) -> Optional[str]:
     """Why *n* cannot be used as ``limits.max_parallel_turns``, or None when it is valid (#491).
 
@@ -1398,7 +1509,7 @@ class WebSettings:
 
 @dataclass
 class SecuritySettings:
-    """Tripwires the transport runs on every turn (``swarmly/honeytokens.py``). Off by default.
+    """Tripwires the transport runs on every turn (``swarmly/honeytokens.py``). On by default.
 
     Config-only on purpose (AGENTS.md section 6, rule 5): a tripwire that could be switched
     off from a chat or the dashboard is one an agent with the admin's ear could talk off.
@@ -1406,7 +1517,7 @@ class SecuritySettings:
 
     #: Check every turn's output, the CLI's session log and every message in and out for the
     #: decoys ``swarmly-telegram honeytokens plant`` wrote; freeze the bot on a hit.
-    honeytokens: bool = False
+    honeytokens: bool = True
     #: Where the token store is (default ``~/.swarmly/honeytokens.json``).
     honeytokens_file: Optional[str] = None
     #: Same-host quarantine (design v2 §4.3): a trip also stops every bot whose pulse carries
@@ -1461,10 +1572,11 @@ class AgentConfig:
     web: Optional[WebSettings] = None
     #: The topic registry's shared state store (off by default).
     state: StateSettings = field(default_factory=StateSettings)
-    #: Honeytokens and other tripwires (off by default).
+    #: Honeytokens and other tripwires (on by default; turn off with security.honeytokens: false).
     security: SecuritySettings = field(default_factory=SecuritySettings)
-    #: Run the agent's CLI in a container (``sandbox.backend: docker``; off by default).
-    #: Config-only, like ``security``: a boundary a chat could switch off is no boundary.
+    #: Run the agent's CLI in a container (``sandbox.backend: docker``; on by default; off for
+    #: adapters that cannot be sandboxed). Config-only, like ``security``: a boundary a chat
+    #: could switch off is no boundary.
     sandbox: SandboxSettings = field(default_factory=SandboxSettings)
     owed: OwedSettings = field(default_factory=OwedSettings)
     #: Paths whose edits require admin approval before merging or pushing to main/master.
@@ -1482,6 +1594,9 @@ class AgentConfig:
     # Validation must name the key the operator actually wrote — the resolved
     # value is mirrored into ``fallback`` (review N1, PR #60 round 3).
     _bus_poll_minutes_explicit: bool = field(default=False, repr=False, compare=False)
+    #: Retired sections present in the raw config (#819): ``check`` refuses both.
+    _projects_section: bool = field(default=False, repr=False, compare=False)
+    _workspace_section: bool = field(default=False, repr=False, compare=False)
     #: Review P1-7: keys in the raw config that nothing reads (see :func:`unknown_keys`),
     #: and values that are read but ignored (P1-8: handles in ``allowed_users``).
     unknown_keys: List[str] = field(default_factory=list, repr=False, compare=False)
@@ -1724,6 +1839,7 @@ class AgentConfig:
         if problem:
             raise ConfigError(problem)
         projects_dict: Dict[str, ProjectSettings] = {}
+        projects_present = "projects" in data and data.get("projects") is not None
         projects_raw = data.get("projects") or {}
         if not isinstance(projects_raw, dict):
             raise ConfigError("projects must be a mapping of project key -> settings "
@@ -1795,6 +1911,7 @@ class AgentConfig:
                 )
 
         workspace_raw = data.get("workspace")
+        workspace_present = "workspace" in data and workspace_raw is not None
         workspace = WorkspaceSettings()
         if isinstance(workspace_raw, dict):
             root_val = workspace_raw.get("root")
@@ -1951,7 +2068,7 @@ class AgentConfig:
                 review_paths = [item.strip() for item in review_raw if item.strip()]
             security = SecuritySettings(
                 honeytokens=_parse_bool("security.honeytokens",
-                                        security_raw.get("honeytokens", False)),
+                                        security_raw.get("honeytokens", True)),
                 honeytokens_file=file_raw or None,
                 quarantine_host=_parse_bool(
                     "security.quarantine_host",
@@ -1963,11 +2080,13 @@ class AgentConfig:
         elif security_raw is not None:
             raise ConfigError("'security' must be a mapping")
 
+        sandbox_default = "off" if adapter.type in UNSANDBOXABLE_TYPES else "docker"
         try:
             sandbox = parse_sandbox(
                 data.get("sandbox"),
                 roots=[adapter.cwd, *(p.cwd for p in projects_dict.values()),
-                       *([workspace.root] if workspace.root else [])])
+                       *([workspace.root] if workspace.root else [])],
+                default_backend=sandbox_default)
         except ValueError as exc:
             raise ConfigError(str(exc)) from None
         if sandbox.enabled and adapter.type in UNSANDBOXABLE_TYPES:
@@ -2031,6 +2150,8 @@ class AgentConfig:
                    desk=desk,
                    public_redactions=public_redactions, swarm=swarm, source_path=source_path,
                    _bus_poll_minutes_explicit=bool(bus_poll_explicit),
+                   _projects_section=projects_present,
+                   _workspace_section=workspace_present,
                    unknown_keys=unknown)
 
     # -- loading -----------------------------------------------------------------------
@@ -2145,10 +2266,18 @@ class AgentConfig:
         elif self.bus.transport == "gdrive" and not (self.bus.gdrive or {}).get("folder_id"):
             problems.append("bus.gdrive.folder_id is required when bus.transport is 'gdrive'")
 
-        if self.workspace.root:
-            w_root = Path(self.workspace.root).expanduser()
-            if w_root.exists() and not w_root.is_dir():
-                problems.append(f"workspace.root is not a directory: {self.workspace.root}")
+        if self._workspace_section or self.workspace.root:
+            problems.append(
+                f"workspace.root is retired: adapter.cwd is the only root; remove it and let "
+                f"projects live at <cwd>/<name> (see {_DESIGN_POINTER})")
+            if self.workspace.root:
+                w_root = Path(self.workspace.root).expanduser()
+                if w_root.exists() and not w_root.is_dir():
+                    problems.append(f"workspace.root is not a directory: {self.workspace.root}")
+        if self._projects_section:
+            problems.append(
+                f"`projects:` in config.yaml is retired: projects live in the state store now; "
+                f"remove the section and create them with /project new (see {_DESIGN_POINTER})")
 
         _REPO_RE = re.compile(r"^[\w.-]+/[\w.-]+$")
         seen_topics: Dict[Tuple[Optional[int], int], str] = {}
@@ -2226,7 +2355,16 @@ class AgentConfig:
                 # Its value reaches the agent's runtime as GH_TOKEN.
                 problems.append(f"github.token_env {self.github.token_env!r} names a bus key or "
                                 "bot token, not a GitHub token")
+        problems.extend(same_host_cwd_problems(self))
         return problems
+
+    def check_notes(self) -> List[str]:
+        """Warnings ``check`` prints beside a usable config (not refusals) (#819)."""
+        notes: List[str] = []
+        warning = cwd_checkout_warning(self)
+        if warning:
+            notes.append(warning)
+        return notes
 
     def is_admin(self, user_id: Optional[int]) -> bool:
         return user_id is not None and self.identity.admin_user_id is not None \

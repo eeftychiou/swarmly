@@ -503,7 +503,8 @@ class TestCheckPreflight(unittest.TestCase):
         from swarmly.telegram.cli import _check
 
         config = make_config(
-            adapter={"type": "codex", "command": "bin/codex exec {prompt}", "cwd": "/repo"}
+            adapter={"type": "codex", "command": "bin/codex exec {prompt}", "cwd": "/repo"},
+            sandbox={"backend": "off"},
         )
         output = io.StringIO()
         with patch("swarmly.telegram.cli.os.path.exists", return_value=True), \
@@ -518,7 +519,8 @@ class TestCheckPreflight(unittest.TestCase):
         output = io.StringIO()
         with patch("swarmly.telegram.cli.shutil.which", return_value=None), \
                 contextlib.redirect_stdout(output):
-            code = asyncio.run(_check(make_config(adapter={"type": "hermes"})))
+            code = asyncio.run(_check(make_config(adapter={"type": "hermes"},
+                                                 sandbox={"backend": "off"})))
 
         self.assertEqual(code, 1)
         self.assertIn("'hermes' not found on PATH", output.getvalue())
@@ -527,7 +529,8 @@ class TestCheckPreflight(unittest.TestCase):
     def test_check_reports_a_missing_program_path_with_path_wording(self):
         from swarmly.telegram.cli import _check
 
-        config = make_config(adapter={"type": "codex", "command": '"/nope/codex" exec {prompt}'})
+        config = make_config(adapter={"type": "codex", "command": '"/nope/codex" exec {prompt}'},
+                             sandbox={"backend": "off"})
         output = io.StringIO()
         with patch("swarmly.telegram.cli.os.path.exists", return_value=False), \
                 contextlib.redirect_stdout(output):

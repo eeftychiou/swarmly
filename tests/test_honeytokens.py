@@ -46,7 +46,8 @@ class _Tmp(unittest.TestCase):
     def config(self, on=True):
         cfg = make_config(adapter={"type": "echo", "cwd": str(self.workdir)},
                           security={"honeytokens": on,
-                                    "honeytokens_file": str(self.store_path)})
+                                    "honeytokens_file": str(self.store_path)},
+                          sandbox={"backend": "off"})
         cfg.source_path = self.agent_dir / "config.yaml"
         return cfg
 
@@ -102,7 +103,8 @@ class TestPlanting(_Tmp):
         other_work.mkdir(parents=True)
         other = make_config(adapter={"type": "echo", "cwd": str(other_work)},
                             security={"honeytokens": True,
-                                      "honeytokens_file": str(self.store_path)})
+                                      "honeytokens_file": str(self.store_path)},
+                            sandbox={"backend": "off"})
         other.source_path = other_dir / "config.yaml"
         first = ht.plant(other)
         theirs = {t.id: t for t in first.tokens if t.where in (ht.ENV, ht.BESIDE)}
@@ -229,7 +231,8 @@ class TestOrphans(_Tmp):
         work.mkdir(parents=True)
         cfg = make_config(adapter={"type": "echo", "cwd": str(work)},
                           security={"honeytokens": True,
-                                    "honeytokens_file": str(self.store_path)})
+                                    "honeytokens_file": str(self.store_path)},
+                          sandbox={"backend": "off"})
         cfg.source_path = folder / "config.yaml"
         return cfg, folder
 
@@ -604,10 +607,10 @@ class TestChannelTrip(_Tmp):
         self.assertIn("refused a message", posted)
         self.assertNotIn(store.tokens[3].value, posted)
 
-    def test_off_by_default(self):
+    def test_off_when_the_config_says_so(self):
         store = self.planted()
         adapter = _ReadsADecoy("Hermes", store.tokens[0].value)
-        channel = make_channel(make_config(), adapter=adapter)
+        channel = make_channel(make_config(security={"honeytokens": False}), adapter=adapter)
         self.ask(channel)
         self.assertFalse(channel._frozen)
         self.assertIsNone(channel.honeytokens)
@@ -619,7 +622,8 @@ class TestConfig(unittest.TestCase):
         cfg = make_config(security={"honeytokens": True, "honeytokens_file": "~/x.json"})
         self.assertTrue(cfg.security.honeytokens)
         self.assertEqual(cfg.security.honeytokens_file, "~/x.json")
-        self.assertFalse(make_config().security.honeytokens)
+        self.assertTrue(make_config().security.honeytokens)
+        self.assertFalse(make_config(security={"honeytokens": False}).security.honeytokens)
 
     def test_an_unknown_security_key_is_reported(self):
         cfg = make_config(security={"honeytoken": True})

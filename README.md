@@ -180,15 +180,15 @@ adapter:
   type: dsh
   cwd: /home/user/your-project
 
-# Optional: per-bot workspace root for swarm-managed projects (<root>/<key>-<alias>, or override cwd below)
-# workspace:
-#   root: /home/user/swarm
-# projects:
-#   webapp:
-#     repo: example-org/webapp
-#     cwd: /home/user/webapp
-#     topics: [12, 15]
-#     worktrees: true
+# The Docker sandbox and honeytokens are on by default for CLI adapters; turn them off with:
+# sandbox:
+#   backend: off
+# security:
+#   honeytokens: false
+# `adapter.cwd` is the bot's only working root: a plain folder (not a git checkout), one per
+# bot on a host. Projects live at <cwd>/<name> and are created with /project new; the retired
+# workspace root and projects-in-config settings are refused by check
+# (see docs/design/projects-and-topics.md).
 # github:
 #   login: deepseek-bot
 #   poll_minutes: 5
@@ -299,11 +299,10 @@ What does hold today:
 - **No shell.** Agent CLIs are started from argument lists, never through a shell. On Windows an
   npm `.cmd` shim is replaced by the script it wraps and any other `.cmd`/`.bat` is refused, so
   prompt text never reaches `cmd.exe`. Timeouts kill the whole process tree.
-- **Optional containment.** With `sandbox.backend: docker` each turn's CLI runs in a container
-  that holds only the agent's working folders and its own login, and the transport runs git
-  in the agent's checkout inside that container too ([docs/SANDBOX.md](https://github.com/eeftychiou/swarmly/blob/main/docs/SANDBOX.md)). With
-  `security.honeytokens: true` decoy secrets are planted, and a bot whose turn touches one is
-  stopped ([docs/HONEYTOKENS.md](https://github.com/eeftychiou/swarmly/blob/main/docs/HONEYTOKENS.md)). Both are off by default and config-only.
+- **Sandbox and honeytokens on by default.** Each turn's CLI runs in a Docker container that
+  holds only the agent's working folders and its own login, and the transport runs git in the
+  agent's checkout inside that container too ([docs/SANDBOX.md](https://github.com/eeftychiou/swarmly/blob/main/docs/SANDBOX.md)). Decoy secrets are planted, and a bot whose turn touches
+  one is stopped ([docs/HONEYTOKENS.md](https://github.com/eeftychiou/swarmly/blob/main/docs/HONEYTOKENS.md)). Adapters that cannot run in the container (`codex_thread`, `antigravity_thread`) default to unsandboxed. Set `sandbox.backend: off` or `security.honeytokens: false` to opt out; both are config-only.
 - **The gateway checks what it archives.** Message ids and header fields are validated, so a
   client cannot write outside the inbox; idle connections are closed and their number capped.
 

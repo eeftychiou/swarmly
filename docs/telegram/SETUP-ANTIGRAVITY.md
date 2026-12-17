@@ -97,13 +97,9 @@ adapter:
   # Optional: tether runs to an active development conversation by ID or Title:
   # conversation: "Your Project"
 
-# Optional: route Telegram forum topics to separate project checkouts (see docs/PROJECTS.md)
-# projects:
-#   webapp:
-#     repo: example-org/webapp
-#     cwd: /home/user/webapp
-#     topics: [12, 15]
-#     worktrees: true
+# `adapter.cwd` is this bot's plain working root (not a git checkout), one per bot on a
+# host; projects live under <cwd>/<name> and are created with /project new. The old
+# `workspace.root` and `projects:` config settings are retired (`check` refuses them).
 # github:
 #   login: antigravity-bot
 #   poll_minutes: 5

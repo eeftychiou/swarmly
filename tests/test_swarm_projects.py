@@ -159,7 +159,9 @@ class TestProjectStoreKeyAndConfig(unittest.TestCase):
             )
             self.assertEqual(with_root.workspace.root, tmp)
             self.assertEqual(with_root.unknown_keys, [])
-            self.assertEqual(with_root.validate(), [])
+            retired = "\n".join(with_root.validate())
+            self.assertIn("workspace.root is retired", retired)
+            self.assertIn("`projects:`", retired)
             # Compare resolved paths: on Windows the temp dir can come back in its 8.3 short
             # form (RUNNER~1) while the sandbox root is the resolved long form.
             self.assertIn(str(Path(tmp).resolve()),
@@ -834,10 +836,11 @@ class TestProjectCwdFromAdapterCwd(unittest.TestCase):
             # Admin, 17 Dec: every project lives at CWD/<name>, whatever the cwd is.
             other = project_cwd_for(cfg, "showcase", "eeftychiou/swarmly-showcase")
             self.assertEqual(Path(other), home / "showcase")
-            self.assertEqual(
+            self.assertTrue(any(
+                "`projects:`" in p and "retired" in p for p in
                 make_config(adapter={"type": "echo", "cwd": str(home)},
                             projects={"showcase": {"repo": "eeftychiou/swarmly-showcase",
-                                                   "topics": [12]}}).validate(), [])
+                                                   "topics": [12]}}).validate()))
 
     def test_ssh_origin_and_no_adapter_cwd(self):
         from swarmly.telegram.config import checkout_repo, project_cwd_for

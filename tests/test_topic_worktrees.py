@@ -196,7 +196,7 @@ class TestTwoChatsAreTwoFolders(unittest.TestCase):
         with TemporaryDirectory() as tmp, TemporaryDirectory() as cfg_dir:
             repo = git_repo(tmp)
             config = make_config(adapter={"type": "claude_thread", "cwd": repo},
-                                 limits=PARALLEL)
+                                 limits=PARALLEL, sandbox={"backend": "off"})
             config_file = Path(cfg_dir) / "config.yaml"
             config_file.write_text("agent:\n  name: TestBot\n  alias: hermes\n",
                                    encoding="utf-8")
