@@ -181,6 +181,53 @@ class BeatResyncTests(_PinnedPair):
         self.assertIn("diverged: rebuilt from the pin at p", asyncio.run(self.mine.beat()))
 
 
+class ResyncTrustsPinTests(_PinnedPair):
+    """#834: a resync from the pin must discard an entry the pin does not have.
+
+    The holder can miss a reader's line just as a reader can miss the holder's: when that
+    entry is at or below the snapshot's position and the snapshot has no copy, `rebase`'s
+    normal "keep what I know" merge kept the reader's extra key for ever. Every later
+    snapshot lacked it too, so every beat logged the same divergence and rebuilt without
+    healing. Resync is the divergence repair: the pin is authoritative up to its position.
+    """
+
+    def test_a_resync_drops_a_key_the_holder_never_folded(self):
+        holder, mine = self.holder.store, self.mine.store
+        key = K.agent("DeepSeek", "profile")
+        mine.io.hold_for = {"Claudebot"}       # the holder never receives this line
+        asyncio.run(mine.write(key, {"runtime": "dsh"}))
+        self.assertIsNone(holder.read(key))
+        asyncio.run(holder.write("topic/7", {"title": "after the missed line"}))
+        self.clock.t += 60
+        asyncio.run(holder.publish_snapshot(force=True))
+        self.assertGreaterEqual(holder.snapshot_pos, mine.log.last_pos)
+        self.assertNotEqual(mine.state_hash(), holder.state_hash())
+
+        self.assertTrue(asyncio.run(mine.resync()))
+        self.assertIsNone(mine.read(key), "the pin dropped the entry it never had")
+        self.assertEqual(mine.state_hash(), holder.state_hash())
+
+    def test_a_resync_restores_the_pins_older_copy_when_the_holder_missed_an_update(self):
+        """The mirror case: the pin has an older copy of a key the holder missed."""
+        holder, mine = self.holder.store, self.mine.store
+        key = K.agent("DeepSeek", "profile")
+        asyncio.run(mine.write(key, {"runtime": "old"}))
+        asyncio.run(holder.refresh())
+        mine.io.hold_for = {"Claudebot"}       # the holder misses the new value
+        asyncio.run(mine.write(key, {"runtime": "new"}))
+        asyncio.run(holder.write("topic/7", {"title": "after"}))
+        self.clock.t += 60
+        asyncio.run(holder.publish_snapshot(force=True))
+        self.assertGreaterEqual(holder.snapshot_pos, mine.log.last_pos)
+        self.assertEqual(mine.read(key), {"runtime": "new"})
+        self.assertEqual(holder.read(key), {"runtime": "old"})
+        self.assertNotEqual(mine.state_hash(), holder.state_hash())
+
+        self.assertTrue(asyncio.run(mine.resync()))
+        self.assertEqual(mine.read(key), {"runtime": "old"})
+        self.assertEqual(mine.state_hash(), holder.state_hash())
+
+
 class PinnedMetadataKeptTests(_PinnedPair):
     """#477 QA: a pin that cannot be adopted must not cost the bot the snapshot it holds.
 
