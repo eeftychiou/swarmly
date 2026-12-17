@@ -228,7 +228,7 @@ class DeskActions:
     async def _project_write(self, key: str, build: Any) -> Tuple[str, bool, str]:
         """CAS one project record like the command does, through the desk's admin door."""
         link = self.state.link
-        for _ in range(3):
+        for _ in range(8):
             await link.store.refresh()
             current = link.store.read(K.project(key))
             ok, payload, message = build(current)
@@ -260,7 +260,7 @@ class DeskActions:
                            current: Optional[Dict[str, Any]]) -> str:
         """The command's duplicate rule: one record per key, one per repo (#606)."""
         if current is not None:
-            return f"Project '{key}' already exists; pass a different key."
+            return f"Project '{key}' already exists; pass a different name."
         for other_key, record in read_store_projects(self.state.link.store).items():
             if other_key != key and str(record.get("repo") or "").strip().lower() \
                     == repo.lower():
@@ -318,15 +318,14 @@ class DeskActions:
                     False, key)
         if not roles:
             return "Usage: assign <bot> <role>[,<role>...]", False, key
-        reason = role_rules.check_roles(roles)
-        if reason:
-            return f"Cannot assign {bot} to '{key}': {reason}.", False, key
-
         def build(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
             if current is None:
                 return False, None, f"Unknown project '{key}'."
             members = project_members(current)
             alias = next((name for name in members if name.lower() == bot.lower()), bot)
+            reason = role_rules.check_roles(roles)
+            if reason:
+                return False, None, f"Cannot assign {alias} to '{key}': {reason}."
             ordered = dict(members)
             ordered[alias] = {"roles": list(roles)}
             refusal = self._coordinator_reason(ordered, key, alias, "assign")
@@ -335,7 +334,8 @@ class DeskActions:
             payload = self._stamped({**current, "members": ordered})
             return True, payload, f"Assigned {alias} to '{key}' as {', '.join(roles)}."
 
-        return await self._project_write(key, build)
+        async with self._project_lock:
+            return await self._project_write(key, build)
 
     async def _project_unassign(self, key: str, value: str) -> Tuple[str, bool, str]:
         tokens = value.split()
@@ -355,10 +355,26 @@ class DeskActions:
             refusal = self._coordinator_reason(ordered, key, alias, "unassign")
             if refusal:
                 return False, None, refusal
-            payload = self._stamped({**current, "members": ordered})
+            # #824: remove the bot from every per-topic roster too, in the same write.
+            mapping = dict(current.get("topic_members") or {}) \
+                if isinstance(current.get("topic_members"), dict) else {}
+            if mapping:
+                cleaned = {}
+                for topic_key, roster in mapping.items():
+                    if not isinstance(roster, dict):
+                        cleaned[topic_key] = roster
+                        continue
+                    cleaned[topic_key] = {
+                        name: spec for name, spec in roster.items()
+                        if name.lower() != alias.lower()}
+                payload = {**current, "members": ordered, "topic_members": cleaned}
+            else:
+                payload = {**current, "members": ordered}
+            payload = self._stamped(payload)
             return True, payload, f"Unassigned {alias} from '{key}'."
 
-        return await self._project_write(key, build)
+        async with self._project_lock:
+            return await self._project_write(key, build)
 
     async def _project_order(self, key: str, value: str) -> Tuple[str, bool, str]:
         names = value.split()
@@ -390,7 +406,8 @@ class DeskActions:
             payload = self._stamped({**current, "members": ordered})
             return True, payload, f"Order for '{key}': " + " \u2192 ".join(ordered) + "."
 
-        return await self._project_write(key, build)
+        async with self._project_lock:
+            return await self._project_write(key, build)
 
     async def _project_state(self, key: str, action: str) -> Tuple[str, bool, str]:
         """#607's states (§5.1): ``state`` is the record's word, ``enabled`` rides beside it."""

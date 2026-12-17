@@ -805,12 +805,14 @@ class TestProjectsEndToEnd(unittest.IsolatedAsyncioTestCase):
                         "repo": "example-org/webapp",
                         "cwd": str(webapp_dir),
                         "topics": [12],
+                        "members": {"Hermes": {"roles": ["coordinator"]}},
                         "worktrees": True,
                     },
                     "shop": {
                         "repo": "example-org/shop",
                         "cwd": str(shop_dir),
                         "topics": [21],
+                        "members": {"Hermes": {"roles": ["coordinator"]}},
                         "worktrees": False,
                     },
                 },
@@ -841,6 +843,7 @@ class TestProjectsEndToEnd(unittest.IsolatedAsyncioTestCase):
             # 2. Set up AgentChannel
             sender = FakeSender()
             channel = AgentChannel(cfg, sender=sender)
+            channel.project_auto_pause_reason = lambda key, **_kw: ""
 
             # 3. Simulate first message in topic 12 (webapp, worktrees=True)
             ev1 = event("@HermesBot implement webapp feature", thread_id=12, message_id=101)

@@ -935,10 +935,12 @@ that names this bot only inside a list of three or more bots is not taken as add
 runs in either place at all: an agent's own brief goes to the last work topic it used, a
 person's work request gets the transport's own reply with buttons (one per active project
 and one for an orphan topic), and only the admin's tap opens the topic; anything else is
-dropped. `@coordinator status` is the one read-only model turn allowed there: it opens
-nothing, and the swarm coordinator may ask a project coordinator a question with
-`POST_TO_TOPIC`. It supersedes `work_in_topics` (nothing is *moved* out of General, because
-nothing there runs), leaves commands answered, and leaves work topics untouched. A peer bot whose
+dropped. `@coordinator status` is the one model turn allowed there: its "read-only" part
+is a prompt instruction (it is a normal turn with the adapter's tools, and the transport
+does not sandbox it), though the transport keeps it from opening topics and lets the swarm
+coordinator ask a project coordinator a question with `POST_TO_TOPIC`. It supersedes
+`work_in_topics` (nothing is *moved* out of General, because nothing there runs), leaves
+commands answered, and leaves work topics untouched. A peer bot whose
 hand-off it drops is told so — one `⚠️ … took no turn` notice per window, naming the handle
 and the reason (#327) — because a hand-off that vanishes reads as a taken job. That notice says what will actually
 help — send it in a work topic, since addressing one handle alone cannot reach a place that
@@ -1560,13 +1562,18 @@ on one port.
 **The Topics panel (#332).** Under the debts the page shows the topic registry: one card per
 **open** topic, most recently active first — its name, each of its links with the ref, status,
 phase and assignees, and each of its bindings with the agent, its role, the turns since its
-session was last rotated and its drift score. A work item whose phase has not moved for
+session was last rotated and its drift score. A project topic's bindings and roles come from
+its own agent roster (copied from `project/<key>` when the topic was created or bound, and
+changed only for that topic by `/topic assign`, `/topic unassign` and `/role` inside it); a
+role that differs from the project's member roles is marked **differs from project** (#824).
+A work item whose phase has not moved for
 `limits.stall_minutes` (thirty by default, the stall ladder's own threshold) is flagged
 **stalled**, and a binding at its `max_turns`/`max_age_hours` limit or over the drift reset
-line carries a **rotation due** badge. The records are the store's `topic/<id>` and
-`agent/<alias>/profile` — the same ones `/topics` reads — so a refresh still costs no model
-turn and no gitbus read. Only public refs are published: a `local` link's ref is a filesystem
-path and a `topic` link's is `T-<thread>-<n>` — a thread id — so for those just the title goes
+line carries a **rotation due** badge. The records are the store's `topic/<id>`,
+`project/<key>` and `agent/<alias>/profile` — the same ones `/topics` and the project
+commands read — so a refresh still costs no model turn and no gitbus read. Only public
+refs are published: a `local` link's ref is a filesystem path and a `topic` link's is
+`T-<thread>-<n>` — a thread id — so for those just the title goes
 on the page, and only the drift score this bot can see (its own ledger) is shown, a peer's
 being an unknown `?`. On a bot whose store is not ready the panel says **registry not ready**
 — never an empty list, which would claim there are no topics.

@@ -179,6 +179,9 @@ class TestCloneFailureFallback(unittest.TestCase):
                 return 0, ""
 
             channel._sandbox_git = lambda: git
+            # One online member would auto-pause a real project (#6.2); this test is about
+            # the clone retry.
+            channel.project_auto_pause_reason = lambda key, **_kw: ""
 
             async def go():
                 await channel.state_link.store.start()
@@ -195,6 +198,11 @@ class TestCloneFailureFallback(unittest.TestCase):
                 self.assertEqual(record.get("folder"), "app")
                 self.assertFalse(folder.exists())
                 self.assertEqual(len(calls), 1)
+                await channel.handle_event(event(
+                    "/project assign app Hermes coordinator",
+                    author_id=ADMIN_ID, username="admin", is_bot=False,
+                    thread_id=50, message_id=20,
+                ))
                 await channel.handle_event(event(
                     "/project bind app",
                     author_id=ADMIN_ID, username="admin", is_bot=False,

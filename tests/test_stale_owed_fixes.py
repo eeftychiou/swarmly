@@ -102,7 +102,8 @@ class TestBoundedAdoption(unittest.TestCase):
                owed: dict | None = None, item: str = "#10", topic: str = "",
                opened_by: str = ""):
         proj = projects if projects is not None else {
-            "showcase": {"repo": SHOWCASE, "cwd": ".", "topics": [5122]},
+            "showcase": {"repo": SHOWCASE, "cwd": ".", "topics": [5122],
+                         "members": {"Hermes": {"roles": ["coordinator"]}}},
         }
         channel, store = make_owed_channel(
             projects=proj, github={"login": "efty-swarm-bot"}, owed=owed, states=states,
@@ -360,7 +361,8 @@ class TestBatchedEscalationsOneWakePerItemDisabledProjects(unittest.TestCase):
 
     def test_escalations_are_batched_notices_not_turns(self):
         channel, store = make_owed_channel(
-            projects={"showcase": {"repo": SHOWCASE, "cwd": ".", "topics": [5122]}},
+            projects={"showcase": {"repo": SHOWCASE, "cwd": ".", "topics": [5122],
+                                   "members": {"Hermes": {"roles": ["coordinator"]}}}},
         )
         self.addCleanup(channel._test_temps[0].cleanup)
         self.addCleanup(channel._test_temps[1].cleanup)
@@ -397,7 +399,8 @@ class TestBatchedEscalationsOneWakePerItemDisabledProjects(unittest.TestCase):
     def test_paused_archived_and_removed_rows_close_with_their_reason(self):
         channel, store = make_owed_channel(
             projects={
-                "swarmly": {"repo": REPO, "cwd": ".", "topics": [5122]},
+                "swarmly": {"repo": REPO, "cwd": ".", "topics": [5122],
+                            "members": {"Hermes": {"roles": ["coordinator"]}}},
                 "showcase": {"repo": SHOWCASE, "cwd": ".", "topics": [], "enabled": False},
                 "oldarch": {"repo": "org/oldarch", "cwd": ".", "topics": [],
                             "state": "archived"},

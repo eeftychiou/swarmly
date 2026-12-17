@@ -82,7 +82,8 @@ class TestOrphanScratchTurn(unittest.TestCase):
             project.mkdir()
             bound = orphan_channel(
                 root, projects={"app": {"repo": "org/app", "cwd": str(project),
-                                        "topics": [12], "worktrees": False}})
+                                        "topics": [12], "worktrees": False,
+                                        "members": {"Hermes": {"roles": ["coordinator"]}}}})
             bound._with_dev_env = spy
             run(bound.handle_event(admin_event("@HermesBot hello", thread_id=12,
                                                message_id=2)))

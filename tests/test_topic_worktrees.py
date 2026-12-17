@@ -340,7 +340,8 @@ class TestThePassthroughUsesTheTopicsFolder(unittest.TestCase):
             made = self.passthrough(
                 not_git,
                 projects={"app": {"repo": "org/app", "cwd": not_git, "topics": [12],
-                                  "worktrees": True}},
+                                  "worktrees": True,
+                                  "members": {"Hermes": {"roles": ["coordinator"]}}}},
                 max_parallel_turns=2, allow_shared_cwd=True)
 
             async def scenario():

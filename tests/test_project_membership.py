@@ -2,8 +2,8 @@
 
 A bot outside a project's `members` takes no turn in its topics, whoever wrote the message —
 a peer bot, the project's coordinator, an `ASSIGN:` line or a reply. The admin naming it gets
-one transport line (no model) at most once per topic per hour; a members-less project keeps
-the legacy reading, where every bot bound to its topics works in it.
+one transport line (no model) at most once per topic per hour; an empty member list means
+nobody (#824/P3), not every bot.
 """
 
 from __future__ import annotations
@@ -219,10 +219,12 @@ class NonMemberChannelTests(unittest.TestCase):
         run(channel.handle_event(admin("@HermesBot build it")))
         self.assertEqual(len(adapter.prompts), 1)
 
-    def test_a_members_less_project_keeps_legacy_routing(self):
-        channel, adapter = channel_for(members=None)
+    def test_an_empty_member_list_means_nobody(self):
+        channel, adapter = channel_for(members={})
+        channel._clock = lambda: 1000.0
         run(channel.handle_event(admin("@HermesBot build it")))
-        self.assertEqual(len(adapter.prompts), 1)
+        self.assertEqual(adapter.prompts, [])
+        self.assertIn("has no agents", channel._test_sender.last)
 
 
 if __name__ == "__main__":      # pragma: no cover

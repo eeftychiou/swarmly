@@ -96,10 +96,11 @@ class ProjectRoleBriefTests(unittest.TestCase):
         turn(channel, thread_id=None)
         self.assertTrue(adapter.briefs[0].startswith("coordinator: "), adapter.briefs[0])
 
-    def test_a_project_with_no_members_keeps_the_agent_role(self):
+    def test_a_project_with_no_members_turns_nobody(self):
         channel, adapter = channel_with(None, role="coordinator")
         turn(channel)
-        self.assertTrue(adapter.briefs[0].startswith("coordinator: "), adapter.briefs[0])
+        self.assertEqual(adapter.briefs, [])
+        self.assertIn("has no agents", channel._test_sender.last)
 
 
 if __name__ == "__main__":      # pragma: no cover
