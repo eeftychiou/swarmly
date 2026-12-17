@@ -186,6 +186,7 @@ function topicCard(topic) {
     bindings.forEach((binding) => {
       const line = el("div", "binding");
       line.append(el("span", "", binding.agent + (binding.role ? " " + binding.role : "")));
+      if (binding.role_differs) line.append(el("span", "badge due", "differs from project"));
       line.append(el("span", "", "turns " + num(binding.turns)));
       if (binding.drift !== null && binding.drift !== undefined)
         line.append(el("span", "", "drift " + binding.drift));

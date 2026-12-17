@@ -4,8 +4,8 @@ The routing half (#640) keeps a non-member out of a project's topics. Three path
 turn without going through routing -- an owed row's wake, a WAIT line's row, and a GitHub
 poll notification -- and this file pins that they are dropped for a non-member too: no
 adapter call, the bot's own row closes as "not a member", and the admin gets the same
-one-line notice at most once per topic per hour. A member, and a project with no members,
-are unchanged.
+one-line notice at most once per topic per hour. A member works; an empty member list means
+nobody (#824/P3), so a project with no members wakes nothing.
 """
 
 from __future__ import annotations
@@ -152,13 +152,14 @@ class OwedRowMembershipTests(unittest.TestCase):
         self.assertEqual(channel._test_notices, [])
         self.assertTrue(channel._test_table[1].load()[0].is_open)
 
-    def test_a_members_less_project_keeps_the_legacy_path(self):
+    def test_an_empty_member_list_wakes_nobody(self):
         channel = self.channel(members=None)
         token = channel.topics.context(GROUP, TOPIC)
         channel._test_table[1].save_all([row(token)])
         channel.owed_wake_tick(now=1000.0)
-        self.assertEqual(len(channel._test_turns), 1)
-        self.assertEqual(channel._test_notices, [])
+        self.assertEqual(channel._test_turns, [])
+        self.assertEqual(len(channel._test_notices), 1)
+        self.assertIn("not assigned to project app", channel._test_notices[0][0])
 
     def _adopting(self, members):
         """A coordinator taking over a former coordinator's hand-off row."""

@@ -566,6 +566,9 @@ class TestDisabledProjectEffects(unittest.TestCase):
                 workspace={"root": ws},
             )
             ch.topics.remember(GROUP, 77, "Showcase")
+            # This test is about /project disable, not role coverage (#6.2): one online
+            # member would auto-pause a real project before the turn.
+            ch.project_auto_pause_reason = lambda key, **_kw: ""
 
             async def go():
                 await ch.state_link.store.start()
@@ -573,6 +576,11 @@ class TestDisabledProjectEffects(unittest.TestCase):
                     "/project new showcase org/showcase",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
                     thread_id=77, message_id=1,
+                ))
+                await ch.handle_event(event(
+                    "/project assign showcase Hermes coordinator",
+                    author_id=ADMIN_ID, username="admin", is_bot=False,
+                    thread_id=77, message_id=20,
                 ))
                 await ch.handle_event(event(
                     "/project bind showcase",

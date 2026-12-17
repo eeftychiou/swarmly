@@ -327,6 +327,77 @@ def format_store_topics(
     return out
 
 
+def normalize_topic_pair(
+    chat_id: Optional[int], thread_id: int, home_chat_id: Optional[int] = None,
+) -> Tuple[Optional[int], int]:
+    """The canonical key for a per-topic roster: home-group chat is ``None``."""
+    cid = None
+    if chat_id is not None and not (
+            home_chat_id is not None and int(chat_id) == int(home_chat_id)):
+        cid = int(chat_id)
+    return cid, int(thread_id)
+
+
+def parse_topic_members(
+    raw: Any, home_chat_id: Optional[int] = None,
+) -> Dict[Tuple[Optional[int], int], Dict[str, Dict[str, List[str]]]]:
+    """Parse ``topic_members`` from a ``project/<key>`` record.
+
+    Keys use the same shape as ``topics`` (``50`` or ``<chat>/<thread>``). A key present
+    with an empty mapping is a topic with **no agents**, distinct from a missing key (a
+    topic that has not had its roster copied yet, which falls back to the project's members).
+    """
+    if not isinstance(raw, Mapping):
+        return {}
+    out: Dict[Tuple[Optional[int], int], Dict[str, Dict[str, List[str]]]] = {}
+    for key, value in raw.items():
+        pairs = parse_store_topics([key])
+        if not pairs or not isinstance(value, Mapping):
+            continue
+        pair = normalize_topic_pair(pairs[0][0], pairs[0][1], home_chat_id)
+        out[pair] = project_members({"members": value})
+    return out
+
+
+def format_topic_members(
+    mapping: Any, home_chat_id: Optional[int] = None,
+) -> Dict[str, Dict[str, Dict[str, List[str]]]]:
+    """Serialize per-topic rosters for a store ``project/<key>`` record."""
+    out: Dict[str, Dict[str, Dict[str, List[str]]]] = {}
+    if not isinstance(mapping, Mapping):
+        return out
+    for pair, members in mapping.items():
+        try:
+            cid, tid = pair
+            pair = normalize_topic_pair(cid, int(tid), home_chat_id)
+        except (TypeError, ValueError):
+            continue
+        if pair[1] <= 0:
+            continue
+        key = str(pair[1]) if pair[0] is None else f"{pair[0]}/{pair[1]}"
+        out[key] = project_members({"members": members})
+    return out
+
+
+def topic_members_for(
+    project: Any, chat_id: int, thread_id: Optional[int],
+    home_chat_id: Optional[int] = None,
+) -> Optional[Dict[str, Dict[str, List[str]]]]:
+    """A topic's own agent roster, or None when it was never copied (use project members).
+
+    An empty dict is a real answer: copied from a project with no agents, it means nobody.
+    """
+    if thread_id is None:
+        return None
+    mapping = getattr(project, "topic_members", None)
+    if not isinstance(mapping, Mapping) or not mapping:
+        return None
+    pair = normalize_topic_pair(chat_id, thread_id, home_chat_id)
+    if pair in mapping:
+        return project_members({"members": mapping[pair]})
+    return None
+
+
 def project_to_record(
     project: ProjectSettings,
     *,
@@ -349,6 +420,9 @@ def project_to_record(
         "members": project_members(None, getattr(project, "members", None)),
         "worktrees": bool(project.worktrees),
         "reply_chars": project.reply_chars,
+        **({"topic_members": format_topic_members(
+            getattr(project, "topic_members", None), home_chat_id)}
+           if getattr(project, "topic_members", None) else {}),
         "updated_by": str(updated_by or "").strip(),
         "updated_at": str(updated_at or "").strip(),
     }
@@ -478,6 +552,9 @@ def effective_project_views(
             "state": project_state(project),
             "enabled": bool(project.enabled),
             "members": dict(project.members),
+            "topic_members": format_topic_members(
+                getattr(project, "topic_members", None),
+                getattr(getattr(config, "identity", None), "home_channel_id", None)),
             "topics": [(cid, int(tid)) for cid, tid in project.topics],
         })
     out.sort(key=lambda row: (_PROJECT_STATE_ORDER.get(str(row["state"]), 9), row["key"]))
@@ -566,6 +643,9 @@ def merge_projects(
                 enabled=enabled,
                 state=project_state_,
                 members=project_members(rec, local.members if local else None),
+                topic_members=parse_topic_members(
+                    rec.get("topic_members"),
+                    getattr(getattr(config, "identity", None), "home_channel_id", None)),
                 _worktrees_explicit=wt_explicit,
             )
 
@@ -585,6 +665,9 @@ def merge_projects(
             enabled=state_ == "active",
             state=state_,
             members=project_members(None, local.members),
+            topic_members=parse_topic_members(
+                getattr(local, "topic_members", None),
+                getattr(getattr(config, "identity", None), "home_channel_id", None)),
             _worktrees_explicit=local._worktrees_explicit,
         )
     return merged

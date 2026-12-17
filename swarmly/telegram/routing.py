@@ -31,10 +31,10 @@ class Facts:
     me_handle: Optional[str] = None          # this bot's Telegram username, lower case
     #: Aliases this bot has quarantined (#559): their traffic is ignored before any rule.
     quarantined: FrozenSet[str] = frozenset()
-    #: The topic project's member aliases, normalised (design §6.4). ``None`` means
-    #: membership is not enforced here: the topic has no project, or its record carries no
-    #: members (a config-only project, or one older than 4.4), which keeps every bot bound
-    #: to its topics working in it.
+    #: The topic's agent aliases, normalised (design §6.4, #824/P3). ``None`` means the
+    #: place has no project at all (General, an orphan topic): every bot may act there. In a
+    #: project topic this is a frozenset -- even an empty one -- and an empty list means
+    #: nobody, not every bot.
     members: Optional[FrozenSet[str]] = None
     #: The project key the topic is bound to, for the non-member notice ("" when none).
     project: str = ""

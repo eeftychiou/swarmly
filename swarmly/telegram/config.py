@@ -1354,6 +1354,12 @@ class ProjectSettings:
     #: ``devenv.setup`` for this project's folders only (auto, off or a shell command);
     #: None keeps the global one. Config-only, like ``devenv``.
     setup: Optional[str] = None
+    #: Per-topic agent rosters copied from the project when a topic is created or bound
+    #: (#824): ``(chat_id|None, thread_id) -> members`` (alias -> {"roles": [...]}). The
+    #: project record owns them so ``/project unassign`` removes a bot from the project and
+    #: every one of its topics in one compare-and-set write.
+    topic_members: Dict[Tuple[Optional[int], int], Dict[str, Dict[str, List[str]]]] = \
+        field(default_factory=dict)
     _worktrees_explicit: Optional[bool] = field(default=None, repr=False, compare=False)
 
 

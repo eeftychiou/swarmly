@@ -359,9 +359,10 @@ MENU_COVERAGE: Tuple[Coverage, ...] = (
     # And the one that is deliberately *not* a control.
     Coverage("topic", actions=("topic.new",), why=(
         "/topic new opens a topic through the page's New topic button. /topic #N binds "
-        "items to the topic it is typed in, and the page never publishes a topic's thread "
-        "id -- the one identifier a record may not carry -- so that half stays a command "
-        "typed inside that topic.")),
+        "items and /topic assign|unassign changes agents and roles in the topic they are "
+        "typed in, and the page never publishes a topic's thread id -- the one identifier "
+        "a record may not carry -- so those stay commands typed inside that topic; the "
+        "Topics panel marks a role that differs from its project.")),
     Coverage("approve", why=(
         "the card's Approve button is the request (#674): it names the PR and binds the "
         "exact commit, and its second tap writes the same entry `/approve` does. The card "

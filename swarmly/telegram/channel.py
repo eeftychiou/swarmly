@@ -99,14 +99,17 @@ from swarmly.telegram.projects import (
     ensure_project_checkout,
     ensure_topic_worktree,
     format_store_topics,
+    format_topic_members,
     merge_projects,
+    normalize_topic_pair,
     orphan_scratch_dir,
     parse_store_topics,
+    parse_topic_members,
     project_assigns,
-    project_key_for,
     project_members,
     project_state,
     project_to_record,
+    topic_members_for,
     read_store_projects,
     repo_owner_name,
     repo_readable,
@@ -708,7 +711,7 @@ class ChannelEvent:
     reassembled: bool = False              # #29: the split parts of one reply, joined already
     from_model: bool = False               # a peer's post behind MODEL_MARK: a model's words
     real_ingress: bool = False             # set by event_from_aiogram: a Telegram update
-    general_status_turn: bool = False      # the read-only @coordinator status turn in General (#815)
+    general_status_turn: bool = False      # the @coordinator status turn in General (#815; read-only is prompted, not enforced)
 
 
 @dataclass(frozen=True)
@@ -933,6 +936,10 @@ class AgentChannel:
         # Project adds are rare and admin-only; this keeps two add tasks from both passing
         # the repo-duplicate check before either writes (QA on #616).
         self._project_add_lock = asyncio.Lock()
+        #: P4 (#824): one lock per project for /project and /topic member changes, so a
+        #: burst of assigns cannot race its own role checks; the CAS re-check inside the
+        #: record's write still guards against other processes.
+        self._project_member_locks: Dict[str, asyncio.Lock] = {}
         self._turn_locks: Dict[Tuple[int, Optional[int]], asyncio.Lock] = {}
         self._idle_event = asyncio.Event()
         self._idle_event.set()
@@ -2055,11 +2062,15 @@ class AgentChannel:
         if facts is None:
             return None
         project = self.router.project_for(event.chat_id, event.thread_id)
-        members = project_members(None, getattr(project, "members", None)) if project else {}
+        if project is not None:
+            members = self._topic_members(project, event.chat_id, event.thread_id)
+            member_set = frozenset(K.norm(name) for name in members)
+        else:
+            member_set = None              # General/orphan: no project membership gate
         facts = dataclasses.replace(
             facts, quarantined=frozenset(self._quarantine_view()),
             project=project.key if project is not None else "",
-            members=frozenset(K.norm(name) for name in members) or None)
+            members=member_set)
         author = (self.config.peer_alias_for(event.author_username, event.author_id)
                   if event.author_is_bot else None)
         named = self._peer_handles_named(text)
@@ -2112,18 +2123,32 @@ class AgentChannel:
     def _nonmember_project(self, event: ChannelEvent) -> str:
         return self._nonmember_topic(event.chat_id, event.thread_id)
 
+    def _topic_members(self, project: Any, chat_id: int,
+                       thread_id: Optional[int]) -> Dict[str, Dict[str, List[str]]]:
+        """The topic's agent roster (#824), copied at create/bind, else the project's members."""
+        home = self.config.identity.home_channel_id
+        own = topic_members_for(project, chat_id, thread_id, home)
+        if own is not None:
+            return own
+        return project_members(None, getattr(project, "members", None))
+
+    def _in_members(self, members: Dict[str, Dict[str, List[str]]]) -> bool:
+        """Whether this bot is in a member roster (empty means nobody, #824/P3)."""
+        mine = {str(self.config.identity.alias or "").strip().lstrip("@").lower(),
+                str(self.config.identity.name or "").strip().lstrip("@").lower()}
+        return any(str(name).strip().lstrip("@").lower() in mine for name in members)
+
     def _nonmember_topic(self, chat_id: int, thread_id: Optional[int]) -> str:
         """The project whose topic this bot is not a member of, or "" (§6.4).
 
-        A project whose record carries no members keeps the legacy reading -- every bot
-        bound to its topics works in it -- so only a non-empty ``members`` map gates.
+        P3 (#824): an empty member list means nobody, not every bot; the topic's own copy of
+        the roster decides once it exists, else the project's ``members``.
         """
         project = self.router.project_for(chat_id, thread_id)
         if project is None:
             return ""
-        if not project_members(None, getattr(project, "members", None)):
-            return ""
-        return "" if project_assigns(project, self.config.identity.alias) else project.key
+        members = self._topic_members(project, chat_id, thread_id)
+        return "" if self._in_members(members) else project.key
 
     def _row_nonmember_project(self, row: Any) -> str:
         """The project a row's discussion belongs to, when this bot is not a member (§6.4)."""
@@ -2150,10 +2175,31 @@ class AgentChannel:
         return True
 
     async def _nonmember_notice(self, event: ChannelEvent, key: str) -> None:
-        """§6.4: the admin naming a bot that isn't a project member gets one line, no turn.
+        """A project topic with no agents (P3) or the admin naming a non-member (§6.4).
 
-        Once per topic per hour. Anyone else gets nothing at all: a non-member ignores the
-        project's traffic silently, and a peer's transport drops "⚠️" notices."""
+        A project topic whose roster is empty gets one transport line per topic per hour and
+        no turn, whoever the person is; one bot (the coordinator / lease holder) speaks so
+        the group sees one line, and tests without a store let a single transport answer.
+        With agents but this bot outside the roster, only the admin naming it gets the
+        "not assigned" line, as before."""
+        project = self.router.project_for(event.chat_id, event.thread_id)
+        members = (self._topic_members(project, event.chat_id, event.thread_id)
+                   if project is not None else {})
+        if not members:
+            if event.author_is_bot:
+                return
+            store = getattr(getattr(self, "state_link", None), "store", None)
+            if store is not None and getattr(store, "ready", False) \
+                    and not (self.is_coordinator() or self._answers_for_swarm()):
+                return                    # one speaker in a live swarm: the coordinator
+            if not self._nonmember_tell(event.chat_id, event.thread_id):
+                return
+            await self.send(
+                f"⚠️ {key} has no agents. Add one with "
+                f"`/project assign {key} <bot> <role>`.",
+                reply_to_message_id=event.message_id, chat_id=event.chat_id,
+                thread_id=event.thread_id, notice=True)
+            return
         if not self._is_admin_event(event):
             return
         if not (event.replies_to_bot or self.mentions_me(event.text or "")
@@ -2270,6 +2316,8 @@ class AgentChannel:
         """Swarm membership (#152): note unknown bots' HELLOs, apply the admin's ``/admit``,
         ``/remove`` and ``/sync``, and take the swarm's welcomes and peer lists. True when the
         message is consumed. Joins, roles and drop-outs go to :mod:`membership` first."""
+        if await self._handle_topic_role(event):
+            return True
         if self._bot_account_post(event) and (envelope.intent or "").upper() != "JOIN" \
                 and await self.membership.retry_join(event):
             return True               # its JOIN is answered now; this post was its plea
@@ -12921,6 +12969,16 @@ class AgentChannel:
                                    chat_id=event.chat_id, thread_id=event.thread_id,
                                    allow_when_frozen=True)
 
+        # /topic assign|unassign: the admin changes this project topic's agents (#824).
+        topic_members_reply = await self._handle_topic_members(event)
+        if topic_members_reply == "":
+            return None
+        if topic_members_reply is not None:
+            self.stats.handled += 1
+            return await self.send(topic_members_reply, reply_to_message_id=event.message_id,
+                                   chat_id=event.chat_id, thread_id=event.thread_id,
+                                   allow_when_frozen=True)
+
         # /topic #N: the admin says which topic an item lives in; every bot applies it.
         pin_reply = self._handle_topic_pin(event)
         if pin_reply == "":
@@ -13347,9 +13405,11 @@ class AgentChannel:
         if not event.self_task and asks_for_topic(event.text or ""):
             text += f"\n\n{TOPIC_ASKED_NOTE}"
         if getattr(event, "general_status_turn", False):
-            text += ("\n\n[Read-only status request in General: answer with a brief status of "
-                     "the swarm and what needs the admin. Do not open topics; to ask a project "
-                     "coordinator a question, start your reply with POST_TO_TOPIC: <topic id>.]")
+            text += ("\n\n[Status request in General: answer with a brief status of the swarm "
+                     "and what needs the admin. Read-only is an instruction, not a sandbox: "
+                     "use only the tools this answer needs. Do not open topics or change "
+                     "settings; to ask a project coordinator a question, start your reply "
+                     "with POST_TO_TOPIC: <topic id>.]")
         incoming = IncomingMessage(
             # Keep every mention and paragraph, especially in multi-recipient messages.
             text=text, author_alias=author_alias, author_id=event.author_id,
@@ -15658,7 +15718,7 @@ class AgentChannel:
         suffix = f"\n\n({elapsed:.0f}s)" if elapsed >= 60 else ""
         reply_to_message_id = event.message_id if event.replies_to_bot else None
         shown = strip_report_marker(body) if report is not None else body
-        status_turn = bool(getattr(event, "general_status_turn", False))
+        status_turn = self._is_status_turn(event)
         barred = None if status_turn else self.token_barred(event.chat_id, event.thread_id)
         if barred is not None:
             # Not posted, so not remembered or mirrored either (the gate keeps turns out of
@@ -15848,7 +15908,7 @@ class AgentChannel:
             return "⛔ only the admin can move items between topics" \
                 if speaks and not event.author_is_bot else ""
         args = command_args(event.text or "")
-        if args and args[0].lower() == "new":
+        if args and args[0].lower() in ("new", "assign", "unassign"):
             return None
         refs = issue_refs(" ".join(args))
         if event.thread_id is None or not refs \
@@ -16000,6 +16060,284 @@ class AgentChannel:
         if not outcome.get("opened"):
             await self.send(reply, chat_id=self.config.identity.home_channel_id,
                             thread_id=None, notice=True)
+
+    def _topic_roles(self, roster: Dict[str, Any], alias: str) -> List[str]:
+        for name, spec in roster.items():
+            if name.lower() == alias.lower():
+                roles = (spec or {}).get("roles") if isinstance(spec, dict) else spec
+                if isinstance(roles, str):
+                    roles = [roles]
+                return [str(r) for r in (roles or []) if str(r).strip()]
+        return []
+
+    def _role_holders(self, roster: Dict[str, Any]) -> List[str]:
+        return [name for name, spec in roster.items()
+                if "coordinator" in [str(r).lower() for r in
+                                     self._topic_roles({name: spec}, name)]]
+
+    def _roster_copy(self, roster: Dict[str, Any]) -> Dict[str, Dict[str, List[str]]]:
+        return {name: {"roles": list(self._topic_roles({name: spec}, name))}
+                for name, spec in roster.items()}
+
+    async def _handle_topic_members(self, event: ChannelEvent) -> Optional[str]:
+        """``/topic assign <bot> <role>[,...]`` / ``/topic unassign <bot>`` (#824).
+
+        Admin only, inside a project topic. The topic's own roster lives in the project
+        record beside ``members`` (copied at create/bind), so one CAS write can update the
+        project and every topic roster; the role checks run inside that CAS under the
+        per-project lock.
+        """
+        parsed = parse_command(event.text or "")
+        if not parsed or parsed[0] != "topic":
+            return None
+        args = command_args(event.text or "", keep_handles=True)
+        if not args or args[0].lower() not in ("assign", "unassign"):
+            return None
+        action = args[0].lower()
+        target = parsed[1]
+        mine = bool(target) and target.lstrip("@").lower() == \
+            self.config.identity.name.lstrip("@").lower()
+        speaks = mine or (target is None and (self.is_coordinator() or self._answers_for_swarm()))
+        if target and not mine:
+            return ""                                  # addressed to another bot
+        if event.author_is_bot:
+            return ""
+        if not speaks:
+            return ""
+        if not self._is_admin_event(event):
+            return "⛔ only the admin can change a topic's agents"
+        if event.thread_id is None:
+            return "`/topic assign` and `/topic unassign` work inside a project topic."
+        # Paused/archived projects are still bound to their topics: resolve them here so
+        # an admin edit cannot look like an orphan (#824 review).
+        project = self.router.project_for(event.chat_id, event.thread_id,
+                                          include_disabled=True)
+        if project is None:
+            return ("This topic is not bound to a project; `/project bind <name>` makes it "
+                    "one first.")
+        store = self.state_link.store
+        if not self.state_link.enabled or store is None or not store.ready:
+            return "The state store is not running here (state.backend), so nothing changed."
+        if action == "assign" and len(args) < 3:
+            return "Usage: /topic assign <bot> <role>[,<role>...]"
+        if action == "unassign" and len(args) != 2:
+            return "Usage: /topic unassign <bot>"
+        bot = args[1].strip().lstrip("@")
+        if not bot:
+            return "Usage: /topic assign <bot> <role>[,<role>...]"
+        roles: List[str] = []
+        if action == "assign":
+            try:
+                roles = role_rules.normalize_roles(args[2:])
+            except role_rules.UnknownRole as exc:
+                return (f"Unknown role '{exc}'. Roles: "
+                        f"{', '.join(role_rules.ROLES)}.")
+            if not roles:
+                return "Usage: /topic assign <bot> <role>[,<role>...]"
+        pkey = project.key
+        home = self.config.identity.home_channel_id
+        pair = normalize_topic_pair(event.chat_id, event.thread_id, home)
+        from swarmly.state.records import now_iso
+
+        def build(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            base = current
+            if base is None:
+                local = self.config.projects.get(pkey)
+                if local is None:
+                    return False, None, f"Unknown project '{pkey}'."
+                base = project_to_record(
+                    local, updated_by=self.config.identity.alias,
+                    updated_at=now_iso(), home_chat_id=home)
+            else:
+                base = dict(base)
+            members = project_members(base)
+            mapping = parse_topic_members(base.get("topic_members"), home)
+            if pair in mapping:
+                roster = self._roster_copy(mapping[pair])
+            else:
+                roster = self._roster_copy(members)       # legacy topic: seed from project
+            canonical = self.config.peer_alias_for(bot) or bot
+            in_topic = next((name for name in roster
+                             if name.lower() in (canonical.lower(), bot.lower())), None)
+            in_project = next((name for name in members
+                               if name.lower() in (canonical.lower(), bot.lower())), None)
+            alias = in_topic or in_project or canonical
+            if action == "assign":
+                reason = role_rules.check_roles(roles)
+                if reason:
+                    return False, None, f"Cannot assign {alias} to this topic: {reason}."
+                updated_roster = dict(roster)
+                updated_roster[alias] = {"roles": list(roles)}
+                holders = self._role_holders(updated_roster)
+                if len(holders) > 1:
+                    return False, None, (f"Cannot assign coordinator to {alias}: "
+                                         f"{holders[0]} already holds it in this topic.")
+                if not holders:
+                    return False, None, (f"Cannot assign {alias} to this topic: the topic "
+                                         "would have no coordinator.")
+                updated_members = dict(members)
+                project_changed = False
+                if in_project is None:
+                    updated_members[alias] = {"roles": list(roles)}
+                    holders = self._role_holders(updated_members)
+                    if len(holders) > 1:
+                        return False, None, (f"Cannot assign coordinator to {alias}: "
+                                             f"{holders[0]} already holds it in '{pkey}'.")
+                    if not holders:
+                        return False, None, (f"Cannot assign {alias} to '{pkey}': the "
+                                             "project would have no coordinator.")
+                    project_changed = True
+                mapping[pair] = updated_roster
+                base["topic_members"] = format_topic_members(mapping, home)
+                if project_changed:
+                    base["members"] = updated_members
+                base["updated_by"] = self.config.identity.alias
+                base["updated_at"] = now_iso()
+                where = f"this topic and project '{pkey}'" if project_changed else "this topic"
+                return True, base, f"Assigned {alias} to {where} as {', '.join(roles)}."
+            if in_topic is None:
+                return False, None, (f"Cannot unassign {bot}: not an agent of this topic.")
+            trial = {name: spec for name, spec in roster.items() if name != in_topic}
+            removed = self._topic_roles(roster, in_topic)
+            if "coordinator" in [r.lower() for r in removed] \
+                    and not self._role_holders(trial):
+                return False, None, (f"Cannot unassign {in_topic}: it is the only "
+                                     "coordinator of this topic.")
+            roster = trial
+            mapping[pair] = roster
+            base["topic_members"] = format_topic_members(mapping, home)
+            base["updated_by"] = self.config.identity.alias
+            base["updated_at"] = now_iso()
+            return True, base, f"Unassigned {in_topic} from this topic."
+
+        async with self._project_member_lock(pkey):
+            _ok, reply = await self._project_cas_write(store, pkey, build)
+        return reply
+
+    async def _handle_topic_role(self, event: ChannelEvent) -> bool:
+        """``/role@bot <role>`` or ``/role @bot <role>`` inside a project topic (#824).
+
+        It changes only that topic's roster, not the swarm-wide membership; everywhere else
+        the existing global ``/role`` handling runs. Any role-changing ``/role`` in a bound
+        project topic -- paused/archived too -- is consumed here so it cannot fall through
+        to the global membership handler. True when consumed.
+        """
+        parsed = parse_command(event.text or "")
+        if not parsed or parsed[0] != "role" or event.author_is_bot:
+            return False
+        if event.thread_id is None:
+            return False
+        project = self.router.project_for(event.chat_id, event.thread_id,
+                                          include_disabled=True)
+        if project is None:
+            return False
+        _command, target = parsed
+        args = (event.text or "").split()[1:]
+        handles = [a.lstrip("@") for a in args if a.startswith("@")]
+        if not handles and target:
+            handles = [str(target).lstrip("@")]
+        roles = [a for a in args if not a.startswith("@")]
+        if not roles:
+            return False                     # plain /role: the diagnostic answer as before
+        me = self.config.identity.name.lstrip("@").lower()
+        mine = bool(handles) and handles[0].lower() == me
+        member = getattr(self.config.limits, "strangers", "ignore") != "ignore" or \
+            self.config.is_member(event.author_id, event.author_username, False)
+        speaker = mine if target else (
+            member and (self.is_coordinator() or self._answers_for_swarm()))
+
+        async def say(text: str) -> None:
+            await self.send(text, reply_to_message_id=event.message_id,
+                            chat_id=event.chat_id, thread_id=event.thread_id,
+                            allow_when_frozen=True, address_peers=False)
+
+        if len(handles) != 1 or len(roles) != 1:
+            if speaker:
+                await say("⚠️ A role change takes one bot and one role: "
+                          "/role @bot <role>, or /role@bot <role>")
+            return True
+        role = roles[0].lower()
+        if role not in role_rules.ROLES:
+            if speaker:
+                await say(f"⚠️ There is no role {role}; the roles are "
+                          f"{', '.join(role_rules.ROLES)}")
+            return True
+        if not self.config.is_admin(event.author_id):
+            if speaker:
+                await say("⛔ only the admin can use /role")
+            return True
+        handle = handles[0]
+        alias = self.config.identity.alias if mine else self.config.peer_alias_for(handle)
+        if not alias:
+            if speaker:
+                await say(f"⚠️ {handle} is not in my peer list, so I kept no role for it")
+            return True
+        # Every bot consumes a role-changing project-topic /role so the global membership
+        # command does not run. All bots write the project record (owner anyone) so the
+        # change lands even when the named bot is this one or a peer; only the speaker
+        # confirms it, as the global /role does.
+        store = self.state_link.store
+        if not self.state_link.enabled or store is None or not store.ready:
+            if speaker:
+                await say("⚠️ The state store is not running here (state.backend), so "
+                          "nothing changed.")
+            return True
+        pkey = project.key
+        home = self.config.identity.home_channel_id
+        pair = normalize_topic_pair(event.chat_id, event.thread_id, home)
+        from swarmly.state.records import now_iso
+
+        def build(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            base = current or project_to_record(
+                project, updated_by=self.config.identity.alias,
+                updated_at=now_iso(), home_chat_id=home)
+            base = dict(base)
+            mapping = parse_topic_members(base.get("topic_members"), home)
+            roster = (self._roster_copy(mapping[pair]) if pair in mapping
+                      else self._roster_copy(project_members(base)))
+            existing = next((name for name in roster
+                             if name.lower() == alias.lower()), None)
+            if existing is None:
+                return False, None, f"Cannot change {alias}: not an agent of this topic."
+            old_roles = self._topic_roles(roster, existing)
+            if old_roles == [role]:
+                return False, None, f"Updated {existing} in this topic: already {role}."
+            updated = dict(roster)
+            if role == "coordinator":
+                # Mirror the swarm /role: the previous coordinator becomes a developer, in
+                # this topic only.
+                for name in list(updated):
+                    if name == existing:
+                        continue
+                    roles_now = self._topic_roles(updated, name)
+                    if "coordinator" not in [r.lower() for r in roles_now]:
+                        continue
+                    changed: List[str] = []
+                    for r in roles_now:
+                        one = "developer" if r.lower() == "coordinator" else r
+                        if one not in changed:
+                            changed.append(one)
+                    updated[name] = {"roles": changed}
+            updated[existing] = {"roles": [role]}
+            holders = self._role_holders(updated)
+            if len(holders) != 1:
+                if not holders:
+                    return False, None, (f"Cannot change {existing} to {role}: it is the "
+                                         "only coordinator of this topic.")
+                return False, None, (f"Cannot change {existing} to {role}: the topic would "
+                                     f"have more than one coordinator ({', '.join(holders)}).")
+            mapping[pair] = updated
+            base["topic_members"] = format_topic_members(mapping, home)
+            base["updated_by"] = self.config.identity.alias
+            base["updated_at"] = now_iso()
+            return True, base, f"Updated {existing} in this topic from " \
+                f"{', '.join(old_roles) or 'no role'} to {role}."
+
+        async with self._project_member_lock(pkey):
+            _ok, reply = await self._project_cas_write(store, pkey, build)
+        if speaker:
+            await say(f"🎭 {reply}" if reply.startswith("Updated ") else f"⚠️ {reply}")
+        return True
 
     def _approvals_path(self) -> Optional[Path]:
         from swarmly.telegram.governance import approvals_file
@@ -17113,6 +17451,13 @@ class AgentChannel:
         )
         return await getattr(self, entry.handler)(call)
 
+    def _project_member_lock(self, pkey: str) -> asyncio.Lock:
+        """The per-project lock for member edits (#824/P4)."""
+        lock = self._project_member_locks.get(pkey)
+        if lock is None:
+            lock = self._project_member_locks[pkey] = asyncio.Lock()
+        return lock
+
     async def _project_cas_write(self, store: Any, pkey: str,
                                  build_next: Any) -> Tuple[bool, str]:
         """Write ``project/<pkey>`` with the shared refresh/build/retry loop.
@@ -17123,7 +17468,7 @@ class AgentChannel:
         from swarmly.state import keys as K
 
         store_key = K.project(pkey)
-        for _ in range(3):
+        for _ in range(8):
             await store.refresh()
             self._rebuild_router()
             current = store.read(store_key)
@@ -17148,7 +17493,7 @@ class AgentChannel:
         existing = self.effective_projects()
         same_key = next((key for key in existing if key.lower() == pkey.lower()), None)
         if same_key is not None:
-            return f"Project '{same_key}' already exists; pass a different key."
+            return f"Project '{same_key}' already exists; pass a different name."
         if repo:
             for other_key, other in existing.items():
                 if str(getattr(other, "repo", "") or "").strip().lower() == repo.lower():
@@ -17351,6 +17696,13 @@ class AgentChannel:
             if not already:
                 parsed.append((None, int(thread_id)))
             base["topics"] = format_store_topics(parsed, home)
+            # #824: the new topic's own roster starts as a copy of the project's members.
+            mapping = parse_topic_members(base.get("topic_members"), home)
+            pair = normalize_topic_pair(int(home), int(thread_id), home)
+            if pair not in mapping:
+                mapping[pair] = {name: {"roles": list(spec.get("roles") or [])}
+                                 for name, spec in project_members(base).items()}
+            base["topic_members"] = format_topic_members(mapping, home)
             if not keep_worktrees_false:
                 base["worktrees"] = True
             base["updated_by"] = self.config.identity.alias
@@ -17432,6 +17784,15 @@ class AgentChannel:
                 ]
                 msg = f"Unbound topic {event.thread_id} from project '{pkey}'."
             base["topics"] = format_store_topics(parsed_topics, home)
+            mapping = parse_topic_members(base.get("topic_members"), home)
+            pair = normalize_topic_pair(int(event.chat_id), int(event.thread_id), home)
+            if action == "bind" and pair not in mapping:
+                # #824: copying the project members into the topic's own roster.
+                mapping[pair] = {name: {"roles": list(spec.get("roles") or [])}
+                                 for name, spec in project_members(base).items()}
+            elif action == "unbind":
+                mapping.pop(pair, None)
+            base["topic_members"] = format_topic_members(mapping, home)
             base["updated_by"] = self.config.identity.alias
             base["updated_at"] = now_iso()
             return True, base, msg
@@ -17539,9 +17900,6 @@ class AgentChannel:
                         f"{', '.join(role_rules.ROLES)}.")
             if not roles:
                 return "Usage: /project assign <key> <bot> <role>[,<role>...]"
-            reason = role_rules.check_roles(roles)
-            if reason:
-                return f"Cannot assign {bot} to '{pkey}': {reason}."
 
         def build_members(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
             base = current
@@ -17560,6 +17918,11 @@ class AgentChannel:
             existing = next((alias for alias in members
                              if alias.lower() in (canonical.lower(), bot.lower())), None)
             alias = existing or canonical
+            if action == "assign":
+                # P4 (#824): the role table check runs inside the CAS against this record.
+                reason = role_rules.check_roles(roles)
+                if reason:
+                    return False, None, f"Cannot assign {alias} to '{pkey}': {reason}."
             if action == "order":
                 if not members:
                     return False, None, (f"Cannot set the order: '{pkey}' has no "
@@ -17591,6 +17954,23 @@ class AgentChannel:
                         return False, None, (f"Cannot unassign {alias}: not a member "
                                              f"of '{pkey}'.")
                     del ordered[alias]
+                    # #824: one write removes the bot from the project and from every
+                    # topic roster of that project.
+                    mapping = parse_topic_members(base.get("topic_members"), home)
+                    if mapping:
+                        for pair, roster in list(mapping.items()):
+                            cleaned = {
+                                name: spec for name, spec in roster.items()
+                                if name.lower() != alias.lower()}
+                            if len(cleaned) != len(roster):
+                                removed = self._topic_roles(roster, alias)
+                                if "coordinator" in [r.lower() for r in removed] \
+                                        and not self._role_holders(cleaned):
+                                    return False, None, (
+                                        f"Cannot unassign {alias}: it is the only "
+                                        f"coordinator of topic {pair[1]} in '{pkey}'.")
+                            mapping[pair] = cleaned
+                        base["topic_members"] = format_topic_members(mapping, home)
                 # A hand-written record may spell it differently; the invariant is
                 # about the role, not the spelling.
                 holders = [name for name, spec in ordered.items()
@@ -17616,7 +17996,8 @@ class AgentChannel:
                 msg = f"Order for '{pkey}': " + " \u2192 ".join(ordered) + "."
             return True, base, msg
 
-        _ok, reply = await self._project_cas_write(store, pkey, build_members)
+        async with self._project_member_lock(pkey):
+            _ok, reply = await self._project_cas_write(store, pkey, build_members)
         return reply
 
     async def _project_remove(self, call: _ProjectCall) -> str:
@@ -18131,18 +18512,35 @@ class AgentChannel:
                     card.project or "none")
         return sent
 
+    def _is_status_turn(self, event: ChannelEvent) -> bool:
+        """Whether this is the General status turn (the only token-barred bypass, #818).
+
+        Pinned to General in code as well as the prompt, so the bypass cannot widen to Swarm
+        pulse or a work topic if a flag is ever set there.
+        """
+        return bool(getattr(event, "general_status_turn", False)) \
+            and self._home_place(event.chat_id, event.thread_id) == "General"
+
     def _coordinator_status_request(self, event: ChannelEvent) -> bool:
-        """Whether a person asks the coordinator for status in General (the one allowed turn)."""
-        text = event.text or ""
-        if not re.search(r"(?i)\bstatus\b", text):
+        """Whether a person asks the coordinator for status in General (the one allowed turn).
+
+        Anchored to a leading ``status`` after the addressing handles (``@coordinator status``
+        or ``@<bot> status``), not any sentence that happens to contain the word (#818
+        security note 2).
+        """
+        text = (event.text or "").strip()
+        match = re.match(r"^(?P<lead>(?:@\w+[\s,:-]+)+)(?P<rest>.*)$", text, re.DOTALL)
+        if not match:
             return False
-        if re.search(r"(?i)(?:^|\s)@?coordinator\b", text):
-            return True
-        low = text.lower()
-        names = {str(getattr(self.config.identity, "name", "") or "").lstrip("@").lower(),
-                 str(getattr(self.config.identity, "alias", "") or "").lower()}
-        return any(name and re.search(r"@" + re.escape(name) + r"\b", low)
-                   for name in names)
+        rest = match.group("rest").strip()
+        if not re.match(r"(?i)^status\b", rest):
+            return False
+        addrs = {name.lower() for name in re.findall(r"@(\w+)", match.group("lead"))}
+        allowed = {"coordinator",
+                   str(getattr(self.config.identity, "name", "") or "").lstrip("@").lower(),
+                   str(getattr(self.config.identity, "alias", "") or "").lower()}
+        allowed.discard("")
+        return bool(addrs & allowed)
 
     async def _general_work_reply(self, event: ChannelEvent) -> Any:
         """A person's work request in General: transport reply with buttons, no topic, no turn."""
@@ -19833,7 +20231,7 @@ class AgentChannel:
         project = self.router.project_for(chat_id, thread_id)
         if project is None:
             return []
-        members = project_members(None, getattr(project, "members", None))
+        members = self._topic_members(project, chat_id, thread_id)
         mine = str(self.config.identity.alias or "").strip().lstrip("@").lower()
         handle = str(self.config.identity.name or "").strip().lstrip("@").lower()
         for alias, spec in members.items():
