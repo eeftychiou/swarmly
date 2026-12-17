@@ -99,6 +99,7 @@ applies outside explicit windows. Both commands are admin-only and answered by t
 | `/link <ref> [as work\|tracking\|reference] [— title]` | yes | Links an issue, PR, document or path to this topic. A work item starts in phase `development`. `<ref>`: `#12`, a GitHub/GitLab/Drive URL, a local path, or `T-<topic>-<n>`. An issue or PR linked as work (the default) also lives in this topic from now on, as with `/topic`, even where the state store is off. |
 | `/unlink @bot` | yes | Unlinks a bot (the coordinator is never unlinked). |
 | `/phase <ref\|L1> <phase>` | yes | Moves a work item: `research`, `design`, `development`, `review`, `qa`, `done`, `blocked`. GitHub also moves linked items by itself (open PR → review, merged → done). |
+| `/topic new <title> [project]` | yes | Opens a new topic, admin only, from anywhere: an orphan without a project, or bound to the named active project (its key, repository or short repository name). It uses the same open path as the Open button on a card: the new topic gets the project's worktree and a first message naming the project, folder and agents, and no model turn; counts against the hourly cap of 5. A multi-word title works as written; quote it when its last word could read as a project (`/topic new "Fix the CI"`). The last argument names the project when it matches one (key, repository or short repository name) or looks like a repository (`o/r`). Unknown or inactive projects, a missing title and non-admins are refused with the reason and change nothing. |
 | `/topic #N …` | yes | The same as `/link #N` for each item: these issues/PRs live in this topic, and replies about them are posted here. |
 
 These work inside a topic, and only `/topic` is in the `/` menu. The coordinator records the
@@ -150,6 +151,7 @@ coordinator has the dashboard: pressing the button is quieter.
 | Sync | The coordinator re-posts its peer list. A bare `/sync` makes every bot do it. |
 | Admit, Remove | `/admit @name` and `/remove @name`: admit adds a bot whose HELLO has already reached this one (the `@username` is typed), remove takes a bot out of the roster. Both ask for a second tap — Admit came back to the table in #345, wired for the first time, and a control that changes the roster is confirmed. |
 | Nudge | On a round item's line, or typed as `ctl:item.nudge:<issue>`: wakes the bot that owes that item, which costs it a turn. |
+| New topic | On the live page's Topics panel: type `<title> [project]` and press it to run `/topic new <title> [project]` through the same open path; it asks a second tap, records a `CONTROL topic.new` note and counts against the hourly cap. |
 
 The live page (#345) draws the same controls from the same table — a `bot.` button on that bot's
 card, an `item.` button on its round item, the `swarm.` ones in its Controls panel — and each press

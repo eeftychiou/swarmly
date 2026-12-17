@@ -82,6 +82,7 @@ ACTION_TIERS: Dict[str, Tier] = {
     "swarm.sync": Tier.TUNE,
     "swarm.cleanup": Tier.TUNE,
     "item.nudge": Tier.TUNE,
+    "topic.new": Tier.TUNE,
     # tier 2 -- resume/restart
     "bot.resume": Tier.RESTART,
     "bot.restart": Tier.RESTART,

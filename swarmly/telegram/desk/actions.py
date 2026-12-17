@@ -427,7 +427,48 @@ class DeskActions:
         here is the desk, which has no agent to pause. A per-bot action without a target is
         refused before this is reached (see :meth:`act`).
         """
-        return target or ("*" if action.startswith("swarm.") else "")
+        return target or ("*" if action.startswith("swarm.") or action == "topic.new"
+                          else "")
+
+    def _topic_new_problem(self, value: str) -> str:
+        """Why a ``topic.new`` form value cannot be sent, or ``""``; nothing is recorded."""
+        from swarmly.telegram.topic_open import TOPIC_NEW_USAGE, parse_topic_new
+        rows = self.state.projects() if self.state is not None else []
+        names: set = set()
+        for row in rows:
+            names.add(str(row.get("key") or "").strip().lower())
+            repo = str(row.get("repo") or "").strip().lower()
+            if repo:
+                names.add(repo)
+                if "/" in repo:
+                    names.add(repo.split("/", 1)[1])
+        names.discard("")
+        title, project_token = parse_topic_new(value, names)
+        if not title.strip():
+            return TOPIC_NEW_USAGE
+        if not project_token:
+            return ""
+        wanted = project_token.strip().lstrip("@").lower()
+        matches = []
+        for row in rows:
+            names = {str(row.get("key") or "").strip().lower()}
+            repo = str(row.get("repo") or "").strip().lower()
+            if repo:
+                names.add(repo)
+                if "/" in repo:
+                    names.add(repo.split("/", 1)[1])
+            if wanted in names:
+                matches.append(row)
+        if not matches:
+            return (f"Unknown project '{project_token}'. Create it with "
+                    "/project new <name> [url] first.")
+        if len(matches) > 1:
+            return f"'{project_token}' names more than one project; type the project key."
+        row = matches[0]
+        if not row.get("enabled", True):
+            state = str(row.get("state") or "paused")
+            return f"Project '{row.get('key')}' is {state}, not active."
+        return ""
 
     async def act(self, request: Mapping[str, Any]) -> Dict[str, Any]:
         """Carry out one page press: refuse, ask again, or post the desk's CONTROL note."""
@@ -455,8 +496,13 @@ class DeskActions:
             # page press. The desk must not even put it on the wire.
             return self._answer(RELEASE_IN_TELEGRAM, refused=press_mod.ACTION_REFUSED,
                                 action=action, target=target)
+        if action == "topic.new":
+            problem = self._topic_new_problem(value)
+            if problem:
+                return self._answer(problem, refused=press_mod.ACTION_REFUSED,
+                                    action=action, target=target)
         quarantined = {str(name).strip().lower() for name in self.quarantine()}
-        if action and not action.startswith("swarm.") and (
+        if action and not action.startswith("swarm.") and action != "topic.new" and (
                 not target or target.strip().lower() == "self"):
             # A per-bot control needs the bot it names. "self" would be read by the worker as
             # the *sender's* bot -- the desk, which has no agent -- so a targetless press would

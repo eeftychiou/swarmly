@@ -17,7 +17,8 @@ manage topics (``check`` warns when it is missing).
 from __future__ import annotations
 
 import re
-from typing import Optional, Tuple
+import shlex
+from typing import List, Optional, Tuple
 
 NEW_TOPIC = "NEW_TOPIC:"
 REPORT_BACK = "REPORT_BACK:"
@@ -43,6 +44,49 @@ def parse_new_topic(body: str) -> Optional[Tuple[str, str]]:
     if not title or not brief:
         return None
     return title, brief
+
+
+#: The usage line for the admin's explicit new-topic command (#820).
+TOPIC_NEW_USAGE = "Usage: /topic new <title> [project]"
+
+
+def parse_topic_new_args(raw: str) -> List[str]:
+    """Split the arguments after ``/topic new``, honouring quotes when they pair.
+
+    ``"Fix the CI" presshub`` is two arguments; unquoted words split on whitespace. An
+    unbalanced quote falls back to plain whitespace splitting rather than refusing the
+    admin's title over an apostrophe.
+    """
+    text = (raw or "").strip()
+    if not text:
+        return []
+    try:
+        return shlex.split(text, posix=True)
+    except ValueError:
+        return text.split()
+
+
+def parse_topic_new(raw: str, project_names=()) -> Tuple[str, Optional[str]]:
+    """``(title, project)`` from the arguments of ``/topic new <title> [project]``.
+
+    One argument is an orphan title. With two or more, the last argument is taken as the
+    project when it names a known project (any state), looks like a repository (``o/r``), or
+    when it is the only other argument (``/topic new Title ghost`` still reaches the project
+    resolver and is refused as unknown). Otherwise it is part of a multi-word orphan title,
+    so ``/topic new Fix the CI`` needs no quotes; a multi-word title before a project works
+    too (``/topic new Fix the CI presshub``).
+    """
+    tokens = parse_topic_new_args(raw)
+    if not tokens:
+        return "", None
+    if len(tokens) == 1:
+        return tokens[0], None
+    names = {str(name or "").strip().lower() for name in project_names or ()}
+    names.discard("")
+    last = tokens[-1]
+    if last.lower() in names or "/" in last or len(tokens) == 2:
+        return " ".join(tokens[:-1]).strip(), last
+    return " ".join(tokens).strip(), None
 
 
 def parse_report_back(body: str) -> Optional[str]:

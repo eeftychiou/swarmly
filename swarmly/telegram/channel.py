@@ -116,11 +116,12 @@ from swarmly.telegram.redact import Redactor
 from swarmly import honeytokens as honeytokens_mod
 from swarmly.telegram.topic_open import (MAX_POSTS_PER_HOUR, MAX_TOPICS_PER_HOUR,
                                          REPORT_NOTE, SELF_TASK_NOTE,
-                                         TOPIC_ASKED_NOTE, asks_for_topic, defuse_mentions,
+                                         TOPIC_ASKED_NOTE, TOPIC_NEW_USAGE,
+                                         asks_for_topic, defuse_mentions,
                                          hands_over, issue_refs, parse_new_topic,
-                                         parse_post_to_topic,
-                                         parse_report_back, strip_report_marker, title_from,
-                                         topic_link, topic_name)
+                                         parse_post_to_topic, parse_report_back,
+                                         parse_topic_new, strip_report_marker,
+                                         title_from, topic_link, topic_name)
 from swarmly.telegram.lessons import Lessons, describe as describe_memory
 from swarmly.telegram.topic_memory import TopicMemory
 from swarmly.telegram.topics import TopicMap, name_from_message
@@ -6484,6 +6485,21 @@ class AgentChannel:
         A security stop that only the typed command may lift raises :class:`ControlRefused`,
         so the presser is told why and no ``state=done`` note is posted (#564).
         """
+        if action == "topic.new":
+            # A dashboard press arriving as a recorded CONTROL note: only the coordinator
+            # opens the topic, on its event loop (creating a forum topic is async).
+            from urllib.parse import unquote
+            raw = unquote(str(value or ""))
+            if not self.is_coordinator():
+                return f"ignored: {self.config.identity.alias} is not the coordinator"
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return "failed: topic.new needs the transport's event loop"
+            task = loop.create_task(self._topic_new_note(raw))
+            self._self_tasks.add(task)
+            self._self_tasks = {t for t in self._self_tasks if not t.done()}
+            return "accepted: topic.new -- opening the topic"
         if value and action == "bot.settings":
             # A form a peer forwarded for this bot (#451): each field goes through the typed
             # command, so this bot's own list and scope decide.
@@ -6709,7 +6725,7 @@ class AgentChannel:
                 "swarm.pause_all", "swarm.sync", "swarm.cleanup", "swarm.role",
                 "swarm.lease", "swarm.failback",
                 "swarm.hold", "swarm.release", "swarm.admit", "swarm.remove",
-                "item.nudge")
+                "item.nudge", "topic.new")
 
     #: The controls that only *report*, read off the one table in
     #: :mod:`swarmly.telegram.control`: they change nothing, so they need no second tap and
@@ -7907,6 +7923,8 @@ class AgentChannel:
         # a peer's card would set *this* bot, and answering it later would let a press get one
         # tap too far (review, #345).
         self._refuse_peer_self_only(action, target)
+        if action == "topic.new":
+            return await self._topic_new_from_control(value)
         if action == approval_mod.ACTION:
             # #674: the card's second tap. The card key is the target, and only the commit it
             # binds is approved -- never a branch, a PR number or the current head.
@@ -12861,6 +12879,17 @@ class AgentChannel:
             self.stats.ignored += 1
             return None
 
+        # /topic new <title> [project]: the admin opens a topic explicitly (#820). Uses the
+        # same open path as an Open tap on a card, with no model turn.
+        topic_new_reply = await self._handle_topic_new(event)
+        if topic_new_reply == "":
+            return None
+        if topic_new_reply is not None:
+            self.stats.handled += 1
+            return await self.send(topic_new_reply, reply_to_message_id=event.message_id,
+                                   chat_id=event.chat_id, thread_id=event.thread_id,
+                                   allow_when_frozen=True)
+
         # /topic #N: the admin says which topic an item lives in; every bot applies it.
         pin_reply = self._handle_topic_pin(event)
         if pin_reply == "":
@@ -15786,11 +15815,14 @@ class AgentChannel:
         if event.author_is_bot or not self._is_admin_event(event):
             return "⛔ only the admin can move items between topics" \
                 if speaks and not event.author_is_bot else ""
-        refs = issue_refs(" ".join(command_args(event.text or "")))
+        args = command_args(event.text or "")
+        if args and args[0].lower() == "new":
+            return None
+        refs = issue_refs(" ".join(args))
         if event.thread_id is None or not refs \
                 or not self._work_topic((int(event.chat_id), int(event.thread_id))):
-            return ("📌 /topic works inside a work topic, with the items that live there: "
-                    "/topic #164 #165") if speaks else ""
+            return (f"📌 /topic works inside a work topic with the items that live there: "
+                    f"/topic #164 #165; open a new one with {TOPIC_NEW_USAGE[7:]}") if speaks else ""
         # The topics' explicit links decide: the lease holder records the admin's link here,
         # and it outranks every other topic's (review, #279).
         self.state_link.note_pin(event.chat_id, event.thread_id, refs, event.author_id)
@@ -15798,6 +15830,144 @@ class AgentChannel:
         what = "notices" if self._transport_only_on() else "replies"
         return (f"📌 {', '.join(refs)} live in this topic now: {what} about them are "
                 "posted here.") if speaks else ""
+
+    async def _handle_topic_new(self, event: ChannelEvent) -> Optional[str]:
+        """``/topic new <title> [project]``: admin only; opens a topic via the card path.
+
+        None when the message is not ``/topic new``; "" when another bot owns the reply (a
+        bare command is the coordinator's, ``/topic@bot`` names one). Refusals say why and
+        change nothing; the hourly cap and the project binding are the card open's own.
+        """
+        parsed = parse_command(event.text or "")
+        if not parsed or parsed[0] != "topic":
+            return None
+        match = re.match(
+            r"^\s*(?:\[[^\]\n]{1,40}\]\s*)?/(?:topic)(?:@[A-Za-z0-9_]+)?\s+new"
+            r"(?:\s+(.*))?$", event.text or "", re.IGNORECASE | re.DOTALL)
+        if match is None:
+            return None
+        target = parsed[1]
+        mine = target is not None and target.lstrip("@").lower() == \
+            self.config.identity.name.lstrip("@").lower()
+        speaks = mine or (target is None and self.is_coordinator())
+        if event.author_is_bot:
+            return ""
+        if not self._is_admin_event(event):
+            return "⛔ only the admin can open a topic" if speaks else ""
+        if not speaks:
+            return ""
+        reply, _outcome = await self._topic_new_open(
+            match.group(1) or "", event, announce=False, run_task=False)
+        return reply
+
+    @staticmethod
+    def _project_ref_names(project: Any) -> Set[str]:
+        names = {str(getattr(project, "key", "") or "").strip().lower()}
+        repo = str(getattr(project, "repo", "") or "").strip().lower()
+        if repo:
+            names.add(repo)
+            if "/" in repo:
+                names.add(repo.split("/", 1)[1])
+        return {name for name in names if name}
+
+    def _resolve_topic_new_project(self, token: str) -> Tuple[Optional[Any], str]:
+        """``(project, refusal)`` for the project token of ``/topic new``."""
+        wanted = str(token or "").strip().lstrip("@").lower()
+        if not wanted:
+            return None, ""
+        matches = [project for project in self.effective_projects().values()
+                   if wanted in self._project_ref_names(project)]
+        if not matches:
+            return None, (f"Unknown project '{token}'. Create it with "
+                          "/project new <name> [url] first.")
+        if len(matches) > 1:
+            return None, (f"'{token}' names more than one project; pass the project key.")
+        project = matches[0]
+        if not getattr(project, "enabled", True):
+            state = str(getattr(project, "state", "") or "").strip() or "paused"
+            return None, f"Project '{project.key}' is {state}, not active."
+        return project, ""
+
+    def _topic_new_brief(self, project: Optional[Any], thread_id: Optional[int]) -> str:
+        """The first message of a topic opened by ``/topic new``: project, folder, agents."""
+        if project is None:
+            return ("Topic opened by the admin with /topic new. Orphan topic: no project; "
+                    "every agent in the swarm may work here.")
+        members = project_members(project, getattr(project, "members", None)) or {}
+        if members:
+            agents = ", ".join(
+                f"{alias} ({', '.join(roles)})" if roles else alias
+                for alias, spec in members.items()
+                for roles in [list((spec or {}).get("roles", ()) or ())])
+        else:
+            agents = "none yet"
+        folder = ""
+        if thread_id is not None:
+            try:
+                folder = str(self.router.workdir_for(project, int(thread_id), create=False))
+            except Exception:                      # noqa: BLE001 - the brief still goes out
+                folder = str(getattr(project, "cwd", "") or "")
+        repo = str(getattr(project, "repo", "") or "").strip() or "no repo yet"
+        return "\n".join([
+            "Topic opened by the admin with /topic new.",
+            f"Project: {project.key} ({repo}).",
+            f"Folder: {folder or '(none)'}.",
+            f"Agents: {agents}.",
+        ])
+
+    def _topic_new_names(self) -> Set[str]:
+        names: Set[str] = set()
+        for project in self.effective_projects().values():
+            names |= self._project_ref_names(project)
+        return names
+
+    async def _topic_new_open(self, raw: str, event: ChannelEvent, *,
+                              announce: bool, run_task: bool) -> Tuple[str, Dict[str, Any]]:
+        """Parse and open one ``/topic new`` request through the card open path."""
+        title, project_token = parse_topic_new(raw, self._topic_new_names())
+        if not title.strip():
+            return TOPIC_NEW_USAGE, {}
+        project = None
+        if project_token:
+            project, refusal = self._resolve_topic_new_project(project_token)
+            if refusal:
+                return f"⚠️ {refusal}", {}
+        outcome: Dict[str, Any] = {}
+        await self._open_topic(
+            event, title, "", project=project, check_known=False, from_card=True,
+            outcome=outcome, brief_builder=self._topic_new_brief,
+            run_task=run_task, announce=announce)
+        if not outcome.get("opened"):
+            reason = outcome.get("reason") or "unknown error"
+            return f"⚠️ Could not open a topic: {reason}.", outcome
+        home = int(self.config.identity.home_channel_id or 0)
+        link = topic_link(home, int(outcome["thread_id"]))
+        where = (f" bound to project '{outcome['project']}'"
+                 if outcome.get("project") else " (orphan topic)")
+        return f"✅ Opened topic «{outcome['name']}»{where}: {link}", outcome
+
+    def _control_source_event(self) -> ChannelEvent:
+        """A transport-built event for a dashboard press that opens a topic in General."""
+        return ChannelEvent(
+            text="", chat_id=int(self.config.identity.home_channel_id or 0),
+            author_id=self.config.identity.admin_user_id, author_username="admin",
+            author_is_bot=False, thread_id=None, real_ingress=False)
+
+    async def _topic_new_from_control(self, value: str) -> str:
+        """Run a ``topic.new`` dashboard press; a refusal raises for the presser."""
+        reply, outcome = await self._topic_new_open(
+            value or "", self._control_source_event(), announce=True, run_task=False)
+        if not outcome.get("opened"):
+            raise ControlRefused(reply)
+        return reply
+
+    async def _topic_new_note(self, raw: str) -> None:
+        """A desk's recorded ``topic.new`` note, carried out on the coordinator."""
+        reply, outcome = await self._topic_new_open(
+            raw, self._control_source_event(), announce=True, run_task=False)
+        if not outcome.get("opened"):
+            await self.send(reply, chat_id=self.config.identity.home_channel_id,
+                            thread_id=None, notice=True)
 
     def _approvals_path(self) -> Optional[Path]:
         from swarmly.telegram.governance import approvals_file
@@ -17635,7 +17805,10 @@ class AgentChannel:
                           project: Any = _AUTO_PROJECT,
                           check_known: bool = True,
                           from_card: bool = False,
-                          outcome: Optional[Dict[str, Any]] = None) -> Any:
+                          outcome: Optional[Dict[str, Any]] = None,
+                          brief_builder: Optional[Callable[[Optional[Any], Optional[int]], str]] = None,
+                          run_task: bool = True,
+                          announce: bool = True) -> Any:
         """Open a forum topic for the brief (topic_open.py), or say why not.
 
         A model reply never reaches this directly: ``NEW_TOPIC:`` posts a suggestion card and
@@ -17709,6 +17882,9 @@ class AgentChannel:
         target_project = (self._new_topic_project(event, title, brief, source_project)
                           if project is _AUTO_PROJECT else project)
         await self._bind_new_topic_to_project(event, home, thread_id, target_project)
+        if brief_builder is not None:
+            brief = brief_builder(target_project, thread_id)
+            hands = hands_over(brief, self._peer_handle())
         # Carry the source discussion's shared plan into the new topic's opening brief (#498).
         # Topic sessions stay isolated, so the coordinator's plan is copied deliberately when
         # it opens a work topic, and later turns there do not depend on the source session.
@@ -17733,13 +17909,15 @@ class AgentChannel:
                         self.last_first_message_id)
         self._mirror_handoffs(brief, home, thread_id, self.last_first_message_id,
                               asker=self._asker(event))
-        sent = await self.send(f"↪ opened topic «{name}»: {topic_link(home, thread_id)}",
-                               chat_id=event.chat_id, thread_id=event.thread_id,
-                               notice=True)
+        sent = None
+        if announce:
+            sent = await self.send(
+                f"↪ opened topic «{name}»: {topic_link(home, thread_id)}",
+                chat_id=event.chat_id, thread_id=event.thread_id, notice=True)
         if outcome is not None:
             outcome.update({"opened": True, "thread_id": thread_id, "name": name,
                             "project": _project_key(target_project)})
-        if not hands:
+        if run_task and not hands:
             # Not addressed to a peer: the brief is this agent's own task, in the new topic.
             # A peer named further down (to confirm scope, say) still sees the brief.
             self._run_own_task(f"{SELF_TASK_NOTE}\n\n{brief}", home, thread_id, name)
