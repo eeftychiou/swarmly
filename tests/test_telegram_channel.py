@@ -112,6 +112,11 @@ def make_channel(config: AgentConfig = None, adapter=None, **kwargs):
     channel = AgentChannel(config or make_config(), adapter=adapter or EchoAdapter("Hermes"),
                            sender=sender, clock=kwargs.pop("clock", clock),
                            sleeper=kwargs.pop("sleeper", sleeper))
+    if adapter is not None:
+        # A test-injected runtime stands in for every topic's adapter. Every forum topic
+        # (an orphan included, #813 slice 6) now gets its own adapter, so the fixture
+        # routes the topic adapter through the injected one too.
+        channel._topic_adapter = lambda workdir, suffix: adapter
     channel._test_sender = sender
 
     async def no_subject(subject, *, cwd=None, timeout=30.0):
@@ -1974,6 +1979,7 @@ def gated_channel(config=None):
     reset_old_release_tracking()
     adapter = _GatedAdapter("Hermes")
     channel.adapter = adapter
+    channel._topic_adapter = lambda workdir, suffix: adapter
     return channel, adapter
 
 

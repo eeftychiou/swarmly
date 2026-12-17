@@ -22,6 +22,34 @@ logger = logging.getLogger("swarmly.telegram.projects")
 
 #: Where per-topic working copies live, under the checkout they are made from.
 WORKTREES_DIRNAME = ".swarmly-worktrees"
+#: Where orphan topics keep their per-bot scratch folder: ``<cwd>/_scratch/topic-<id>``.
+SCRATCH_DIRNAME = "_scratch"
+_PLAIN_TOPIC_ID = re.compile(r"^[0-9]+$")
+
+
+def orphan_scratch_dir(base_cwd: Union[str, Path], thread_id: Any, *,
+                       chat_id: Optional[int] = None,
+                       home_chat_id: Optional[int] = None) -> Optional[Path]:
+    """``<base_cwd>/_scratch/topic-<id>`` for an orphan topic (#813 slice 6).
+
+    ``None`` when *thread_id* is not a plain integer: a malformed id is never used as a
+    path segment, so it cannot escape ``_scratch``. A topic in another chat gets
+    ``topic-<chat>-<id>`` like the per-topic worktrees, so two chats' topic 12 are two
+    folders.
+    """
+    if isinstance(thread_id, bool) or thread_id is None:
+        return None
+    text = str(thread_id)
+    if not _PLAIN_TOPIC_ID.fullmatch(text):
+        return None
+    leaf = f"topic-{int(text)}"
+    if chat_id is not None and home_chat_id is not None:
+        try:
+            if int(chat_id) != int(home_chat_id):
+                leaf = f"topic-{int(chat_id)}-{int(text)}"
+        except (TypeError, ValueError):
+            pass
+    return Path(base_cwd).expanduser().resolve() / SCRATCH_DIRNAME / leaf
 
 
 #: The add command's short form and the two GitHub spellings it accepts (#606).

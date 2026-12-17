@@ -2286,6 +2286,9 @@ class AgentConfig:
                 # The key names state files and worktree branches.
                 problems.append(f"projects.{pkey!r}: use letters, digits, '.', '-' or '_' "
                                 "in a project key")
+            if pkey.strip().lower() in ("_scratch", ".swarmly-worktrees"):
+                problems.append(f"projects.{pkey}: the name {pkey!r} is reserved for the "
+                                "per-topic folders under adapter.cwd")
             if not proj.repo:
                 problems.append(f"projects.{pkey}.repo is required")
             elif not _REPO_RE.fullmatch(proj.repo):

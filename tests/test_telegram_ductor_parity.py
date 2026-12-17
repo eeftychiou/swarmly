@@ -50,6 +50,7 @@ def bot_channel(config=None, adapter=None):
     channel.bot = FakeBot()
     if adapter is not None:
         channel.adapter = adapter
+        channel._topic_adapter = lambda workdir, suffix: adapter
     return channel
 
 

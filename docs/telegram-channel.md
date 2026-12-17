@@ -1132,17 +1132,22 @@ carries `parallel=<n>`, marked `(override)` when it is a runtime pick, and the c
   `switch context to per-topic` still takes the bot back to one conversation per topic. A
   `custom` adapter is allowed too: only set N above 1 if each run is independent.
 - **Each CLI instance gets its own working copy of the code (#486).** Two turns never run in
-  the same folder at once. Above 1, every forum topic works in a copy of its own:
-  `<adapter.cwd>/.swarmly-worktrees/topic-<thread_id>`, or the project's per-topic worktree
-  when the topic is bound to a project (`<project cwd>/.swarmly-worktrees/topic-<thread_id>`,
-  whatever `projects.<p>.worktrees` says). Each copy gets its own adapter, so two topics never
-  share one CLI session. A topic id in another chat is another discussion, so it gets
-  `<base>/.swarmly-worktrees/topic-<chat_id>-<thread_id>`, and its sessions and child registry
-  are keyed the same way (`claude-sessions-<alias>-topic-<chat_id>-<thread_id>.json`) — two
-  chats are never one folder, one lock or one state file.
-  General and the bus/swarm turns keep `adapter.cwd`, and a topic whose
-  copy cannot be made also keeps it — those turns take the shared lock, so nothing else runs
-  in that folder beside them. `git worktree add` needs a checkout: a `max_parallel_turns` above
+  the same folder at once. Every forum topic has a folder of its own, at every
+  `max_parallel_turns`: an orphan topic runs in `<adapter.cwd>/_scratch/topic-<thread_id>`,
+  created empty on its first turn (one per bot, inside the sandbox mount; no dev environment
+  is set up, and an orphan turn never runs in `adapter.cwd` itself). A project topic runs in
+  the project's per-topic worktree above 1 (`<project cwd>/.swarmly-worktrees/topic-<thread_id>`,
+  whatever `projects.<p>.worktrees` says), or in its base `cwd` / worktree at N=1 as configured.
+  Each folder gets its own adapter, so two topics never share one CLI session. A topic id in
+  another chat is another discussion, so it gets `topic-<chat_id>-<thread_id>` (and its
+  sessions and child registry are keyed the same way:
+  `claude-sessions-<alias>-topic-<chat_id>-<thread_id>.json`) — two chats are never one folder,
+  one lock or one state file. General and the bus/swarm turns keep `adapter.cwd`, and a project
+  topic whose copy cannot be made also keeps its base folder — those turns take the shared
+  lock, so nothing else runs in that folder beside them. `/project bind` moves later turns in
+  an orphan topic to the project and `/project unbind` moves them back to its scratch folder;
+  files are never copied, and the old folder is left for cleanup. `_scratch` is a reserved
+  project name. `git worktree add` needs a checkout: a `max_parallel_turns` above
   1 is refused when `adapter.cwd` is not a git checkout (not needed for `echo`).
   `limits.allow_shared_cwd: true` keeps its meaning — the explicit opt-in to sharing a folder,
   for hosts where copies cannot be made — and the transport logs a warning naming the folder at

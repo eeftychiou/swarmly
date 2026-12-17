@@ -77,6 +77,7 @@ class TestReasoningCommand(unittest.TestCase):
             seen.append(message.effort)
             return None
 
+        channel._topic_adapter = lambda workdir, suffix: channel.adapter
         channel.adapter.respond = capture
         _say(channel, "/reasoning@HermesBot medium", thread_id=7)
         self.assertNotIn("general", channel._efforts)

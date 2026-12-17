@@ -31,7 +31,15 @@ def gated(**limits):
     channel = make_channel(make_config(limits=limits) if limits else None)
     adapter = _GatedAdapter("Hermes")
     channel.adapter = adapter
+    channel._topic_adapter = lambda workdir, suffix: adapter
     return channel, adapter
+
+
+def use_adapter(channel, adapter):
+    """Put a custom runtime in front of every topic's turns, not only General's."""
+    channel.adapter = adapter
+    channel._topic_adapter = lambda workdir, suffix: adapter
+    return adapter
 
 
 async def _settle(rounds: int = 10) -> None:
@@ -456,7 +464,7 @@ class TestBusyLineAndTimeout(unittest.TestCase):
                 return AdapterReply(text="done")
 
         channel = make_channel(make_config(limits={"max_peer_turns_per_topic": 0}))
-        channel.adapter = Slow("Hermes")
+        use_adapter(channel, Slow("Hermes"))
         channel.adapter.prompts = []
 
         async def scenario():
@@ -481,7 +489,7 @@ class TestBusyLineAndTimeout(unittest.TestCase):
                 return AdapterReply(text="done", meta={"rotated": True})
 
         channel = make_channel()
-        channel.adapter = Rotating("Hermes")
+        use_adapter(channel, Rotating("Hermes"))
         run(channel.handle_event(event("@HermesBot: go on", thread_id=4)))
         sent = [m["text"] for m in channel._test_sender.sent]
         self.assertTrue(any("♻️" in t and "handover" in t for t in sent), sent)
