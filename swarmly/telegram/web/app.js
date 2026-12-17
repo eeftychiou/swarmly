@@ -219,6 +219,10 @@ function projectGroup(project, pageState) {
   const topics = project.topics || [];
   const parts = [topics.length + (topics.length === 1 ? " topic" : " topics")];
   if (project.stale) parts.push(project.stale + " stale");
+  if (project.monitoring !== undefined) {
+    parts.push("monitoring " + (project.monitoring ? "on" : "off"));
+  }
+  if (project.home_topic) parts.push("home " + project.home_topic);
   head.append(el("span", "sub", parts.join(" · ")));
   box.append(head);
   const body = el("div", "project-topics");

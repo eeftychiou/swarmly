@@ -97,6 +97,9 @@ class Control:
     #: setting a model took two presses. A settings form starts nothing and stops nothing, so
     #: it is one tap, with the same durable CONTROL line.
     one_tap: bool = False
+    #: Values of a typed control that run on the first tap even though other values ask
+    #: again (#827: turning monitoring off is the safe direction and is one tap).
+    one_tap_values: Tuple[str, ...] = ()
     #: A control that exists only on a message of its own -- the approval card (#674): its
     #: `target` is a card key, which the dashboard and the chat keypad cannot mint. It is
     #: deliberately absent from `control_actions()`, so no pin, page or CONTROL note carries
@@ -120,6 +123,7 @@ CONTROLS: Tuple[Control, ...] = (
     Control("bot.model", "Model", report=True),
     Control("bot.effort", "Effort", report=True),
     Control("bot.parallel", "Parallel turns", report=True),
+    Control("bot.monitor_turns", "Monitoring turns", report=True),
     Control("bot.adopt_max_age_hours", "Adopt max age", report=True),
     Control("bot.unreachable_checks", "Unreachable checks", report=True),
     Control("bot.max_age_days", "Owed max age", report=True),
@@ -153,6 +157,11 @@ CONTROLS: Tuple[Control, ...] = (
     # is typed there). It counts against the hourly cap and asks a second tap like a change.
     Control("topic.new", "New topic", page_only=True, typed="title [project]",
             note="opens a forum topic (bound to the named project, or an orphan)"),
+    # #827 / #531: per-project GitHub monitoring. Value is ``on`` or ``off``; turning it on
+    # widens what the swarm watches, so the press asks for a second tap.
+    Control("project.monitor", "Monitoring", page_only=True, typed="on|off", confirm=True,
+            one_tap_values=("off",),
+            note="turns GitHub monitoring on or off for this project"),
     # #674: the approval card's own button. Its target is the card key, and the press records
     # the same governance entry `/approve` writes for the commit the card binds.
     Control("approval", "approve this commit", confirm=True, card_only=True,
@@ -165,8 +174,16 @@ CONTROLS: Tuple[Control, ...] = (
 _CONTROLS = {control.action: control for control in CONTROLS}
 
 
+#: Older/alternative spellings accepted when reading a control by name.
+_CONTROL_ALIASES = {
+    "project.monitoring": "project.monitor",
+    "bot.monitor_turns_per_hour": "bot.monitor_turns",
+}
+
+
 def control(action: str) -> Optional[Control]:
-    return _CONTROLS.get(str(action))
+    name = str(action)
+    return _CONTROLS.get(_CONTROL_ALIASES.get(name, name))
 
 
 def reports() -> Tuple[str, ...]:
@@ -194,6 +211,7 @@ def typed(action: str) -> str:
 SETTING_ACTIONS: Tuple[Tuple[str, str], ...] = (("model", "bot.model"),
                                                 ("effort", "bot.effort"),
                                                 ("max_parallel_turns", "bot.parallel"),
+                                                ("monitor_turns_per_hour", "bot.monitor_turns"),
                                                 ("adopt_max_age_hours", "bot.adopt_max_age_hours"),
                                                 ("unreachable_checks", "bot.unreachable_checks"),
                                                 ("max_age_days", "bot.max_age_days"),
@@ -280,6 +298,7 @@ def peer_self_only(action: str, target: str, alias: str) -> str:
 #: says *sent*, and the bot's card shows the new value only once its own beat reports it: a
 #: forward is not a setting, and a page that claimed otherwise would be guessing.
 REMOTE_PICKS: Tuple[str, ...] = ("bot.model", "bot.effort", "bot.parallel",
+                                    "bot.monitor_turns",
                                     "bot.adopt_max_age_hours", "bot.unreachable_checks",
                                     "bot.max_age_days", "bot.max_lifetime_wakes",
                                     "bot.settings")
@@ -340,6 +359,7 @@ MENU_COVERAGE: Tuple[Coverage, ...] = (
     Coverage("model", actions=("bot.model",)),
     Coverage("reasoning", actions=("bot.effort",)),
     Coverage("parallel", actions=("bot.parallel",)),
+    Coverage("monitor_turns", actions=("bot.monitor_turns",)),
     Coverage("adopt_max_age_hours", actions=("bot.adopt_max_age_hours",)),
     Coverage("unreachable_checks", actions=("bot.unreachable_checks",)),
     Coverage("max_age_days", actions=("bot.max_age_days",)),
@@ -455,6 +475,7 @@ def keyboard(actions: Iterable[str]) -> List[List[Dict[str, str]]]:
 #: pressing one with a value sets it after the second tap (#153). The list is short on purpose
 #: -- a control joins it when its choices can actually be read in code, with no model turn.
 PICKERS: Tuple[str, ...] = ("bot.model", "bot.effort", "bot.parallel",
+                           "bot.monitor_turns",
                            "bot.adopt_max_age_hours", "bot.unreachable_checks",
                            "bot.max_age_days", "bot.max_lifetime_wakes",
                            "swarm.role", "swarm.lease")

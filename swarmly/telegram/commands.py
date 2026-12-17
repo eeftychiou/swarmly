@@ -44,6 +44,7 @@ MENU_COMMANDS: Tuple[Tuple[str, str], ...] = (
     ("model", "Show or set the model for this topic"),
     ("reasoning", "Show or set the reasoning effort for this topic"),
     ("parallel", "Admin: show or set max parallel turns"),
+    ("monitor_turns", "Admin: show or set monitoring turns per hour"),
     ("adopt_max_age_hours", "Admin: show or set owed adoption max age in hours"),
     ("unreachable_checks", "Admin: show or set consecutive 404/unresolved checks to park"),
     ("max_age_days", "Admin: show or set owed row expiry in days"),
@@ -127,10 +128,10 @@ _COMMAND_REPLY = re.compile(r"^(?:@\w+[\s:,]*)*(?:\[[^\]\n]{1,40}\]\s*)?"
 _SETTING_REPLY = re.compile(
     r"^(?:@\w+[\s:,]*)*(?:\[[^\]\n]{1,40}\])?[\w .-]{0,40}?"
     r"(?: (?:runs|reasons at|goes back to) [^\n]{1,60}? (?:here (?:\(|from the next turn)|parallel turn)"
-    r"| (?:uses|goes back to) (?:adopt_max_age_hours|unreachable_checks|max_age_days|max_lifetime_wakes)="
+    r"| (?:uses|goes back to) (?:adopt_max_age_hours|unreachable_checks|max_age_days|max_lifetime_wakes|monitor_turns_per_hour)="
     r"| kept [^\n]{1,60}?: | cannot (?:switch models|set reasoning effort):"
-    r"|: only the admin can (?:switch my model|set my reasoning effort|change (?:parallel turns|adopt_max_age_hours|unreachable_checks|max_age_days|max_lifetime_wakes))"
-    r"|: /(?:model|reasoning|parallel|adopt_max_age_hours|unreachable_checks|max_age_days|max_lifetime_wakes) takes)")
+    r"|: only the admin can (?:switch my model|set my reasoning effort|change (?:parallel turns|adopt_max_age_hours|unreachable_checks|max_age_days|max_lifetime_wakes|monitor_turns_per_hour))"
+    r"|: /(?:model|reasoning|parallel|adopt_max_age_hours|unreachable_checks|max_age_days|max_lifetime_wakes|monitor_turns) takes)")
 
 
 def is_command_reply(text: str) -> bool:

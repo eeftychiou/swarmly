@@ -22,15 +22,22 @@ PREFIX = "ntc:"
 #: Card kinds.
 SUGGESTION = "suggestion"
 GENERAL = "general"
+#: #827 / #531: a General card listing new monitored items, and the baseline backlog card.
+MONITOR = "monitor"
+BACKLOG = "backlog"
 
 #: Card states.
 OPEN = "open"
 OPENED = "opened"
 DISMISSED = "dismissed"
+HANDLED = "handled"
 
 OPEN_LABEL = "Open"
 DISMISS_LABEL = "Dismiss"
 ORPHAN_LABEL = "Orphan topic"
+OPEN_TOPIC_LABEL = "Open topic"
+TRIAGE_LABEL = "Triage backlog"
+IGNORE_LABEL = "Ignore"
 #: The button label for a project choice on a General card.
 PICK_LABEL = "project"
 #: The pick value that names an orphan topic (no project).
@@ -70,6 +77,13 @@ class Card:
     created_at: float = 0.0
     #: The Telegram user id of whoever was shown the card (the admin's, for the record).
     opened_by: Optional[int] = None
+    #: #827 / #531: monitoring cards carry the project repo, the listed items and their
+    #: rendered card text; a backlog card also carries the two open counts.
+    repo: str = ""
+    items: List[str] = field(default_factory=list)
+    text: str = ""
+    issue_count: int = 0
+    pr_count: int = 0
 
     @property
     def is_open(self) -> bool:
@@ -98,6 +112,8 @@ def parse_callback(data: str) -> Optional[Tuple[str, str, str]]:
         return parts[0], parts[1], ""
     if len(parts) == 3 and parts[0] == "pick" and parts[1] and parts[2]:
         return parts[0], parts[1], parts[2]
+    if len(parts) == 2 and parts[0] in ("triage", "ignore") and parts[1]:
+        return parts[0], parts[1], ""
     return None
 
 
@@ -123,6 +139,20 @@ def render_general(card: Card) -> str:
             "or pick one below for this request.")
 
 
+def render_monitor(card: Card) -> str:
+    """The General card for new monitored items: the text built by the watcher."""
+    text = (card.text or card.title or "").strip()
+    return text or f"New GitHub items in {card.project}: " + ", ".join(card.items)
+
+
+def render_backlog(card: Card) -> str:
+    """The backlog card text (#827): the two open counts and what the admin may do."""
+    text = (card.text or "").strip()
+    if text:
+        return text
+    return f"{card.project} has {card.issue_count} open issues and {card.pr_count} open PRs."
+
+
 def choice_key(card: Card, choice: str) -> Optional[str]:
     """The project key a General card pick names, ``""`` for orphan, None when invalid."""
     if choice == ORPHAN_CHOICE:
@@ -137,7 +167,8 @@ def choice_key(card: Card, choice: str) -> Optional[str]:
 
 
 def keyboard(card: Card) -> List[List[Dict[str, Any]]]:
-    """The card's buttons: Open/Dismiss for a suggestion, project choices for General."""
+    """The card's buttons: Open/Dismiss for a suggestion, picks for General, and the
+    monitoring card's Open topic / Dismiss or Triage backlog / Ignore (#827)."""
     if not card.is_open:
         return []
     if card.kind == GENERAL:
@@ -146,6 +177,16 @@ def keyboard(card: Card) -> List[List[Dict[str, Any]]]:
         rows.append([{"text": ORPHAN_LABEL,
                       "callback_data": callback_data("pick", card.id, ORPHAN_CHOICE)}])
         return rows
+    if card.kind == BACKLOG:
+        return [[
+            {"text": TRIAGE_LABEL, "callback_data": callback_data("triage", card.id)},
+            {"text": IGNORE_LABEL, "callback_data": callback_data("ignore", card.id)},
+        ]]
+    if card.kind == MONITOR:
+        return [[
+            {"text": OPEN_TOPIC_LABEL, "callback_data": callback_data("open", card.id)},
+            {"text": DISMISS_LABEL, "callback_data": callback_data("dismiss", card.id)},
+        ]]
     return [[
         {"text": OPEN_LABEL, "callback_data": callback_data("open", card.id)},
         {"text": DISMISS_LABEL, "callback_data": callback_data("dismiss", card.id)},
@@ -164,6 +205,8 @@ def card_to_dict(card: Card) -> Dict[str, Any]:
         "author_is_bot": card.author_is_bot, "state": card.state,
         "opened_thread_id": card.opened_thread_id, "opened_name": card.opened_name,
         "created_at": card.created_at, "opened_by": card.opened_by,
+        "repo": card.repo, "items": list(card.items), "text": card.text,
+        "issue_count": card.issue_count, "pr_count": card.pr_count,
     }
 
 
@@ -173,7 +216,7 @@ def card_from_dict(row: Any) -> Optional[Card]:
     try:
         card_id = str(row.get("id") or "").strip()
         kind = str(row.get("kind") or "").strip()
-        if not card_id or kind not in (SUGGESTION, GENERAL):
+        if not card_id or kind not in (SUGGESTION, GENERAL, MONITOR, BACKLOG):
             return None
         chat_id = int(row.get("chat_id") or 0)
         if not chat_id:
@@ -205,6 +248,11 @@ def card_from_dict(row: Any) -> Optional[Card]:
             opened_name=str(row.get("opened_name") or ""),
             created_at=float(row.get("created_at") or 0.0),
             opened_by=(int(row["opened_by"]) if row.get("opened_by") is not None else None),
+            repo=str(row.get("repo") or ""),
+            items=[str(item) for item in (row.get("items") or ()) if str(item)],
+            text=str(row.get("text") or ""),
+            issue_count=int(row.get("issue_count") or 0),
+            pr_count=int(row.get("pr_count") or 0),
         )
     except (TypeError, ValueError):
         return None

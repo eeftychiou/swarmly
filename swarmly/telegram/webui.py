@@ -678,6 +678,9 @@ def _public_project(project: Mapping[str, Any]) -> Dict[str, Any]:
         "enabled": bool(project.get("enabled", True)),
         # 4.4: members are page data (aliases + roles only; never a chat id or a path).
         "members": project_members(project),
+        # #827 / #531: monitoring and whether a home topic is set -- never its thread id.
+        "monitoring": bool(project.get("monitoring", True)),
+        "home_topic": ("set" if project.get("home_topic") is not None else None),
     }
 
 

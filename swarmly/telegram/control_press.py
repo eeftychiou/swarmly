@@ -265,7 +265,9 @@ class PressPolicy:
             # rule still cannot carry it out -- but the page is never handed a dead code.
             return Decision(REFUSED, command=command, reason=ACTION_REFUSED,
                             action=command.action, target=command.target, text=said)
-        if command.value and found.one_tap:
+        one_tap_values = {str(v).strip().lower() for v in found.one_tap_values}
+        if command.value and (found.one_tap
+                              or str(command.value).strip().lower() in one_tap_values):
             # A settings form (#451): #153's second tap is for a press that *changes* what
             # runs -- and the admin's complaint was that setting a model took two presses.
             # This one starts nothing and stops nothing, so it is one tap and one line.

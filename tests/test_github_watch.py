@@ -69,6 +69,8 @@ def make_test_config(cwd: str, role: str | None = None, projects: bool = True,
                 "cwd": cwd,
                 "topics": [12],
                 "worktrees": False,
+                # #827: a project with no members is not polled.
+                "members": {"Antigravity": {"roles": ["coordinator"]}},
             }
         }
     return AgentConfig.from_dict(data)

@@ -21,12 +21,14 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 from swarmly.github.client import GitHubClient, GitHubError, Notification, PRChecks
 from swarmly.telegram.adapters.base import IncomingMessage
 from swarmly.telegram.config import AgentConfig, ProjectSettings
-from swarmly.telegram.projects import ProjectRouter
+from swarmly.telegram.projects import (ProjectRouter, project_home_topic,
+                                       project_members)
+from swarmly.github.monitor_text import fenced_titles, safe_title
 from swarmly.telegram.redact import Redactor
 
 if TYPE_CHECKING:
@@ -191,6 +193,13 @@ class NotificationState:
     #: `issues: write`) must not re-post the same comment on every poll: the note goes once,
     #: the close is retried silently.
     parent_notes: Dict[str, str] = field(default_factory=dict)
+    #: #827 / #531: per-project monitoring baseline marker (presence = baseline taken), the
+    #: item tokens already seen, events waiting for the next allowed turn, and the timestamps
+    #: of monitoring turns in the last hour for the cap.
+    monitor_baseline: Dict[str, Any] = field(default_factory=dict)
+    monitor_seen: Dict[str, List[str]] = field(default_factory=dict)
+    monitor_pending: Dict[str, List[str]] = field(default_factory=dict)
+    monitor_turns: Dict[str, List[float]] = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: Optional[Path]) -> "NotificationState":
@@ -249,11 +258,42 @@ class NotificationState:
             raw_notes = data.get("parent_notes")
             if isinstance(raw_notes, dict):
                 parent_notes = {str(k): str(v) for k, v in raw_notes.items()}
+            monitor_baseline: Dict[str, Any] = {}
+            raw_baseline = data.get("monitor_baseline")
+            if isinstance(raw_baseline, dict):
+                monitor_baseline = {str(k): dict(v) if isinstance(v, dict) else {}
+                                    for k, v in raw_baseline.items()}
+            monitor_seen: Dict[str, List[str]] = {}
+            raw_seen = data.get("monitor_seen")
+            if isinstance(raw_seen, dict):
+                for k, values in raw_seen.items():
+                    if isinstance(values, list):
+                        monitor_seen[str(k)] = [str(v) for v in values]
+            monitor_pending: Dict[str, List[str]] = {}
+            raw_pending = data.get("monitor_pending")
+            if isinstance(raw_pending, dict):
+                for k, values in raw_pending.items():
+                    if isinstance(values, list):
+                        monitor_pending[str(k)] = [str(v) for v in values]
+            monitor_turns: Dict[str, List[float]] = {}
+            raw_turns = data.get("monitor_turns")
+            if isinstance(raw_turns, dict):
+                for k, values in raw_turns.items():
+                    if isinstance(values, list):
+                        kept_turns: List[float] = []
+                        for v in values:
+                            try:
+                                kept_turns.append(float(v))
+                            except (TypeError, ValueError):
+                                continue
+                        monitor_turns[str(k)] = kept_turns
             return cls(processed_ids=processed, last_poll=data.get("last_poll"),
                        failures=failures, tracking_open=tracking_open,
                        round_reports=round_reports, pending_reports=pending_reports,
                        blocked_closes=blocked_closes, blocked_reported=blocked_reported,
-                       parent_notes=parent_notes)
+                       parent_notes=parent_notes,
+                       monitor_baseline=monitor_baseline, monitor_seen=monitor_seen,
+                       monitor_pending=monitor_pending, monitor_turns=monitor_turns)
         except Exception as exc:
             logger.warning("could not load notification state from %s: %s", path, exc)
             return cls()
@@ -273,6 +313,10 @@ class NotificationState:
                 "blocked_closes": self.blocked_closes,
                 "blocked_reported": self.blocked_reported,
                 "parent_notes": self.parent_notes,
+                "monitor_baseline": self.monitor_baseline,
+                "monitor_seen": self.monitor_seen,
+                "monitor_pending": self.monitor_pending,
+                "monitor_turns": self.monitor_turns,
             }
             tmp = path.with_suffix(f".tmp-{os.getpid()}-{int(time.time())}")
             tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
@@ -351,6 +395,10 @@ class GitHubPollOutcome:
     #: (``backlog_skipped``), or a bot's own CI/workflow activity (``quiet_skipped``).
     backlog_skipped: int = 0
     quiet_skipped: int = 0
+    #: #827 / #531: monitoring turns, General cards and events deferred by the hourly cap.
+    monitor_wakes: int = 0
+    monitor_cards: int = 0
+    monitor_deferred: int = 0
 
 
 #: How long a PR is watched for its checks before the watch is dropped. A PR whose checks
@@ -525,6 +573,9 @@ class GitHubWatcher:
         self.state = NotificationState.load(self.state_path)
         self.ci_state = CIWatchState.load(self.ci_state_path)
         self._router: Optional[ProjectRouter] = None
+        #: #827: the watcher's clock (None reads ``time.time`` live; tests may set a lambda
+        #: to advance it for the hourly cap).
+        self._clock: Optional[Callable[[], float]] = None
 
     def _may_poll(self) -> bool:
         """Whether this watcher may read the shared GitHub login right now.
@@ -891,6 +942,309 @@ class GitHubWatcher:
                 records = None
         return merge_projects(self.config, records)
 
+    # -- #827 / #531: per-project monitoring -----------------------------------------
+    def _now(self) -> float:
+        try:
+            clock = self._clock if self._clock is not None else time.time
+            return float(clock())
+        except Exception:                                  # noqa: BLE001 - a clock never kills a poll
+            return time.time()
+
+    def _clear_monitor_state(self, pkey: str) -> None:
+        """Forget a project's baseline/pending so turning monitoring on (or giving it its
+        first member) starts with a fresh baseline."""
+        self.state.monitor_baseline.pop(pkey, None)
+        self.state.monitor_seen.pop(pkey, None)
+        self.state.monitor_pending.pop(pkey, None)
+        self.state.monitor_turns.pop(pkey, None)
+
+    def _home_place(self, project: Any) -> Optional[Tuple[int, Optional[int]]]:
+        thread = project_home_topic(project)
+        home = self.config.identity.home_channel_id
+        if thread is None or not home:
+            return None
+        return int(home), int(thread)
+
+    def _monitor_cap(self) -> int:
+        channel = self.channel
+        probe = getattr(channel, "monitor_turns_per_hour", None) if channel is not None else None
+        try:
+            if callable(probe):
+                cap = probe()
+            else:
+                cap = getattr(self.config.limits, "monitor_turns_per_hour", 4)
+            if isinstance(cap, bool):
+                raise TypeError("bool")
+            return max(0, int(cap))
+        except (TypeError, ValueError):
+            return 4
+
+    def _list_open(self, repo: str, names: Tuple[str, ...]) -> Optional[List[Dict[str, Any]]]:
+        for name in names:
+            fn = getattr(self.client, name, None)
+            if not callable(fn):
+                continue
+            try:
+                data = fn(repo)
+            except Exception as exc:                       # noqa: BLE001 - a poll must not die
+                logger.warning("monitoring: %s(%s) failed: %s", name, repo, exc)
+                return None
+            if data is None:
+                return None
+            if not isinstance(data, list):
+                return []                                  # a mock or an unreadable answer
+            return [row for row in data if isinstance(row, dict)]
+        return []
+
+    def _own_issue(self, project: Any, issue: Dict[str, Any]) -> bool:
+        """Whether an open issue is the swarm's own and must not wake it (#531 no loops):
+        already linked to a topic, a tracking issue, authored or signed by a swarm agent."""
+        number = issue.get("number")
+        try:
+            number_int = int(number) if number is not None else None
+        except (TypeError, ValueError):
+            number_int = None
+        if number_int is not None and self.channel is not None:
+            finder = getattr(self.channel, "topic_for_text", None)
+            if callable(finder):
+                try:
+                    found = finder(f"#{number_int}")
+                    if isinstance(found, tuple) and len(found) == 2:
+                        return True
+                except Exception:                          # noqa: BLE001 - keep checking
+                    logger.debug("monitoring: topic lookup failed for #%s", number_int, exc_info=True)
+        names = self._swarm_names()
+        if not names:
+            return False
+        label = str(getattr(self.config.github, "tracking_label", "") or "").strip().lower()
+        if label:
+            labels = issue.get("labels") or []
+            for item in labels:
+                name = (item.get("name") if isinstance(item, dict) else str(item or ""))
+                if str(name or "").strip().lower() == label:
+                    return True
+        body = str(issue.get("body") or "")
+        if body:
+            import re as _re
+            for match in _re.finditer(r"(?m)^\s*[\u2014\u2013-]{1,2}\s*([A-Za-z0-9_.@-]+)\s*$", body):
+                if match.group(1).lstrip("@").lower() in names:
+                    return True
+            # Also the inline "— Alias" signature GitHub renders at the end of a body.
+            for name in names:
+                if _re.search(r"(?i)(?:^|\s)[\u2014\u2013-]{1,2}\s*" + _re.escape(name) + r"\b", body):
+                    return True
+        author_raw = issue.get("author")
+        author = (author_raw.get("login") if isinstance(author_raw, dict)
+                  else str(author_raw or ""))
+        return author.strip().lstrip("@").lower() in names
+
+    def _monitor_lists(self, project: Any) -> Tuple[Optional[List[Dict[str, Any]]],
+                                                    Optional[List[Dict[str, Any]]]]:
+        repo = str(project.repo or "")
+        issues = self._list_open(repo, ("open_issues", "list_open_issues"))
+        prs = self._list_open(repo, ("open_prs", "list_open_prs"))
+        if issues is None or prs is None:
+            return None, None
+        return issues, prs
+
+    @staticmethod
+    def _item_details(raw: Dict[str, Any], kind: str) -> Optional[Tuple[str, str, str]]:
+        """``(token, card item, event line)`` for one open issue/PR."""
+        try:
+            number = int(raw.get("number"))
+        except (TypeError, ValueError):
+            return None
+        if number <= 0:
+            return None
+        # #827 security: anyone with issue/PR access controls this title. It is inert
+        # data here: one line, capped, neutralised before it reaches a wake/card/brief.
+        title = safe_title(raw.get("title") or "")
+        kind_word = "issue" if kind == "issue" else "PR"
+        label = f"#{number}" + (f" {title}" if title else "")
+        token = f"{kind}:{number}"
+        event = f"#{number} {title} ({kind_word})".replace("  ", " ").strip()
+        return token, label, event
+
+    def _monitor_text(self, project: Any, events: List[str], *, digest: bool) -> str:
+        repo = str(project.repo or "")
+        lead = (f"GitHub monitoring digest for {project.key} ({repo})" if digest
+                else f"GitHub monitoring for {project.key} ({repo})")
+        return (f"{lead}: new events.\n{fenced_titles(events)}\n"
+                "Triage these items and assign them to the swarm as needed; do not open a "
+                "topic on your own.")
+
+    @staticmethod
+    def _new_items_text(project: Any, events: List[str]) -> str:
+        numbers = []
+        import re as _re
+        for event in events:
+            found = _re.match(r"#(\d+)", str(event))
+            if found:
+                numbers.append(f"#{found.group(1)}")
+        if not numbers:
+            numbers = [str(event) for event in events]
+        if all("(issue)" in str(event) for event in events):
+            label = "new issue" if len(events) == 1 else "new issues"
+        elif all("(PR)" in str(event) for event in events):
+            label = "new PR" if len(events) == 1 else "new PRs"
+        else:
+            label = "new item" if len(events) == 1 else "new items"
+        return (f"{len(events)} {label} in {project.key}: "
+                + ", ".join(numbers) + ".\n\n" + fenced_titles(events))
+
+    async def _post_monitor_card(self, project: Any, kind: str, *, items: List[str],
+                                 text: str, issue_count: int = 0, pr_count: int = 0,
+                                 chat_id: Optional[int] = None,
+                                 thread_id: Optional[int] = None,
+                                 outcome: GitHubPollOutcome) -> bool:
+        """Post one monitoring card through the channel (or a plain notice fallback)."""
+        if self.channel is None:
+            return False
+        home = int(self.config.identity.home_channel_id or 0)
+        chat = int(chat_id if chat_id is not None else home)
+        if not chat:
+            return False
+        hook = getattr(type(self.channel), "post_monitoring_card", None)
+        if callable(hook):
+            try:
+                await self.channel.post_monitoring_card(
+                    project=project, kind=kind, items=list(items),
+                    issue_count=int(issue_count), pr_count=int(pr_count),
+                    repo=str(project.repo or ""), text=text,
+                    chat_id=chat, thread_id=thread_id)
+                outcome.monitor_cards += 1
+                return True
+            except Exception:                          # noqa: BLE001 - fall back to a notice
+                logger.warning("monitoring: could not post the %s card", kind, exc_info=True)
+        send = getattr(self.channel, "send", None)
+        if not callable(send):
+            return False
+        labels = ("[Open topic] [Dismiss]" if kind == "monitor"
+                  else "[Triage backlog] [Ignore]")
+        try:
+            await send(f"{text}\n{labels}", chat_id=chat, thread_id=thread_id, notice=True)
+            outcome.monitor_cards += 1
+            return True
+        except Exception:                              # noqa: BLE001 - a card never fails a poll
+            logger.warning("monitoring: could not post the %s notice", kind, exc_info=True)
+            return False
+
+    async def _run_monitor_wake(self, project: Any, router: Optional[ProjectRouter],
+                                chat_id: int, thread_id: Optional[int], text: str,
+                                outcome: GitHubPollOutcome) -> bool:
+        from swarmly.telegram.topics import context_block_reason, context_for
+        blocked = context_block_reason(
+            chat_id, thread_id, self.config.identity.home_channel_id)
+        if blocked:
+            outcome.errors.append(f"monitoring for {project.key}: refused: {blocked}")
+            return False
+        incoming = IncomingMessage(
+            text=text, author_alias="GitHub",
+            context_id=context_for(chat_id, thread_id,
+                                   self.config.identity.home_channel_id),
+            project=str(project.key), project_repo=str(project.repo or ""))
+        try:
+            reply = await self._deliver(project, incoming, chat_id, thread_id, router)
+        except Exception as exc:                       # noqa: BLE001 - a poll must survive
+            outcome.errors.append(f"monitoring for {project.key}: {exc}")
+            logger.exception("monitoring wake for %s failed", project.key)
+            return False
+        if not getattr(reply, "ok", True):
+            outcome.errors.append(
+                f"monitoring for {project.key}: turn did not complete "
+                f"({getattr(reply, 'error', '') or 'no reason given'})")
+            return False
+        return True
+
+    async def _poll_monitoring(self, project: Any, router: Optional[ProjectRouter],
+                               outcome: GitHubPollOutcome) -> None:
+        pkey = str(project.key)
+        issues, prs = self._monitor_lists(project)
+        if issues is None or prs is None:
+            outcome.errors.append(f"monitoring {project.repo}: could not list open items")
+            return
+        issue_details = []
+        for raw in issues:
+            detail = self._item_details(raw, "issue")
+            if detail:
+                issue_details.append((detail, raw))
+        pr_details = []
+        for raw in prs:
+            detail = self._item_details(raw, "pr")
+            if detail:
+                pr_details.append((detail, raw))
+        all_tokens = sorted([d[0][0] for d in issue_details] +
+                            [d[0][0] for d in pr_details])
+        baseline = self.state.monitor_baseline.get(pkey)
+        if baseline is None:
+            self.state.monitor_baseline[pkey] = {
+                "at": _utc(), "issues": sorted(d[0][0] for d in issue_details),
+                "prs": sorted(d[0][0] for d in pr_details)}
+            self.state.monitor_seen[pkey] = all_tokens
+            self.state.monitor_pending.pop(pkey, None)
+            if issue_details or pr_details:
+                open_items = [d[0][1] for d in issue_details] + [d[0][1] for d in pr_details]
+                text = (f"{project.key} has {len(issue_details)} open issues and "
+                        f"{len(pr_details)} open PRs.\n\n" + fenced_titles(open_items))
+                home = self._home_place(project)
+                await self._post_monitor_card(
+                    project, "backlog", items=open_items, issue_count=len(issue_details),
+                    pr_count=len(pr_details), text=text,
+                    chat_id=(home[0] if home else self.config.identity.home_channel_id),
+                    thread_id=(home[1] if home else None), outcome=outcome)
+            return
+        seen = set(self.state.monitor_seen.get(pkey) or [])
+        current = set(all_tokens)
+        new_tokens = [token for token in all_tokens if token not in seen]
+        if new_tokens:
+            self.state.monitor_seen[pkey] = sorted(seen | current)
+        new_events: List[str] = []
+        for detail, raw in issue_details:
+            token, card_item, event = detail
+            if token in new_tokens and not self._own_issue(project, raw):
+                new_events.append(event)
+        for detail, _raw in pr_details:
+            token, card_item, event = detail
+            if token in new_tokens:
+                new_events.append(event)
+        pending = list(self.state.monitor_pending.get(pkey) or [])
+        if not new_events and not pending:
+            return
+        events = pending + [e for e in new_events if e not in pending]
+        home = self._home_place(project)
+        if home is None:
+            # No home topic: one General card per poll, listing every new item; no wake.
+            text = self._new_items_text(project, events)
+            await self._post_monitor_card(
+                project, "monitor", items=events, text=text,
+                chat_id=int(self.config.identity.home_channel_id or 0), thread_id=None,
+                outcome=outcome)
+            self.state.monitor_pending.pop(pkey, None)
+            return
+        now = self._now()
+        turns = [float(t) for t in self.state.monitor_turns.get(pkey, [])
+                 if now - float(t) < 3600.0]
+        cap = self._monitor_cap()
+        if len(turns) >= cap:
+            self.state.monitor_turns[pkey] = turns
+            self.state.monitor_pending[pkey] = events
+            outcome.monitor_deferred += len(new_events)
+            logger.info("monitoring: %s at its hourly cap (%d); %d event(s) wait as a digest",
+                        pkey, cap, len(events))
+            return
+        digest = bool(pending)
+        text = self._monitor_text(project, events, digest=digest)
+        ok = await self._run_monitor_wake(project, router, home[0], home[1], text, outcome)
+        turns.append(now)
+        self.state.monitor_turns[pkey] = turns[-50:]
+        if ok:
+            self.state.monitor_pending.pop(pkey, None)
+            outcome.turns_queued += 1
+            outcome.monitor_wakes += 1
+            outcome.delivered_topics.append(home)
+        else:
+            self.state.monitor_pending[pkey] = events
+
     async def poll_once(self) -> GitHubPollOutcome:
         """Execute one polling pass across all enabled projects."""
         outcome = GitHubPollOutcome()
@@ -898,13 +1252,25 @@ class GitHubWatcher:
             logger.debug("github watcher disabled or poll_minutes=0")
             return outcome
         projects = self._effective_projects()
-        active_projects = {
-            pkey: proj for pkey, proj in projects.items()
-            if getattr(proj, "enabled", True) and str(proj.repo or "").strip()
-        }
+        active_projects: Dict[str, Any] = {}
+        for pkey, proj in projects.items():
+            repo = str(getattr(proj, "repo", "") or "").strip()
+            monitored = bool(getattr(proj, "monitoring", True))
+            members = project_members(None, getattr(proj, "members", None))
+            if not getattr(proj, "enabled", True) or not repo or not monitored or not members:
+                # #827 / #531: off, no members (baseline waits for its first member), or
+                # disabled: skip the repo entirely and forget its baseline so turning it on
+                # starts a fresh baseline.
+                self._clear_monitor_state(pkey)
+                continue
+            active_projects[pkey] = proj
+        for stale in set(self.state.monitor_baseline) | set(self.state.monitor_seen) \
+                | set(self.state.monitor_pending) | set(self.state.monitor_turns):
+            if stale not in projects:
+                self._clear_monitor_state(stale)
         if not active_projects:
-            logger.debug("no enabled projects configured; github watcher has no repos to poll")
-            return outcome
+            logger.debug("no monitored projects with agents and a repo; github watcher has "
+                         "no repos to poll")
 
         if not self._may_poll():
             # #83: the shared GitHub login is read by exactly one bot -- the one the bus lease
@@ -924,6 +1290,9 @@ class GitHubWatcher:
         for pkey, project in active_projects.items():
             repo = project.repo
             outcome.polled_repos.append(repo)
+            # #827 / #531: baseline or compare the repo's open issues/PRs, and wake/card on
+            # only the events after the baseline.
+            await self._poll_monitoring(project, router, outcome)
             # CI on the repo itself, before and apart from the notifications: a failed
             # notification fetch must not also blind the swarm to finished runs.
             await self._poll_repo_ci(project, router, outcome)
@@ -939,7 +1308,10 @@ class GitHubWatcher:
 
             # Determine topic for this project
             topics = router.topics_of(pkey)
-            if topics:
+            home_place = self._home_place(project)
+            if home_place is not None:
+                chat_id, thread_id = home_place
+            elif topics:
                 chat_id, thread_id = topics[0]
             else:
                 chat_id = self.config.identity.home_channel_id or 0
@@ -947,7 +1319,7 @@ class GitHubWatcher:
 
             # A round ends when its tracking issue closes (issue #25). Closing sends no
             # notification, so the poller watches the labelled open issues and wakes the
-            # coordinator in the project's topic when one goes away.
+            # coordinator in the project's home topic (or first topic) when one goes away.
             await self._wake_on_tracking_close(project, chat_id, thread_id, outcome, router)
 
             for notif in notifs:
@@ -1087,7 +1459,9 @@ class GitHubWatcher:
                     outcome.errors.append(f"notification {notif.id}: {exc}")
                     logger.exception("failed to process notification %s: %s", notif.id, exc)
 
-        # Issue #24: the same poll carries the CI wakes for the PRs this agent waits on.
+        # Issue #24: the same poll carries the CI wakes for the PRs this agent waits on --
+        # even when every project is unmonitored or has no members (#827): those watches
+        # belong to work the swarm already took on.
         await self._poll_ci_watches(outcome, router)
 
         self.state.last_poll = _utc()

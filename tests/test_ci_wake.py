@@ -69,7 +69,8 @@ def make_config(cwd: str, **github_kwargs) -> AgentConfig:
         "agent": {"name": "AntigravityBot", "alias": "Antigravity", "bot_token": "123:TEST",
                   "home_channel_id": GROUP, "admin_user_id": 99999},
         "projects": {"webapp": {"repo": REPO, "cwd": cwd, "topics": [TOPIC],
-                                "worktrees": False}},
+                                "worktrees": False,
+                                "members": {"Antigravity": {"roles": ["coordinator"]}}}},
         "github": {"login": "test-bot", "poll_minutes": 5, **github_kwargs},
     })
 

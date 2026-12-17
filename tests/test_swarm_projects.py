@@ -718,6 +718,11 @@ class TestDisabledProjectEffects(unittest.TestCase):
                         thread_id=10, message_id=1,
                     ))
                     await ch.handle_event(event(
+                        "/project assign active Claude coordinator",
+                        author_id=ADMIN_ID, username="admin", is_bot=False,
+                        thread_id=10, message_id=6,
+                    ))
+                    await ch.handle_event(event(
                         "/project new pausedorg org/disabled",
                         author_id=ADMIN_ID, username="admin", is_bot=False,
                         thread_id=11, message_id=2,
