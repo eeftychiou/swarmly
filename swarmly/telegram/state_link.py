@@ -846,12 +846,14 @@ class StateLink:
                 out.append((place[0], store.read(key) or {}))
         return out
 
-    def topic_for_refs(self, refs: list, repo: Optional[str] = None) -> Optional[tuple]:
+    def topic_for_refs(self, refs: list, repo: Optional[str] = None,
+                       role: Optional[str] = None) -> Optional[tuple]:
         """The open topic whose explicit links name one of ``refs`` (``#12``) in ``repo``
         (default: the one repo this swarm's projects share; with several, a number is matched
         in any of them, and one that two repos' links both name routes nothing, #518); legacy
-        guesses do not count. A work item first, then a tracking link, then a reference;
-        within each, the link added most recently
+        guesses do not count. With *role* given, only a link of that role matches (#866: a
+        closed tracking issue follows its ``tracking`` link). A work item first, then a
+        tracking link, then a reference; within each, the link added most recently
         (the admin's ``/topic #N`` re-adds it), then the newer topic. Matched on the link's URL,
         not its title (a titled link keeps routing, and #40 in another repo is not this repo's
         #40). A topic deleted here, or found closed, is never the answer."""
@@ -869,6 +871,8 @@ class StateLink:
                 continue
             for link in data.get("links") or []:
                 if link.get("added_by") == "legacy" or link.get("provider") != "github":
+                    continue
+                if role is not None and link.get("role") != role:
                     continue
                 found = re.match(r"https://github\.com/([^/]+/[^/]+)/(?:issues|pull)/(\d+)",
                                  str(link.get("ref") or ""))

@@ -669,6 +669,29 @@ class GitHubClient:
             logger.warning("failed to parse issues json: %s", exc)
             raise GitHubError(f"gh issue list --label {label}: unreadable answer ({exc})") from exc
 
+    def issue_close_info(self, repo: str, number: int) -> Optional[Tuple[str, str]]:
+        """``(login, closed_at)`` for an issue, or ``None`` when it is not closed or unreadable.
+
+        One REST call (#866): GitHub's issue object says which account closed it and when.
+        ``None`` is never "not one of us" -- the caller keeps the round report on an unknown
+        answer rather than suppressing it.
+        """
+        code, out, err = self._run(
+            ["api", f"repos/{repo}/issues/{int(number)}",
+             "--jq", '[((.closed_by.login) // ""), ((.closed_at) // "")] | @tsv'],
+            timeout=20.0)
+        if code != 0:
+            logger.warning("issue_close_info(%s, %s) failed (code %d): %s", repo, number,
+                           code, err.strip())
+            return None
+        parts = out.strip().split("\t")
+        if len(parts) != 2:
+            return None
+        login, closed_at = parts[0].strip(), parts[1].strip()
+        if not login and not closed_at:
+            return None
+        return login, closed_at
+
     def comment(self, repo: str, number: int, body: str) -> bool:
         """Post a comment signed with the agent's identity."""
         body = self.redact(body)

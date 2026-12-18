@@ -609,6 +609,21 @@ class RoutingAndGitHubTests(unittest.TestCase):
         self.assertIsNone(link.topic_for_refs(["#999"]))
         self.assertEqual(link.topic_for_refs(["#13"]), (-100, 88), "a titled link routes")
         self.assertIsNone(link.topic_for_refs(["#41"]), "another repo's #41 is not ours")
+        self.assertEqual(link.topic_for_refs(["#12"], role="work"), (-100, 55))
+        self.assertIsNone(link.topic_for_refs(["#12"], role="tracking"),
+                          "a work link is not a tracking link")
+        # A tracking link lives in topic 99: the tracking role finds it and only it.
+        flow = LinkFlowTests()
+        link = flow.link()
+
+        def command(text, thread):
+            return asyncio.run(link.registry_command(SimpleNamespace(
+                text=text, author_id=1, author_is_bot=False, chat_id=-100, thread_id=thread)))
+        command("/link #34 as tracking", 99)
+        command("/link #34 as reference", 88)
+        self.assertEqual(link.topic_for_refs(["#34"], role="tracking"), (-100, 99))
+        self.assertEqual(link.topic_for_refs(["#34"], role="reference"), (-100, 88))
+        self.assertIsNone(link.topic_for_refs(["#34"], role="work"))
 
     def test_two_repos_never_guess_a_bare_number_518(self):
         """#518: with two projects, a bare #N in an unbound topic went to the first project's

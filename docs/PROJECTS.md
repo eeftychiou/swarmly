@@ -27,9 +27,14 @@ In multi-agent engineering workflows, high-bandwidth collaboration requires two 
    **Round end**: a tracking issue (the issue a round is tracked in) carries the
    `github.tracking_label` label. Closing one sends no GitHub notification, so the
    watcher remembers which labelled issues were open and wakes the **coordinator**
-   in the bound topic with a *post the round report now* turn -- once per closure,
-   retried (with backoff, then given up loudly) if that turn fails. Only an agent
-   whose `agent.role` is `coordinator` gets that turn; `tracking_label: ""`
+   with a *post the round report now* turn in the topic whose registry `tracking` link
+   names that issue (matching repo and number) -- or the project's home topic when no
+   topic links it (#866) -- once per closure, retried (with backoff, then given up
+   loudly) if that turn fails. It does not wake a second report when the coordinator
+   already reported the round: when the swarm's own GitHub login closed the issue
+   itself (not a parent the watcher closed because every slice landed), or when a
+   `PHASE: … done` was recorded in the linked topic at or after the close. Only an
+   agent whose `agent.role` is `coordinator` gets that turn; `tracking_label: ""`
    disables the watch.
    **A close only counts when the round is done.** The watcher reads the tracking
    issue's checklist (or, with no checklist, every `#N` in its body) and the state
@@ -140,6 +145,8 @@ and an optional `home_topic`. GitHub polling is per project:
   home topic. `/monitor@bot <key> on|off` and the Projects panel's **Monitoring** switch write
   the same `CONTROL project.monitor` line; turning monitoring on asks for confirmation.
   The Projects panel shows each project's monitoring state and whether it has a home topic.
+  Round reports go to the topic whose registry link names the tracking issue; the home topic
+  is the fallback when no topic links it.
 
 ---
 
@@ -233,8 +240,9 @@ inside it send:
 
 The topic's numeric thread ID is bound to the project; display names can change. `/where@HermesBot`
 inside a topic prints its numeric ID and current binding. Bind a project topic's home topic with
-`/project home webapp` inside that topic (it receives monitoring wakes and round reports).
-Disabling a project stops routing, GitHub polling and owed wakes on the next heartbeat;
+`/project home webapp` inside that topic (it receives monitoring wakes, and round reports
+when no topic links the tracking issue). Disabling a project stops routing, GitHub polling
+and owed wakes on the next heartbeat;
 `/project archive webapp` also removes clean topic worktrees, on every bot via a machine note
 (any dirty worktree is kept and reported).
 

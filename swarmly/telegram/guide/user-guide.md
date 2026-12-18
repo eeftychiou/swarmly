@@ -107,8 +107,9 @@ is kept and reported.
 - Keywords: home topic, project home, projects, monitoring wakes, round reports
 - Commands: `/project home <key>`
 Inside a bound project topic, admin-only: `/project home webapp` makes this topic the
-project's home topic. Monitoring wakes and round reports land there; without a home topic
-they go to a card in General. `/project list` shows each project's home topic.
+project's home topic. Monitoring wakes land there; a round report goes to the topic linked to
+its tracking issue when one is linked, and to the home topic otherwise. Without a home topic
+they fall back to General. `/project list` shows each project's home topic.
 
 ## Pause, disable, archive, restore or remove a project
 - Keywords: archive project, disable project, enable project, pause project, resume project, restore project, remove project, projects
