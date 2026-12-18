@@ -381,6 +381,18 @@ _REF_STATE_CACHE_SECONDS = 300.0
 _OWED_ITEM = re.compile(r"#?\d{1,9}")
 #: The repo a retired WAKE line's row names (wait_line.from_wake: "checked `gh ...` in o/r").
 _OWED_WAKE_REPO = re.compile(r"`\s+in\s+([\w.-]+/[\w.-]+)")
+
+
+def _owed_github_key(repo: Any, label: Any) -> Optional[Tuple[str, str]]:
+    """A ``(repo, "#N")`` key normalized the way the owed table compares it (#854)."""
+    repo_text = str(repo or "").strip().lower()
+    label_text = str(label or "").strip()
+    number = label_text.lstrip("#")
+    if number.isdigit():
+        label_text = f"#{number}"
+    return (repo_text, label_text) if repo_text and label_text else None
+
+
 #: Kinds whose ``item`` is a ``#N`` GitHub can answer for. ``handoff`` is in it since #428: a
 #: hand-off names the item it is about, and that item landing answers it.
 _OWED_ITEM_KINDS = ("ci", "verdict", "fix", "merge", "progress", "handoff")
@@ -11065,13 +11077,16 @@ class AgentChannel:
             for entry in data if isinstance(data, list) else []:
                 if isinstance(entry, list) and len(entry) == 2 \
                         and all(isinstance(part, str) for part in entry):
-                    merged.add((entry[0], entry[1]))
+                    key = _owed_github_key(entry[0], entry[1])
+                    if key is not None:
+                        merged.add(key)
             self._owed_merged = merged
         return merged
 
     def _owed_note_merged(self, keys: Iterable[Tuple[str, str]]) -> None:
         merged = self._owed_merged_keys()
-        added = [key for key in keys if key not in merged]
+        cleaned = [_owed_github_key(repo, label) for repo, label in keys]
+        added = [key for key in cleaned if key is not None and key not in merged]
         if not added:
             return
         merged.update(added)
@@ -11103,7 +11118,9 @@ class AgentChannel:
             for entry in data if isinstance(data, list) else []:
                 if isinstance(entry, list) and len(entry) == 2 \
                         and all(isinstance(part, str) for part in entry):
-                    closed.add((entry[0], entry[1]))
+                    key = _owed_github_key(entry[0], entry[1])
+                    if key is not None:
+                        closed.add(key)
             self._owed_closed = closed
         return closed
 
@@ -11120,7 +11137,8 @@ class AgentChannel:
 
     def _owed_note_closed(self, keys: Iterable[Tuple[str, str]]) -> None:
         closed = self._owed_closed_keys()
-        added = [key for key in keys if key not in closed]
+        cleaned = [_owed_github_key(repo, label) for repo, label in keys]
+        added = [key for key in cleaned if key is not None and key not in closed]
         if not added:
             return
         closed.update(added)
@@ -11563,10 +11581,10 @@ class AgentChannel:
             found: List[Tuple[Any, Tuple[str, str]]] = []
             disabled.clear()
             unresolved.clear()
-            for row in store.open_rows(now=moment):
+            # #854: include rows the #801 read filter hides because their ref is already
+            # merged/closed -- the settle is the caller that persists their closed copy.
+            for row in store.open_rows(now=moment, include_gone=True):
                 if row.kind not in _OWED_ITEM_KINDS or not _OWED_ITEM.fullmatch(row.item):
-                    continue
-                if row.flag == "unreachable":
                     continue
                 if str(row.debtor).strip().lower() != me:
                     if coordinating is None:       # a lease read: only when a peer's row is here
@@ -11579,10 +11597,15 @@ class AgentChannel:
                     continue
                 repo = self._owed_row_repo(row)
                 if not repo:
-                    unresolved.append(row)
+                    if row.flag != "unreachable":
+                        unresolved.append(row)
                     continue
                 label = "#" + row.item.lstrip("#")
-                found.append((row, (repo, self._owed_round_prs.get((repo, label), label))))
+                key = (repo, self._owed_round_prs.get((repo, label), label))
+                if row.flag == "unreachable" and key not in self._owed_merged_keys() \
+                        and key not in self._owed_closed_keys():
+                    continue
+                found.append((row, key))
             return found
 
         rows = candidates()
@@ -11611,7 +11634,7 @@ class AgentChannel:
             # #622: a merged revert owes again what the reverted merge settled.
             self._owed_reverts_scanned = moment
             reverted_rows, seen_reverts, held_now = await asyncio.to_thread(
-                self._owed_revert_scan, store.load(), moment, me)
+                self._owed_revert_scan, store.load(include_gone=True), moment, me)
         for _row, key in rows:
             if key in due or key in self._owed_merged_keys() \
                     or moment - self._owed_item_checked.get(key, 0.0) < OWED_GITHUB_RECHECK_SECONDS:
@@ -11624,7 +11647,7 @@ class AgentChannel:
             round_keys = {(repo, pr) for (repo, _item), pr in self._owed_round_prs.items()}
             if self._owed_closed_keys():
                 # #622: an item whose rows GitHub closed is read again, so a reopen is seen.
-                all_rows = store.load()
+                all_rows = store.load(include_gone=True)
                 round_keys |= self._owed_reopenable_keys(all_rows, moment)
             for key in sorted(self._owed_closed_keys() & round_keys):
                 if key in due or key in self._owed_merged_keys() \
@@ -11662,7 +11685,8 @@ class AgentChannel:
             # #622: read closed before and open now -- the item is owed again.
             back = {key for key in reopened if key in self._owed_closed_keys()}
             if back:
-                reopened_rows = self._owed_reopen(all_rows or store.load(), back, moment, me)
+                reopened_rows = self._owed_reopen(
+                    all_rows or store.load(include_gone=True), back, moment, me)
             # #622: a merged PR settles the items its body closes (``Closes #N``); a PR
             # closed without merging, or one that is ``Part of #N``, settles nothing there.
             closed_by_merge = await asyncio.to_thread(self._owed_merge_closes, newly_merged)

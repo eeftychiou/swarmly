@@ -975,7 +975,7 @@ class OwedStore:
         except OSError:                                  # a marker that cannot be written is
             logger.warning("owed: could not update the local-only marker %s", path)
 
-    def load(self) -> List[Row]:
+    def load(self, *, include_gone: bool = False) -> List[Row]:
         """Every row this bot can read: its own state copy **and** the bus documents.
 
         The state copy is the writer's; the documents under the checkout are the swarm's. A
@@ -984,6 +984,10 @@ class OwedStore:
         settlement, the nudge -- sees the same table. An open row whose ref is already closed
         or merged (``ref_closed``, #801) is left out of the read; a reader that cannot tell
         keeps the row. Closed copies stay, so the fold and a reopen still see them.
+
+        ``include_gone=True`` returns those hidden open rows too: the one caller that must
+        persist their close (``owed_settle_from_github``, #854) cannot enforce the read filter
+        before it has written the closed copy.
         """
         self._unreadable = []
         rows: List[Row] = self.held(self._unreadable)
@@ -1013,7 +1017,7 @@ class OwedStore:
                 else:                                # a subclass (RecursionError, ...) is a bug
                     logger.warning("owed: the store's rows could not be read", exc_info=True)
         rows = fold(rows)
-        if self.ref_closed is not None:
+        if self.ref_closed is not None and not include_gone:
             rows = [row for row in rows if not self._ref_gone(row)]
         return rows
 
@@ -1048,10 +1052,14 @@ class OwedStore:
         """Row files this store could not read on the last :meth:`load` -- never "no debt"."""
         return list(self._unreadable)
 
-    def open_rows(self, now: Optional[float] = None) -> List[Row]:
-        """Open rows, the most overdue first; tie-broken by id so every bot reads one order."""
+    def open_rows(self, now: Optional[float] = None, *, include_gone: bool = False) -> List[Row]:
+        """Open rows, the most overdue first; tie-broken by id so every bot reads one order.
+
+        *include_gone* keeps rows hidden by the ``ref_closed`` read filter (#854), for the
+        settle that has to write their closure.
+        """
         moment = self.clock() if now is None else float(now)
-        rows = [row for row in self.load() if row.is_open]
+        rows = [row for row in self.load(include_gone=include_gone) if row.is_open]
         return sorted(rows, key=lambda row: (row.deadline or float("inf"), row.id))
 
     def get(self, row_id: str) -> Optional[Row]:
