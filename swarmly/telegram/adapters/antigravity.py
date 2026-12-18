@@ -26,6 +26,7 @@ Default command::
 from __future__ import annotations
 
 import asyncio
+import atexit
 import contextvars
 import dataclasses
 import json
@@ -36,13 +37,16 @@ import shlex
 import shutil
 import sqlite3
 import subprocess
+import tempfile
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from urllib.parse import unquote, urlparse
 
 from swarmly.telegram.adapters.base import (
+    ARGV_PROMPT_LIMIT,
     AdapterReply,
     AgentAdapter,
     IncomingMessage,
@@ -55,6 +59,7 @@ from swarmly.telegram.adapters.base import (
     load_state,
     plain,
     project_line,
+    prompt_file_pointer,
     rules_digest,
     save_state,
     turn_card,
@@ -107,6 +112,55 @@ def is_endpoint_failure(reason: str) -> bool:
     """
     flat = " ".join(str(reason or "").lower().split())
     return any(marker in flat for marker in _ENDPOINT_FAILURE_MARKERS)
+
+
+_prompt_dir: Optional[str] = None
+
+
+def _write_prompt_file(prompt: str) -> Path:
+    """A private file holding *prompt*, for a CLI or agentapi pointed at it (#855).
+
+    It lives in a folder only this process can write (``mkdtemp``, mode 0700), removed at
+    exit. The ``agy -p`` fallback deletes the file as soon as its run ends; the agentapi
+    path keeps it, because the live IDE turn reads it after the queue call returns."""
+    global _prompt_dir
+    if _prompt_dir is None or not os.path.isdir(_prompt_dir):
+        _prompt_dir = tempfile.mkdtemp(prefix="a2a-agy-prompt-")
+        atexit.register(shutil.rmtree, _prompt_dir, True)
+    cutoff = time.time() - 24 * 3600
+    for stale in Path(_prompt_dir).iterdir():
+        try:
+            if stale.is_file() and stale.stat().st_mtime < cutoff:
+                stale.unlink()
+        except OSError:
+            pass
+    fd, name = tempfile.mkstemp(prefix="prompt-", suffix=".txt", dir=_prompt_dir)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(prompt)
+    return Path(name)
+
+
+def _prompt_off_argv(argv: List[str], prompt: str
+                     ) -> Tuple[List[str], Optional[Callable[[], None]]]:
+    """``(argv, cleanup)``: replace an overlong prompt with a pointer to a file (#855).
+
+    ``agentapi send-message`` and ``agy -p`` both take the prompt as one argument; past
+    Windows' command-line limit the process could not start (WinError 206). A short prompt
+    stays inline, unchanged."""
+    if not prompt or not any(prompt in word for word in argv):
+        return argv, None
+    if sum(len(word) + 3 for word in argv) <= ARGV_PROMPT_LIMIT:
+        return argv, None
+    path = _write_prompt_file(prompt)
+    pointer = prompt_file_pointer(str(path))
+    out = [word.replace(prompt, pointer) for word in argv]
+
+    def cleanup() -> None:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    return out, cleanup
 
 
 _CONTEXT_SWITCH = re.compile(
@@ -745,6 +799,7 @@ class AntigravityAdapter(AntigravityContextMixin, SubprocessAdapter):
                    "tokens_reasoning")
     WANTS_TOPIC_RECAP = True                  # until a topic has its own conversation
     SESSIONS_STATE = "antigravity-sessions"
+    PROMPT_FILE = True                        # agy -p has no stdin prompt option (#855)
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -1221,6 +1276,7 @@ class AntigravityThreadAdapter(AntigravityContextMixin, AgentAdapter):
         # measured, not assumed: an endpoint counts only once agentapi has
         # actually answered from it.
         endpoint_address: Optional[str] = None
+        agentapi_prompt_cleanup: Optional[Callable[[], None]] = None
         if agentapi_res:
             agentapi_cmd = ([agentapi_res] if isinstance(agentapi_res, str)
                             else list(agentapi_res))
@@ -1231,6 +1287,7 @@ class AntigravityThreadAdapter(AntigravityContextMixin, AgentAdapter):
                 conv_id,
                 prompt,
             ]
+            argv, agentapi_prompt_cleanup = _prompt_off_argv(argv, prompt)
             # Two attempts at most: the first with whatever endpoint we have, the
             # second (only if the first failed for an ENDPOINT reason) with a
             # freshly probed one. A stale port or a stale credential survives an
@@ -1327,6 +1384,10 @@ class AntigravityThreadAdapter(AntigravityContextMixin, AgentAdapter):
                     )
                     break
                 break
+        if agentapi_prompt_cleanup is not None:
+            # No queue call succeeded: nothing will read the file, so remove it now.
+            agentapi_prompt_cleanup()
+            agentapi_prompt_cleanup = None
         # NOTE (issue #85): when ``agentapi`` is simply not resolvable we do NOT
         # record a fallback reason. The class docstring treats an absent agentapi
         # as a supported headless/CI configuration ("gracefully falls back to
@@ -1376,7 +1437,8 @@ class AntigravityThreadAdapter(AntigravityContextMixin, AgentAdapter):
                 fallback_rc, fallback_reason,
             )
         self.sync_conversation_to_cli(conv_id)
-        argv = self.build_fallback_argv(prompt, conv_id)
+        argv, prompt_cleanup = _prompt_off_argv(
+            self.build_fallback_argv(prompt, conv_id), prompt)
         try:
             result = await asyncio.to_thread(
                 subprocess.run,
@@ -1400,6 +1462,9 @@ class AntigravityThreadAdapter(AntigravityContextMixin, AgentAdapter):
             return AdapterReply(ok=False, error=f"{self.alias} could not start: {exc}")
         except OSError as exc:
             return AdapterReply(ok=False, error=f"{self.alias} thread execution failed: {exc}")
+        finally:
+            if prompt_cleanup is not None:
+                prompt_cleanup()
 
         if result.returncode != 0:
             detail = (result.stderr or result.stdout or "").strip().splitlines()

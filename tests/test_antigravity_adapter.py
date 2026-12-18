@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,7 +17,7 @@ from swarmly.telegram.adapters.antigravity import (
     resolve_agentapi,
     ACTIVE_CONVERSATION_FILENAME,
 )
-from swarmly.telegram.adapters.base import IncomingMessage
+from swarmly.telegram.adapters.base import ARGV_PROMPT_LIMIT, IncomingMessage
 from swarmly.telegram.config import AdapterSettings
 
 
@@ -881,6 +883,302 @@ class TestTheChannelTellsTheAdapterTheLimit(unittest.TestCase):
         from tests.test_telegram_channel import make_config
         channel = AgentChannel(make_config(adapter={"type": "antigravity"}))
         self.assertEqual(channel.adapter.max_parallel_turns, 1)
+
+
+class TestLongPromptsOffTheCommandLine(unittest.TestCase):
+    """#855 (regression of #179): a long prompt rode `agy -p` / `agentapi send-message`
+    argv, so on Windows the turn failed to start with WinError 206."""
+
+    PROMPT = "x" * 33_000
+    TEST_UUID = "12345678-1234-5678-1234-567812345678"
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.cwd = Path(self.tmpdir.name).resolve()
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def _prompt_file(self, text):
+        match = re.search(r'"([^"]+\.txt)"', text)
+        self.assertIsNotNone(match, f"no prompt-file path in {text!r}")
+        return Path(match.group(1))
+
+    def _chars(self, argv):
+        return sum(len(word) + 3 for word in argv)
+
+    def _base_adapter(self, runner):
+        settings = AntigravityAdapter.default_settings(
+            cwd=str(self.cwd), conversation="auto")
+        adapter = AntigravityAdapter("Antigravity", settings, runner=runner)
+        adapter.resolve_conversation = lambda: None
+        return adapter
+
+    def test_antigravity_adapter_puts_a_long_prompt_in_a_file(self):
+        seen = {}
+
+        class Done:
+            returncode = 0
+
+            async def communicate(self):
+                return (b'{"conversation_id": "c1", "status": "SUCCESS", '
+                        b'"response": "ok", "usage": {}}'), b""
+
+        async def runner(argv, cwd, env, timeout):
+            seen["argv"] = list(argv)
+            seen["files"] = {}
+            for word in argv:
+                match = re.search(r'"([^"]+\.txt)"', word)
+                if match:
+                    path = Path(match.group(1))
+                    seen["files"][str(path)] = path.read_text(encoding="utf-8")
+            return Done()
+
+        reply = asyncio.run(self._base_adapter(runner).respond(
+            IncomingMessage(text=self.PROMPT, author_alias="Admin")))
+
+        self.assertTrue(reply.ok, reply.error)
+        argv = seen["argv"]
+        self.assertLess(self._chars(argv), ARGV_PROMPT_LIMIT)
+        self.assertFalse(any(self.PROMPT in word for word in argv),
+                         "the long prompt must not ride the command line")
+        self.assertEqual(len(seen["files"]), 1)
+        path, content = next(iter(seen["files"].items()))
+        self.assertIn(self.PROMPT, content)
+        self.assertFalse(Path(path).exists(), "the prompt file must be removed after the run")
+
+    def test_a_short_prompt_still_rides_argv(self):
+        seen = {}
+
+        class Done:
+            returncode = 0
+
+            async def communicate(self):
+                return (b'{"status": "SUCCESS", "response": "ok", "usage": {}}'), b""
+
+        async def runner(argv, cwd, env, timeout):
+            seen["argv"] = list(argv)
+            return Done()
+
+        reply = asyncio.run(self._base_adapter(runner).respond(
+            IncomingMessage(text="status ping", author_alias="Admin")))
+
+        self.assertTrue(reply.ok, reply.error)
+        self.assertTrue(any("status ping" in word for word in seen["argv"]))
+        self.assertFalse(any(".txt" in word for word in seen["argv"]))
+
+    def test_a_long_prompt_still_starts_a_real_cli(self):
+        script = self.cwd / "fake_agy.py"
+        script.write_text(
+            "import json, sys\n"
+            "print(json.dumps({'status': 'SUCCESS',\n"
+            " 'response': json.dumps({'argv_chars': sum(len(w) + 3 for w in sys.argv),\n"
+            "  'long_arg': any(len(w) > 10000 for w in sys.argv)}),\n"
+            " 'conversation_id': 'c1', 'usage': {}}))\n",
+            encoding="utf-8")
+        settings = AdapterSettings(
+            type="antigravity", cwd=str(self.cwd), timeout_seconds=30,
+            command=f'"{sys.executable}" fake_agy.py -p {{prompt}}')
+        adapter = AntigravityAdapter("Antigravity", settings)
+        adapter.resolve_conversation = lambda: None
+
+        reply = asyncio.run(adapter.respond(
+            IncomingMessage(text=self.PROMPT, author_alias="Admin")))
+
+        self.assertIsNotNone(reply)
+        self.assertTrue(reply.ok, reply.error)
+        measured = json.loads(reply.text)
+        self.assertFalse(measured["long_arg"],
+                         "the CLI was started with the long prompt on argv")
+        self.assertLess(measured["argv_chars"], ARGV_PROMPT_LIMIT)
+
+    def _thread_adapter(self):
+        settings = AntigravityThreadAdapter.default_settings(
+            cwd=str(self.cwd), conversation=self.TEST_UUID)
+        return AntigravityThreadAdapter("Antigravity", settings)
+
+    def test_thread_fallback_puts_a_long_prompt_in_a_file(self):
+        adapter = self._thread_adapter()
+        adapter.resolve_conversation_model = lambda cid: None
+        seen = {}
+
+        def fake_run(argv, **kwargs):
+            seen["argv"] = list(argv)
+            for word in argv:
+                match = re.search(r'"([^"]+\.txt)"', word)
+                if match:
+                    path = Path(match.group(1))
+                    seen["content"] = path.read_text(encoding="utf-8")
+                    seen["path"] = path
+            return subprocess.CompletedProcess(argv, 0, stdout="done", stderr="")
+
+        with patch("swarmly.telegram.adapters.antigravity.resolve_agentapi",
+                   return_value=None), \
+             patch("swarmly.telegram.adapters.antigravity.subprocess.run",
+                   side_effect=fake_run):
+            reply = asyncio.run(adapter.respond(
+                IncomingMessage(text=self.PROMPT, author_alias="Admin")))
+
+        self.assertIsNone(reply)
+        argv = seen["argv"]
+        self.assertLess(self._chars(argv), ARGV_PROMPT_LIMIT)
+        self.assertFalse(any(self.PROMPT in word for word in argv))
+        self.assertIn(self.PROMPT, seen["content"])
+        self.assertFalse(seen["path"].exists(),
+                         "the fallback prompt file must be removed after the run")
+
+    def test_thread_fallback_removes_the_prompt_file_on_a_failed_run(self):
+        adapter = self._thread_adapter()
+        adapter.resolve_conversation_model = lambda cid: None
+        seen = {}
+
+        def fake_run(argv, **kwargs):
+            seen["argv"] = list(argv)
+            match = re.search(r'"([^"]+\.txt)"', " ".join(argv))
+            if match:
+                seen["path"] = Path(match.group(1))
+            raise subprocess.TimeoutExpired(argv, 1)
+
+        with patch("swarmly.telegram.adapters.antigravity.resolve_agentapi",
+                   return_value=None), \
+             patch("swarmly.telegram.adapters.antigravity.subprocess.run",
+                   side_effect=fake_run):
+            reply = asyncio.run(adapter.respond(
+                IncomingMessage(text=self.PROMPT, author_alias="Admin")))
+
+        self.assertIsNotNone(reply)
+        self.assertFalse(reply.ok)
+        self.assertIn("path", seen, "expected the long prompt in a file")
+        self.assertFalse(seen["path"].exists(),
+                         "a timed-out fallback run must still remove its prompt file")
+
+    def test_thread_agentapi_puts_a_long_prompt_in_a_file(self):
+        adapter = self._thread_adapter()
+        completed = subprocess.CompletedProcess(
+            args=["agentapi", "send-message"], returncode=0,
+            stdout='{"ok": true}', stderr="")
+        with patch("swarmly.telegram.adapters.antigravity.resolve_agentapi",
+                   return_value="/bin/agentapi"), \
+             patch("swarmly.telegram.endpoint.resolve_endpoint", return_value=None), \
+             patch("swarmly.telegram.adapters.antigravity.subprocess.run",
+                   return_value=completed) as mock_run:
+            reply = asyncio.run(adapter.respond(
+                IncomingMessage(text=self.PROMPT, author_alias="Hermes")))
+
+        self.assertIsNone(reply)
+        argv = mock_run.call_args.args[0]
+        self.assertLess(self._chars(argv), ARGV_PROMPT_LIMIT)
+        self.assertFalse(any(self.PROMPT in word for word in argv))
+        path = self._prompt_file(argv[4])
+        self.addCleanup(lambda: path.unlink(missing_ok=True))
+        self.assertTrue(path.is_file(),
+                        "the queued IDE turn must be able to read the prompt file")
+        self.assertIn(self.PROMPT, path.read_text(encoding="utf-8"))
+
+    def test_thread_agentapi_failure_cleans_its_file_before_the_fallback(self):
+        adapter = self._thread_adapter()
+        adapter.resolve_conversation_model = lambda cid: None
+        seen = {"calls": []}
+
+        def fake_run(argv, **kwargs):
+            seen["calls"].append(list(argv))
+            match = re.search(r'"([^"]+\.txt)"', " ".join(argv))
+            path = Path(match.group(1)) if match else None
+            if len(seen["calls"]) == 1:
+                seen["agentapi_path"] = path
+                return subprocess.CompletedProcess(
+                    argv, 1, stdout="", stderr='{"error": "bad request"}')
+            seen["fallback_path"] = path
+            if path is not None:
+                seen["fallback_content"] = path.read_text(encoding="utf-8")
+            return subprocess.CompletedProcess(argv, 0, stdout="done", stderr="")
+
+        with patch("swarmly.telegram.adapters.antigravity.resolve_agentapi",
+                   return_value="/bin/agentapi"), \
+             patch("swarmly.telegram.endpoint.resolve_endpoint", return_value=None), \
+             patch("swarmly.telegram.adapters.antigravity.subprocess.run",
+                   side_effect=fake_run):
+            reply = asyncio.run(adapter.respond(
+                IncomingMessage(text=self.PROMPT, author_alias="Hermes")))
+
+        self.assertIsNone(reply)
+        self.assertEqual(len(seen["calls"]), 2)
+        self.assertIn(self.PROMPT, seen["fallback_content"])
+        self.assertFalse(seen["agentapi_path"].exists(),
+                         "the abandoned agentapi prompt file must be removed")
+        self.assertFalse(seen["fallback_path"].exists(),
+                         "the fallback prompt file must be removed after the run")
+
+    def test_antigravity_adapter_puts_a_long_prompt_in_the_sandbox_home(self):
+        class FakeSandbox:
+            def __init__(self, root):
+                self.root = Path(root)
+
+            def write_home_file(self, folder, name, text):
+                directory = self.root / folder
+                directory.mkdir(parents=True, exist_ok=True)
+                (directory / name).write_text(text, encoding="utf-8")
+                return f"/home/agent/{folder}/{name}"
+
+            def home_path(self, *parts):
+                return self.root.joinpath(*parts)
+
+        seen = {}
+
+        class Done:
+            returncode = 0
+
+            async def communicate(self):
+                return (b'{"status": "SUCCESS", "response": "ok", "usage": {}}'), b""
+
+        sandbox = FakeSandbox(self.cwd / "home")
+
+        async def runner(argv, cwd, env, timeout):
+            seen["argv"] = list(argv)
+            for word in argv:
+                match = re.search(r'"([^"]+\.txt)"', word)
+                if match:
+                    seen["pointer"] = match.group(1)
+                    host = sandbox.home_path(".swarmly-prompts", Path(match.group(1)).name)
+                    seen["host"], seen["content"] = host, host.read_text(encoding="utf-8")
+            return Done()
+
+        adapter = self._base_adapter(runner)
+        adapter.sandbox = sandbox
+        reply = asyncio.run(adapter.respond(
+            IncomingMessage(text=self.PROMPT, author_alias="Admin")))
+
+        self.assertTrue(reply.ok, reply.error)
+        self.assertLess(self._chars(seen["argv"]), ARGV_PROMPT_LIMIT)
+        self.assertTrue(seen["pointer"].startswith("/home/agent/.swarmly-prompts/"))
+        self.assertIn(self.PROMPT, seen["content"])
+        self.assertFalse(seen["host"].exists(),
+                         "the sandbox prompt file must be removed after the run")
+
+    def test_antigravity_adapter_removes_the_prompt_file_when_the_run_fails(self):
+        seen = {}
+
+        class Failed:
+            returncode = 1
+
+            async def communicate(self):
+                return b"", b"boom"
+
+        async def runner(argv, cwd, env, timeout):
+            for word in argv:
+                match = re.search(r'"([^"]+\.txt)"', word)
+                if match:
+                    seen["path"] = Path(match.group(1))
+                    seen["content"] = seen["path"].read_text(encoding="utf-8")
+            return Failed()
+
+        reply = asyncio.run(self._base_adapter(runner).respond(
+            IncomingMessage(text=self.PROMPT, author_alias="Admin")))
+
+        self.assertFalse(reply.ok)
+        self.assertIn(self.PROMPT, seen["content"])
+        self.assertFalse(seen["path"].exists(),
+                         "a failed run must still remove its prompt file")
 
 
 def load_tests(loader, tests, pattern):

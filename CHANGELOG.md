@@ -8,6 +8,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **A long Antigravity prompt no longer fails to start with WinError 206.** `agy -p` and
+  `agentapi send-message` both took the whole prompt as one argv element, so a prompt past
+  Windows' 32,767-character command-line limit could not start the process. A prompt over the
+  command-line budget is now written to a private file (the sandbox home when sandboxed) and
+  the CLI is pointed at it by a short instruction; the file is removed after the `agy -p` run,
+  or kept for the live IDE turn to read and pruned within a day on the `agentapi` path. (#855)
 - **A new topic answers at once instead of after its dev environment install.** The first
   turn in a topic's fresh worktree waited for the whole `.venv` setup (4 to 11 minutes on a
   Windows host), so a person who opened a second project saw minutes of silence that read as

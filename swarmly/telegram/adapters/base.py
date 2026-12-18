@@ -25,6 +25,7 @@ import shutil
 import signal
 import tempfile
 import time
+import uuid
 from abc import ABC, abstractmethod
 from pathlib import Path
 from dataclasses import dataclass, field
@@ -112,8 +113,15 @@ _ON_WINDOWS = os.name == "nt"
 
 #: Windows caps a whole command line at 32,767 characters; past it CreateProcess fails with
 #: WinError 206 and the turn never starts (live, 22 Oct). A prompt that would push the line
-#: over this goes through stdin instead, for an adapter whose CLI reads it there.
+#: over this goes through stdin instead, for an adapter whose CLI reads it there, or through
+#: a prompt file the CLI is pointed at when it has no stdin prompt option (``agy -p``, #855).
 ARGV_PROMPT_LIMIT = 24_000
+
+
+def prompt_file_pointer(path: str) -> str:
+    """The short instruction that sends a CLI to its full prompt file instead of argv (#855)."""
+    return (f'Read the full instructions in "{path}" and follow them exactly; '
+            "that file is the message you were asked to handle.")
 
 
 class BatchFileRefused(RuntimeError):
@@ -851,6 +859,9 @@ class SubprocessAdapter(AgentAdapter):
 
     #: Whether this CLI reads the prompt from stdin when argv carries none (``claude -p``).
     STDIN_PROMPT = False
+    #: Whether an overlong prompt should move to a file the CLI is pointed at, for a CLI
+    #: with no stdin prompt option (``agy -p``, #855).
+    PROMPT_FILE = False
     #: Added to the error when a run exits 0 and prints nothing: what usually causes that.
     EMPTY_OUTPUT_HINT = ""
 
@@ -866,6 +877,46 @@ class SubprocessAdapter(AgentAdapter):
         if out and out[-1] == "--":                 # nothing positional follows it any more
             out = out[:-1]
         return out, prompt
+
+    def _write_prompt_file(self, prompt: str) -> Tuple[str, Callable[[], None]]:
+        """Write *prompt* somewhere the CLI can read, and return ``(path, cleanup)`` (#855).
+
+        In the Docker sandbox the container cannot see the host's temp folder, so the file
+        goes in its home; a host run gets a private temp file. Both are removed once the run
+        has ended."""
+        name = f"prompt-{uuid.uuid4().hex}.txt"
+        if self.sandbox is not None:
+            place = self.sandbox.write_home_file(".swarmly-prompts", name, prompt)
+            host = self.sandbox.home_path(".swarmly-prompts", name)
+
+            def cleanup() -> None:
+                try:
+                    host.unlink()
+                except OSError:
+                    pass
+            return place, cleanup
+        fd, path = tempfile.mkstemp(prefix="swarmly-prompt-", suffix=".txt")
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(prompt)
+
+        def cleanup() -> None:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        return path, cleanup
+
+    def prompt_file_off_argv(self, argv: List[str], prompt: str
+                             ) -> Tuple[List[str], Optional[Callable[[], None]]]:
+        """``(argv, cleanup)``: an overlong prompt moves to a file the CLI is pointed at,
+        when this CLI has no stdin prompt (``agy -p``); otherwise argv is unchanged (#855)."""
+        if not self.PROMPT_FILE or not prompt or not any(prompt in word for word in argv):
+            return argv, None
+        if sum(len(word) + 3 for word in argv) <= ARGV_PROMPT_LIMIT:
+            return argv, None
+        place, cleanup = self._write_prompt_file(prompt)
+        pointer = prompt_file_pointer(place)
+        return [word.replace(prompt, pointer) for word in argv], cleanup
 
     # -- command construction ----------------------------------------------------------
     def build_argv(self, prompt: str) -> List[str]:
@@ -1145,6 +1196,7 @@ class SubprocessAdapter(AgentAdapter):
         if rules:
             argv = self.add_system_rules(argv, rules)
         argv, stdin_text = self.prompt_off_argv(argv, prompt)
+        argv, prompt_cleanup = self.prompt_file_off_argv(argv, prompt)
         self._stdin_text.set(stdin_text)
         started = time.monotonic()
         try:
@@ -1176,6 +1228,9 @@ class SubprocessAdapter(AgentAdapter):
         except PermissionError as exc:
             return AdapterReply(ok=False, error=f"{self.alias} permission error (check binary path, cwd, or directory collision): {exc}",
                                 duration_seconds=time.monotonic() - started)
+        finally:
+            if prompt_cleanup is not None:
+                prompt_cleanup()
 
         duration = time.monotonic() - started
         out = _decode(stdout)
