@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from swarmly.telegram import authority, control as ct
 from swarmly.telegram.config import ProjectSettings
@@ -94,10 +95,10 @@ class TestScratchAndWorktreeFolders(OrphanChannelCase):
                               "members": {"Hermes": {"roles": ["coordinator"]}}}}))
         reply = self.cleanup("preview")
         self.assertIn("Folders (2)", reply)
-        # Production resolves the shared cwd; on Windows that expands an 8.3 short name.
-        self.assertIn(str(scratch.resolve()), reply)
+        # Relative to adapter.cwd, never an absolute host path (#868).
+        self.assertIn("_scratch/topic-42", reply)
         self.assertIn("2.0 KB", reply)
-        self.assertIn(str(wt), reply)
+        self.assertIn("app/.swarmly-worktrees/topic-12", reply)
         self.assertRegex(reply, r"worktree .*topic-12 \([0-9.]+ (?:B|KB)\)")
         self.assertIn("would delete", reply)          # the old scratch folder
         self.assertTrue(scratch.exists())
@@ -111,9 +112,9 @@ class TestScratchAndWorktreeFolders(OrphanChannelCase):
         reply = self.cleanup()
         self.assertFalse(old.exists())
         self.assertTrue(recent.exists())
-        self.assertIn(str(old.resolve()), reply)
+        self.assertIn("_scratch/topic-42", reply)
         self.assertIn("deleted", reply)
-        self.assertIn(str(recent.resolve()), reply)
+        self.assertIn("_scratch/topic-43", reply)
 
     def test_a_dirty_scratch_git_repo_is_kept_and_reported(self):
         repo = self.scratch(44)
@@ -215,6 +216,133 @@ class TestScratchAndWorktreeFolders(OrphanChannelCase):
         reply = self.cleanup()
         self.assertFalse(scratch.exists(), reply)
         self.assertIn("deleted", reply)
+
+    def test_cleanup_replies_show_relative_paths_never_host_paths(self):
+        old = self.scratch(42)
+        (old / "work.txt").write_text("x\n", encoding="utf-8")
+        self._age(old)
+        repo = real_repo(self.root / "app")
+        wt = make_worktree(repo, 12)
+        self.channel = make_channel(make_config(
+            adapter={"type": "echo", "cwd": str(self.root)},
+            projects={"app": {"repo": REPO, "cwd": str(repo), "topics": [12],
+                              "worktrees": True,
+                              "members": {"Hermes": {"roles": ["coordinator"]}}}}))
+        preview = self.cleanup("preview")
+        reply = self.cleanup()
+        for text in (preview, reply):
+            self.assertNotIn(str(self.root), text)
+            self.assertNotIn(str(Path(self._tmp.name)), text)
+            self.assertIn("_scratch/topic-42", text)
+            self.assertIn("app/.swarmly-worktrees/topic-12", text)
+        self.assertFalse(old.exists())
+        self.assertTrue(wt.exists())
+
+    def test_worktree_outside_adapter_cwd_is_still_shown_without_a_host_path(self):
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        repo = real_repo(self.root / "elsewhere" / "app")
+        wt = make_worktree(repo, 12)
+        self.channel = make_channel(make_config(
+            adapter={"type": "echo", "cwd": str(workspace)},
+            projects={"app": {"repo": REPO, "cwd": str(repo), "topics": [12],
+                              "worktrees": True,
+                              "members": {"Hermes": {"roles": ["coordinator"]}}}}))
+        preview = self.cleanup("preview")
+        self.assertTrue(wt.exists())
+        self.assertNotIn(str(self.root), preview)
+        self.assertNotIn(str(Path(self._tmp.name)), preview)
+        self.assertIn("app/.swarmly-worktrees/topic-12", preview)
+
+    def test_old_scratch_over_depth_cap_is_kept_not_deleted(self):
+        scratch = self.scratch(42)
+        deep = scratch
+        for i in range(12):
+            deep = deep / f"level-{i}"
+        deep.mkdir(parents=True)
+        (deep / "work.txt").write_text("x\n", encoding="utf-8")
+        self._age(scratch)
+        reply = self.cleanup()
+        self.assertTrue(scratch.exists())
+        self.assertIn("kept: walk limit reached", reply)
+        self.assertIn("_scratch/topic-42", reply)
+        self.assertNotIn(str(self.root), reply)
+
+    def test_old_scratch_over_entry_cap_is_kept_not_deleted(self):
+        scratch = self.scratch(42)
+        bulk = scratch / "many"
+        bulk.mkdir()
+        for i in range(1100):
+            (bulk / f"f{i}.txt").write_text("", encoding="utf-8")
+        self._age(scratch)
+        reply = self.cleanup()
+        self.assertTrue(scratch.exists())
+        self.assertIn("kept: walk limit reached", reply)
+        self.assertIn("_scratch/topic-42", reply)
+        self.assertNotIn(str(self.root), reply)
+
+    def test_walk_skips_heavy_dirs_and_git_internals(self):
+        scratch = self.scratch(42)
+        for heavy in ("node_modules", ".venv"):
+            deep = scratch / heavy
+            for i in range(12):
+                deep = deep / f"level-{i}"
+            deep.mkdir(parents=True)
+            (deep / "work.txt").write_text("x\n", encoding="utf-8")
+        git_repo = self._git_repo(self.scratch(43))
+        git(git_repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        internals = git_repo / ".git" / "objects" / "many"
+        internals.mkdir(parents=True)
+        for i in range(1100):
+            (internals / f"obj{i}").write_text("", encoding="utf-8")
+        self._age(scratch)
+        self._age(git_repo)
+        reply = self.cleanup()
+        self.assertFalse(scratch.exists(), reply)
+        self.assertFalse(git_repo.exists(), reply)
+
+    def test_folder_size_skips_heavy_dirs_and_is_bounded(self):
+        from swarmly.telegram.projects import folder_size
+        folder = self.root / "sized"
+        folder.mkdir()
+        (folder / "keep.txt").write_bytes(b"x" * 10)
+        for heavy in ("node_modules", ".venv", ".git"):
+            (folder / heavy).mkdir()
+            (folder / heavy / "big.bin").write_bytes(b"y" * 100000)
+        self.assertEqual(folder_size(folder), 10)
+        many = folder / "many"
+        many.mkdir()
+        for i in range(1100):
+            (many / f"f{i}").write_bytes(b"z" * 10)
+        self.assertLess(folder_size(folder), 10 + 1100 * 10)
+
+    def test_age_cleanup_keeps_dirty_scratch_logs_and_lists_it(self):
+        dirty = self._git_repo(self.scratch(44), dirty=True)
+        self._age(dirty)
+        with self.assertLogs("swarmly.telegram.cleanup", level="WARNING") as caught:
+            reply = self.cleanup()
+        self.assertTrue(dirty.exists())
+        self.assertIn("kept: uncommitted changes", reply)
+        self.assertIn("_scratch/topic-44", reply)
+        self.assertNotIn(str(self.root), reply)
+        self.assertTrue(any("uncommitted changes" in line for line in caught.output),
+                        caught.output)
+
+    def test_removal_failure_reply_never_leaks_host_paths(self):
+        old = self.scratch(45)
+        self._age(old)
+        from swarmly.telegram import channel as channel_mod
+
+        def boom(path, root):
+            raise OSError(f"refusing to remove outside {Path(root).resolve()}: "
+                          f"{Path(path).resolve()}")
+
+        with mock.patch.object(channel_mod, "remove_tree_no_follow", boom):
+            reply = self.cleanup()
+        self.assertTrue(old.exists())
+        self.assertIn("_scratch/topic-45", reply)
+        self.assertNotIn(str(self.root), reply)
+        self.assertNotIn(str(Path(self._tmp.name)), reply)
 
     def test_scratch_days_zero_disables_age_cleanup_and_negative_is_refused(self):
         old = self.scratch(42)
@@ -431,6 +559,16 @@ class TestDeletedTopicFolders(OrphanChannelCase):
         self.assertIn("deleted 1 topic(s)", reply)
         self.assertIn("scratch", reply)
 
+    def test_deleting_a_topic_reports_its_scratch_folder_relative(self):
+        folder = self.scratch(42)
+        self.channel.bot = self.Bot()
+        self.channel.topics.remember(GROUP, 42, "Orphan")
+        reply = self.cleanup("topic", "42")
+        self.assertFalse(folder.exists())
+        self.assertIn("_scratch/topic-42", reply)
+        self.assertNotIn(str(self.root), reply)
+        self.assertNotIn(str(Path(self._tmp.name)), reply)
+
     def test_deleting_a_topic_keeps_a_dirty_scratch_folder_and_reports_it(self):
         folder = self.scratch(43)
         git(folder, "init", "-q")
@@ -552,7 +690,7 @@ class TestWindowsJunctionCleanup(OrphanChannelCase):
         self._age(scratch)
         preview = self.cleanup("preview")
         self.assertTrue(victim.exists())
-        self.assertIn(str(scratch.resolve()), preview)
+        self.assertIn("_scratch/topic-50", preview)
         self.assertNotIn("4.0 KB", preview)
         reply = self.cleanup()
         self.assertTrue(victim.exists())
