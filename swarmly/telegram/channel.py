@@ -16951,16 +16951,19 @@ class AgentChannel:
         place = (int(found[0]), int(found[1]))
         return place if self._work_topic(place) else None
 
-    def topic_for_text(self, text: str) -> Optional[Tuple[int, int]]:
+    def topic_for_text(self, text: str, repo: Optional[str] = None) -> Optional[Tuple[int, int]]:
         """The topic already about an issue or PR *text* names, if any (the GitHub watch: a
         notice or turn about #N goes there): the topics' **explicit** links, and nothing
-        guessed from what was said in the chat (#472, design §6 phase 9c)."""
-        return self._linked_topic(text)
+        guessed from what was said in the chat (#472, design §6 phase 9c). With *repo* given,
+        the lookup is scoped to that repository (#875), so #N in another repo never matches."""
+        return self._linked_topic(text, repo=repo)
 
-    def _linked_topic(self, text: str) -> Optional[Tuple[int, int]]:
+    def _linked_topic(self, text: str, repo: Optional[str] = None) -> Optional[Tuple[int, int]]:
         """The work topic explicitly linked to an issue or PR *text* names; never one guessed
         from what was said in the chat."""
-        found = self.state_link.topic_for_refs(issue_refs(text or ""))
+        refs = issue_refs(text or "")
+        found = (self.state_link.topic_for_refs(refs) if repo is None
+                 else self.state_link.topic_for_refs(refs, repo=repo))
         return found if found is not None and self._work_topic(found) else None
 
     def _handle_topic_pin(self, event: ChannelEvent) -> Optional[str]:

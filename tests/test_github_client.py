@@ -263,6 +263,39 @@ class TestGitHubClient(unittest.TestCase):
             with self.assertRaises(GitHubError):
                 self.client.issues_with_label("repo", "tracking")
 
+    def test_issue_comments_reads_repo_comments_since_a_cursor(self):
+        """#875: read issue and PR conversation comments directly from the repo endpoint."""
+        self.assertTrue(hasattr(self.client, "issue_comments"),
+                        "GitHubClient.issue_comments is missing")
+        raw = [
+            {"id": 7847658336, "user": {"login": "alice"}, "body": "hello",
+             "created_at": "2026-12-18T09:00:00Z", "updated_at": "2026-12-18T09:01:00Z",
+             "issue_url": "https://api.github.com/repos/o/r/issues/286",
+             "html_url": "https://github.com/o/r/pull/286#issuecomment-7847658336"},
+            {"id": 7847658337, "user": {"login": "bob"}, "body": "second",
+             "created_at": "2026-12-18T09:02:00Z", "updated_at": "2026-12-18T09:02:00Z",
+             "issue_url": "https://api.github.com/repos/o/r/issues/287",
+             "html_url": "https://github.com/o/r/issues/287#issuecomment-7847658337"},
+        ]
+        with patch.object(self.client, "_run", return_value=(0, json.dumps(raw), "")) as run:
+            comments = self.client.issue_comments("o/r", since="2026-12-18T08:00:00Z")
+        self.assertEqual([(c.id, c.number, c.author, c.body) for c in comments],
+                         [("7847658336", 286, "alice", "hello"),
+                          ("7847658337", 287, "bob", "second")])
+        self.assertEqual(comments[0].url,
+                         "https://github.com/o/r/pull/286#issuecomment-7847658336")
+        endpoint = run.call_args[0][0][-1]
+        self.assertIn("repos/o/r/issues/comments", endpoint)
+        self.assertIn("since=2026-12-18", endpoint)
+
+    def test_issue_comments_raises_when_gh_cannot_answer(self):
+        self.assertTrue(hasattr(self.client, "issue_comments"),
+                        "GitHubClient.issue_comments is missing")
+        with patch.object(self.client, "_run",
+                          return_value=(1, "", "HTTP 401: Bad credentials")):
+            with self.assertRaises(GitHubError):
+                self.client.issue_comments("o/r")
+
     def test_issue_close_info_reads_who_closed_it_and_when(self):
         out = "efty-swarm-bot\t2026-12-18T11:09:54Z\n"
         with patch.object(self.client, "_run", return_value=(0, out, "")) as run:

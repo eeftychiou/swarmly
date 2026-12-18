@@ -78,6 +78,24 @@ class RepoCITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.adapter.received), 1)
         self.assertIn("Fix the failing checks", self.adapter.received[0].text)
 
+    async def test_a_ci_wake_uses_the_repo_scoped_registry_link_not_the_first_topic(self):
+        from types import SimpleNamespace
+        make = self.watcher([[checks(230, "474778a", "pending")],
+                             [checks(230, "474778a", "success")]])
+
+        def linked():
+            watcher = make()
+            watcher.channel.state_link = SimpleNamespace(
+                topic_for_refs=lambda refs, repo=None, role=None:
+                (GROUP, 55) if repo == "example-org/webapp" and "#230" in refs else None)
+            watcher.channel.topic_for_text.return_value = (GROUP, 4444)
+            return watcher
+
+        await self.poll(linked)
+        outcome = await self.poll(linked)
+        self.assertEqual(outcome.delivered_topics, [(GROUP, 55)])
+        self.assertEqual(len(self.adapter.received), 1)
+
     async def test_a_run_already_finished_when_first_seen_wakes_nobody(self):
         """The first poll after a deploy must not replay every old result."""
         make = self.watcher([[checks(229, "7f23954", "success"), checks(231, "50fc5ae", "failure")],

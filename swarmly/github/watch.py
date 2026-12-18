@@ -13,6 +13,7 @@ from __future__ import annotations
 import dataclasses
 import datetime
 import asyncio
+import hashlib
 import inspect
 import json
 import logging
@@ -50,6 +51,27 @@ REFIRE_REASONS = frozenset({"mention", "team_mention", "review_requested", "assi
 #: what its own runner just did.
 CI_REASONS = frozenset({"ci_activity", "workflow_run"})
 CI_SUBJECTS = frozenset({"CheckSuite", "WorkflowRun", "CheckRun"})
+
+#: Notification reasons a new comment can produce on a thread (#875). Only these use the
+#: comment fingerprint to de-duplicate a notification against direct comment polling; a
+#: review request or assignment on the same thread is a different event and still fires.
+COMMENT_REASONS = frozenset({"comment", "mention", "team_mention", "author"})
+
+
+def comment_fingerprint(repo: str, number: Optional[int], author: str,
+                        created_at: str, body: str) -> str:
+    """A stable identity for a comment seen through two paths (#875).
+
+    Direct polling knows GitHub's numeric comment id; a notification only carries the
+    thread's last comment as ``issue_view``/``pr_view`` returned it. The fingerprint over
+    repo#number, author, created time and body lets both paths recognise the same event.
+    """
+    if number is None:
+        return ""
+    who = str(author or "").strip().lstrip("@").lower()
+    digest = hashlib.sha1(str(body or "").encode("utf-8", "replace")).hexdigest()[:16]
+    return f"{str(repo or '').lower()}#{int(number)}|{who}|{str(created_at or '').strip()}|{digest}"
+
 
 #: A turn that failed leaves its notification unread, so the next poll picks it up again --
 #: without turning one broken turn into a hot loop. Between attempts the thread waits
@@ -201,6 +223,13 @@ class NotificationState:
     monitor_seen: Dict[str, List[str]] = field(default_factory=dict)
     monitor_pending: Dict[str, List[str]] = field(default_factory=dict)
     monitor_turns: Dict[str, List[float]] = field(default_factory=dict)
+    #: #875: repo -> ISO-8601 GitHub update stamp of the newest issue/PR comment read.
+    comment_cursors: Dict[str, str] = field(default_factory=dict)
+    #: #875: comment id -> stamp: direct-polling de-dupe by event identity.
+    processed_comments: Dict[str, str] = field(default_factory=dict)
+    #: #875: comment fingerprint -> stamp: lets a notification and direct polling recognise
+    #: the same human comment and deliver it once.
+    comment_keys: Dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: Optional[Path]) -> "NotificationState":
@@ -288,13 +317,21 @@ class NotificationState:
                             except (TypeError, ValueError):
                                 continue
                         monitor_turns[str(k)] = kept_turns
+            def _string_map(name: str) -> Dict[str, str]:
+                raw = data.get(name)
+                if not isinstance(raw, dict):
+                    return {}
+                return {str(k): str(v) for k, v in raw.items()}
             return cls(processed_ids=processed, last_poll=data.get("last_poll"),
                        failures=failures, tracking_open=tracking_open,
                        round_reports=round_reports, pending_reports=pending_reports,
                        blocked_closes=blocked_closes, blocked_reported=blocked_reported,
                        parent_notes=parent_notes,
                        monitor_baseline=monitor_baseline, monitor_seen=monitor_seen,
-                       monitor_pending=monitor_pending, monitor_turns=monitor_turns)
+                       monitor_pending=monitor_pending, monitor_turns=monitor_turns,
+                       comment_cursors=_string_map("comment_cursors"),
+                       processed_comments=_string_map("processed_comments"),
+                       comment_keys=_string_map("comment_keys"))
         except Exception as exc:
             logger.warning("could not load notification state from %s: %s", path, exc)
             return cls()
@@ -318,6 +355,9 @@ class NotificationState:
                 "monitor_seen": self.monitor_seen,
                 "monitor_pending": self.monitor_pending,
                 "monitor_turns": self.monitor_turns,
+                "comment_cursors": self.comment_cursors,
+                "processed_comments": self.processed_comments,
+                "comment_keys": self.comment_keys,
             }
             tmp = path.with_suffix(f".tmp-{os.getpid()}-{int(time.time())}")
             tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
@@ -345,6 +385,33 @@ class NotificationState:
             keys = list(self.processed_ids.keys())[:-1000]
             for k in keys:
                 self.processed_ids.pop(k, None)
+
+    def comment_processed(self, comment_id: str) -> bool:
+        """Whether *comment_id* was already delivered (#875)."""
+        return str(comment_id) in self.processed_comments
+
+    def mark_comment(self, comment_id: str, ts: Optional[str] = None) -> None:
+        """Record a comment id as handled, so the next poll never delivers it again."""
+        key = str(comment_id)
+        self.processed_comments.pop(key, None)
+        self.processed_comments[key] = ts or _utc()
+        if len(self.processed_comments) > 2000:
+            for old in list(self.processed_comments)[:-1000]:
+                self.processed_comments.pop(old, None)
+
+    def comment_key_seen(self, key: str) -> bool:
+        """Whether a comment with this source-independent fingerprint was delivered (#875)."""
+        return str(key) in self.comment_keys if key else False
+
+    def mark_comment_key(self, key: str, ts: Optional[str] = None) -> None:
+        """Record a comment fingerprint so the other delivery path does not repeat it."""
+        if not key:
+            return
+        self.comment_keys.pop(str(key), None)
+        self.comment_keys[str(key)] = ts or _utc()
+        if len(self.comment_keys) > 2000:
+            for old in list(self.comment_keys)[:-1000]:
+                self.comment_keys.pop(old, None)
 
     def record_failure(self, notif_id: str, poll_minutes: int = 5) -> int:
         """Count a failed turn and set when the thread may be retried; return the count."""
@@ -993,16 +1060,32 @@ class GitHubWatcher:
             return None
         state_link = getattr(self.channel, "state_link", None)
         lookup = getattr(state_link, "topic_for_refs", None)
-        if not callable(lookup):
-            return None
-        try:
-            found = lookup([f"#{int(number)}"], repo=repo, role=role)
-        except Exception:                              # noqa: BLE001 - a lookup never kills a poll
-            logger.debug("github: no registry link lookup for %s#%s", repo, number,
-                         exc_info=True)
-            return None
-        if isinstance(found, tuple) and len(found) == 2:
-            return int(found[0]), found[1]
+        if callable(lookup):
+            try:
+                found = lookup([f"#{int(number)}"], repo=repo, role=role)
+            except Exception:                          # noqa: BLE001 - a lookup never kills a poll
+                logger.debug("github: no registry link lookup for %s#%s", repo, number,
+                             exc_info=True)
+                found = None
+            if isinstance(found, tuple) and len(found) == 2:
+                return int(found[0]), found[1]
+        # A channel double without a registry state link can still answer the old lookup;
+        # the real AgentChannel always passes *repo* into both paths (#875).
+        finder = getattr(self.channel, "topic_for_text", None)
+        if callable(finder):
+            try:
+                found = finder(f"#{int(number)}", repo=repo)
+            except TypeError:
+                try:
+                    found = finder(f"#{int(number)}")
+                except Exception:                      # noqa: BLE001 - keep the default
+                    return None
+            except Exception:                          # noqa: BLE001 - a lookup never kills a poll
+                logger.debug("github: no topic lookup for %s#%s", repo, number,
+                             exc_info=True)
+                return None
+            if isinstance(found, tuple) and len(found) == 2:
+                return int(found[0]), found[1]
         return None
 
     def _event_place(self, project: Any, repo: str, number: Optional[int], *,
@@ -1033,6 +1116,173 @@ class GitHubWatcher:
             if clean:
                 names.add(clean)
         return names
+
+    def _is_swarm_author(self, author: str) -> bool:
+        """Whether a GitHub comment author is one of this swarm's own accounts/bots."""
+        who = str(author or "").strip().lstrip("@").lower()
+        if not who:
+            return False
+        return who in self._swarm_names() or who in self._swarm_logins()
+
+    @staticmethod
+    def _item_link(repo: str, number: Optional[int], subject_type: str = "") -> str:
+        """Human GitHub URL for the event line (issue or pull request), or ``""``."""
+        if not repo or number is None:
+            return ""
+        kind = "pull" if str(subject_type or "") == "PullRequest" else "issues"
+        return f"https://github.com/{repo}/{kind}/{int(number)}"
+
+    @staticmethod
+    def _comment_field(comment: Any, name: str, default: Any = "") -> Any:
+        """Read a comment field from an object or a mapping (client or test double)."""
+        if isinstance(comment, dict):
+            return comment.get(name, default)
+        return getattr(comment, name, default)
+
+    async def _poll_comments(self, project: Any, router: Optional[ProjectRouter],
+                             outcome: GitHubPollOutcome) -> None:
+        """Deliver new human issue/PR comments read directly from the repo (#875).
+
+        Direct polling sees comments on threads the bot never subscribed to, so it cannot rely
+        on notifications. Comments are de-duplicated by GitHub comment id and cross-checked
+        with the notification path's fingerprint; a comment written by one of the swarm's own
+        bots is skipped. A human comment wakes the topic's coordinator in the topic the
+        repo-scoped registry link names, else the project's home topic, else General.
+        """
+        repo = str(getattr(project, "repo", "") or "")
+        lister = getattr(self.client, "issue_comments", None)
+        if not repo or not callable(lister):
+            return
+        cursor = self.state.comment_cursors.get(repo) or ""
+        if not cursor:
+            # #881 security: with no cursor yet, never start from the repo's oldest comment
+            # (backlog_hours: 0 means no cutoff, not "replay all history"). Seed the cursor at
+            # the backlog cutoff when one is configured, else at now, and deliver nothing older.
+            github = self.config.github
+            backlog = float(getattr(github, "backlog_hours", 0) or 0) if github else 0.0
+            cutoff = _utc(self._now() - backlog * 3600.0) if backlog > 0 else _utc(self._now())
+            cursor = cutoff
+            self.state.comment_cursors[repo] = cursor
+        since: Optional[str] = cursor
+        try:
+            fetched = await self._gh(lister, repo, since)
+        except Exception as exc:                           # noqa: BLE001 - a poll must survive
+            outcome.errors.append(f"{repo} comments: {exc}")
+            logger.warning("comments for %s could not be polled: %s", repo, exc)
+            return
+        if not isinstance(fetched, list):
+            return                                         # a test/dumb double with no answer
+        comments = fetched
+        new_cursor = cursor
+
+        def advance(stamp: str) -> None:
+            nonlocal new_cursor
+            if stamp and stamp > new_cursor:
+                new_cursor = stamp
+
+        def stamp_of(comment: Any) -> str:
+            return str(self._comment_field(comment, "updated_at", "")
+                       or self._comment_field(comment, "created_at", "") or "")
+
+        # Drop anything older than the seeded/current cursor even if a client ignored `since`.
+        fresh = [c for c in comments if not stamp_of(c) or stamp_of(c) >= cursor]
+        ordered = sorted(fresh, key=lambda c: (stamp_of(c),
+                                               str(self._comment_field(c, "id", ""))))
+        for raw in ordered:
+            cid = str(self._comment_field(raw, "id", "") or "")
+            stamp = stamp_of(raw)
+            if not cid:
+                advance(stamp)
+                continue
+            if self.state.comment_processed(cid):
+                advance(stamp)
+                continue
+            number_raw = self._comment_field(raw, "number", None)
+            try:
+                number = int(number_raw) if number_raw is not None else None
+            except (TypeError, ValueError):
+                number = None
+            if number is None:
+                self.state.mark_comment(cid, stamp)
+                advance(stamp)
+                continue
+            author = str(self._comment_field(raw, "author", "") or "")
+            body = str(self._comment_field(raw, "body", "") or "")
+            created = str(self._comment_field(raw, "created_at", "") or "")
+            url = str(self._comment_field(raw, "url", "") or "")
+            fingerprint = comment_fingerprint(repo, number, author, created, body)
+            if self.state.comment_key_seen(fingerprint):
+                self.state.mark_comment(cid, stamp)
+                advance(stamp)
+                continue
+            if self._is_swarm_author(author):
+                self.state.mark_comment(cid, stamp)
+                advance(stamp)
+                logger.debug("github comment %s on %s#%s is the swarm's own; skipped",
+                             cid, repo, number)
+                continue
+            failure_key = f"comment:{cid}"
+            if self.state.backing_off(failure_key):
+                logger.debug("comment %s on %s#%s is backing off after a failed turn",
+                             cid, repo, number)
+                outcome.turns_skipped += 1
+                break
+            place = self._event_place(project, repo, number)
+            chat_id, thread_id = place
+            blocked = self._refused_topic(chat_id, thread_id)
+            if blocked:
+                self.state.mark_comment(cid, stamp)
+                self.state.mark_comment_key(fingerprint, stamp)
+                advance(stamp)
+                outcome.errors.append(
+                    f"comment {cid} on {repo}#{number}: refused: {blocked}")
+                logger.error("comment %s on %s#%s refused: %s", cid, repo, number, blocked)
+                continue
+            excerpt = body.strip()[:200]
+            text = (f"GitHub comment on {repo}#{number} by "
+                    f"{author or 'a contributor'}: {excerpt}")
+            if url:
+                text += f"\n{url}"
+            try:
+                reply = await self._run_turn(project, chat_id, thread_id, text)
+            except Exception as exc:                       # noqa: BLE001 - one comment never kills a poll
+                outcome.errors.append(f"comment {cid} on {repo}#{number}: {exc}")
+                logger.exception("failed to deliver comment %s on %s#%s: %s",
+                                 cid, repo, number, exc)
+                reply = None
+            failed = (not getattr(reply, "ok", True)) if reply is not None else True
+            if not failed:
+                self.state.clear_failure(failure_key)
+                self.state.mark_comment(cid, stamp)
+                self.state.mark_comment_key(fingerprint, stamp)
+                advance(stamp)
+                outcome.turns_queued += 1
+                outcome.delivered_topics.append(place)
+                logger.info("comment %s on %s#%s queued in %s/%s", cid, repo, number,
+                            chat_id, thread_id)
+                continue
+            reason = str(getattr(reply, "error", "") or "the turn did not complete") \
+                if reply is not None else "the turn raised"
+            attempts = self.state.record_failure(
+                failure_key, poll_minutes=self.config.github.poll_minutes)
+            if attempts >= MAX_TURN_ATTEMPTS:
+                self.state.mark_comment(cid, stamp)
+                self.state.mark_comment_key(fingerprint, stamp)
+                advance(stamp)
+                outcome.errors.append(
+                    f"comment {cid} on {repo}#{number}: gave up after {attempts} failed "
+                    f"turns: {reason}")
+                logger.error("gave up on comment %s on %s#%s after %s failed turns: %s",
+                             cid, repo, number, attempts, reason)
+                continue
+            outcome.errors.append(
+                f"comment {cid} on {repo}#{number}: turn failed ({reason}); retry "
+                f"{attempts}/{MAX_TURN_ATTEMPTS}")
+            logger.warning("comment %s on %s#%s: turn failed (%s); retry %s/%s",
+                           cid, repo, number, reason, attempts, MAX_TURN_ATTEMPTS)
+            break
+        if new_cursor and new_cursor != self.state.comment_cursors.get(repo):
+            self.state.comment_cursors[repo] = new_cursor
 
     def _topic_phase_done_after(self, topic: Tuple[int, Optional[int]],
                                 closed_at: str) -> bool:
@@ -1088,8 +1338,11 @@ class GitHubWatcher:
         actor = str(actor or "").strip().lstrip("@").lower()
         closed_at = str(closed_at or "").strip()
         if not closed_by_us and actor and actor in self._swarm_logins():
-            logger.info("tracking close: %s#%s was closed by the swarm itself (%s); "
-                        "not waking a second round report", repo, number, actor)
+            # #880: this skip can lose the round report when the coordinator closed the issue
+            # before reporting or a shared login closed it by hand, so say so at warning with
+            # the item and the login.
+            logger.warning("tracking close: %s#%s was closed by the swarm itself (%s); "
+                           "not waking a second round report", repo, number, actor)
             return True
         if closed_at and self._topic_phase_done_after(topic, closed_at):
             logger.info("tracking close: %s#%s round already reported in %s/%s "
@@ -1137,14 +1390,9 @@ class GitHubWatcher:
         except (TypeError, ValueError):
             number_int = None
         if number_int is not None and self.channel is not None:
-            finder = getattr(self.channel, "topic_for_text", None)
-            if callable(finder):
-                try:
-                    found = finder(f"#{number_int}")
-                    if isinstance(found, tuple) and len(found) == 2:
-                        return True
-                except Exception:                          # noqa: BLE001 - keep checking
-                    logger.debug("monitoring: topic lookup failed for #%s", number_int, exc_info=True)
+            repo = str(getattr(project, "repo", "") or "")
+            if self._linked_topic(repo, number_int) is not None:
+                return True
         names = self._swarm_names()
         if not names:
             return False
@@ -1433,21 +1681,11 @@ class GitHubWatcher:
                 notifs = await self._gh(self.client.notifications, repo=repo)
             except GitHubError as exc:
                 # Not "nothing to do": a logged-out or missing gh would otherwise hide every
-                # missed ping behind a quiet, successful-looking poll.
+                # missed ping behind a quiet, successful-looking poll. Direct comment polling
+                # and tracking-close still run below.
                 outcome.errors.append(f"{repo}: {exc}")
-                continue
+                notifs = []
             outcome.notifications_seen += len(notifs)
-
-            # Determine topic for this project
-            topics = router.topics_of(pkey)
-            home_place = self._home_place(project)
-            if home_place is not None:
-                chat_id, thread_id = home_place
-            elif topics:
-                chat_id, thread_id = topics[0]
-            else:
-                chat_id = self.config.identity.home_channel_id or 0
-                thread_id = None
 
             # A round ends when its tracking issue closes (issue #25). Closing sends no
             # notification, so the poller watches the labelled open issues and wakes the
@@ -1477,43 +1715,56 @@ class GitHubWatcher:
                     logger.info("notification %s is older than github.backlog_hours: marked "
                                 "read without a turn", notif.id)
                     continue
-                # Check whether any of the project's topics recently handled this issue/PR
-                if self.channel is not None and num is not None and hasattr(self.channel, "has_recent_ref"):
-                    seen_in = topics or [(chat_id, thread_id)]
-                    if any(self.channel.has_recent_ref(c, t, repo, num) for c, t in seen_in):
-                        logger.info(
-                            "skipping notification %s for %s#%s: already handled in recent topic turns",
-                            notif.id, repo, num,
-                        )
-                        self.state.mark_processed(notif.id, notif.updated_at)
-                        if self.config.github.mark_read:
-                            await self._gh(self.client.mark_notification_read, notif.id)
-                        outcome.turns_skipped += 1
-                        continue
 
                 # Resolve user and context snippet
                 user = "a contributor"
                 snippet = notif.subject_title
+                last_comment = None
                 if notif.subject_type == "PullRequest" and num is not None:
                     pr = await self._gh(self.client.pr_view, repo, num)
                     if pr:
                         # #87 review: the *actor* is whoever spoke last, not the PR's author.
                         # Taking the author quieted a person's comment on a swarm-opened PR --
                         # the author was the bot, so the reply it owed was never written.
-                        last = pr.comments[-1] if pr.comments else None
-                        actor = (last.author if last and last.author else "") or pr.author
+                        last_comment = pr.comments[-1] if pr.comments else None
+                        actor = (last_comment.author if last_comment and last_comment.author
+                                 else "") or pr.author
                         user = actor or "a contributor"
-                        said = last.body[:200] if last and last.body else ""
+                        said = last_comment.body[:200] if last_comment and last_comment.body else ""
                         snippet = said or pr.title or snippet
                 elif num is not None:
                     issue = await self._gh(self.client.issue_view, repo, num)
                     if issue:
                         if issue.comments:
-                            user = issue.comments[-1].author or issue.author or "a contributor"
-                            snippet = issue.comments[-1].body[:200]
+                            last_comment = issue.comments[-1]
+                            user = last_comment.author or issue.author or "a contributor"
+                            snippet = last_comment.body[:200]
                         else:
                             user = issue.author or "a contributor"
                             snippet = issue.body[:200] if issue.body else issue.title
+
+                # #875: de-duplication is by event -- the notification's id/updated_at (above),
+                # or the comment identity shared with the direct comment poll below.
+                fingerprint = ""
+                if num is not None and last_comment is not None \
+                        and str(notif.reason or "").strip().lower() in COMMENT_REASONS:
+                    fingerprint = comment_fingerprint(
+                        repo, num, getattr(last_comment, "author", ""),
+                        getattr(last_comment, "created_at", ""),
+                        getattr(last_comment, "body", ""))
+                    if self.state.comment_key_seen(fingerprint):
+                        self.state.mark_processed(notif.id, notif.updated_at)
+                        if self.config.github.mark_read:
+                            await self._gh(self.client.mark_notification_read, notif.id)
+                        outcome.turns_skipped += 1
+                        logger.info("notification %s duplicates the comment already delivered "
+                                    "for %s#%s", notif.id, repo, num)
+                        continue
+
+                # The one routing function (#866/#875): explicit repo-scoped registry link,
+                # else the project's home topic, else General -- never the first topic.
+                place = self._event_place(project, repo, num)
+                chat_id, thread_id = place
 
                 # Issue #87: a bot's own machinery -- a CI run, a workflow -- and a bot's own
                 # activity never open a turn. One short line in the item's topic says what it
@@ -1526,7 +1777,10 @@ class GitHubWatcher:
                         await self._gh(self.client.mark_notification_read, notif.id)
                     outcome.quiet_skipped += 1
                     said = f"GitHub: {repo}#{num} — {quiet}; nothing to answer."
-                    await self._quiet_notice(chat_id, thread_id, num, said)
+                    link = self._item_link(repo, num, notif.subject_type)
+                    if link:
+                        said += f"\n{link}"
+                    await self._quiet_notice(chat_id, thread_id, said)
                     logger.info("notification %s: %s; posted one line, no turn", notif.id, quiet)
                     continue
 
@@ -1539,20 +1793,14 @@ class GitHubWatcher:
                     turn_text = f"GitHub notification: {user} mentioned you on {repo}#{num}: {snippet}"
                 else:
                     turn_text = f"GitHub notification ({notif.reason}): {user} on {repo}#{num}: {snippet}"
+                link = self._item_link(repo, num, notif.subject_type)
+                if link:
+                    turn_text += f"\n{link}"
 
-                # The topic already about this issue or PR gets the turn, not the project's
-                # default (General when no topic is bound): live, round 5.5, a CI failure on
-                # #230 was answered in General while the PR's work ran in its round topic.
-                where = (chat_id, thread_id)
-                finder = getattr(self.channel, "topic_for_text", None)
-                if callable(finder) and num is not None:
-                    try:
-                        found = finder(f"#{num}")
-                        if isinstance(found, tuple) and len(found) == 2:
-                            where = (int(found[0]), found[1])
-                    except Exception:                       # noqa: BLE001 - keep the default
-                        logger.debug("github: no topic lookup for #%s", num, exc_info=True)
-                turn_chat, turn_thread = where
+                # The topic explicitly linked to this repo and number gets the turn, else the
+                # project's home topic, else General: live, round 5.5, a CI failure on #230
+                # was answered in General while the PR's work ran in its round topic.
+                turn_chat, turn_thread = place
                 try:
                     ctx_ok = await self._run_turn_precheck(turn_chat, turn_thread, notif, outcome)
                     if not ctx_ok:
@@ -1584,6 +1832,8 @@ class GitHubWatcher:
                         continue
 
                     self.state.mark_processed(notif.id, notif.updated_at)
+                    if fingerprint:
+                        self.state.mark_comment_key(fingerprint, notif.updated_at)
                     if self.config.github.mark_read:
                         await self._gh(self.client.mark_notification_read, notif.id)
                     outcome.turns_queued += 1
@@ -1591,6 +1841,10 @@ class GitHubWatcher:
                 except Exception as exc:
                     outcome.errors.append(f"notification {notif.id}: {exc}")
                     logger.exception("failed to process notification %s: %s", notif.id, exc)
+
+            # #875: read issue/PR comments directly as well, so a comment on an unsubscribed
+            # thread still reaches the topic the registry links (or the home topic).
+            await self._poll_comments(project, router, outcome)
 
         # Issue #24: the same poll carries the CI wakes for the PRs this agent waits on --
         # even when every project is unmonitored or has no members (#827): those watches
@@ -1663,21 +1917,12 @@ class GitHubWatcher:
         return ""
 
     async def _quiet_notice(self, chat_id: int, thread_id: Optional[int],
-                            number: Optional[int], text: str) -> None:
+                            text: str) -> None:
         """One short line in the topic that owns the item, never a turn (#64, #87)."""
         if self.channel is None:
             return                           # the CLI path has nowhere to say it
-        chat, thread = chat_id, thread_id
-        finder = getattr(self.channel, "topic_for_text", None)
-        if callable(finder) and number is not None:
-            try:
-                found = finder(f"#{number}")
-                if isinstance(found, tuple) and len(found) == 2:
-                    chat, thread = int(found[0]), found[1]
-            except Exception:                       # noqa: BLE001 - keep the default topic
-                logger.debug("github: no topic lookup for #%s", number, exc_info=True)
         try:
-            await self.channel.send(text, chat_id=chat, thread_id=thread, notice=True)
+            await self.channel.send(text, chat_id=chat_id, thread_id=thread_id, notice=True)
         except Exception:                           # noqa: BLE001 - a notice never fails a poll
             logger.warning("github: could not post the status notice", exc_info=True)
 
@@ -1800,9 +2045,9 @@ class GitHubWatcher:
             return
         self._router = router
         self.ci_state.merge_from(self.ci_state_path)
-        home = int(self.config.identity.home_channel_id or 0)
-        topics = router.topics_of(project.key) if router is not None else []
-        default = topics[0] if topics else (home, None)
+        home = self._home_place(project)
+        default = home if home is not None else (
+            int(self.config.identity.home_channel_id or 0), None)
         wakes: List[Tuple[Dict[str, Any], PRChecks]] = []
         changed = False
         for checks in found:
@@ -1827,15 +2072,9 @@ class GitHubWatcher:
                 outcome.ci_watched += 1
                 continue                                  # in flight, or never seen running
             where = owed if owed is not None else default
-            finder = getattr(self.channel, "topic_for_text", None)
-            if owed is None and callable(finder):
-                hit = None
-                try:
-                    hit = finder(f"#{checks.number}")
-                except Exception:                         # noqa: BLE001 - treat as unlinked
-                    logger.debug("repo CI: no topic lookup for #%s", checks.number,
-                                 exc_info=True)
-                if not (isinstance(hit, tuple) and len(hit) == 2):
+            if owed is None:
+                linked = self._linked_topic(repo, checks.number)
+                if linked is None:
                     # No work topic is linked to this PR, so it is not the swarm's work: a
                     # PR the admin or another tool pushed to the same repo. Waking the
                     # coordinator on it started an unasked review round (live, 5 Dec:
@@ -1847,7 +2086,7 @@ class GitHubWatcher:
                     logger.debug("repo CI: %s#%s finished but no topic is linked to it; "
                                  "not waking the coordinator", repo, checks.number)
                     continue
-                where = (int(hit[0]), hit[1])
+                where = linked
             self.ci_state.mark_reported(key, revision)
             changed = True
             outcome.ci_watched += 1
@@ -1936,16 +2175,7 @@ class GitHubWatcher:
             except Exception:                             # noqa: BLE001 - the topic line stays
                 logger.warning("PR check: could not comment on %s#%s", repo, number)
             if self.channel is not None:
-                where = None
-                finder = getattr(self.channel, "topic_for_text", None)
-                if callable(finder):
-                    try:
-                        hit = finder(f"#{number}")
-                        where = hit if isinstance(hit, tuple) and len(hit) == 2 else None
-                    except Exception:                     # noqa: BLE001
-                        where = None
-                home = int(self.config.identity.home_channel_id or 0)
-                chat, thread = where or (home, None)
+                chat, thread = self._event_place(project, repo, number)
                 try:
                     await self.channel.send(f"🔎 {text}", chat_id=chat, thread_id=thread,
                                             silent=True, notice=True)

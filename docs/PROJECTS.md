@@ -23,7 +23,18 @@ In this model:
 In multi-agent engineering workflows, high-bandwidth collaboration requires two distinct communication planes:
 1. **Realtime plane (Telegram)**: Fast notifications, status updates, ping handoffs, and interactive human steering happen inside Telegram forum topics. Each topic represents a specific stream of work (e.g., a feature, an integration, or a maintenance track).
 2. **Durable plane (GitHub)**: The authoritative record of tasks, technical proposals, code reviews, and merged changes lives in GitHub issues and pull requests. Agents sign their durable actions (`— <alias>`), link issues, and create pull requests.
-3. **Missed-ping backstop**: If an agent misses a Telegram notification, a background watcher checks GitHub notifications at regular intervals (`github.poll_minutes`). Any missed review requests, assignments, or mentions queue turns in the bound Telegram topic, skipping items that were already addressed recently.
+3. **Missed-ping backstop**: If an agent misses a Telegram notification, a background watcher checks GitHub notifications at regular intervals (`github.poll_minutes`). Any missed review requests, assignments, or mentions queue turns in the bound Telegram topic.
+   **Event routing (`#875`)**: every GitHub event about `repo#N` -- comment, review,
+   mention, assignment, close, CI -- goes to the topic whose registry link names that
+   repository and number; if no topic links it, to the project's home topic; if there is
+   no home topic either, to General. Never the project's first topic. The watcher also
+   reads each project's repo comments directly (`issues/comments?since=`), so a comment on
+   a thread the bot never subscribed to still arrives; comments written by the swarm's own
+   bots are skipped. On a repo's first poll with no comment cursor the cursor is seeded at
+   now (or at the `backlog_hours` cutoff when one is set), so history is never replayed --
+   even with `backlog_hours: 0`. Events are de-duplicated by event identity (the
+   notification's id and `updated_at`, or the comment id), never dropped because the number
+   was mentioned in the topic within the last two hours.
    **Round end**: a tracking issue (the issue a round is tracked in) carries the
    `github.tracking_label` label. Closing one sends no GitHub notification, so the
    watcher remembers which labelled issues were open and wakes the **coordinator**
@@ -33,8 +44,10 @@ In multi-agent engineering workflows, high-bandwidth collaboration requires two 
    loudly) if that turn fails. It does not wake a second report when the coordinator
    already reported the round: when the swarm's own GitHub login closed the issue
    itself (not a parent the watcher closed because every slice landed), or when a
-   `PHASE: … done` was recorded in the linked topic at or after the close. Only an
-   agent whose `agent.role` is `coordinator` gets that turn; `tracking_label: ""`
+   `PHASE: … done` was recorded in the linked topic at or after the close. A skip based
+   only on the closing login is logged at warning with the repo#N and the login (`#880`),
+   because a shared login or an early close can hide a report that was never posted.
+   Only an agent whose `agent.role` is `coordinator` gets that turn; `tracking_label: ""`
    disables the watch.
    **A close only counts when the round is done.** The watcher reads the tracking
    issue's checklist (or, with no checklist, every `#N` in its body) and the state

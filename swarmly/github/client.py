@@ -36,6 +36,24 @@ class IssueComment:
 
 
 @dataclass
+class RepoComment:
+    """One issue/PR conversation comment read from the repo-wide comments endpoint (#875).
+
+    ``id`` is GitHub's stable comment id, the event identity used to de-duplicate across
+    polls; ``number`` is the issue or pull request the comment belongs to.
+    """
+
+    id: str
+    repo: str
+    number: int
+    author: str
+    body: str
+    created_at: str
+    updated_at: str
+    url: str = ""
+
+
+@dataclass
 class Issue:
     number: int
     title: str
@@ -668,6 +686,60 @@ class GitHubClient:
         except Exception as exc:
             logger.warning("failed to parse issues json: %s", exc)
             raise GitHubError(f"gh issue list --label {label}: unreadable answer ({exc})") from exc
+
+    def issue_comments(self, repo: str, since: Optional[str] = None,
+                       limit: int = 100) -> List[RepoComment]:
+        """Conversation comments on every issue and pull request of *repo* (#875).
+
+        ``GET /repos/{repo}/issues/comments`` returns issue and PR conversation comments
+        whether or not the bot's account is subscribed to the thread; ``since`` asks for
+        comments updated at or after an ISO-8601 stamp. Raises :class:`GitHubError` when gh
+        cannot answer, so an empty list always means "no comments", never a broken gh.
+        """
+        import urllib.parse
+        params = {"per_page": str(int(limit)), "sort": "updated", "direction": "asc"}
+        if since:
+            params["since"] = str(since)
+        endpoint = f"repos/{repo}/issues/comments?{urllib.parse.urlencode(params)}"
+        code, out, err = self._run(["api", endpoint], timeout=30.0)
+        if code != 0:
+            logger.warning("issue_comments(%s) failed (code %d): %s", repo, code, err.strip())
+            raise GitHubError(f"gh api {endpoint} failed (exit {code}): "
+                              f"{(err.strip() or out.strip())[:300]}")
+        try:
+            data = json.loads(out)
+        except Exception as exc:
+            logger.warning("failed to parse issue_comments json: %s", exc)
+            raise GitHubError(f"gh api {endpoint}: unreadable answer ({exc})") from exc
+        if not isinstance(data, list):
+            raise GitHubError(f"gh api {endpoint}: expected a JSON list")
+        result: List[RepoComment] = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get("id") or "").strip()
+            if not cid:
+                continue
+            issue_url = str(item.get("issue_url") or "")
+            html_url = str(item.get("html_url") or "")
+            match = re.search(r"/(?:issues|pull)/(\d+)(?:$|[?#])", issue_url) \
+                or re.search(r"github\.com/[^/]+/[^/]+/(?:issues|pull)/(\d+)", html_url)
+            if not match:
+                continue
+            user = item.get("user")
+            author = (str(user.get("login") or "") if isinstance(user, dict)
+                      else str(user or ""))
+            result.append(RepoComment(
+                id=cid,
+                repo=repo,
+                number=int(match.group(1)),
+                author=author,
+                body=str(item.get("body") or ""),
+                created_at=str(item.get("created_at") or ""),
+                updated_at=str(item.get("updated_at") or ""),
+                url=html_url,
+            ))
+        return result
 
     def issue_close_info(self, repo: str, number: int) -> Optional[Tuple[str, str]]:
         """``(login, closed_at)`` for an issue, or ``None`` when it is not closed or unreadable.
