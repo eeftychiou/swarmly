@@ -281,25 +281,173 @@ class TestScratchAndWorktreeFolders(OrphanChannelCase):
         self.assertIn("_scratch/topic-42", reply)
         self.assertNotIn(str(self.root), reply)
 
-    def test_walk_skips_heavy_dirs_and_git_internals(self):
-        scratch = self.scratch(42)
-        for heavy in ("node_modules", ".venv"):
-            deep = scratch / heavy
-            for i in range(12):
-                deep = deep / f"level-{i}"
-            deep.mkdir(parents=True)
-            (deep / "work.txt").write_text("x\n", encoding="utf-8")
+    def test_walk_skips_git_internals_and_enters_heavy_dirs_bounded(self):
         git_repo = self._git_repo(self.scratch(43))
         git(git_repo, "update-ref", "refs/remotes/origin/main", "HEAD")
         internals = git_repo / ".git" / "objects" / "many"
         internals.mkdir(parents=True)
         for i in range(1100):
             (internals / f"obj{i}").write_text("", encoding="utf-8")
+        # The dirtiness walk now enters heavy dirs; bounded by the caps, a tree over the
+        # depth cap is kept, never deleted (#877).
+        scratch = self.scratch(42)
+        deep = scratch / "node_modules"
+        for i in range(12):
+            deep = deep / f"level-{i}"
+        deep.mkdir(parents=True)
+        (deep / "work.txt").write_text("x\n", encoding="utf-8")
         self._age(scratch)
         self._age(git_repo)
         reply = self.cleanup()
-        self.assertFalse(scratch.exists(), reply)
         self.assertFalse(git_repo.exists(), reply)
+        self.assertTrue(scratch.exists(), reply)
+        self.assertIn("kept: walk limit reached", reply)
+
+    def test_dirty_checkout_under_venv_src_is_kept_and_reported(self):
+        scratch = self.scratch(54)
+        clone = self._git_repo(scratch / ".venv" / "src" / "pkg", dirty=True)
+        self._age(scratch)
+        reply = self.cleanup()
+        self.assertTrue(clone.exists(), reply)
+        self.assertIn("kept: uncommitted changes in .venv/src/pkg", reply)
+        self.assertIn("_scratch/topic-54", reply)
+        self.assertNotIn(str(self.root), reply)
+
+    def test_scandir_iteration_error_is_kept_and_does_not_crash(self):
+        from swarmly.telegram import projects as projects_mod
+        from swarmly.telegram.projects import folder_size, scratch_folder_problem
+
+        scratch = self.scratch(55)
+        (scratch / "work.txt").write_text("x\n", encoding="utf-8")
+        (scratch / "more.txt").write_text("y\n", encoding="utf-8")
+        self._age(scratch)
+        real = projects_mod.os.scandir
+        target = scratch.resolve()
+
+        class Flaky:
+            def __init__(self, inner):
+                self.inner = inner
+
+            def __iter__(self):
+                count = 0
+                for entry in self.inner:
+                    if count:
+                        raise OSError("readdir failed")
+                    count += 1
+                    yield entry
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.close()
+
+            def close(self):
+                close = getattr(self.inner, "close", None)
+                if callable(close):
+                    close()
+
+        def flaky_scandir(path):
+            inner = real(path)
+            try:
+                same = Path(path).resolve() == target
+            except OSError:
+                same = False
+            return Flaky(inner) if same else inner
+
+        with mock.patch.object(projects_mod.os, "scandir", flaky_scandir):
+            try:
+                self.assertTrue(scratch_folder_problem(scratch))
+            except OSError as exc:
+                self.fail(f"scratch_folder_problem propagated OSError: {exc}")
+            try:
+                self.assertGreaterEqual(folder_size(scratch), 0)
+            except OSError as exc:
+                self.fail(f"folder_size propagated OSError: {exc}")
+        with mock.patch.object(projects_mod.os, "scandir", flaky_scandir):
+            reply = self.cleanup()
+        self.assertTrue(scratch.exists())
+        self.assertIn("kept: could not read folder", reply)
+        self.assertIn("_scratch/topic-55", reply)
+        self.assertNotIn(str(self.root), reply)
+
+    def test_scandir_open_error_is_kept_and_does_not_crash(self):
+        from swarmly.telegram import projects as projects_mod
+        from swarmly.telegram.projects import scratch_folder_problem
+
+        scratch = self.scratch(56)
+        (scratch / "work.txt").write_text("x\n", encoding="utf-8")
+        self._age(scratch)
+        real = projects_mod.os.scandir
+        target = scratch.resolve()
+
+        def failing(path):
+            try:
+                same = Path(path).resolve() == target
+            except OSError:
+                same = False
+            if same:
+                raise OSError("open failed")
+            return real(path)
+
+        with mock.patch.object(projects_mod.os, "scandir", failing):
+            try:
+                self.assertTrue(scratch_folder_problem(scratch))
+            except OSError as exc:
+                self.fail(f"scratch_folder_problem propagated OSError: {exc}")
+        with mock.patch.object(projects_mod.os, "scandir", failing):
+            reply = self.cleanup()
+        self.assertTrue(scratch.exists())
+        self.assertIn("kept: could not read folder", reply)
+        self.assertIn("_scratch/topic-56", reply)
+
+    def test_entry_stat_error_is_kept_and_does_not_crash(self):
+        from swarmly.telegram import projects as projects_mod
+        from swarmly.telegram.projects import scratch_folder_problem
+
+        scratch = self.scratch(57)
+        (scratch / "x.txt").write_text("x\n", encoding="utf-8")
+        self._age(scratch)
+        target = scratch.resolve()
+
+        class BadEntry:
+            name = "x.txt"
+            path = str(scratch / "x.txt")
+
+            def is_dir(self, *, follow_symlinks=True):
+                raise OSError("stat failed")
+
+            def stat(self, *, follow_symlinks=True):
+                raise OSError("stat failed")
+
+        class BadIterator:
+            def __iter__(self):
+                yield BadEntry()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.close()
+
+            def close(self):
+                pass
+
+        real = projects_mod.os.scandir
+
+        def bad_scandir(path):
+            try:
+                same = Path(path).resolve() == target
+            except OSError:
+                same = False
+            return BadIterator() if same else real(path)
+
+        with mock.patch.object(projects_mod.os, "scandir", bad_scandir), \
+                mock.patch.object(projects_mod, "_is_link", return_value=False):
+            try:
+                self.assertTrue(scratch_folder_problem(scratch))
+            except OSError as exc:
+                self.fail(f"scratch_folder_problem propagated OSError: {exc}")
 
     def test_folder_size_skips_heavy_dirs_and_is_bounded(self):
         from swarmly.telegram.projects import folder_size

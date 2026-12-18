@@ -29,10 +29,13 @@ SCRATCH_DIRNAME = "_scratch"
 #: this many directory levels or with more entries than this is kept, never deleted.
 SCRATCH_WALK_MAX_DEPTH = 6
 SCRATCH_WALK_MAX_ENTRIES = 1000
-#: Dependency/checkout internals skipped by the scratch walk and size walk (#868).
+#: Dependency/checkout internals skipped by the folder size walk (#868); the dirtiness walk
+#: enters heavy dirs (bounded by the caps) so nested dirty checkouts are found (#877).
 WALK_SKIP_DIRS = frozenset({"node_modules", ".venv", ".git"})
 #: The keep reason reported when a scratch folder exceeds a walk bound (#868).
 SCRATCH_WALK_LIMIT_REASON = "walk limit reached"
+#: The keep reason reported when a scratch walk cannot read a folder (#877).
+SCRATCH_READ_ERROR_REASON = "could not read folder"
 _PLAIN_TOPIC_ID = re.compile(r"^[0-9]+$")
 #: A project key is the record's path segment: never starts with a dot (``.``/``..``/
 #: ``.hidden`` must never derive a checkout path, #844).
@@ -385,8 +388,13 @@ def folder_size(path: Union[str, Path], *,
                         total += entry.stat(follow_symlinks=False).st_size
                 except OSError:
                     continue
+        except OSError:
+            continue
         finally:
-            raw.close()
+            try:
+                raw.close()
+            except OSError:
+                pass
     return total
 
 
@@ -479,9 +487,10 @@ def _nested_git_problem(folder: Path, *,
                         max_entries: int = SCRATCH_WALK_MAX_ENTRIES) -> str:
     """A nested checkout with work to lose, as ``"<reason> in <relative path>"``.
 
-    Bounded (#868): heavy dependency dirs and ``.git`` internals are skipped, and a tree over
-    the depth/entry cap returns :data:`SCRATCH_WALK_LIMIT_REASON` so the folder is kept, never
-    treated as clean.
+    Bounded (#868): ``.git`` internals are skipped, heavy dependency dirs are entered so a
+    checkout under e.g. ``.venv/src`` is inspected, and a tree over the depth/entry cap
+    returns :data:`SCRATCH_WALK_LIMIT_REASON` so the folder is kept, never treated as clean.
+    An unreadable folder returns :data:`SCRATCH_READ_ERROR_REASON` (unknown -> keep, #877).
     """
     stack: List[Tuple[Path, str, int]] = [(folder, "", 0)]
     seen = 0
@@ -490,32 +499,38 @@ def _nested_git_problem(folder: Path, *,
         try:
             raw = os.scandir(current)
         except OSError:
-            continue
+            return SCRATCH_READ_ERROR_REASON
         try:
-            for entry in raw:
-                seen += 1
-                if seen > max_entries:
-                    return SCRATCH_WALK_LIMIT_REASON
-                if entry.name == ".git" or entry.name in WALK_SKIP_DIRS or _is_link(entry):
-                    continue
-                try:
-                    is_dir = entry.is_dir(follow_symlinks=False)
-                except OSError:
-                    continue
-                if not is_dir:
-                    continue
-                if depth + 1 > max_depth:
-                    return SCRATCH_WALK_LIMIT_REASON
-                child = Path(entry.path)
-                child_rel = f"{rel}/{entry.name}" if rel else entry.name
-                child_git = child / ".git"
-                if _is_link(child_git) or child_git.exists():
-                    trouble = _git_folder_problem(child, git=git, unpushed=unpushed)
-                    if trouble:
-                        return f"{trouble} in {child_rel}"
-                stack.append((child, child_rel, depth + 1))
+            try:
+                for entry in raw:
+                    seen += 1
+                    if seen > max_entries:
+                        return SCRATCH_WALK_LIMIT_REASON
+                    if entry.name == ".git" or _is_link(entry):
+                        continue
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                    except OSError:
+                        return SCRATCH_READ_ERROR_REASON
+                    if not is_dir:
+                        continue
+                    if depth + 1 > max_depth:
+                        return SCRATCH_WALK_LIMIT_REASON
+                    child = Path(entry.path)
+                    child_rel = f"{rel}/{entry.name}" if rel else entry.name
+                    child_git = child / ".git"
+                    if _is_link(child_git) or child_git.exists():
+                        trouble = _git_folder_problem(child, git=git, unpushed=unpushed)
+                        if trouble:
+                            return f"{trouble} in {child_rel}"
+                    stack.append((child, child_rel, depth + 1))
+            except OSError:
+                return SCRATCH_READ_ERROR_REASON
         finally:
-            raw.close()
+            try:
+                raw.close()
+            except OSError:
+                pass
     return ""
 
 
