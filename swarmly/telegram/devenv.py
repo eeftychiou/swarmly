@@ -73,6 +73,29 @@ SELF_REPAIR = ("The environment is yours to manage: if an import fails or a vers
                "operator to fix it, and never install outside .venv.")
 #: How long a failed setup waits before the next turn in that folder tries again.
 RETRY_SECONDS = 1800.0
+#: Test-scope advice in the dev brief (#863). Developers keep turns short and leave the
+#: full suite to CI; a bot reviewing a PR runs the full suite AGENTS.md §1 asks of the
+#: reviewing maintainer.
+DEVELOPER_TEST_SCOPE = ("run the affected test files, not the whole tree (`pytest -n auto "
+                        "tests`), and leave the full suite to CI")
+REVIEWER_TEST_SCOPE = ("a bot reviewing a PR runs the full suite (`pytest -n auto tests`) "
+                       "per AGENTS.md §1")
+_REVIEW_TASK = re.compile(
+    r"(?i)\b(?:please\s+)?review\s+(?:and\s+(?:qa|security)\s+)?(?:the\s+)?"
+    r"(?:(?:PR|pull request)\s*)?#?\d+\b"
+    r"|\breview\s+(?:and\s+(?:qa|security)\s+)?(?:the\s+)?(?:PR|pull request)\b")
+
+
+def is_review_turn(text: str) -> bool:
+    """Whether a turn's message asks for a PR review (AGENTS.md §1: full suite)."""
+    return bool(_REVIEW_TASK.search(text or ""))
+
+
+def test_scope_note(role: str = "", reviewing: bool = False) -> str:
+    """The test-run advice for this turn's role or task (#863)."""
+    if reviewing or "reviewer" in str(role or "").lower():
+        return REVIEWER_TEST_SCOPE
+    return DEVELOPER_TEST_SCOPE
 #: The requirement files a Python setup installs when they are present.
 REQUIREMENT_FILES = ("requirements.txt", "requirements-dev.txt", "requirements-test.txt",
                      "dev-requirements.txt", "test-requirements.txt")
@@ -146,6 +169,11 @@ class Plan:
     steps: List[List[str]] = field(default_factory=list)
     #: What the turn is told on success, e.g. "run Python as .venv/bin/python".
     ready: str = ""
+    #: The environment facts before the test-scope advice (cached; the advice varies by
+    #: the turn's role/task, #863).
+    ready_base: str = ""
+    #: Whether the ready brief carries test-scope advice (a Python project's tests).
+    test_scope: bool = False
     #: True when a marker records a finished setup (Python), so a restart skips it.
     marked: bool = False
     #: Index in ``steps`` of the claim step that removes any stale marker before installing.
@@ -222,11 +250,13 @@ def _foreign_venv(folder: Path) -> bool:
     return not (venv / STARTED).is_file() and not (venv / MARKER).is_file()
 
 
-def auto_plan(folder: Path, *, posix: bool, python: str, has_uv: bool) -> Optional[Plan]:
+def auto_plan(folder: Path, *, posix: bool, python: str, has_uv: bool,
+              role: str = "", reviewing: bool = False) -> Optional[Plan]:
     """The steps ``devenv.setup: auto`` takes in *folder*, or None when it needs nothing (or
     has nothing it knows how to set up)."""
     plan = Plan()
     notes: List[str] = []
+    python_test_scope = False
     venv_py = _venv_python(posix)
     pyproject = (folder / "pyproject.toml").is_file()
     setup_py = (folder / "setup.py").is_file()
@@ -271,14 +301,12 @@ def auto_plan(folder: Path, *, posix: bool, python: str, has_uv: bool) -> Option
         plan.marked = True
     if foreign:
         notes.append(f"this folder has its own .venv (not set up by the transport): run "
-                     f"{venv_py} -m pytest, and install into it what is missing; run the "
-                     f"affected test files, not the whole tree (`pytest -n auto tests`), "
-                     f"and leave the full suite to CI")
+                     f"{venv_py} -m pytest, and install into it what is missing")
+        python_test_scope = True
     elif python_project:
         notes.append(f"Python deps are installed in .venv: run {venv_py} -m pytest "
-                     f"(or {venv_py} -m <tool>), not the system python; run the affected "
-                     f"test files, not the whole tree (`pytest -n auto tests`), and leave "
-                     f"the full suite to CI")
+                     f"(or {venv_py} -m <tool>), not the system python")
+        python_test_scope = True
         if digest is not None and not has_uv and not synced_with_uv(folder):
             notes.append("uv is not installed here, so .venv was installed with pip and may "
                          "not match uv.lock's versions (rebuild the sandbox image to get uv)")
@@ -290,6 +318,10 @@ def auto_plan(folder: Path, *, posix: bool, python: str, has_uv: bool) -> Option
         notes.append("node_modules is installed (npm)")
     if not notes:
         return None
+    plan.ready_base = "; ".join(notes)
+    plan.test_scope = python_test_scope
+    if python_test_scope:
+        notes.append(test_scope_note(role, reviewing))
     plan.ready = "; ".join(notes)
     return plan
 
@@ -297,7 +329,8 @@ def auto_plan(folder: Path, *, posix: bool, python: str, has_uv: bool) -> Option
 def custom_plan(command: str, *, posix: bool) -> Plan:
     shell = ["/bin/sh", "-c", command] if posix else \
         [os.environ.get("COMSPEC") or "cmd.exe", "/d", "/s", "/c", command]
-    return Plan(steps=[shell], ready="the project's configured setup command ran")
+    ready = "the project's configured setup command ran"
+    return Plan(steps=[shell], ready=ready, ready_base=ready)
 
 
 def host_runner(env: Optional[Mapping[str, str]] = None) -> Runner:
@@ -349,8 +382,8 @@ class DevenvManager:
         self._clock = clock
         self._lock = threading.Lock()
         self._folder_locks: Dict[str, threading.Lock] = {}
-        #: folder -> (line for the turn, ok, when)
-        self._done: Dict[str, Tuple[str, bool, float]] = {}
+        #: folder -> (base line, ok, when, test-scope advice applies)
+        self._done: Dict[str, Tuple[str, bool, float, bool]] = {}
         self._has_uv: Optional[bool] = None
         #: folder -> (the thread setting it up, when it started), for :meth:`ensure_within`.
         self._jobs: Dict[str, Tuple[threading.Thread, float, threading.Event,
@@ -367,7 +400,17 @@ class DevenvManager:
         except OSError:
             return str(path)
 
-    def ensure_within(self, folder: str, wait: float) -> str:
+    @staticmethod
+    def _render(cached: Tuple[str, bool, float, bool], role: str, reviewing: bool) -> str:
+        """The cached line with this turn's test-scope advice (#863)."""
+        line, _ok, _when, scoped = cached
+        if not scoped:
+            return line
+        return (f"Dev environment: ready ({line}; {test_scope_note(role, reviewing)}). "
+                f"{SELF_REPAIR}")
+
+    def ensure_within(self, folder: str, wait: float, *, role: str = "",
+                      reviewing: bool = False) -> str:
         """:meth:`ensure`, but a turn waits at most *wait* seconds for it.
 
         The setup runs in a thread of its own; when it is not done in time it goes on there
@@ -380,12 +423,13 @@ class DevenvManager:
             # no thread, so even a zero wait gets the real line, not "still setting up".
             done = self._done.get(key)
             if done is not None and (done[1] or self._clock() - done[2] < RETRY_SECONDS):
-                return done[0]
+                return self._render(done, role, reviewing)
             job = self._jobs.get(key)
             if job is None or not job[0].is_alive():
                 decided, box = threading.Event(), {}
-                thread = threading.Thread(target=self._job, args=(folder, decided, box),
-                                          daemon=True, name=f"devenv-{Path(key).name}")
+                thread = threading.Thread(
+                    target=self._job, args=(folder, decided, box, role, reviewing),
+                    daemon=True, name=f"devenv-{Path(key).name}")
                 job = self._jobs[key] = (thread, self._clock(), decided, box)
                 thread.start()
         thread, started, decided, box = job
@@ -395,7 +439,9 @@ class DevenvManager:
         decided.wait(max(wait, PLAN_WAIT))
         thread.join(max(wait - (time.monotonic() - began), 0.0))
         if "line" in box:                  # finished (the thread may still be exiting)
-            return box["line"]
+            with self._lock:
+                cached = self._done.get(key)
+            return self._render(cached, role, reviewing) if cached is not None else box["line"]
         elapsed = max(self._clock() - started, 0.0)
         logger.info("dev environment in %s is still being set up (%.0fs so far); the turn "
                     "starts without waiting for it", key, elapsed)
@@ -403,9 +449,10 @@ class DevenvManager:
             marked = self._marked.get(key, False)
         return pending_line(self.posix, elapsed, self.settings.timeout, marked=marked)
 
-    def _job(self, folder: str, decided: threading.Event, box: Dict[str, str]) -> None:
+    def _job(self, folder: str, decided: threading.Event, box: Dict[str, str],
+             role: str = "", reviewing: bool = False) -> None:
         try:
-            box["line"] = self._ensure(folder, decided)
+            box["line"] = self._ensure(folder, decided, role=role, reviewing=reviewing)
         except Exception:                                  # noqa: BLE001 - logged, not fatal
             logger.warning("dev environment setup in %s failed", folder, exc_info=True)
             box["line"] = ""
@@ -422,7 +469,7 @@ class DevenvManager:
             self._has_uv = code == 0
         return self._has_uv
 
-    def plan(self, folder: Path) -> Optional[Plan]:
+    def plan(self, folder: Path, *, role: str = "", reviewing: bool = False) -> Optional[Plan]:
         command = self.project_setup(str(folder)) if self.project_setup else None
         setup = (command or self.settings.setup or "").strip()
         if setup.lower() in ("off", "none", "false", "no", ""):
@@ -431,14 +478,25 @@ class DevenvManager:
             return custom_plan(setup, posix=self.posix)
         needs_uv = (folder / "uv.lock").is_file() and not synced_with_uv(folder)
         return auto_plan(folder, posix=self.posix, python=self.python,
-                         has_uv=needs_uv and self._uv(str(folder)))
+                         has_uv=needs_uv and self._uv(str(folder)),
+                         role=role, reviewing=reviewing)
 
-    def ensure(self, folder: str) -> str:
+    def ensure(self, folder: str, *, role: str = "", reviewing: bool = False) -> str:
         """Set *folder* up if it needs it (blocking: worker threads only) and return the line
         for the turn's prompt, or "" when there is nothing to say."""
-        return self._ensure(folder, None)
+        return self._ensure(folder, None, role=role, reviewing=reviewing)
 
-    def _ensure(self, folder: str, decided: Optional[threading.Event]) -> str:
+    def _ready(self, plan: Plan, key: str, role: str, reviewing: bool) -> str:
+        if plan.test_scope:
+            cached = (plan.ready_base, True, self._clock(), True)
+            self._done[key] = cached
+            return self._render(cached, role, reviewing)
+        line = f"Dev environment: ready ({plan.ready}). {SELF_REPAIR}"
+        self._done[key] = (line, True, self._clock(), False)
+        return line
+
+    def _ensure(self, folder: str, decided: Optional[threading.Event], *,
+                role: str = "", reviewing: bool = False) -> str:
         """:meth:`ensure`; *decided* is set as the install steps start, once it is known what
         a turn that does not wait for them is told."""
         if not self.settings.enabled and not self.project_setup:
@@ -447,21 +505,17 @@ class DevenvManager:
         key = self._key(folder)
         with self._folder_lock(key):
             cached = self._done.get(key)
-            if cached is not None:
-                line, ok, when = cached
-                if ok or self._clock() - when < RETRY_SECONDS:
-                    return line
+            if cached is not None and (cached[1] or self._clock() - cached[2] < RETRY_SECONDS):
+                return self._render(cached, role, reviewing)
             if not path.is_dir() or (self.can_run is not None and not self.can_run(key)):
-                self._done[key] = ("", True, self._clock())
+                self._done[key] = ("", True, self._clock(), False)
                 return ""
-            plan = self.plan(Path(key))
+            plan = self.plan(Path(key), role=role, reviewing=reviewing)
             if plan is None:
-                self._done[key] = ("", True, self._clock())
+                self._done[key] = ("", True, self._clock(), False)
                 return ""
             if not plan.steps:
-                line = f"Dev environment: ready ({plan.ready}). {SELF_REPAIR}"
-                self._done[key] = (line, True, self._clock())
-                return line
+                return self._ready(plan, key, role, reviewing)
             claim_step = plan.claim_step
             with self._lock:
                 self._marked[key] = plan.marked and claim_step is None
@@ -484,16 +538,14 @@ class DevenvManager:
                             f"({reason}). Finish it yourself before running tests, e.g. "
                             "create .venv and install the project with its test extras. "
                             f"{SELF_REPAIR}")
-                    self._done[key] = (line, False, self._clock())
+                    self._done[key] = (line, False, self._clock(), False)
                     return line
                 if claim_step is not None and idx == claim_step:
                     with self._lock:
                         self._marked[key] = plan.marked
             logger.info("dev environment in %s is ready (%.0fs)", key,
                         self._clock() - started)
-            line = f"Dev environment: ready ({plan.ready}). {SELF_REPAIR}"
-            self._done[key] = (line, True, self._clock())
-            return line
+            return self._ready(plan, key, role, reviewing)
 
 
 def pending_line(posix: bool, elapsed: float, timeout: float, *, marked: bool) -> str:

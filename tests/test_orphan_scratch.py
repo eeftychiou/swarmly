@@ -69,9 +69,9 @@ class TestOrphanScratchTurn(unittest.TestCase):
             calls = []
             original = channel._with_dev_env
 
-            async def spy(incoming, workdir):
+            async def spy(incoming, workdir, event=None):
                 calls.append(workdir)
-                return await original(incoming, workdir)
+                return await original(incoming, workdir, event=event)
 
             channel._with_dev_env = spy
             run(channel.handle_event(admin_event("@HermesBot hello", thread_id=42)))

@@ -99,6 +99,17 @@ class TestAutoPlan(unittest.TestCase):
         self.assertIn("affected test files", plan.ready)
         self.assertIn("leave the full suite to CI", plan.ready)
 
+    def test_the_ready_brief_keeps_the_full_suite_for_a_reviewer(self):
+        root = folder(**{"pyproject.toml": PYPROJECT})
+        reviewer = dv.auto_plan(root, posix=True, python="python3", has_uv=False,
+                                role="reviewer")
+        task = dv.auto_plan(root, posix=True, python="python3", has_uv=False,
+                            reviewing=True)
+        for plan in (reviewer, task):
+            self.assertIn("full suite", plan.ready)
+            self.assertIn("AGENTS.md §1", plan.ready)
+            self.assertNotIn("leave the full suite to CI", plan.ready)
+
     def test_windows_runs_the_venvs_scripts_python(self):
         plan = dv.auto_plan(folder(**{"setup.py": ""}), posix=False, python="py",
                             has_uv=False)
@@ -227,6 +238,19 @@ class TestManager(unittest.TestCase):
         self.assertEqual(len(installs), 1)
         self.assertEqual(manager.ensure(str(root)), line)
         self.assertEqual([argv for _, argv in runner.calls if "pip" in argv], installs)
+
+    def test_the_ready_brief_changes_with_the_reviewer_task_and_caches_the_env(self):
+        runner, root = FakeRunner(), folder(**{"pyproject.toml": PYPROJECT})
+        manager = self.manager(runner)
+        developer = manager.ensure(str(root))
+        reviewer = manager.ensure(str(root), role="reviewer")
+        task = manager.ensure(str(root), reviewing=True)
+        self.assertIn("affected test files", developer)
+        self.assertIn("leave the full suite to CI", developer)
+        self.assertIn("full suite", reviewer)
+        self.assertIn("AGENTS.md §1", reviewer)
+        self.assertIn("AGENTS.md §1", task)
+        self.assertEqual(len([a for _, a in runner.calls if "pip" in a]), 1)
 
     def test_a_failure_is_said_and_retried_later(self):
         now = {"t": 0.0}
@@ -474,6 +498,54 @@ class TestTheTurnIsTold(unittest.TestCase):
         out = asyncio.run(channel._with_dev_env(incoming, "/some/folder"))
         self.assertTrue(out.text.endswith("Dev environment: ready (x)."))
         fake.ensure_within.assert_called_once_with("/some/folder", 7.0)
+
+    def test_a_reviewer_or_a_review_task_gets_the_full_suite_brief(self):
+        def fake_line(folder, wait, *, role="", reviewing=False):
+            scope = ("a bot reviewing a PR runs the full suite (`pytest -n auto tests`) "
+                     "per AGENTS.md §1" if reviewing or "reviewer" in role else
+                     "run the affected test files, not the whole tree (`pytest -n auto "
+                     "tests`), and leave the full suite to CI")
+            return f"Dev environment: ready (Python; {scope})."
+
+        for role, text in (("reviewer", "hello"), ("developer", "please review PR #12")):
+            with self.subTest(role=role, text=text):
+                channel = make_channel(make_config(agent={"role": role}))
+                fake = mock.Mock()
+                fake.settings = dv.DevenvSettings(wait=0.0)
+                fake.ensure_within.side_effect = fake_line
+                channel.__dict__["_devenv"] = fake
+                incoming = IncomingMessage(text=text, author_alias="Codex")
+                out = asyncio.run(channel._with_dev_env(incoming, "/some/folder"))
+                self.assertIn("AGENTS.md §1", out.text)
+                self.assertNotIn("leave the full suite to CI", out.text)
+
+        channel = make_channel()
+        fake = mock.Mock()
+        fake.settings = dv.DevenvSettings(wait=0.0)
+        fake.ensure_within.side_effect = fake_line
+        channel.__dict__["_devenv"] = fake
+        incoming = IncomingMessage(text="hello", author_alias="Codex",
+                                   role_brief="reviewer: reviews pull requests")
+        out = asyncio.run(channel._with_dev_env(incoming, "/some/folder"))
+        self.assertIn("AGENTS.md §1", out.text)
+
+        channel = make_channel(make_config(agent={"role": "developer"}))
+        fake = mock.Mock()
+        fake.settings = dv.DevenvSettings(wait=0.0)
+        fake.ensure_within.side_effect = fake_line
+        channel.__dict__["_devenv"] = fake
+        incoming = IncomingMessage(text="fix #12", author_alias="Codex")
+        out = asyncio.run(channel._with_dev_env(incoming, "/some/folder"))
+        self.assertIn("affected test files", out.text)
+        self.assertIn("leave the full suite to CI", out.text)
+
+    def test_only_a_review_request_counts_as_a_review_turn(self):
+        for text in ("please review PR #12", "please review and QA PR #860 at head abc",
+                     "review #12", "review the PR"):
+            self.assertTrue(dv.is_review_turn(text), text)
+        for text in ("Reviewed PR #862 at 4a85bfc", "fix review comments on PR #860",
+                     "the reviewer will check it", "fix #12"):
+            self.assertFalse(dv.is_review_turn(text), text)
 
     def test_auto_makes_a_manager_and_the_env_switch_turns_it_off(self):
         with mock.patch.dict(os.environ, {"SWARMLY_DEVENV": ""}):

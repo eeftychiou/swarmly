@@ -14382,7 +14382,7 @@ class AgentChannel:
                 incoming = await self._with_git_state(
                     incoming, str(workdir) if workdir is not None else None)
                 incoming = await self._with_dev_env(
-                    incoming, str(workdir) if workdir is not None else None)
+                    incoming, str(workdir) if workdir is not None else None, event=event)
             return await self._run_turn(event, envelope, incoming, ticket)
         finally:
             if held:
@@ -14481,7 +14481,8 @@ class AgentChannel:
         return manager
 
     async def _with_dev_env(self, incoming: IncomingMessage,
-                            workdir: Optional[str]) -> IncomingMessage:
+                            workdir: Optional[str],
+                            event: Optional[Any] = None) -> IncomingMessage:
         """Make sure the turn's folder has its dependencies installed (once per folder), and
         tell the turn where they are (devenv.py). A failure is said, never fatal."""
         manager = self._devenv_manager()
@@ -14490,11 +14491,19 @@ class AgentChannel:
         path = workdir or self.config.adapter.cwd
         if not path:
             return incoming
+        from swarmly.telegram.devenv import is_review_turn
+        role = " ".join(part for part in (
+            str(getattr(self.config.identity, "role", "") or "").strip(),
+            str(getattr(incoming, "role_brief", "") or "").strip()) if part)
+        task_text = getattr(event, "text", None) if event is not None else None
+        reviewing = is_review_turn(task_text if task_text is not None
+                                   else (incoming.text or ""))
+        scope = {"role": role, "reviewing": reviewing} if (role or reviewing) else {}
         try:
             # A turn waits devenv.wait seconds at most; a longer setup (a new topic's
             # first install takes minutes) goes on in the background, so the topic answers.
             line = await asyncio.to_thread(manager.ensure_within, str(path),
-                                           manager.settings.wait)
+                                           manager.settings.wait, **scope)
         except Exception:                                  # noqa: BLE001 - the turn goes on
             logger.warning("dev environment setup in %s failed", path, exc_info=True)
             return incoming
