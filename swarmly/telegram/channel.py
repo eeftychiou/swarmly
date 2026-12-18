@@ -9169,20 +9169,28 @@ class AgentChannel:
             self.store_probe.observe(envelope, event)
         if (envelope.type == MessageType.NOTE
                 and (envelope.intent or "").upper() == "WORKTREE_GONE" and envelope.ref):
-            # #829: the lease holder unbound a topic or archived its project; every bot drops
-            # its own worktree copy for that topic (a dirty one is kept).
+            # #829 / #869: the lease holder unbound a topic or archived its project; verify
+            # against this bot's own registry and filesystem before dropping its copy.
             pkey, _, tid_text = str(envelope.ref).rpartition(":")
             try:
                 tid = int(tid_text)
             except (TypeError, ValueError):
                 tid = None
-            if pkey and tid is not None:
-                project = self.effective_projects().get(pkey)
-                if project is None:
-                    project = self.router.project_for(event.chat_id, tid,
-                                                      include_disabled=True)
-                if project is not None:
-                    self._drop_worktree_folder_sync(project, event.chat_id, tid)
+            if not pkey or tid is None:
+                logger.warning("ignoring malformed WORKTREE_GONE ref=%r from %s",
+                               envelope.ref, alias)
+            else:
+                bound = self.router.project_for(event.chat_id, tid, include_disabled=True)
+                if bound is None or bound.key != pkey:
+                    logger.info(
+                        "ignoring WORKTREE_GONE ref=%s from %s: topic %s is bound to %s here",
+                        envelope.ref, alias, tid, bound.key if bound is not None else None)
+                else:
+                    dropped = self._drop_worktree_folder_sync(bound, event.chat_id, tid)
+                    if not dropped:
+                        logger.info(
+                            "ignoring WORKTREE_GONE ref=%s from %s: no local worktree",
+                            envelope.ref, alias)
         if (envelope.type == MessageType.NOTE
                 and (envelope.intent or "").upper() == "TOPIC_GONE" and envelope.ref):
             # Issue #63: one bot ran /cleanup and deleted a topic; every peer forgets it here,
