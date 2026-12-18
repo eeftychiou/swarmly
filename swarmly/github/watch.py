@@ -1154,12 +1154,16 @@ class GitHubWatcher:
         if not repo or not callable(lister):
             return
         cursor = self.state.comment_cursors.get(repo) or ""
-        since: Optional[str] = cursor or None
-        if not since:
+        if not cursor:
+            # #881 security: with no cursor yet, never start from the repo's oldest comment
+            # (backlog_hours: 0 means no cutoff, not "replay all history"). Seed the cursor at
+            # the backlog cutoff when one is configured, else at now, and deliver nothing older.
             github = self.config.github
             backlog = float(getattr(github, "backlog_hours", 0) or 0) if github else 0.0
-            if backlog > 0:
-                since = _utc(self._now() - backlog * 3600.0)
+            cutoff = _utc(self._now() - backlog * 3600.0) if backlog > 0 else _utc(self._now())
+            cursor = cutoff
+            self.state.comment_cursors[repo] = cursor
+        since: Optional[str] = cursor
         try:
             fetched = await self._gh(lister, repo, since)
         except Exception as exc:                           # noqa: BLE001 - a poll must survive
@@ -1180,8 +1184,10 @@ class GitHubWatcher:
             return str(self._comment_field(comment, "updated_at", "")
                        or self._comment_field(comment, "created_at", "") or "")
 
-        ordered = sorted(comments, key=lambda c: (stamp_of(c),
-                                                  str(self._comment_field(c, "id", ""))))
+        # Drop anything older than the seeded/current cursor even if a client ignored `since`.
+        fresh = [c for c in comments if not stamp_of(c) or stamp_of(c) >= cursor]
+        ordered = sorted(fresh, key=lambda c: (stamp_of(c),
+                                               str(self._comment_field(c, "id", ""))))
         for raw in ordered:
             cid = str(self._comment_field(raw, "id", "") or "")
             stamp = stamp_of(raw)

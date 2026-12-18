@@ -1292,6 +1292,39 @@ class TestEventRoutingAndComments(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((first.turns_queued, second.turns_queued), (1, 0))
         self.assertEqual(len(ch._adapter_for.return_value.received), 1)
 
+    async def test_first_poll_with_zero_backlog_seeds_the_cursor_and_skips_history(self):
+        """#881 security: backlog_hours: 0 means no cutoff, never replay a public repo's whole
+        comment history on the first poll. Seed the cursor at now; only newer comments arrive."""
+        import time
+        with TemporaryDirectory() as tmp:
+            cfg = make_test_config(tmp, role="coordinator", tracking_label="",
+                                   backlog_hours=0)
+            cfg.projects["webapp"].topics = [(None, 12), (None, 55)]
+            cfg.projects["webapp"].home_topic = 12
+            ch = self.channel()
+            ch.state_link = self.state_link({})
+            now = time.time()
+            old = self.comment(cid="old", body="historical comment", ago=3600)
+            client = self.client([old])
+            w1 = GitHubWatcher(cfg, client=client, state_path=Path(tmp) / "s.json",
+                               channel=ch)
+            w1._clock = lambda: now
+            first = await w1.poll_once()
+            state = NotificationState.load(Path(tmp) / "s.json")
+            self.assertEqual(first.turns_queued, 0)
+            self.assertEqual(ch._adapter_for.return_value.received, [])
+            self.assertTrue(state.comment_cursors.get("example-org/webapp"))
+            self.assertIsNotNone(client.issue_comments.call_args.args[1])
+            fresh = self.comment(cid="new", body="brand new comment", ago=-60)
+            client.issue_comments.return_value = [old, fresh]
+            w2 = GitHubWatcher(cfg, client=client, state_path=Path(tmp) / "s.json",
+                               channel=ch)
+            w2._clock = lambda: now + 60
+            second = await w2.poll_once()
+        self.assertEqual(second.turns_queued, 1)
+        self.assertEqual(len(ch._adapter_for.return_value.received), 1)
+        self.assertIn("brand new comment", ch._adapter_for.return_value.received[0].text)
+
     async def test_an_edited_comment_stays_deduped_by_its_comment_id(self):
         """An edit changes the body (and fingerprint) but not the event: the id decides."""
         with TemporaryDirectory() as tmp:

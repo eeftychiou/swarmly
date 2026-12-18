@@ -30,9 +30,11 @@ In multi-agent engineering workflows, high-bandwidth collaboration requires two 
    no home topic either, to General. Never the project's first topic. The watcher also
    reads each project's repo comments directly (`issues/comments?since=`), so a comment on
    a thread the bot never subscribed to still arrives; comments written by the swarm's own
-   bots are skipped. Events are de-duplicated by event identity (the notification's id and
-   `updated_at`, or the comment id), never dropped because the number was mentioned in the
-   topic within the last two hours.
+   bots are skipped. On a repo's first poll with no comment cursor the cursor is seeded at
+   now (or at the `backlog_hours` cutoff when one is set), so history is never replayed --
+   even with `backlog_hours: 0`. Events are de-duplicated by event identity (the
+   notification's id and `updated_at`, or the comment id), never dropped because the number
+   was mentioned in the topic within the last two hours.
    **Round end**: a tracking issue (the issue a round is tracked in) carries the
    `github.tracking_label` label. Closing one sends no GitHub notification, so the
    watcher remembers which labelled issues were open and wakes the **coordinator**
