@@ -1043,6 +1043,9 @@ class AgentChannel:
         #: How a merged PR's body is read for the items it closes (#622): ``(repo, "#N")`` ->
         #: the body, or None. None here means `gh`; tests stub it like the one above.
         self.owed_pr_body_reader: Optional[Callable[..., Optional[str]]] = None
+        #: How a PR's comments and reviews are read for posted verdicts (#853):
+        #: ``(repo, "#N")`` -> entries with ``author``/``body``. None here means `gh`.
+        self.owed_verdict_reader: Optional[Callable[..., Any]] = None
         # #622: the merged revert PRs of a repo as ``(label, body, merged_at)``; a stub in tests.
         self.owed_revert_reader: Optional[Callable[..., Any]] = None
         #: When each ``(repo, "#N")`` was last asked about on GitHub, and the ones it showed
@@ -11713,6 +11716,16 @@ class AgentChannel:
                 continue
             row.state, row.closed_by, row.updated_at = "closed", f"{reason} on GitHub", moment
             closed.append(row)
+        # #853: a verdict posted as a PR comment or review is a fact too. Read after the
+        # merged/closed work above so a row a merge already settled is not read on GitHub;
+        # the closes join the same save, so one beat writes once.
+        try:
+            verdict_closed = await asyncio.to_thread(
+                self._owed_verdict_close_scan, [row for row, _key in after_rows], moment, me)
+        except Exception:                          # noqa: BLE001 - a beat must survive it
+            logger.warning("owed: could not read verdict comments", exc_info=True)
+            verdict_closed = []
+        closed.extend(verdict_closed)
         saves = closed + parked + reopened_rows + reverted_rows
         if not saves:
             self._owed_commit_reverts(seen_reverts, held_now, released)
@@ -12630,6 +12643,297 @@ class AgentChannel:
             store.save_all(closed)             # one push for the close, not one per row
         except Exception:                          # noqa: BLE001 - reported, not swallowed
             logger.warning("owed: could not close the hand-off to %s", peer, exc_info=True)
+
+    def _owed_alias_for_name(self, name: Any) -> str:
+        """A bot name (handle or signature) as its swarm alias, or the name itself if new."""
+        text = str(name or "").strip().lstrip("@").strip()
+        if not text:
+            return ""
+        try:
+            found = self.config.peer_alias_for(text)
+        except Exception:                          # noqa: BLE001 - the name still stands
+            found = None
+        if found:
+            return found
+        identity = self.config.identity
+        names = {str(getattr(identity, "alias", "") or "").strip().lower(),
+                 str(getattr(identity, "name", "") or "").strip().lstrip("@").lower(),
+                 str(getattr(identity, "username", "") or "").strip().lstrip("@").lower()}
+        if text.lower() in names:
+            return str(getattr(identity, "alias", "") or "").strip()
+        return text
+
+    @staticmethod
+    def _owed_head_matches(one: Any, two: Any) -> bool:
+        left, right = str(one or "").strip().lower(), str(two or "").strip().lower()
+        if not left or not right:
+            return False
+        return left == right or left.startswith(right) or right.startswith(left)
+
+    def _settle_owed_verdict_text(self, text: Any, who: Any) -> List[str]:
+        """Close verdict rows a posted verdict answers, where the message states one (#853).
+
+        A reviewer's ``Verdict: <x>`` or QA's ``QA: pass`` at a head, attributed to the debtor,
+        is the fact the row was waiting for -- in a Telegram post or a bot's own reply. Only the
+        debtor's row on that head closes; a verdict on older code or by another bot closes
+        nothing. The fact is the posted statement, never a guess from prose without a verdict.
+        """
+        from swarmly.telegram.owed import Fact, named_heads, settle, verdict_in_text
+        author = self._owed_alias_for_name(who)
+        if not author:
+            return []
+        body = str(text or "")
+        verdict = verdict_in_text(body)
+        if not verdict:
+            return []
+        heads = named_heads(body)
+        if not heads:
+            return []
+        try:
+            store = self.owed_store()
+            rows = store.load()
+        except Exception:                          # noqa: BLE001 - book-keeping, not a turn
+            logger.warning("owed: could not read the table for a posted verdict", exc_info=True)
+            return []
+        items = [f"#{int(number)}" for number in
+                 dict.fromkeys(re.findall(r"#(\d{1,9})\b", body))]
+        if not items:
+            # No #N in the post: the open verdict rows for this debtor on this head name the
+            # item the verdict answers. A head with no matching debt opens nothing.
+            items = sorted({
+                row.item for row in rows
+                if row.is_open and row.kind == "verdict" and row.item
+                and str(row.debtor or "").strip().lower() == author.lower()
+                and any(self._owed_head_matches(row.head, head) for head in heads)})
+        if not items:
+            return []
+        closed: List[Any] = []
+        for item in items:
+            for head in heads:
+                closed.extend(settle(
+                    rows, Fact(kind="verdict", item=item, head=head, who=author,
+                               verdict=verdict)))
+        if not closed:
+            return []
+        try:
+            store.save_all(closed)
+        except Exception:                          # noqa: BLE001 - said, not swallowed
+            logger.warning("owed: could not save the posted-verdict closes", exc_info=True)
+            return []
+        done = [f"closed {row.id} ({row.closed_by})" for row in closed]
+        logger.info("owed: %s", "; ".join(done[:8]))
+        return done
+
+    def _owed_known_alias(self, name: Any) -> str:
+        """A bot name as its swarm alias only when the name belongs to this swarm."""
+        text = str(name or "").strip().lstrip("@").strip()
+        if not text:
+            return ""
+        found = self._owed_alias_for_name(text)
+        identity = self.config.identity
+        known = {str(getattr(identity, "alias", "") or "").strip().lower(),
+                 str(getattr(identity, "name", "") or "").strip().lstrip("@").lower(),
+                 str(getattr(identity, "username", "") or "").strip().lstrip("@").lower()}
+        try:
+            peer = self.config.peer_alias_for(text)
+        except Exception:                          # noqa: BLE001 - the name still stands
+            peer = None
+        if peer or found.lower() in known:
+            return found
+        return ""
+
+    def _settle_owed_verdict_message(self, event: ChannelEvent) -> None:
+        """A bot's message in the discussion may state the verdict a row waits for (#853)."""
+        if not event.author_is_bot:
+            return
+        from swarmly.telegram.merge_gate import signer
+        who = self._owed_known_alias(event.author_username)
+        if not who:
+            # An unmapped handle may still be a known bot signing its post.
+            who = self._owed_known_alias(signer(event.text or ""))
+        if not who:
+            who = self._owed_alias_for_name(event.author_username)
+        self._settle_owed_verdict_text(event.text or "", who)
+
+    def owed_settle_ci_result(self, *, repo: str, number: int, head: str, verdict: str,
+                              now: Optional[float] = None) -> List[str]:
+        """A finished GitHub CI run closes the row that was waiting for its result (#853).
+
+        The run's own repo and head must agree with the row when the row names a repo, and the
+        head is compared by prefix because a WAIT row may name seven characters while GitHub
+        reports the full sha. Any terminal result -- success or failure -- is a result.
+        """
+        from swarmly.telegram.owed import Fact, closes
+        moment = time.time() if now is None else float(now)
+        try:
+            count = int(number)
+        except (TypeError, ValueError):
+            return []
+        head_sha = str(head or "").strip().lower()
+        if not head_sha:
+            return []
+        repo_key = str(repo or "").strip().lower()
+        label = f"#{count}"
+        items = {label}
+        for (row_repo, row_label), carrier in (self._owed_round_prs or {}).items():
+            if row_repo == repo_key and carrier == label and row_label != label:
+                items.add(row_label)
+        try:
+            store = self.owed_store()
+            rows = store.load()
+        except Exception:                          # noqa: BLE001 - a result must still answer
+            logger.warning("owed: could not read the table for a CI result", exc_info=True)
+            return []
+        closed: List[Any] = []
+        for item in sorted(items):
+            fact = Fact(kind="ci", item=item, head=head_sha, verdict=str(verdict or ""))
+            for row in rows:
+                if not row.is_open or row.kind != "ci" or row.item != item:
+                    continue
+                if repo_key:
+                    try:
+                        row_repo = str(self._owed_row_repo(row) or "").strip().lower()
+                    except Exception:              # noqa: BLE001 - unknown repo keeps the row
+                        row_repo = ""
+                    if row_repo and row_repo != repo_key:
+                        continue
+                reason = closes(row, fact)
+                if reason is None:
+                    continue
+                row.state, row.closed_by, row.updated_at = "closed", reason, moment
+                closed.append(row)
+        if not closed:
+            return []
+        try:
+            store.save_all(closed)
+        except Exception:                          # noqa: BLE001 - the next result retries
+            logger.warning("owed: could not save the CI result closes", exc_info=True)
+            return []
+        done = [f"closed {row.id} ({row.closed_by})" for row in closed]
+        logger.info("owed: %s", "; ".join(done[:8]))
+        return done
+
+    def _owed_pr_discussion(self, repo: str, label: str) -> List[Dict[str, str]]:
+        """The comments and reviews of PR ``#N`` in *repo* as ``{author, body}`` entries."""
+        number = int(str(label).lstrip("#"))
+        pr = self._github_client().pr_view(repo, number)
+        if pr is None:
+            return []
+        entries: List[Dict[str, str]] = []
+        for entry in list(getattr(pr, "comments", ()) or ()) \
+                + list(getattr(pr, "reviews", ()) or ()):
+            entries.append({"author": str(getattr(entry, "author", "") or ""),
+                            "body": str(getattr(entry, "body", "") or "")})
+        return entries
+
+    def _owed_verdict_close_scan(self, rows: Sequence[Any], moment: float,
+                                 me: str) -> List[Any]:
+        """Close open verdict rows from verdict comments or reviews on their GitHub PRs (#853).
+
+        A reviewer's ``Verdict: <x>`` signed in a PR comment or review is a fact on that PR's
+        item and named head, attributed to the signing debtor. A comment with no verdict, no
+        head, or a signature that is not the row's debtor closes nothing. Each PR is read at
+        most once per recheck window, a bounded number per beat.
+        """
+        from swarmly.telegram.owed import Fact, closes, named_heads, verdict_in_text
+        from swarmly.telegram.merge_gate import signer
+        groups: Dict[Tuple[str, str], List[Any]] = {}
+        for row in rows:
+            if not row.is_open or row.kind != "verdict" \
+                    or not _OWED_ITEM.fullmatch(str(row.item or "")):
+                continue
+            try:
+                repo = str(self._owed_row_repo(row) or "").strip().lower()
+            except Exception:                      # noqa: BLE001 - unknown repo, skip
+                continue
+            if not repo:
+                continue
+            label = "#" + str(row.item).lstrip("#")
+            carrier = (self._owed_round_prs or {}).get((repo, label), label)
+            groups.setdefault((repo, carrier), []).append(row)
+        if not groups:
+            return []
+        checked = self.__dict__.setdefault("_owed_verdict_checked", {})
+        due: List[Tuple[str, str]] = []
+        for key in sorted(groups):
+            if moment - float(checked.get(key, 0.0)) < OWED_GITHUB_RECHECK_SECONDS:
+                continue
+            if len(due) >= OWED_GITHUB_ITEMS_PER_BEAT:
+                break
+            due.append(key)
+        if not due:
+            return []
+        reader = getattr(self, "owed_verdict_reader", None)
+        # An item-reader stub with no injected GitHub client marks a test that stubs item
+        # states only: do not fall through to a real `gh` call for comments there. A test that
+        # injects a client (``_gh_client`` or a patched ``_github_client``) keeps the read.
+        injected = (getattr(self, "_gh_client", None) is not None
+                    or "_github_client" in self.__dict__)
+        stubbed = getattr(self, "owed_item_reader", None) is not None and not injected
+        coordinating: Optional[bool] = None
+        closed: List[Any] = []
+        for repo, label in due:
+            allowed: List[Any] = []
+            for row in groups[(repo, label)]:
+                if not row.is_open:
+                    continue
+                if str(row.debtor).strip().lower() != me:
+                    if coordinating is None:
+                        coordinating = bool(self.is_coordinator(now=moment))
+                    if not coordinating:
+                        continue
+                allowed.append(row)
+            if not allowed:
+                continue
+            checked[(repo, label)] = moment
+            if reader is not None:
+                try:
+                    entries = reader(repo, label)
+                except Exception:                  # noqa: BLE001 - unknown is not a fact
+                    logger.debug("owed: could not read %s %s for verdicts", repo, label,
+                                 exc_info=True)
+                    continue
+            elif stubbed:
+                continue                           # item reads are stubbed: one source, not two
+            else:
+                try:
+                    entries = self._owed_pr_discussion(repo, label)
+                except Exception:                  # noqa: BLE001 - unknown is not a fact
+                    logger.debug("owed: could not read %s %s's comments", repo, label,
+                                 exc_info=True)
+                    continue
+            for entry in entries or []:
+                if isinstance(entry, Mapping):
+                    body = str(entry.get("body") or "")
+                    author = str(entry.get("author") or entry.get("user") or "")
+                else:
+                    body = str(getattr(entry, "body", "") or "")
+                    author = str(getattr(entry, "author", "") or "")
+                if not body:
+                    continue
+                verdict = verdict_in_text(body)
+                if not verdict:
+                    continue
+                signed = signer(body)
+                who = self._owed_alias_for_name(signed or author)
+                if not who:
+                    continue
+                heads = named_heads(body)
+                if not heads:
+                    continue
+                for row in allowed:
+                    if not row.is_open:
+                        continue
+                    if str(row.debtor or "").strip().lower() != who.lower():
+                        continue
+                    for head in heads:
+                        reason = closes(row, Fact(kind="verdict", item=row.item, head=head,
+                                                  who=who, verdict=verdict))
+                        if reason:
+                            row.state, row.closed_by, row.updated_at = "closed", reason, moment
+                            closed.append(row)
+                            break
+        return closed
 
     def _default_bus_pull(self, root: Path) -> None:
         transport = self.bus_transport(root)
@@ -16232,6 +16536,14 @@ class AgentChannel:
         # The coordinator switches a peer's role with a ROLE line in any reply (#189).
         body = await self.membership.apply_role_lines(body, event)
         body = self.apply_round_block(body, event).strip()
+        # #853: a verdict this bot just posted closes the row it answers even when Telegram
+        # never echoes its own bot's message back (so the reviewer that owes the verdict need
+        # not wait for another bot to observe it). Failures here never block the reply itself.
+        try:
+            self._settle_owed_verdict_text(reply.text or "",
+                                           self.config.identity.alias)
+        except Exception:                          # noqa: BLE001 - a posted verdict never blocks
+            logger.warning("owed: could not settle this reply's verdict", exc_info=True)
         # Round 5.5 (#226): a MEMORY: block is this bot's lessons, never posted. Read **last**:
         # with no END MEMORY the block runs to the end of the reply, so it must come after
         # everything that strips an ordered line -- otherwise a ROLE or ROUND_STATE line
@@ -19926,6 +20238,10 @@ class AgentChannel:
         line restarts their clock instead (busy is not an answer, and not gone either)."""
         who = (event.author_username or "").lstrip("@").lower()
         prose = machine_prose(event.text or "")
+        try:
+            self._settle_owed_verdict_message(event)
+        except Exception:                          # noqa: BLE001 - a posted verdict never blocks
+            logger.warning("owed: could not settle a posted verdict", exc_info=True)
         for alias, target in self.config.peers.items():
             if who and str(target).lstrip("@").lower() == who:
                 key = (int(event.chat_id), event.thread_id, alias)

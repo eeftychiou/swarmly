@@ -29,6 +29,10 @@ they are named here rather than left to the wiring:
 * heads and CI: a **poll of the round's items** -- ``items[*].pr`` with its ``head``, walked by
   the transport -- not a ``ROUND_STATE`` block, which is a model's line and therefore a hint.
   Until that poll runs, these rows do not open; no block will open them.
+* posted verdicts and finished CI runs (#853): a reviewer's or QA's ``Verdict:``/``QA:``
+  statement in a Telegram message, PR comment or review, and the GitHub CI watch's terminal
+  result, each produce a ``verdict``/``ci`` fact attributed to the debtor and head it names --
+  they close WAIT-opened rows even when no round state exists.
 * hand-offs: the durable row **is** the source. The channel's in-memory ``_pending_handoffs``
   is the same debt in a second book -- one that a restart loses -- so the wiring opens a row
   when a hand-off is made and closes it on the peer's reply **in that discussion**
@@ -159,6 +163,48 @@ def closing_refs(body: Any) -> List[str]:
         item = f"#{int(match.group(1))}"
         if item not in found:
             found.append(item)
+    return found
+
+
+#: A review verdict as a bot posts it in chat or on a PR: ``Verdict: merge``, ``**Verdict:
+#: fix-first.**``, ``review verdict (Verdict: merge...)``. The word after the colon is the
+#: vocabulary in :data:`_VERDICT_WORDS`; a "merge it once CI..." instruction is not a verdict.
+_REVIEW_STATEMENT = re.compile(
+    r"(?i)\b(?:verdict|review)\b\W{0,6}(?:\*\*)?[ \t]*"
+    r"(?P<said>fix[\s-]?first|changes(?:\s+requested)?|request[\s-]+changes|rework|"
+    r"approve[ds]?|lgtm|merge(?!\s+(?:it\s+)?(?:once|when|after))|"
+    r"pass(?:ed|es)?|green|fail(?:ed|s)?|red|block)\b")
+
+#: The head a posted message names: a hex token, not the ``#N`` item beside it.
+_HEAD_TOKEN = re.compile(r"(?<![#\w])[0-9a-fA-F]{7,40}\b")
+
+
+def verdict_in_text(text: Any) -> str:
+    """The verdict a posted message states, normalized, or ``""`` when it states none.
+
+    Reads both a review's ``Verdict: <x>`` line and a QA ``QA: pass``/``QA: fail`` statement
+    with the same rules as the merge gate -- so a negated or still-pending QA pass is not a
+    verdict, and a ``Security: pass`` line is not a review verdict (#853).
+    """
+    body = str(text or "")
+    found = _REVIEW_STATEMENT.search(body)
+    if found:
+        return normalize_verdict(found.group("said"))
+    try:
+        from swarmly.telegram.merge_gate import qa_statement
+        qa = qa_statement(body)
+    except Exception:                              # noqa: BLE001 - parsing stays best effort
+        qa = None
+    return qa if qa in (VERDICT_PASS, VERDICT_FAIL) else ""
+
+
+def named_heads(text: Any) -> List[str]:
+    """The commit heads a posted message names, in first-seen order, lower case."""
+    found: List[str] = []
+    for token in _HEAD_TOKEN.findall(str(text or "")):
+        head = token.lower()
+        if head not in found:
+            found.append(head)
     return found
 
 
@@ -614,7 +660,7 @@ def closes(row: Row, fact: Fact) -> Optional[str]:
         head = normalize_head(head)
     except OwedError:
         return None                  # not a sha: it cannot be the head a debt is bound to
-    same_head = (not head or not row.head or head == row.head)
+    same_head = _same_head(head, row.head)
     if fact.kind == "item_done":
         # #603: an authorized PHASE: #N done ends that item's own work -- the progress it owed
         # and any hand-off made about it -- and nothing else in the discussion.
@@ -653,11 +699,11 @@ def closes(row: Row, fact: Fact) -> Optional[str]:
             return f"superseded by {head}"
         return None
     if fact.kind == "verdict":
-        if not same_item or row.kind != "verdict" or not head:
+        if not same_item or row.kind != "verdict" or not head or not row.head:
             return None              # a verdict that names no head answers no verdict debt
         if who and row.debtor and who.lower() != row.debtor.lower():
             return None
-        if head and row.head and head != row.head:
+        if not same_head:
             return None              # a verdict on older code answers nothing here
         return f"{row.debtor} filed {fact.verdict or 'a verdict'}"
     if fact.kind == "reply":
