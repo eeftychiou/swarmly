@@ -161,6 +161,41 @@ class TestAntigravityPerTopic(unittest.TestCase):
                             return_value=set()):         # the conversation was deleted
                 self.assertEqual(topic_mode(self.make(folder), "tg-7"), "fresh")
 
+    def test_a_print_timeout_on_the_first_turn_still_remembers_the_conversation(self):
+        import asyncio
+        from swarmly.telegram.adapters.base import IncomingMessage
+        with tempfile.TemporaryDirectory() as folder:
+            adapter = self.make(folder)
+            store = set()
+            stdout = json.dumps({"conversation_id": "conv-fresh123", "status": "ERROR",
+                                 "response": "NO_REPLY\n", "usage": {}}).encode()
+            stderr = ("AGY_ERROR: " + json.dumps({
+                "short_error": "print timeout after 20m0s while the agent was waiting on "
+                               "1 background task(s)"}) + "\n").encode()
+
+            class Failed:
+                returncode = 3
+
+                async def communicate(self_):
+                    return stdout, stderr
+
+            async def runner(argv, cwd, env, timeout):
+                store.add("conv-fresh123")          # agy stores the conversation's file
+                return Failed()
+
+            adapter._runner = runner
+            adapter.resolve_conversation = lambda: None
+            message = IncomingMessage(text="hi", author_alias="admin", context_id="tg-7")
+            with mock.patch("swarmly.telegram.adapters.antigravity._cli_conversations",
+                            side_effect=lambda: set(store)):
+                reply = asyncio.run(adapter.respond(message))
+            self.assertFalse(reply.ok)
+            self.assertTrue(reply.meta.get("timed_out"), reply.meta)
+            self.assertEqual(adapter.conversation_for("tg-7"), "conv-fresh123")
+            with mock.patch("swarmly.telegram.adapters.antigravity._cli_conversations",
+                            side_effect=lambda: set(store)):
+                self.assertEqual(topic_mode(adapter, "tg-7"), "session")
+
     def test_a_configured_conversation_keeps_the_old_behaviour(self):
         with tempfile.TemporaryDirectory() as folder:
             adapter = self.make(folder, conversation="abc12345")

@@ -961,14 +961,16 @@ class AntigravityAdapter(AntigravityContextMixin, SubprocessAdapter):
                 reply = await SubprocessAdapter.respond(self, message)
                 new = (await asyncio.to_thread(self._known_conversations)) - before
             reported = (reply.meta or {}).get("conversation") if reply is not None else None
-            if reply is not None and reply.ok and reported and \
-                    str(reported) in (new or await asyncio.to_thread(self._known_conversations)):
+            known = await asyncio.to_thread(self._known_conversations)
+            if reply is not None and reported and str(reported) in (new or known):
                 new = {str(reported)}                  # the reply says which one it was
-            if reply is not None and reply.ok and len(new) == 1:
+            if reply is not None and len(new) == 1:
                 found = next(iter(new))
-                logger.info("%s: discussion %s continues in conversation %s", self.alias,
-                            context_id, found)
-                self._remember_conversation(context_id, found, self._rules_digest(message))
+                logger.info("%s: discussion %s continues in conversation %s%s", self.alias,
+                            context_id, found,
+                            "" if reply.ok else " (the turn failed; kept for its continuation)")
+                self._remember_conversation(
+                    context_id, found, self._rules_digest(message) if reply.ok else None)
             elif reply is not None and reply.ok:
                 logger.warning("%s: could not tell which conversation agy stored for %s "
                                "(%d new); this discussion stays one run per message",

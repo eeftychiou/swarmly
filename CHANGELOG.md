@@ -8,6 +8,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **The dev brief's test advice follows the role or task.** Developers keep turns short by
+  running the affected test files and leaving the full suite to CI; a bot reviewing a PR is
+  told to run the full suite per AGENTS.md §1, and a review request in the message counts
+  as reviewing even for a developer-role bot. A print timeout on a fresh per-topic
+  Antigravity conversation now remembers the new conversation id, so the topic's continue
+  note fires there too. (#863)
 - **Antigravity's print timeout follows the turn limit, and a timed-out turn reports what
   it had.** The default `agy -p` command hard-coded `--print-timeout 20m`, so with
   `timeout_seconds: 1500` the CLI stopped at 1200s, killed background tasks, and lost the
