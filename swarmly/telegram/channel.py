@@ -9180,16 +9180,21 @@ class AgentChannel:
                 logger.warning("ignoring malformed WORKTREE_GONE ref=%r from %s",
                                envelope.ref, alias)
             else:
+                project = self.effective_projects().get(pkey)
                 bound = self.router.project_for(event.chat_id, tid, include_disabled=True)
-                if bound is None or bound.key != pkey:
+                if project is None:
                     logger.info(
-                        "ignoring WORKTREE_GONE ref=%s from %s: topic %s is bound to %s here",
-                        envelope.ref, alias, tid, bound.key if bound is not None else None)
+                        "ignoring WORKTREE_GONE ref=%r from %s: unknown project",
+                        envelope.ref, alias)
+                elif bound is not None and bound.key != pkey:
+                    logger.info(
+                        "ignoring WORKTREE_GONE ref=%r from %s: topic %s is bound to %s here",
+                        envelope.ref, alias, tid, bound.key)
                 else:
-                    dropped = self._drop_worktree_folder_sync(bound, event.chat_id, tid)
+                    dropped = self._drop_worktree_folder_sync(project, event.chat_id, tid)
                     if not dropped:
                         logger.info(
-                            "ignoring WORKTREE_GONE ref=%s from %s: no local worktree",
+                            "ignoring WORKTREE_GONE ref=%r from %s: no local worktree",
                             envelope.ref, alias)
         if (envelope.type == MessageType.NOTE
                 and (envelope.intent or "").upper() == "TOPIC_GONE" and envelope.ref):

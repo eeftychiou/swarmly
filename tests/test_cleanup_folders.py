@@ -387,7 +387,6 @@ class TestProjectWorktreesCleanup(unittest.TestCase):
 
         peer_repo = real_repo(self.root / "peer-app-stale")
         other_repo = real_repo(self.root / "peer-other")
-        wt_unbound = make_worktree(peer_repo, 99)
         wt_other = make_worktree(other_repo, 12)
         peer = make_channel(make_config(
             adapter={"type": "echo", "cwd": str(self.root)},
@@ -408,17 +407,33 @@ class TestProjectWorktreesCleanup(unittest.TestCase):
                 author_is_bot=True, message_id=msg_id)))
 
         with self.assertLogs("swarmly.telegram", level="INFO") as caught:
-            send_wg("app:99", 910)
             send_wg("app:12", 911)
             send_wg("unknown:12", 912)
             send_wg("app:10", 913)
-        self.assertTrue(wt_unbound.exists(), "unbound topic worktree must not be dropped")
         self.assertTrue(wt_other.exists(), "worktree for another project must not be dropped")
         said = "\n".join(caught.output)
-        self.assertIn("ignoring WORKTREE_GONE ref=app:99", said)
-        self.assertIn("ignoring WORKTREE_GONE ref=app:12", said)
-        self.assertIn("ignoring WORKTREE_GONE ref=unknown:12", said)
+        self.assertIn("ignoring WORKTREE_GONE ref='app:12'", said)
+        self.assertIn("ignoring WORKTREE_GONE ref='unknown:12'", said)
         self.assertIn("no local worktree", said)
+
+    def test_worktree_gone_drops_when_receiver_already_applied_unbind(self):
+        from swarmly.telegram.channel import ChannelEvent, Envelope, MessageType, format_message
+
+        peer_repo = real_repo(self.root / "peer-app-already-unbound")
+        wt_unbound = make_worktree(peer_repo, 12)
+        peer = make_channel(make_config(
+            adapter={"type": "echo", "cwd": str(self.root)},
+            projects={
+                "app": {"repo": REPO, "cwd": str(peer_repo), "topics": [],
+                        "worktrees": True,
+                        "members": {"Hermes": {"roles": ["coordinator"]}}},
+            }))
+        line = format_message(Envelope(
+            type=MessageType.NOTE, to="*", intent="WORKTREE_GONE", ref="app:12"))
+        run(peer.handle_event(ChannelEvent(
+            text=line, chat_id=GROUP, author_id=999, author_username="CodexBot",
+            author_is_bot=True, message_id=914)))
+        self.assertFalse(wt_unbound.exists())
 
     def test_a_dirty_active_worktree_is_kept_and_reported_in_cleanup_listing(self):
         wt = make_worktree(self.repo, 12)
