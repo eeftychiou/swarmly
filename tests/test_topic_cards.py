@@ -9,6 +9,7 @@ so a card survives a restart, while callback_data carries only a short card id.
 
 from __future__ import annotations
 
+import json
 import types
 import unittest
 from pathlib import Path
@@ -161,6 +162,44 @@ class SuggestionCardTests(unittest.TestCase):
         self.assertTrue(answered, "the callback was never answered")
         self.assertTrue(bot.edits, "the dismissed card was not edited")
         self.assertEqual(flatten(bot.edits[-1]["reply_markup"]), [])
+
+    def test_a_pre_827_saved_card_still_loads(self):
+        """#867 F2: rows saved before monitoring added card fields still load and open."""
+        from swarmly.telegram.topic_cards import callback_data
+        with TemporaryDirectory() as tmp:
+            config = make_config(
+                limits={"general_turns": "never", "min_seconds_between_messages": 0},
+                state={"dir": tmp},
+            )
+            config.source_path = Path(tmp) / "config.yaml"
+            first, _bot = channel_with(Scripted("no turn"), config=config)
+            path = first._topic_cards_path()
+            self.assertIsNotNone(path)
+            legacy = {
+                "id": "oldcard123", "kind": "suggestion", "chat_id": GROUP,
+                "thread_id": None, "message_id": None, "title": "old title",
+                "brief": "old brief", "project": "", "projects": [],
+                "source_chat_id": GROUP, "source_thread_id": None,
+                "source_message_id": 7, "source_text": "old request",
+                "author_id": ADMIN_ID, "author_username": "alice",
+                "author_is_bot": False, "state": "open",
+                "opened_thread_id": None, "opened_name": "",
+                "created_at": 1000.0, "opened_by": ADMIN_ID,
+            }
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"cards": [legacy]}), encoding="utf-8")
+            second, bot = channel_with(Scripted("REPORT_BACK: done"), config=config)
+            card = second._topic_cards.get("oldcard123")
+            self.assertIsNotNone(card, "a pre-#827 saved card was dropped on load")
+            self.assertEqual(card.title, "old title")
+            self.assertEqual(card.source_text, "old request")
+            self.assertEqual(card.items, [])
+            self.assertEqual(card.repo, "")
+            self.assertEqual(card.text, "")
+            self.assertEqual((card.issue_count, card.pr_count), (0, 0))
+            cb, _ = callback(callback_data("open", "oldcard123"))
+            run(second._on_aiogram_callback(cb))
+            self.assertTrue(bot.created, "the legacy card no longer opens a topic")
 
     def test_the_card_survives_a_restart(self):
         with TemporaryDirectory() as tmp:

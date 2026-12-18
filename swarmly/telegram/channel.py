@@ -83,7 +83,7 @@ from swarmly.telegram.presence import Presence, Pulse, hold_action
 
 from swarmly.telegram import approval_card as approval_mod
 from swarmly.telegram import topic_cards as cards_mod
-from swarmly.github.monitor_text import fenced_titles, has_fence, safe_title
+from swarmly.github.monitor_text import fenced_titles, safe_title
 from swarmly.telegram import authority
 from swarmly.telegram import control as control_mod
 from swarmly.telegram.control_center import ControlCenter
@@ -18887,9 +18887,11 @@ class AgentChannel:
             brief = (f"New GitHub items in {pkey} ({repo_text}):\n\n"
                      + fenced_titles(clean_items))
         # #827 security: never let a raw GitHub title reach the visible card. Put it inside
-        # the untrusted-data fence (and cap/neutralise it) even for a direct caller.
-        if not has_fence(body):
-            body = body.rstrip() + "\n\n" + fenced_titles(clean_items)
+        # the untrusted-data fence (and cap/neutralise it) even for a direct caller; only an
+        # exact block for *these* sanitized items counts as already fenced (#867 F2).
+        fence = fenced_titles(clean_items)
+        if fence not in body:
+            body = body.rstrip() + "\n\n" + fence
         while True:
             card = cards_mod.Card(
                 id=cards_mod.new_id(), kind=kind, chat_id=chat, thread_id=thread_id,
