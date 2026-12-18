@@ -93,6 +93,12 @@ class TestAutoPlan(unittest.TestCase):
         self.assertIn(dv.MARKER, plan.steps[-1][-1])
         self.assertIn(".venv/bin/python -m pytest", plan.ready)
 
+    def test_the_ready_brief_says_affected_tests_not_the_whole_tree(self):
+        root = folder(**{"pyproject.toml": PYPROJECT})
+        plan = dv.auto_plan(root, posix=True, python="python3", has_uv=False)
+        self.assertIn("affected test files", plan.ready)
+        self.assertIn("leave the full suite to CI", plan.ready)
+
     def test_windows_runs_the_venvs_scripts_python(self):
         plan = dv.auto_plan(folder(**{"setup.py": ""}), posix=False, python="py",
                             has_uv=False)

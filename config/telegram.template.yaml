@@ -54,7 +54,7 @@ adapter:
   #   claude       -> claude -p --output-format json <model> <permission flags> -- <prompt>
   #   claude_thread -> the same, continuing one persistent session (--resume <conversation>)
   #   hermes       -> hermes -z <prompt>
-  #   antigravity  -> agy -p <prompt> --print-timeout 20m
+  #   antigravity  -> agy -p <prompt> --print-timeout <derived from timeout_seconds>
   #   echo         -> in-process reply, for bring-up with no runtime installed
   #   custom       -> your own command line, with {prompt} where the text goes
   type: <FILL IN>

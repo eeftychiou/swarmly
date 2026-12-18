@@ -28,7 +28,7 @@ adapter:
   # cwd: /home/user/your-project
   # timeout_seconds: 1500
   # conversation: auto
-  # command: "agy -p {prompt} --print-timeout 20m --dangerously-skip-permissions"
+  # command: "agy -p {prompt} --print-timeout 23m --dangerously-skip-permissions"
 
 limits:
   min_seconds_between_messages: 3.0     # at least 3s between sends (per topic at N>1)

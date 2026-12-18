@@ -489,18 +489,19 @@ refuses anything that would need approval instead of waiting. The key comes from
 
 ### Antigravity — `type: antigravity`
 
-`agy -p "<prompt>" --print-timeout 20m --dangerously-skip-permissions`
+`agy -p "<prompt>" --print-timeout 23m --dangerously-skip-permissions`
 
 Print mode cannot ask for approval, so the default command skips approvals: Antigravity's tool
 calls run unapproved. An explicit `adapter.command` decides for itself; the channel never adds
 the flag to it (see [`SETUP-ANTIGRAVITY.md`](telegram/SETUP-ANTIGRAVITY.md)).
 
 Print mode is plain text — there is no JSON envelope and no `--max-turns`; the run is bounded
-by `--print-timeout` (default `5m`, raised to `20m` here) and by `timeout_seconds`. `--model`
-picks the engine (`agy models` lists the display strings), `--add-dir` adds context roots.
-Because Antigravity CLI operates in plain-text print mode and its SQLite conversation metadata
-(`gen_metadata`) carries no token usage counters, Antigravity's token usage is not reported
-by the CLI and stays unknown in the turn ledger and pulse.
+by `--print-timeout` (derived from `timeout_seconds` with a headroom margin, e.g. 23m for
+1500s) and by `timeout_seconds`. `--model` picks the engine (`agy models` lists the display
+strings), `--add-dir` adds context roots. Because Antigravity CLI operates in plain-text print
+mode and its SQLite conversation metadata (`gen_metadata`) carries no token usage counters,
+Antigravity's token usage is not reported by the CLI and stays unknown in the turn ledger and
+pulse.
 
 The adapter optionally tethers to ongoing development conversations via `conversation:` in config
 or a `.active_conversation` pointer file in `cwd`, automatically keeping SQLite state in sync
@@ -511,6 +512,10 @@ active context live from Telegram by messaging `Antigravity, switch context to "
 prompt would push the command line past Windows' limit (32,767 characters; the adapter's budget
 is 24,000), the adapter writes the full prompt to a private file (in the sandbox home when
 sandboxed) and passes a short instruction pointing at it instead.
+
+When `agy`'s own `--print-timeout` ends a run, the error reports its `AGY_ERROR` reason (the
+background task it was waiting on) and any partial answer, dropping `NO_REPLY`-only lines; a
+topic session continues in the next turn instead of losing the work.
 
 ### Anything else — `type: custom`
 

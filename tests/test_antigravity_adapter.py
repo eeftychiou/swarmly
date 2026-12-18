@@ -885,6 +885,157 @@ class TestTheChannelTellsTheAdapterTheLimit(unittest.TestCase):
         self.assertEqual(channel.adapter.max_parallel_turns, 1)
 
 
+class TestPrintTimeoutAndPartialResult(unittest.TestCase):
+    """#856: agy's own --print-timeout must follow timeout_seconds, and a print timeout
+    that terminated background tasks must report them (or the partial answer), not
+    NO_REPLY."""
+
+    UUID = "12345678-1234-5678-1234-567812345678"
+    TASK = ".venv/bin/python -m ruff check . && .venv/bin/python -m pytest -n auto -q tests"
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.cwd = Path(self.tmpdir.name).resolve()
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def _stderr(self):
+        short = ("print timeout after 20m0s while the agent was waiting on 1 background "
+                 f"task(s); the response may be incomplete; terminated .../task-907 "
+                 f"({self.TASK}, running 6m20s)")
+        return ("[agy] print timeout after 20m0s with 1 background task(s) still running; "
+                "terminating them\nAGY_ERROR: " + json.dumps({"short_error": short}) + "\n")
+
+    def _stdout(self, response="NO_REPLY\n\nNO_REPLY\n\n"):
+        return json.dumps({"conversation_id": "e208b9c7-0000-4000-8000-000000000000",
+                           "status": "ERROR", "response": response, "usage": {}})
+
+    def _print_seconds(self, argv):
+        value = argv[argv.index("--print-timeout") + 1]
+        match = re.fullmatch(r"(\d+)([sm])", value)
+        self.assertIsNotNone(match, f"unrecognised --print-timeout {value!r}")
+        return int(match.group(1)) * (60 if match.group(2) == "m" else 1)
+
+    def _failed_adapter(self, stdout, stderr, returncode=3):
+        out, err = stdout.encode(), stderr.encode()
+
+        class Failed:
+            returncode = 0
+
+            async def communicate(self_):
+                return out, err
+
+        Failed.returncode = returncode
+
+        async def runner(argv, cwd, env, timeout):
+            return Failed()
+
+        settings = AntigravityAdapter.default_settings(cwd=str(self.cwd), conversation=None)
+        adapter = AntigravityAdapter("Antigravity", settings, runner=runner)
+        adapter.resolve_conversation = lambda: None
+        return adapter
+
+    def test_the_default_command_derives_print_timeout_from_timeout_seconds(self):
+        adapter = AntigravityAdapter(
+            "Antigravity", AdapterSettings(type="antigravity", timeout_seconds=1500))
+        adapter.resolve_conversation = lambda: None
+        argv = adapter.build_argv("hello")
+        seconds = self._print_seconds(argv)
+        self.assertGreater(seconds, 1200, argv)      # 23m, not the old fixed 20m
+        self.assertLess(seconds, 1500, argv)
+        for timeout in (900, 600, 45):
+            with self.subTest(timeout=timeout):
+                adapter = AntigravityAdapter(
+                    "Antigravity", AdapterSettings(type="antigravity", timeout_seconds=timeout))
+                adapter.resolve_conversation = lambda: None
+                argv = adapter.build_argv("hello")
+                secs = self._print_seconds(argv)
+                self.assertGreater(secs, 0, argv)
+                self.assertLess(secs, timeout, argv)
+
+    def test_default_settings_derives_print_timeout_too(self):
+        settings = AntigravityAdapter.default_settings(cwd="/repo", timeout_seconds=1500)
+        self.assertIn("--print-timeout 23m", settings.command)
+        settings = AntigravityAdapter.default_settings(cwd="/repo", timeout_seconds=600)
+        self.assertIn("--print-timeout 9m", settings.command)
+
+    def test_the_thread_fallback_derives_print_timeout_from_timeout_seconds(self):
+        for timeout in (1500, 600, 45):
+            with self.subTest(timeout=timeout):
+                settings = AntigravityThreadAdapter.default_settings(
+                    cwd=str(self.cwd), conversation=self.UUID, timeout_seconds=timeout)
+                adapter = AntigravityThreadAdapter("Antigravity", settings)
+                adapter.resolve_conversation_model = lambda cid: None
+                argv = adapter.build_fallback_argv("hi", self.UUID)
+                secs = self._print_seconds(argv)
+                self.assertGreater(secs, 0, argv)
+                self.assertLess(secs, timeout, argv)
+
+    def test_a_print_timeout_reports_the_background_task_not_no_reply(self):
+        adapter = self._failed_adapter(self._stdout(), self._stderr())
+        reply = asyncio.run(adapter.respond(
+            IncomingMessage(text="run the checks", author_alias="Claudebot")))
+
+        self.assertIsNotNone(reply)
+        self.assertFalse(reply.ok)
+        self.assertNotIn("NO_REPLY", reply.error)
+        self.assertNotIn("AGY_ERROR", reply.error)
+        self.assertIn("background task", reply.error)
+        self.assertIn(self.TASK, reply.error)
+        self.assertTrue(reply.meta.get("timed_out"), reply.meta)
+
+    def test_a_print_timeout_keeps_the_partial_answer(self):
+        partial = "I reviewed #860 and left two notes."
+        adapter = self._failed_adapter(
+            self._stdout(partial + "\nNO_REPLY\n"), self._stderr())
+        reply = asyncio.run(adapter.respond(
+            IncomingMessage(text="run the checks", author_alias="Claudebot")))
+
+        self.assertIsNotNone(reply)
+        self.assertFalse(reply.ok)
+        self.assertIn(partial, reply.text)
+        self.assertIn(partial, reply.error)
+        self.assertIn("background task", reply.error)
+        self.assertNotIn("NO_REPLY", reply.error)
+        self.assertNotIn("AGY_ERROR", reply.error)
+        self.assertTrue(reply.meta.get("timed_out"), reply.meta)
+
+    def test_thread_fallback_reports_the_task_and_partial_answer(self):
+        partial = "I reviewed #860 and left two notes."
+        completed = subprocess.CompletedProcess(
+            args=["agy"], returncode=3,
+            stdout=self._stdout(partial + "\nNO_REPLY\n"), stderr=self._stderr())
+        settings = AntigravityThreadAdapter.default_settings(
+            cwd=str(self.cwd), conversation=self.UUID)
+        adapter = AntigravityThreadAdapter("Antigravity", settings)
+        adapter.resolve_conversation_model = lambda cid: None
+        adapter.sync_conversation_to_cli = lambda cid: None
+        with patch("swarmly.telegram.adapters.antigravity.resolve_agentapi",
+                   return_value=None), \
+             patch("swarmly.telegram.adapters.antigravity.subprocess.run",
+                   return_value=completed):
+            reply = asyncio.run(adapter.respond(
+                IncomingMessage(text="do work", author_alias="Admin")))
+
+        self.assertIsNotNone(reply)
+        self.assertFalse(reply.ok)
+        self.assertIn(partial, reply.text)
+        self.assertIn(partial, reply.error)
+        self.assertIn("background task", reply.error)
+        self.assertNotIn("NO_REPLY", reply.error)
+        self.assertNotIn("AGY_ERROR", reply.error)
+        self.assertTrue(reply.meta.get("timed_out"), reply.meta)
+
+    def test_a_failed_status_with_only_no_reply_is_not_reported_as_no_reply(self):
+        adapter = AntigravityAdapter(
+            "Antigravity", AntigravityAdapter.default_settings(cwd=str(self.cwd)))
+        reply = adapter.parse_output(
+            json.dumps({"status": "ERROR", "response": "NO_REPLY\n\nNO_REPLY\n\n"}), 1.0)
+        self.assertFalse(reply.ok)
+        self.assertNotIn("NO_REPLY", reply.error)
+
+
 class TestLongPromptsOffTheCommandLine(unittest.TestCase):
     """#855 (regression of #179): a long prompt rode `agy -p` / `agentapi send-message`
     argv, so on Windows the turn failed to start with WinError 206."""

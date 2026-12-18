@@ -29,14 +29,14 @@ Everything here runs **on the machine that hosts Antigravity**. It never calls a
 | the three values: token, group id, your user id | `SETUP-ADMIN.md` §4–5 |
 
 `agy -p` (print mode) is the integration point: non-interactive, **plain text only** — there is
-no JSON envelope and no `--max-turns`. A print run is bounded by **`--print-timeout`** (default
-`5m`, raised to `20m` in the default template).
+no JSON envelope and no `--max-turns`. A print run is bounded by **`--print-timeout`** (the
+default command derives it from `timeout_seconds` minus a margin — 23m for 1500s).
 
 Useful flags:
 
 | flag | purpose |
 |---|---|
-| `--print-timeout 30m` | bound a long run (must stay under `timeout_seconds`) |
+| `--print-timeout 30m` | bound a long run (an explicit `adapter.command` decides its own; keep it under `timeout_seconds`) |
 | `--model 'Gemini 3.1 Pro (High)'` | pick the engine — `agy models` lists the exact strings |
 | `--add-dir /path` | extra context roots, repeatable |
 | `--sandbox` | confine the run |
@@ -93,7 +93,7 @@ peers:
 adapter:
   type: antigravity
   cwd: /home/user/your-project      # the checkout `agy` works in
-  timeout_seconds: 1500                        # keep this ABOVE --print-timeout
+  timeout_seconds: 1500                        # the default --print-timeout is derived under this
   # Optional: tether runs to an active development conversation by ID or Title:
   # conversation: "Your Project"
 
@@ -105,8 +105,11 @@ adapter:
 #   poll_minutes: 5
 ```
 
-Keep the two timeouts consistent: if `--print-timeout` is `30m`, set
-`timeout_seconds: 2100`. A print run cut off by the outer timeout loses its output entirely.
+Without an explicit `command`, the adapter derives `--print-timeout` from `timeout_seconds`
+with a margin (2 minutes, or less for short limits) so the CLI exits with its own result
+before the outer timeout kills it. An explicit `command` decides its own `--print-timeout`;
+keep it strictly under `timeout_seconds` (e.g. `30m` with `timeout_seconds: 2100`), because
+a run cut off by the outer timeout loses its output entirely.
 For multi-project environments where different Telegram forum topics route to separate repositories, see [PROJECTS.md](../PROJECTS.md).
 
 ## 5. Verify, in this order
@@ -118,7 +121,7 @@ set -a; . ~/.a2a-telegram.env; set +a
 .venv/bin/python -m swarmly.telegram.cli --config ~/agents/antigravity/config.yaml discover
 .venv/bin/python -m swarmly.telegram.cli --config ~/agents/antigravity/config.yaml check
 #   -> prints the exact command it will run:
-#      agy -p {prompt} --print-timeout 20m
+#      agy -p {prompt} --print-timeout 23m
 
 .venv/bin/python -m swarmly.telegram.cli --config ~/agents/antigravity/config.yaml send "Antigravity online"
 ```
@@ -334,8 +337,8 @@ this bot quiet.
 | a long bounded run | `Antigravity, run the test matrix and report; you have 20 minutes` |
 
 **Bounding.** Because print mode has no turn limit, the only controls are `--print-timeout` and
-`timeout_seconds`. Keep both generous but finite, and prefer asking for a short answer rather
-than a long transcript.
+`timeout_seconds`. The default command derives the former from the latter; keep both generous
+but finite, and prefer asking for a short answer rather than a long transcript.
 
 **Approvals.** Print mode cannot ask for approval, so the default command (no
 `adapter.command`) runs `agy -p ... --dangerously-skip-permissions`: every tool call
@@ -396,6 +399,7 @@ including yours: a commit should answer "which agent did this" at a glance.
 |---|---|---|
 | reply is an auth URL | not signed in on that machine | complete the browser/keyring sign-in |
 | `timed out after 1500s (generic)` | print run exceeded the outer cap, with no attributable cause (was `timed out after 1500s`) | raise `timeout_seconds` above `--print-timeout` |
+| `print timeout after … while the agent was waiting on N background task(s)` | `agy`'s own `--print-timeout` ended the run; the error names the task and any partial answer, and a topic session continues next turn | let the turn use smaller steps; don't run the whole tree in one turn |
 | `exceeded 1500s on the slow path` | `agentapi` resolved but the session endpoint was unreachable, so every message took the `agy -p` fallback; the bracket names agentapi's own reason | fix the endpoint, not the timeout. On current code an unreachable endpoint fails **fast**, so a 1500s block means the tree predates that guard |
 | `could not reach the live session endpoint … then re-send` (reply arrives in ~1s) | the endpoint guard fired: no port, no credential, or agentapi refused with an endpoint cause | expected when the IDE session is genuinely gone. Check the IDE is up; the credential (`ANTIGRAVITY_CSRF_TOKEN`) is recovered from the live process automatically and must **not** be pinned in `.env`, since it rotates per spawn |
 | empty reply | print run produced no text (killed, or model refused) | run the same prompt by hand; check `~/.gemini/antigravity-cli/log/` |

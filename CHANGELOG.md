@@ -8,6 +8,16 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **Antigravity's print timeout follows the turn limit, and a timed-out turn reports what
+  it had.** The default `agy -p` command hard-coded `--print-timeout 20m`, so with
+  `timeout_seconds: 1500` the CLI stopped at 1200s, killed background tasks, and lost the
+  answer; the `antigravity_thread` fallback set it to the full turn limit with no margin.
+  Both now derive `--print-timeout` from `timeout_seconds` minus headroom (23m for 1500s).
+  A print timeout reports agy's `AGY_ERROR` reason (the background task it was waiting on)
+  and any partial answer, drops `NO_REPLY`-only lines, and marks the turn timed out so a
+  topic session continues next turn. The dev-environment brief also tells agents to run the
+  affected test files and leave the full suite to CI instead of running the whole tree in a
+  turn. (#856)
 - **A long Antigravity prompt no longer fails to start with WinError 206.** `agy -p` and
   `agentapi send-message` both took the whole prompt as one argv element, so a prompt past
   Windows' 32,767-character command-line limit could not start the process. A prompt over the

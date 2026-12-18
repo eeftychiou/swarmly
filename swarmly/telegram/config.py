@@ -309,17 +309,37 @@ def unknown_keys(data: Dict[str, Any]) -> List[str]:
     return found
 
 
+#: Headroom kept between agy's own ``--print-timeout`` and the adapter's outer
+#: ``timeout_seconds``, so the CLI exits with its own result before the hard kill (#856).
+ANTIGRAVITY_PRINT_MARGIN_SECONDS = 120
+
+
+def antigravity_print_timeout(timeout_seconds: int) -> str:
+    """The ``--print-timeout`` value for agy, derived from the turn's ``timeout_seconds``.
+
+    It stays below the outer timeout with a margin (at most two minutes) so a print
+    timeout exits cleanly with its error/task and partial answer instead of being killed
+    by the outer cap (#856)."""
+    total = max(1, int(timeout_seconds))
+    margin = min(ANTIGRAVITY_PRINT_MARGIN_SECONDS, max(1, total // 10))
+    limit = max(1, total - margin)
+    if limit < 60:
+        return f"{limit}s"
+    return f"{limit // 60}m"
+
+
 DEFAULT_COMMANDS: Dict[str, str] = {
     # {prompt} is substituted with the incoming message text; {permissions} with the
     # adapter.permissions flags below; {model} with adapter.model's flag and {effort} with
-    # adapter.effort's flag, when set.
+    # adapter.effort's flag, when set. {print_timeout} follows adapter.timeout_seconds
+    # (antigravity: agy's own --print-timeout, kept under the outer timeout, #856).
     # --skip-git-repo-check: a bot's working folder need not be a git repository.
     "codex": "codex exec --skip-git-repo-check {model} {effort} {permissions} {prompt}",
     "hermes": "hermes -z {prompt}",
     "claude": "claude -p --output-format json {model} {effort} {permissions} -- {prompt}",
     # claude_thread adds --resume/--session-id itself (swarmly/telegram/adapters/claude.py).
     "claude_thread": "claude -p --output-format json {model} {effort} {permissions} -- {prompt}",
-    "antigravity": "agy -p {prompt} {model} {effort} --print-timeout 20m "
+    "antigravity": "agy -p {prompt} {model} {effort} --print-timeout {print_timeout} "
                    "--dangerously-skip-permissions",
     # Reasonix (DeepSeek): '--' ends its flags, so a prompt starting with '-' stays the task.
     "reasonix": "reasonix run -p --output-format text {model} {effort} {permissions} -- "
@@ -655,7 +675,8 @@ class AdapterSettings:
         if effort and self.type in EFFORT_FLAGS:
             effort_flag = EFFORT_FLAGS[self.type].format(effort=effort)
         template = (template.replace("{permissions}", flags).replace("{model}", model_flag)
-                    .replace("{effort}", effort_flag))
+                    .replace("{effort}", effort_flag)
+                    .replace("{print_timeout}", antigravity_print_timeout(self.timeout_seconds)))
         return " ".join(template.split())
 
 
