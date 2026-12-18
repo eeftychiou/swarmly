@@ -207,7 +207,9 @@ one non-interactive CLI invocation and post stdout back. The Codex-specific `cod
 adapter queues the message into an already-open Codex task with a durable reply ticket.
 The task explicitly submits its Telegram answer; private task output is never scraped.
 The prompt is passed as a **single argv element** (no shell), so
-message text can never be interpreted as a command.
+message text can never be interpreted as a command. A prompt long enough to push the command
+line past Windows' limit is not passed there: Claude Code and DeepSeek Harness read it from
+stdin, and Antigravity reads it from a private file the CLI is pointed at (see below).
 
 **Every agent runtime is code execution.** Whatever a message asks, the agent may do with its
 tools: at `adapter.permissions: full`, the default for every runtime, Claude, Codex,
@@ -504,6 +506,11 @@ The adapter optionally tethers to ongoing development conversations via `convers
 or a `.active_conversation` pointer file in `cwd`, automatically keeping SQLite state in sync
 between Antigravity IDE and CLI via `sqlite3.Connection.backup()`. The admin can also switch
 active context live from Telegram by messaging `Antigravity, switch context to "<Title or ID>"`.
+
+`agy -p` and `agentapi send-message` both take the prompt as a command-line argument. When a
+prompt would push the command line past Windows' limit (32,767 characters; the adapter's budget
+is 24,000), the adapter writes the full prompt to a private file (in the sandbox home when
+sandboxed) and passes a short instruction pointing at it instead.
 
 ### Anything else — `type: custom`
 
