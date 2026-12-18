@@ -74,7 +74,6 @@ Any member may use these.
 | `/monitor_turns@bot` (admin to set) | Show or set `limits.monitor_turns_per_hour` (monitoring wake turns per project per hour, default 4; `default` returns to config.yaml). Also accepted as `/monitor_turns_per_hour@bot`. |
 | `/monitor@bot <project> on\|off` (admin) | Turn GitHub monitoring on or off for one project in the store. The dashboard's Monitoring switch writes the same `CONTROL project.monitor` line. |
 | `/project home <key>` (admin, inside a project topic) | Make this topic the project's home topic: monitoring wakes and round reports land here. |
-| `/role@bot <role>` (admin, inside a project topic) | Change only this topic's agent roster and role (outside project topics `/role` remains the swarm-wide command). |
 | `/adopt_max_age_hours@bot` (admin to set) | Show or set `owed.adopt_max_age_hours` (max row age in hours at failover; `default` returns to config.yaml). |
 | `/unreachable_checks@bot` (admin to set) | Show or set `owed.unreachable_checks` (consecutive 404 or unresolved checks before parking; `default` returns to config.yaml). |
 | `/max_age_days@bot` (admin to set) | Show or set `owed.max_age_days` (days before an unchanged open owed row expires; `default` returns to config.yaml). |
