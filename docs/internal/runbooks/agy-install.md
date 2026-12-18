@@ -201,12 +201,13 @@ revisited at the start of every new chat.
 
 ### The two timeouts are coupled
 
-`--print-timeout` (the `agy` side, default `20m` in the template's command) must be **strictly
-less** than `adapter.timeout_seconds` (the kill switch). Otherwise the outer timeout fires first
-and the run's output is **lost entirely** — the user sees nothing, with no error.
+`--print-timeout` (the `agy` side; the default command derives it from `adapter.timeout_seconds`
+with a margin) must be **strictly less** than `adapter.timeout_seconds` (the kill switch).
+Otherwise the outer timeout fires first and the run's output is **lost entirely** — the user
+sees nothing, with no error.
 
 ```
---print-timeout 30m   →   timeout_seconds: 2100      (30m = 1800s, plus headroom)
+--print-timeout 30m   →   timeout_seconds: 2100      (explicit command: 30m = 1800s, plus headroom)
 ```
 
 ### Optional keys
@@ -432,6 +433,7 @@ Check these in order — the first three account for most failures.
 | Cloudflare-style `Unauthorized` on `getMe` | Token has a stray quote, BOM, or trailing space | Re-write the line in `.env` as a bare `KEY=value` |
 | Reply is an auth URL | `agy` not signed in **on this machine** | Complete the browser/keyring sign-in |
 | `timed out after 1500s (generic)` | Print run exceeded the outer cap | Raise `timeout_seconds` above `--print-timeout` (Phase 4) |
+| `print timeout after … while the agent was waiting on N background task(s)` | `agy` print timeout ended the run; the error names the task and partial answer | Use smaller steps; the topic session continues next turn |
 | `exceeded 1500s on the slow path` | `agentapi` resolved but the session endpoint was unreachable, so everything took the `agy -p` fallback | An endpoint problem, not a timeout problem — see below. On current code an unreachable endpoint fails **fast**; a 1500 s block means the tree predates that guard |
 | The **first** reply after a start takes ~2–3 s; later ones are instant | Endpoint + credential recovery, paid once per transport run and then cached | **Not a fault** — nothing is configured wrongly. Recovery does hold the turn, so an addressed message arriving inside that window is still dropped like any mid-turn message; that is unchanged by the fix. Investigate only if *every* reply is slow |
 | Empty reply | The print run produced no text (killed, or the model refused) | Run the same prompt by hand |

@@ -13,6 +13,7 @@ substituted as a single argument, so message text containing ``; rm -rf`` is ine
 from __future__ import annotations
 
 import asyncio
+import atexit
 import contextvars
 import hashlib
 import inspect
@@ -122,6 +123,52 @@ def prompt_file_pointer(path: str) -> str:
     """The short instruction that sends a CLI to its full prompt file instead of argv (#855)."""
     return (f'Read the full instructions in "{path}" and follow them exactly; '
             "that file is the message you were asked to handle.")
+
+
+_temp_prompt_dir: Optional[str] = None
+
+
+def temp_prompt_file(prompt: str) -> Tuple[str, Callable[[], None]]:
+    """A private temp file holding *prompt*, as ``(path, cleanup)`` (#855).
+
+    The folder is 0700 and removed at exit; files older than a day are pruned when a new
+    one is written (the agentapi path keeps its file for the live IDE turn to read)."""
+    global _temp_prompt_dir
+    if _temp_prompt_dir is None or not os.path.isdir(_temp_prompt_dir):
+        _temp_prompt_dir = tempfile.mkdtemp(prefix="a2a-prompt-")
+        atexit.register(shutil.rmtree, _temp_prompt_dir, True)
+    cutoff = time.time() - 24 * 3600
+    for stale in Path(_temp_prompt_dir).iterdir():
+        try:
+            if stale.is_file() and stale.stat().st_mtime < cutoff:
+                stale.unlink()
+        except OSError:
+            pass
+    fd, name = tempfile.mkstemp(prefix="prompt-", suffix=".txt", dir=_temp_prompt_dir)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(prompt)
+    path = Path(name)
+
+    def cleanup() -> None:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    return str(path), cleanup
+
+
+def overlong_prompt_off_argv(
+        argv: List[str], prompt: str,
+        write_file: Callable[[str], Tuple[str, Callable[[], None]]]
+) -> Tuple[List[str], Optional[Callable[[], None]]]:
+    """``(argv, cleanup)``: replace an overlong prompt with a pointer to a file (#855, #856)."""
+    if not prompt or not any(prompt in word for word in argv):
+        return argv, None
+    if sum(len(word) + 3 for word in argv) <= ARGV_PROMPT_LIMIT:
+        return argv, None
+    place, cleanup = write_file(prompt)
+    pointer = prompt_file_pointer(place)
+    return [word.replace(prompt, pointer) for word in argv], cleanup
 
 
 class BatchFileRefused(RuntimeError):
@@ -895,28 +942,15 @@ class SubprocessAdapter(AgentAdapter):
                 except OSError:
                     pass
             return place, cleanup
-        fd, path = tempfile.mkstemp(prefix="swarmly-prompt-", suffix=".txt")
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(prompt)
-
-        def cleanup() -> None:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
-        return path, cleanup
+        return temp_prompt_file(prompt)
 
     def prompt_file_off_argv(self, argv: List[str], prompt: str
                              ) -> Tuple[List[str], Optional[Callable[[], None]]]:
         """``(argv, cleanup)``: an overlong prompt moves to a file the CLI is pointed at,
         when this CLI has no stdin prompt (``agy -p``); otherwise argv is unchanged (#855)."""
-        if not self.PROMPT_FILE or not prompt or not any(prompt in word for word in argv):
+        if not self.PROMPT_FILE:
             return argv, None
-        if sum(len(word) + 3 for word in argv) <= ARGV_PROMPT_LIMIT:
-            return argv, None
-        place, cleanup = self._write_prompt_file(prompt)
-        pointer = prompt_file_pointer(place)
-        return [word.replace(prompt, pointer) for word in argv], cleanup
+        return overlong_prompt_off_argv(argv, prompt, self._write_prompt_file)
 
     # -- command construction ----------------------------------------------------------
     def build_argv(self, prompt: str) -> List[str]:
@@ -1239,8 +1273,12 @@ class SubprocessAdapter(AgentAdapter):
 
         if returncode != 0:
             summary = self.failure_summary(out, err, returncode)
-            return AdapterReply(ok=False, error=f"{self.alias} failed: {summary}",
-                                duration_seconds=duration, meta={"returncode": returncode})
+            meta = {"returncode": returncode}
+            meta.update(self.failure_meta(out, err, returncode))
+            return AdapterReply(ok=False,
+                                text=self.failure_text(out, err, returncode),
+                                error=f"{self.alias} failed: {summary}",
+                                duration_seconds=duration, meta=meta)
         if not out.strip():
             err_tail = (err or "").strip()
             if err_tail:
@@ -1272,6 +1310,14 @@ class SubprocessAdapter(AgentAdapter):
         """One line saying why a run that exited non-zero failed."""
         detail = (err or out).strip().splitlines()
         return detail[-1] if detail else f"exit code {returncode}"
+
+    def failure_text(self, out: str, err: str, returncode: int) -> str:
+        """Partial answer text kept from a failed run, or ``""`` (#856)."""
+        return ""
+
+    def failure_meta(self, out: str, err: str, returncode: int) -> Dict[str, Any]:
+        """Extra metadata for a failed run (e.g. a timeout flag), or ``{}`` (#856)."""
+        return {}
 
     def partial_meta(self, out: str, err: str) -> Dict[str, Any]:
         """Metadata salvaged from partial output when a run stalls or times out (#835)."""

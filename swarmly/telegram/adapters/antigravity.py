@@ -5,7 +5,8 @@ Verified surface (Antigravity CLI operator guide, checked 2026-09-16):
 
 * ``agy -p "<prompt>"`` / ``--print`` — non-interactive one-shot; prints **plain text only**
   (there is no ``--output-format json`` and no result envelope, unlike Codex).
-* ``--print-timeout 20m`` — bounds a print run (default ``5m``); ``--max-turns`` does not exist.
+* ``--print-timeout`` — bounds a print run (default ``5m``); the adapter derives it from
+  ``timeout_seconds`` under a margin (#856). ``--max-turns`` does not exist.
 * ``--model`` — engine selection, e.g. ``'Gemini 3.1 Pro (High)'`` (``agy models`` lists them).
 * ``--add-dir`` — extra context roots; ``--sandbox`` / ``--dangerously-skip-permissions`` —
   launch-time permission overrides.
@@ -20,13 +21,12 @@ Verified surface (Antigravity CLI operator guide, checked 2026-09-16):
 
 Default command::
 
-    agy -p {prompt} --print-timeout 20m
+    agy -p {prompt} --print-timeout <derived from timeout_seconds>
 """
 
 from __future__ import annotations
 
 import asyncio
-import atexit
 import contextvars
 import dataclasses
 import json
@@ -37,8 +37,6 @@ import shlex
 import shutil
 import sqlite3
 import subprocess
-import tempfile
-import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -46,7 +44,6 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from urllib.parse import unquote, urlparse
 
 from swarmly.telegram.adapters.base import (
-    ARGV_PROMPT_LIMIT,
     AdapterReply,
     AgentAdapter,
     IncomingMessage,
@@ -57,17 +54,19 @@ from swarmly.telegram.adapters.base import (
     format_channel_prompt,
     is_batch_file,
     load_state,
+    overlong_prompt_off_argv,
     plain,
     project_line,
-    prompt_file_pointer,
     rules_digest,
     save_state,
+    temp_prompt_file,
     turn_card,
 )
 from swarmly.telegram import endpoint as endpoint_probe
 from swarmly.telegram.config import (ACTIVE_CONVERSATION_FILENAME,
                                        CONVERSATION_FLAGS, AdapterSettings, ConfigError,
-                                       command_words, names_a_conversation)
+                                       antigravity_print_timeout, command_words,
+                                       names_a_conversation)
 
 
 #: Fragments that mark agentapi's refusal as an ENDPOINT problem -- the live
@@ -112,55 +111,6 @@ def is_endpoint_failure(reason: str) -> bool:
     """
     flat = " ".join(str(reason or "").lower().split())
     return any(marker in flat for marker in _ENDPOINT_FAILURE_MARKERS)
-
-
-_prompt_dir: Optional[str] = None
-
-
-def _write_prompt_file(prompt: str) -> Path:
-    """A private file holding *prompt*, for a CLI or agentapi pointed at it (#855).
-
-    It lives in a folder only this process can write (``mkdtemp``, mode 0700), removed at
-    exit. The ``agy -p`` fallback deletes the file as soon as its run ends; the agentapi
-    path keeps it, because the live IDE turn reads it after the queue call returns."""
-    global _prompt_dir
-    if _prompt_dir is None or not os.path.isdir(_prompt_dir):
-        _prompt_dir = tempfile.mkdtemp(prefix="a2a-agy-prompt-")
-        atexit.register(shutil.rmtree, _prompt_dir, True)
-    cutoff = time.time() - 24 * 3600
-    for stale in Path(_prompt_dir).iterdir():
-        try:
-            if stale.is_file() and stale.stat().st_mtime < cutoff:
-                stale.unlink()
-        except OSError:
-            pass
-    fd, name = tempfile.mkstemp(prefix="prompt-", suffix=".txt", dir=_prompt_dir)
-    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-        handle.write(prompt)
-    return Path(name)
-
-
-def _prompt_off_argv(argv: List[str], prompt: str
-                     ) -> Tuple[List[str], Optional[Callable[[], None]]]:
-    """``(argv, cleanup)``: replace an overlong prompt with a pointer to a file (#855).
-
-    ``agentapi send-message`` and ``agy -p`` both take the prompt as one argument; past
-    Windows' command-line limit the process could not start (WinError 206). A short prompt
-    stays inline, unchanged."""
-    if not prompt or not any(prompt in word for word in argv):
-        return argv, None
-    if sum(len(word) + 3 for word in argv) <= ARGV_PROMPT_LIMIT:
-        return argv, None
-    path = _write_prompt_file(prompt)
-    pointer = prompt_file_pointer(str(path))
-    out = [word.replace(prompt, pointer) for word in argv]
-
-    def cleanup() -> None:
-        try:
-            path.unlink()
-        except OSError:
-            pass
-    return out, cleanup
 
 
 _CONTEXT_SWITCH = re.compile(
@@ -271,6 +221,53 @@ def _bound_reason(text: str) -> str:
     if len(flat) > _MAX_REASON_CHARS:
         flat = flat[: _MAX_REASON_CHARS - 1].rstrip() + "…"
     return flat
+
+
+#: A failed agy run's report may name the background task it was waiting on and the partial
+#: answer it had; bounded so the user-visible Telegram error stays readable (#856).
+_MAX_FAILURE_CHARS = 800
+_NO_REPLY_LINE = re.compile(r"^\s*NO_REPLY\s*$")
+
+
+def _bound_failure(text: str) -> str:
+    flat = " ".join(str(text or "").split())
+    if len(flat) > _MAX_FAILURE_CHARS:
+        flat = flat[: _MAX_FAILURE_CHARS - 1].rstrip() + "…"
+    return flat
+
+
+def _trim_answer(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    head = text[:limit].rstrip()
+    return f"{head}\n… [{len(text) - limit} more characters truncated]"
+
+
+def _agy_error_detail(err: str) -> str:
+    """The most useful stderr line: agy's ``AGY_ERROR`` ``short_error`` when present (#856)."""
+    text = err or ""
+    marker = "AGY_ERROR:"
+    idx = text.find(marker)
+    while idx != -1:
+        payload = text[idx + len(marker):].lstrip()
+        try:
+            found, _ = json.JSONDecoder().raw_decode(payload)
+        except ValueError:
+            found = None
+        if isinstance(found, dict):
+            detail = str(found.get("short_error") or found.get("error")
+                         or found.get("message") or "").strip()
+            if detail:
+                return " ".join(detail.split())
+        idx = text.find(marker, idx + 1)
+    for line in reversed(text.splitlines()):
+        if line.strip():
+            return line.strip()
+    return ""
+
+
+def _is_print_timeout(detail: str) -> bool:
+    return "print timeout" in (detail or "").lower()
 
 
 def describe_agentapi_failure(result) -> str:
@@ -784,6 +781,63 @@ def _agy_tokens(usage: Dict[str, Any]) -> Dict[str, int]:
     return found
 
 
+def _agy_json(out: str) -> Optional[Dict[str, Any]]:
+    """The last JSON result object on stdout with a ``response`` key (a notice may precede it)."""
+    text = (out or "").strip()
+    for start in [i for i, ch in enumerate(text) if ch == "{"][::-1][:20]:
+        try:
+            found, end = json.JSONDecoder().raw_decode(text[start:])
+        except ValueError:
+            continue
+        if isinstance(found, dict) and "response" in found and not text[start + end:].strip():
+            return found
+    return None
+
+
+def _agy_meta(data: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if not isinstance(data, dict):
+        return {}
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    meta: Dict[str, Any] = dict(_agy_tokens(usage))
+    if data.get("conversation_id"):
+        meta["conversation"] = str(data["conversation_id"])
+    return meta
+
+
+def _agy_response_text(data: Optional[Dict[str, Any]]) -> str:
+    """The answer agy had so far, with NO_REPLY-only lines dropped (#856)."""
+    if not isinstance(data, dict):
+        return ""
+    lines = [line for line in str(data.get("response") or "").splitlines()
+             if not _NO_REPLY_LINE.match(line)]
+    return "\n".join(lines).strip()
+
+
+def _agy_failure_parts(out: str, err: str, returncode: int
+                       ) -> Tuple[str, Optional[Dict[str, Any]], str]:
+    data = _agy_json(out)
+    partial = _agy_response_text(data)
+    detail = _agy_error_detail(err)
+    if not detail and isinstance(data, dict):
+        detail = str(data.get("error") or "").strip()
+    if not detail and not isinstance(data, dict):
+        for line in reversed((out or "").splitlines()):
+            if line.strip():
+                detail = line.strip()
+                break
+    if not detail:
+        status = str(data.get("status") or "").strip() if isinstance(data, dict) else ""
+        detail = partial or status or f"exit code {returncode}"
+    return detail, data, partial
+
+
+def _agy_failure_summary(out: str, err: str, returncode: int) -> str:
+    detail, _, partial = _agy_failure_parts(out, err, returncode)
+    if partial and partial != detail:
+        detail = f"{detail}; partial response: {partial}"
+    return _bound_failure(detail)
+
+
 class AntigravityAdapter(AntigravityContextMixin, SubprocessAdapter):
     """Drive the Antigravity CLI in print mode, one process per incoming message.
 
@@ -923,10 +977,11 @@ class AntigravityAdapter(AntigravityContextMixin, SubprocessAdapter):
 
     @classmethod
     def default_settings(cls, cwd: Optional[str] = None, model: Optional[str] = None,
-                         print_timeout: str = "20m", timeout_seconds: int = 1500,
+                         print_timeout: Optional[str] = None, timeout_seconds: int = 1500,
                          sandbox: bool = False,
                          skip_permissions: bool = True,
                          conversation: Optional[str] = None) -> AdapterSettings:
+        print_timeout = print_timeout or antigravity_print_timeout(timeout_seconds)
         parts = ["agy", "-p", "{prompt}", "--print-timeout", print_timeout]
         if skip_permissions:
             parts.append("--dangerously-skip-permissions")
@@ -1006,31 +1061,41 @@ class AntigravityAdapter(AntigravityContextMixin, SubprocessAdapter):
     def parse_output(self, out: str, duration: float) -> AdapterReply:
         """The JSON result of ``--output-format json``; plain text when it is not JSON (a
         custom command, an older agy)."""
-        text = (out or "").strip()
-        data = None
-        # The result is the last JSON object on stdout: a notice printed before it (an update
-        # banner, a warning) must not turn the whole blob into the reply.
-        for start in [i for i, ch in enumerate(text) if ch == "{"][::-1][:20]:
-            try:
-                found, end = json.JSONDecoder().raw_decode(text[start:])
-            except ValueError:
-                continue
-            if isinstance(found, dict) and "response" in found and not text[start + end:].strip():
-                data = found
-                break
+        data = _agy_json(out)
         if not isinstance(data, dict) or "response" not in data:
             return super().parse_output(out, duration)
-        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-        meta: Dict[str, Any] = dict(_agy_tokens(usage))
-        if data.get("conversation_id"):
-            meta["conversation"] = str(data["conversation_id"])
+        meta = _agy_meta(data)
         status = str(data.get("status") or "SUCCESS").upper()
-        response = self.trim(str(data.get("response") or ""))
         if status != "SUCCESS":
-            reason = str(data.get("error") or response or status)
+            detail = str(data.get("error") or "").strip()
+            partial = _agy_response_text(data)
+            if partial and partial != detail:
+                detail = f"{detail}; partial response: {partial}" if detail else partial
+            reason = detail or status
             return AdapterReply(text="", ok=False, error=f"Antigravity: {reason}",
                                 duration_seconds=duration, meta=meta)
+        response = self.trim(str(data.get("response") or ""))
         return AdapterReply(text=response, duration_seconds=duration, meta=meta)
+
+    def failure_summary(self, out: str, err: str, returncode: int) -> str:
+        return _agy_failure_summary(out, err, returncode)
+
+    def failure_text(self, out: str, err: str, returncode: int) -> str:
+        partial = _agy_response_text(_agy_json(out))
+        return self.trim(partial) if partial else ""
+
+    def failure_meta(self, out: str, err: str, returncode: int) -> Dict[str, Any]:
+        detail, data, _ = _agy_failure_parts(out, err, returncode)
+        meta = _agy_meta(data)
+        if _is_print_timeout(detail) or _is_print_timeout(err):
+            meta["timed_out"] = True
+        return meta
+
+    def partial_text(self, out: str) -> str:
+        return _agy_response_text(_agy_json(out))
+
+    def partial_meta(self, out: str, err: str) -> Dict[str, Any]:
+        return _agy_meta(_agy_json(out))
 
     async def respond(self, message: IncomingMessage) -> Optional[AdapterReply]:
         if not self.settings.enabled:
@@ -1171,8 +1236,8 @@ class AntigravityThreadAdapter(AntigravityContextMixin, AgentAdapter):
         return True
 
     def build_fallback_argv(self, prompt: str, conversation_id: str) -> list[str]:
-        timeout_min = max(1, int(self.settings.timeout_seconds / 60))
-        argv = ["agy", "-p", prompt, "--print-timeout", f"{timeout_min}m"]
+        print_timeout = antigravity_print_timeout(self.settings.timeout_seconds)
+        argv = ["agy", "-p", prompt, "--print-timeout", print_timeout]
         if skips_approvals(self.settings):
             argv.append("--dangerously-skip-permissions")
         if sandboxed(self.settings):
@@ -1287,7 +1352,8 @@ class AntigravityThreadAdapter(AntigravityContextMixin, AgentAdapter):
                 conv_id,
                 prompt,
             ]
-            argv, agentapi_prompt_cleanup = _prompt_off_argv(argv, prompt)
+            argv, agentapi_prompt_cleanup = overlong_prompt_off_argv(
+                argv, prompt, temp_prompt_file)
             # Two attempts at most: the first with whatever endpoint we have, the
             # second (only if the first failed for an ENDPOINT reason) with a
             # freshly probed one. A stale port or a stale credential survives an
@@ -1437,8 +1503,8 @@ class AntigravityThreadAdapter(AntigravityContextMixin, AgentAdapter):
                 fallback_rc, fallback_reason,
             )
         self.sync_conversation_to_cli(conv_id)
-        argv, prompt_cleanup = _prompt_off_argv(
-            self.build_fallback_argv(prompt, conv_id), prompt)
+        argv, prompt_cleanup = overlong_prompt_off_argv(
+            self.build_fallback_argv(prompt, conv_id), prompt, temp_prompt_file)
         try:
             result = await asyncio.to_thread(
                 subprocess.run,
@@ -1467,9 +1533,18 @@ class AntigravityThreadAdapter(AntigravityContextMixin, AgentAdapter):
                 prompt_cleanup()
 
         if result.returncode != 0:
-            detail = (result.stderr or result.stdout or "").strip().splitlines()
-            summary = detail[-1] if detail else f"exit code {result.returncode}"
-            return AdapterReply(ok=False, error=f"{self.alias} thread execution failed: {summary}")
+            out, err = result.stdout or "", result.stderr or ""
+            summary = _agy_failure_summary(out, err, result.returncode)
+            detail, data, partial = _agy_failure_parts(out, err, result.returncode)
+            meta: Dict[str, Any] = {"returncode": result.returncode, **_agy_meta(data)}
+            if _is_print_timeout(detail) or _is_print_timeout(err):
+                meta["timed_out"] = True
+            return AdapterReply(
+                ok=False,
+                text=_trim_answer(partial, self.settings.max_output_chars) if partial else "",
+                error=f"{self.alias} thread execution failed: {summary}",
+                meta=meta,
+            )
 
         self.sync_conversation_to_ide(conv_id)
 

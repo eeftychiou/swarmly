@@ -271,10 +271,14 @@ def auto_plan(folder: Path, *, posix: bool, python: str, has_uv: bool) -> Option
         plan.marked = True
     if foreign:
         notes.append(f"this folder has its own .venv (not set up by the transport): run "
-                     f"{venv_py} -m pytest, and install into it what is missing")
+                     f"{venv_py} -m pytest, and install into it what is missing; run the "
+                     f"affected test files, not the whole tree (`pytest -n auto tests`), "
+                     f"and leave the full suite to CI")
     elif python_project:
         notes.append(f"Python deps are installed in .venv: run {venv_py} -m pytest "
-                     f"(or {venv_py} -m <tool>), not the system python")
+                     f"(or {venv_py} -m <tool>), not the system python; run the affected "
+                     f"test files, not the whole tree (`pytest -n auto tests`), and leave "
+                     f"the full suite to CI")
         if digest is not None and not has_uv and not synced_with_uv(folder):
             notes.append("uv is not installed here, so .venv was installed with pip and may "
                          "not match uv.lock's versions (rebuild the sandbox image to get uv)")
