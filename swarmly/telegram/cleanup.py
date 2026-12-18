@@ -188,6 +188,8 @@ class FolderEntry:
     #: True when the topic is gone / unbound or the project archived.
     removable: bool = False
     age_days: Optional[float] = None
+    #: Path shown to the admin, relative (never an absolute host path, #868).
+    display: str = ""
 
 
 class GeneralLedger:
@@ -619,9 +621,29 @@ class Cleanup:
             return f"{value / 1024:.1f} KB"
         return f"{value} B"
 
+    @staticmethod
+    def _folder_display(entry: FolderEntry) -> str:
+        """The path shown for *entry*: relative, never an absolute host path (#868)."""
+        shown = (entry.display or "").strip()
+        if shown:
+            return shown
+        path = Path(entry.path)
+        base = Path(entry.base) if entry.base else None
+        if base is not None:
+            try:
+                rel = path.resolve().relative_to(base.resolve())
+            except (OSError, ValueError):
+                rel = None
+            if rel is not None:
+                prefix = base.name
+                if str(rel) == ".":
+                    return prefix or "."
+                return (Path(prefix) / rel).as_posix() if prefix else rel.as_posix()
+        return path.name or "."
+
     @classmethod
     def _folder_line(cls, entry: FolderEntry, status: str) -> str:
-        return (f"- {entry.kind} {entry.path} ({cls._size_label(entry.size)})"
+        return (f"- {entry.kind} {cls._folder_display(entry)} ({cls._size_label(entry.size)})"
                 + (f" [{entry.label}]" if entry.label and entry.label != entry.kind else "")
                 + f" — {status}")
 
@@ -631,6 +653,12 @@ class Cleanup:
             return ""
         scratch_days = self._scratch_days()
         remove, kept = self._plan_folders(entries, scratch_days)
+        if delete:
+            for entry in entries:
+                if (entry.kind == "scratch" and entry.reason and scratch_days > 0
+                        and entry.age_days is not None and entry.age_days >= scratch_days):
+                    logger.warning("cleanup: keeping old scratch folder %s (%s)",
+                                   self._folder_display(entry), entry.reason)
         removed: set = set()
         failed: Dict[int, str] = {}
         if delete:

@@ -3736,8 +3736,75 @@ class AgentChannel:
         self._cleanup_folder_notes.clear()
         return notes
 
-    def _note_folder(self, kind: str, path: Path, status: str) -> None:
-        self._cleanup_folder_notes.append(f"🧹 {kind} {path}: {status}")
+    def _note_folder(self, kind: str, path: Path, status: str, *,
+                     base: Optional[Path] = None) -> None:
+        shown = self._cleanup_display_path(path, base)
+        status = self._cleanup_safe_reason(status, path, base)
+        self._cleanup_folder_notes.append(f"🧹 {kind} {shown}: {status}")
+
+    @staticmethod
+    def _relative_display(path: Path, root: Path) -> Optional[str]:
+        """*path* relative to *root* (never ``..`` out of it), or None when outside."""
+        try:
+            raw = Path(os.path.abspath(str(path)))
+        except (OSError, TypeError, ValueError):
+            raw = Path(path)
+        try:
+            rel = Path(os.path.relpath(str(raw), str(Path(root))))
+        except (OSError, TypeError, ValueError):
+            rel = None
+        if rel is not None and not rel.is_absolute() and not (
+                rel.parts and rel.parts[0] == ".."):
+            return "." if str(rel) == "." else rel.as_posix()
+        try:
+            rel = Path(path).resolve().relative_to(Path(root).resolve())
+        except (OSError, ValueError, RuntimeError):
+            return None
+        return "." if str(rel) == "." else rel.as_posix()
+
+    def _cleanup_display_path(self, path: Path, base: Optional[Path] = None) -> str:
+        """A /cleanup path relative to ``adapter.cwd`` (or its base), never absolute (#868)."""
+        candidate = Path(path)
+        shown = self._relative_display(candidate, self._shared_cwd())
+        if shown is not None:
+            return shown
+        if base is not None:
+            rel = self._relative_display(candidate, Path(base))
+            if rel is not None:
+                prefix = Path(base).name
+                if rel == ".":
+                    return prefix or "."
+                return (Path(prefix) / rel).as_posix() if prefix else rel
+        return candidate.name or "."
+
+    def _cleanup_safe_reason(self, reason: Any, path: Path,
+                             base: Optional[Path] = None) -> str:
+        """*reason* with this folder's host paths (and any other absolute path) removed."""
+        text = str(reason or "")
+        if not text:
+            return text
+        shown = self._cleanup_display_path(path, base)
+        variants: Set[str] = set()
+        for item in (Path(path), Path(base) if base is not None else None):
+            if item is None:
+                continue
+            variants.add(str(item))
+            try:
+                variants.add(os.path.abspath(str(item)))
+            except (OSError, TypeError, ValueError):
+                pass
+            try:
+                variants.add(str(Path(item).resolve()))
+            except (OSError, RuntimeError):
+                pass
+        for raw in sorted((value for value in variants if value), key=len, reverse=True):
+            if raw and raw != shown:
+                text = text.replace(raw, shown)
+        return re.sub(
+            r"(?<![\w.])(?:[A-Za-z]:[\\/]|/)[^\s\"'()]+",
+            lambda match: Path(match.group(0)).name or "…",
+            text,
+        )
 
     def _cleanup_adapters_for(self, path: Path) -> None:
         try:
@@ -3768,7 +3835,8 @@ class AgentChannel:
         if _is_link(scratch_root):
             entries.append(FolderEntry(
                 kind="scratch", path=scratch_root, label="_scratch", base=scratch_root,
-                reason="symlink not followed"))
+                reason="symlink not followed",
+                display=self._cleanup_display_path(scratch_root, scratch_root)))
         elif scratch_root.is_dir():
             try:
                 scanned = list(os.scandir(scratch_root))
@@ -3785,7 +3853,8 @@ class AgentChannel:
                 if _is_link(item):
                     entries.append(FolderEntry(
                         kind="scratch", path=path, label=f"scratch {name}",
-                        base=scratch_root, topic=topic, reason="symlink not followed"))
+                        base=scratch_root, topic=topic, reason="symlink not followed",
+                        display=self._cleanup_display_path(path, scratch_root)))
                     continue
                 try:
                     if not item.is_dir(follow_symlinks=False):
@@ -3805,7 +3874,8 @@ class AgentChannel:
                     continue
                 entries.append(FolderEntry(
                     kind="scratch", path=path, label=f"scratch {name}", size=size,
-                    base=scratch_root, topic=topic, age_days=age, reason=trouble))
+                    base=scratch_root, topic=topic, age_days=age, reason=trouble,
+                    display=self._cleanup_display_path(path, scratch_root)))
         # Project topic worktrees under <project cwd>/.swarmly-worktrees.
         try:
             projects = list(self.effective_projects().values())
@@ -3819,7 +3889,8 @@ class AgentChannel:
             if _is_link(root):
                 entries.append(FolderEntry(
                     kind="worktree", path=root, label=f"{project.key} {WORKTREES_DIRNAME}",
-                    base=base, project=project.key, reason="symlink not followed"))
+                    base=base, project=project.key, reason="symlink not followed",
+                    display=self._cleanup_display_path(root, base)))
                 continue
             if not root.is_dir():
                 continue
@@ -3843,7 +3914,8 @@ class AgentChannel:
                     entries.append(FolderEntry(
                         kind="worktree", path=path, label=f"{project.key} {name}",
                         base=base, project=project.key, topic=topic,
-                        reason="symlink not followed"))
+                        reason="symlink not followed",
+                        display=self._cleanup_display_path(path, base)))
                     continue
                 try:
                     if not item.is_dir(follow_symlinks=False):
@@ -3855,7 +3927,8 @@ class AgentChannel:
                 entries.append(FolderEntry(
                     kind="worktree", path=path, label=f"{project.key} {name}", size=size,
                     base=base, project=project.key, topic=topic,
-                    removable=archived or name not in active, reason=trouble))
+                    removable=archived or name not in active, reason=trouble,
+                    display=self._cleanup_display_path(path, base)))
         return entries
 
     async def cleanup_remove_folder(self, entry: FolderEntry) -> Tuple[bool, str]:
@@ -3874,7 +3947,9 @@ class AgentChannel:
             try:
                 await asyncio.to_thread(remove_tree_no_follow, path, base)
             except OSError as exc:
-                return False, str(exc) or "not removed"
+                logger.warning("cleanup: could not remove %s",
+                               self._cleanup_display_path(path, base), exc_info=True)
+                return False, self._cleanup_safe_reason(str(exc) or "not removed", path, base)
             self._cleanup_adapters_for(path)
             return True, ""
         if entry.kind == "worktree":
@@ -3883,6 +3958,8 @@ class AgentChannel:
                 remove_worktree_folder, base, path, self._sandbox_git())
             if ok:
                 self._cleanup_adapters_for(path)
+            else:
+                why = self._cleanup_safe_reason(why or "not removed", path, base)
             return ok, why
         return False, "unknown folder kind"
 
@@ -3902,14 +3979,16 @@ class AgentChannel:
         if not path.exists() and not _is_link(path):
             return ""
         ok, why = remove_worktree_folder(base, path, self._sandbox_git())
+        shown = self._cleanup_display_path(path, base)
         if ok:
             self._cleanup_adapters_for(path)
             if record:
-                self._note_folder("worktree", path, "removed")
-            return f"Removed worktree {path}."
+                self._note_folder("worktree", path, "removed", base=base)
+            return f"Removed worktree {shown}."
+        why = self._cleanup_safe_reason(why or "not removed", path, base)
         if record:
-            self._note_folder("worktree", path, f"kept: {why}")
-        return f"Worktree {path} kept: {why}."
+            self._note_folder("worktree", path, f"kept: {why}", base=base)
+        return f"Worktree {shown} kept: {why}."
 
     def _drop_topic_folder_sync(self, chat_id: int, thread_id: int) -> None:
         """On a deleted topic: drop its worktree or scratch folder, keeping a dirty one."""
@@ -3923,19 +4002,21 @@ class AgentChannel:
         if not path.exists() and not _is_link(path):
             return
         if _is_link(path) or _is_link(base):
-            self._note_folder("scratch", path, "kept: symlink not followed")
+            self._note_folder("scratch", path, "kept: symlink not followed", base=base)
             return
         trouble = scratch_folder_problem(path, git)
         if trouble:
-            self._note_folder("scratch", path, f"kept: {trouble}")
+            self._note_folder("scratch", path, f"kept: {trouble}", base=base)
             return
         try:
             remove_tree_no_follow(path, base)
         except OSError as exc:
-            self._note_folder("scratch", path, f"kept: {exc}")
+            logger.warning("cleanup: could not remove %s",
+                           self._cleanup_display_path(path, base), exc_info=True)
+            self._note_folder("scratch", path, f"kept: {exc}", base=base)
             return
         self._cleanup_adapters_for(path)
-        self._note_folder("scratch", path, "removed")
+        self._note_folder("scratch", path, "removed", base=base)
 
     def cleanup_topics(self) -> List[TopicInfo]:
         """Every topic this transport knows in the home group, with what /cleanup decides by.

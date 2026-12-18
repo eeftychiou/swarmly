@@ -25,6 +25,14 @@ logger = logging.getLogger("swarmly.telegram.projects")
 WORKTREES_DIRNAME = ".swarmly-worktrees"
 #: Where orphan topics keep their per-bot scratch folder: ``<cwd>/_scratch/topic-<id>``.
 SCRATCH_DIRNAME = "_scratch"
+#: Bounds on the scratch walk that decides staleness/dirtiness (#868): a tree deeper than
+#: this many directory levels or with more entries than this is kept, never deleted.
+SCRATCH_WALK_MAX_DEPTH = 6
+SCRATCH_WALK_MAX_ENTRIES = 1000
+#: Dependency/checkout internals skipped by the scratch walk and size walk (#868).
+WALK_SKIP_DIRS = frozenset({"node_modules", ".venv", ".git"})
+#: The keep reason reported when a scratch folder exceeds a walk bound (#868).
+SCRATCH_WALK_LIMIT_REASON = "walk limit reached"
 _PLAIN_TOPIC_ID = re.compile(r"^[0-9]+$")
 #: A project key is the record's path segment: never starts with a dot (``.``/``..``/
 #: ``.hidden`` must never derive a checkout path, #844).
@@ -342,23 +350,43 @@ def _rmdir_force(path: Path) -> None:
         os.rmdir(path)
 
 
-def folder_size(path: Union[str, Path]) -> int:
-    """Total bytes under *path*, never following symlinks or Windows junctions."""
+def folder_size(path: Union[str, Path], *,
+                max_depth: int = SCRATCH_WALK_MAX_DEPTH,
+                max_entries: int = SCRATCH_WALK_MAX_ENTRIES) -> int:
+    """Total bytes under *path*, never following symlinks or Windows junctions.
+
+    The walk is bounded (#868): it skips heavy dependency/checkout internals and stops at
+    ``max_depth``/``max_entries``, returning what it counted so far rather than scanning a
+    huge tree (a size listing never needs an exact byte count).
+    """
     total = 0
-    try:
-        with os.scandir(path) as entries:
-            for entry in entries:
+    seen = 0
+    stack: List[Tuple[Path, int]] = [(Path(path), 0)]
+    while stack:
+        current, depth = stack.pop()
+        try:
+            raw = os.scandir(current)
+        except OSError:
+            continue
+        try:
+            for entry in raw:
+                seen += 1
+                if seen > max_entries:
+                    return total
+                if entry.name in WALK_SKIP_DIRS:
+                    continue
                 try:
                     if _is_link(entry):
                         total += entry.stat(follow_symlinks=False).st_size
                     elif entry.is_dir(follow_symlinks=False):
-                        total += folder_size(entry.path)
+                        if depth + 1 <= max_depth:
+                            stack.append((Path(entry.path), depth + 1))
                     elif entry.is_file(follow_symlinks=False):
                         total += entry.stat(follow_symlinks=False).st_size
                 except OSError:
                     continue
-    except OSError:
-        return 0
+        finally:
+            raw.close()
     return total
 
 
@@ -446,32 +474,48 @@ def _git_folder_problem(path: Union[str, Path], *,
 
 
 def _nested_git_problem(folder: Path, *,
-                        git: Optional["GitRunner"], unpushed: bool) -> str:
-    """A nested checkout with work to lose, as ``"<reason> in <relative path>"``."""
-    stack: List[Tuple[Path, str]] = [(folder, "")]
+                        git: Optional["GitRunner"], unpushed: bool,
+                        max_depth: int = SCRATCH_WALK_MAX_DEPTH,
+                        max_entries: int = SCRATCH_WALK_MAX_ENTRIES) -> str:
+    """A nested checkout with work to lose, as ``"<reason> in <relative path>"``.
+
+    Bounded (#868): heavy dependency dirs and ``.git`` internals are skipped, and a tree over
+    the depth/entry cap returns :data:`SCRATCH_WALK_LIMIT_REASON` so the folder is kept, never
+    treated as clean.
+    """
+    stack: List[Tuple[Path, str, int]] = [(folder, "", 0)]
+    seen = 0
     while stack:
-        current, rel = stack.pop()
+        current, rel, depth = stack.pop()
         try:
-            with os.scandir(current) as raw:
-                entries = sorted(raw, key=lambda entry: entry.name)
+            raw = os.scandir(current)
         except OSError:
             continue
-        for entry in reversed(entries):                # process in name order (LIFO)
-            if entry.name == ".git" or _is_link(entry):
-                continue
-            try:
-                if not entry.is_dir(follow_symlinks=False):
+        try:
+            for entry in raw:
+                seen += 1
+                if seen > max_entries:
+                    return SCRATCH_WALK_LIMIT_REASON
+                if entry.name == ".git" or entry.name in WALK_SKIP_DIRS or _is_link(entry):
                     continue
-            except OSError:
-                continue
-            child = Path(entry.path)
-            child_rel = f"{rel}/{entry.name}" if rel else entry.name
-            child_git = child / ".git"
-            if _is_link(child_git) or child_git.exists():
-                trouble = _git_folder_problem(child, git=git, unpushed=unpushed)
-                if trouble:
-                    return f"{trouble} in {child_rel}"
-            stack.append((child, child_rel))
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not is_dir:
+                    continue
+                if depth + 1 > max_depth:
+                    return SCRATCH_WALK_LIMIT_REASON
+                child = Path(entry.path)
+                child_rel = f"{rel}/{entry.name}" if rel else entry.name
+                child_git = child / ".git"
+                if _is_link(child_git) or child_git.exists():
+                    trouble = _git_folder_problem(child, git=git, unpushed=unpushed)
+                    if trouble:
+                        return f"{trouble} in {child_rel}"
+                stack.append((child, child_rel, depth + 1))
+        finally:
+            raw.close()
     return ""
 
 
