@@ -188,6 +188,9 @@ class GitHubClient:
         # comment cannot carry the maintainer's handle, a chat id or an absolute path by
         # accident. Without one the text is passed through unchanged.
         self.redact = redact or (lambda text: text)
+        # #859: the authenticated login is read once and cached; None is a failed read too.
+        self._login_checked = False
+        self._login: Optional[str] = None
 
     def _env(self) -> Dict[str, str]:
         env = dict(os.environ)
@@ -226,6 +229,27 @@ class GitHubClient:
         except Exception as exc:
             logger.warning("gh execution failed: %s", exc)
             return 1, "", str(exc)
+
+    def authenticated_login(self) -> Optional[str]:
+        """The GitHub login this client's token authenticates as, read once and cached (#859).
+
+        Used as a trusted identity for owed verdict comments: a value that cannot be read is
+        ``None``, never a guess. ``gh api user`` uses the same token environment as every other
+        call, so a configured ``github.token_env`` is honoured.
+        """
+        if self._login_checked:
+            return self._login
+        self._login_checked = True
+        code, out, err = self._run(["api", "user", "--jq", ".login"])
+        if code != 0:
+            logger.debug("authenticated_login failed (code %d): %s", code,
+                         (err or "").strip()[:200])
+            self._login = None
+            return None
+        lines = [line.strip() for line in (out or "").splitlines() if line.strip()]
+        login = lines[-1].lstrip("@").lower() if lines else ""
+        self._login = login or None
+        return self._login
 
     def ref_state_or_404(self, repo: str, number: int) -> Optional[str]:
         """Like :meth:`ref_state`, but returns ``"404"`` when GitHub answers HTTP 404."""

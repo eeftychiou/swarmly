@@ -261,8 +261,8 @@ KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
                  "review_paths", "admin_public_key", "admin_signing_key_env"),
     "sandbox": ("backend", "image", "home", "mounts", "env", "docker", "network", "memory",
                 "cpus", "pids_limit", "ports", "user"),
-    "github": ("login", "token_env", "poll_minutes", "mark_read", "tracking_label",
-               "backlog_hours"),
+    "github": ("login", "logins", "trusted_logins", "token_env", "poll_minutes", "mark_read",
+               "tracking_label", "backlog_hours"),
     # issue #117: where the pinned dashboard lives -- it rides the heartbeat, so no interval
     "control": ("chat_id", "topic_id"),
     # dashboard v2 §3.3: the standalone desk's Telegram identity
@@ -1478,6 +1478,9 @@ class OwedSettings:
 @dataclass
 class GitHubSettings:
     login: str
+    #: Extra GitHub logins the swarm owns, for swarms with more than one account (#859):
+    #: identity stays config-only (AGENTS.md §6.5). Lower case, no leading ``@``.
+    logins: List[str] = field(default_factory=list)
     token_env: str = "GH_TOKEN"
     poll_minutes: int = 5
     mark_read: bool = True
@@ -2007,6 +2010,18 @@ class AgentConfig:
         github: Optional[GitHubSettings] = None
         if isinstance(github_raw, dict):
             glogin = str(github_raw.get("login") or "").strip()
+            raw_logins = github_raw.get("logins", github_raw.get("trusted_logins"))
+            if raw_logins is None:
+                raw_logins = []
+            if isinstance(raw_logins, str) or not isinstance(raw_logins, (list, tuple)):
+                raise ConfigError("github.logins must be a list of GitHub logins")
+            glogins: List[str] = []
+            for item in raw_logins:
+                if not isinstance(item, str):
+                    raise ConfigError("github.logins must be a list of GitHub logins")
+                name = item.strip().lstrip("@").strip().lower()
+                if name and name not in glogins:
+                    glogins.append(name)
             gtoken_env = str(github_raw.get("token_env") or "GH_TOKEN").strip()
             gpoll = _parse_int("github.poll_minutes", github_raw.get("poll_minutes"), 5)
             gmark = _parse_bool("github.mark_read", github_raw.get("mark_read", True))
@@ -2016,6 +2031,7 @@ class AgentConfig:
                                     github_raw.get("backlog_hours"), 24.0)
             github = GitHubSettings(
                 login=glogin,
+                logins=glogins,
                 token_env=gtoken_env,
                 poll_minutes=gpoll,
                 mark_read=gmark,

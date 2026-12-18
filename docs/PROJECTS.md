@@ -181,7 +181,14 @@ github:
                                        # round report (a close with items still open does not)
   backlog_hours: 24                    # a notification older than this is marked read with no
                                        # turn (0: answer everything, however old)
+  # logins: [other-swarm-bot]          # optional extra GitHub accounts the swarm owns
 ```
+
+The owed table trusts a GitHub comment or review verdict only when its author is one of the
+swarm's own logins: `github.login`, the optional `github.logins` list, and the account `gh` is
+authenticated as (read once and cached). If none can be determined, GitHub comments close no
+rows (logged once); Telegram verdicts and finished CI runs still close them. This is identity,
+so it stays config-only (AGENTS.md §6.5).
 
 ---
 

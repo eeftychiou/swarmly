@@ -76,7 +76,7 @@ class TestAPostedVerdictClosesItsRow(unittest.TestCase):
                                    topic="tg-1", repo=REPO, at=NOW)
         channel, store = channel_with([row], {"#289": "open"})
         channel.owed_verdict_reader = lambda repo, label: [
-            {"author": "shared-login",
+            {"author": "x",
              "body": f"Reviewed at {FULL_HEAD}.\nVerdict: merge\n— Antigravity"},
         ]
         run(channel.owed_settle_from_github(now=NOW))
@@ -89,7 +89,7 @@ class TestAPostedVerdictClosesItsRow(unittest.TestCase):
                                    topic="tg-1", repo=REPO, at=NOW)
         channel, store = channel_with([row], {"#289": "open"})
         channel.owed_verdict_reader = lambda repo, label: [
-            {"author": "shared-login",
+            {"author": "x",
              "body": "Review at 9ebca21\nVerdict: fix-first\n— Antigravity"},
         ]
         run(channel.owed_settle_from_github(now=NOW))
@@ -101,9 +101,9 @@ class TestAPostedVerdictClosesItsRow(unittest.TestCase):
                                    topic="tg-1", repo=REPO, at=NOW)
         channel, store = channel_with([row], {"#289": "open"})
         pr = SimpleNamespace(
-            comments=[SimpleNamespace(author="shared-login", body="Ready for review?")],
+            comments=[SimpleNamespace(author="x", body="Ready for review?")],
             reviews=[SimpleNamespace(
-                author="shared-login",
+                author="x",
                 body=f"Reviewed at {FULL_HEAD}.\nVerdict: merge\n— Antigravity")])
         channel._gh_client = SimpleNamespace(pr_view=lambda repo, number: pr)
         run(channel.owed_settle_from_github(now=NOW))
