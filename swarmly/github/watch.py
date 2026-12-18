@@ -1619,6 +1619,25 @@ class GitHubWatcher:
             return (int(found[0]), found[1])
         return None
 
+    def _settle_owed_ci(self, repo: str, checks: PRChecks) -> None:
+        """A finished check run closes the ``ci`` row waiting on that head (#853).
+
+        The GitHub poll is what sees the result -- success or failure -- so it hands the fact
+        to the channel's table before the baseline rule can swallow a first-seen terminal head.
+        A channel that has no owed table (the standalone CLI, or a test double) is left alone.
+        """
+        if not getattr(checks, "terminal", False):
+            return
+        settle = getattr(self.channel, "owed_settle_ci_result", None)
+        if not callable(settle):
+            return
+        try:
+            settle(repo=repo, number=int(checks.number), head=str(checks.head_sha or ""),
+                   verdict=str(checks.state or ""))
+        except Exception:                                  # noqa: BLE001 - a poll must survive
+            logger.warning("owed: CI result for %s#%s could not close its row", repo,
+                           checks.number, exc_info=True)
+
     async def _poll_repo_ci(self, project: Any, router: Optional[ProjectRouter],
                             outcome: GitHubPollOutcome) -> None:
         """Every open PR of the project's repo, every poll: a run that finishes wakes the
@@ -1661,6 +1680,9 @@ class GitHubWatcher:
         for checks in found:
             if not checks.head_sha:
                 continue
+            # #853: any terminal result is the fact a WAIT ci row waits for -- before the
+            # baseline rule below can record it quietly and move on.
+            self._settle_owed_ci(repo, checks)
             key = _ci_key(repo, checks.number)
             revision = f"{checks.head_sha}:{checks.state}"
             before = self.ci_state.reported_result(key)
@@ -1877,6 +1899,9 @@ class GitHubWatcher:
                 changed = True
                 continue
             outcome.ci_watched += 1
+            # #853: a finished run closes the owed row on this head, even when the PR is no
+            # longer open (a merged PR's result is still a result).
+            self._settle_owed_ci(repo, checks)
             watch["head_sha"] = checks.head_sha
             if not checks.is_open:
                 # The PR was merged or closed after the agent named it (a merge notice, an

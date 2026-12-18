@@ -66,6 +66,8 @@ class PR:
     head: str = ""
     files: Tuple[str, ...] = ()
     url: str = ""
+    #: Formal review bodies (#853): a verdict can be posted as a review as well as a comment.
+    reviews: List["IssueComment"] = field(default_factory=list)
 
 
 @dataclass
@@ -343,7 +345,7 @@ class GitHubClient:
     def pr_view(self, repo: str, number: int) -> Optional[PR]:
         """Get details of a pull request."""
         fields = ("number,title,body,author,state,labels,reviewRequests,headRefName,"
-                  "mergeable,comments,headRefOid,files,url")
+                  "mergeable,comments,reviews,headRefOid,files,url")
         code, out, err = self._run(["pr", "view", str(number), "--repo", repo, "--json", fields])
         if code != 0:
             if _not_a_pull_request_error(err):
@@ -382,6 +384,17 @@ class GitHubClient:
                 comments.append(IssueComment(
                     author=c_login, body=str(c.get("body") or ""),
                     created_at=str(c.get("createdAt") or c.get("created_at") or "")))
+            reviews: List[IssueComment] = []
+            for c in (data.get("reviews") or []):
+                if not isinstance(c, dict):
+                    continue
+                c_auth = c.get("author")
+                c_login = c_auth.get("login", "") if isinstance(c_auth, dict) else str(
+                    c_auth or "")
+                reviews.append(IssueComment(
+                    author=c_login, body=str(c.get("body") or ""),
+                    created_at=str(c.get("submittedAt") or c.get("createdAt")
+                                   or c.get("created_at") or "")))
             raw_files = data.get("files") or []
             files = tuple(
                 str(item.get("path") or "") if isinstance(item, dict) else str(item or "")
@@ -400,6 +413,7 @@ class GitHubClient:
                 head=str(data.get("headRefOid") or ""),
                 files=tuple(path for path in files if path),
                 url=str(data.get("url") or ""),
+                reviews=reviews,
             )
         except Exception as exc:
             logger.warning("failed to parse pr_view json: %s", exc)
