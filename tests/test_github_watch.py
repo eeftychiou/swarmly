@@ -6,6 +6,7 @@ import argparse
 import asyncio
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -73,7 +74,12 @@ def make_test_config(cwd: str, role: str | None = None, projects: bool = True,
                 "members": {"Antigravity": {"roles": ["coordinator"]}},
             }
         }
-    return AgentConfig.from_dict(data)
+    cfg = AgentConfig.from_dict(data)
+    if projects:
+        # Config-level projects do not parse home_topic (it lives on the store record), so
+        # the fixture sets it directly: the bound topic 12 is the project's home topic.
+        cfg.projects["webapp"].home_topic = 12
+    return cfg
 
 
 class TestGitHubWatch(unittest.IsolatedAsyncioTestCase):
@@ -887,6 +893,180 @@ class TestRoundEndReport(unittest.IsolatedAsyncioTestCase):
             client.issues_with_label.side_effect = GitHubError("HTTP 401: Bad credentials")
             outcome = await self.watcher(tmp, client, self.channel()).poll_once()
         self.assertTrue(any("Bad credentials" in e for e in outcome.errors))
+
+
+class TestTrackingCloseRoutesByRegistry(unittest.IsolatedAsyncioTestCase):
+    """Issue #866: a closed tracking issue reports in the topic the registry links it to.
+
+    The registry's explicit tracking link for that repo and number decides the topic; the
+    project's home topic is the fallback (General when there is none), never the project's
+    first topic. A round the coordinator already reported -- it closed the issue itself, or a
+    ``PHASE: ... done`` was posted in the linked topic after the close -- is not reported
+    again."""
+
+    HOME = -1001234567890
+
+    def channel(self):
+        ch = MagicMock()
+        ch.adapter = ch._adapter_for.return_value = FakeAdapter()
+        ch.send = AsyncMock()
+        ch.has_recent_ref.return_value = False
+        ch.is_coordinator.return_value = True
+        return ch
+
+    def watcher(self, tmp, client, ch, *, topics=(12, 55), home=12):
+        cfg = make_test_config(tmp, role="coordinator")
+        cfg.projects["webapp"].topics = [(None, t) for t in topics]
+        cfg.projects["webapp"].home_topic = home
+        return GitHubWatcher(cfg, client=client, state_path=Path(tmp) / "s.json", channel=ch)
+
+    def client(self, *states, close_info=("alice", "2026-12-18T11:00:00Z")):
+        client = MagicMock()
+        client.notifications.return_value = []
+        client.issues_with_label.side_effect = [[_tracking(state=s)] for s in states]
+        client.issue_close_info.return_value = close_info
+        client.open_pr_checks.return_value = []
+        client.open_prs.return_value = []
+        return client
+
+    def state_link(self, topics):
+        from swarmly.state import keys as K
+        from swarmly.telegram.state_link import StateLink
+        records = {K.topic(tid): data for tid, data in topics.items()}
+
+        class DictStore:
+            def keys(self, prefix):
+                return [key for key in records if key.startswith(prefix)]
+
+            def read(self, key):
+                return records.get(key)
+
+        link = StateLink.__new__(StateLink)
+        link.store = DictStore()
+        link._gone = set()
+        link._closed = set()
+        link.channel = SimpleNamespace(config=SimpleNamespace(
+            identity=SimpleNamespace(home_channel_id=self.HOME)))
+        link.registry = SimpleNamespace(_repo=lambda thread_id=None: "example-org/webapp")
+        return link
+
+    def topic(self, number=34, repo="example-org/webapp", role="tracking", **extra):
+        data = {
+            "topic_id": 55, "chat_id": self.HOME, "title": "Round", "status": "open",
+            "opened_by": "Claudebot", "opened_at": "2026-12-18T10:00:00Z",
+            "links": [{
+                "id": "L1", "provider": "github", "kind": "issue",
+                "ref": f"https://github.com/{repo}/issues/{number}",
+                "role": role, "added_by": "Claudebot",
+                "added_at": "2026-12-18T10:00:00Z",
+            }],
+        }
+        data.update(extra)
+        return data
+
+    async def test_a_linked_tracking_issue_wakes_its_linked_topic_only(self):
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({
+                55: self.topic(),
+                66: self.topic(repo="other-org/other-repo"),
+                # A work link elsewhere is not the tracking link the close follows.
+                77: self.topic(role="work"),
+            })
+            client = self.client("OPEN", "CLOSED")
+            await self.watcher(tmp, client, ch).poll_once()
+            outcome = await self.watcher(tmp, client, ch).poll_once()
+        adapter = ch._adapter_for.return_value
+        self.assertEqual(outcome.turns_queued, 1)
+        self.assertEqual(outcome.delivered_topics, [(self.HOME, 55)])
+        self.assertEqual(len(adapter.received), 1)
+        self.assertEqual(adapter.received[0].context_id, "tg-55")
+        ch.send.assert_called_once()
+        kwargs = ch.send.call_args.kwargs
+        self.assertEqual((kwargs.get("chat_id"), kwargs.get("thread_id")),
+                         (self.HOME, 55))
+
+    async def test_the_coordinator_closing_the_issue_itself_is_not_reported_again(self):
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({55: self.topic()})
+            client = self.client("OPEN", "CLOSED",
+                                 close_info=("test-bot", "2026-12-18T11:09:54Z"))
+            await self.watcher(tmp, client, ch).poll_once()
+            outcome = await self.watcher(tmp, client, ch).poll_once()
+            state = NotificationState.load(Path(tmp) / "s.json")
+        self.assertEqual(outcome.turns_queued, 0)
+        self.assertEqual(ch._adapter_for.return_value.received, [])
+        self.assertEqual(state.pending_reports, {})
+
+    async def test_a_phase_done_after_the_close_in_the_linked_topic_is_not_reported_again(self):
+        history = [{"at": "2026-12-18T11:05:00Z", "field": "phase", "old": "qa",
+                    "to": "done", "by": "Claudebot", "link": "L1"}]
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({55: self.topic(history=history)})
+            client = self.client("OPEN", "CLOSED")
+            await self.watcher(tmp, client, ch).poll_once()
+            outcome = await self.watcher(tmp, client, ch).poll_once()
+        self.assertEqual(outcome.turns_queued, 0)
+        self.assertEqual(ch._adapter_for.return_value.received, [])
+
+    async def test_a_phase_done_before_the_close_does_not_silence_the_report(self):
+        history = [{"at": "2026-12-18T10:55:00Z", "field": "phase", "old": "qa",
+                    "to": "done", "by": "Claudebot", "link": "L1"}]
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({55: self.topic(history=history)})
+            client = self.client("OPEN", "CLOSED")
+            await self.watcher(tmp, client, ch).poll_once()
+            outcome = await self.watcher(tmp, client, ch).poll_once()
+        self.assertEqual(outcome.turns_queued, 1)
+        self.assertEqual(outcome.delivered_topics, [(self.HOME, 55)])
+
+    async def test_an_unlinked_tracking_issue_goes_to_the_home_topic_not_the_first(self):
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({66: self.topic(number=99)})
+            client = self.client("OPEN", "CLOSED")
+            await self.watcher(tmp, client, ch, topics=(12, 55, 88),
+                               home=88).poll_once()
+            outcome = await self.watcher(tmp, client, ch, topics=(12, 55, 88),
+                                         home=88).poll_once()
+        self.assertEqual(outcome.turns_queued, 1)
+        self.assertEqual(outcome.delivered_topics, [(self.HOME, 88)])
+        self.assertEqual(ch._adapter_for.return_value.received[0].context_id, "tg-88")
+
+    async def test_an_unlinked_tracking_issue_without_a_home_topic_goes_to_general(self):
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({})
+            client = self.client("OPEN", "CLOSED")
+            await self.watcher(tmp, client, ch, topics=(12,), home=None).poll_once()
+            outcome = await self.watcher(tmp, client, ch, topics=(12,),
+                                         home=None).poll_once()
+        self.assertEqual(outcome.turns_queued, 1)
+        self.assertEqual(outcome.delivered_topics, [(self.HOME, None)])
+
+    async def test_a_parent_the_watcher_closed_itself_still_gets_its_report(self):
+        """The watcher closes with the swarm's GitHub login too; its own parent close is
+        still a round end, so the closed-by-swarm check must not swallow it."""
+        body = "- [x] #65\n"
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({55: self.topic()})
+            client = self.client(
+                "OPEN", "CLOSED", close_info=("test-bot", "2026-12-18T11:00:00Z"))
+            client.issues_with_label.side_effect = [
+                [_tracking(state="OPEN", body=body)],
+                [_tracking(state="OPEN", body=body)],
+            ]
+            client.ref_kind_state.side_effect = [
+                ("open", False), ("closed", False), ("closed", False)]
+            client.close_issue.return_value = True
+            await self.watcher(tmp, client, ch).poll_once()
+            outcome = await self.watcher(tmp, client, ch).poll_once()
+        self.assertEqual(outcome.turns_queued, 1)
+        self.assertEqual(outcome.delivered_topics, [(self.HOME, 55)])
 
 
 class TestARoundEndsOnlyWhenEveryItemIsDone(unittest.IsolatedAsyncioTestCase):

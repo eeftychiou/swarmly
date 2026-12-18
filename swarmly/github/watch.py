@@ -759,15 +759,17 @@ class GitHubWatcher:
         logger.info("parent %s#%s closed: every listed item landed (%s)", repo, number, landed)
         return True
 
-    async def _wake_on_tracking_close(self, project: ProjectSettings, chat_id: int,
-                                      thread_id: Optional[int], outcome: GitHubPollOutcome,
+    async def _wake_on_tracking_close(self, project: ProjectSettings,
+                                      outcome: GitHubPollOutcome,
                                       router: ProjectRouter) -> None:
         """Wake the coordinator to post the round report when a tracking issue closes.
 
         GitHub sends no notification for a closure, so the poller remembers which labelled
         issues were open and reports a number that is now closed. One report per closure:
         an issue that stays closed is quiet on the next poll, a reopened-and-closed one is a
-        new round end. A failed turn backs off and is given up loudly, like a notification.
+        new round end. The report goes to the topic the registry links to the tracking issue
+        as ``tracking``; the project's home topic, else General, when no topic links it (#866).
+        A failed turn backs off and is given up loudly, like a notification.
         """
         github = self.config.github
         if not self._is_coordinator() or github is None:
@@ -826,6 +828,14 @@ class GitHubWatcher:
                 continue
             self.state.blocked_closes.pop(report_key, None)
             self.state.blocked_reported.pop(report_key, None)
+            place = self._event_place(project, repo, number, role="tracking")
+            if await self._round_already_reported(
+                    repo, number, closed_by_us=number in closed_by_us, topic=place):
+                # The coordinator already reported this round; record the closure handled so
+                # the same close never wakes a second report.
+                self.state.round_reports[report_key] = _utc()
+                self.state.pending_reports.pop(report_key, None)
+                continue
             self.state.pending_reports.setdefault(report_key, issue.title or "(untitled)")
 
         for report_key in sorted(self.state.pending_reports):
@@ -833,6 +843,7 @@ class GitHubWatcher:
             if repo_key != repo:
                 continue
             number = int(number_text)
+            chat_id, thread_id = self._event_place(project, repo, number, role="tracking")
             failure_key = f"tracking:{report_key}"
             if report_key in self.state.round_reports:
                 self.state.pending_reports.pop(report_key, None)
@@ -969,6 +980,122 @@ class GitHubWatcher:
         if thread is None or not home:
             return None
         return int(home), int(thread)
+
+    def _linked_topic(self, repo: str, number: Optional[int], *,
+                      role: Optional[str] = None) -> Optional[Tuple[int, Optional[int]]]:
+        """The topic the registry explicitly links to ``repo#number`` (#866/#875).
+
+        A lookup in ``topic/<id>.links``, repo-scoped and, when *role* is given, role-scoped
+        (a closed tracking issue follows its ``tracking`` link). Legacy guesses do not count;
+        a channel without a registry links nothing.
+        """
+        if self.channel is None or number is None or not repo:
+            return None
+        state_link = getattr(self.channel, "state_link", None)
+        lookup = getattr(state_link, "topic_for_refs", None)
+        if not callable(lookup):
+            return None
+        try:
+            found = lookup([f"#{int(number)}"], repo=repo, role=role)
+        except Exception:                              # noqa: BLE001 - a lookup never kills a poll
+            logger.debug("github: no registry link lookup for %s#%s", repo, number,
+                         exc_info=True)
+            return None
+        if isinstance(found, tuple) and len(found) == 2:
+            return int(found[0]), found[1]
+        return None
+
+    def _event_place(self, project: Any, repo: str, number: Optional[int], *,
+                     role: Optional[str] = None) -> Tuple[int, Optional[int]]:
+        """Where a GitHub event about ``repo#number`` goes (#866/#875).
+
+        The explicit registry link decides; when no topic links the item, the project's home
+        topic; when there is no home topic either, General. Never the project's first topic.
+        """
+        linked = self._linked_topic(repo, number, role=role)
+        if linked is not None:
+            return linked
+        home = self._home_place(project)
+        if home is not None:
+            return home
+        return int(self.config.identity.home_channel_id or 0), None
+
+    def _swarm_logins(self) -> set:
+        """Every GitHub login this swarm's bots act as, lower case, ``@`` stripped."""
+        names = set()
+        github = self.config.github
+        if github is None:
+            return names
+        raw = [getattr(github, "login", "")]
+        raw.extend(getattr(github, "logins", None) or ())
+        for name in raw:
+            clean = str(name or "").strip().lstrip("@").lower()
+            if clean:
+                names.add(clean)
+        return names
+
+    def _topic_phase_done_after(self, topic: Tuple[int, Optional[int]],
+                                closed_at: str) -> bool:
+        """Whether the linked topic's registry records a phase moved to ``done`` at or after
+        the tracking issue closed (#866)."""
+        if topic[1] is None:
+            return False
+        state_link = getattr(self.channel, "state_link", None)
+        store = getattr(state_link, "store", None)
+        reader = getattr(store, "read", None)
+        if not callable(reader):
+            return False
+        try:
+            from swarmly.state import keys as K
+            data = reader(K.topic(int(topic[1])))
+        except Exception:                              # noqa: BLE001 - a lookup, not a gate
+            logger.debug("github: could not read topic %s history", topic[1], exc_info=True)
+            return False
+        if not isinstance(data, dict):
+            return False
+        for change in data.get("history") or []:
+            if not isinstance(change, dict):
+                continue
+            by = str(change.get("by") or "").strip().lower()
+            if change.get("field") == "phase" and change.get("to") == "done" \
+                    and by not in ("", "github") \
+                    and str(change.get("at") or "") >= closed_at:
+                return True
+        return False
+
+    async def _round_already_reported(self, repo: str, number: int, *,
+                                      closed_by_us: bool,
+                                      topic: Tuple[int, Optional[int]]) -> bool:
+        """Whether the round report for this closure was already posted (#866).
+
+        Two looked-up signals: the swarm's own GitHub login closed the issue (the coordinator
+        closed it itself) -- except a parent the watcher closed in this poll, whose close is
+        still the round end it earns; or a ``PHASE: ... done`` was recorded in the linked topic
+        at or after the close. An unknown answer never suppresses the report.
+        """
+        probe = getattr(self.client, "issue_close_info", None)
+        info = None
+        if callable(probe):
+            try:
+                info = await self._gh(probe, repo, number)
+            except Exception:                          # noqa: BLE001 - unknown, never "already"
+                logger.warning("tracking close: could not read who closed %s#%s",
+                               repo, number, exc_info=True)
+                info = None
+        if not isinstance(info, tuple) or len(info) != 2:
+            return False
+        actor, closed_at = info
+        actor = str(actor or "").strip().lstrip("@").lower()
+        closed_at = str(closed_at or "").strip()
+        if not closed_by_us and actor and actor in self._swarm_logins():
+            logger.info("tracking close: %s#%s was closed by the swarm itself (%s); "
+                        "not waking a second round report", repo, number, actor)
+            return True
+        if closed_at and self._topic_phase_done_after(topic, closed_at):
+            logger.info("tracking close: %s#%s round already reported in %s/%s "
+                        "(phase done after close)", repo, number, topic[0], topic[1])
+            return True
+        return False
 
     def _monitor_cap(self) -> int:
         channel = self.channel
@@ -1324,8 +1451,9 @@ class GitHubWatcher:
 
             # A round ends when its tracking issue closes (issue #25). Closing sends no
             # notification, so the poller watches the labelled open issues and wakes the
-            # coordinator in the project's home topic (or first topic) when one goes away.
-            await self._wake_on_tracking_close(project, chat_id, thread_id, outcome, router)
+            # coordinator in the topic the registry links to the issue (#866), or the
+            # project's home topic when none links it.
+            await self._wake_on_tracking_close(project, outcome, router)
 
             for notif in notifs:
                 if self.state.is_processed(notif.id, notif.updated_at,

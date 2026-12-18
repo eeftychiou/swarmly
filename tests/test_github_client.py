@@ -263,6 +263,17 @@ class TestGitHubClient(unittest.TestCase):
             with self.assertRaises(GitHubError):
                 self.client.issues_with_label("repo", "tracking")
 
+    def test_issue_close_info_reads_who_closed_it_and_when(self):
+        out = "efty-swarm-bot\t2026-12-18T11:09:54Z\n"
+        with patch.object(self.client, "_run", return_value=(0, out, "")) as run:
+            self.assertEqual(self.client.issue_close_info("o/r", 857),
+                             ("efty-swarm-bot", "2026-12-18T11:09:54Z"))
+            self.assertIn("repos/o/r/issues/857", run.call_args[0][0])
+        # Not closed, unreadable or a failed call is None, never "not closed by us".
+        for args in ((0, "\t\n", ""), (0, "garbage", ""), (1, "", "HTTP 404")):
+            with patch.object(self.client, "_run", return_value=args):
+                self.assertIsNone(self.client.issue_close_info("o/r", 857))
+
     def test_client_handles_gh_missing(self):
         with patch("shutil.which", return_value=None):
             code, out, err = self.client._run(["issue", "view", "1"])
