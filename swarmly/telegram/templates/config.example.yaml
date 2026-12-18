@@ -76,6 +76,9 @@ adapter:
 # Optional: GitHub identity and notifications backstop (for the GitHub backstop)
 # github:
 #   login: example-bot-login        # this agent's own GitHub account
+#   # logins: [other-swarm-bot]     # optional extra accounts the swarm owns (config-only
+#                                   # identity: owed verdict comments trust these and the
+#                                   # account `gh` is authenticated as, never a chat setting)
 #   token_env: GH_TOKEN             # environment variable holding its GitHub token
 #   poll_minutes: 5                 # check notifications every N minutes (0 disables backstop)
 #   mark_read: true                 # mark handled notifications read on GitHub

@@ -1058,6 +1058,9 @@ class AgentChannel:
         #: How a PR's comments and reviews are read for posted verdicts (#853):
         #: ``(repo, "#N")`` -> entries with ``author``/``body``. None here means `gh`.
         self.owed_verdict_reader: Optional[Callable[..., Any]] = None
+        #: How the account ``gh`` is authenticated as is read once for trusted verdict
+        #: logins (#859); None means the GitHub client's own cached read.
+        self.owed_login_reader: Optional[Callable[[], Any]] = None
         # #622: the merged revert PRs of a repo as ``(label, body, merged_at)``; a stub in tests.
         self.owed_revert_reader: Optional[Callable[..., Any]] = None
         #: When each ``(repo, "#N")`` was last asked about on GitHub, and the ones it showed
@@ -12837,8 +12840,73 @@ class AgentChannel:
         logger.info("owed: %s", "; ".join(done[:8]))
         return done
 
+    @staticmethod
+    def _owed_login_name(value: Any) -> str:
+        """A GitHub login normalized for comparison (#859): lower case, no ``@``."""
+        return str(value or "").strip().lstrip("@").strip().lower()
+
+    def _owed_authenticated_login(self) -> str:
+        """The account ``gh`` is authenticated as, read once and cached (#859)."""
+        reader = getattr(self, "owed_login_reader", None)
+        if callable(reader):
+            return self._owed_login_name(reader())
+        client = getattr(self, "_gh_client", None)
+        if client is None:
+            client = self._github_client()
+        probe = getattr(client, "authenticated_login", None)
+        if not callable(probe):
+            return ""
+        return self._owed_login_name(probe())
+
+    def _owed_trusted_logins(self) -> Optional[Set[str]]:
+        """The GitHub logins whose comments/reviews may close owed verdict rows (#859).
+
+        Config identity (``github.login`` and the optional ``github.logins`` list) plus the
+        account ``gh`` is authenticated as, read once and cached. Empty (``None``) means no
+        trusted login could be determined: the caller fails closed and this is logged once.
+        """
+        if "_owed_trusted_logins_cache" in self.__dict__:
+            cached = self.__dict__["_owed_trusted_logins_cache"]
+            return set(cached) if cached else None
+        logins: Set[str] = set()
+        gh = getattr(self.config, "github", None)
+        if gh is not None:
+            names = [getattr(gh, "login", "")]
+            names.extend(getattr(gh, "logins", None) or ())
+            for name in names:
+                clean = self._owed_login_name(name)
+                if clean:
+                    logins.add(clean)
+        injected = (getattr(self, "_gh_client", None) is not None
+                    or "_github_client" in self.__dict__)
+        stubbed = (getattr(self, "owed_item_reader", None) is not None
+                   and not injected
+                   and getattr(self, "owed_login_reader", None) is None)
+        if not stubbed:
+            try:
+                login = self._owed_authenticated_login()
+            except Exception:                  # noqa: BLE001 - unknown login fails closed
+                logger.debug("owed: could not read the gh authenticated login", exc_info=True)
+                login = ""
+            if login:
+                logins.add(login)
+        if not logins:
+            self.__dict__["_owed_trusted_logins_cache"] = frozenset()
+            if not self.__dict__.get("_owed_login_unavailable_logged"):
+                self.__dict__["_owed_login_unavailable_logged"] = True
+                logger.warning(
+                    "owed: cannot determine the swarm's GitHub login; GitHub verdict "
+                    "comments close nothing")
+            return None
+        trusted = frozenset(logins)
+        self.__dict__["_owed_trusted_logins_cache"] = trusted
+        return set(trusted)
+
     def _owed_pr_discussion(self, repo: str, label: str) -> List[Dict[str, str]]:
-        """The comments and reviews of PR ``#N`` in *repo* as ``{author, body}`` entries."""
+        """The comments and reviews of PR ``#N`` in *repo* by trusted swarm logins (#859)."""
+        trusted = self._owed_trusted_logins()
+        if not trusted:
+            return []
         number = int(str(label).lstrip("#"))
         pr = self._github_client().pr_view(repo, number)
         if pr is None:
@@ -12846,7 +12914,10 @@ class AgentChannel:
         entries: List[Dict[str, str]] = []
         for entry in list(getattr(pr, "comments", ()) or ()) \
                 + list(getattr(pr, "reviews", ()) or ()):
-            entries.append({"author": str(getattr(entry, "author", "") or ""),
+            author = str(getattr(entry, "author", "") or "")
+            if self._owed_login_name(author) not in trusted:
+                continue
+            entries.append({"author": author,
                             "body": str(getattr(entry, "body", "") or "")})
         return entries
 
@@ -12887,6 +12958,9 @@ class AgentChannel:
             due.append(key)
         if not due:
             return []
+        trusted = self._owed_trusted_logins()
+        if not trusted:
+            return []                              # #859: fail closed, logged once
         reader = getattr(self, "owed_verdict_reader", None)
         # An item-reader stub with no injected GitHub client marks a test that stubs item
         # states only: do not fall through to a real `gh` call for comments there. A test that
@@ -12933,6 +13007,8 @@ class AgentChannel:
                 else:
                     body = str(getattr(entry, "body", "") or "")
                     author = str(getattr(entry, "author", "") or "")
+                if self._owed_login_name(author) not in trusted:
+                    continue                       # #859: forged/outside login closes nothing
                 if not body:
                     continue
                 verdict = verdict_in_text(body)

@@ -14,6 +14,13 @@ All notable changes to this project are documented here. The format follows
   as reviewing even for a developer-role bot. A print timeout on a fresh per-topic
   Antigravity conversation now remembers the new conversation id, so the topic's continue
   note fires there too. (#863)
+- **GitHub comments close owed verdict rows only from the swarm's own logins.** Since #858 a
+  signed `Verdict:` comment on a PR closed the debtor's owed row even when a stranger on the
+  public repo posted it. The owed scan now trusts only `github.login`, the optional
+  config-only `github.logins` list, and the account `gh` is authenticated as (read once and
+  cached); with no trusted login it fails closed (logged once) and GitHub comments close
+  nothing, while Telegram verdicts and CI results still close rows. Leave
+  `merge_gate.py` unchanged. (#859)
 - **Antigravity's print timeout follows the turn limit, and a timed-out turn reports what
   it had.** The default `agy -p` command hard-coded `--print-timeout 20m`, so with
   `timeout_seconds: 1500` the CLI stopped at 1200s, killed background tasks, and lost the
