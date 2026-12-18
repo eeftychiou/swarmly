@@ -387,6 +387,7 @@ class TestProjectWorktreesCleanup(unittest.TestCase):
 
         peer_repo = real_repo(self.root / "peer-app-stale")
         other_repo = real_repo(self.root / "peer-other")
+        wt_app_12 = make_worktree(peer_repo, 12)
         wt_other = make_worktree(other_repo, 12)
         peer = make_channel(make_config(
             adapter={"type": "echo", "cwd": str(self.root)},
@@ -410,11 +411,12 @@ class TestProjectWorktreesCleanup(unittest.TestCase):
             send_wg("app:12", 911)
             send_wg("unknown:12", 912)
             send_wg("app:10", 913)
+        self.assertTrue(wt_app_12.exists(), "app's topic-12 worktree must not be dropped when topic 12 is bound to other")
         self.assertTrue(wt_other.exists(), "worktree for another project must not be dropped")
         said = "\n".join(caught.output)
-        self.assertIn("ignoring WORKTREE_GONE ref='app:12'", said)
-        self.assertIn("ignoring WORKTREE_GONE ref='unknown:12'", said)
-        self.assertIn("no local worktree", said)
+        self.assertIn("ignoring WORKTREE_GONE ref='app:12' from Codex: topic 12 is bound to other here", said)
+        self.assertIn("ignoring WORKTREE_GONE ref='unknown:12' from Codex: unknown project", said)
+        self.assertIn("ignoring WORKTREE_GONE ref='app:10' from Codex: no local worktree", said)
 
     def test_worktree_gone_drops_when_receiver_already_applied_unbind(self):
         from swarmly.telegram.channel import ChannelEvent, Envelope, MessageType, format_message
