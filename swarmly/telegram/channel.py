@@ -744,6 +744,7 @@ class ChannelEvent:
     from_model: bool = False               # a peer's post behind MODEL_MARK: a model's words
     real_ingress: bool = False             # set by event_from_aiogram: a Telegram update
     general_status_turn: bool = False      # the @coordinator status turn in General (#815; read-only is prompted, not enforced)
+    handoff_relay: bool = False            # replayed from a peer's handoff-queue; never carries admin authority
 
 
 @dataclass(frozen=True)
@@ -2443,8 +2444,12 @@ class AgentChannel:
         Reuses ``_bot_account_post``: a bot account that wrote the post itself is not the
         admin, and neither is a post carrying ``sender_chat`` (anonymous admin, group or
         channel), a forward or ``via_bot``. A builder event with no raw message is still
-        the admin for the transport's own internal settings paths (#558).
+        the admin for the transport's own internal settings paths (#558). A replayed
+        handoff-queue entry from a peer's store key (``handoff_relay``) never carries
+        admin authority (#889).
         """
+        if getattr(event, "handoff_relay", False):
+            return False
         raw = getattr(event, "raw", None)
         author_is_bot = bool(getattr(event, "author_is_bot", False))
         try:
@@ -4633,9 +4638,8 @@ class AgentChannel:
         self._frozen_told.clear()
         if not frozen:
             self._quota_failures = 0
-        if not frozen and was and was_ref == "pause":
-            # Leaving a pause through any door (typed /resume, a CONTROL note, a machine
-            # STATUS RESUME) delivers what was queued while paused.
+        if not frozen and was and was_ref in ("pause", "quota"):
+            # Leaving a pause or quota freeze through any door delivers what was queued.
             self._drain_paused_soon()
         if was != bool(frozen):
             # A pause or a resume somebody just applied (#450): beat now, so the peers' cards
@@ -4821,6 +4825,12 @@ class AgentChannel:
         """
         if self._frozen or self._pause_pending or self._paused_queue is None:
             return 0
+        if (self._has_lease_bus() and self.store_lease_on()
+                and self.is_named_coordinator() and not self.is_coordinator()):
+            try:
+                await self.check_lease()
+            except Exception:                      # noqa: BLE001 - best-effort reclaim
+                logger.debug("paused queue: check_lease before drain failed", exc_info=True)
         loop = asyncio.get_running_loop()
         delivered = 0
         while not self._frozen and not self._pause_pending:
@@ -4857,6 +4867,9 @@ class AgentChannel:
                 logger.warning("paused queue: could not rebuild a queued message; dropping")
                 continue
             queued_event.paused_queue_entry = entry
+            if self._handoff_claimed_by_peer(queued_event):
+                continue
+            await self._mark_handoff_claimed(queued_event)
             delivered += 1
             try:
                 await self.handle_event(queued_event)
@@ -4924,6 +4937,170 @@ class AgentChannel:
             self._set_frozen(True, "quota", until)
             self.stats.last_error = "auto-frozen: adapter quota exhausted"
             await self.send(self._frozen_notice(), allow_when_frozen=True, notice=True)
+
+    def is_routing_coordinator(self, chat_id: Optional[int] = None,
+                               thread_id: Optional[int] = None) -> bool:
+        holder = str(self.routing_coordinator(chat_id, thread_id) or "").strip().lower()
+        me = str(self.config.identity.alias or "").strip().lower()
+        return bool(holder and holder == me)
+
+    def _handoff_id(self, event: ChannelEvent) -> str:
+        return f"{event.chat_id}:{event.thread_id}:{event.message_id}"
+
+    def _handoff_peer_aliases(self) -> Set[str]:
+        aliases: Set[str] = {str(self.config.identity.alias or "").strip()}
+        for alias in (self.config.peers or {}):
+            if str(alias or "").strip():
+                aliases.add(str(alias).strip())
+        for candidate in (getattr(self, "_former_coordinator", ""),
+                          getattr(self.membership.state, "coordinator", "")):
+            if str(candidate or "").strip():
+                aliases.add(str(candidate).strip())
+        aliases.discard("")
+        return aliases
+
+    def _handoff_claimed_ids(self) -> Set[str]:
+        claimed: Set[str] = set(self.__dict__.get("_handoff_claimed_local") or ())
+        store = self.state_link.store
+        if store is None or not getattr(store, "ready", False):
+            return claimed
+        from swarmly.state import keys as K
+        for alias in self._handoff_peer_aliases():
+            data = store.read(K.agent(alias, "handoff-claimed"))
+            if isinstance(data, dict):
+                for item in data.get("ids") or ():
+                    if str(item or "").strip():
+                        claimed.add(str(item).strip())
+        return claimed
+
+    def _handoff_claimed_by_peer(self, event: ChannelEvent) -> bool:
+        if event.message_id is None:
+            return False
+        hid = self._handoff_id(event)
+        store = self.state_link.store
+        if store is None or not getattr(store, "ready", False):
+            return False
+        from swarmly.state import keys as K
+        me = str(self.config.identity.alias or "").strip().lower()
+        for alias in self._handoff_peer_aliases():
+            if alias.lower() == me:
+                continue
+            data = store.read(K.agent(alias, "handoff-claimed"))
+            if isinstance(data, dict) and hid in (data.get("ids") or ()):
+                return True
+        return False
+
+    async def _mark_handoff_claimed(self, event: ChannelEvent) -> None:
+        if event.message_id is None:
+            return
+        hid = self._handoff_id(event)
+        local = self.__dict__.setdefault("_handoff_claimed_local", set())
+        local.add(hid)
+        store = self.state_link.store
+        if store is None or not getattr(store, "ready", False):
+            return
+        from swarmly.state import keys as K
+        me = self.config.identity.alias
+        existing = store.read(K.agent(me, "handoff-claimed"))
+        ids = list(existing.get("ids") or ()) if isinstance(existing, dict) else []
+        if hid not in ids:
+            ids.append(hid)
+            if len(ids) > 100:
+                ids = ids[-100:]
+            try:
+                await store.write(K.agent(me, "handoff-claimed"), {"ids": ids})
+            except Exception:                          # noqa: BLE001 - best-effort dedup
+                logger.debug("handoff: could not persist claimed id %s", hid, exc_info=True)
+
+    async def _queue_coordinator_handoff(self, event: ChannelEvent, *, reason: str) -> bool:
+        """Queue an in-flight coordinator message when the turn fails on quota or freeze (#885)."""
+        self._queue_while_paused(event)
+        store = self.state_link.store
+        if store is not None and getattr(store, "ready", False) and event.message_id is not None:
+            from swarmly.state import keys as K
+            from swarmly.telegram.inbox import _event_data
+            me = self.config.identity.alias
+            hid = self._handoff_id(event)
+            now = self._wall()
+            existing = store.read(K.agent(me, "handoff-queue"))
+            entries = list(existing.get("entries") or ()) if isinstance(existing, dict) else []
+            claimed = self._handoff_claimed_ids()
+            entries = [
+                item for item in entries
+                if isinstance(item, dict)
+                and (now - float(item.get("at", 0) or 0)) <= 86400.0
+                and str(item.get("id") or "") not in claimed
+                and str(item.get("id") or "") != hid
+            ]
+            entries.append({"id": hid, "at": now, "event": _event_data(event)})
+            if len(entries) > 20:
+                entries = entries[-20:]
+            try:
+                await store.write(K.agent(me, "handoff-queue"), {"entries": entries})
+            except Exception:                          # noqa: BLE001 - local queue still holds it
+                logger.warning("handoff: could not publish queued message %s to store",
+                               hid, exc_info=True)
+        why = "hit its quota" if reason == "quota" else f"is frozen ({reason})"
+        await self.send(
+            f"⏳ {self.config.identity.alias} {why}; your message is queued and waiting for the "
+            f"next coordinator.",
+            reply_to_message_id=event.message_id,
+            chat_id=event.chat_id,
+            thread_id=event.thread_id,
+            allow_when_frozen=True,
+            notice=True,
+        )
+        return True
+
+    async def _drain_handoff_queue(self) -> int:
+        """Deliver queued coordinator messages from frozen peers when this bot holds the lease."""
+        if self._frozen or self._pause_pending:
+            return 0
+        store = self.state_link.store
+        if store is None or not getattr(store, "ready", False):
+            return 0
+        from swarmly.state import keys as K
+        from swarmly.telegram.inbox import event_from
+        now = self._wall()
+        claimed = self._handoff_claimed_ids()
+        me = str(self.config.identity.alias or "").strip().lower()
+        delivered = 0
+        for alias in sorted(self._handoff_peer_aliases()):
+            if alias.lower() == me:
+                continue
+            data = store.read(K.agent(alias, "handoff-queue"))
+            if not isinstance(data, dict):
+                continue
+            for item in data.get("entries") or ():
+                if not isinstance(item, dict) or not isinstance(item.get("event"), dict):
+                    continue
+                hid = str(item.get("id") or "").strip()
+                if not hid or hid in claimed:
+                    continue
+                if (now - float(item.get("at", 0) or 0)) > 86400.0:
+                    continue
+                try:
+                    queued_event = event_from(item["event"], ChannelEvent)
+                except (TypeError, KeyError):
+                    continue
+                home = self.config.identity.home_channel_id
+                if home is not None and queued_event.chat_id != home:
+                    continue
+                if queued_event.author_is_bot or self.config.peer_alias_for(
+                        queued_event.author_username, queued_event.author_id):
+                    continue
+                queued_event.handoff_relay = True
+                if not self.is_routing_coordinator(queued_event.chat_id, queued_event.thread_id):
+                    continue
+                claimed.add(hid)
+                await self._mark_handoff_claimed(queued_event)
+                delivered += 1
+                try:
+                    await self.handle_event(queued_event)
+                except Exception:                      # noqa: BLE001 - next item still runs
+                    logger.exception("handoff: delivery of message %s failed",
+                                     queued_event.message_id)
+        return delivered
 
     def _track_peer_freeze(self, envelope: Envelope, event: ChannelEvent) -> None:
         """Remember which peers said they are frozen, so turns can route around them."""
@@ -9584,7 +9761,8 @@ class AgentChannel:
         store = getattr(getattr(self, "state_link", None), "store", None)
         if store is None or not getattr(store, "ready", False):
             return ""
-        return str(store.holder() or "").strip()
+        holder_fn = getattr(store, "holder", None)
+        return str(holder_fn() or "").strip() if callable(holder_fn) else ""
 
     def project_coordinator(self, project: Any) -> str:
         """The member a project's lease normally goes to: the first with the coordinator role."""
@@ -9761,11 +9939,27 @@ class AgentChannel:
             if str(me).strip().lower() != str(regular).strip().lower() \
                     and self._project_member_up(regular, now=moment) \
                     and self._project_may_coordinate(project, regular) \
-                    and self.is_idle() \
-                    and self._project_renewal_due(lease, state, moment, renew_seconds):
-                # The regular coordinator is back: hand back at the renewal boundary.
-                lease.yield_lease(me, now=moment)
-                return None
+                    and self.is_idle():
+                swarm_holder = ""
+                if self._has_lease_bus():
+                    try:
+                        swarm_state = self.lease_store().state(now=moment)
+                        if swarm_state.live(moment):
+                            swarm_holder = str(swarm_state.holder or "").strip().lower()
+                    except Exception:                  # noqa: BLE001 - fall back to boundary
+                        swarm_holder = ""
+                me_lower = str(me).strip().lower()
+                reg_lower = str(regular).strip().lower()
+                if swarm_holder == me_lower:
+                    # Still holding the swarm lease: wait until the returning coordinator
+                    # reclaims the swarm lease so the handback is never split (#885).
+                    pass
+                elif swarm_holder == reg_lower or self._project_renewal_due(
+                        lease, state, moment, renew_seconds):
+                    # The regular coordinator already holds the swarm lease (hand back now),
+                    # or this is a per-project handback at the renewal boundary.
+                    lease.yield_lease(me, now=moment)
+                    return None
             return lease.claim_or_renew(me, now=moment, renew_seconds=renew_seconds)
         for name in self._project_member_order(project):
             if not self._project_may_coordinate(project, name):
@@ -13267,6 +13461,11 @@ class AgentChannel:
                     set(self.__dict__.get("_project_claimed_now") or ()))
             except Exception:                      # noqa: BLE001 - a beat must not die here
                 logger.warning("lease: the project hand-over post failed", exc_info=True)
+            if self.__dict__.get("_project_claimed_now"):
+                try:
+                    await self._drain_handoff_queue()
+                except Exception:                  # noqa: BLE001 - a beat must not die here
+                    logger.warning("handoff: project takeover drain failed", exc_info=True)
 
         async def claim_at(term: int, promoted: bool = False) -> Any:
             async with self._lease_lock():
@@ -13324,10 +13523,22 @@ class AgentChannel:
                 self._set_former_coordinator(str(state.holder or "").strip(),
                                              takeover_at=moment)
                 await self._announce_reclaim(next_term, state.holder, mine)
+                if self.store_lease_on():
+                    try:
+                        await asyncio.to_thread(self.check_project_leases, now=moment)
+                        await self._post_project_handovers(
+                            set(self.__dict__.get("_project_claimed_now") or ()))
+                    except Exception:              # noqa: BLE001 - swarm lease is already ours
+                        logger.warning("lease: reclaim could not claim project leases",
+                                       exc_info=True)
                 try:
                     self.owed_wake_tick(now=moment)
                 except Exception:                # noqa: BLE001 - the lease is already ours
                     logger.warning("lease: reclaim could not wake the owed rows", exc_info=True)
+                try:
+                    await self._drain_handoff_queue()
+                except Exception:                # noqa: BLE001 - the lease is already ours
+                    logger.warning("handoff: reclaim drain failed", exc_info=True)
                 return mine
 
         # A holder that presence marks DOWN has lost the lease now, not when it expires: the
@@ -13396,15 +13607,44 @@ class AgentChannel:
                 self.owed_wake_tick(now=moment)
             except Exception:                    # noqa: BLE001 - the lease is already ours
                 logger.warning("lease: takeover could not wake the owed rows", exc_info=True)
+            try:
+                await self._drain_handoff_queue()
+            except Exception:                    # noqa: BLE001 - the lease is already ours
+                logger.warning("handoff: takeover drain failed", exc_info=True)
             return mine
         return None
+
+    def _yield_project_leases(self, *, now: Optional[float] = None) -> List[str]:
+        """Yield every live project lease this bot holds (used on freeze, #885)."""
+        if not self.store_lease_on():
+            return []
+        moment = self._lease_clock() if now is None else float(now)
+        me = self.config.identity.alias
+        yielded: List[str] = []
+        for key, project in self.effective_projects().items():
+            if not getattr(project, "enabled", True):
+                continue
+            lease = self.project_lease(key)
+            if lease is None:
+                continue
+            try:
+                pstate = lease.state(now=moment)
+                if pstate.holds(me, moment):
+                    lease.yield_lease(me, now=moment)
+                    self._handover_pending.pop(str(key), None)
+                    yielded.append(str(key))
+            except Exception:                      # noqa: BLE001 - a freeze must survive
+                logger.warning("lease: could not yield project lease %s on freeze", key,
+                               exc_info=True)
+        return yielded
 
     async def _yield_lease_on_freeze(self) -> None:
         """A frozen coordinator gives the lease up now, not when it expires (#548).
 
         A pause or a quota freeze leaves the bot alive on Telegram, so presence alone never
         elects a successor; without this the swarm waits ``takeover_minutes`` for a lease
-        nobody is renewing. A non-holder has nothing to yield and clears the request."""
+        nobody is renewing. Yielding on freeze releases both the swarm lease and every
+        project lease together (#885)."""
         reason = getattr(self, "_lease_yield_reason", None)
         if not reason:
             return
@@ -13413,15 +13653,19 @@ class AgentChannel:
             async with self._lease_lock():
                 moment = self._lease_clock()
                 state = await asyncio.to_thread(store.state, now=moment)
-                if not state.holds(self.config.identity.alias, moment):
-                    self._lease_yield_reason = None
-                    return
-                await asyncio.to_thread(store.yield_lease, reason=f"frozen ({reason})",
-                                        now=moment, term=state.term)
+                if state.holds(self.config.identity.alias, moment):
+                    await asyncio.to_thread(store.yield_lease, reason=f"frozen ({reason})",
+                                            now=moment, term=state.term)
+                    logger.warning("lease: %s yielded term %d because it is frozen (%s)",
+                                   self.config.identity.alias, state.term, reason)
+                yielded_projects = await asyncio.to_thread(
+                    self._yield_project_leases, now=moment)
+                if yielded_projects:
+                    logger.warning("lease: %s yielded project lease(s) %s on freeze (%s)",
+                                   self.config.identity.alias, ", ".join(yielded_projects),
+                                   reason)
             self._forget_lease_cache()
             self._lease_yield_reason = None
-            logger.warning("lease: %s yielded term %d because it is frozen (%s)",
-                           self.config.identity.alias, state.term, reason)
         except Exception:                        # noqa: BLE001 - a freeze must survive
             logger.warning("lease: could not yield the lease on freeze", exc_info=True)
 
@@ -16596,6 +16840,7 @@ class AgentChannel:
         wall_started = time.time()
         # §7.2: the billing context is fixed when the turn starts, before the model runs.
         context = self._turn_context(event)
+        was_coordinator = self.is_routing_coordinator(event.chat_id, event.thread_id)
         try:
             reply = await self._respond(incoming, event)
             self.record_turn(started=wall_started, ended=time.time(), event=event, reply=reply,
@@ -16611,6 +16856,13 @@ class AgentChannel:
             self.stats.errors += 1
             self.stats.last_error = str(exc)
             logger.exception("adapter failure")
+            if (was_coordinator and not event.__dict__.get("owed_turn")
+                    and not event.__dict__.get("self_task")
+                    and event.message_id is not None
+                    and self._frozen):
+                await self._queue_coordinator_handoff(
+                    event, reason=self._freeze_ref or "quota")
+                return None
             await self.send(f"❌ internal error: {exc}",
                             chat_id=event.chat_id, thread_id=event.thread_id, notice=True)
             return None
@@ -16647,9 +16899,17 @@ class AgentChannel:
         if not reply.ok:
             if ticket:
                 self.replies.queue_failed(ticket['id'], "queue submission failed")
-            await self._note_adapter_failure(str(reply.error or ""))
+            detail = str(reply.error or "")
+            await self._note_adapter_failure(detail)
             self.stats.errors += 1
             self.stats.last_error = reply.error
+            if (was_coordinator and not event.__dict__.get("owed_turn")
+                    and not event.__dict__.get("self_task")
+                    and event.message_id is not None
+                    and self._frozen):
+                await self._queue_coordinator_handoff(
+                    event, reason=self._freeze_ref or "quota")
+                return None
             resume = self._continues_after_timeout(event, reply)
             # A resumable session keeps the work so far (Reasonix recovers the interrupted
             # turn), so this is a pause, not a failure: ⏳, which peers read as busy.
@@ -21116,13 +21376,39 @@ class AgentChannel:
                 return at + len(separator)
         return low
 
+    def _known_topic_ids(self, chat_id: Optional[int] = None,
+                         thread_id: Optional[int] = None) -> Set[int]:
+        """Thread ids known to this channel, so watches never treat them as PR numbers (#885)."""
+        ids: Set[int] = set()
+        if thread_id is not None:
+            try:
+                ids.add(int(thread_id))
+            except (TypeError, ValueError):
+                pass
+        for _cid, tid, _name in self.topics.entries():
+            if tid is not None:
+                try:
+                    ids.add(int(tid))
+                except (TypeError, ValueError):
+                    continue
+        for project in self.effective_projects().values():
+            for _cid, tid in self.router.topics_of(project.key):
+                if tid is not None:
+                    try:
+                        ids.add(int(tid))
+                    except (TypeError, ValueError):
+                        continue
+        return ids
+
     def _spawn_approval_refs(self, text: str, chat_id: int,
                              thread_id: Optional[int]) -> None:
         """Check PR refs named by a command for approval cards; no CI watch side effect."""
         if not text or not self.config.github or self.config.github.poll_minutes <= 0:
             return
         project = self.router.project_for(chat_id, thread_id)
-        for repo, number in pr_refs(text, project.repo if project is not None else ""):
+        for repo, number in pr_refs(
+                text, project.repo if project is not None else "",
+                topic_ids=self._known_topic_ids(chat_id, thread_id)):
             self._spawn_approval_check(repo, number, chat_id, thread_id)
 
     def _watch_ci(self, text: str, chat_id: int, thread_id: Optional[int]) -> None:
@@ -21136,7 +21422,9 @@ class AgentChannel:
         if not text or not self.config.github or self.config.github.poll_minutes <= 0:
             return
         project = self.router.project_for(chat_id, thread_id)
-        for repo, number in pr_refs(text, project.repo if project is not None else ""):
+        for repo, number in pr_refs(
+                text, project.repo if project is not None else "",
+                topic_ids=self._known_topic_ids(chat_id, thread_id)):
             try:
                 from swarmly.github.watch import register_ci_watch
                 register_ci_watch(self.config, repo, number, chat_id, thread_id,
@@ -22819,19 +23107,31 @@ class _PendingSplit:
 _PR_URL = re.compile(r"(?i)https?://(?:www\.)?github\.com/([\w.-]+/[\w.-]+)/pull/(\d{1,7})\b")
 
 
-def pr_refs(text: str, default_repo: str = "") -> List[Tuple[str, int]]:
+def pr_refs(text: str, default_repo: str = "", topic_ids=()) -> List[Tuple[str, int]]:
     """The pull requests *text* names, as ``(repo, number)`` (issue #24).
 
     A link carries its own repository; a bare ``#12`` or ``/pull/12`` ref is a PR of
     *default_repo*, the topic's project. Order is kept and duplicates dropped, so one message
-    naming the same PR twice is one watch.
+    naming the same PR twice is one watch. Known *topic_ids* and ``tg-<id>`` tokens are
+    excluded so topic thread ids are never watched as PRs (#885).
     """
     text = text or ""
+    skip: Set[int] = set()
+    for value in topic_ids or ():
+        try:
+            skip.add(int(value))
+        except (TypeError, ValueError):
+            continue
+    for tid in re.findall(r"\btg-(\d{1,7})\b", text):
+        skip.add(int(tid))
     found: List[Tuple[str, int]] = [(repo, int(number)) for repo, number in _PR_URL.findall(text)]
     if default_repo:
         bare = _PR_URL.sub(" ", text)
         for number in re.findall(r"(?:(?<![\w/])#|/pull/)(\d{1,7})\b", bare):
-            found.append((default_repo, int(number)))
+            num = int(number)
+            if num in skip:
+                continue
+            found.append((default_repo, num))
     return list(dict.fromkeys(found))
 
 # The handles ``wire.addressed`` appends to a message that addresses a peer by alias, so
