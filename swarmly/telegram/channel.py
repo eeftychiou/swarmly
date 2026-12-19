@@ -58,6 +58,7 @@ from swarmly.telegram.cleanup import (Cleanup, DeleteUnavailable, FolderEntry, G
                                      TopicInfo, delete_message_ids)
 from swarmly.telegram.commands import (
     DIAG_COMMANDS,
+    MENU_COMMANDS,
     command_args,
     diag_reply,
     is_command_reply,
@@ -564,6 +565,14 @@ _UNBOUND_CHAT = re.compile(
     r"could|would|should|will|may|might|has|have|had|hello|hi|hey|thanks|thank you|ok|okay|"
     r"yes|no|ping|status)\b")
 _UNBOUND_ASSIGN_LINE = re.compile(r"^[ \t]*ASSIGN[ \t]*:")
+
+#: Slash commands the transport handles itself; any other ``/foo`` is prose and takes the
+#: unbound-topic gate (#884). Unknown commands must not carry work past the command check.
+_KNOWN_COMMANDS = (frozenset(name for name, _ in MENU_COMMANDS)
+                   | frozenset(DIAG_COMMANDS)
+                   | frozenset({"effort", "monitor_turns_per_hour", "wakes", "storetest",
+                                "link", "unlink", "phase", "monitor", "rotate",
+                                "unquarantine", "bus"}))
 
 
 def _strip_unbound_assign_lines(text: str) -> Tuple[str, bool]:
@@ -2094,7 +2103,7 @@ class AgentChannel:
         # development request is refused before the topic adapter (and its scratch folder) is
         # ever made.
         command = parse_command(event.text)
-        if command is None:
+        if command is None or command[0] not in _KNOWN_COMMANDS:
             refusal = self._unbound_turn_refusal(event)
             if refusal:
                 event.unbound = True

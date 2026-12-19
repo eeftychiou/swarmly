@@ -141,6 +141,16 @@ class TestUnboundTopicGate(unittest.TestCase):
             self.assertFalse(any(link.get("assignees") for link in topic.get("links") or []),
                              topic)
 
+    def test_an_unknown_slash_command_cannot_carry_work_into_an_unbound_topic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            channel, recording = self.channel(root)
+            run(channel.handle_event(admin("/foo implement X @HermesBot", thread_id=42)))
+            self.assertEqual(recording.seen, [], "unknown /foo reached a model turn")
+            self.assertFalse((root / "_scratch").exists())
+            sent = [s["text"] for s in channel._test_sender.sent]
+            self.assertTrue(any(UNBOUND_LINE in text for text in sent), sent)
+
     def test_an_unbound_topic_refuses_a_wait_line(self):
         from swarmly.telegram import owed as ow
         with tempfile.TemporaryDirectory() as tmp:
