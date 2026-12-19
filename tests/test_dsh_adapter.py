@@ -47,6 +47,10 @@ def run_output(session="session-0d75cc6f", text="hello", kind="completed"):
     return "\n".join(json.dumps(e) for e in events) + "\n"
 
 
+def folder_key(path):
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
 class Done:
     def __init__(self, out="", err="", returncode=0):
         self.out, self.err, self.returncode = out, err, returncode
@@ -191,6 +195,125 @@ class DshTest(unittest.TestCase):
         self.assertEqual(adapter.session_for("topic-7"), "session-bbbbbbbb")
         saved = json.loads((Path(self.tmp.name) / "dsh-sessions.json").read_text())
         self.assertEqual(saved["topic-7"]["session"], "session-bbbbbbbb")
+
+    def test_a_topic_whose_folder_changed_starts_fresh_and_succeeds(self):
+        calls = []
+        outputs = [
+            Done(run_output(session="session-aaaaaaaa", text="one")),
+            Done(run_output(session="session-bbbbbbbb", text="two")),
+        ]
+
+        async def runner(argv, cwd, env, timeout):
+            calls.append(list(argv))
+            return outputs.pop(0)
+
+        state = Path(self.tmp.name) / "dsh-sessions.json"
+        one = Path(self.tmp.name) / "one"
+        two = Path(self.tmp.name) / "two"
+        one.mkdir()
+        two.mkdir()
+        message = IncomingMessage(text="hi", author_alias="Efty", context_id="topic-7")
+        first = self.adapter(runner=runner, cwd=str(one))
+        first.use_state_file(state)
+        self.assertEqual(asyncio.run(first.respond(message)).text, "one")
+        saved = json.loads(state.read_text(encoding="utf-8"))
+        self.assertEqual(saved["topic-7"].get("cwd"), folder_key(one))
+
+        second = self.adapter(runner=runner, cwd=str(two))
+        second.use_state_file(state)
+        self.assertEqual(second.topic_mode("topic-7"), "fresh")
+        self.assertIsNone(second.session_for("topic-7"))
+        reply = asyncio.run(second.respond(message))
+        self.assertTrue(reply.ok)
+        self.assertEqual(reply.text, "two")
+        self.assertNotIn("--session-id", calls[1])
+        self.assertEqual(second.session_for("topic-7"), "session-bbbbbbbb")
+        saved = json.loads(state.read_text(encoding="utf-8"))
+        self.assertEqual(saved["topic-7"]["cwd"], folder_key(two))
+
+    def test_a_folder_change_on_the_same_adapter_starts_fresh_with_the_catchup_brief(self):
+        calls = []
+        outputs = [
+            Done(run_output(session="session-aaaaaaaa", text="one")),
+            Done(run_output(session="session-bbbbbbbb", text="two")),
+        ]
+
+        async def runner(argv, cwd, env, timeout):
+            calls.append(list(argv))
+            return outputs.pop(0)
+
+        one = Path(self.tmp.name) / "one"
+        two = Path(self.tmp.name) / "two"
+        one.mkdir()
+        two.mkdir()
+        adapter = self.adapter(runner=runner, cwd=str(one))
+        adapter.use_state_file(Path(self.tmp.name) / "dsh-sessions.json")
+        asyncio.run(adapter.respond(IncomingMessage(
+            text="first", author_alias="Efty", context_id="topic-7")))
+        adapter.settings.cwd = str(two)
+        reply = asyncio.run(adapter.respond(IncomingMessage(
+            text="second", author_alias="Efty", context_id="topic-7",
+            fresh_text="TASK: the original task\nsecond")))
+        self.assertTrue(reply.ok)
+        self.assertNotIn("--session-id", calls[1])
+        self.assertIn("TASK: the original task", calls[1][-1])
+        self.assertEqual(adapter.session_for("topic-7"), "session-bbbbbbbb")
+
+    def test_a_session_recorded_in_another_folder_is_forgotten_and_retried_fresh(self):
+        calls = []
+        outputs = [
+            Done(run_output(session="session-aaaaaaaa", text="one")),
+            Done("", 'dsh: session "session-aaaaaaaa" was recorded in "/one", not "/two"\n', 1),
+            Done(run_output(session="session-bbbbbbbb", text="fresh")),
+        ]
+
+        async def runner(argv, cwd, env, timeout):
+            calls.append(list(argv))
+            return outputs.pop(0)
+
+        adapter = self.adapter(runner=runner)
+        adapter.use_state_file(Path(self.tmp.name) / "dsh-sessions.json")
+
+        def say(text, **extra):
+            return asyncio.run(adapter.respond(IncomingMessage(
+                text=text, author_alias="Efty", context_id="topic-7", **extra)))
+
+        self.assertEqual(say("first").text, "one")
+        reply = say("second", fresh_text="TASK: original task\nsecond")
+        self.assertTrue(reply.ok)
+        self.assertEqual(reply.text, "fresh")
+        self.assertIn("--session-id", calls[1])
+        self.assertEqual(calls[1][calls[1].index("--session-id") + 1], "session-aaaaaaaa")
+        self.assertNotIn("--session-id", calls[2])
+        self.assertIn("TASK: original task", calls[2][-1])
+        self.assertEqual(adapter.session_for("topic-7"), "session-bbbbbbbb")
+
+    def test_a_folder_mismatch_is_not_retried_more_than_once(self):
+        calls = []
+        mismatch = 'dsh: session "session-{}" was recorded in "/x", not "/y"\n'
+        outputs = [
+            Done(run_output(session="session-aaaaaaaa", text="one")),
+            Done("", mismatch.format("aaaaaaaa"), 1),
+            Done("", mismatch.format("aaaaaaaa"), 1),
+        ]
+
+        async def runner(argv, cwd, env, timeout):
+            calls.append(list(argv))
+            return outputs.pop(0)
+
+        adapter = self.adapter(runner=runner)
+        adapter.use_state_file(Path(self.tmp.name) / "dsh-sessions.json")
+
+        def say(text):
+            return asyncio.run(adapter.respond(IncomingMessage(
+                text=text, author_alias="Efty", context_id="topic-7")))
+
+        say("first")
+        reply = say("second")
+        self.assertFalse(reply.ok)
+        self.assertEqual(len(calls), 3)
+        self.assertNotIn("--session-id", calls[2])
+        self.assertIsNone(adapter.session_for("topic-7"))
 
     def test_a_custom_command_is_left_alone(self):
         adapter = self.adapter(command="my-wrapper --model x {prompt}")

@@ -62,6 +62,47 @@ class TestReasonixAdapter(unittest.TestCase):
         self.assertEqual(calls[0][calls[0].index("--model") + 1], "deepseek-pro")
         self.assertEqual(calls[1][calls[1].index("--model") + 1], "deepseek-flash")
 
+    def test_a_topic_whose_folder_changed_starts_fresh(self):
+        import asyncio
+        from pathlib import Path
+        from swarmly.telegram.adapters.base import AdapterSettings, IncomingMessage
+        from swarmly.telegram.adapters.reasonix import ReasonixAdapter
+
+        class Done:
+            returncode = 0
+
+            def __init__(self, out):
+                self.out = out.encode()
+
+            async def communicate(self):
+                return self.out, b""
+
+        with TemporaryDirectory() as root:
+            one, two = Path(root) / "one", Path(root) / "two"
+            one.mkdir()
+            two.mkdir()
+            state = Path(root) / "reasonix-sessions.json"
+            calls = []
+            outs = iter(['{"result": "one", "session_id": "sess-one"}',
+                         '{"result": "two", "session_id": "sess-two"}'])
+
+            async def runner(argv, cwd, env, timeout):
+                calls.append(list(argv))
+                return Done(next(outs))
+
+            first = ReasonixAdapter("DeepSeek", AdapterSettings(
+                type="reasonix", cwd=str(one)), runner=runner)
+            first.use_state_file(state)
+            message = IncomingMessage(text="hi", author_alias="admin", context_id="tg-9")
+            self.assertEqual(asyncio.run(first.respond(message)).text, "one")
+            second = ReasonixAdapter("DeepSeek", AdapterSettings(
+                type="reasonix", cwd=str(two)), runner=runner)
+            second.use_state_file(state)
+            reply = asyncio.run(second.respond(message))
+            self.assertEqual(reply.text, "two")
+            self.assertNotIn("--resume", calls[1])
+            self.assertEqual(second.session_for("tg-9"), "sess-two")
+
     def test_allow_commands_changes_nothing(self):
         with TemporaryDirectory() as tmp:
             plain = build_adapter(config(tmp)).build_argv("x")
