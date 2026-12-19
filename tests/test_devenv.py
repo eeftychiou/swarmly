@@ -106,7 +106,8 @@ class TestAutoPlan(unittest.TestCase):
         task = dv.auto_plan(root, posix=True, python="python3", has_uv=False,
                             reviewing=True)
         for plan in (reviewer, task):
-            self.assertIn("full suite", plan.ready)
+            self.assertIn("affected test files locally", plan.ready)
+            self.assertIn("when CI cannot run", plan.ready)
             self.assertIn("AGENTS.md §1", plan.ready)
             self.assertNotIn("leave the full suite to CI", plan.ready)
 
@@ -247,7 +248,8 @@ class TestManager(unittest.TestCase):
         task = manager.ensure(str(root), reviewing=True)
         self.assertIn("affected test files", developer)
         self.assertIn("leave the full suite to CI", developer)
-        self.assertIn("full suite", reviewer)
+        self.assertIn("affected test files locally", reviewer)
+        self.assertIn("when CI cannot run", reviewer)
         self.assertIn("AGENTS.md §1", reviewer)
         self.assertIn("AGENTS.md §1", task)
         self.assertEqual(len([a for _, a in runner.calls if "pip" in a]), 1)
@@ -501,10 +503,8 @@ class TestTheTurnIsTold(unittest.TestCase):
 
     def test_a_reviewer_or_a_review_task_gets_the_full_suite_brief(self):
         def fake_line(folder, wait, *, role="", reviewing=False):
-            scope = ("a bot reviewing a PR runs the full suite (`pytest -n auto tests`) "
-                     "per AGENTS.md §1" if reviewing or "reviewer" in role else
-                     "run the affected test files, not the whole tree (`pytest -n auto "
-                     "tests`), and leave the full suite to CI")
+            scope = (dv.REVIEWER_TEST_SCOPE
+                     if reviewing or "reviewer" in role else dv.DEVELOPER_TEST_SCOPE)
             return f"Dev environment: ready (Python; {scope})."
 
         for role, text in (("reviewer", "hello"), ("developer", "please review PR #12")):
@@ -517,6 +517,8 @@ class TestTheTurnIsTold(unittest.TestCase):
                 incoming = IncomingMessage(text=text, author_alias="Codex")
                 out = asyncio.run(channel._with_dev_env(incoming, "/some/folder"))
                 self.assertIn("AGENTS.md §1", out.text)
+                self.assertIn("affected test files locally", out.text)
+                self.assertIn("when CI cannot run", out.text)
                 self.assertNotIn("leave the full suite to CI", out.text)
 
         channel = make_channel()

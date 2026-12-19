@@ -74,12 +74,13 @@ SELF_REPAIR = ("The environment is yours to manage: if an import fails or a vers
 #: How long a failed setup waits before the next turn in that folder tries again.
 RETRY_SECONDS = 1800.0
 #: Test-scope advice in the dev brief (#863). Developers keep turns short and leave the
-#: full suite to CI; a bot reviewing a PR runs the full suite AGENTS.md §1 asks of the
-#: reviewing maintainer.
+#: full suite to CI; a bot reviewing a PR runs affected tests locally and relies on green
+#: CI at the PR head (running the full suite locally only when CI cannot run, AGENTS.md §1).
 DEVELOPER_TEST_SCOPE = ("run the affected test files, not the whole tree (`pytest -n auto "
                         "tests`), and leave the full suite to CI")
-REVIEWER_TEST_SCOPE = ("a bot reviewing a PR runs the full suite (`pytest -n auto tests`) "
-                       "per AGENTS.md §1")
+REVIEWER_TEST_SCOPE = ("a bot reviewing a PR runs the affected test files locally and checks "
+                       "green CI at the PR head (full `pytest -n auto tests` locally only "
+                       "when CI cannot run) per AGENTS.md §1")
 _REVIEW_TASK = re.compile(
     r"(?i)\b(?:please\s+)?review\s+(?:and\s+(?:qa|security)\s+)?(?:the\s+)?"
     r"(?:(?:PR|pull request)\s*)?#?\d+\b"
@@ -87,7 +88,7 @@ _REVIEW_TASK = re.compile(
 
 
 def is_review_turn(text: str) -> bool:
-    """Whether a turn's message asks for a PR review (AGENTS.md §1: full suite)."""
+    """Whether a turn's message asks for a PR review (AGENTS.md §1)."""
     return bool(_REVIEW_TASK.search(text or ""))
 
 
