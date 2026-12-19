@@ -78,13 +78,15 @@ class RegistryOps:
         return next(iter(repos.values())) if len(repos) == 1 else None
 
     # -- changes ---------------------------------------------------------------------------
-    def apply(self, topic: Topic, lines: List[object], by: str) -> List[str]:
+    def apply(self, topic: Topic, lines: List[object], by: str, *,
+              allow_duplicate: bool = False) -> List[str]:
         """Apply LINK/ASSIGN/PHASE lines to ``topic`` (in memory); returns what was done."""
         done: List[str] = []
         for line in lines:
             try:
                 if isinstance(line, LinkLine):
-                    done.append(self._link(topic, line, by))
+                    done.append(self._link(topic, line, by,
+                                           allow_duplicate=allow_duplicate))
                 elif isinstance(line, AssignLine):
                     done.append(self._assign(topic, line, by))
                 elif isinstance(line, PhaseLine):
@@ -93,10 +95,37 @@ class RegistryOps:
                 done.append(f"refused: {exc}")
         return done
 
+    def _open_in_other_topic(self, own_tid: int, ref: str) -> Optional[int]:
+        """Return another open topic id already tracking *ref* as open work/tracking (#894)."""
+        target = ref.strip().lower()
+        for key in self.store.keys("topic/"):
+            parsed_key = K.topic_of(key)
+            if parsed_key is None or parsed_key[1] is not None:
+                continue
+            other_tid = int(parsed_key[0])
+            if other_tid == int(own_tid):
+                continue
+            record = self.store.read(key)
+            if not isinstance(record, dict) or record.get("archived"):
+                continue
+            if record.get("status") in ("closed", "abandoned"):
+                continue
+            for item in record.get("links") or ():
+                if not isinstance(item, dict):
+                    continue
+                if item.get("role") not in ("work", "tracking"):
+                    continue
+                if item.get("status") == "closed":
+                    continue
+                if str(item.get("ref") or "").strip().lower() == target:
+                    return other_tid
+        return None
+
     def _stamp(self) -> str:
         return now_iso(self.clock)
 
-    def _link(self, topic: Topic, line: LinkLine, by: str) -> str:
+    def _link(self, topic: Topic, line: LinkLine, by: str, *,
+              allow_duplicate: bool = False) -> str:
         parsed = parse_ref(line.ref, repo=self.repo_for(topic))
         if parsed is None:
             if line.ref.lstrip().startswith("#"):
@@ -123,6 +152,13 @@ class RegistryOps:
             if existing.added_by == "legacy":
                 existing.added_by = by                   # an explicit link now
             return f"{existing.id} {existing.title or existing.ref} ({existing.role})"
+        if not allow_duplicate and line.role in ("work", "tracking"):
+            other_tid = self._open_in_other_topic(topic.topic_id, parsed.ref)
+            if other_tid is not None:
+                import re as _re
+                match = _re.search(r"/(\d+)$", parsed.ref)
+                label = f"#{match.group(1)}" if match else parsed.ref
+                raise ValueError(f"{label} is tracked in topic {other_tid}")
         link = Link(id=topic.next_link_id(), provider=parsed.provider, kind=parsed.kind,
                     ref=parsed.ref, role=line.role, title=line.title or parsed.title,
                     added_by=by, added_at=stamp, updated_by=by, updated_at=stamp)

@@ -1027,6 +1027,28 @@ class StateLink:
                             thread_id, repo, number)
             return bool(result.applied)
 
+    async def auto_link_pr(self, chat_id: int, thread_id: int, repo: str, number: int, *,
+                           title: str = "") -> bool:
+        """Auto-link a new PR into the topic tracking its referenced issue (#894)."""
+        store = self.store
+        if store is None or not store.ready or not store.holds_lease():
+            return False
+        if int(chat_id) != int(self.channel.config.identity.home_channel_id or 0):
+            return False
+        from swarmly.state.links import LinkLine
+        ref = f"https://github.com/{repo}/pull/{int(number)}"
+        name = self.channel.topics.name(chat_id, thread_id) or ""
+        async with self.topic_lock:
+            ops = self._ops(thread_id)
+            await store.refresh()
+            topic = ops.topic(int(thread_id), name)
+            if ops.find(topic, ref) is not None:
+                return False
+            done = ops.apply(topic, [LinkLine(ref, "work", title=title)], "github")
+            if not done or str(done[0]).startswith("refused:"):
+                return False
+            return bool(await ops.save(int(thread_id), topic))
+
     def note_pin(self, chat_id: int, thread_id: Optional[int], refs: list,
                  author_id: Optional[int]) -> None:
         """The admin's ``/topic #N`` (the lease holder): an explicit work link to each item in
@@ -1050,7 +1072,7 @@ class StateLink:
                     ops = self._ops(thread_id)
                     await store.refresh()
                     topic = ops.topic(thread_id, name)
-                    done = ops.apply(topic, lines, by)
+                    done = ops.apply(topic, lines, by, allow_duplicate=True)
                     refusals = self._line_refusals(lines, done)
                     stamp = now_iso(self.clock)
                     for ref in refs:

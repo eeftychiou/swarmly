@@ -1463,6 +1463,25 @@ class GitHubWatcher:
             return [row for row in data if isinstance(row, dict)]
         return []
 
+    def _is_swarm_authored(self, raw: Dict[str, Any]) -> bool:
+        """Whether an issue or PR was authored or signed by one of this swarm's bots."""
+        names = self._swarm_names()
+        if not names:
+            return False
+        body = str(raw.get("body") or "")
+        if body:
+            import re as _re
+            for match in _re.finditer(r"(?m)^\s*[\u2014\u2013-]{1,2}\s*([A-Za-z0-9_.@-]+)\s*$", body):
+                if match.group(1).lstrip("@").lower() in names:
+                    return True
+            for name in names:
+                if _re.search(r"(?i)(?:^|\s)[\u2014\u2013-]{1,2}\s*" + _re.escape(name) + r"\b", body):
+                    return True
+        author_raw = raw.get("author")
+        author = (author_raw.get("login") if isinstance(author_raw, dict)
+                  else str(author_raw or ""))
+        return author.strip().lstrip("@").lower() in names
+
     def _own_issue(self, project: Any, issue: Dict[str, Any]) -> bool:
         """Whether an open issue is the swarm's own and must not wake it (#531 no loops):
         already linked to a topic, a tracking issue, authored or signed by a swarm agent."""
@@ -1485,20 +1504,69 @@ class GitHubWatcher:
                 name = (item.get("name") if isinstance(item, dict) else str(item or ""))
                 if str(name or "").strip().lower() == label:
                     return True
-        body = str(issue.get("body") or "")
-        if body:
-            import re as _re
-            for match in _re.finditer(r"(?m)^\s*[\u2014\u2013-]{1,2}\s*([A-Za-z0-9_.@-]+)\s*$", body):
-                if match.group(1).lstrip("@").lower() in names:
-                    return True
-            # Also the inline "— Alias" signature GitHub renders at the end of a body.
-            for name in names:
-                if _re.search(r"(?i)(?:^|\s)[\u2014\u2013-]{1,2}\s*" + _re.escape(name) + r"\b", body):
-                    return True
-        author_raw = issue.get("author")
-        author = (author_raw.get("login") if isinstance(author_raw, dict)
-                  else str(author_raw or ""))
-        return author.strip().lstrip("@").lower() in names
+        return self._is_swarm_authored(issue)
+
+    @staticmethod
+    def _pr_issue_refs(raw: Dict[str, Any], repo: str) -> List[int]:
+        """Issue numbers referenced by a PR's closing keywords or branch name (#894)."""
+        import re as _re
+        body = str(raw.get("body") or "")
+        found: List[int] = []
+        pattern = _re.compile(
+            r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|part\s+of)\s+"
+            r"(?:https?://(?:www\.)?github\.com/([\w.-]+/[\w.-]+)/(?:issues|pull)/|"
+            r"([\w.-]+/[\w.-]+)?#)(\d{1,7})\b"
+        )
+        for url_repo, short_repo, num_str in pattern.findall(body):
+            ref_repo = (url_repo or short_repo or "").strip().lower()
+            if ref_repo and ref_repo != repo.strip().lower():
+                continue
+            num = int(num_str)
+            if num not in found:
+                found.append(num)
+        if not found:
+            branch = str(raw.get("headRefName") or raw.get("head_ref") or "").strip()
+            branch_match = _re.search(r"(?:^|/)(\d{1,7})(?:-[^/]*)?$", branch)
+            if branch_match:
+                found.append(int(branch_match.group(1)))
+        return found
+
+    async def _route_new_pr(self, project: Any, raw: Dict[str, Any]) -> bool:
+        """Route a newly opened PR to its linked issue's topic without waking home (#894)."""
+        repo = str(getattr(project, "repo", "") or "")
+        try:
+            pr_num = int(raw.get("number"))
+        except (TypeError, ValueError):
+            return False
+        if self.channel is not None and self._linked_topic(repo, pr_num) is not None:
+            return True
+        title = safe_title(raw.get("title") or "")
+        for ref_num in self._pr_issue_refs(raw, repo):
+            dest = await self._linked_or_reopened_topic(repo, ref_num)
+            if dest is None:
+                continue
+            chat_id, thread_id = dest
+            state_link = getattr(self.channel, "state_link", None)
+            auto_link = getattr(state_link, "auto_link_pr", None)
+            if callable(auto_link) and thread_id is not None:
+                try:
+                    await auto_link(chat_id, int(thread_id), repo, pr_num, title=title)
+                except Exception:                      # noqa: BLE001 - never fail monitoring
+                    logger.warning("monitoring: could not auto-link PR #%s in topic %s",
+                                   pr_num, thread_id, exc_info=True)
+            send = getattr(self.channel, "send", None)
+            if callable(send):
+                label = f"PR #{pr_num} {title}".strip()
+                try:
+                    await send(
+                        f"🔗 {label} linked here (references #{ref_num}).",
+                        chat_id=chat_id, thread_id=thread_id, notice=True,
+                    )
+                except Exception:                      # noqa: BLE001 - never fail monitoring
+                    logger.warning("monitoring: could not notify topic %s of PR #%s",
+                                   thread_id, pr_num, exc_info=True)
+            return True
+        return self._is_swarm_authored(raw)
 
     async def _monitor_lists(self, project: Any) -> Tuple[Optional[List[Dict[str, Any]]],
                                                            Optional[List[Dict[str, Any]]]]:
@@ -1665,9 +1733,9 @@ class GitHubWatcher:
             token, card_item, event = detail
             if token in new_tokens and not self._own_issue(project, raw):
                 new_events.append(event)
-        for detail, _raw in pr_details:
+        for detail, raw in pr_details:
             token, card_item, event = detail
-            if token in new_tokens:
+            if token in new_tokens and not await self._route_new_pr(project, raw):
                 new_events.append(event)
         pending = list(self.state.monitor_pending.get(pkey) or [])
         if not new_events and not pending:

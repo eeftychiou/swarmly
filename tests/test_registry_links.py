@@ -616,14 +616,14 @@ class RoutingAndGitHubTests(unittest.TestCase):
         self.assertIsNone(link.topic_for_refs(["#7"]), "closed links are not open links")
         self.assertEqual(link.closed_topic_for_refs(["#7"]), (-100, 77))
         asyncio.run(link.registry_command(SimpleNamespace(
-            text="/link #12 as work", author_id=1, author_is_bot=False, chat_id=-100,
+            text="/link #14 as work", author_id=1, author_is_bot=False, chat_id=-100,
             thread_id=33)))
         asyncio.run(link.registry_command(SimpleNamespace(
-            text="/phase #12 done", author_id=1, author_is_bot=False, chat_id=-100,
+            text="/phase #14 done", author_id=1, author_is_bot=False, chat_id=-100,
             thread_id=33)))
         self.assertEqual(link.open_topic_for_refs(["#12"]), (-100, 55),
                          "the open link outranks the closed one")
-        self.assertEqual(link.closed_topic_for_refs(["#12"]), (-100, 33))
+        self.assertEqual(link.closed_topic_for_refs(["#14"]), (-100, 33))
         # A tracking link lives in topic 99: the tracking role finds it and only it.
         flow = LinkFlowTests()
         link = flow.link()
@@ -821,9 +821,9 @@ class ReviewFixesTests(unittest.TestCase):
             await asyncio.gather(*link._tasks)
         link.clock.t += 60
         asyncio.run(coordinator_links())
-        self.assertEqual(Topic.from_dict(link.store.read("topic/33")).link("L1").added_by,
-                         "claudebot")
-        self.assertEqual(link.topic_for_refs(["#12"]), (-100, 33), "work moved to topic 33")
+        # #894: LINK of an item open in topic 55 is refused; topic 55 keeps it.
+        self.assertEqual((link.store.read("topic/33") or {}).get("links") or [], [])
+        self.assertEqual(link.topic_for_refs(["#12"]), (-100, 55))
         link.clock.t += 60
         self.run_spawned(link, lambda: link.note_pin(-100, 55, ["#12"], 1))
         self.assertEqual(link.topic_for_refs(["#12"]), (-100, 55), "the admin moved it back")
@@ -866,9 +866,7 @@ class ReviewFixesTests(unittest.TestCase):
         from unittest import mock
         from swarmly.github.client import GitHubClient
         link = self.link()
-        asyncio.run(link.registry_command(SimpleNamespace(
-            text="/link #12 as work", author_id=1, author_is_bot=False, chat_id=-100,
-            thread_id=99)))
+        self.run_spawned(link, lambda: link.note_pin(-100, 99, ["#12"], 1))
         link.GITHUB_MAX_ITEMS = 1
         asked = []
 
