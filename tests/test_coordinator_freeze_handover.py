@@ -296,6 +296,9 @@ class CoordinatorFreezeHandoverTests(unittest.TestCase):
         agy, astore = _make_bot(self.loop, self.server, self.group, "Antigravity",
                                 role="reviewer")
         claude._presence.note(Pulse(alias="Antigravity", at=self.server()))
+        self.loop.run_until_complete(claude.check_lease(now=self.server()))
+        claude.lease_store().yield_lease(reason="frozen (quota)", now=self.server(), term=1)
+        claude.project_lease("swarmly").yield_lease("Claudebot", now=self.server())
         agy._presence.note(Pulse(alias="Claudebot", at=self.server(), frozen=True))
         agy._peers_frozen["Claudebot"] = {"ref": "quota", "until": self.server() + 3600}
         self.loop.run_until_complete(agy.check_lease(now=self.server()))
@@ -354,6 +357,9 @@ class CoordinatorFreezeHandoverTests(unittest.TestCase):
         agy, _astore = _make_bot(self.loop, self.server, self.group, "Antigravity",
                                  role="reviewer")
         claude._presence.note(Pulse(alias="Antigravity", at=self.server()))
+        self.loop.run_until_complete(claude.check_lease(now=self.server()))
+        claude.lease_store().yield_lease(reason="frozen (quota)", now=self.server(), term=1)
+        claude.project_lease("swarmly").yield_lease("Claudebot", now=self.server())
         agy._presence.note(Pulse(alias="Claudebot", at=self.server(), frozen=True))
         agy._peers_frozen["Claudebot"] = {"ref": "quota", "until": self.server() + 3600}
         self.loop.run_until_complete(agy.check_lease(now=self.server()))

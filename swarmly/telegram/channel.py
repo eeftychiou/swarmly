@@ -9758,7 +9758,8 @@ class AgentChannel:
         store = getattr(getattr(self, "state_link", None), "store", None)
         if store is None or not getattr(store, "ready", False):
             return ""
-        return str(store.holder() or "").strip()
+        holder_fn = getattr(store, "holder", None)
+        return str(holder_fn() or "").strip() if callable(holder_fn) else ""
 
     def project_coordinator(self, project: Any) -> str:
         """The member a project's lease normally goes to: the first with the coordinator role."""
