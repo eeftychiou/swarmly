@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from swarmly.github.client import GitHubClient
 from swarmly.github.watch import GitHubWatcher
 from swarmly.state import keys as K
 from swarmly.state.records import Link, Topic, now_iso
@@ -195,8 +196,7 @@ class TestHomeMonitoringPrRouting(unittest.TestCase):
                     "body": "Part of #885",
                     "headRefName": "misc-branch",
                     "headRefOid": "aaa1111",
-                    "author": {"login": "DasIcht"},
-                    "authorAssociation": "OWNER",
+                    "author": {"login": "efty-swarm-bot"},
                     "url": "https://github.com/eeftychiou/swarmly/pull/895",
                 },
                 {
@@ -205,8 +205,7 @@ class TestHomeMonitoringPrRouting(unittest.TestCase):
                     "body": "",
                     "headRefName": "fix/885-coordinator-freeze",
                     "headRefOid": "bbb2222",
-                    "author": {"login": "DasIcht"},
-                    "authorAssociation": "OWNER",
+                    "author": {"login": "efty-swarm-bot"},
                     "url": "https://github.com/eeftychiou/swarmly/pull/896",
                 },
             ]
@@ -335,6 +334,25 @@ class TestHomeMonitoringPrRouting(unittest.TestCase):
             self.assertEqual(outcome.monitor_wakes, 1)
             self.assertEqual([t for t, _ in delivered], [160622])
             self.assertIn("#903", delivered[0][1])
+
+    def test_open_prs_json_fields_pin(self):
+        seen_cmds = []
+
+        class _StubClient(GitHubClient):
+            def _run(self, args):
+                seen_cmds.append(list(args))
+                return 0, "[]", ""
+
+        client = _StubClient()
+        self.assertEqual(client.open_prs("eeftychiou/swarmly"), [])
+        self.assertEqual(len(seen_cmds), 1)
+        json_idx = seen_cmds[0].index("--json")
+        fields = seen_cmds[0][json_idx + 1].split(",")
+        self.assertEqual(
+            fields,
+            ["number", "body", "headRefOid", "headRefName", "author", "title", "files", "url"],
+        )
+        self.assertNotIn("authorAssociation", fields)
 
 
 if __name__ == "__main__":      # pragma: no cover

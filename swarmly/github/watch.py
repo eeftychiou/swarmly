@@ -1523,21 +1523,18 @@ class GitHubWatcher:
                     refs.append(num)
         return refs
 
-    def _pr_author_flags(self, raw: Dict[str, Any]) -> Tuple[bool, bool]:
-        """Return ``(is_swarm_account, is_trusted_author)`` for a PR without reading its body (#894)."""
+    def _is_swarm_pr_author(self, raw: Dict[str, Any]) -> bool:
+        """Whether the PR author login is one of the swarm's own accounts (never reads body, #894)."""
         author_raw = raw.get("author")
         author = (author_raw.get("login") if isinstance(author_raw, dict)
                   else str(author_raw or "")).strip().lstrip("@").lower()
-        is_swarm = bool(author and author in self._swarm_names())
-        assoc = str(raw.get("authorAssociation") or "").strip().upper()
-        is_trusted = is_swarm or assoc in ("OWNER", "MEMBER", "COLLABORATOR")
-        return is_swarm, is_trusted
+        return bool(author and author in self._swarm_names())
 
     async def _route_new_pr(self, project: Any, raw: Dict[str, Any]) -> bool:
         """Route a new PR to its issue's linked topic without waking the home topic (#894).
 
         Returns True when the PR is already linked, routed to an existing issue topic (for
-        trusted/swarm authors only), or authored by a swarm bot account.
+        swarm-authored PRs only), or authored by a swarm bot account.
         """
         try:
             pr_num = int(raw.get("number"))
@@ -1546,8 +1543,7 @@ class GitHubWatcher:
         repo = str(getattr(project, "repo", "") or "")
         if repo and await self._linked_or_reopened_topic(repo, pr_num) is not None:
             return True
-        is_swarm, is_trusted = self._pr_author_flags(raw)
-        if not is_trusted:
+        if not self._is_swarm_pr_author(raw):
             return False
         if repo and self.channel is not None:
             for issue_num in self._pr_issue_refs(raw):
@@ -1580,7 +1576,7 @@ class GitHubWatcher:
                         logger.warning("monitoring: could not notify topic %s of PR %s#%s",
                                        thread_id, repo, pr_num, exc_info=True)
                 return True
-        return is_swarm
+        return True
 
     async def _monitor_lists(self, project: Any) -> Tuple[Optional[List[Dict[str, Any]]],
                                                            Optional[List[Dict[str, Any]]]]:

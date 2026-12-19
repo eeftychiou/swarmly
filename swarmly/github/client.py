@@ -550,8 +550,8 @@ class GitHubClient:
         """Open pull requests with number, body, head, branch, author, files and url, or None."""
         code, out, err = self._run(["pr", "list", "--repo", repo, "--state", "open",
                                     "--limit", str(int(limit)), "--json",
-                                    "number,body,headRefOid,headRefName,author,"
-                                    "authorAssociation,title,files,url"])
+                                    "number,body,headRefOid,headRefName,author,title,"
+                                    "files,url"])
         if code != 0:
             logger.warning("open_prs(%s) failed (code %d): %s", repo, code, err.strip())
             return None
