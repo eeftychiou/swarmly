@@ -741,6 +741,7 @@ class ChannelEvent:
     from_model: bool = False               # a peer's post behind MODEL_MARK: a model's words
     real_ingress: bool = False             # set by event_from_aiogram: a Telegram update
     general_status_turn: bool = False      # the @coordinator status turn in General (#815; read-only is prompted, not enforced)
+    handoff_relay: bool = False            # replayed from a peer's handoff-queue; never carries admin authority
 
 
 @dataclass(frozen=True)
@@ -2440,8 +2441,12 @@ class AgentChannel:
         Reuses ``_bot_account_post``: a bot account that wrote the post itself is not the
         admin, and neither is a post carrying ``sender_chat`` (anonymous admin, group or
         channel), a forward or ``via_bot``. A builder event with no raw message is still
-        the admin for the transport's own internal settings paths (#558).
+        the admin for the transport's own internal settings paths (#558). A replayed
+        handoff-queue entry from a peer's store key (``handoff_relay``) never carries
+        admin authority (#889).
         """
+        if getattr(event, "handoff_relay", False):
+            return False
         raw = getattr(event, "raw", None)
         author_is_bot = bool(getattr(event, "author_is_bot", False))
         try:
@@ -5075,6 +5080,10 @@ class AgentChannel:
                     queued_event = event_from(item["event"], ChannelEvent)
                 except (TypeError, KeyError):
                     continue
+                home = self.config.identity.home_channel_id
+                if home is not None and queued_event.chat_id != home:
+                    continue
+                queued_event.handoff_relay = True
                 if not self.is_routing_coordinator(queued_event.chat_id, queued_event.thread_id):
                     continue
                 claimed.add(hid)
