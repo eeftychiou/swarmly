@@ -28,8 +28,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
 from swarmly.github.client import GitHubClient, GitHubError, Notification, PRChecks
 from swarmly.telegram.adapters.base import IncomingMessage
 from swarmly.telegram.config import AgentConfig, ProjectSettings
-from swarmly.telegram.projects import (ProjectRouter, project_home_topic,
-                                       project_members)
+from swarmly.telegram.projects import (ProjectRouter, project_fallback_topic,
+                                       project_home_topic, project_members)
 from swarmly.github.monitor_text import fenced_titles, safe_title
 from swarmly.telegram.redact import Redactor
 
@@ -690,7 +690,10 @@ class GitHubWatcher:
             return await self._standalone_reply(project, incoming, thread_id, router)
         if callable(getattr(type(self.channel), "run_transport_turn", None)):
             # The full turn path (#237): recap, notes, lock, and the reply's WAIT/ROLE lines.
-            return await self.channel.run_transport_turn(incoming.text, chat_id, thread_id)
+            # #886: the brief keeps its project so General's gate routes within it.
+            return await self.channel.run_transport_turn(
+                incoming.text, chat_id, thread_id,
+                project=incoming.project, project_repo=incoming.project_repo)
         adapter = (
             self.channel._adapter_for(chat_id, thread_id)
             if hasattr(self.channel, "_adapter_for")
@@ -895,7 +898,7 @@ class GitHubWatcher:
                 continue
             self.state.blocked_closes.pop(report_key, None)
             self.state.blocked_reported.pop(report_key, None)
-            place = self._event_place(project, repo, number, role="tracking")
+            place = await self._event_place(project, repo, number, role="tracking")
             if await self._round_already_reported(
                     repo, number, closed_by_us=number in closed_by_us, topic=place):
                 # The coordinator already reported this round; record the closure handled so
@@ -910,7 +913,8 @@ class GitHubWatcher:
             if repo_key != repo:
                 continue
             number = int(number_text)
-            chat_id, thread_id = self._event_place(project, repo, number, role="tracking")
+            chat_id, thread_id = await self._event_place(project, repo, number,
+                                                          role="tracking")
             failure_key = f"tracking:{report_key}"
             if report_key in self.state.round_reports:
                 self.state.pending_reports.pop(report_key, None)
@@ -1053,13 +1057,15 @@ class GitHubWatcher:
         """The topic the registry explicitly links to ``repo#number`` (#866/#875).
 
         A lookup in ``topic/<id>.links``, repo-scoped and, when *role* is given, role-scoped
-        (a closed tracking issue follows its ``tracking`` link). Legacy guesses do not count;
-        a channel without a registry links nothing.
+        (a closed tracking issue follows its ``tracking`` link). Only open links are returned
+        here; a closed link is the fallback in :meth:`_closed_linked_topic` (#886).
         """
         if self.channel is None or number is None or not repo:
             return None
         state_link = getattr(self.channel, "state_link", None)
-        lookup = getattr(state_link, "topic_for_refs", None)
+        lookup = getattr(state_link, "open_topic_for_refs", None)
+        if not callable(lookup):
+            lookup = getattr(state_link, "topic_for_refs", None)
         if callable(lookup):
             try:
                 found = lookup([f"#{int(number)}"], repo=repo, role=role)
@@ -1069,6 +1075,10 @@ class GitHubWatcher:
                 found = None
             if isinstance(found, tuple) and len(found) == 2:
                 return int(found[0]), found[1]
+            if inspect.ismethod(lookup):
+                # A real registry answered: no open link means none. Never fall through to
+                # channel.topic_for_text, which must not route a closed link unchecked (#886).
+                return None
         # A channel double without a registry state link can still answer the old lookup;
         # the real AgentChannel always passes *repo* into both paths (#875).
         finder = getattr(self.channel, "topic_for_text", None)
@@ -1088,19 +1098,91 @@ class GitHubWatcher:
                 return int(found[0]), found[1]
         return None
 
-    def _event_place(self, project: Any, repo: str, number: Optional[int], *,
-                     role: Optional[str] = None) -> Tuple[int, Optional[int]]:
-        """Where a GitHub event about ``repo#number`` goes (#866/#875).
+    def _closed_linked_topic(self, repo: str, number: Optional[int], *,
+                             role: Optional[str] = None) -> Optional[Tuple[int, Optional[int]]]:
+        """The topic whose *closed* registry link names ``repo#number`` (#886), if any."""
+        if self.channel is None or number is None or not repo:
+            return None
+        state_link = getattr(self.channel, "state_link", None)
+        lookup = getattr(state_link, "closed_topic_for_refs", None)
+        if not callable(lookup):
+            return None
+        try:
+            found = lookup([f"#{int(number)}"], repo=repo, role=role)
+        except Exception:                              # noqa: BLE001 - a lookup never kills a poll
+            logger.debug("github: no closed registry link lookup for %s#%s", repo, number,
+                         exc_info=True)
+            return None
+        if isinstance(found, tuple) and len(found) == 2:
+            return int(found[0]), found[1]
+        return None
 
-        The explicit registry link decides; when no topic links the item, the project's home
-        topic; when there is no home topic either, General. Never the project's first topic.
-        """
+    async def _github_item_state(self, repo: str, number: Optional[int]) -> Optional[tuple]:
+        """``(state, is_pr)`` from GitHub, or None when unreadable (#886)."""
+        if number is None or not repo:
+            return None
+        classifier = getattr(self.client, "ref_kind_state", None)
+        if not callable(classifier):
+            return None
+        try:
+            answer = await self._gh(classifier, repo, int(number))
+        except Exception:                              # noqa: BLE001 - a lookup never kills a poll
+            logger.debug("github: could not read %s#%s state", repo, number, exc_info=True)
+            return None
+        if isinstance(answer, (tuple, list)) and len(answer) == 2:
+            return answer[0], answer[1]
+        return None
+
+    async def _activate_link(self, thread_id: Any, repo: str, number: Optional[int], *,
+                             is_pr: bool = False) -> bool:
+        """Ask the registry to reopen the closed link that routed this event (#886)."""
+        state_link = getattr(self.channel, "state_link", None) if self.channel else None
+        activate = getattr(state_link, "activate_link", None)
+        if not callable(activate) or number is None:
+            return False
+        try:
+            result = activate(int(thread_id), repo, int(number), is_pr=is_pr)
+            if inspect.isawaitable(result):
+                result = await result
+            return bool(result)
+        except Exception:                              # noqa: BLE001 - never kill a poll
+            logger.warning("github: could not reopen the link for %s#%s in topic %s",
+                           repo, number, thread_id, exc_info=True)
+            return False
+
+    async def _linked_or_reopened_topic(self, repo: str, number: Optional[int], *,
+                                        role: Optional[str] = None
+                                        ) -> Optional[Tuple[int, Optional[int]]]:
+        """The linked topic for ``repo#number`` (#886): an open link wins; else a closed link
+        when GitHub still says the item is open (and the link is reopened); else None."""
         linked = self._linked_topic(repo, number, role=role)
         if linked is not None:
             return linked
-        home = self._home_place(project)
-        if home is not None:
-            return home
+        closed = self._closed_linked_topic(repo, number, role=role)
+        if closed is None:
+            return None
+        answer = await self._github_item_state(repo, number)
+        if not answer or str(answer[0] or "").strip().lower() != "open":
+            return None
+        await self._activate_link(closed[1], repo, number, is_pr=bool(answer[1]))
+        return closed
+
+    async def _event_place(self, project: Any, repo: str, number: Optional[int], *,
+                           role: Optional[str] = None) -> Tuple[int, Optional[int]]:
+        """Where a GitHub event about ``repo#number`` goes (#866/#875/#886).
+
+        The explicit registry link decides -- an open link first, then a closed one if the
+        item is still open on GitHub (which reopens it); when no topic links the item, the
+        project's home topic; else the project's only topic; else General. Never the first
+        topic, and never another project's topic.
+        """
+        linked = await self._linked_or_reopened_topic(repo, number, role=role)
+        if linked is not None:
+            return linked
+        fallback = (project_fallback_topic(project, self.config.identity.home_channel_id)
+                    if project is not None else None)
+        if fallback is not None:
+            return fallback
         return int(self.config.identity.home_channel_id or 0), None
 
     def _swarm_logins(self) -> set:
@@ -1227,7 +1309,7 @@ class GitHubWatcher:
                              cid, repo, number)
                 outcome.turns_skipped += 1
                 break
-            place = self._event_place(project, repo, number)
+            place = await self._event_place(project, repo, number)
             chat_id, thread_id = place
             blocked = self._refused_topic(chat_id, thread_id)
             if blocked:
@@ -1763,7 +1845,7 @@ class GitHubWatcher:
 
                 # The one routing function (#866/#875): explicit repo-scoped registry link,
                 # else the project's home topic, else General -- never the first topic.
-                place = self._event_place(project, repo, num)
+                place = await self._event_place(project, repo, num)
                 chat_id, thread_id = place
 
                 # Issue #87: a bot's own machinery -- a CI run, a workflow -- and a bot's own
@@ -2073,7 +2155,7 @@ class GitHubWatcher:
                 continue                                  # in flight, or never seen running
             where = owed if owed is not None else default
             if owed is None:
-                linked = self._linked_topic(repo, checks.number)
+                linked = await self._linked_or_reopened_topic(repo, checks.number)
                 if linked is None:
                     # No work topic is linked to this PR, so it is not the swarm's work: a
                     # PR the admin or another tool pushed to the same repo. Waking the
@@ -2175,7 +2257,7 @@ class GitHubWatcher:
             except Exception:                             # noqa: BLE001 - the topic line stays
                 logger.warning("PR check: could not comment on %s#%s", repo, number)
             if self.channel is not None:
-                chat, thread = self._event_place(project, repo, number)
+                chat, thread = await self._event_place(project, repo, number)
                 try:
                     await self.channel.send(f"🔎 {text}", chat_id=chat, thread_id=thread,
                                             silent=True, notice=True)

@@ -24,10 +24,14 @@ In multi-agent engineering workflows, high-bandwidth collaboration requires two 
 1. **Realtime plane (Telegram)**: Fast notifications, status updates, ping handoffs, and interactive human steering happen inside Telegram forum topics. Each topic represents a specific stream of work (e.g., a feature, an integration, or a maintenance track).
 2. **Durable plane (GitHub)**: The authoritative record of tasks, technical proposals, code reviews, and merged changes lives in GitHub issues and pull requests. Agents sign their durable actions (`— <alias>`), link issues, and create pull requests.
 3. **Missed-ping backstop**: If an agent misses a Telegram notification, a background watcher checks GitHub notifications at regular intervals (`github.poll_minutes`). Any missed review requests, assignments, or mentions queue turns in the bound Telegram topic.
-   **Event routing (`#875`)**: every GitHub event about `repo#N` -- comment, review,
-   mention, assignment, close, CI -- goes to the topic whose registry link names that
-   repository and number; if no topic links it, to the project's home topic; if there is
-   no home topic either, to General. Never the project's first topic. The watcher also
+   **Event routing (`#875`, `#886`)**: every GitHub event about `repo#N` -- comment, review,
+   mention, assignment, close, CI -- goes to the topic whose open registry link names that
+   repository and number; a closed link still routes new activity while the item is open on
+   GitHub, and the link is reopened. If no topic links it, to the project's home topic; if
+   there is no home topic either, to the project's only topic; else to General. Never the
+   project's first topic, never another project's topic. An own brief in General keeps its
+   project (a work topic of that project); with no topic in that project, one transport line
+   goes to General and no turn runs. The watcher also
    reads each project's repo comments directly (`issues/comments?since=`), so a comment on
    a thread the bot never subscribed to still arrives; comments written by the swarm's own
    bots are skipped. On a repo's first poll with no comment cursor the cursor is seeded at

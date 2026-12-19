@@ -185,6 +185,33 @@ class RepoCITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.adapter.received), 1,
                          "one wake: the owed row's, never a second from the per-PR watch")
 
+    async def test_a_finished_run_on_a_closed_link_still_wakes_and_reopens_it(self):
+        """#886: a push (new run) on an open PR whose link was closed still routes there."""
+        from types import SimpleNamespace
+        make = self.watcher([[checks(230, "474778a", "pending")],
+                             [checks(230, "474778a", "success")]])
+        reopened = []
+
+        async def activate(thread_id, repo, number, *, is_pr=False):
+            reopened.append((thread_id, repo, number, is_pr))
+            return True
+
+        def linked():
+            watcher = make()
+            watcher.channel.state_link = SimpleNamespace(
+                closed_topic_for_refs=lambda refs, repo=None, role=None:
+                (GROUP, 55) if "#230" in refs else None,
+                activate_link=activate)
+            watcher.channel.topic_for_text.return_value = None
+            watcher.client.ref_kind_state.return_value = ("open", True)
+            return watcher
+
+        await self.poll(linked)
+        outcome = await self.poll(linked)
+        self.assertEqual(outcome.delivered_topics, [(GROUP, 55)])
+        self.assertEqual(reopened, [(55, "example-org/webapp", 230, True)])
+        self.assertEqual(len(self.adapter.received), 1)
+
     async def test_it_can_be_turned_off(self):
         make = self.watcher([[checks(230, "474778a", "pending")],
                              [checks(230, "474778a", "success")]], watch_repo_ci=False)
