@@ -109,6 +109,41 @@ class TestReasonixAdapter(unittest.TestCase):
             extra = build_adapter(config(tmp, allow_commands=["make"])).build_argv("x")
         self.assertEqual(plain, extra)
 
+    def test_a_lost_session_quoted_on_stdout_does_not_reset_reasonix(self):
+        import asyncio
+        from pathlib import Path
+        from swarmly.telegram.adapters.base import IncomingMessage, AdapterSettings
+        from swarmly.telegram.adapters.reasonix import ReasonixAdapter
+
+        class Done:
+            def __init__(self, returncode, out, err):
+                self.returncode, self.out, self.err = returncode, out.encode(), err.encode()
+
+            async def communicate(self):
+                return self.out, self.err
+
+        with TemporaryDirectory() as tmp:
+            calls = []
+            outputs = iter([
+                Done(0, '{"result": "one", "session_id": "sess-old"}', ""),
+                Done(1, 'assistant says: no session matches "sess-old"\n', ""),
+                Done(0, '{"result": "fresh", "session_id": "sess-new"}', ""),
+            ])
+
+            async def runner(argv, cwd, env, timeout):
+                calls.append(list(argv))
+                return next(outputs)
+
+            adapter = ReasonixAdapter("DeepSeek", AdapterSettings(
+                type="reasonix", cwd=tmp), runner=runner)
+            adapter.use_state_file(Path(tmp) / "reasonix-sessions.json")
+            message = IncomingMessage(text="hi", author_alias="admin", context_id="tg-9")
+            self.assertEqual(asyncio.run(adapter.respond(message)).text, "one")
+            reply = asyncio.run(adapter.respond(message))
+            self.assertFalse(reply.ok)
+            self.assertEqual(len(calls), 2, "stdout text triggered a fresh-session retry")
+            self.assertEqual(adapter.session_for("tg-9"), "sess-old")
+
     def test_the_prompt_carries_the_channel_rules_and_the_role(self):
         from swarmly.telegram.adapters.base import IncomingMessage
         with TemporaryDirectory() as tmp:

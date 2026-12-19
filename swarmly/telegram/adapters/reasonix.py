@@ -331,12 +331,18 @@ class ReasonixAdapter(SubprocessAdapter):
         return self.LOST_SESSION in line
 
     def _session_lost(self, reply: Optional[AdapterReply]) -> bool:
+        # #891: only diagnostics on the CLI's stderr may mark a session lost;
+        # a matching phrase in stdout is model/tool output and cannot reset the session.
         return bool(reply is not None and not reply.ok
-                    and self._is_lost_session_line(reply.error or ""))
+                    and (reply.meta or {}).get("session_lost"))
+
+    def failure_meta(self, out: str, err: str, returncode: int) -> Dict[str, Any]:
+        if any(self._is_lost_session_line(line) for line in (err or "").splitlines()):
+            return {"session_lost": True}
+        return {}
 
     def failure_summary(self, out: str, err: str, returncode: int) -> str:
-        # A lost session is told apart by this line wherever it sits in the output.
-        for line in f"{err}\n{out}".splitlines():
+        for line in (err or "").splitlines():
             if self._is_lost_session_line(line):
                 return line.strip()[:200]
         return super().failure_summary(out, err, returncode)
