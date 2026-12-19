@@ -605,13 +605,23 @@ class RoutingAndGitHubTests(unittest.TestCase):
         link = self.link_with_topics()
         self.assertEqual(link.topic_for_refs(["#12"]), (-100, 55))
         self.assertEqual(link.topic_for_refs(["#40"]), (-100, 66))
-        self.assertIsNone(link.topic_for_refs(["#7"]), "a closed item routes nothing")
         self.assertIsNone(link.topic_for_refs(["#999"]))
         self.assertEqual(link.topic_for_refs(["#13"]), (-100, 88), "a titled link routes")
         self.assertIsNone(link.topic_for_refs(["#41"]), "another repo's #41 is not ours")
         self.assertEqual(link.topic_for_refs(["#12"], role="work"), (-100, 55))
         self.assertIsNone(link.topic_for_refs(["#12"], role="tracking"),
                           "a work link is not a tracking link")
+        # #886: a closed link still routes when no open link exists for the item.
+        self.assertEqual(link.topic_for_refs(["#7"]), (-100, 77))
+        # ...and an open link outranks a closed one for the same item.
+        asyncio.run(link.registry_command(SimpleNamespace(
+            text="/link #12 as work", author_id=1, author_is_bot=False, chat_id=-100,
+            thread_id=33)))
+        asyncio.run(link.registry_command(SimpleNamespace(
+            text="/phase #12 done", author_id=1, author_is_bot=False, chat_id=-100,
+            thread_id=33)))
+        self.assertEqual(link.topic_for_refs(["#12"]), (-100, 55),
+                         "the open link outranks the closed one")
         # A tracking link lives in topic 99: the tracking role finds it and only it.
         flow = LinkFlowTests()
         link = flow.link()

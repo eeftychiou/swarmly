@@ -113,6 +113,7 @@ from swarmly.telegram.projects import (
     parse_store_topics,
     parse_topic_members,
     project_assigns,
+    project_fallback_topic,
     project_home_topic,
     project_monitoring,
     project_members,
@@ -737,6 +738,8 @@ class ChannelEvent:
     nonmember: str = ""                    # set by routing: outside the topic project's members
     replies_to_peer: Optional[str] = None  # the handle of another bot this message replies to
     self_task: bool = False                # a brief this agent gave itself (topic or membership)
+    project: Optional[str] = None          # the brief's project key (GitHub events, #886)
+    project_repo: Optional[str] = None     # the brief's repository (owner/name), #886
     reassembled: bool = False              # #29: the split parts of one reply, joined already
     from_model: bool = False               # a peer's post behind MODEL_MARK: a model's words
     real_ingress: bool = False             # set by event_from_aiogram: a Telegram update
@@ -20129,6 +20132,26 @@ class AgentChannel:
         sent = await self._general_work_reply(event)
         return "" if sent is None else sent
 
+    def _brief_project(self, event: ChannelEvent) -> Tuple[bool, Optional[Any]]:
+        """(the brief names a project, its ProjectSettings or None) (#886)."""
+        key = str(getattr(event, "project", "") or "").strip()
+        repo = str(getattr(event, "project_repo", "") or "").strip()
+        if not key and not repo:
+            return False, None
+        projects = self.effective_projects()
+        found = None
+        if key:
+            found = projects.get(key)
+            if found is None:
+                found = next((proj for name, proj in projects.items()
+                              if name.lower() == key.lower()), None)
+        if found is None and repo:
+            want = repo.lower()
+            found = next((proj for proj in projects.values()
+                          if str(getattr(proj, "repo", "") or "").strip().lower() == want),
+                         None)
+        return True, found
+
     async def _general_gate(self, event: ChannelEvent) -> Optional[Any]:
         """None: the turn may run here. Otherwise this message gets no turn where it is, and
         the return value is what was sent instead ("" for nothing).
@@ -20145,13 +20168,34 @@ class AgentChannel:
         if getattr(event, "general_status_turn", False) and where == "General":
             return None if self.is_coordinator() else ""
         if event.self_task:
-            place = self._work_place()
+            known, project = self._brief_project(event)
+            if known:
+                # #886: keep the brief inside its own project -- never the bot's generic work
+                # place, which may be another project's topic.
+                place = (project_fallback_topic(project,
+                                                self.config.identity.home_channel_id)
+                         if project is not None else None)
+                if place is not None and not self._work_topic(place):
+                    place = None
+            else:
+                place = self._work_place()
             if place is not None:
                 logger.info("general gate: an own brief for %s goes to work topic %s instead",
                             where, place[1])
                 event.chat_id, event.thread_id = place
                 event.topic_name = self.topics.name(*place)
                 return None
+            if known:
+                label = (str(getattr(event, "project", "") or "")
+                         or str(getattr(event, "project_repo", "") or "") or "a project")
+                logger.info("general gate: an own brief in %s for %s not run -- no topic "
+                            "in that project", where, label)
+                await self.send(
+                    f"⚠️ {self.config.identity.alias}: own brief for {label} not run -- "
+                    "that project has no work topic to take it.",
+                    chat_id=int(self.config.identity.home_channel_id or event.chat_id),
+                    thread_id=None, notice=True, address_peers=False, silent=True)
+                return ""
             logger.warning("general gate: an own brief in %s dropped -- no work topic to "
                            "take it: %r", where, (event.text or "")[:120])
             event.__dict__["gate_dropped"] = True
@@ -20674,7 +20718,9 @@ class AgentChannel:
         self._self_tasks = {t for t in self._self_tasks if not t.done()}
 
     async def run_transport_turn(self, text: str, chat_id: int,
-                                 thread_id: Optional[int]) -> Any:
+                                 thread_id: Optional[int], *,
+                                 project: Optional[str] = None,
+                                 project_repo: Optional[str] = None) -> Any:
         """A turn the transport starts for an outside fact (a CI result, a GitHub event),
         through the **same** path a chat message takes: the topic recap, the frozen-peer,
         hold and usage notes, the turn lock, and the reply's WAIT, ROLE and MEMORY lines.
@@ -20695,7 +20741,8 @@ class AgentChannel:
             return types.SimpleNamespace(ok=True, text="", error="")
         task = ChannelEvent(text=text, chat_id=chat_id, thread_id=thread_id,
                             topic_name=self.topics.name(chat_id, thread_id), self_task=True,
-                            author_username=f"{self.config.identity.alias} (own brief)")
+                            author_username=f"{self.config.identity.alias} (own brief)",
+                            project=project, project_repo=project_repo)
         replies: List[Any] = []
         token = _TRANSPORT_REPLIES.set(replies)
         try:

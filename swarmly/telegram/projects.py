@@ -789,6 +789,28 @@ def project_home_topic(record: Any) -> Optional[int]:
     return None
 
 
+def project_fallback_topic(project: Any,
+                           home_chat_id: Optional[int]) -> Optional[Tuple[int, int]]:
+    """Where an event for *project* goes when no topic links its item (#886).
+
+    The project's home topic; else its own topic when it has exactly one; else None (the
+    caller falls back to General). Only this project's own topics are ever returned.
+    """
+    home_thread = project_home_topic(project)
+    if home_thread is not None and home_chat_id is not None:
+        return int(home_chat_id), int(home_thread)
+    topics = list(getattr(project, "topics", None) or [])
+    if len(topics) != 1:
+        return None
+    entry_chat, entry_thread = topics[0]
+    if entry_thread is None:
+        return None
+    chat = entry_chat if entry_chat is not None else home_chat_id
+    if chat is None:
+        return None
+    return int(chat), int(entry_thread)
+
+
 def project_state(project: Any) -> str:
     """The effective state of one :class:`ProjectSettings`.
 

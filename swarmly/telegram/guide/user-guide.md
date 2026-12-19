@@ -110,10 +110,11 @@ Inside a bound project topic, admin-only: `/project home webapp` makes this topi
 project's home topic. Monitoring wakes land there; a round report goes to the topic linked to
 its tracking issue when one is linked, and to the home topic otherwise. Without a home topic
 they fall back to General. GitHub events on any linked issue or PR (comments, reviews,
-mentions, assignments, closes, CI) go to that linked topic; unlinked items go to the home
-topic, else General. Comments are also read directly from each repo, so a comment on a
-thread the bot never subscribed to still arrives. `/project list` shows each project's home
-topic.
+mentions, assignments, closes, CI) go to that linked topic; a closed link still routes while
+the item is open on GitHub and reopens it. Unlinked items go to the home topic, else the
+project's only topic, else General -- never another project's topic. Comments are also read
+directly from each repo, so a comment on a thread the bot never subscribed to still arrives.
+`/project list` shows each project's home topic.
 
 ## Pause, disable, archive, restore or remove a project
 - Keywords: archive project, disable project, enable project, pause project, resume project, restore project, remove project, projects
