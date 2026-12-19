@@ -816,13 +816,14 @@ class ReviewFixesTests(unittest.TestCase):
     def test_the_newest_work_link_wins_and_a_pin_re_adds_an_existing_one(self):
         link = self.link()
 
-        async def coordinator_links():
-            link.note_reply(-100, 33, "LINK: #12 as work")
-            await asyncio.gather(*link._tasks)
+        async def admin_links():
+            await link.registry_command(SimpleNamespace(
+                text="/link #12 as work", author_id=1, author_is_bot=False,
+                chat_id=-100, thread_id=33))
         link.clock.t += 60
-        asyncio.run(coordinator_links())
+        asyncio.run(admin_links())
         self.assertEqual(Topic.from_dict(link.store.read("topic/33")).link("L1").added_by,
-                         "claudebot")
+                         "admin:1")
         self.assertEqual(link.topic_for_refs(["#12"]), (-100, 33), "work moved to topic 33")
         link.clock.t += 60
         self.run_spawned(link, lambda: link.note_pin(-100, 55, ["#12"], 1))

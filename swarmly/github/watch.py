@@ -1500,6 +1500,75 @@ class GitHubWatcher:
                   else str(author_raw or ""))
         return author.strip().lstrip("@").lower() in names
 
+    _PART_OF_NUM = re.compile(r"(?i)\bpart\s+of:?\s+#(\d+)\b")
+    _BRANCH_ISSUE = re.compile(r"(?:^|/)(\d+)(?:-|_|$)")
+
+    def _pr_issue_refs(self, raw: Dict[str, Any]) -> List[int]:
+        """Issue numbers referenced by a PR's body (Closes/Part of) or branch name (#894)."""
+        body = str(raw.get("body") or "")
+        seen: Set[int] = set()
+        refs: List[int] = []
+        for pattern in (self._CLOSES, self._PART_OF_NUM):
+            for hit in pattern.findall(body):
+                num = int(hit)
+                if num > 0 and num not in seen:
+                    seen.add(num)
+                    refs.append(num)
+        if not refs:
+            branch = str(raw.get("headRefName") or "")
+            found = self._BRANCH_ISSUE.search(branch)
+            if found:
+                num = int(found.group(1))
+                if num > 0:
+                    refs.append(num)
+        return refs
+
+    async def _route_new_pr(self, project: Any, raw: Dict[str, Any]) -> bool:
+        """Route a new PR to its issue's linked topic without waking the home topic (#894).
+
+        Returns True when the PR is already linked, routed to an existing issue topic, or
+        authored/signed by a swarm bot (never waking the home topic).
+        """
+        try:
+            pr_num = int(raw.get("number"))
+        except (TypeError, ValueError):
+            return False
+        repo = str(getattr(project, "repo", "") or "")
+        if repo and await self._linked_or_reopened_topic(repo, pr_num) is not None:
+            return True
+        if repo and self.channel is not None:
+            for issue_num in self._pr_issue_refs(raw):
+                target = await self._linked_or_reopened_topic(repo, issue_num)
+                if target is None or target[1] is None:
+                    continue
+                chat_id, thread_id = target
+                title = safe_title(raw.get("title") or "")
+                url = str(raw.get("url") or "")
+                state_link = getattr(self.channel, "state_link", None)
+                linker = getattr(state_link, "link_pr", None)
+                if callable(linker):
+                    try:
+                        res = linker(thread_id, repo, pr_num, title=title, url=url)
+                        if inspect.isawaitable(res):
+                            await res
+                    except Exception:                  # noqa: BLE001 - notice still posts
+                        logger.warning("monitoring: could not link PR %s#%s in topic %s",
+                                       repo, pr_num, thread_id, exc_info=True)
+                send = getattr(self.channel, "send", None)
+                if callable(send):
+                    label = f"PR #{pr_num}" + (f" ({title})" if title else "")
+                    try:
+                        await send(
+                            f"🔗 {label} linked here (references #{issue_num}).",
+                            chat_id=chat_id, thread_id=thread_id,
+                            silent=True, notice=True,
+                        )
+                    except Exception:                  # noqa: BLE001 - never fail a poll
+                        logger.warning("monitoring: could not notify topic %s of PR %s#%s",
+                                       thread_id, repo, pr_num, exc_info=True)
+                return True
+        return self._own_issue(project, raw)
+
     async def _monitor_lists(self, project: Any) -> Tuple[Optional[List[Dict[str, Any]]],
                                                            Optional[List[Dict[str, Any]]]]:
         repo = str(project.repo or "")
@@ -1665,9 +1734,9 @@ class GitHubWatcher:
             token, card_item, event = detail
             if token in new_tokens and not self._own_issue(project, raw):
                 new_events.append(event)
-        for detail, _raw in pr_details:
+        for detail, raw in pr_details:
             token, card_item, event = detail
-            if token in new_tokens:
+            if token in new_tokens and not await self._route_new_pr(project, raw):
                 new_events.append(event)
         pending = list(self.state.monitor_pending.get(pkey) or [])
         if not new_events and not pending:
