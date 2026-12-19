@@ -97,7 +97,10 @@ PEERS = {"Codex": "CodexBot", "Antigravity": "AntigravityBot", "Claudebot": "Cla
 
 
 def channel_for(facts):
-    config = make_config(peers=PEERS)
+    config = make_config(
+        peers=PEERS,
+        projects={"app": {"repo": "org/app", "topics": [TOPIC],
+                          "members": {"Hermes": {"roles": ["developer"]}}}})
     adapter = Recording("on it")
     channel = make_channel(config, adapter=adapter)
     channel.state_link.route_facts = lambda chat, thread: facts if thread == TOPIC else None

@@ -136,6 +136,7 @@ from swarmly import honeytokens as honeytokens_mod
 from swarmly.telegram.topic_open import (MAX_POSTS_PER_HOUR, MAX_TOPICS_PER_HOUR,
                                          REPORT_NOTE, SELF_TASK_NOTE,
                                          TOPIC_ASKED_NOTE, TOPIC_NEW_USAGE,
+                                         UNBOUND_TOPIC_LINE,
                                          asks_for_topic, defuse_mentions,
                                          hands_over, issue_refs, parse_new_topic,
                                          parse_post_to_topic, parse_report_back,
@@ -547,6 +548,37 @@ NONMEMBER_NOTICE_SECONDS = 3600.0
 #: A frozen bot tells a person who addresses it so at most once per topic per window.
 FROZEN_REMINDER_SECONDS = 600.0
 
+#: The roles whose turns are development work in a project topic; in a topic with no project
+#: only questions and chat are answered, never these roles' work (#884).
+_DEV_WORK_ROLES = frozenset({"architect", "developer", "reviewer", "qa-tester",
+                             "security-reviewer"})
+#: Verbs that make a message a development request even from a non-development role (#884).
+#: Coordination words ("open a topic", "look into", "check") are left to the roles that own
+#: them, so an orphan topic's chat and topic cards keep working.
+_UNBOUND_WORK = re.compile(
+    r"(?i)(?<![a-z])(?:work|fix|implement|write|change|edit|debug|push|merge|rebase|"
+    r"land|refactor|commit|deploy|install|code|patch|branch|release|build|take|handle|"
+    r"assign)(?![a-z])")
+_UNBOUND_CHAT = re.compile(
+    r"(?i)^(?:what|how|why|where|who|when|which|whose|is|are|am|was|were|do|does|did|can|"
+    r"could|would|should|will|may|might|has|have|had|hello|hi|hey|thanks|thank you|ok|okay|"
+    r"yes|no|ping|status)\b")
+_UNBOUND_ASSIGN_LINE = re.compile(r"^[ \t]*ASSIGN[ \t]*:")
+
+
+def _strip_unbound_assign_lines(text: str) -> Tuple[str, bool]:
+    """Remove ``ASSIGN:`` lines (outside fences) from a reply; return ``(body, removed)``."""
+    kept: List[str] = []
+    fenced = removed = False
+    for line in str(text or "").splitlines():
+        if line.strip().startswith("```"):
+            fenced = not fenced
+        elif not fenced and _UNBOUND_ASSIGN_LINE.match(line):
+            removed = True
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip(), removed
+
 
 def machine_prose(text: str) -> str:
     """A bot message without its "[Alias]" banner and leading @mentions: what classifiers
@@ -736,6 +768,7 @@ class ChannelEvent:
     cooldown_left: float = 0.0             # set by routing: a message to this bot the cooldown dropped
     unlinked: bool = False                 # set by routing: named here, but not linked to the topic
     nonmember: str = ""                    # set by routing: outside the topic project's members
+    unbound: bool = False                  # set by routing: no project; work is refused (#884)
     replies_to_peer: Optional[str] = None  # the handle of another bot this message replies to
     self_task: bool = False                # a brief this agent gave itself (topic or membership)
     project: Optional[str] = None          # the brief's project key (GitHub events, #886)
@@ -1612,6 +1645,13 @@ class AgentChannel:
                     ensure_project_checkout, self._project_for_checkout(project, base),
                     create=True, git=self._sandbox_git(), env=self._clone_env(),
                 )
+            if base is not None and getattr(project, "worktrees", False):
+                key = (str(base), self._worktree_name(int(chat_id), int(thread_id)))
+                if key not in self._topic_folders:
+                    # #884: hold the turn until the topic worktree exists, instead of
+                    # letting the first turn run in the project's shared checkout root.
+                    await asyncio.to_thread(self._resolve_folder, int(chat_id),
+                                            int(thread_id))
             return
         key = (str(base if base is not None else self._shared_cwd()),
                self._worktree_name(int(chat_id), int(thread_id)))
@@ -2049,6 +2089,17 @@ class AgentChannel:
             event.nonmember = nonmember
             return False, f"not a member of project {nonmember}"
 
+        # #884: a topic with no project takes no development turns. Commands still run, and a
+        # question or chat may be answered, but an ASSIGN/WAIT line, a hand-off or a
+        # development request is refused before the topic adapter (and its scratch folder) is
+        # ever made.
+        command = parse_command(event.text)
+        if command is None:
+            refusal = self._unbound_turn_refusal(event)
+            if refusal:
+                event.unbound = True
+                return False, refusal
+
         # A peer transport delivers an alias-addressed message by appending its peer's handle;
         # that trailer must not pick the recipient (issue #28).
         text = self._routing_text(event.text) if event.author_is_bot else (event.text or "")
@@ -2312,6 +2363,65 @@ class AgentChannel:
                     f"`/topic assign {alias} <role>` in this topic adds me.")
         return (f"⚠️ I'm not assigned to project {key}. "
                 f"`/project assign {key} {alias} <role>` adds me.")
+
+    def _unbound_topic(self, chat_id: int, thread_id: Optional[int]) -> bool:
+        """Whether this forum topic belongs to no project at all (General is not one)."""
+        if thread_id is None:
+            return False
+        return self.router.project_for(chat_id, thread_id, include_disabled=True) is None
+
+    def _own_role_names(self) -> Set[str]:
+        """The role names this bot itself holds in config (agent.role), lower case."""
+        raw = str(self.config.identity.role or "").strip()
+        if not raw:
+            return set()
+        role = self._role()
+        name = str(getattr(role, "name", "") or raw).strip().lower()
+        names = {name} if name else set()
+        if role is None and raw:
+            names.add(Path(raw).stem.lower())
+        return names
+
+    @staticmethod
+    def _unbound_chat(text: str) -> bool:
+        """Whether a message in an unbound topic is a question or chat, not development work."""
+        body = re.sub(r"^\s*(?:\[[^\]\n]{1,40}\]\s*)?", "", text or "").strip()
+        body = re.sub(r"^(?:@\w+[:,]?\s*)+", "", body).strip()
+        if not body:
+            return False
+        if re.match(r"(?i)^(?:what|how|why|where|who|when|which|whose|is|are|am|was|were|"
+                    r"do|does|did|has|have|had)\b", body):
+            return True                  # an information question is answered here
+        if body.endswith("?"):
+            return not bool(_UNBOUND_WORK.search(body))
+        return bool(_UNBOUND_CHAT.match(body))
+
+    def _unbound_turn_refusal(self, event: ChannelEvent) -> str:
+        """Why a turn in a topic with no project is refused, or "" when it may run (#884)."""
+        if not self._unbound_topic(event.chat_id, event.thread_id) or event.self_task:
+            return ""
+        text = event.text or ""
+        if event.author_is_bot and not (
+                event.handoff or event.replies_to_bot or self.mentions_me(text)
+                or self._assigns_me(text)):
+            return ""                    # unaddressed peer traffic: routing drops it, no line
+        if re.search(r"(?im)^[ \t]*WAIT[ \t]", text):
+            return "unbound topic: ASSIGN/WAIT needs a project"
+        if self._assigns_me(text):
+            return "unbound topic: an ASSIGN line needs a project"
+        if event.handoff:
+            return "unbound topic: a hand-off needs a project"
+        if self._unbound_chat(text):
+            return ""
+        if self._own_role_names() & _DEV_WORK_ROLES or _UNBOUND_WORK.search(text):
+            return "unbound topic: development work needs a project"
+        return ""
+
+    async def _unbound_notice(self, event: ChannelEvent) -> None:
+        """Tell the sender that work in this unbound topic needs a project first (#884)."""
+        await self.send(UNBOUND_TOPIC_LINE, reply_to_message_id=event.message_id,
+                        chat_id=event.chat_id, thread_id=event.thread_id,
+                        silent=True, notice=True)
 
     def _nonmember_tell(self, chat_id: int, thread_id: Optional[int], *,
                         now: Optional[float] = None) -> bool:
@@ -10532,6 +10642,11 @@ class AgentChannel:
             disabled_repos=self._disabled_repos())
         if not rows and not reasons:
             return text
+        if self._unbound_topic(event.chat_id, event.thread_id):
+            # #884: no project here, so WAIT opens no row; the one line says what to do.
+            if UNBOUND_TOPIC_LINE not in body:
+                body = "\n".join(part for part in (body.strip(), UNBOUND_TOPIC_LINE) if part)
+            return body
         # A WAIT on a peer that cannot act is refused by the parser (#248). The refusal is
         # also bounced back to this bot as a turn, like a message to that peer, so it re-plans
         # instead of reading its own reply (24 Oct: `WAIT merge #245 ... from Antigravity` on
@@ -14260,6 +14375,16 @@ class AgentChannel:
                                    chat_id=event.chat_id, thread_id=event.thread_id,
                                    allow_when_frozen=True)
 
+        # /topic link <project>: the admin's natural spelling of /project bind (#884).
+        topic_link_reply = await self._handle_topic_link(event)
+        if topic_link_reply == "":
+            return None
+        if topic_link_reply is not None:
+            self.stats.handled += 1
+            return await self.send(topic_link_reply, reply_to_message_id=event.message_id,
+                                   chat_id=event.chat_id, thread_id=event.thread_id,
+                                   allow_when_frozen=True)
+
         # /topic #N: the admin says which topic an item lives in; every bot applies it.
         pin_reply = self._handle_topic_pin(event)
         if pin_reply == "":
@@ -14461,6 +14586,8 @@ class AgentChannel:
             self.stats.ignored += 1
             if event.cooldown_left > 0:
                 await self._cooldown_notice(event)     # a notice, not a turn: still None
+            elif event.unbound:
+                await self._unbound_notice(event)      # #884: no project in this topic
             elif event.nonmember:
                 await self._nonmember_notice(event, event.nonmember)   # §6.4: admin only
             elif event.unlinked:
@@ -17015,6 +17142,10 @@ class AgentChannel:
         # everything that strips an ordered line -- otherwise a ROLE or ROUND_STATE line
         # written under it is swallowed as a lesson (#226 review).
         body = self.apply_memory_block(body, event)
+        if self._unbound_topic(event.chat_id, event.thread_id):
+            body, refused_assign = _strip_unbound_assign_lines(body)
+            if refused_assign and UNBOUND_TOPIC_LINE not in body:
+                body = "\n".join(part for part in (body.strip(), UNBOUND_TOPIC_LINE) if part)
         if event.self_task:
             body = self._unaddress_self(body)
         body = drop_stray_silence(body)
@@ -17229,6 +17360,23 @@ class AgentChannel:
                  else self.state_link.topic_for_refs(refs, repo=repo))
         return found if found is not None and self._work_topic(found) else None
 
+    async def _handle_topic_link(self, event: ChannelEvent) -> Optional[str]:
+        """``/topic link <project>``: an alias of ``/project bind <project>`` (#884)."""
+        if not self._commands_enabled():
+            return None
+        parsed = parse_command(event.text or "")
+        if not parsed or parsed[0] != "topic":
+            return None
+        args = command_args(event.text or "", keep_handles=True)
+        if not args or args[0].lower() != "link":
+            return None
+        target = parsed[1]
+        project = " ".join(args[1:]).strip()
+        text = "/project" + (f"@{target}" if target else "") + " bind"
+        if project:
+            text += f" {project}"
+        return await self._handle_project(dataclasses.replace(event, text=text))
+
     def _handle_topic_pin(self, event: ChannelEvent) -> Optional[str]:
         """``/topic #164 #165``, from the admin inside a topic: those items live here. Every
         bot applies it to its own topic map, so the next reply about them is posted here
@@ -17245,13 +17393,14 @@ class AgentChannel:
             return "⛔ only the admin can move items between topics" \
                 if speaks and not event.author_is_bot else ""
         args = command_args(event.text or "")
-        if args and args[0].lower() in ("new", "assign", "unassign"):
+        if args and args[0].lower() in ("new", "assign", "unassign", "link"):
             return None
         refs = issue_refs(" ".join(args))
         if event.thread_id is None or not refs \
                 or not self._work_topic((int(event.chat_id), int(event.thread_id))):
             return (f"📌 /topic works inside a work topic with the items that live there: "
-                    f"/topic #164 #165; open a new one with {TOPIC_NEW_USAGE[7:]}") if speaks else ""
+                    f"/topic #164 #165; bind this topic with /topic link <project>; open a "
+                    f"new one with {TOPIC_NEW_USAGE[7:]}") if speaks else ""
         # The topics' explicit links decide: the lease holder records the admin's link here,
         # and it outranks every other topic's (review, #279).
         self.state_link.note_pin(event.chat_id, event.thread_id, refs, event.author_id)
@@ -19013,6 +19162,41 @@ class AgentChannel:
             git=self._sandbox_git(), env=self._clone_env())
         return result is not None
 
+    async def _prepare_topic_folder(self, chat_id: int, thread_id: Optional[int],
+                                    event: Optional[ChannelEvent] = None) -> Optional[Path]:
+        """Create the bound topic's checkout/worktree and start its dev env setup (#884).
+
+        Called before replying to ``/project bind`` / ``/topic new`` and by the message path,
+        so the next turn runs in the topic's worktree, never the shared project checkout.
+        """
+        if thread_id is None:
+            return None
+        project = self.router.project_for(chat_id, thread_id)
+        if project is None:
+            return None
+        base = self._project_checkout_path(project)
+        if base is None:
+            return None
+        ensured = await asyncio.to_thread(
+            ensure_project_checkout, self._project_for_checkout(project, base),
+            create=True, git=self._sandbox_git(), env=self._clone_env())
+        if ensured is None or not Path(ensured).exists():
+            return None                                    # the first turn retries the clone
+        try:
+            folder = await asyncio.to_thread(self.router.workdir_for, project,
+                                             int(thread_id), create=True)
+        except Exception as exc:                           # noqa: BLE001
+            logger.warning("projects: could not prepare topic %s in '%s': %s",
+                           thread_id, project.key, exc)
+            return None
+        if folder is not None:
+            incoming = IncomingMessage(
+                text=getattr(event, "text", "") or "",
+                author_alias=self.config.identity.alias,
+                role_brief=self._role_brief(chat_id, thread_id))
+            await self._with_dev_env(incoming, str(folder), event=event)
+        return folder
+
     async def _bind_new_topic_to_project(
         self, event: ChannelEvent, home: Any, thread_id: int,
         project: Any = _AUTO_PROJECT,
@@ -19086,15 +19270,7 @@ class AgentChannel:
             logger.warning("projects: could not bind new topic %s to project '%s'",
                            thread_id, pkey)
             return None
-        bound = self.router.project_for(home, int(thread_id))
-        if bound is not None and bound.worktrees and bound.cwd:
-            try:
-                await asyncio.to_thread(self.router.workdir_for, bound, int(thread_id),
-                                        create=True)
-            except Exception as exc:                       # noqa: BLE001
-                logger.warning(
-                    "projects: could not create worktree for new topic %s in '%s': %s",
-                    thread_id, pkey, exc)
+        await self._prepare_topic_folder(home, int(thread_id), event)
         return pkey
 
     async def _project_bind(self, call: _ProjectCall) -> str:
@@ -19182,6 +19358,10 @@ class AgentChannel:
                     reply = f"{reply} {note}"
             await self._announce_worktree_gone(int(event.chat_id), pkey,
                                                int(event.thread_id))
+        if _ok and action == "bind" and event.thread_id is not None:
+            # #884: the worktree and dev environment exist before the next turn, never
+            # falling back to the shared project checkout for the first turn.
+            await self._prepare_topic_folder(event.chat_id, int(event.thread_id), event)
         return reply
 
     async def _monitor_project_set(self, target: str, value: str) -> str:

@@ -570,9 +570,21 @@ class StateLink:
         holder only -- it alone writes topic records). The peers it names (``named``: their
         Telegram handles) are linked too: the coordinator's mention is how an agent joins a
         topic. Refused lines are reported back, never dropped quietly (#719)."""
-        from swarmly.state.links import parse_lines_with_refusals
+        from swarmly.state.links import AssignLine, parse_lines_with_refusals
         lines, refused = parse_lines_with_refusals(text) if text else ([], [])
         handles = list(named or [])
+        check = getattr(self.channel, "_unbound_topic", None)
+        if callable(check) and check(chat_id, thread_id):
+            # #884: ASSIGN is refused in a topic with no project; the channel's reply path
+            # posts the "bind first" line and removes the line from the prose. Do not link
+            # the target or record the assignment, and do not report a separate refusal.
+            kept = [line for line in lines if not isinstance(line, AssignLine)]
+            if len(kept) != len(lines):
+                lines = kept
+                handles = []
+            if refused:
+                refused = [(line, why) for line, why in refused
+                           if not line.strip().upper().startswith("ASSIGN:")]
         self._record_in_topic(chat_id, thread_id, lines, handles,
                               K.norm(self.channel.config.identity.alias),
                               refused=refused)

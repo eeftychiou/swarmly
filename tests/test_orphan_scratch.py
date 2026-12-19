@@ -1,10 +1,11 @@
-"""Orphan topics run in ``<cwd>/_scratch/topic-<id>`` (#813 slice 6).
+"""Orphan topics run question/chat turns in ``<cwd>/_scratch/topic-<id>`` (#813 slice 6, #884).
 
-Acceptance: a topic that belongs to no project runs its turns in its own scratch folder
-under ``adapter.cwd``, created empty on the first turn and never in ``cwd`` itself; no dev
-environment is set up; every agent may take a turn there, with its default role and no
-project brief; ``/project bind`` and ``unbind`` switch the folder without copying files;
-and a topic id that is not a plain integer can never escape ``_scratch``.
+Acceptance: a topic that belongs to no project answers questions and chat in its own
+scratch folder under ``adapter.cwd``, created empty on the first turn and never in ``cwd``
+itself; no dev environment is set up; a development turn, ``ASSIGN:`` or ``WAIT`` there is
+refused with the ``/project bind <name>`` line and no scratch folder (#884); ``/project
+bind`` and ``unbind`` switch the folder without copying files; and a topic id that is not a
+plain integer can never escape ``_scratch``.
 """
 
 from __future__ import annotations
@@ -89,7 +90,7 @@ class TestOrphanScratchTurn(unittest.TestCase):
                                                message_id=2)))
             self.assertEqual(calls, [str(project.resolve())])
 
-    def test_every_agent_can_take_an_orphan_turn_with_its_default_role_and_no_brief(self):
+    def test_an_orphan_developer_work_turn_is_refused_and_names_project_bind(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             channel = orphan_channel(
@@ -106,8 +107,11 @@ class TestOrphanScratchTurn(unittest.TestCase):
 
             run(channel.handle_event(ev))
             scratch = (root / SCRATCH / "topic-42").resolve()
-            self.assertTrue(scratch.is_dir())
-            self.assertIn(str(scratch), channel._project_adapters)
+            self.assertFalse(scratch.exists())
+            self.assertEqual(channel._project_adapters, {})
+            sent = [m["text"] for m in channel._test_sender.sent]
+            self.assertTrue(any("This topic isn't part of a project" in t for t in sent), sent)
+            self.assertTrue(any("/project bind" in t for t in sent), sent)
 
     def test_a_non_integer_topic_id_stays_inside_scratch(self):
         with tempfile.TemporaryDirectory() as tmp:

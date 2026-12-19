@@ -254,7 +254,8 @@ class TestTheTransportRecordsIt(unittest.TestCase):
         from tempfile import TemporaryDirectory
 
         from tests.test_telegram_channel import make_channel, make_config
-        channel = make_channel(make_config())
+        channel = make_channel(make_config(
+            projects={"app": {"repo": "org/app", "topics": [307]}}))
         channel.bot = object()
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)

@@ -49,6 +49,9 @@ def parse_new_topic(body: str) -> Optional[Tuple[str, str]]:
 #: The usage line for the admin's explicit new-topic command (#820).
 TOPIC_NEW_USAGE = "Usage: /topic new <title> [project]"
 
+#: What the transport answers in a topic with no project when work is attempted (#884).
+UNBOUND_TOPIC_LINE = ("This topic isn't part of a project: `/project bind <name>` here first.")
+
 
 def parse_topic_new_args(raw: str) -> List[str]:
     """Split the arguments after ``/topic new``, honouring quotes when they pair.

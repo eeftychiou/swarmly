@@ -96,12 +96,15 @@ to change one topic's roster without changing the other topics.
 
 ## Bind or unbind a topic to a project
 - Keywords: bind topic, unbind topic, projects, project topic, move topic to project
-- Commands: `/project bind <key>`, `/project unbind <key>`
-Inside a topic, admin-only: `/project bind webapp` binds this topic's numeric thread id to
-the project; later turns run in the project's folder/worktree with its agent roster.
-`/project unbind webapp` makes it an orphan topic again (its scratch folder replaces the
-project worktree). A clean worktree is removed on every bot via a machine note; a dirty one
-is kept and reported.
+- Commands: `/project bind <key>`, `/topic link <key>`, `/project unbind <key>`
+Inside a topic, admin-only: `/project bind webapp` (or its alias `/topic link webapp`) binds
+this topic's numeric thread id to the project and creates the topic's worktree and dev
+environment before the next turn; later turns run there with the project's agent roster.
+A topic with no project is for questions and chat only: `ASSIGN:` and `WAIT` lines and
+development turns are refused with "This topic isn't part of a project: `/project bind
+<name>` here first." `/project unbind webapp` makes it an orphan topic again (its scratch
+folder replaces the project worktree). A clean worktree is removed on every bot via a
+machine note; a dirty one is kept and reported.
 
 ## Set a project's home topic
 - Keywords: home topic, project home, projects, monitoring wakes, round reports
@@ -130,10 +133,10 @@ topics become orphans and old folders stay for `/cleanup`.
 - Commands: `/topic new <title> [project]`, `/topic assign <bot> <role>[,<role>...]`, `/topic unassign <bot>`
 Admin-only. `/topic new Standup webapp` opens a topic named "Standup" bound to the active
 project `webapp` (omit the project for an orphan topic); it posts a first message naming
-the project, folder and agents, and counts against the hourly cap of 5. Inside a project
-topic, `/topic assign` adds a bot to that topic's roster and project with those roles, and
-`/topic unassign` removes it from that topic only. `/topic #N` pins issues or PRs to the
-topic.
+the project, folder and agents, and counts against the hourly cap of 5. `/topic link <key>`
+is an alias of `/project bind <key>`. Inside a project topic, `/topic assign` adds a bot to
+that topic's roster and project with those roles, and `/topic unassign` removes it from that
+topic only. `/topic #N` pins issues or PRs to the topic.
 
 ## Show and change roles; coordinator and succession
 - Keywords: role, roles, coordinator, member order, succession, assign role, acting coordinator
