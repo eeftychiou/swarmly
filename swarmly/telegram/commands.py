@@ -75,7 +75,9 @@ MENU_COMMANDS: Tuple[Tuple[str, str], ...] = (
 HIDDEN_COMMANDS = frozenset({
     "diag", "effort", "bus", "where", "storetest", "link", "unlink", "phase", "wakes", "rotate",
 })
-KNOWN_COMMANDS = frozenset({name for name, _ in MENU_COMMANDS}) | HIDDEN_COMMANDS | frozenset(DIAG_COMMANDS)
+EXTRA_KNOWN_COMMANDS = frozenset({"monitor", "monitor_turns_per_hour", "unquarantine"})
+KNOWN_COMMANDS = (frozenset({name for name, _ in MENU_COMMANDS}) | HIDDEN_COMMANDS
+                  | EXTRA_KNOWN_COMMANDS | frozenset(DIAG_COMMANDS))
 
 #: A peer transport's built-in answer to one of those commands (or /model): machine traffic.
 _COMMAND_REPLY = re.compile(r"^(?:@\w+[\s:,]*)*(?:\[[^\]\n]{1,40}\]\s*)?"

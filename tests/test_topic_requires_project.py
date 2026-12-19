@@ -155,6 +155,8 @@ class TestUnboundTopicGate(unittest.TestCase):
                 self.assertTrue(channel._is_known_command(name), name)
             for name in HIDDEN_COMMANDS:
                 self.assertTrue(channel._is_known_command(name), name)
+            for name in ("monitor", "monitor_turns_per_hour", "unquarantine"):
+                self.assertTrue(channel._is_known_command(name), name)
             run(channel.handle_event(admin(
                 "/bus@HermesBot status", thread_id=42, message_id=1)))
             self.assertEqual(recording.seen, [])
