@@ -2103,7 +2103,9 @@ class AgentChannel:
         # development request is refused before the topic adapter (and its scratch folder) is
         # ever made.
         command = parse_command(event.text)
-        if command is None or command[0] not in _KNOWN_COMMANDS:
+        if command is not None and command[0] not in _KNOWN_COMMANDS:
+            command = None                         # an unknown /foo is prose, not a command
+        if command is None:
             refusal = self._unbound_turn_refusal(event)
             if refusal:
                 event.unbound = True
@@ -2143,7 +2145,6 @@ class AgentChannel:
         # A stateful adapter explicitly opts in to delivery of every message that
         # contains its Telegram username. This bypasses status/ack and cooldown filtering:
         # the addressed message belongs in the active conversation.
-        command = parse_command(event.text)
         if command is not None or self.router.disabled_project_for(event.chat_id, event.thread_id) is not None:
             known_dir = str(self._workdir_for(event.chat_id, event.thread_id, create=False))
             adapter = self._project_adapters.get(known_dir, self.adapter)
@@ -2396,6 +2397,7 @@ class AgentChannel:
         """Whether a message in an unbound topic is a question or chat, not development work."""
         body = re.sub(r"^\s*(?:\[[^\]\n]{1,40}\]\s*)?", "", text or "").strip()
         body = re.sub(r"^(?:@\w+[:,]?\s*)+", "", body).strip()
+        body = re.sub(r"^/[A-Za-z0-9_]+(?:@[A-Za-z0-9_]+)?\s*", "", body).strip()
         if not body:
             return False
         info = bool(re.match(

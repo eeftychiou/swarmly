@@ -165,6 +165,16 @@ class TestUnboundTopicGate(unittest.TestCase):
             sent = [s["text"] for s in channel._test_sender.sent]
             self.assertTrue(any(UNBOUND_LINE in text for text in sent), sent)
 
+    def test_an_unknown_slash_command_is_treated_as_plain_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            channel, recording = self.channel(root, replies=("Hello back.",))
+            run(channel.handle_event(admin("/foo hello @HermesBot", thread_id=42)))
+            self.assertEqual(len(recording.seen), 1, "unknown /foo was not treated as chat")
+            sent = [s["text"] for s in channel._test_sender.sent]
+            self.assertTrue(any("Hello back." in text for text in sent), sent)
+            self.assertFalse(any(UNBOUND_LINE in text for text in sent), sent)
+
     def test_an_unbound_topic_refuses_a_wait_line(self):
         from swarmly.telegram import owed as ow
         with tempfile.TemporaryDirectory() as tmp:
