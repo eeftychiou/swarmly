@@ -53,7 +53,9 @@ from swarmly.telegram.adapters.base import (
     load_state,
     project_line,
     rules_digest,
+    same_session_folder,
     save_state,
+    session_folder_key,
     turn_card,
     usage_tokens,
 )
@@ -118,6 +120,8 @@ class CodexAdapter(SubprocessAdapter):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._threads: Dict[str, str] = {}          # context_id -> Codex thread_id
+        # context_id -> the working folder its thread was started in (#883)
+        self._thread_cwds: Dict[str, str] = {}
         self._state_path: Optional[Path] = None
         self._turns: Dict[str, asyncio.Lock] = {}
         # Per turn: None (plain run), "" (new session, --json), or the thread to resume.
@@ -151,9 +155,21 @@ class CodexAdapter(SubprocessAdapter):
                 logger.warning("%s: ignoring Codex session %r for %s in %s: not a session id",
                                self.alias, thread, context_id, path)
                 continue
+            saved_cwd = entry.get("cwd") if isinstance(entry, dict) else None
+            if saved_cwd in (None, ""):
+                saved_cwd = None                 # saved before folders were kept: adopt it
+            elif not same_session_folder(saved_cwd, self.settings.cwd):
+                logger.warning("%s: dropping Codex session %s for %s: its folder %r is not %r",
+                               self.alias, thread, context_id, saved_cwd,
+                               session_folder_key(self.settings.cwd))
+                continue
             self._threads[str(context_id)] = thread
+            self._thread_cwds[str(context_id)] = session_folder_key(self.settings.cwd)
             if isinstance(entry, dict) and entry.get("rules"):
                 self._rules_held[str(context_id)] = str(entry["rules"])
+
+    def _session_cwd(self) -> str:
+        return session_folder_key(self.settings.cwd)
 
     def _remember(self, context_id: str, thread_id: Optional[str],
                   rules: Optional[str] = None) -> None:
@@ -163,14 +179,16 @@ class CodexAdapter(SubprocessAdapter):
             thread_id = None
         if thread_id:
             self._threads[context_id] = thread_id
+            self._thread_cwds[context_id] = self._session_cwd()
         else:
             self._threads.pop(context_id, None)
+            self._thread_cwds.pop(context_id, None)
         if rules:
             self._rules_held[context_id] = rules
         else:
             self._rules_held.pop(context_id, None)
-        state = {key: ({"thread": tid, "rules": self._rules_held[key]}
-                       if key in self._rules_held else tid)
+        state = {key: {"thread": tid, "rules": self._rules_held.get(key),
+                       "cwd": self._thread_cwds.get(key)}
                  for key, tid in self._threads.items()}
         save_state(self._state_path, state, f"{self.alias}: Codex sessions")
 
@@ -206,6 +224,15 @@ class CodexAdapter(SubprocessAdapter):
         lock = self._turns.setdefault(context_id, asyncio.Lock())
         async with lock:
             thread = self.thread_for(context_id)
+            folder_changed = bool(
+                thread and self._thread_cwds.get(context_id)
+                and self._thread_cwds[context_id] != self._session_cwd())
+            if folder_changed:
+                logger.warning("%s: Codex session %s for %s was started in %s, now %s; "
+                               "starting a new one", self.alias, thread, context_id,
+                               self._thread_cwds.get(context_id), self._session_cwd())
+                self._remember(context_id, None)
+                thread = None
             taking_over = not thread and (context_id in self._retired
                                           or self._handovers.pending(context_id))
             if taking_over:
@@ -214,6 +241,9 @@ class CodexAdapter(SubprocessAdapter):
                 message = dataclasses.replace(
                     message, text=self._handovers.lead(context_id)
                     + (message.fresh_text or message.text or ""))
+            elif folder_changed and message.fresh_text:
+                message = dataclasses.replace(
+                    message, text=NO_HANDOVER_LEAD + message.fresh_text)
             self._thread.set(thread or "")
             self._gone.set(False)
             try:

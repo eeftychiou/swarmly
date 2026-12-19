@@ -57,6 +57,22 @@ def is_secret_env(name: str) -> bool:
     """Whether a runtime is kept from inheriting the variable ``name`` (review P0-6)."""
     return name.upper() not in NOT_SECRET_ENV and bool(SECRET_ENV.search(name))
 
+
+def session_folder_key(cwd: Optional[str]) -> str:
+    """The folder a topic's session belongs to, normalized for comparing turns.
+
+    A CLI may tie a saved session to the folder it was recorded in (dsh refuses to resume
+    one elsewhere); adapters store this key beside the session id and start fresh when the
+    folder changes (#883).
+    """
+    return os.path.normcase(os.path.abspath(cwd or os.getcwd()))
+
+
+def same_session_folder(saved: Any, cwd: Optional[str]) -> bool:
+    """Whether a saved folder value names *cwd*; missing saved folders are legacy entries."""
+    return isinstance(saved, str) and bool(saved) \
+        and session_folder_key(saved) == session_folder_key(cwd)
+
 logger = logging.getLogger("swarmly.telegram.adapter")
 
 

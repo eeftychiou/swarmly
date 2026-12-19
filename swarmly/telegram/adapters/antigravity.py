@@ -58,7 +58,9 @@ from swarmly.telegram.adapters.base import (
     plain,
     project_line,
     rules_digest,
+    same_session_folder,
     save_state,
+    session_folder_key,
     temp_prompt_file,
     turn_card,
 )
@@ -858,6 +860,8 @@ class AntigravityAdapter(AntigravityContextMixin, SubprocessAdapter):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._topic_conversations: Dict[str, str] = {}
+        # context_id -> the working folder its conversation was started in (#883)
+        self._topic_cwds: Dict[str, str] = {}
         # context_id -> hash of the channel rules its conversation was given: a resumed turn
         # then carries the one-line envelope, not the rules again.
         self._topic_rules: Dict[str, str] = {}
@@ -874,10 +878,23 @@ class AntigravityAdapter(AntigravityContextMixin, SubprocessAdapter):
             if not isinstance(entry, dict):
                 continue
             conv, rules = entry.get("conversation"), entry.get("rules")
-            if isinstance(conv, str) and re.fullmatch(r"[\w-]{8,80}", conv):
-                self._topic_conversations[str(context_id)] = conv
-                if isinstance(rules, str):
-                    self._topic_rules[str(context_id)] = rules
+            if not (isinstance(conv, str) and re.fullmatch(r"[\w-]{8,80}", conv)):
+                continue
+            saved_cwd = entry.get("cwd")
+            if saved_cwd in (None, ""):
+                saved_cwd = None                 # saved before folders were kept: adopt it
+            elif not same_session_folder(saved_cwd, self.settings.cwd):
+                logger.warning("%s: dropping Antigravity conversation %s for %s: its folder "
+                               "%r is not %r", self.alias, conv, context_id, saved_cwd,
+                               session_folder_key(self.settings.cwd))
+                continue
+            self._topic_conversations[str(context_id)] = conv
+            self._topic_cwds[str(context_id)] = session_folder_key(self.settings.cwd)
+            if isinstance(rules, str):
+                self._topic_rules[str(context_id)] = rules
+
+    def _session_cwd(self) -> str:
+        return session_folder_key(self.settings.cwd)
 
     def _per_topic(self) -> bool:
         if (self.settings.conversation or "").strip():
@@ -909,13 +926,16 @@ class AntigravityAdapter(AntigravityContextMixin, SubprocessAdapter):
                                rules: Optional[str] = None) -> None:
         if conv:
             self._topic_conversations[context_id] = conv
+            self._topic_cwds[context_id] = self._session_cwd()
             if rules:
                 self._topic_rules[context_id] = rules
         else:
             self._topic_conversations.pop(context_id, None)
+            self._topic_cwds.pop(context_id, None)
             self._topic_rules.pop(context_id, None)
         save_state(self._state_path, {
-            key: {"conversation": value, "rules": self._topic_rules.get(key)}
+            key: {"conversation": value, "rules": self._topic_rules.get(key),
+                  "cwd": self._topic_cwds.get(key)}
             for key, value in self._topic_conversations.items()},
             f"{self.alias}: Antigravity sessions")
 
@@ -931,6 +951,17 @@ class AntigravityAdapter(AntigravityContextMixin, SubprocessAdapter):
         lock = self._topic_turns.setdefault(context_id, asyncio.Lock())
         async with lock:
             conv = self.conversation_for(context_id)
+            folder_changed = bool(
+                conv and self._topic_cwds.get(context_id)
+                and self._topic_cwds[context_id] != self._session_cwd())
+            if folder_changed:
+                logger.warning("%s: Antigravity conversation %s for %s was started in %s, "
+                               "now %s; starting a new one", self.alias, conv, context_id,
+                               self._topic_cwds.get(context_id), self._session_cwd())
+                self._remember_conversation(context_id, None)
+                conv = None
+                if message.fresh_text:          # a new conversation needs the task
+                    message = dataclasses.replace(message, text=message.fresh_text)
             if conv and conv not in await asyncio.to_thread(self._known_conversations):
                 # agy does not fail on an unknown id: it starts an empty conversation.
                 logger.warning("%s: conversation %s for %s is gone; starting a new one",

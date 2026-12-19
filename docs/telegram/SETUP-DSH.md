@@ -80,11 +80,14 @@ empty value in `adapter.extra_env`.
 
 Each forum topic keeps its own dsh session. The topic's first turn reads the `sessionId` from
 the `session` event, and later turns there add `--session-id <id>`. The ids live in
-`dsh-sessions-<alias>.json` beside the transport's other state. If dsh no longer has a
-session (`does not exist; omit --session-id`), the adapter starts a new one. dsh refuses to
-resume a session from another working folder, so keep `adapter.cwd` fixed. A custom
-`adapter.command` that is not `dsh --profile headless` stays one fresh run per message.
-dsh reads `AGENTS.md` and `CLAUDE.md` from the project root down to the working folder itself.
+`dsh-sessions-<alias>.json` beside the transport's other state, each with the working folder
+it was created in. If the topic's folder changes (for example a newly created worktree), the
+next turn starts a fresh session with the topic's recap instead of passing `--session-id`.
+If dsh still refuses a session because it was recorded in another folder, or because it no
+longer exists (`does not exist; omit --session-id`), the adapter forgets it and reruns the
+turn once, fresh; it never fails the same way twice. A custom `adapter.command` that is not
+`dsh --profile headless` stays one fresh run per message. dsh reads `AGENTS.md` and
+`CLAUDE.md` from the project root down to the working folder itself.
 
 ## 3. Check and run
 

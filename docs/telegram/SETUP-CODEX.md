@@ -125,7 +125,9 @@ that should inherit messages from Telegram.
 ### Route into the currently open Codex task
 
 The `codex` adapter keeps one Codex session per forum topic (a message in General starts a
-fresh one), so a topic's messages share context. If Telegram messages must instead go into
+fresh one), so a topic's messages share context. The session is kept with the folder it was
+started in; if that folder changes, the next turn starts a fresh session with the topic's
+recap. If Telegram messages must instead go into
 an already-open Codex task, use the Codex-only bridge:
 
 ```yaml
