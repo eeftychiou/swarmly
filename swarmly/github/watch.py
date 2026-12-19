@@ -1506,7 +1506,7 @@ class GitHubWatcher:
     def _pr_issue_refs(self, raw: Dict[str, Any]) -> List[int]:
         """Issue numbers referenced by a PR's body (Closes/Part of) or branch name (#894)."""
         body = str(raw.get("body") or "")
-        seen: Set[int] = set()
+        seen = set()
         refs: List[int] = []
         for pattern in (self._CLOSES, self._PART_OF_NUM):
             for hit in pattern.findall(body):
