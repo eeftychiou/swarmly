@@ -558,11 +558,18 @@ class StateLink:
         return said
 
     # -- links and work items (phase 5) -------------------------------------------------------
-    def _ops(self, thread_id: Optional[int] = None) -> Any:
+    def _ops(self, thread_id: Optional[int] = None, *,
+             check_duplicate: bool = False) -> Any:
         from swarmly.telegram.registry_ops import RegistryOps
-        return RegistryOps(self.store, home=int(self.channel.config.identity.home_channel_id
-                                                or 0),
-                           repo=self.registry._repo(thread_id), clock=self.clock)
+        dup = (lambda ref: self._open_work_topic(ref, exclude_thread_id=thread_id)) \
+            if check_duplicate else None
+        return RegistryOps(
+            self.store,
+            home=int(self.channel.config.identity.home_channel_id or 0),
+            repo=self.registry._repo(thread_id),
+            clock=self.clock,
+            duplicate_owner=dup,
+        )
 
     def note_reply(self, chat_id: int, thread_id: Optional[int], text: str,
                    named: Optional[list] = None) -> None:
@@ -662,7 +669,7 @@ class StateLink:
             refusals: List[Tuple[str, str]] = list(malformed)
             try:
                 async with self.topic_lock:
-                    ops = self._ops(thread_id)
+                    ops = self._ops(thread_id, check_duplicate=True)
                     await store.refresh()
                     topic = ops.topic(thread_id, name)
                     start = len(topic.history)
@@ -1025,6 +1032,92 @@ class StateLink:
             if result.applied:
                 logger.info("registry: topic %s link to %s#%s reopened (still open on GitHub)",
                             thread_id, repo, number)
+            return bool(result.applied)
+
+    @staticmethod
+    def _github_item_key(ref: str) -> Optional[Tuple[str, int]]:
+        import re
+        match = re.match(
+            r"https?://github\.com/([^/]+/[^/]+)/(?:issues|pull)/(\d+)",
+            str(ref or "").strip(), re.IGNORECASE)
+        return (match.group(1).lower(), int(match.group(2))) if match else None
+
+    def _open_work_topic(self, ref: str, *,
+                         exclude_thread_id: Optional[int] = None) -> Optional[int]:
+        """Topic id holding an open ``work`` link for *ref* in the same project, or None (#894)."""
+        store = self.store
+        if store is None:
+            return None
+        target_key = self._github_item_key(ref)
+        target_norm = str(ref or "").strip()
+        gone = self._gone | self._closed
+        router = getattr(self.channel, "router", None)
+        home = int(self.channel.config.identity.home_channel_id or 0)
+        my_project = (router.project_for(home, int(exclude_thread_id), include_disabled=True)
+                      if router is not None and exclude_thread_id is not None else None)
+        for tid, data in self._topic_records():
+            if exclude_thread_id is not None and int(tid) == int(exclude_thread_id):
+                continue
+            if data.get("status") == "closed" or int(tid) in gone:
+                continue
+            if my_project is not None and router is not None:
+                other_proj = router.project_for(home, int(tid), include_disabled=True)
+                if other_proj is not None and other_proj.key != my_project.key:
+                    continue
+            for link in data.get("links") or []:
+                if not isinstance(link, dict):
+                    continue
+                if link.get("role") != "work" or (link.get("status") or "open") != "open":
+                    continue
+                link_ref = str(link.get("ref") or "").strip()
+                if target_key is not None:
+                    if self._github_item_key(link_ref) == target_key:
+                        return int(tid)
+                elif link_ref == target_norm:
+                    return int(tid)
+        return None
+
+    async def link_pr(self, thread_id: int, repo: str, number: int, *,
+                      title: str = "", url: str = "", by: str = "github") -> bool:
+        """Link a newly opened PR as open ``work`` in *thread_id* without a token turn (#894)."""
+        store = self.store
+        if store is None or not getattr(store, "ready", False) or thread_id is None \
+                or not store.holds_lease():
+            return False
+        repo_s = str(repo or "").strip()
+        if not repo_s or number is None:
+            return False
+        ref = str(url or "").strip() or f"https://github.com/{repo_s}/pull/{int(number)}"
+        target_key = self._github_item_key(ref) or (repo_s.lower(), int(number))
+        from swarmly.state.records import Link, RecordError, Topic, now_iso
+        async with self.topic_lock:
+            await store.refresh()
+            current = store.read(K.topic(int(thread_id)))
+            if not current or current.get("status") == "closed":
+                return False
+            try:
+                topic = Topic.from_dict(current)
+            except RecordError as exc:
+                logger.warning("registry: cannot link PR in topic %s: %s", thread_id, exc)
+                return False
+            for existing in topic.links:
+                if self._github_item_key(existing.ref) == target_key:
+                    return False
+            if self._open_work_topic(ref, exclude_thread_id=int(thread_id)) is not None:
+                return False
+            stamp = now_iso(self.clock)
+            label = str(title or "").strip() or f"#{int(number)}"
+            link = Link(
+                id=topic.next_link_id(), provider="github", kind="pr", ref=ref,
+                role="work", title=label, status="open", phase="review", phase_at=stamp,
+                added_by=by, added_at=stamp, updated_by=by, updated_at=stamp,
+            )
+            link.validate()
+            topic.links.append(link)
+            result = await store.write(K.topic(int(thread_id)),
+                                       Topic.from_dict(topic.to_dict()).to_dict())
+            if result.applied:
+                logger.info("registry: linked PR %s#%s into topic %s", repo_s, number, thread_id)
             return bool(result.applied)
 
     def note_pin(self, chat_id: int, thread_id: Optional[int], refs: list,
