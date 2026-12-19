@@ -151,6 +151,20 @@ class TestUnboundTopicGate(unittest.TestCase):
             sent = [s["text"] for s in channel._test_sender.sent]
             self.assertTrue(any(UNBOUND_LINE in text for text in sent), sent)
 
+    def test_greeting_or_question_openers_cannot_hide_a_development_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            channel, recording = self.channel(root)
+            for n, text in enumerate(("@HermesBot can you implement #12",
+                                      "@HermesBot hi, fix #12",
+                                      "@HermesBot what is this, fix #12"), start=1):
+                run(channel.handle_event(admin(text, thread_id=42, message_id=n)))
+            self.assertEqual(recording.seen, [],
+                             "a greeting/question opener bypassed the unbound refusal")
+            self.assertFalse((root / "_scratch").exists())
+            sent = [s["text"] for s in channel._test_sender.sent]
+            self.assertTrue(any(UNBOUND_LINE in text for text in sent), sent)
+
     def test_an_unbound_topic_refuses_a_wait_line(self):
         from swarmly.telegram import owed as ow
         with tempfile.TemporaryDirectory() as tmp:
@@ -247,6 +261,45 @@ class TestBindPreparesTopic(unittest.TestCase):
             worktree = Path(ws) / "presshub" / ".swarmly-worktrees" / "topic-41"
             self.assertTrue((worktree / ".git").exists())
             self.assertIn(str(worktree.resolve()), workdirs)
+
+    def test_prepare_topic_folder_passes_the_derived_checkout_to_the_router(self):
+        from swarmly.telegram.config import ProjectSettings
+        from swarmly.telegram.projects import ProjectRouter
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as ws:
+            channel = make_channel(make_config(adapter={"type": "echo", "cwd": ws}))
+            project = ProjectSettings(
+                key="app", repo="org/app", cwd="", topics=[(None, 42)],
+                worktrees=True, members={"Hermes": {"roles": ["coordinator"]}})
+            channel.router = ProjectRouter([project], home_chat_id=GROUP)
+            calls = []
+            channel._sandbox_git = lambda: _fake_git(calls)
+            seen = []
+
+            def fake_workdir_for(proj, thread_id, create=True):
+                seen.append(proj.cwd)
+                target = Path(ws) / "app" / ".swarmly-worktrees" / f"topic-{thread_id}"
+                target.mkdir(parents=True, exist_ok=True)
+                return target
+
+            channel.router.workdir_for = fake_workdir_for
+            run(channel._prepare_topic_folder(GROUP, 42))
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(Path(seen[0]).resolve(), (Path(ws) / "app").resolve())
+
+    def test_restarted_peer_creates_the_worktree_before_admitting_a_turn(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as ws:
+            channel = make_channel(make_config(
+                adapter={"type": "echo", "cwd": ws},
+                projects={"app": {"repo": "org/app", "cwd": ws, "topics": [42],
+                                  "worktrees": True,
+                                  "members": {"Hermes": {"roles": ["coordinator"]}}}}))
+            calls = []
+            channel._sandbox_git = lambda: _fake_git(calls)
+            run(channel.resolve_topic_folder(GROUP, 42))
+            worktree = Path(ws) / ".swarmly-worktrees" / "topic-42"
+            self.assertTrue((worktree / ".git").exists(),
+                            "resolve_topic_folder at N=1 made no worktree before the turn")
+            self.assertEqual(channel._workdir_for(GROUP, 42).resolve(), worktree.resolve())
 
     def test_topic_link_is_an_alias_of_project_bind(self):
         with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as ws:

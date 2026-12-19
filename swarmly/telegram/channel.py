@@ -2398,12 +2398,18 @@ class AgentChannel:
         body = re.sub(r"^(?:@\w+[:,]?\s*)+", "", body).strip()
         if not body:
             return False
-        if re.match(r"(?i)^(?:what|how|why|where|who|when|which|whose|is|are|am|was|were|"
-                    r"do|does|did|has|have|had)\b", body):
-            return True                  # an information question is answered here
+        info = bool(re.match(
+            r"(?i)^(?:what|how|why|where|who|when|which|whose|is|are|am|was|were|"
+            r"do|does|did|has|have|had)\b", body))
+        work = bool(_UNBOUND_WORK.search(body))
         if body.endswith("?"):
-            return not bool(_UNBOUND_WORK.search(body))
-        return bool(_UNBOUND_CHAT.match(body))
+            # "How does this work?" is a question; "can you fix #12?" is a work request.
+            if info and not issue_refs(body):
+                return True
+            return not work
+        if info:
+            return not work and not issue_refs(body)
+        return bool(_UNBOUND_CHAT.match(body)) and not work
 
     def _unbound_turn_refusal(self, event: ChannelEvent) -> str:
         """Why a turn in a topic with no project is refused, or "" when it may run (#884)."""
@@ -19186,13 +19192,14 @@ class AgentChannel:
         base = self._project_checkout_path(project)
         if base is None:
             return None
+        resolved = self._project_for_checkout(project, base)
         ensured = await asyncio.to_thread(
-            ensure_project_checkout, self._project_for_checkout(project, base),
-            create=True, git=self._sandbox_git(), env=self._clone_env())
+            ensure_project_checkout, resolved, create=True,
+            git=self._sandbox_git(), env=self._clone_env())
         if ensured is None or not Path(ensured).exists():
             return None                                    # the first turn retries the clone
         try:
-            folder = await asyncio.to_thread(self.router.workdir_for, project,
+            folder = await asyncio.to_thread(self.router.workdir_for, resolved,
                                              int(thread_id), create=True)
         except Exception as exc:                           # noqa: BLE001
             logger.warning("projects: could not prepare topic %s in '%s': %s",
