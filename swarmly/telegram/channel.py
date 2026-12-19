@@ -559,7 +559,9 @@ _DEV_WORK_ROLES = frozenset({"architect", "developer", "reviewer", "qa-tester",
 _UNBOUND_WORK = re.compile(
     r"(?i)(?<![a-z])(?:work|fix|implement|write|change|edit|debug|push|merge|rebase|"
     r"land|refactor|commit|deploy|install|code|patch|branch|release|build|take|handle|"
-    r"assign|review|test|qa|verify|audit|check)(?![a-z])")
+    r"assign)(?![a-z])")
+_UNBOUND_CHAT_WORK = re.compile(
+    r"(?i)(?<![a-z])(?:review|test|qa|verify|audit|check)(?![a-z])")
 _UNBOUND_CHAT = re.compile(
     r"(?i)^(?:what|how|why|where|who|when|which|whose|is|are|am|was|were|do|does|did|can|"
     r"could|would|should|will|may|might|has|have|had|hello|hi|hey|thanks|thank you|ok|okay|"
@@ -2400,7 +2402,7 @@ class AgentChannel:
         body = re.sub(r"^(?:@\w+[:,]?\s*)+", "", body).strip()
         if not body:
             return False
-        if _UNBOUND_WORK.search(body) and issue_refs(body):
+        if (_UNBOUND_WORK.search(body) or _UNBOUND_CHAT_WORK.search(body)) and issue_refs(body):
             return False                 # a greeting/question naming work + #N is a dev request
         if re.match(r"(?i)^(?:what|how|why|where|who|when|which|whose|is|are|am|was|were|"
                     r"do|does|did|has|have|had)\b", body):
@@ -2426,7 +2428,12 @@ class AgentChannel:
             return "unbound topic: a hand-off needs a project"
         if self._unbound_chat(text):
             return ""
-        if self._own_role_names() & _DEV_WORK_ROLES or _UNBOUND_WORK.search(text):
+        body = re.sub(r"^\s*(?:\[[^\]\n]{1,40}\]\s*)?", "", text).strip()
+        body = re.sub(r"^(?:@\w+[:,]?\s*)+", "", body).strip()
+        if (self._own_role_names() & _DEV_WORK_ROLES
+                or _UNBOUND_WORK.search(text)
+                or ((_UNBOUND_CHAT.match(body) or body.endswith("?"))
+                    and _UNBOUND_CHAT_WORK.search(body) and issue_refs(body))):
             return "unbound topic: development work needs a project"
         return ""
 
