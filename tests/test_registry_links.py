@@ -611,17 +611,19 @@ class RoutingAndGitHubTests(unittest.TestCase):
         self.assertEqual(link.topic_for_refs(["#12"], role="work"), (-100, 55))
         self.assertIsNone(link.topic_for_refs(["#12"], role="tracking"),
                           "a work link is not a tracking link")
-        # #886: a closed link still routes when no open link exists for the item.
-        self.assertEqual(link.topic_for_refs(["#7"]), (-100, 77))
-        # ...and an open link outranks a closed one for the same item.
+        # #886: synchronous topic_for_refs stays open-only; the watcher asks
+        # closed_topic_for_refs only after checking GitHub says the item is open.
+        self.assertIsNone(link.topic_for_refs(["#7"]), "closed links are not open links")
+        self.assertEqual(link.closed_topic_for_refs(["#7"]), (-100, 77))
         asyncio.run(link.registry_command(SimpleNamespace(
             text="/link #12 as work", author_id=1, author_is_bot=False, chat_id=-100,
             thread_id=33)))
         asyncio.run(link.registry_command(SimpleNamespace(
             text="/phase #12 done", author_id=1, author_is_bot=False, chat_id=-100,
             thread_id=33)))
-        self.assertEqual(link.topic_for_refs(["#12"]), (-100, 55),
+        self.assertEqual(link.open_topic_for_refs(["#12"]), (-100, 55),
                          "the open link outranks the closed one")
+        self.assertEqual(link.closed_topic_for_refs(["#12"]), (-100, 33))
         # A tracking link lives in topic 99: the tracking role finds it and only it.
         flow = LinkFlowTests()
         link = flow.link()
@@ -634,6 +636,20 @@ class RoutingAndGitHubTests(unittest.TestCase):
         self.assertEqual(link.topic_for_refs(["#34"], role="tracking"), (-100, 99))
         self.assertEqual(link.topic_for_refs(["#34"], role="reference"), (-100, 88))
         self.assertIsNone(link.topic_for_refs(["#34"], role="work"))
+
+    def test_closed_link_lookup_matches_work_links_only(self):
+        """#886 review: only a work link can be closed and reopened; a stray status on a
+        tracking/reference link is never a closed-link route."""
+        link = self.link_with_topics()
+        data = link.store.read("topic/55")
+        data["links"].append({
+            "id": "L9", "provider": "github", "kind": "issue",
+            "ref": "https://github.com/o/r/issues/77", "role": "tracking",
+            "added_by": "Claudebot", "added_at": "2026-12-18T10:00:00Z",
+            "status": "closed",
+        })
+        asyncio.run(link.store.write("topic/55", data))
+        self.assertIsNone(link.closed_topic_for_refs(["#77"], repo="o/r"))
 
     def test_two_repos_never_guess_a_bare_number_518(self):
         """#518: with two projects, a bare #N in an unbound topic went to the first project's

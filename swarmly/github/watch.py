@@ -1075,6 +1075,10 @@ class GitHubWatcher:
                 found = None
             if isinstance(found, tuple) and len(found) == 2:
                 return int(found[0]), found[1]
+            if inspect.ismethod(lookup):
+                # A real registry answered: no open link means none. Never fall through to
+                # channel.topic_for_text, which must not route a closed link unchecked (#886).
+                return None
         # A channel double without a registry state link can still answer the old lookup;
         # the real AgentChannel always passes *repo* into both paths (#875).
         finder = getattr(self.channel, "topic_for_text", None)

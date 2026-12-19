@@ -1311,6 +1311,24 @@ class TestEventRoutingAndComments(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reopened["status"], "open", reopened)
         self.assertNotEqual(reopened["phase"], "done")
 
+    async def test_a_closed_link_is_not_routed_by_the_topic_for_text_fallback(self):
+        """#886 review: a real registry lookup answering None must not fall through to
+        channel.topic_for_text (which could still answer a closed link)."""
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            topic = self.topic(tid=55, number=34)
+            topic["links"][0].update(status="closed", phase="done")
+            link = self.state_link({55: topic})
+            ch.state_link = link
+            ch.topic_for_text.return_value = (self.HOME, 999)   # would win if fallback used
+            client = self.client([self.comment(number=34)])
+            client.ref_kind_state.return_value = ("open", True)
+            outcome = await self.watcher(tmp, client, ch, topics=(12, 55),
+                                         home=88).poll_once()
+        self.assertEqual(outcome.delivered_topics, [(self.HOME, 55)],
+                         "the closed link's topic, verified on GitHub, not topic_for_text")
+        self.assertEqual(link.store.read("topic/55")["links"][0]["status"], "open")
+
     async def test_a_closed_link_for_an_item_closed_on_github_does_not_route_there(self):
         """#886: a closed link routes only while GitHub still says the item is open."""
         with TemporaryDirectory() as tmp:
@@ -1319,11 +1337,13 @@ class TestEventRoutingAndComments(unittest.IsolatedAsyncioTestCase):
             topic["links"][0].update(status="closed", phase="done")
             link = self.state_link({55: topic})
             ch.state_link = link
+            ch.topic_for_text.return_value = (self.HOME, 999)
             client = self.client([self.comment(number=34)])
             client.ref_kind_state.return_value = ("closed", True)
             outcome = await self.watcher(tmp, client, ch, topics=(12, 55),
                                          home=88).poll_once()
-        self.assertEqual(outcome.delivered_topics, [(self.HOME, 88)])
+        self.assertEqual(outcome.delivered_topics, [(self.HOME, 88)],
+                         "project home, not topic_for_text or the closed link's topic")
         self.assertEqual(link.store.read("topic/55")["links"][0]["status"], "closed")
 
     async def test_an_unlinked_comment_without_a_home_topic_goes_to_the_only_topic(self):

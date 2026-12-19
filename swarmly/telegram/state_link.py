@@ -875,6 +875,8 @@ class StateLink:
                     continue
                 if (link.get("status") == "closed") != want_closed:
                     continue
+                if want_closed and link.get("role") != "work":
+                    continue                         # only a work link can be reopened (#886)
                 matched.add(found.group(1).lower())
                 score = rank.get(link.get("role"), 3)
                 recent = (str(link.get("added_at") or ""), int(topic_id))
@@ -897,12 +899,10 @@ class StateLink:
         not its title (a titled link keeps routing, and #40 in another repo is not this repo's
         #40). A topic deleted here, or found closed, is never the answer.
 
-        #886: an open link outranks a closed one; when no open link exists, a closed link
-        still routes (the watcher verifies the item is still open on GitHub and reopens it)."""
-        found = self.open_topic_for_refs(refs, repo, role)
-        if found is not None:
-            return found
-        return self.closed_topic_for_refs(refs, repo, role)
+        #886: synchronous callers (chat refs, private hand-offs) cannot check GitHub, so
+        this stays open-only. The watcher asks :meth:`closed_topic_for_refs` after verifying
+        the item is still open on GitHub, and reopens the link."""
+        return self.open_topic_for_refs(refs, repo, role)
 
     def open_topic_for_refs(self, refs: list, repo: Optional[str] = None,
                             role: Optional[str] = None) -> Optional[tuple]:
@@ -911,7 +911,7 @@ class StateLink:
 
     def closed_topic_for_refs(self, refs: list, repo: Optional[str] = None,
                               role: Optional[str] = None) -> Optional[tuple]:
-        """The open topic whose *closed* explicit link names one of ``refs`` (#886), or None.
+        """The open topic whose *closed work* link names one of ``refs`` (#886), or None.
         Callers check the item is still open on GitHub before routing there."""
         return self._refs_topic(refs, repo, role, want_closed=True)
 
