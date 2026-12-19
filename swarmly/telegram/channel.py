@@ -2094,7 +2094,7 @@ class AgentChannel:
         # development request is refused before the topic adapter (and its scratch folder) is
         # ever made.
         command = parse_command(event.text)
-        if command is None:
+        if command is None or not self._is_known_command(command[0]):
             refusal = self._unbound_turn_refusal(event)
             if refusal:
                 event.unbound = True
@@ -2382,6 +2382,25 @@ class AgentChannel:
             names.add(Path(raw).stem.lower())
         return names
 
+    def _is_known_command(self, command: str) -> bool:
+        """Whether *command* is a real Swarmly slash command, not an unknown `/word` (#895)."""
+        cmd = str(command or "").strip().lower()
+        if not cmd:
+            return False
+        known = {
+            *DIAG_COMMANDS, "help", "model", "reasoning", "effort", "parallel",
+            *OWED_SETTING_KEYS, "scratch_days", "stall_seconds", "monitor_turns",
+            "monitor_turns_per_hour", "round", "wakes", "owed", "usage", "memory",
+            "drift", "storetest", "state", "topics", "cleanup", "rotate", "price",
+            "account", "hold", "release", "unquarantine", "pause", "resume", "stop",
+            "topic", "project", "approve", "monitor", "cli", "admit", "remove",
+            "sync", "swarm",
+        }
+        if cmd in known:
+            return True
+        registry = getattr(getattr(self, "state_link", None), "REGISTRY_COMMANDS", ())
+        return cmd in registry
+
     @staticmethod
     def _unbound_chat(text: str) -> bool:
         """Whether a message in an unbound topic is a question or chat, not development work."""
@@ -2389,6 +2408,8 @@ class AgentChannel:
         body = re.sub(r"^(?:@\w+[:,]?\s*)+", "", body).strip()
         if not body:
             return False
+        if _UNBOUND_WORK.search(body) and issue_refs(body):
+            return False                 # a greeting/question naming work + #N is a dev request
         if re.match(r"(?i)^(?:what|how|why|where|who|when|which|whose|is|are|am|was|were|"
                     r"do|does|did|has|have|had)\b", body):
             return True                  # an information question is answered here
@@ -19177,13 +19198,14 @@ class AgentChannel:
         base = self._project_checkout_path(project)
         if base is None:
             return None
+        resolved_project = self._project_for_checkout(project, base)
         ensured = await asyncio.to_thread(
-            ensure_project_checkout, self._project_for_checkout(project, base),
+            ensure_project_checkout, resolved_project,
             create=True, git=self._sandbox_git(), env=self._clone_env())
         if ensured is None or not Path(ensured).exists():
             return None                                    # the first turn retries the clone
         try:
-            folder = await asyncio.to_thread(self.router.workdir_for, project,
+            folder = await asyncio.to_thread(self.router.workdir_for, resolved_project,
                                              int(thread_id), create=True)
         except Exception as exc:                           # noqa: BLE001
             logger.warning("projects: could not prepare topic %s in '%s': %s",

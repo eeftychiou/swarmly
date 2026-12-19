@@ -118,6 +118,29 @@ class TestUnboundTopicGate(unittest.TestCase):
             self.assertTrue(any("It opens a topic." in text for text in sent), sent)
             self.assertFalse(any(UNBOUND_LINE in text for text in sent), sent)
 
+    def test_an_unbound_topic_refuses_an_unknown_slash_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            channel, recording = self.channel(root, role="coordinator")
+            run(channel.handle_event(admin(
+                "/foo@HermesBot implement #12", thread_id=42, message_id=1)))
+            self.assertEqual(recording.seen, [], "unknown /foo slipped past unbound gate")
+            sent = [s["text"] for s in channel._test_sender.sent]
+            self.assertTrue(any(UNBOUND_LINE in text for text in sent), sent)
+
+    def test_an_unbound_topic_refuses_chat_phrased_work_requests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            channel, recording = self.channel(root, role="coordinator")
+            run(channel.handle_event(admin(
+                "@HermesBot can you implement #12", thread_id=42, message_id=1)))
+            run(channel.handle_event(admin(
+                "@HermesBot hi, fix #12", thread_id=42, message_id=2)))
+            self.assertEqual(recording.seen, [],
+                             "chat-phrased work request slipped past unbound gate")
+            sent = [s["text"] for s in channel._test_sender.sent]
+            self.assertEqual(sum(1 for text in sent if UNBOUND_LINE in text), 2, sent)
+
     def test_a_coordinator_assign_line_is_refused_and_removed_from_the_reply(self):
         with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as ws:
             channel = _make_store_channel(
@@ -262,6 +285,20 @@ class TestBindPreparesTopic(unittest.TestCase):
             sent = [s["text"] for s in channel._test_sender.sent]
             self.assertTrue(any("Bound topic 42 to project 'app'" in text for text in sent),
                             sent)
+
+    def test_prepare_topic_folder_uses_derived_checkout_when_cwd_unset(self):
+        from swarmly.telegram.config import ProjectSettings
+        with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as ws:
+            channel, _calls = self._channel(Path(d1), ws)
+            raw_project = ProjectSettings(
+                key="app", repo="eeftychiou/app", cwd="", topics=[(None, 42)], worktrees=True)
+            channel.router._git = channel._sandbox_git()
+            channel.router.project_for = lambda *_a, **_kw: raw_project
+            folder = run(channel._prepare_topic_folder(GROUP, 42))
+            expected = Path(ws) / "app" / ".swarmly-worktrees" / "topic-42"
+            self.assertIsNotNone(folder)
+            self.assertEqual(Path(folder).resolve(), expected.resolve())
+            self.assertTrue((expected / ".git").exists())
 
 
 class TestLinkedRepoFallback(unittest.TestCase):
