@@ -26,7 +26,7 @@ PR #811 (merged) patches the binding and plan-copy bugs. PR #812 (merged) stops 
 
 1. **No automatic topic opening.** Only the admin opens topics.
 2. **A project is created by one command:** `/project new <name> [github url]`. It makes `<cwd>/<name>` and clones the repo there.
-3. **A topic is an orphan or belongs to exactly one project.** An orphan topic is for chat and small fixes, works in its own scratch folder, and every agent in the swarm can work in the topic. A project topic inherits the project’s folder, repo, agents and roles, and works in its own git worktree with the dev environment set up.
+3. **A topic is an orphan or belongs to exactly one project.** An orphan topic is for questions and chat only: it takes no development work. `ASSIGN:`, `WAIT` and development turns are refused with “This topic isn’t part of a project: `/project bind <name>` here first.” (a refused turn creates no `_scratch` folder); a question runs in its own scratch folder. A project topic inherits the project’s folder, repo, agents and roles, and works in its own git worktree with the dev environment set up; `/project bind` (alias `/topic link`) creates that worktree and starts its dev environment before the next turn.
 4. **A new project has no agents.** The admin adds agents and gives each its roles.
 5. **Projects live in the store, not in `config.yaml`.** A bot’s config holds only its own `cwd`; project folders are `<cwd>/<name>`.
 6. **Fix the setting, not the code.** No code fallbacks around a wrong setting (parent folders, per-bot suffixes, work-tree guards). `check` warns or refuses instead.
@@ -62,7 +62,7 @@ PR #811 (merged) patches the binding and plan-copy bugs. PR #812 (merged) stops 
 | --- | --- | --- |
 | General | Commands, transport notices, setup chat | None for work. A work request gets a transport reply with buttons. The one exception is a read-only status turn for the swarm coordinator. |
 | Swarm pulse | Heartbeats and the state store | None (unchanged) |
-| Orphan topic | Chat, a quick question, a small one-off fix | Any agent |
+| Orphan topic | Chat, a quick question (no development work; `ASSIGN:`/`WAIT`/dev turns refused) | Any agent for questions |
 | Project topic | Work on one project | Only the topic’s agents |
 
 A topic’s kind is derived from the project records. A topic listed in a project’s `topics` is that project’s topic; every other forum topic is an orphan. There is no separate topic-kind field to keep in step.
@@ -106,13 +106,13 @@ C:\Users\<user>\swarm\claude\        this bot's cwd
 
 - The admin opens a topic in Telegram’s UI. It starts as an orphan.
 - `/topic new <title> [project]`, admin only, from anywhere. With a project, the topic is created and bound, and its first message names the project, folder and agents.
-- `/project bind <name>` inside an orphan topic makes it a project topic; `/project unbind <name>` makes it an orphan again. Rebinding never copies files; the old folder waits for cleanup.
+- `/project bind <name>` (or its alias `/topic link <name>`) inside an orphan topic makes it a project topic, creating its worktree and starting its dev environment before the next turn; `/project unbind <name>` makes it an orphan again. Rebinding never copies files; the old folder waits for cleanup.
 
 **Orphan topic.**
 
-- Folder: `<cwd>/_scratch/topic-<id>`, created empty on the first turn, one per bot. No dev environment is set up.
-- Agents: every agent in the swarm can work in the topic, with its own default role, model and effort. The swarm lease holder coordinates.
-- GitHub: no repo bound. A turn may clone any repo into its scratch folder, push a branch and open a PR. Anything bigger is a reason to bind the topic to a project.
+- Folder: `<cwd>/_scratch/topic-<id>`, created empty on the first question/chat turn, one per bot. No dev environment is set up.
+- Agents: every agent in the swarm may answer a question there with its own default role, model and effort; development turns, `ASSIGN:` and `WAIT` are refused with the bind-first line and create no scratch folder. The swarm lease holder coordinates.
+- GitHub: no repo bound. A development turn needs `/project bind <name>` first; a topic with explicit registry links in one repo resolves bare `#N` in that repo.
 - No project brief.
 
 **Project topic.**

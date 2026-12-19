@@ -185,8 +185,14 @@ class ChannelEnforcementTests(unittest.TestCase):
     def channel(self, reply="ok"):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        config = make_config(peers={"Codex": "CodexBot", "Antigravity": "AntigravityBot",
-                                    "Reasonix": "ReasonixBot"})
+        config = make_config(
+            peers={"Codex": "CodexBot", "Antigravity": "AntigravityBot",
+                   "Reasonix": "ReasonixBot"},
+            projects={"app": {"repo": "org/app", "topics": [9400],
+                              "members": {"Hermes": {"roles": ["coordinator"]},
+                                          "Codex": {"roles": ["developer"]},
+                                          "Antigravity": {"roles": ["qa-tester"]},
+                                          "Reasonix": {"roles": ["reviewer"]}}}})
         adapter = Recording(reply)
         channel = make_channel(config, adapter=adapter)
         channel.bot = object()

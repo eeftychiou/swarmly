@@ -1157,11 +1157,16 @@ carries `parallel=<n>`, marked `(override)` when it is a runtime pick, and the c
   `custom` adapter is allowed too: only set N above 1 if each run is independent.
 - **Each CLI instance gets its own working copy of the code (#486).** Two turns never run in
   the same folder at once. Every forum topic has a folder of its own, at every
-  `max_parallel_turns`: an orphan topic runs in `<adapter.cwd>/_scratch/topic-<thread_id>`,
-  created empty on its first turn (one per bot, inside the sandbox mount; no dev environment
-  is set up, and an orphan turn never runs in `adapter.cwd` itself). A project topic runs in
-  the project's per-topic worktree above 1 (`<project cwd>/.swarmly-worktrees/topic-<thread_id>`,
-  whatever `projects.<p>.worktrees` says), or in its base `cwd` / worktree at N=1 as configured.
+  `max_parallel_turns`: an orphan topic is for questions and chat only (a development turn,
+  work request, `ASSIGN:` or `WAIT` is refused with the `/project bind <name>` line, and no
+  `_scratch` folder is made for it); a question/chat turn runs in
+  `<adapter.cwd>/_scratch/topic-<thread_id>`, created empty on first use (one per bot, inside
+  the sandbox mount; no dev environment is set up, and an orphan turn never runs in
+  `adapter.cwd` itself). A project topic runs in the project's per-topic worktree above 1
+  (`<project cwd>/.swarmly-worktrees/topic-<thread_id>`, whatever `projects.<p>.worktrees`
+  says), or in its base `cwd` / worktree at N=1 as configured; `/project bind` and
+  `/topic new <title> <project>` create that worktree and start its dev environment before
+  the next turn, so the first turn never lands in the shared checkout root.
   Each folder gets its own adapter, so two topics never share one CLI session. A topic id in
   another chat is another discussion, so it gets `topic-<chat_id>-<thread_id>` (and its
   sessions and child registry are keyed the same way:

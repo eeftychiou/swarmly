@@ -217,7 +217,8 @@ class TestCloneFailureFallback(unittest.TestCase):
                     author_id=ADMIN_ID, username="admin", is_bot=False,
                     thread_id=50, message_id=3,
                 ))
-                self.assertEqual(len(calls), 2)
+                # bind also tried to prepare the folder; the first turn's clone succeeded.
+                self.assertEqual(len(calls), 3)
                 self.assertTrue((folder / ".git").is_dir())
                 self.assertIn("received: @HermesBot hello",
                               channel._test_sender.sent[-1]["text"])

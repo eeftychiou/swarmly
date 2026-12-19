@@ -32,7 +32,9 @@ class TransportTurnTests(unittest.TestCase):
 
     def channel(self, reply):
         adapter = Recording(reply)
-        channel = make_channel(make_config(), adapter=adapter)
+        channel = make_channel(make_config(projects={
+            "app": {"repo": "org/app", "topics": [9400],
+                    "members": {"Hermes": {"roles": ["coordinator"]}}}}), adapter=adapter)
         channel.bot = object()
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)

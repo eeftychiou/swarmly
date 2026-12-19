@@ -106,12 +106,18 @@ repository name and a token.
 topics at once never has two turns in one folder.
 
 - **Orphan topics (no project bound)**:
-  Every orphan topic runs in its own scratch folder `<adapter.cwd>/_scratch/topic-<thread_id>`
-  (and `topic-<chat_id>-<thread_id>` for the same topic id in another chat), created empty on
-  its first turn, one per bot and inside the sandbox mount; no dev environment is set up
-  there. Orphan turns never run in `adapter.cwd` itself. `/project bind` moves later turns to
-  the project and `/project unbind` moves them back to the scratch folder; files are never
-  copied, and the old folder is left for cleanup. `_scratch` is a reserved project name.
+  An orphan topic is for questions and chat only: it takes no development work. A
+  developer-role turn, a work request, an `ASSIGN:` line and a `WAIT` line are refused with
+  "This topic isn't part of a project: `/project bind <name>` here first." and no
+  `_scratch` folder is made for a refused turn. A question or chat turn runs in the
+  topic's scratch folder `<adapter.cwd>/_scratch/topic-<thread_id>` (and
+  `topic-<chat_id>-<thread_id>` for the same topic id in another chat), created empty on
+  first use, one per bot and inside the sandbox mount; no dev environment is set up there.
+  `/project bind <key>` (or `/topic link <key>`) creates the project checkout, the topic
+  worktree and starts its dev environment before the next turn, so that turn runs in the
+  worktree, never the shared checkout root; `/project unbind` moves later turns back to the
+  scratch folder. Files are never copied, and the old folder is left for cleanup. `_scratch`
+  is a reserved project name.
 - **Folder cleanup (#813 slice 8)**:
   An orphan scratch folder is removed when its topic is deleted or after
   `limits.scratch_days` (default 14, `/scratch_days@bot` live; 0 disables age-based cleanup)
@@ -135,7 +141,7 @@ topics at once never has two turns in one folder.
   `adapter.cwd` and no two shared-folder turns ever run at the same time. See **Running topics
   in parallel** in [`docs/telegram-channel.md`](telegram-channel.md).
 - **How a copy is made**:
-  For a project topic, Swarmly automatically provisions an isolated git worktree under `<cwd>/.swarmly-worktrees/topic-<thread_id>`, detached from `origin/HEAD`.
+  For a project topic, Swarmly automatically provisions an isolated git worktree under `<cwd>/.swarmly-worktrees/topic-<thread_id>`, detached from `origin/HEAD`, at `/project bind` / `/topic new` and before the first turn is admitted.
   The `.swarmly-worktrees/` directory is automatically ignored in `.git/info/exclude` (so the repository's tracked `.gitignore` is never modified).
   If worktree creation fails (for instance in an uninitialized git repo), Swarmly logs a warning and falls back to the project's `cwd` without dropping or failing the turn; a turn there then runs **alone** under the shared lock, never beside another turn. Orphan topics never fall back to `adapter.cwd`; they always use their scratch folder.
 

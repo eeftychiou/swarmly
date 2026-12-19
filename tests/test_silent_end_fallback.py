@@ -12,7 +12,14 @@ import unittest
 from swarmly.telegram.adapters import EchoAdapter
 from swarmly.telegram.adapters.base import AdapterReply
 from tests.aio import run
-from tests.test_telegram_channel import ADMIN_ID, event, make_channel
+from tests.test_telegram_channel import ADMIN_ID, event, make_channel, make_config
+
+BOUND = {"app": {"repo": "org/app", "topics": list(range(9400, 9414)),
+                 "members": {"Hermes": {"roles": ["coordinator"]}}}}
+
+
+def bound_channel(adapter=None):
+    return make_channel(make_config(projects=BOUND), adapter=adapter)
 
 
 class Silent(EchoAdapter):
@@ -28,7 +35,7 @@ def posted(channel):
 
 class SilentEndTests(unittest.TestCase):
     def test_an_admin_question_never_ends_in_silence(self):
-        channel = make_channel(adapter=Silent("Hermes"))
+        channel = bound_channel(adapter=Silent("Hermes"))
         run(channel.handle_event(event(
             "@HermesBot please take #497", author_id=ADMIN_ID, username="admin",
             is_bot=False, replies_to_bot=True, thread_id=9400, message_id=71)))
@@ -37,7 +44,7 @@ class SilentEndTests(unittest.TestCase):
         self.assertIn("finished the turn without a reply", lines[0])
 
     def test_an_assignment_addressed_to_this_agent_never_ends_in_silence(self):
-        channel = make_channel(adapter=Silent("Hermes"))
+        channel = bound_channel(adapter=Silent("Hermes"))
         run(channel.handle_event(event(
             "@HermesBot please take #497.\nASSIGN: @HermesBot #497 as developer",
             author_id=404, username="CodexBot", is_bot=True,
@@ -47,7 +54,7 @@ class SilentEndTests(unittest.TestCase):
         self.assertIn("finished the turn without a reply", lines[0])
 
     def test_the_transports_own_brief_may_still_end_in_silence(self):
-        channel = make_channel(adapter=Silent("Hermes"))
+        channel = bound_channel(adapter=Silent("Hermes"))
         brief = event("carry on from where you stopped", author_id=ADMIN_ID,
                       username="admin", is_bot=False, thread_id=9402, message_id=73)
         brief.self_task = True
@@ -55,7 +62,7 @@ class SilentEndTests(unittest.TestCase):
         self.assertEqual(posted(channel), [])
 
     def test_unaddressed_peer_traffic_posts_nothing(self):
-        channel = make_channel(adapter=Silent("Hermes"))
+        channel = bound_channel(adapter=Silent("Hermes"))
         run(channel.handle_event(event(
             "moving the deploy ticket forward", author_id=404, username="CodexBot",
             is_bot=True, thread_id=9403, message_id=74)))
@@ -64,7 +71,7 @@ class SilentEndTests(unittest.TestCase):
     def test_a_peer_mention_without_an_assignment_may_end_in_silence(self):
         # Live, 8 Dec: "Thanks, noted", "Merged: #563" and report-backs named the bot, and
         # each silent turn drew a warning line: 25 in one round.
-        channel = make_channel(adapter=Silent("Hermes"))
+        channel = bound_channel(adapter=Silent("Hermes"))
         for n, text in enumerate(("@HermesBot: Thanks, noted.",
                                   "@HermesBot Merged: #563 at 7efd434.",
                                   "@HermesBot: Review posted on #555, signed.")):
@@ -74,7 +81,7 @@ class SilentEndTests(unittest.TestCase):
         self.assertEqual(posted(channel), [])
 
     def test_an_assignment_to_another_bot_owes_this_one_nothing(self):
-        channel = make_channel(adapter=Silent("Hermes"))
+        channel = bound_channel(adapter=Silent("Hermes"))
         run(channel.handle_event(event(
             "@HermesBot FYI.\nASSIGN: @CodexBot #497 as reviewer", author_id=404,
             username="CodexBot", is_bot=True, thread_id=9410, message_id=90)))
@@ -84,7 +91,7 @@ class SilentEndTests(unittest.TestCase):
         class MachineOnly(EchoAdapter):
             async def respond(self, message):
                 return AdapterReply(text=text)
-        return make_channel(adapter=MachineOnly("Hermes"))
+        return bound_channel(adapter=MachineOnly("Hermes"))
 
     def test_a_peer_assignment_answered_with_machine_lines_only_is_not_silence(self):
         channel = self.machine_only("MEMORY:\n- the round waits on CI for #497")
@@ -108,7 +115,7 @@ class SilentEndTests(unittest.TestCase):
         self.assertIn("finished the turn without a reply", posted(channel)[0])
 
     def test_a_real_answer_is_posted_once_and_not_padded(self):
-        channel = make_channel()                 # EchoAdapter: a real line
+        channel = bound_channel()                # EchoAdapter: a real line
         run(channel.handle_event(event(
             "@HermesBot please take #497", author_id=ADMIN_ID, username="admin",
             is_bot=False, replies_to_bot=True, thread_id=9404, message_id=75)))
