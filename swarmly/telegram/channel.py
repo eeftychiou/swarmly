@@ -5083,6 +5083,9 @@ class AgentChannel:
                 home = self.config.identity.home_channel_id
                 if home is not None and queued_event.chat_id != home:
                     continue
+                if queued_event.author_is_bot or self.config.peer_alias_for(
+                        queued_event.author_username, queued_event.author_id):
+                    continue
                 queued_event.handoff_relay = True
                 if not self.is_routing_coordinator(queued_event.chat_id, queued_event.thread_id):
                     continue
