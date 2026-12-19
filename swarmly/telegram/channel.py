@@ -16856,7 +16856,7 @@ class AgentChannel:
             if (was_coordinator and not event.__dict__.get("owed_turn")
                     and not event.__dict__.get("self_task")
                     and event.message_id is not None
-                    and (self._frozen or self._QUOTA_SIGNATURE.search(str(exc)))):
+                    and self._frozen):
                 await self._queue_coordinator_handoff(
                     event, reason=self._freeze_ref or "quota")
                 return None
@@ -16903,7 +16903,7 @@ class AgentChannel:
             if (was_coordinator and not event.__dict__.get("owed_turn")
                     and not event.__dict__.get("self_task")
                     and event.message_id is not None
-                    and (self._frozen or self._QUOTA_SIGNATURE.search(detail))):
+                    and self._frozen):
                 await self._queue_coordinator_handoff(
                     event, reason=self._freeze_ref or "quota")
                 return None

@@ -401,6 +401,41 @@ class CoordinatorFreezeHandoverTests(unittest.TestCase):
         self.loop.run_until_complete(run_forged_peer_status())
         self.assertNotIn("DeepSeek", agy._peers_frozen)
 
+    def test_sub_threshold_429_reports_failure_instead_of_silently_queuing(self):
+        claude, cstore = _make_bot(self.loop, self.server, self.group, "Claudebot",
+                                   role="coordinator")
+        self.loop.run_until_complete(claude.check_lease(now=self.server()))
+
+        sent_claude = []
+
+        async def fake_send_claude(text, **kwargs):
+            sent_claude.append((text, kwargs))
+            return None
+
+        claude.send = fake_send_claude
+
+        async def blip_429(_incoming, _event):
+            return AdapterReply(ok=False, text="", error="429 Too Many Requests")
+
+        claude._respond = blip_429
+
+        event = ChannelEvent(
+            chat_id=SWARM_CHAT,
+            thread_id=TOPIC_PRESSHUB,
+            message_id=155999,
+            author_id=1,
+            author_username="DasIcht",
+            author_is_bot=False,
+            text="tag after merge",
+        )
+
+        self.loop.run_until_complete(claude.handle_event(event))
+        self.assertFalse(claude._frozen)
+        self.assertEqual(len(claude._paused_queue), 0)
+        self.assertIsNone(cstore.read(K.agent("Claudebot", "handoff-queue")))
+        self.assertTrue(any("429 Too Many Requests" in t and "❌" in t for t, _ in sent_claude))
+        self.assertFalse(any("queued and waiting" in t.lower() for t, _ in sent_claude))
+
 
 if __name__ == "__main__":      # pragma: no cover
     unittest.main()
