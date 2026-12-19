@@ -58,6 +58,7 @@ from swarmly.telegram.cleanup import (Cleanup, DeleteUnavailable, FolderEntry, G
                                      TopicInfo, delete_message_ids)
 from swarmly.telegram.commands import (
     DIAG_COMMANDS,
+    KNOWN_COMMANDS,
     command_args,
     diag_reply,
     is_command_reply,
@@ -558,7 +559,7 @@ _DEV_WORK_ROLES = frozenset({"architect", "developer", "reviewer", "qa-tester",
 _UNBOUND_WORK = re.compile(
     r"(?i)(?<![a-z])(?:work|fix|implement|write|change|edit|debug|push|merge|rebase|"
     r"land|refactor|commit|deploy|install|code|patch|branch|release|build|take|handle|"
-    r"assign)(?![a-z])")
+    r"assign|review|test|qa|verify|audit|check)(?![a-z])")
 _UNBOUND_CHAT = re.compile(
     r"(?i)^(?:what|how|why|where|who|when|which|whose|is|are|am|was|were|do|does|did|can|"
     r"could|would|should|will|may|might|has|have|had|hello|hi|hey|thanks|thank you|ok|okay|"
@@ -2387,16 +2388,7 @@ class AgentChannel:
         cmd = str(command or "").strip().lower()
         if not cmd:
             return False
-        known = {
-            *DIAG_COMMANDS, "help", "model", "reasoning", "effort", "parallel",
-            *OWED_SETTING_KEYS, "scratch_days", "stall_seconds", "monitor_turns",
-            "monitor_turns_per_hour", "round", "wakes", "owed", "usage", "memory",
-            "drift", "storetest", "state", "topics", "cleanup", "rotate", "price",
-            "account", "hold", "release", "unquarantine", "pause", "resume", "stop",
-            "topic", "project", "approve", "monitor", "cli", "admit", "remove",
-            "sync", "swarm",
-        }
-        if cmd in known:
+        if cmd in KNOWN_COMMANDS or cmd in OWED_SETTING_KEYS:
             return True
         registry = getattr(getattr(self, "state_link", None), "REGISTRY_COMMANDS", ())
         return cmd in registry

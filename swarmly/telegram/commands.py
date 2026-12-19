@@ -71,6 +71,12 @@ MENU_COMMANDS: Tuple[Tuple[str, str], ...] = (
     ("sync", "Admin: resync the roster"),
 )
 
+#: Commands answered by the transport/membership that are intentionally omitted from the `/` menu.
+HIDDEN_COMMANDS = frozenset({
+    "diag", "effort", "bus", "where", "storetest", "link", "unlink", "phase", "wakes", "rotate",
+})
+KNOWN_COMMANDS = frozenset({name for name, _ in MENU_COMMANDS}) | HIDDEN_COMMANDS | frozenset(DIAG_COMMANDS)
+
 #: A peer transport's built-in answer to one of those commands (or /model): machine traffic.
 _COMMAND_REPLY = re.compile(r"^(?:@\w+[\s:,]*)*(?:\[[^\]\n]{1,40}\]\s*)?"
                             r"(?:(?:PONG|STATUS|DIAG|WHERE|ROLE|MODEL|SWARM)\s+\S"
