@@ -315,12 +315,10 @@ class DshAdapter(ReasonixAdapter):
 
     def failure_summary(self, out: str, err: str, returncode: int) -> str:
         # The folder refusal is a dsh diagnostic, on stderr; stdout can carry the model's
-        # own text and tool output, which may quote this wording.
+        # own text and tool output, which may quote this wording. The base failure_meta
+        # only marks a lost session from this stderr scan (#891).
         for line in err.splitlines():
             if self._is_lost_session_line(line):
-                return line.strip()[:200]
-        for line in out.splitlines():
-            if self.LOST_SESSION in line:
                 return line.strip()[:200]
         events, final = parse_events(out)
         if final is not None and final.get("reason"):

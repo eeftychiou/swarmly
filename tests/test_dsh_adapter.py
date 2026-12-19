@@ -315,6 +315,33 @@ class DshTest(unittest.TestCase):
         self.assertNotIn("--session-id", calls[2])
         self.assertIsNone(adapter.session_for("topic-7"))
 
+    def test_a_wrong_folder_refusal_quoted_on_stdout_does_not_reset_the_session(self):
+        calls = []
+        outputs = [
+            Done(run_output(session="session-aaaaaaaa", text="one")),
+            Done('assistant says: session "session-aaaaaaaa" was recorded in "/x", '
+                 'not "/y"\n', "", 1),
+            Done(run_output(session="session-bbbbbbbb", text="fresh")),
+        ]
+
+        async def runner(argv, cwd, env, timeout):
+            calls.append(list(argv))
+            return outputs.pop(0)
+
+        adapter = self.adapter(runner=runner)
+        adapter.use_state_file(Path(self.tmp.name) / "dsh-sessions.json")
+
+        def say(text):
+            return asyncio.run(adapter.respond(IncomingMessage(
+                text=text, author_alias="Efty", context_id="topic-7")))
+
+        self.assertEqual(say("first").text, "one")
+        reply = say("second")
+        self.assertFalse(reply.ok)
+        self.assertEqual(len(calls), 2, "stdout text triggered a fresh-session retry")
+        self.assertEqual(calls[1][calls[1].index("--session-id") + 1], "session-aaaaaaaa")
+        self.assertEqual(adapter.session_for("topic-7"), "session-aaaaaaaa")
+
     def test_a_custom_command_is_left_alone(self):
         adapter = self.adapter(command="my-wrapper --model x {prompt}")
         self.assertEqual(adapter.build_argv("hi"), ["my-wrapper", "--model", "x", "hi"])
