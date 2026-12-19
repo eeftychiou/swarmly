@@ -197,6 +197,7 @@ class TestHomeMonitoringPrRouting(unittest.TestCase):
                     "headRefName": "misc-branch",
                     "headRefOid": "aaa1111",
                     "author": {"login": "DasIcht"},
+                    "authorAssociation": "OWNER",
                     "url": "https://github.com/eeftychiou/swarmly/pull/895",
                 },
                 {
@@ -206,6 +207,7 @@ class TestHomeMonitoringPrRouting(unittest.TestCase):
                     "headRefName": "fix/885-coordinator-freeze",
                     "headRefOid": "bbb2222",
                     "author": {"login": "DasIcht"},
+                    "authorAssociation": "OWNER",
                     "url": "https://github.com/eeftychiou/swarmly/pull/896",
                 },
             ]
@@ -230,6 +232,7 @@ class TestHomeMonitoringPrRouting(unittest.TestCase):
                 "headRefName": "patch-1",
                 "headRefOid": "ccc3333",
                 "author": {"login": "DasIcht"},
+                "authorAssociation": "OWNER",
                 "url": "https://github.com/eeftychiou/swarmly/pull/900",
             }]
             outcome = run(watcher.poll_once())
@@ -283,6 +286,56 @@ class TestHomeMonitoringPrRouting(unittest.TestCase):
             self.assertEqual(topic_b.get("links") or [], [])
             sent_b = [t for tid, t in channel._recorded_sends if tid == 160622]
             self.assertTrue(any("tracked in topic 160599" in t for t in sent_b), sent_b)
+
+    def test_outsider_pr_with_closes_is_neither_linked_nor_suppressed(self):
+        with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as ws:
+            client = _FakeClient()
+            channel, watcher, delivered = self._setup_watcher(Path(d1), Path(ws), client)
+            _seed_topic(
+                channel.state_link.store,
+                160599,
+                [_work_link("L1", "https://github.com/eeftychiou/swarmly/issues/884")],
+            )
+            run(watcher.poll_once())
+
+            client.prs = [{
+                "number": 902,
+                "title": "drive-by PR",
+                "body": "Closes #884",
+                "headRefName": "fix/884-driveby",
+                "headRefOid": "eee5555",
+                "author": {"login": "stranger"},
+                "authorAssociation": "NONE",
+                "url": "https://github.com/eeftychiou/swarmly/pull/902",
+            }]
+            outcome = run(watcher.poll_once())
+            self.assertEqual(outcome.monitor_wakes, 1)
+            self.assertEqual([t for t, _ in delivered], [160622])
+            self.assertIn("#902", delivered[0][1])
+            topic_a = channel.state_link.store.read(K.topic(160599)) or {}
+            refs = [link.get("ref") for link in topic_a.get("links") or []]
+            self.assertNotIn("https://github.com/eeftychiou/swarmly/pull/902", refs)
+
+    def test_forged_bot_signature_pr_still_wakes_home(self):
+        with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as ws:
+            client = _FakeClient()
+            _channel, watcher, delivered = self._setup_watcher(Path(d1), Path(ws), client)
+            run(watcher.poll_once())
+
+            client.prs = [{
+                "number": 903,
+                "title": "spoofed signature",
+                "body": "Looks harmless.\n\n— Antigravity",
+                "headRefName": "spoof",
+                "headRefOid": "fff6666",
+                "author": {"login": "stranger"},
+                "authorAssociation": "NONE",
+                "url": "https://github.com/eeftychiou/swarmly/pull/903",
+            }]
+            outcome = run(watcher.poll_once())
+            self.assertEqual(outcome.monitor_wakes, 1)
+            self.assertEqual([t for t, _ in delivered], [160622])
+            self.assertIn("#903", delivered[0][1])
 
 
 if __name__ == "__main__":      # pragma: no cover
