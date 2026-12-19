@@ -118,6 +118,51 @@ class TestUnboundTopicGate(unittest.TestCase):
             self.assertTrue(any("It opens a topic." in text for text in sent), sent)
             self.assertFalse(any(UNBOUND_LINE in text for text in sent), sent)
 
+    def test_an_unbound_topic_refuses_an_unknown_slash_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            channel, recording = self.channel(root, role="coordinator")
+            run(channel.handle_event(admin(
+                "/foo@HermesBot implement #12", thread_id=42, message_id=1)))
+            self.assertEqual(recording.seen, [], "unknown /foo slipped past unbound gate")
+            sent = [s["text"] for s in channel._test_sender.sent]
+            self.assertTrue(any(UNBOUND_LINE in text for text in sent), sent)
+
+    def test_an_unbound_topic_refuses_chat_phrased_work_requests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            channel, recording = self.channel(root, role="coordinator")
+            run(channel.handle_event(admin(
+                "@HermesBot can you implement #12", thread_id=42, message_id=1)))
+            run(channel.handle_event(admin(
+                "@HermesBot hi, fix #12", thread_id=42, message_id=2)))
+            run(channel.handle_event(admin(
+                "@HermesBot can you review #12", thread_id=42, message_id=3)))
+            run(channel.handle_event(admin(
+                "@HermesBot hi, test #12", thread_id=42, message_id=4)))
+            run(channel.handle_event(admin(
+                "@HermesBot can you check #12", thread_id=42, message_id=5)))
+            self.assertEqual(recording.seen, [],
+                             "chat-phrased work request slipped past unbound gate")
+            sent = [s["text"] for s in channel._test_sender.sent]
+            self.assertEqual(sum(1 for text in sent if UNBOUND_LINE in text), 5, sent)
+
+    def test_known_commands_including_bus_are_not_refused_in_unbound_topics(self):
+        from swarmly.telegram.commands import HIDDEN_COMMANDS, MENU_COMMANDS
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, recording = self.channel(Path(tmp), role="developer")
+            for name, _ in MENU_COMMANDS:
+                self.assertTrue(channel._is_known_command(name), name)
+            for name in HIDDEN_COMMANDS:
+                self.assertTrue(channel._is_known_command(name), name)
+            for name in ("monitor", "monitor_turns_per_hour", "unquarantine"):
+                self.assertTrue(channel._is_known_command(name), name)
+            run(channel.handle_event(admin(
+                "/bus@HermesBot status", thread_id=42, message_id=1)))
+            self.assertEqual(recording.seen, [])
+            sent = [s["text"] for s in channel._test_sender.sent]
+            self.assertFalse(any(UNBOUND_LINE in text for text in sent), sent)
+
     def test_a_coordinator_assign_line_is_refused_and_removed_from_the_reply(self):
         with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as ws:
             channel = _make_store_channel(
@@ -262,6 +307,20 @@ class TestBindPreparesTopic(unittest.TestCase):
             sent = [s["text"] for s in channel._test_sender.sent]
             self.assertTrue(any("Bound topic 42 to project 'app'" in text for text in sent),
                             sent)
+
+    def test_prepare_topic_folder_uses_derived_checkout_when_cwd_unset(self):
+        from swarmly.telegram.config import ProjectSettings
+        with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as ws:
+            channel, _calls = self._channel(Path(d1), ws)
+            raw_project = ProjectSettings(
+                key="app", repo="eeftychiou/app", cwd="", topics=[(None, 42)], worktrees=True)
+            channel.router._git = channel._sandbox_git()
+            channel.router.project_for = lambda *_a, **_kw: raw_project
+            folder = run(channel._prepare_topic_folder(GROUP, 42))
+            expected = Path(ws) / "app" / ".swarmly-worktrees" / "topic-42"
+            self.assertIsNotNone(folder)
+            self.assertEqual(Path(folder).resolve(), expected.resolve())
+            self.assertTrue((expected / ".git").exists())
 
 
 class TestLinkedRepoFallback(unittest.TestCase):

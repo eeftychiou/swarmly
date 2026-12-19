@@ -58,6 +58,7 @@ from swarmly.telegram.cleanup import (Cleanup, DeleteUnavailable, FolderEntry, G
                                      TopicInfo, delete_message_ids)
 from swarmly.telegram.commands import (
     DIAG_COMMANDS,
+    KNOWN_COMMANDS,
     command_args,
     diag_reply,
     is_command_reply,
@@ -559,6 +560,8 @@ _UNBOUND_WORK = re.compile(
     r"(?i)(?<![a-z])(?:work|fix|implement|write|change|edit|debug|push|merge|rebase|"
     r"land|refactor|commit|deploy|install|code|patch|branch|release|build|take|handle|"
     r"assign)(?![a-z])")
+_UNBOUND_CHAT_WORK = re.compile(
+    r"(?i)(?<![a-z])(?:review|test|qa|verify|audit|check)(?![a-z])")
 _UNBOUND_CHAT = re.compile(
     r"(?i)^(?:what|how|why|where|who|when|which|whose|is|are|am|was|were|do|does|did|can|"
     r"could|would|should|will|may|might|has|have|had|hello|hi|hey|thanks|thank you|ok|okay|"
@@ -2094,7 +2097,7 @@ class AgentChannel:
         # development request is refused before the topic adapter (and its scratch folder) is
         # ever made.
         command = parse_command(event.text)
-        if command is None:
+        if command is None or not self._is_known_command(command[0]):
             refusal = self._unbound_turn_refusal(event)
             if refusal:
                 event.unbound = True
@@ -2382,6 +2385,16 @@ class AgentChannel:
             names.add(Path(raw).stem.lower())
         return names
 
+    def _is_known_command(self, command: str) -> bool:
+        """Whether *command* is a real Swarmly slash command, not an unknown `/word` (#895)."""
+        cmd = str(command or "").strip().lower()
+        if not cmd:
+            return False
+        if cmd in KNOWN_COMMANDS or cmd in OWED_SETTING_KEYS:
+            return True
+        registry = getattr(getattr(self, "state_link", None), "REGISTRY_COMMANDS", ())
+        return cmd in registry
+
     @staticmethod
     def _unbound_chat(text: str) -> bool:
         """Whether a message in an unbound topic is a question or chat, not development work."""
@@ -2389,6 +2402,8 @@ class AgentChannel:
         body = re.sub(r"^(?:@\w+[:,]?\s*)+", "", body).strip()
         if not body:
             return False
+        if (_UNBOUND_WORK.search(body) or _UNBOUND_CHAT_WORK.search(body)) and issue_refs(body):
+            return False                 # a greeting/question naming work + #N is a dev request
         if re.match(r"(?i)^(?:what|how|why|where|who|when|which|whose|is|are|am|was|were|"
                     r"do|does|did|has|have|had)\b", body):
             return True                  # an information question is answered here
@@ -2413,7 +2428,12 @@ class AgentChannel:
             return "unbound topic: a hand-off needs a project"
         if self._unbound_chat(text):
             return ""
-        if self._own_role_names() & _DEV_WORK_ROLES or _UNBOUND_WORK.search(text):
+        body = re.sub(r"^\s*(?:\[[^\]\n]{1,40}\]\s*)?", "", text).strip()
+        body = re.sub(r"^(?:@\w+[:,]?\s*)+", "", body).strip()
+        if (self._own_role_names() & _DEV_WORK_ROLES
+                or _UNBOUND_WORK.search(text)
+                or ((_UNBOUND_CHAT.match(body) or body.endswith("?"))
+                    and _UNBOUND_CHAT_WORK.search(body) and issue_refs(body))):
             return "unbound topic: development work needs a project"
         return ""
 
@@ -19177,13 +19197,14 @@ class AgentChannel:
         base = self._project_checkout_path(project)
         if base is None:
             return None
+        resolved_project = self._project_for_checkout(project, base)
         ensured = await asyncio.to_thread(
-            ensure_project_checkout, self._project_for_checkout(project, base),
+            ensure_project_checkout, resolved_project,
             create=True, git=self._sandbox_git(), env=self._clone_env())
         if ensured is None or not Path(ensured).exists():
             return None                                    # the first turn retries the clone
         try:
-            folder = await asyncio.to_thread(self.router.workdir_for, project,
+            folder = await asyncio.to_thread(self.router.workdir_for, resolved_project,
                                              int(thread_id), create=True)
         except Exception as exc:                           # noqa: BLE001
             logger.warning("projects: could not prepare topic %s in '%s': %s",
