@@ -387,7 +387,9 @@ def _local_merge_heads(lines: Sequence[str],
                     f"the push to {branch} contains merge {row[0][:7]} with more than two "
                     "parents; refusing the local merge"
                 )
-            merge_tree = git("rev-parse", f"{row[0]}^{{tree}}").strip()
+            # ``<commit>:`` names its root tree without ``^``, which cmd.exe eats when git is
+            # a ``.cmd`` shim on Windows (#909 CI).
+            merge_tree = git("rev-parse", f"{row[0]}:").strip()
             if not merge_tree:
                 return heads, (
                     f"the push to {branch} cannot read the tree of merge {row[0][:7]}; "
