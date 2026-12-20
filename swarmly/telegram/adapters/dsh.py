@@ -254,7 +254,7 @@ class DshAdapter(ReasonixAdapter):
             self._write_executable(folder, "git", git_wrapper(real))
         except OSError as exc:
             logger.warning("%s: could not write the git wrapper for dsh (%s); git in its "
-                           "shell runs without the role guard's settings", self.alias, exc)
+                           "shell fails, because dsh strips the role guard's settings", self.alias, exc)
             return
         for i in range(count):
             env[f"{GIT_CFG_NAME}{i}"] = env.pop(f"GIT_CONFIG_KEY_{i}", "")
