@@ -1,9 +1,11 @@
 """The merge gate the role guard runs before ``gh pr merge`` (admin, 24 Oct).
 
 The rulebook says a PR merges only when a reviewer's **merge** verdict, a QA **pass** and green
-CI are all on its current head. That is checkable, so it is checked: the guard reads the PR's
-head, its checks and its comments, and refuses the merge with the list of what is missing.
-The coordinator still decides to merge; the gate only stops a merge the rulebook rules out.
+CI are all on its current head. A docs-only PR (every changed file under ``docs/**`` or a
+markdown file) is QA-satisfied without a pass and accepts ``QA: n/a`` (#539). That is checkable,
+so it is checked: the guard reads the PR's head, its checks, files and comments, and refuses
+the merge with the list of what is missing. The coordinator still decides to merge; the gate
+only stops a merge the rulebook rules out.
 
 Verdicts are comments (the bots share one GitHub login, so formal reviews are refused): a
 verdict counts only in a comment that **names the head** (7+ characters of its sha) and is
@@ -79,6 +81,12 @@ _QA_PASS_TAIL = re.compile(
     r"(?i)^[ \t*_]*(?:[.!;,)\]]*[ \t]*)?(?:at[ \t]+|on[ \t]+|head[ \t]+)?"
     r"(?:[0-9a-f]{7,40})?[ \t*_`.:,;!)\]—-]*$")
 
+#: #539: the docs-only waiver is its own gate line, ``QA: n/a``, optionally followed by the
+#: head or a short reason. The gate accepts it only when every changed file is documentation.
+_QA_NA_LINE = re.compile(
+    r"(?im)^[ \t]*(?:[>*+-][ \t]*)?(?:\*\*)?[ \t]*QA[ \t]*:[ \t]*(?:\*\*)?[ \t]*"
+    r"n/?a\b[^\n]*")
+
 #: #667: a statement that the pass is still to come. It never opens the gate, and when it is
 #: the latest QA statement it withdraws an earlier pass, exactly as a negation does (#659).
 _QA_PASS_PENDING = re.compile(
@@ -89,12 +97,13 @@ _QA_PASS_PENDING = re.compile(
 
 
 def qa_statement(body: str) -> Optional[str]:
-    """The latest QA statement in *body*: ``"pass"``, ``"fail"``, ``"withheld"`` or None.
+    """The latest QA statement in *body*: ``"pass"``, ``"fail"``, ``"n/a"``, ``"withheld"`` or None.
 
     Within one comment the **latest** statement decides (#667): a pass line followed by
     "Awaiting CI before QA pass" is withdrawn, and a pass after a fail or a pending line wins.
     Withheld means a negation, a postponed "was not given", or a still-pending statement
-    (#659). None means the body says nothing about QA, so an earlier comment's word stands.
+    (#659). "n/a" is the explicit docs-only waiver (#539); the gate accepts it only when the PR
+    is docs-only. None means the body says nothing about QA, so an earlier comment's word stands.
     """
     text = body or ""
     found: List[Tuple[int, str]] = []
@@ -103,6 +112,8 @@ def qa_statement(body: str) -> Optional[str]:
     for match in _QA_PASS_LINE.finditer(text):
         if _QA_PASS_TAIL.match(match.group("tail")):
             found.append((match.start(), "pass"))
+    for match in _QA_NA_LINE.finditer(text):
+        found.append((match.start(), "n/a"))
     for pattern in (_QA_PASS_NEGATED, _QA_PASS_POSTPONED, _QA_PASS_PENDING):
         for match in pattern.finditer(text):
             found.append((match.start(), "withheld"))
@@ -399,7 +410,7 @@ def _counted_verdict(body: str, head: str, authors: set) -> bool:
     if not _names_head(body, head):
         return False
     if not any(rx.search(body) for rx in (_REVIEW_MERGE, _REVIEW_FIX,
-                                          _QA_PASS, _QA_FAIL)):
+                                          _QA_PASS, _QA_FAIL, _QA_NA_LINE)):
         return False
     who = signer(body)
     return bool(who) and who.lower() not in authors
@@ -472,6 +483,7 @@ def verdict_comment(body: str) -> bool:
     text = body or ""
     return bool(_REVIEW_MERGE.search(text) or _REVIEW_FIX.search(text)
                 or _QA_PASS.search(text) or _QA_FAIL.search(text)
+                or _QA_NA_LINE.search(text)
                 or re.search(r"(?i)\bsecurity\b\W{0,6}(?:pass|fail)", text))
 
 
@@ -481,7 +493,7 @@ def _mentioned_heads(view: Dict[str, Any]) -> List[str]:
     for comment in view.get("comments") or []:
         body = str((comment or {}).get("body") or "")
         if not any(rx.search(body) for rx in (_REVIEW_FIX, _REVIEW_MERGE, _QA_FAIL,
-                                              _QA_PASS, _SECURITY)):
+                                              _QA_PASS, _QA_NA_LINE, _SECURITY)):
             continue
         for token in _HEAD_TOKEN.findall(body):
             token = token.lower()
@@ -597,6 +609,23 @@ def _pr_files(view: Dict[str, Any]) -> List[str]:
     return files
 
 
+#: #539: a PR whose changed files are all under ``docs/**`` or markdown (``*.md``, ``AGENTS.md``)
+#: is docs-only; QA is waived on it.
+_DOCS_ONLY_PATHS: Tuple[str, ...] = ("docs/**", "**/*.md", "AGENTS.md")
+
+
+def is_docs_only(files: Sequence[str]) -> bool:
+    """Whether *files* is a non-empty list of documentation paths only (#539).
+
+    Every path must be under ``docs/`` or a markdown file (``*.md``, ``AGENTS.md``). An
+    absent or empty list is not docs-only: the gate cannot tell, so QA stays required.
+    """
+    paths = [gov.norm_path(str(path).strip()) for path in (files or ())]
+    if not paths:
+        return False
+    return all(gov.matches_protected(path.lower(), _DOCS_ONLY_PATHS) for path in paths)
+
+
 def _pr_identity(
     view: Dict[str, Any], pr_repo: str = "", pr_number: Optional[int] = None,
 ) -> Tuple[str, Optional[int]]:
@@ -663,6 +692,8 @@ def evaluate(
     keeps the old reading instead of inventing a rule from data it never read.
     """
     head = str(view.get("headRefOid") or "")
+    files = _pr_files(view)
+    docs_only = is_docs_only(files)
     missing: List[str] = []
     # #542: a draft PR is not ready to merge. An absent field is not a draft, so views and
     # fixtures written before isDraft was queried keep their old result.
@@ -689,7 +720,7 @@ def evaluate(
             if not current_patch or present.get(named) != current_patch:
                 continue
         if not any(rx.search(body) for rx in (_REVIEW_FIX, _REVIEW_MERGE, _QA_FAIL,
-                                              _QA_PASS, _SECURITY)):
+                                              _QA_PASS, _QA_NA_LINE, _SECURITY)):
             continue
         who = signer(body)
         if who is None:
@@ -714,6 +745,9 @@ def evaluate(
         elif said == "pass":
             qa = "pass"
             qa_by = who
+        elif said == "n/a":
+            qa = "n/a"
+            qa_by = who
         elif said == "withheld":
             # A later withheld or still-pending pass withdraws an earlier one: "latest
             # verdict wins" has to mean the latest *QA statement*, not only the latest one
@@ -729,11 +763,19 @@ def evaluate(
     if review != "merge":
         missing.append("a reviewer's merge verdict" + (" (the latest says fix-first)"
                                                         if review == "fix-first" else ""))
-    if qa != "pass":
-        missing.append("a QA pass" + (" (the latest says fail)" if qa == "fail" else ""))
+    # #539: a docs-only PR is QA-satisfied without a pass, and ``QA: n/a`` is its waiver;
+    # an explicit fail still blocks, and a code PR still needs a pass.
+    qa_ok = qa == "pass" or (docs_only and qa != "fail")
+    if not qa_ok:
+        if qa == "fail":
+            missing.append("a QA pass (the latest says fail)")
+        elif qa == "n/a":
+            missing.append("a QA pass (QA: n/a only applies to a docs-only PR)")
+        else:
+            missing.append("a QA pass")
     # check() fills in the default list when the environment does not carry one; a caller that
     # passes None itself (tests, embedded callers) asked for no security paths: off.
-    security_hit = (gov.matching_protected_paths(_pr_files(view), security_paths)
+    security_hit = (gov.matching_protected_paths(files, security_paths)
                     if security_paths else [])
     if security_hit and security != "pass":
         if security == "block":
@@ -751,7 +793,7 @@ def evaluate(
         if str(name).strip() and str(name).strip().lower() not in authors
         and VERIFY_ROLES & {str(role).strip().lower() for role in (roles or [])}
     }
-    if review == "merge" and qa == "pass" and review_by and qa_by:
+    if review == "merge" and qa == "pass" and not docs_only and review_by and qa_by:
         same = review_by.lower() == qa_by.lower()
         if same and len(eligible_aliases) >= 3:
             # Three bots are up, so one bot must not both review and QA the same PR (#647).
@@ -765,7 +807,7 @@ def evaluate(
             single["who"] = review_by
     if _authored_by(view, alias):
         missing.append(f"a coordinator other than the PR's author ({str(alias).strip()})")
-    hit = gov.matching_protected_paths(_pr_files(view), protected_paths)
+    hit = gov.matching_protected_paths(files, protected_paths)
     if hit:
         repo, num = _pr_identity(view, pr_repo=pr_repo, pr_number=pr_number)
         if not gov.has_approval(approvals, head, pr_repo=repo, pr_number=num):

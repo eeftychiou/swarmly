@@ -24,6 +24,11 @@ not do), so agents check each other instead of overlapping.
 
 The full text of each is in [`swarmly/telegram/roles/`](../swarmly/telegram/roles/).
 
+**Docs-only PRs.** A PR whose changed files are all under `docs/**` or markdown (`*.md`,
+`AGENTS.md`) is QA-satisfied without a QA pass, and QA may write `QA: n/a`; the reviewer's
+`Verdict: merge`, green CI, Security where required and admin approval for protected paths
+still apply.
+
 Two cross-role rules. A reviewer reads the whole diff and lists **every** blocker in one pass,
 so the author fixes them in one push instead of a round per finding. And only the coordinator
 nudges a peer that has gone quiet: it asks once, then reassigns or escalates. Every other role
