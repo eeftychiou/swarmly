@@ -1,16 +1,15 @@
 """The merge gate on the permitted local merge path (#540, F2).
 
 AGENTS.md §4 says a PR merges as a local ``git merge --no-ff`` plus push, but the gate only
-ran before ``gh pr merge``. The pre-push hook now gates a coordinator merge tip going to main
-against the PR of its second parent, and fails closed when that PR cannot be resolved or
-read. The empty-remote first push stays exempt.
+ran before ``gh pr merge``. The pre-push hook now walks the pushed first-parent chain: every
+commit going to main must be a two-parent merge whose second parent passes the gate for its
+PR, and an unresolvable or unreadable PR fails closed. The empty-remote first push is exempt.
 """
 
 from __future__ import annotations
 
 import json
 import os
-import shlex
 import shutil
 import subprocess
 import sys
@@ -19,9 +18,38 @@ import unittest
 from pathlib import Path
 
 from swarmly.telegram import guard
-from tests.gitenv import TEST_IDENTITY, git_env
+from tests.gitenv import TEST_IDENTITY, git_env, shim
 
 GIT_ENV = dict(TEST_IDENTITY, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
+
+_FAKE_GH_PY = """import os
+import sys
+
+
+def env(name, default=""):
+    return os.environ.get(name, default)
+
+
+args = sys.argv[1:]
+with open(env("FAKE_GH_LOG", os.devnull), "a", encoding="utf-8") as log:
+    log.write(" ".join(args) + "\\n")
+if args[:2] == ["pr", "list"]:
+    with open(env("FAKE_GH_LIST"), encoding="utf-8") as handle:
+        sys.stdout.write(handle.read())
+    sys.exit(int(env("FAKE_GH_LIST_CODE", "0") or "0"))
+if args[:2] == ["pr", "view"]:
+    folder = env("FAKE_GH_VIEW_DIR")
+    path = (os.path.join(folder, "view-%s.json" % (args[2] if len(args) > 2 else ""))
+            if folder else env("FAKE_GH_VIEW"))
+    with open(path, encoding="utf-8") as handle:
+        sys.stdout.write(handle.read())
+    sys.exit(int(env("FAKE_GH_VIEW_CODE", "0") or "0"))
+if args[:1] == ["api"]:
+    sys.stdout.write('{"filename": "feature.txt"}\\n')
+    sys.exit(0)
+sys.stderr.write("unexpected gh: %s\\n" % " ".join(args))
+sys.exit(2)
+"""
 
 
 def git(cwd, *args):
@@ -53,24 +81,7 @@ class LocalMergeGateTests(unittest.TestCase):
         self.merge_tip = git(self.work, "rev-parse", "HEAD")
         self.assertNotEqual(self.head, self.merge_tip)
 
-        self.fake_gh = self.root / "fake-gh"
-        self.fake_gh.write_text(
-            "#!/bin/sh\n"
-            'printf \'%s\\n\' "$*" >> "${FAKE_GH_LOG:-/dev/null}"\n'
-            'case "$1 $2" in\n'
-            '  "pr list") cat "$FAKE_GH_LIST"; exit "${FAKE_GH_LIST_CODE:-0}";;\n'
-            '  "pr view")\n'
-            '    if [ -n "$FAKE_GH_VIEW_DIR" ]; then\n'
-            '      cat "$FAKE_GH_VIEW_DIR/view-$3.json"\n'
-            '    else\n'
-            '      cat "$FAKE_GH_VIEW"\n'
-            '    fi\n'
-            '    exit "${FAKE_GH_VIEW_CODE:-0}";;\n'
-            '  *) echo "unexpected gh: $*" >&2; exit 2;;\n'
-            "esac\n",
-            encoding="utf-8",
-        )
-        self.fake_gh.chmod(self.fake_gh.stat().st_mode | 0o111)
+        self.fake_gh = shim(self.root, "fake-gh", _FAKE_GH_PY)
         self.list_file = self.root / "list.json"
         self.view_file = self.root / "view.json"
         self.log = self.root / "gh.log"
@@ -245,16 +256,14 @@ class LocalMergeGateTests(unittest.TestCase):
 
     def test_a_failed_rev_list_refuses_the_push(self):
         real_git = shutil.which("git", path=git_env().get("PATH")) or "git"
-        wrapper = self.root / "git-no-first-parent"
-        wrapper.write_text(
-            "#!/bin/sh\n"
-            'for arg in "$@"; do\n'
-            '  [ "$arg" = "--first-parent" ] && exit 128\n'
-            "done\n"
-            f'exec {shlex.quote(real_git)} "$@"\n',
-            encoding="utf-8",
-        )
-        wrapper.chmod(wrapper.stat().st_mode | 0o111)
+        wrapper = shim(self.root, "git-no-first-parent", f"""import subprocess
+import sys
+
+args = sys.argv[1:]
+if "--first-parent" in args:
+    sys.exit(128)
+sys.exit(subprocess.call([{real_git!r}, *args]))
+""")
         done = self.pre_push(
             [{"number": 42, "headRefOid": self.head}],
             self.view([self.passing_comments()]),

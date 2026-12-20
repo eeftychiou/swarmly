@@ -31,7 +31,7 @@ from swarmly.telegram.roles import load_role
 from swarmly.telegram.state_link import StateLink
 from swarmly.telegram.topics import TopicMap
 from tests.aio import run
-from tests.gitenv import git_env
+from tests.gitenv import git_env, shim
 from tests.test_roles import flat
 from tests.test_state_store import Clock as StoreClock, FakeGroup, FakeIO
 from tests.test_telegram_channel import (
@@ -733,18 +733,24 @@ class TestPushChecksProtectedPaths(unittest.TestCase):
 
             # #540: the local merge path is gated too. The approved push below needs a PR at
             # this head whose review, QA and security verdicts satisfy the gate.
-            fake_gh = root / "fake-gh"
-            fake_gh.write_text(
-                "#!/bin/sh\n"
-                'case "$1 $2" in\n'
-                '  "pr list") cat "$FAKE_GH_LIST";;\n'
-                '  "pr view") cat "$FAKE_GH_VIEW";;\n'
-                '  "api"*) printf \'{"filename":"AGENTS.md"}\\n\';;\n'
-                '  *) echo "unexpected gh: $*" >&2; exit 2;;\n'
-                "esac\n",
-                encoding="utf-8",
-            )
-            fake_gh.chmod(fake_gh.stat().st_mode | 0o111)
+            fake_gh = shim(root, "fake-gh", """import os
+import sys
+
+args = sys.argv[1:]
+if args[:2] == ["pr", "list"]:
+    with open(os.environ["FAKE_GH_LIST"], encoding="utf-8") as handle:
+        sys.stdout.write(handle.read())
+    sys.exit(0)
+if args[:2] == ["pr", "view"]:
+    with open(os.environ["FAKE_GH_VIEW"], encoding="utf-8") as handle:
+        sys.stdout.write(handle.read())
+    sys.exit(0)
+if args[:1] == ["api"]:
+    sys.stdout.write('{"filename": "AGENTS.md"}\\n')
+    sys.exit(0)
+sys.stderr.write("unexpected gh: %s\\n" % " ".join(args))
+sys.exit(2)
+""")
             list_file = root / "list.json"
             list_file.write_text(json.dumps([{"number": 1, "headRefOid": pr_head}]),
                                  encoding="utf-8")
