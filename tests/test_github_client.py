@@ -7,7 +7,8 @@ import os
 import unittest
 from unittest.mock import patch
 
-from swarmly.github.client import GitHubError, GitHubClient, Issue, IssueComment, Notification, PR
+from swarmly.github.client import (GitHubError, GitHubClient, Issue, IssueClose, IssueComment,
+                                  Notification, PR)
 
 
 class TestGitHubClient(unittest.TestCase):
@@ -306,6 +307,56 @@ class TestGitHubClient(unittest.TestCase):
         for args in ((0, "\t\n", ""), (0, "garbage", ""), (1, "", "HTTP 404")):
             with patch.object(self.client, "_run", return_value=args):
                 self.assertIsNone(self.client.issue_close_info("o/r", 857))
+
+    def test_issue_close_details_reads_actor_reason_and_closing_comment(self):
+        issue = "efty-swarm-bot\t2026-12-20T11:38:47Z\tcompleted\tclosed\n"
+        comments = (
+            '{"author": "efty-swarm-bot", "body": "earlier"}\n'
+            '{"author": "efty-swarm-bot", "body": "Closed on the admin\'s go (#901)."}\n'
+        )
+        with patch.object(self.client, "_run",
+                          side_effect=[(0, issue, ""), (0, comments, "")]) as run:
+            details = self.client.issue_close_details("o/r", 620)
+        self.assertEqual(details, IssueClose(actor="efty-swarm-bot",
+                                             state_reason="completed",
+                                             closed_at="2026-12-20T11:38:47Z",
+                                             comment="Closed on the admin\'s go (#901)."))
+        self.assertIn("repos/o/r/issues/620", run.call_args_list[0][0][0])
+        second = run.call_args_list[1][0][0]
+        self.assertIn("repos/o/r/issues/620/comments", second)
+        self.assertIn("--paginate", second)
+        self.assertIn("2026-12-20T11:38:47Z", " ".join(second))
+
+    def test_issue_close_details_is_none_for_unknown_or_open(self):
+        cases = [
+            ((0, "efty-swarm-bot\t2026-12-20T11:38:47Z\tcompleted\topen\n", ""), None),
+            ((0, "\t\n", ""), None),
+            ((0, "garbage", ""), None),
+            ((1, "", "HTTP 404"), None),
+        ]
+        for answer, want in cases:
+            with patch.object(self.client, "_run", return_value=answer):
+                self.assertEqual(self.client.issue_close_details("o/r", 620), want)
+        with patch.object(self.client, "_run",
+                          side_effect=[(0, "bot\t2026-12-20T11:38:47Z\t\tclosed\n", ""),
+                                       (1, "", "HTTP 500")]):
+            self.assertEqual(self.client.issue_close_details("o/r", 620),
+                             IssueClose(actor="bot", closed_at="2026-12-20T11:38:47Z"))
+
+    def test_repo_owner_reads_the_owner_and_fails_empty(self):
+        with patch.object(self.client, "_run", return_value=(0, "eeftychiou\n", "")) as run:
+            self.assertEqual(self.client.repo_owner("eeftychiou/swarmly"), "eeftychiou")
+            self.assertIn("repos/eeftychiou/swarmly", run.call_args[0][0])
+        with patch.object(self.client, "_run", return_value=(1, "", "HTTP 404")):
+            self.assertEqual(self.client.repo_owner("eeftychiou/swarmly"), "")
+
+    def test_issue_reopen_actor_reads_the_last_reopened_login(self):
+        out = "alice\n\nefty-swarm-bot\n"
+        with patch.object(self.client, "_run", return_value=(0, out, "")) as run:
+            self.assertEqual(self.client.issue_reopen_actor("o/r", 620), "efty-swarm-bot")
+            self.assertIn("repos/o/r/issues/620/events", run.call_args[0][0])
+        with patch.object(self.client, "_run", return_value=(1, "", "HTTP 404")):
+            self.assertEqual(self.client.issue_reopen_actor("o/r", 620), "")
 
     def test_client_handles_gh_missing(self):
         with patch("shutil.which", return_value=None):
