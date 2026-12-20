@@ -186,6 +186,7 @@ function topicCard(topic) {
     bindings.forEach((binding) => {
       const line = el("div", "binding");
       line.append(el("span", "", binding.agent + (binding.role ? " " + binding.role : "")));
+      if (binding.role_differs) line.append(el("span", "badge due", "differs from project"));
       line.append(el("span", "", "turns " + num(binding.turns)));
       if (binding.drift !== null && binding.drift !== undefined)
         line.append(el("span", "", "drift " + binding.drift));
@@ -218,6 +219,10 @@ function projectGroup(project, pageState) {
   const topics = project.topics || [];
   const parts = [topics.length + (topics.length === 1 ? " topic" : " topics")];
   if (project.stale) parts.push(project.stale + " stale");
+  if (project.monitoring !== undefined) {
+    parts.push("monitoring " + (project.monitoring ? "on" : "off"));
+  }
+  if (project.home_topic) parts.push("home " + project.home_topic);
   head.append(el("span", "sub", parts.join(" · ")));
   box.append(head);
   const body = el("div", "project-topics");
@@ -945,6 +950,8 @@ function render(state) {
     // the admin types one after the URL.
     const add = controlsFor(state, "projects", "");
     if (add.childNodes.length) cards.append(add);
+    const newTopic = controlsFor(state, "topic", "");
+    if (newTopic.childNodes.length) cards.append(newTopic);
     projects.forEach((project) => cards.append(projectGroup(project, state)));
     if (unassigned.length) cards.append(unassignedGroup(unassigned));
   } else if (!(state.registry.topics || []).length) {

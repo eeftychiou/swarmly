@@ -389,6 +389,9 @@ class TestTheTermReachesTheAdapter(unittest.TestCase):
             acting_coordinator = False
             lease_term = 0
 
+            def transcript_roots(self):
+                return []
+
             async def respond(self, incoming):
                 seen.append((self.acting_coordinator, self.lease_term))
                 return AdapterReply(text="ok")
@@ -421,6 +424,9 @@ class TestTheFlagLastsOneTurn(unittest.TestCase):
 
         class Adapter:
             acting_coordinator = False
+
+            def transcript_roots(self):
+                return []
 
             async def respond(self, incoming):
                 seen.append(self.acting_coordinator)

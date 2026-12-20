@@ -41,6 +41,7 @@ from swarmly.telegram.adapters.base import (AdapterReply, AgentAdapter, Incoming
                                            is_silent_reply, plain)
 from swarmly.telegram.config import (AgentConfig, DEFAULT_VERIFY_SETTLE_SECONDS,
                                  MAX_VERIFY_SETTLE_SECONDS)
+from swarmly.telegram.guide import guide_line
 from swarmly.telegram.wire import (MACHINE_NOTE_INTENTS, MACHINE_STATUS_INTENTS, Envelope,
                                    MessageType, format_message, parse_message)
 
@@ -1169,7 +1170,7 @@ def _bus_incoming(text: str, sender: str, cfg: Any, token: str,
     choices = getattr(channel, "bus_turn_choices", None)
     model, effort = choices(text) if callable(choices) else (None, None)
     return IncomingMessage(
-        text=text, author_alias=f"{sender} (gitbus)",
+        text=f"{text}\n\n{guide_line()}", author_alias=f"{sender} (gitbus)",
         mentions=dict(cfg.peers),
         maintainer_username=cfg.identity.maintainer_username,
         author_username=f"{sender} (gitbus)",

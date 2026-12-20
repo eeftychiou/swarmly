@@ -161,6 +161,109 @@ class TestAntigravityPerTopic(unittest.TestCase):
                             return_value=set()):         # the conversation was deleted
                 self.assertEqual(topic_mode(self.make(folder), "tg-7"), "fresh")
 
+    def test_a_topic_whose_folder_changed_starts_a_new_conversation(self):
+        import asyncio
+        from swarmly.telegram.adapters.base import IncomingMessage, SubprocessAdapter
+        with tempfile.TemporaryDirectory() as root:
+            one, two = Path(root) / "one", Path(root) / "two"
+            one.mkdir()
+            two.mkdir()
+            state = Path(root) / "antigravity-sessions.json"
+            argvs = []
+            store = {"old"}
+
+            async def fake_respond(self_, message):
+                argvs.append(self_.build_argv("prompt"))
+                store.add("conv-first123" if len(argvs) == 1 else "conv-second12")
+                return AdapterReply(text="ok")
+
+            message = IncomingMessage(text="hi", author_alias="admin", context_id="tg-7")
+            first = AntigravityAdapter("Antigravity", AdapterSettings(
+                type="antigravity", cwd=str(one)))
+            first.use_state_file(state)
+            first.resolve_conversation = lambda: None
+            with mock.patch("swarmly.telegram.adapters.antigravity._cli_conversations",
+                            side_effect=lambda: set(store)), \
+                    mock.patch.object(SubprocessAdapter, "respond", fake_respond):
+                asyncio.run(first.respond(message))
+                second = AntigravityAdapter("Antigravity", AdapterSettings(
+                    type="antigravity", cwd=str(two)))
+                second.use_state_file(state)
+                second.resolve_conversation = lambda: None
+                self.assertEqual(topic_mode(second, "tg-7"), "fresh")
+                asyncio.run(second.respond(message))
+            self.assertNotIn("--conversation", argvs[1])
+            self.assertEqual(second.conversation_for("tg-7"), "conv-second12")
+
+    def test_a_folder_change_on_the_same_adapter_starts_a_new_conversation(self):
+        import asyncio
+        from swarmly.telegram.adapters.base import IncomingMessage, SubprocessAdapter
+        with tempfile.TemporaryDirectory() as root:
+            one, two = Path(root) / "one", Path(root) / "two"
+            one.mkdir()
+            two.mkdir()
+            argvs = []
+            texts = []
+            store = {"old"}
+
+            async def fake_respond(self_, message):
+                argvs.append(self_.build_argv("prompt"))
+                texts.append(message.text or "")
+                store.add("conv-first123" if len(argvs) == 1 else "conv-second12")
+                return AdapterReply(text="ok")
+
+            adapter = AntigravityAdapter("Antigravity", AdapterSettings(
+                type="antigravity", cwd=str(one)))
+            adapter.use_state_file(Path(root) / "antigravity-sessions.json")
+            adapter.resolve_conversation = lambda: None
+            with mock.patch("swarmly.telegram.adapters.antigravity._cli_conversations",
+                            side_effect=lambda: set(store)), \
+                    mock.patch.object(SubprocessAdapter, "respond", fake_respond):
+                asyncio.run(adapter.respond(IncomingMessage(
+                    text="first", author_alias="admin", context_id="tg-7")))
+                adapter.settings.cwd = str(two)
+                asyncio.run(adapter.respond(IncomingMessage(
+                    text="second", author_alias="admin", context_id="tg-7",
+                    fresh_text="TASK: original\nsecond")))
+            self.assertNotIn("--conversation", argvs[1])
+            self.assertIn("TASK: original", texts[1])
+            self.assertEqual(adapter.conversation_for("tg-7"), "conv-second12")
+
+    def test_a_print_timeout_on_the_first_turn_still_remembers_the_conversation(self):
+        import asyncio
+        from swarmly.telegram.adapters.base import IncomingMessage
+        with tempfile.TemporaryDirectory() as folder:
+            adapter = self.make(folder)
+            store = set()
+            stdout = json.dumps({"conversation_id": "conv-fresh123", "status": "ERROR",
+                                 "response": "NO_REPLY\n", "usage": {}}).encode()
+            stderr = ("AGY_ERROR: " + json.dumps({
+                "short_error": "print timeout after 20m0s while the agent was waiting on "
+                               "1 background task(s)"}) + "\n").encode()
+
+            class Failed:
+                returncode = 3
+
+                async def communicate(self_):
+                    return stdout, stderr
+
+            async def runner(argv, cwd, env, timeout):
+                store.add("conv-fresh123")          # agy stores the conversation's file
+                return Failed()
+
+            adapter._runner = runner
+            adapter.resolve_conversation = lambda: None
+            message = IncomingMessage(text="hi", author_alias="admin", context_id="tg-7")
+            with mock.patch("swarmly.telegram.adapters.antigravity._cli_conversations",
+                            side_effect=lambda: set(store)):
+                reply = asyncio.run(adapter.respond(message))
+            self.assertFalse(reply.ok)
+            self.assertTrue(reply.meta.get("timed_out"), reply.meta)
+            self.assertEqual(adapter.conversation_for("tg-7"), "conv-fresh123")
+            with mock.patch("swarmly.telegram.adapters.antigravity._cli_conversations",
+                            side_effect=lambda: set(store)):
+                self.assertEqual(topic_mode(adapter, "tg-7"), "session")
+
     def test_a_configured_conversation_keeps_the_old_behaviour(self):
         with tempfile.TemporaryDirectory() as folder:
             adapter = self.make(folder, conversation="abc12345")

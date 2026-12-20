@@ -22,8 +22,8 @@ def events(text="ok", thread=TID, tokens=1) -> bytes:
     return "\n".join(json.dumps(line) for line in lines).encode()
 
 
-def adapter(runner, command=None):
-    settings = CodexAdapter.default_settings(cwd="/w")
+def adapter(runner, command=None, cwd="/w"):
+    settings = CodexAdapter.default_settings(cwd=cwd)
     if command:
         settings.command = command
     return CodexAdapter("Codex", settings, runner=runner)
@@ -61,6 +61,37 @@ class CodexSessionTests(unittest.TestCase):
             asyncio.run(codex.respond(message(context_id=context)))
         third = runner.calls[2]
         self.assertEqual(third[third.index("resume") + 1], "t-a")
+
+    def test_a_topic_whose_folder_changed_starts_fresh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state" / "codex-sessions-codex.json"
+            runner = ScriptedRunner(FakeProcess(events("one", "old")),
+                                    FakeProcess(events("two", "new")))
+            first = adapter(runner, cwd="/one")
+            first.use_state_file(path)
+            topic = message(context_id="tg-7")
+            asyncio.run(first.respond(topic))
+            self.assertEqual(first.thread_for("tg-7"), "old")
+            second = adapter(runner, cwd="/two")
+            second.use_state_file(path)
+            self.assertIsNone(second.thread_for("tg-7"))
+            reply = asyncio.run(second.respond(topic))
+            self.assertEqual(reply.text, "two")
+            self.assertNotIn("resume", runner.calls[1])
+            self.assertEqual(second.thread_for("tg-7"), "new")
+
+    def test_a_folder_change_on_the_same_adapter_starts_fresh_with_the_recap(self):
+        runner = ScriptedRunner(FakeProcess(events("one", "old")),
+                                FakeProcess(events("two", "new")))
+        codex = adapter(runner, cwd="/one")
+        topic = message(context_id="tg-7")
+        asyncio.run(codex.respond(topic))
+        codex.settings.cwd = "/two"
+        reply = asyncio.run(codex.respond(message(
+            "hi", context_id="tg-7", fresh_text="TASK: original\nhi")))
+        self.assertEqual(reply.text, "two")
+        self.assertNotIn("resume", runner.calls[1])
+        self.assertIn("TASK: original", runner.calls[1][-1])
 
     def test_a_lost_session_starts_a_new_one(self):
         gone = FakeProcess(stderr=b"Error: thread/resume: thread/resume failed: no rollout "

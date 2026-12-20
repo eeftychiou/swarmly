@@ -36,6 +36,24 @@ class IssueComment:
 
 
 @dataclass
+class RepoComment:
+    """One issue/PR conversation comment read from the repo-wide comments endpoint (#875).
+
+    ``id`` is GitHub's stable comment id, the event identity used to de-duplicate across
+    polls; ``number`` is the issue or pull request the comment belongs to.
+    """
+
+    id: str
+    repo: str
+    number: int
+    author: str
+    body: str
+    created_at: str
+    updated_at: str
+    url: str = ""
+
+
+@dataclass
 class Issue:
     number: int
     title: str
@@ -66,6 +84,8 @@ class PR:
     head: str = ""
     files: Tuple[str, ...] = ()
     url: str = ""
+    #: Formal review bodies (#853): a verdict can be posted as a review as well as a comment.
+    reviews: List["IssueComment"] = field(default_factory=list)
 
 
 @dataclass
@@ -186,6 +206,9 @@ class GitHubClient:
         # comment cannot carry the maintainer's handle, a chat id or an absolute path by
         # accident. Without one the text is passed through unchanged.
         self.redact = redact or (lambda text: text)
+        # #859: the authenticated login is read once and cached; None is a failed read too.
+        self._login_checked = False
+        self._login: Optional[str] = None
 
     def _env(self) -> Dict[str, str]:
         env = dict(os.environ)
@@ -224,6 +247,27 @@ class GitHubClient:
         except Exception as exc:
             logger.warning("gh execution failed: %s", exc)
             return 1, "", str(exc)
+
+    def authenticated_login(self) -> Optional[str]:
+        """The GitHub login this client's token authenticates as, read once and cached (#859).
+
+        Used as a trusted identity for owed verdict comments: a value that cannot be read is
+        ``None``, never a guess. ``gh api user`` uses the same token environment as every other
+        call, so a configured ``github.token_env`` is honoured.
+        """
+        if self._login_checked:
+            return self._login
+        self._login_checked = True
+        code, out, err = self._run(["api", "user", "--jq", ".login"])
+        if code != 0:
+            logger.debug("authenticated_login failed (code %d): %s", code,
+                         (err or "").strip()[:200])
+            self._login = None
+            return None
+        lines = [line.strip() for line in (out or "").splitlines() if line.strip()]
+        login = lines[-1].lstrip("@").lower() if lines else ""
+        self._login = login or None
+        return self._login
 
     def ref_state_or_404(self, repo: str, number: int) -> Optional[str]:
         """Like :meth:`ref_state`, but returns ``"404"`` when GitHub answers HTTP 404."""
@@ -343,7 +387,7 @@ class GitHubClient:
     def pr_view(self, repo: str, number: int) -> Optional[PR]:
         """Get details of a pull request."""
         fields = ("number,title,body,author,state,labels,reviewRequests,headRefName,"
-                  "mergeable,comments,headRefOid,files,url")
+                  "mergeable,comments,reviews,headRefOid,files,url")
         code, out, err = self._run(["pr", "view", str(number), "--repo", repo, "--json", fields])
         if code != 0:
             if _not_a_pull_request_error(err):
@@ -382,6 +426,17 @@ class GitHubClient:
                 comments.append(IssueComment(
                     author=c_login, body=str(c.get("body") or ""),
                     created_at=str(c.get("createdAt") or c.get("created_at") or "")))
+            reviews: List[IssueComment] = []
+            for c in (data.get("reviews") or []):
+                if not isinstance(c, dict):
+                    continue
+                c_auth = c.get("author")
+                c_login = c_auth.get("login", "") if isinstance(c_auth, dict) else str(
+                    c_auth or "")
+                reviews.append(IssueComment(
+                    author=c_login, body=str(c.get("body") or ""),
+                    created_at=str(c.get("submittedAt") or c.get("createdAt")
+                                   or c.get("created_at") or "")))
             raw_files = data.get("files") or []
             files = tuple(
                 str(item.get("path") or "") if isinstance(item, dict) else str(item or "")
@@ -400,6 +455,7 @@ class GitHubClient:
                 head=str(data.get("headRefOid") or ""),
                 files=tuple(path for path in files if path),
                 url=str(data.get("url") or ""),
+                reviews=reviews,
             )
         except Exception as exc:
             logger.warning("failed to parse pr_view json: %s", exc)
@@ -471,6 +527,24 @@ class GitHubClient:
                 url=str(entry.get("url") or ""), title=str(entry.get("title") or ""),
                 rollup=entry.get("statusCheckRollup") or [], pr_state="OPEN"))
         return found
+
+    def open_issues(self, repo: str, limit: int = 100) -> Optional[List[Dict[str, Any]]]:
+        """Open issues of *repo* with number, title, body, author, labels and url (#827).
+
+        Returns ``None`` when gh cannot answer: an empty list must mean "no open issues",
+        never a missing or logged-out gh."""
+        fields = "number,title,body,author,labels,url"
+        code, out, err = self._run(["issue", "list", "--repo", repo, "--state", "open",
+                                    "--limit", str(int(limit)), "--json", fields])
+        if code != 0:
+            logger.warning("open_issues(%s) failed (code %d): %s", repo, code, err.strip())
+            return None
+        try:
+            data = json.loads(out)
+        except ValueError:
+            return None
+        return [d for d in data if isinstance(d, dict) and d.get("number")] \
+            if isinstance(data, list) else None
 
     def open_prs(self, repo: str, limit: int = 30) -> Optional[List[Dict[str, Any]]]:
         """Open pull requests with number, body, head, branch, author, files and url, or None."""
@@ -612,6 +686,83 @@ class GitHubClient:
         except Exception as exc:
             logger.warning("failed to parse issues json: %s", exc)
             raise GitHubError(f"gh issue list --label {label}: unreadable answer ({exc})") from exc
+
+    def issue_comments(self, repo: str, since: Optional[str] = None,
+                       limit: int = 100) -> List[RepoComment]:
+        """Conversation comments on every issue and pull request of *repo* (#875).
+
+        ``GET /repos/{repo}/issues/comments`` returns issue and PR conversation comments
+        whether or not the bot's account is subscribed to the thread; ``since`` asks for
+        comments updated at or after an ISO-8601 stamp. Raises :class:`GitHubError` when gh
+        cannot answer, so an empty list always means "no comments", never a broken gh.
+        """
+        import urllib.parse
+        params = {"per_page": str(int(limit)), "sort": "updated", "direction": "asc"}
+        if since:
+            params["since"] = str(since)
+        endpoint = f"repos/{repo}/issues/comments?{urllib.parse.urlencode(params)}"
+        code, out, err = self._run(["api", endpoint], timeout=30.0)
+        if code != 0:
+            logger.warning("issue_comments(%s) failed (code %d): %s", repo, code, err.strip())
+            raise GitHubError(f"gh api {endpoint} failed (exit {code}): "
+                              f"{(err.strip() or out.strip())[:300]}")
+        try:
+            data = json.loads(out)
+        except Exception as exc:
+            logger.warning("failed to parse issue_comments json: %s", exc)
+            raise GitHubError(f"gh api {endpoint}: unreadable answer ({exc})") from exc
+        if not isinstance(data, list):
+            raise GitHubError(f"gh api {endpoint}: expected a JSON list")
+        result: List[RepoComment] = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get("id") or "").strip()
+            if not cid:
+                continue
+            issue_url = str(item.get("issue_url") or "")
+            html_url = str(item.get("html_url") or "")
+            match = re.search(r"/(?:issues|pull)/(\d+)(?:$|[?#])", issue_url) \
+                or re.search(r"github\.com/[^/]+/[^/]+/(?:issues|pull)/(\d+)", html_url)
+            if not match:
+                continue
+            user = item.get("user")
+            author = (str(user.get("login") or "") if isinstance(user, dict)
+                      else str(user or ""))
+            result.append(RepoComment(
+                id=cid,
+                repo=repo,
+                number=int(match.group(1)),
+                author=author,
+                body=str(item.get("body") or ""),
+                created_at=str(item.get("created_at") or ""),
+                updated_at=str(item.get("updated_at") or ""),
+                url=html_url,
+            ))
+        return result
+
+    def issue_close_info(self, repo: str, number: int) -> Optional[Tuple[str, str]]:
+        """``(login, closed_at)`` for an issue, or ``None`` when it is not closed or unreadable.
+
+        One REST call (#866): GitHub's issue object says which account closed it and when.
+        ``None`` is never "not one of us" -- the caller keeps the round report on an unknown
+        answer rather than suppressing it.
+        """
+        code, out, err = self._run(
+            ["api", f"repos/{repo}/issues/{int(number)}",
+             "--jq", '[((.closed_by.login) // ""), ((.closed_at) // "")] | @tsv'],
+            timeout=20.0)
+        if code != 0:
+            logger.warning("issue_close_info(%s, %s) failed (code %d): %s", repo, number,
+                           code, err.strip())
+            return None
+        parts = out.strip().split("\t")
+        if len(parts) != 2:
+            return None
+        login, closed_at = parts[0].strip(), parts[1].strip()
+        if not login and not closed_at:
+            return None
+        return login, closed_at
 
     def comment(self, repo: str, number: int, body: str) -> bool:
         """Post a comment signed with the agent's identity."""

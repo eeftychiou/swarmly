@@ -1,0 +1,274 @@
+# Swarmly user guide
+
+Task-oriented answers to questions about using a Swarmly swarm: projects, topics, roles,
+the merge gate, monitoring and settings. Each entry names the exact commands. Ask any bot
+for the matching entries with `/help <words>`, or read this file at the path every turn's
+brief names. The full command reference is
+[telegram/COMMANDS.md](https://github.com/eeftychiou/swarmly/blob/main/docs/telegram/COMMANDS.md).
+
+## Find help in chat
+- Keywords: help, user guide, commands, how to, list commands
+- Commands: `/help`, `/help@bot <words>`
+Send `/help@bot <words>` for the guide entries whose title or keywords match, with each
+entry's command lines; a bare `/help` is answered once by the coordinator. The transport
+answers from this guide with no model turn.
+
+## Check a bot's status and where it runs
+- Keywords: status, where, diag, diagnostics, topic id, folder, workdir, routing
+- Commands: `/status`, `/where`, `/diag`
+`/status@bot`, `/where@bot` and `/diag@bot` are the same answer: the bot's state, model,
+peers and revision; the chat/topic ids, bound project, repository and working folder; and
+diagnostics. In a topic, `/where@bot` prints the numeric topic id and current binding.
+
+## Ping a bot
+- Keywords: ping, alive, liveness, responds
+- Commands: `/ping`
+`/ping@bot` answers PONG without a model turn, so it proves the transport is alive.
+
+## Show the swarm and its members
+- Keywords: swarm, members, peers, coordinator, roster, bus
+- Commands: `/swarm`
+`/swarm` lists the bus, the coordinator, and every member with its role and whether it is
+online. The coordinator answers it; while no coordinator is recorded, every bot does.
+
+## See usage, round, owed rows and drift
+- Keywords: usage, cost, tokens, spent, round, owed, handoffs, drift, violations
+- Commands: `/usage`, `/round`, `/owed`, `/drift`
+`/usage@bot` shows what this bot spent today (`/usage@bot all` lists every bot).
+`/round@bot` shows what the open round waits on. `/owed@bot` shows open owed rows; inside a
+topic, bare `/owed close` clears that discussion's rows and `/owed close #N` clears item
+rows. `/drift@bot` shows rule violations recorded for the bot and its drift score.
+
+## Inspect the state store and topic registry
+- Keywords: state store, registry, topics list, links, work items, sessions
+- Commands: `/state`, `/topics`
+`/state@bot` shows the shared state store as this bot sees it: revision, lease holder,
+snapshot, agreement and owed rows. `/topics@bot [all]` lists the topic registry with links,
+phases and sessions; filters include `type=issue|pr|other|none`, `state=open|closed` and
+`stage=research|design|development|review|qa|done|blocked`, for example
+`/topics stage=review`.
+
+## Link issues, PRs and phases to a topic
+- Keywords: link, unlink, phase, work item, tracking, pin issues, link bot
+- Commands: `/link`, `/unlink`, `/phase`
+Inside a topic, admin-only: `/link @bot` links a bot, `/link <ref> [as work|tracking|reference]`
+links an issue, PR or path, `/unlink @bot` unlinks a bot, and `/phase <ref|L1> <phase>` moves
+a work item (`research`, `design`, `development`, `review`, `qa`, `done`, `blocked`).
+
+## Prices and billing accounts
+- Keywords: price, prices, account, accounts, billing, cost rates, plan fee
+- Commands: `/price`, `/account`
+Admin-only. `/price@bot` lists effective price rows (`show`, `set`, `remove` take an id
+such as `adapter/model` and a valid-from date). `/account@bot` lists billing accounts
+(`show`, `set`, `remove` take an account id and plan or metered details). The price book
+lives in the shared state store.
+
+## Create a project
+- Keywords: create project, new project, add project, projects, project setup, project new, clone repo
+- Commands: `/project new <name> [url]`, `/project assign <key> <bot> <role>[,<role>...]`
+Admin-only: `/project new webapp owner/repo` creates project `webapp` and clones the repo
+into `<adapter.cwd>/<name>` on the bot that handles the command. A URL is optional: without
+one the project is local-only with no repository yet. The record stores only the folder
+name, so each bot keeps its own checkout at `<its adapter.cwd>/<name>`, cloned on first
+use; `adapter.cwd` is reused if it already is the repo. `/project new` is also spelled
+`/project add` for one release. An existing name or repository is refused, and when
+`github.login` is set the bot first checks that the account can read the repository. A new
+project has no agents until assigned: give it exactly one coordinator with
+`/project assign webapp Claudebot coordinator`, then add the others (one
+`/project assign` per bot; `coordinator` plus `developer` on one bot is refused).
+
+## List all projects
+- Keywords: list projects, show projects, projects, project list, existing projects
+- Commands: `/project list`
+`/project list@bot` (or `/project list` in the admin's private chat with a bot) lists every
+project with its repository, state, topics, members, folder, monitoring and home topic.
+No project exists in `config.yaml`: the old `projects:` section is retired and refused by
+`swarmly-telegram check`.
+
+## Assign or unassign agents on a project
+- Keywords: assign project, unassign project, projects, project members, project roles, order, succession
+- Commands: `/project assign <key> <bot> <role>[,<role>...]`, `/project unassign <key> <bot>`, `/project order <key> <bot> <bot> ...`
+`/project assign` replaces that bot's roles and keeps its place in the member order;
+`/project unassign` removes it and leaves checkouts on disk; `/project order` rewrites the
+member order, which is the coordinator succession, and must name every member once. A
+project with agents needs exactly one coordinator. Use `/topic assign` or `/topic unassign`
+to change one topic's roster without changing the other topics.
+
+## Bind or unbind a topic to a project
+- Keywords: bind topic, unbind topic, projects, project topic, move topic to project
+- Commands: `/project bind <key>`, `/topic link <key>`, `/project unbind <key>`
+Inside a topic, admin-only: `/project bind webapp` (or its alias `/topic link webapp`) binds
+this topic's numeric thread id to the project and creates the topic's worktree and dev
+environment before the next turn; later turns run there with the project's agent roster.
+A topic with no project is for questions and chat only: `ASSIGN:` and `WAIT` lines and
+development turns are refused with "This topic isn't part of a project: `/project bind
+<name>` here first." `/project unbind webapp` makes it an orphan topic again (its scratch
+folder replaces the project worktree). A clean worktree is removed on every bot via a
+machine note; a dirty one is kept and reported.
+
+## Set a project's home topic
+- Keywords: home topic, project home, projects, monitoring wakes, round reports
+- Commands: `/project home <key>`
+Inside a bound project topic, admin-only: `/project home webapp` makes this topic the
+project's home topic. Monitoring wakes land there; a round report goes to the topic linked to
+its tracking issue when one is linked, and to the home topic otherwise. Without a home topic
+they fall back to General. GitHub events on any linked issue or PR (comments, reviews,
+mentions, assignments, closes, CI) go to that linked topic; a closed link still routes while
+the item is open on GitHub and reopens it. Unlinked items go to the home topic, else the
+project's only topic, else General -- never another project's topic. Comments are also read
+directly from each repo, so a comment on a thread the bot never subscribed to still arrives.
+`/project list` shows each project's home topic.
+
+## Pause, disable, archive, restore or remove a project
+- Keywords: archive project, disable project, enable project, pause project, resume project, restore project, remove project, projects
+- Commands: `/project pause <key>`, `/project resume <key>`, `/project disable <key>`, `/project enable <key>`, `/project archive <key>`, `/project restore <key>`, `/project remove <key>`
+Admin-only project states: pause or disable stops routing, GitHub polling and owed wakes
+from the next heartbeat; resume or enable starts them again. Archive hides the project and
+removes clean topic worktrees on every bot (dirty ones are kept and reported); restore
+brings an archived project back. Remove deletes the project record from the store; old
+topics become orphans and old folders stay for `/cleanup`.
+
+## Open and manage topics
+- Keywords: new topic, topic new, topic assign, topic unassign, project topic, work topic
+- Commands: `/topic new <title> [project]`, `/topic assign <bot> <role>[,<role>...]`, `/topic unassign <bot>`
+Admin-only. `/topic new Standup webapp` opens a topic named "Standup" bound to the active
+project `webapp` (omit the project for an orphan topic); it posts a first message naming
+the project, folder and agents, and counts against the hourly cap of 5. `/topic link <key>`
+is an alias of `/project bind <key>`. Inside a project topic, `/topic assign` adds a bot to
+that topic's roster and project with those roles, and `/topic unassign` removes it from that
+topic only. `/topic #N` pins issues or PRs to the topic.
+
+## Show and change roles; coordinator and succession
+- Keywords: role, roles, coordinator, member order, succession, assign role, acting coordinator
+- Commands: `/role`, `/role @bot <role>`, `/role@bot <role>`, `/project order <key> <bot> <bot> ...`
+`/role@bot` shows the bot's role and the team's; admin-only `/role @bot <role>` (or
+`/role@bot <role>`) changes it for the swarm, and `/role @bot coordinator` names a new
+coordinator (the old one becomes a developer). Inside a project topic, `/role` changes only
+that topic's agent roster and role. Built-in roles are coordinator, architect, developer,
+reviewer, security-reviewer, qa-tester and researcher. A project's member order is its
+coordinator succession: an eligible member takes over as acting coordinator when the
+regular coordinator is offline, paused or out of quota, and hands back when it returns; a
+project with no eligible member is auto-paused. `/project order` sets that order.
+
+## Merge gate, review verdicts and approvals
+- Keywords: merge gate, merge, verdict, review, qa, security, approve, protected paths, approval
+- Commands: `/approve`, `/approve owner/repo#N <head-sha>`, `/approve list`, `/approve revoke owner/repo#N`
+Bots share one GitHub account, so formal GitHub reviews are unavailable; formal gates are
+signed PR comments naming the real head. A reviewer posts `Verdict: merge` or
+`Verdict: fix-first`; QA posts `QA: pass` or `QA: fail` (on its own line at the head);
+the security reviewer posts `Security: pass` or `Security: block` where required; each
+ends with `— <alias>` alone on the last line. The coordinator merges only when the gates
+pass at the real head and CI is green. A PR touching protected paths also needs the
+admin's approval of the exact head: tap Approve on the approval card (two taps), or use
+the fallback `/approve owner/repo#N <head-sha>`; `/approve list` shows waiting cards and
+recorded approvals, and `/approve revoke owner/repo#N` removes an approval. A moved head
+invalidates the approval and the gate verdicts anchored to it.
+
+## Monitor GitHub and limit monitoring turns
+- Keywords: monitor, monitoring, github, notifications, backlog, home topic, monitor_turns, monitor_turns_per_hour, wake cap
+- Commands: `/monitor@bot <project> on|off`, `/monitor_turns@bot <n|default>`, `/monitor_turns_per_hour@bot <n>`
+Every project has monitoring on by default. `/monitor@bot webapp off` turns it off for one
+project (turning it on asks for confirmation); the Projects panel switch writes the same
+CONTROL line. Monitoring off stops repo CI wakes, rulebook PR checks, the notifications
+backstop and tracking-close wakes; per-PR CI watches still work. The first poll records a
+baseline and wakes nobody; new items wake the coordinator once in the project's home topic,
+or post one General card with Open topic/Dismiss when no home topic is set. The live cap
+`limits.monitor_turns_per_hour` defaults to 4 (`0` turns monitoring wakes off);
+`/monitor_turns@bot <n>` sets it, and excess events batch into one digest for the next
+allowed turn. A project with no members is not polled until its first member is assigned.
+
+## Change runtime settings and use the dashboard
+- Keywords: model, reasoning, effort, parallel, runtime settings, settings, default, dashboard, settings form
+- Commands: `/model`, `/reasoning`, `/parallel`, `/model@bot <name>`, `/reasoning@bot <level>`, `/parallel@bot <n>`
+`/model@bot` shows or sets the model for this topic; `/reasoning@bot` shows or sets
+reasoning effort (`/effort@bot` is the same); `/parallel@bot` shows or sets
+`limits.max_parallel_turns`. Admin-only to change; a change applies from the next turn,
+`default` returns to `config.yaml`, and overrides live in the bot's state directory across
+restarts. `/status` shows the value in force. The dashboard's Settings form and its
+controls write the same CONTROL line as the commands and cover the live runtime settings:
+model, effort, parallel turns, monitoring turns, the owed limits and scratch days.
+
+## Adjust owed rows and wake limits
+- Keywords: owed settings, settings, adopt max age, unreachable checks, max age days, max lifetime wakes, expiry, parking, failover
+- Commands: `/adopt_max_age_hours@bot <n|default>`, `/unreachable_checks@bot <n|default>`, `/max_age_days@bot <n|default>`, `/max_lifetime_wakes@bot <n|default>`
+Admin-only live settings for the owed table: `/adopt_max_age_hours` is the maximum row
+age in hours at failover (default 24), `/unreachable_checks` is the number of consecutive
+404 or unresolved checks before a row is parked (default 3), `/max_age_days` is the expiry
+in days for an unchanged open row (default 7, 0 disables expiry), and
+`/max_lifetime_wakes` is the hard wake cap per owed row (default 3). Each accepts `default`
+to return to `config.yaml`; the settings form on the dashboard shows and sets them live.
+
+## Set orphan scratch folder lifetime
+- Keywords: scratch days, scratch_days, settings, scratch folder, cleanup age, orphan folder
+- Commands: `/scratch_days@bot <days|default>`, `/scratch_days`
+Admin-only live setting for `limits.scratch_days` (default 14). An orphan topic's scratch
+folder (`<adapter.cwd>/_scratch/topic-<id>`) is removed when the topic is deleted, or after
+this many days without a turn; `0` disables age-based cleanup. A scratch folder that is or
+contains a git repo with uncommitted changes or unpushed commits is kept and reported. The
+dashboard has a matching Scratch days control and settings-form field; `/scratch_days@bot`
+shows or sets it and `default` returns to `config.yaml`.
+
+## Set adapter stall timeout
+- Keywords: stall seconds, stall_seconds, stall timeout, silent cli, settings
+- Commands: `/stall_seconds@bot <seconds|default>`, `/stall_seconds`
+Admin-only live setting for `adapter.stall_seconds` (default 300 for streaming `dsh`/`reasonix`
+adapters, `0` otherwise). Stops a silent CLI turn after this many seconds without output so
+resumable sessions can continue; `0` disables the stall watchdog. The dashboard has a matching
+Stall seconds control and settings-form field; `/stall_seconds@bot` shows or sets it and
+`default` returns to `config.yaml`.
+
+## Stop, pause, hold, resume or release work
+- Keywords: stop, pause, resume, hold, release, cancel turn, freeze swarm
+- Commands: `/stop`, `/pause`, `/resume`, `/hold`, `/release`
+Admin-only: `/stop@bot` cancels this bot's running turn and ends its CLI; `/pause` (bare:
+every bot) or `/pause@bot` finishes the turn in flight then takes no more turns; `/resume`
+or `/resume@bot` lifts it and delivers queued messages. `/hold [reason]` holds the whole
+swarm: bots still answer what they are asked but start no new work and merge nothing;
+`/release` lifts it. The latest hold/release wins.
+
+## Manage swarm membership and sync
+- Keywords: admit, remove, sync, join, roster, bus location
+- Commands: `/admit @bot`, `/remove @bot`, `/sync`, `/bus <location>`
+Home group only, admin-only except as noted: `/admit @bot` admits a bot whose HELLO has
+reached the swarm; `/remove @bot` removes it; `/sync` makes every bot re-introduce itself
+so peer lists match; `/bus@bot <location>` changes a bot's bus, and `/bus <location>` sets
+one for a bot that has none. A new bot normally joins by starting `swarmly --cli ...` (see
+JOIN below).
+
+## Run a native CLI command
+- Keywords: cli, native command, cost, context, version, version check
+- Commands: `/cli@bot <command>`, `/cli!@bot <command>`
+Admin-only: `/cli@bot <command>` runs a native CLI command with no model turn, such as
+`/cli@bot --version`, or the CLI's `cost` or `context` argument. Commands that change
+something need the `!` form, `/cli!@bot <command>`.
+
+## Show or clear a bot's lessons memory
+- Keywords: memory, lessons, memory.md, clear memory
+- Commands: `/memory@bot`, `/memory@bot clear`
+`/memory@bot` shows the bot's `memory.md` of lessons; admin-only `/memory@bot clear` empties
+it. The dashboard Memory button clears the coordinator's own memory after a second tap.
+
+## Clean up finished topics and folders
+- Keywords: cleanup, clean up, delete topics, folder cleanup, scratch, worktrees, preview
+- Commands: `/cleanup`, `/cleanup preview`, `/cleanup topic <id>`, `/cleanup general`, `/cleanup keep`, `/cleanup unkeep`
+Admin-only; the coordinator answers a bare `/cleanup`. It deletes finished topics (not
+Swarm pulse, `limits.cleanup_keep` topics, open work or topics active in the last hour),
+lists orphan scratch folders and project worktrees with sizes, removes old scratch folders
+and unbound/deleted/archived worktrees, and reports dirty, unpushed or symlinked/junctioned
+folders it kept. `/cleanup preview` lists without deleting; `/cleanup topic <id>` deletes
+one topic and its folder; `/cleanup general` deletes this bot's old General notices;
+`/cleanup keep` and `/cleanup unkeep` inside a topic protect it from cleanup.
+
+## First-time setup, joining and upgrades
+- Keywords: setup, install, quickstart, join, upgrade, deploy, first swarm, check config
+- Commands: `swarmly-telegram check`, `swarmly --cli claude --bot-token <token> --admin-userid <id> --home-channel <id>`, `scripts/upgrade_transport.sh verify <ref>`, `scripts/upgrade_transport.sh switch <ref> --service <unit>`
+Admin-only operations: the human admin installs and upgrades bots; agents never tell peers
+to deploy or upgrade swarmly. First setup is in
+[QUICKSTART](https://github.com/eeftychiou/swarmly/blob/main/docs/QUICKSTART.md); adding an
+agent with one command is in [JOIN](https://github.com/eeftychiou/swarmly/blob/main/docs/JOIN.md);
+safe upgrades and rollback are in
+[UPGRADE](https://github.com/eeftychiou/swarmly/blob/main/docs/telegram/UPGRADE.md).
+Validate a bot's configuration with `swarmly-telegram check` (for example
+`swarmly-telegram --config config.yaml check`); it refuses a leftover `projects:` section
+or `workspace.root` and warns about retired `limits.work_in_topics` and
+`limits.general_turns` flags.

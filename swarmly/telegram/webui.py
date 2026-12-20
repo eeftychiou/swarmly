@@ -53,7 +53,8 @@ from swarmly.state import keys as K
 from swarmly.telegram import topic_filter
 from swarmly.state.records import Profile, RecordError, Topic, as_dict
 from swarmly.telegram.drift import RESET_AT as DRIFT_RESET_AT
-from swarmly.telegram.projects import project_members
+from swarmly.telegram.projects import (normalize_topic_pair, parse_topic_members,
+                                       project_members)
 from swarmly.telegram.snapshot import (BUSY, DOWN, FROZEN, IDLE, PAUSED, STUCK, Snapshot)
 
 #: One word per state, and the colour class the page paints it with (#241's vocabulary).
@@ -677,6 +678,9 @@ def _public_project(project: Mapping[str, Any]) -> Dict[str, Any]:
         "enabled": bool(project.get("enabled", True)),
         # 4.4: members are page data (aliases + roles only; never a chat id or a path).
         "members": project_members(project),
+        # #827 / #531: monitoring and whether a home topic is set -- never its thread id.
+        "monitoring": bool(project.get("monitoring", True)),
+        "home_topic": ("set" if project.get("home_topic") is not None else None),
     }
 
 
@@ -777,9 +781,14 @@ def binding_cards(agents: Mapping[str, Any] = (), *, thread: Any,
         profile = dict(profiles.get(key) or {})
         score = drift.get((thread, key))
         turns = session.get("turns")
+        raw_roles = binding.get("roles")
+        if not isinstance(raw_roles, (list, tuple)):
+            role_one = str(binding.get("role") or "").strip()
+            raw_roles = [role_one] if role_one else []
         out.append({
             "agent": str(alias),
             "role": str(binding.get("role") or "").strip() or None,
+            "roles": [str(r) for r in raw_roles if str(r).strip()],
             "runtime": str(binding.get("runtime") or "").strip() or None,
             "model": str(binding.get("model") or "").strip() or None,
             "effort": str(binding.get("effort") or "").strip() or None,
@@ -827,9 +836,45 @@ def topic_cards(*, now: float, topics: Sequence[Any] = (),
             if status not in chosen.topic_states:
                 continue                                # closed topics carry no live work
         thread = data.get("topic_id")
+        project_key = _project_for(data.get("chat_id"), thread, projects, home_chat_id)
+        project_row = next((row for row in (projects or ())
+                            if str(row.get("key") or "") == str(project_key or "")), None)
+        roster = None
+        if project_row is not None and isinstance(thread, int):
+            mapping = parse_topic_members(project_row.get("topic_members"), home_chat_id)
+            pair = normalize_topic_pair(data.get("chat_id"), thread, home_chat_id)
+            if pair in mapping:
+                roster = mapping[pair]
+        raw_agents = data.get("agents") or {}
+        if roster is not None:
+            # #824: the topic's own agent roster counts; roles copied from the project and
+            # changed here are marked so a difference is visible on the card.
+            agents = {}
+            for alias, spec in roster.items():
+                entry = dict(raw_agents.get(alias) or {})
+                roles = [str(r) for r in (spec or {}).get("roles") or [] if str(r).strip()]
+                entry["role"] = roles[0] if roles else ""
+                entry["roles"] = roles
+                agents[alias] = entry
+        else:
+            agents = {alias: dict(entry or {}) for alias, entry in raw_agents.items()}
+            for entry in agents.values():
+                role = str(entry.get("role") or "").strip()
+                entry["roles"] = [role] if role else []
         links = link_cards(data.get("links") or (), now=moment, stall_seconds=stall_seconds)
-        bindings = binding_cards(data.get("agents") or {}, thread=thread, sessions=sessions,
+        bindings = binding_cards(agents, thread=thread, sessions=sessions,
                                  profiles=profiles, drift=drift, now=moment)
+        proj_members = project_members(project_row) if project_row is not None else {}
+        for binding in bindings:
+            roles = [str(r) for r in binding.pop("roles", []) if str(r).strip()]
+            member = next((spec for name, spec in proj_members.items()
+                           if name.lower() == str(binding.get("agent") or "").lower()), None)
+            project_roles = [str(r) for r in ((member or {}).get("roles") or [])]
+            binding["roles"] = roles
+            binding["project_roles"] = project_roles
+            binding["role_differs"] = bool(
+                project_row is not None and
+                sorted(r.lower() for r in roles) != sorted(r.lower() for r in project_roles))
         age = _since(data.get("last_activity"), moment)
         age_days = None if age is None else age / 86400.0
         stale = bool(age is not None and age > STALE_TOPIC_SECONDS)
@@ -845,7 +890,7 @@ def topic_cards(*, now: float, topics: Sequence[Any] = (),
             "updated": age,
             # #596: the grouping and the stale-topic rule, in one place. A stale topic with
             # owed or open assigned work stays expanded; an unknown age is visible and open.
-            "project": _project_for(data.get("chat_id"), thread, projects, home_chat_id),
+            "project": project_key,
             "age_days": (round(age_days, 1) if age_days is not None else None),
             "stale": stale,
             "active_work": active_work,

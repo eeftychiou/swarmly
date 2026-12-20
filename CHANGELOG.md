@@ -14,6 +14,45 @@ All notable changes to this project are documented here. The format follows
   GIT_CONFIG_KEY_0" (exit 128). The dsh adapter now moves the set to `SWARMLY_GIT_CFG_*` and
   a `git` wrapper beside its `gh` one restores it (POSIX host without the sandbox; the
   sandbox gets no guard settings).
+- **The dev brief's test advice follows the role or task.** Developers keep turns short by
+  running the affected test files and leaving the full suite to CI; a bot reviewing a PR is
+  told to run the full suite per AGENTS.md §1, and a review request in the message counts
+  as reviewing even for a developer-role bot. A print timeout on a fresh per-topic
+  Antigravity conversation now remembers the new conversation id, so the topic's continue
+  note fires there too. (#863)
+- **GitHub comments close owed verdict rows only from the swarm's own logins.** Since #858 a
+  signed `Verdict:` comment on a PR closed the debtor's owed row even when a stranger on the
+  public repo posted it. The owed scan now trusts only `github.login`, the optional
+  config-only `github.logins` list, and the account `gh` is authenticated as (read once and
+  cached); with no trusted login it fails closed (logged once) and GitHub comments close
+  nothing, while Telegram verdicts and CI results still close rows. Leave
+  `merge_gate.py` unchanged. (#859)
+- **Antigravity's print timeout follows the turn limit, and a timed-out turn reports what
+  it had.** The default `agy -p` command hard-coded `--print-timeout 20m`, so with
+  `timeout_seconds: 1500` the CLI stopped at 1200s, killed background tasks, and lost the
+  answer; the `antigravity_thread` fallback set it to the full turn limit with no margin.
+  Both now derive `--print-timeout` from `timeout_seconds` minus headroom (23m for 1500s).
+  A print timeout reports agy's `AGY_ERROR` reason (the background task it was waiting on)
+  and any partial answer, drops `NO_REPLY`-only lines, and marks the turn timed out so a
+  topic session continues next turn. The dev-environment brief also tells agents to run the
+  affected test files and leave the full suite to CI instead of running the whole tree in a
+  turn. (#856)
+- **A long Antigravity prompt no longer fails to start with WinError 206.** `agy -p` and
+  `agentapi send-message` both took the whole prompt as one argv element, so a prompt past
+  Windows' 32,767-character command-line limit could not start the process. A prompt over the
+  command-line budget is now written to a private file (the sandbox home when sandboxed) and
+  the CLI is pointed at it by a short instruction; the file is removed after the `agy -p` run,
+  or kept for the live IDE turn to read and pruned within a day on the `agentapi` path. (#855)
+- **A new topic answers at once instead of after its dev environment install.** The first
+  turn in a topic's fresh worktree waited for the whole `.venv` setup (4 to 11 minutes on a
+  Windows host), so a person who opened a second project saw minutes of silence that read as
+  the bot not working on two projects at once (parallel turns were in fact running). A turn
+  now waits at most `devenv.wait` seconds (20 by default); a longer setup goes on in the
+  background, and the prompt says it is not ready yet and which file to wait for before
+  running tests.
+- **Agents repair their own `.venv`.** Every turn's "Dev environment" line, and the QA role,
+  now say the environment is the agent's to manage: a missing package or a version off
+  `uv.lock` is fixed in `.venv` (`uv sync --frozen --all-extras`), not asked of the operator.
 - **Dependencies stay on the known-good aiogram/pydantic pair.** aiogram 3.33+ builds its
   `RichTextUnion` with pydantic's unhashable `FailFast`, so `import aiogram` raises
   `TypeError: unhashable type: 'FailFast'` and test collection dies on a fresh pip env while

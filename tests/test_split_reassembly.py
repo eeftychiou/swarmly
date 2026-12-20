@@ -19,6 +19,7 @@ from swarmly.telegram.adapters import EchoAdapter
 from swarmly.telegram.adapters.base import AdapterReply
 from swarmly.telegram.channel import (MAX_SPLIT_PARTS, SPLIT_TIMEOUT_SECONDS, SplitPart,
                                       split_part)
+from swarmly.telegram.guide import strip_guide_line
 from tests.test_telegram_channel import event, make_channel, make_config, run
 
 
@@ -38,6 +39,7 @@ def receiver() -> tuple:
     channel = make_channel()
     adapter = RecordingEcho()
     channel.adapter = adapter
+    channel._topic_adapter = lambda workdir, suffix: adapter
     return channel, adapter
 
 
@@ -391,7 +393,7 @@ class TestReassembly(unittest.TestCase):
                         await channel.handle_event(event(part, message_id=message_id))
 
                 run(replay())
-                texts = [message.text for message in adapter.seen]
+                texts = [strip_guide_line(message.text) for message in adapter.seen]
                 self.assertEqual(len(texts), 2, [text[:40] for text in texts])
                 self.assertTrue(any(text.endswith(ALPHA) for text in texts),
                                 [text[:40] for text in texts])

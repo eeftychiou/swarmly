@@ -5,7 +5,8 @@ Verified surface (Antigravity CLI operator guide, checked 2026-09-16):
 
 * ``agy -p "<prompt>"`` / ``--print`` — non-interactive one-shot; prints **plain text only**
   (there is no ``--output-format json`` and no result envelope, unlike Codex).
-* ``--print-timeout 20m`` — bounds a print run (default ``5m``); ``--max-turns`` does not exist.
+* ``--print-timeout`` — bounds a print run (default ``5m``); the adapter derives it from
+  ``timeout_seconds`` under a margin (#856). ``--max-turns`` does not exist.
 * ``--model`` — engine selection, e.g. ``'Gemini 3.1 Pro (High)'`` (``agy models`` lists them).
 * ``--add-dir`` — extra context roots; ``--sandbox`` / ``--dangerously-skip-permissions`` —
   launch-time permission overrides.
@@ -20,7 +21,7 @@ Verified surface (Antigravity CLI operator guide, checked 2026-09-16):
 
 Default command::
 
-    agy -p {prompt} --print-timeout 20m
+    agy -p {prompt} --print-timeout <derived from timeout_seconds>
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ import subprocess
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from urllib.parse import unquote, urlparse
 
 from swarmly.telegram.adapters.base import (
@@ -53,16 +54,21 @@ from swarmly.telegram.adapters.base import (
     format_channel_prompt,
     is_batch_file,
     load_state,
+    overlong_prompt_off_argv,
     plain,
     project_line,
     rules_digest,
+    same_session_folder,
     save_state,
+    session_folder_key,
+    temp_prompt_file,
     turn_card,
 )
 from swarmly.telegram import endpoint as endpoint_probe
 from swarmly.telegram.config import (ACTIVE_CONVERSATION_FILENAME,
                                        CONVERSATION_FLAGS, AdapterSettings, ConfigError,
-                                       command_words, names_a_conversation)
+                                       antigravity_print_timeout, command_words,
+                                       names_a_conversation)
 
 
 #: Fragments that mark agentapi's refusal as an ENDPOINT problem -- the live
@@ -217,6 +223,53 @@ def _bound_reason(text: str) -> str:
     if len(flat) > _MAX_REASON_CHARS:
         flat = flat[: _MAX_REASON_CHARS - 1].rstrip() + "…"
     return flat
+
+
+#: A failed agy run's report may name the background task it was waiting on and the partial
+#: answer it had; bounded so the user-visible Telegram error stays readable (#856).
+_MAX_FAILURE_CHARS = 800
+_NO_REPLY_LINE = re.compile(r"^\s*NO_REPLY\s*$")
+
+
+def _bound_failure(text: str) -> str:
+    flat = " ".join(str(text or "").split())
+    if len(flat) > _MAX_FAILURE_CHARS:
+        flat = flat[: _MAX_FAILURE_CHARS - 1].rstrip() + "…"
+    return flat
+
+
+def _trim_answer(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    head = text[:limit].rstrip()
+    return f"{head}\n… [{len(text) - limit} more characters truncated]"
+
+
+def _agy_error_detail(err: str) -> str:
+    """The most useful stderr line: agy's ``AGY_ERROR`` ``short_error`` when present (#856)."""
+    text = err or ""
+    marker = "AGY_ERROR:"
+    idx = text.find(marker)
+    while idx != -1:
+        payload = text[idx + len(marker):].lstrip()
+        try:
+            found, _ = json.JSONDecoder().raw_decode(payload)
+        except ValueError:
+            found = None
+        if isinstance(found, dict):
+            detail = str(found.get("short_error") or found.get("error")
+                         or found.get("message") or "").strip()
+            if detail:
+                return " ".join(detail.split())
+        idx = text.find(marker, idx + 1)
+    for line in reversed(text.splitlines()):
+        if line.strip():
+            return line.strip()
+    return ""
+
+
+def _is_print_timeout(detail: str) -> bool:
+    return "print timeout" in (detail or "").lower()
 
 
 def describe_agentapi_failure(result) -> str:
@@ -730,6 +783,63 @@ def _agy_tokens(usage: Dict[str, Any]) -> Dict[str, int]:
     return found
 
 
+def _agy_json(out: str) -> Optional[Dict[str, Any]]:
+    """The last JSON result object on stdout with a ``response`` key (a notice may precede it)."""
+    text = (out or "").strip()
+    for start in [i for i, ch in enumerate(text) if ch == "{"][::-1][:20]:
+        try:
+            found, end = json.JSONDecoder().raw_decode(text[start:])
+        except ValueError:
+            continue
+        if isinstance(found, dict) and "response" in found and not text[start + end:].strip():
+            return found
+    return None
+
+
+def _agy_meta(data: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if not isinstance(data, dict):
+        return {}
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    meta: Dict[str, Any] = dict(_agy_tokens(usage))
+    if data.get("conversation_id"):
+        meta["conversation"] = str(data["conversation_id"])
+    return meta
+
+
+def _agy_response_text(data: Optional[Dict[str, Any]]) -> str:
+    """The answer agy had so far, with NO_REPLY-only lines dropped (#856)."""
+    if not isinstance(data, dict):
+        return ""
+    lines = [line for line in str(data.get("response") or "").splitlines()
+             if not _NO_REPLY_LINE.match(line)]
+    return "\n".join(lines).strip()
+
+
+def _agy_failure_parts(out: str, err: str, returncode: int
+                       ) -> Tuple[str, Optional[Dict[str, Any]], str]:
+    data = _agy_json(out)
+    partial = _agy_response_text(data)
+    detail = _agy_error_detail(err)
+    if not detail and isinstance(data, dict):
+        detail = str(data.get("error") or "").strip()
+    if not detail and not isinstance(data, dict):
+        for line in reversed((out or "").splitlines()):
+            if line.strip():
+                detail = line.strip()
+                break
+    if not detail:
+        status = str(data.get("status") or "").strip() if isinstance(data, dict) else ""
+        detail = partial or status or f"exit code {returncode}"
+    return detail, data, partial
+
+
+def _agy_failure_summary(out: str, err: str, returncode: int) -> str:
+    detail, _, partial = _agy_failure_parts(out, err, returncode)
+    if partial and partial != detail:
+        detail = f"{detail}; partial response: {partial}"
+    return _bound_failure(detail)
+
+
 class AntigravityAdapter(AntigravityContextMixin, SubprocessAdapter):
     """Drive the Antigravity CLI in print mode, one process per incoming message.
 
@@ -745,10 +855,13 @@ class AntigravityAdapter(AntigravityContextMixin, SubprocessAdapter):
                    "tokens_reasoning")
     WANTS_TOPIC_RECAP = True                  # until a topic has its own conversation
     SESSIONS_STATE = "antigravity-sessions"
+    PROMPT_FILE = True                        # agy -p has no stdin prompt option (#855)
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._topic_conversations: Dict[str, str] = {}
+        # context_id -> the working folder its conversation was started in (#883)
+        self._topic_cwds: Dict[str, str] = {}
         # context_id -> hash of the channel rules its conversation was given: a resumed turn
         # then carries the one-line envelope, not the rules again.
         self._topic_rules: Dict[str, str] = {}
@@ -765,10 +878,23 @@ class AntigravityAdapter(AntigravityContextMixin, SubprocessAdapter):
             if not isinstance(entry, dict):
                 continue
             conv, rules = entry.get("conversation"), entry.get("rules")
-            if isinstance(conv, str) and re.fullmatch(r"[\w-]{8,80}", conv):
-                self._topic_conversations[str(context_id)] = conv
-                if isinstance(rules, str):
-                    self._topic_rules[str(context_id)] = rules
+            if not (isinstance(conv, str) and re.fullmatch(r"[\w-]{8,80}", conv)):
+                continue
+            saved_cwd = entry.get("cwd")
+            if saved_cwd in (None, ""):
+                saved_cwd = None                 # saved before folders were kept: adopt it
+            elif not same_session_folder(saved_cwd, self.settings.cwd):
+                logger.warning("%s: dropping Antigravity conversation %s for %s: its folder "
+                               "%r is not %r", self.alias, conv, context_id, saved_cwd,
+                               session_folder_key(self.settings.cwd))
+                continue
+            self._topic_conversations[str(context_id)] = conv
+            self._topic_cwds[str(context_id)] = session_folder_key(self.settings.cwd)
+            if isinstance(rules, str):
+                self._topic_rules[str(context_id)] = rules
+
+    def _session_cwd(self) -> str:
+        return session_folder_key(self.settings.cwd)
 
     def _per_topic(self) -> bool:
         if (self.settings.conversation or "").strip():
@@ -800,13 +926,16 @@ class AntigravityAdapter(AntigravityContextMixin, SubprocessAdapter):
                                rules: Optional[str] = None) -> None:
         if conv:
             self._topic_conversations[context_id] = conv
+            self._topic_cwds[context_id] = self._session_cwd()
             if rules:
                 self._topic_rules[context_id] = rules
         else:
             self._topic_conversations.pop(context_id, None)
+            self._topic_cwds.pop(context_id, None)
             self._topic_rules.pop(context_id, None)
         save_state(self._state_path, {
-            key: {"conversation": value, "rules": self._topic_rules.get(key)}
+            key: {"conversation": value, "rules": self._topic_rules.get(key),
+                  "cwd": self._topic_cwds.get(key)}
             for key, value in self._topic_conversations.items()},
             f"{self.alias}: Antigravity sessions")
 
@@ -822,6 +951,17 @@ class AntigravityAdapter(AntigravityContextMixin, SubprocessAdapter):
         lock = self._topic_turns.setdefault(context_id, asyncio.Lock())
         async with lock:
             conv = self.conversation_for(context_id)
+            folder_changed = bool(
+                conv and self._topic_cwds.get(context_id)
+                and self._topic_cwds[context_id] != self._session_cwd())
+            if folder_changed:
+                logger.warning("%s: Antigravity conversation %s for %s was started in %s, "
+                               "now %s; starting a new one", self.alias, conv, context_id,
+                               self._topic_cwds.get(context_id), self._session_cwd())
+                self._remember_conversation(context_id, None)
+                conv = None
+                if message.fresh_text:          # a new conversation needs the task
+                    message = dataclasses.replace(message, text=message.fresh_text)
             if conv and conv not in await asyncio.to_thread(self._known_conversations):
                 # agy does not fail on an unknown id: it starts an empty conversation.
                 logger.warning("%s: conversation %s for %s is gone; starting a new one",
@@ -852,14 +992,16 @@ class AntigravityAdapter(AntigravityContextMixin, SubprocessAdapter):
                 reply = await SubprocessAdapter.respond(self, message)
                 new = (await asyncio.to_thread(self._known_conversations)) - before
             reported = (reply.meta or {}).get("conversation") if reply is not None else None
-            if reply is not None and reply.ok and reported and \
-                    str(reported) in (new or await asyncio.to_thread(self._known_conversations)):
+            known = await asyncio.to_thread(self._known_conversations)
+            if reply is not None and reported and str(reported) in (new or known):
                 new = {str(reported)}                  # the reply says which one it was
-            if reply is not None and reply.ok and len(new) == 1:
+            if reply is not None and len(new) == 1:
                 found = next(iter(new))
-                logger.info("%s: discussion %s continues in conversation %s", self.alias,
-                            context_id, found)
-                self._remember_conversation(context_id, found, self._rules_digest(message))
+                logger.info("%s: discussion %s continues in conversation %s%s", self.alias,
+                            context_id, found,
+                            "" if reply.ok else " (the turn failed; kept for its continuation)")
+                self._remember_conversation(
+                    context_id, found, self._rules_digest(message) if reply.ok else None)
             elif reply is not None and reply.ok:
                 logger.warning("%s: could not tell which conversation agy stored for %s "
                                "(%d new); this discussion stays one run per message",
@@ -868,10 +1010,11 @@ class AntigravityAdapter(AntigravityContextMixin, SubprocessAdapter):
 
     @classmethod
     def default_settings(cls, cwd: Optional[str] = None, model: Optional[str] = None,
-                         print_timeout: str = "20m", timeout_seconds: int = 1500,
+                         print_timeout: Optional[str] = None, timeout_seconds: int = 1500,
                          sandbox: bool = False,
                          skip_permissions: bool = True,
                          conversation: Optional[str] = None) -> AdapterSettings:
+        print_timeout = print_timeout or antigravity_print_timeout(timeout_seconds)
         parts = ["agy", "-p", "{prompt}", "--print-timeout", print_timeout]
         if skip_permissions:
             parts.append("--dangerously-skip-permissions")
@@ -951,31 +1094,41 @@ class AntigravityAdapter(AntigravityContextMixin, SubprocessAdapter):
     def parse_output(self, out: str, duration: float) -> AdapterReply:
         """The JSON result of ``--output-format json``; plain text when it is not JSON (a
         custom command, an older agy)."""
-        text = (out or "").strip()
-        data = None
-        # The result is the last JSON object on stdout: a notice printed before it (an update
-        # banner, a warning) must not turn the whole blob into the reply.
-        for start in [i for i, ch in enumerate(text) if ch == "{"][::-1][:20]:
-            try:
-                found, end = json.JSONDecoder().raw_decode(text[start:])
-            except ValueError:
-                continue
-            if isinstance(found, dict) and "response" in found and not text[start + end:].strip():
-                data = found
-                break
+        data = _agy_json(out)
         if not isinstance(data, dict) or "response" not in data:
             return super().parse_output(out, duration)
-        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-        meta: Dict[str, Any] = dict(_agy_tokens(usage))
-        if data.get("conversation_id"):
-            meta["conversation"] = str(data["conversation_id"])
+        meta = _agy_meta(data)
         status = str(data.get("status") or "SUCCESS").upper()
-        response = self.trim(str(data.get("response") or ""))
         if status != "SUCCESS":
-            reason = str(data.get("error") or response or status)
+            detail = str(data.get("error") or "").strip()
+            partial = _agy_response_text(data)
+            if partial and partial != detail:
+                detail = f"{detail}; partial response: {partial}" if detail else partial
+            reason = detail or status
             return AdapterReply(text="", ok=False, error=f"Antigravity: {reason}",
                                 duration_seconds=duration, meta=meta)
+        response = self.trim(str(data.get("response") or ""))
         return AdapterReply(text=response, duration_seconds=duration, meta=meta)
+
+    def failure_summary(self, out: str, err: str, returncode: int) -> str:
+        return _agy_failure_summary(out, err, returncode)
+
+    def failure_text(self, out: str, err: str, returncode: int) -> str:
+        partial = _agy_response_text(_agy_json(out))
+        return self.trim(partial) if partial else ""
+
+    def failure_meta(self, out: str, err: str, returncode: int) -> Dict[str, Any]:
+        detail, data, _ = _agy_failure_parts(out, err, returncode)
+        meta = _agy_meta(data)
+        if _is_print_timeout(detail) or _is_print_timeout(err):
+            meta["timed_out"] = True
+        return meta
+
+    def partial_text(self, out: str) -> str:
+        return _agy_response_text(_agy_json(out))
+
+    def partial_meta(self, out: str, err: str) -> Dict[str, Any]:
+        return _agy_meta(_agy_json(out))
 
     async def respond(self, message: IncomingMessage) -> Optional[AdapterReply]:
         if not self.settings.enabled:
@@ -1116,8 +1269,8 @@ class AntigravityThreadAdapter(AntigravityContextMixin, AgentAdapter):
         return True
 
     def build_fallback_argv(self, prompt: str, conversation_id: str) -> list[str]:
-        timeout_min = max(1, int(self.settings.timeout_seconds / 60))
-        argv = ["agy", "-p", prompt, "--print-timeout", f"{timeout_min}m"]
+        print_timeout = antigravity_print_timeout(self.settings.timeout_seconds)
+        argv = ["agy", "-p", prompt, "--print-timeout", print_timeout]
         if skips_approvals(self.settings):
             argv.append("--dangerously-skip-permissions")
         if sandboxed(self.settings):
@@ -1221,6 +1374,7 @@ class AntigravityThreadAdapter(AntigravityContextMixin, AgentAdapter):
         # measured, not assumed: an endpoint counts only once agentapi has
         # actually answered from it.
         endpoint_address: Optional[str] = None
+        agentapi_prompt_cleanup: Optional[Callable[[], None]] = None
         if agentapi_res:
             agentapi_cmd = ([agentapi_res] if isinstance(agentapi_res, str)
                             else list(agentapi_res))
@@ -1231,6 +1385,8 @@ class AntigravityThreadAdapter(AntigravityContextMixin, AgentAdapter):
                 conv_id,
                 prompt,
             ]
+            argv, agentapi_prompt_cleanup = overlong_prompt_off_argv(
+                argv, prompt, temp_prompt_file)
             # Two attempts at most: the first with whatever endpoint we have, the
             # second (only if the first failed for an ENDPOINT reason) with a
             # freshly probed one. A stale port or a stale credential survives an
@@ -1327,6 +1483,10 @@ class AntigravityThreadAdapter(AntigravityContextMixin, AgentAdapter):
                     )
                     break
                 break
+        if agentapi_prompt_cleanup is not None:
+            # No queue call succeeded: nothing will read the file, so remove it now.
+            agentapi_prompt_cleanup()
+            agentapi_prompt_cleanup = None
         # NOTE (issue #85): when ``agentapi`` is simply not resolvable we do NOT
         # record a fallback reason. The class docstring treats an absent agentapi
         # as a supported headless/CI configuration ("gracefully falls back to
@@ -1376,7 +1536,8 @@ class AntigravityThreadAdapter(AntigravityContextMixin, AgentAdapter):
                 fallback_rc, fallback_reason,
             )
         self.sync_conversation_to_cli(conv_id)
-        argv = self.build_fallback_argv(prompt, conv_id)
+        argv, prompt_cleanup = overlong_prompt_off_argv(
+            self.build_fallback_argv(prompt, conv_id), prompt, temp_prompt_file)
         try:
             result = await asyncio.to_thread(
                 subprocess.run,
@@ -1400,11 +1561,23 @@ class AntigravityThreadAdapter(AntigravityContextMixin, AgentAdapter):
             return AdapterReply(ok=False, error=f"{self.alias} could not start: {exc}")
         except OSError as exc:
             return AdapterReply(ok=False, error=f"{self.alias} thread execution failed: {exc}")
+        finally:
+            if prompt_cleanup is not None:
+                prompt_cleanup()
 
         if result.returncode != 0:
-            detail = (result.stderr or result.stdout or "").strip().splitlines()
-            summary = detail[-1] if detail else f"exit code {result.returncode}"
-            return AdapterReply(ok=False, error=f"{self.alias} thread execution failed: {summary}")
+            out, err = result.stdout or "", result.stderr or ""
+            summary = _agy_failure_summary(out, err, result.returncode)
+            detail, data, partial = _agy_failure_parts(out, err, result.returncode)
+            meta: Dict[str, Any] = {"returncode": result.returncode, **_agy_meta(data)}
+            if _is_print_timeout(detail) or _is_print_timeout(err):
+                meta["timed_out"] = True
+            return AdapterReply(
+                ok=False,
+                text=_trim_answer(partial, self.settings.max_output_chars) if partial else "",
+                error=f"{self.alias} thread execution failed: {summary}",
+                meta=meta,
+            )
 
         self.sync_conversation_to_ide(conv_id)
 

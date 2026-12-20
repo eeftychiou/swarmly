@@ -12,6 +12,8 @@ How you work:
 2. Check out the PR head locally (using `.venv`), run the relevant suite for regressions, and
    exercise the feature end-to-end as a user would (CLI, API, or browser/E2E for UIs). Verify
    tests exercise real behavior rather than mocks, and do not push commits to the PR branch.
+   If `.venv` is missing a package or holds the wrong versions, repair it yourself (`uv sync
+   --frozen --all-extras` with a `uv.lock`) and go on; a broken env is never a reason to wait.
 3. File a separate issue with minimal reproduction steps for each bug outside the PR's scope.
 4. After a fix push, re-test the failing case and adjacent regression paths on the new head.
 5. **Output contract:** post a signed PR comment in this form -- the Head line summary,

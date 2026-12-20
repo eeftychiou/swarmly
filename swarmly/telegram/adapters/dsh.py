@@ -74,6 +74,11 @@ EFFORTS = {"low": "low", "medium": "high", "high": "high", "xhigh": "max", "max"
 
 _PATCH_NAME = re.compile(r"[^A-Za-z0-9._-]+")
 
+#: dsh's refusal when a session exists but belongs to another working folder:
+#: ``session "<id>" was recorded in "<folder>", not "<folder>"`` (#883). The tail is not
+#: matched because ``failure_summary`` caps the line at 200 characters.
+_WRONG_FOLDER = re.compile(r'session ".+?" was recorded in "', re.I)
+
 #: dsh's bash tool runs every command with the variables named like
 #: ``/KEY|PASSWORD|SECRET|TOKEN/i`` removed (@deepseek-ai/dsh-subprocess, scrubbedParentEnv),
 #: and has no setting to keep one. Every name gh reads its token from contains TOKEN, so the
@@ -363,9 +368,15 @@ class DshAdapter(ReasonixAdapter):
         return head + tail
 
     # -- output -----------------------------------------------------------------------
+    def _is_lost_session_line(self, line: str) -> bool:
+        return super()._is_lost_session_line(line) or bool(_WRONG_FOLDER.search(line))
+
     def failure_summary(self, out: str, err: str, returncode: int) -> str:
-        for line in f"{err}\n{out}".splitlines():
-            if self.LOST_SESSION in line:
+        # The folder refusal is a dsh diagnostic, on stderr; stdout can carry the model's
+        # own text and tool output, which may quote this wording. The base failure_meta
+        # only marks a lost session from this stderr scan (#891).
+        for line in err.splitlines():
+            if self._is_lost_session_line(line):
                 return line.strip()[:200]
         events, final = parse_events(out)
         if final is not None and final.get("reason"):
@@ -374,6 +385,39 @@ class DshAdapter(ReasonixAdapter):
             if event.get("type") == "error" and event.get("message"):
                 return str(event["message"])[:200]
         return SubprocessAdapter.failure_summary(self, out, err, returncode)
+
+    def partial_meta(self, out: str, err: str) -> Dict[str, Any]:
+        events, final = parse_events(out)
+        if not events:
+            return {}
+        meta: Dict[str, Any] = {}
+        session = (final or {}).get("sessionId") or next(
+            (e.get("sessionId") for e in events if e.get("type") == "session"), None)
+        if session:
+            meta["session_id"] = str(session)
+        totals: Dict[str, int] = {}
+        steps = 0
+        for event in events:
+            if event.get("type") == "status" and event.get("phase") == "step_end":
+                steps += 1
+                for key, value in usage_tokens(event).items():
+                    totals[key] = totals.get(key, 0) + value
+        meta.update(totals)
+        if steps:
+            meta["num_turns"] = steps
+        return meta
+
+    def partial_text(self, out: str) -> str:
+        events, final = parse_events(out)
+        if final is not None and final.get("text"):
+            return str(final["text"]).strip()
+        chunks: List[str] = []
+        for event in events:
+            if event.get("type") == "text":
+                piece = event.get("text") or event.get("delta") or event.get("content") or ""
+                if piece:
+                    chunks.append(str(piece))
+        return "".join(chunks).strip()
 
     def parse_output(self, out: str, duration: float) -> AdapterReply:
         events, final = parse_events(out)

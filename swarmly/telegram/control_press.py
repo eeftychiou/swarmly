@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import secrets
 import time
+from urllib.parse import quote
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -108,6 +109,11 @@ MAX_CALLBACK_BYTES = 64
 #: The most a picked value may be, so a long model name cannot push the callback over the
 #: limit and make Telegram reject the whole keyboard.
 MAX_VALUE_CHARS = 32
+
+#: Controls whose note value is free text rather than a picked token: the value is
+#: percent-encoded so a title can hold spaces, and may be longer than a picker's value.
+LONG_VALUE_ACTIONS = ("topic.new",)
+LONG_VALUE_CHARS = 512
 
 
 @dataclass(frozen=True)
@@ -259,7 +265,9 @@ class PressPolicy:
             # rule still cannot carry it out -- but the page is never handed a dead code.
             return Decision(REFUSED, command=command, reason=ACTION_REFUSED,
                             action=command.action, target=command.target, text=said)
-        if command.value and found.one_tap:
+        one_tap_values = {str(v).strip().lower() for v in found.one_tap_values}
+        if command.value and (found.one_tap
+                              or str(command.value).strip().lower() in one_tap_values):
             # A settings form (#451): #153's second tap is for a press that *changes* what
             # runs -- and the admin's complaint was that setting a model took two presses.
             # This one starts nothing and stops nothing, so it is one tap and one line.
@@ -375,7 +383,10 @@ class PressPolicy:
         """
         when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(moment))
         state = "done" if done else "asked"
-        picked = "".join(str(value).split())[:MAX_VALUE_CHARS] if value else ""
+        if value and action in LONG_VALUE_ACTIONS:
+            picked = quote(str(value), safe="")[:LONG_VALUE_CHARS]
+        else:
+            picked = "".join(str(value).split())[:MAX_VALUE_CHARS] if value else ""
         return (f"CONTROL {action} target={target or 'self'}"
                 f"{' value=' + picked if picked else ''} by={actor or 'unknown'} "
                 f"at={when} state={state}")

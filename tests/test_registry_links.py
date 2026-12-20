@@ -605,10 +605,51 @@ class RoutingAndGitHubTests(unittest.TestCase):
         link = self.link_with_topics()
         self.assertEqual(link.topic_for_refs(["#12"]), (-100, 55))
         self.assertEqual(link.topic_for_refs(["#40"]), (-100, 66))
-        self.assertIsNone(link.topic_for_refs(["#7"]), "a closed item routes nothing")
         self.assertIsNone(link.topic_for_refs(["#999"]))
         self.assertEqual(link.topic_for_refs(["#13"]), (-100, 88), "a titled link routes")
         self.assertIsNone(link.topic_for_refs(["#41"]), "another repo's #41 is not ours")
+        self.assertEqual(link.topic_for_refs(["#12"], role="work"), (-100, 55))
+        self.assertIsNone(link.topic_for_refs(["#12"], role="tracking"),
+                          "a work link is not a tracking link")
+        # #886: synchronous topic_for_refs stays open-only; the watcher asks
+        # closed_topic_for_refs only after checking GitHub says the item is open.
+        self.assertIsNone(link.topic_for_refs(["#7"]), "closed links are not open links")
+        self.assertEqual(link.closed_topic_for_refs(["#7"]), (-100, 77))
+        asyncio.run(link.registry_command(SimpleNamespace(
+            text="/link #12 as work", author_id=1, author_is_bot=False, chat_id=-100,
+            thread_id=33)))
+        asyncio.run(link.registry_command(SimpleNamespace(
+            text="/phase #12 done", author_id=1, author_is_bot=False, chat_id=-100,
+            thread_id=33)))
+        self.assertEqual(link.open_topic_for_refs(["#12"]), (-100, 55),
+                         "the open link outranks the closed one")
+        self.assertEqual(link.closed_topic_for_refs(["#12"]), (-100, 33))
+        # A tracking link lives in topic 99: the tracking role finds it and only it.
+        flow = LinkFlowTests()
+        link = flow.link()
+
+        def command(text, thread):
+            return asyncio.run(link.registry_command(SimpleNamespace(
+                text=text, author_id=1, author_is_bot=False, chat_id=-100, thread_id=thread)))
+        command("/link #34 as tracking", 99)
+        command("/link #34 as reference", 88)
+        self.assertEqual(link.topic_for_refs(["#34"], role="tracking"), (-100, 99))
+        self.assertEqual(link.topic_for_refs(["#34"], role="reference"), (-100, 88))
+        self.assertIsNone(link.topic_for_refs(["#34"], role="work"))
+
+    def test_closed_link_lookup_matches_work_links_only(self):
+        """#886 review: only a work link can be closed and reopened; a stray status on a
+        tracking/reference link is never a closed-link route."""
+        link = self.link_with_topics()
+        data = link.store.read("topic/55")
+        data["links"].append({
+            "id": "L9", "provider": "github", "kind": "issue",
+            "ref": "https://github.com/o/r/issues/77", "role": "tracking",
+            "added_by": "Claudebot", "added_at": "2026-12-18T10:00:00Z",
+            "status": "closed",
+        })
+        asyncio.run(link.store.write("topic/55", data))
+        self.assertIsNone(link.closed_topic_for_refs(["#77"], repo="o/r"))
 
     def test_two_repos_never_guess_a_bare_number_518(self):
         """#518: with two projects, a bare #N in an unbound topic went to the first project's
@@ -775,13 +816,14 @@ class ReviewFixesTests(unittest.TestCase):
     def test_the_newest_work_link_wins_and_a_pin_re_adds_an_existing_one(self):
         link = self.link()
 
-        async def coordinator_links():
-            link.note_reply(-100, 33, "LINK: #12 as work")
-            await asyncio.gather(*link._tasks)
+        async def admin_links():
+            await link.registry_command(SimpleNamespace(
+                text="/link #12 as work", author_id=1, author_is_bot=False,
+                chat_id=-100, thread_id=33))
         link.clock.t += 60
-        asyncio.run(coordinator_links())
+        asyncio.run(admin_links())
         self.assertEqual(Topic.from_dict(link.store.read("topic/33")).link("L1").added_by,
-                         "claudebot")
+                         "admin:1")
         self.assertEqual(link.topic_for_refs(["#12"]), (-100, 33), "work moved to topic 33")
         link.clock.t += 60
         self.run_spawned(link, lambda: link.note_pin(-100, 55, ["#12"], 1))

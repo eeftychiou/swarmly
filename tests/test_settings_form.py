@@ -46,8 +46,10 @@ class TestTheSettingsTable(unittest.TestCase):
 
     def test_the_form_offers_the_settings_a_turn_takes_a_flag_for(self):
         self.assertEqual(ct.SETTING_KEYS, ("model", "effort", "max_parallel_turns",
+                                           "monitor_turns_per_hour",
                                            "adopt_max_age_hours", "unreachable_checks",
-                                           "max_age_days", "max_lifetime_wakes"))
+                                           "max_age_days", "max_lifetime_wakes",
+                                           "scratch_days", "stall_seconds"))
         for key, action in ct.SETTING_ACTIONS:
             self.assertEqual(ct.control(action).action, action)
             self.assertEqual(ct.setting_action(key), action)
@@ -383,7 +385,8 @@ class TestTheSettingsViewOnThePage(unittest.TestCase):
         fields = {field["key"]: field for field in row["settings"]["DeepSeek"]}
         self.assertEqual(sorted(fields), [
             "adopt_max_age_hours", "effort", "max_age_days", "max_lifetime_wakes",
-            "max_parallel_turns", "model", "unreachable_checks",
+            "max_parallel_turns", "model", "monitor_turns_per_hour", "scratch_days",
+            "stall_seconds", "unreachable_checks",
         ])
         self.assertIn("choices", fields["model"])
 

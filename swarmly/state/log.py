@@ -28,10 +28,13 @@ import bisect
 import copy
 import hashlib
 import json
+import logging
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from swarmly.state import keys as K
+
+logger = logging.getLogger(__name__)
 
 SNAPSHOT_VERSION = 1
 
@@ -437,15 +440,21 @@ class StateLog:
             log._refold()
         return log
 
-    def rebase(self, data: Dict[str, Any]) -> bool:
+    def rebase(self, data: Dict[str, Any], *, trust: bool = False) -> bool:
         """Adopt a newer snapshot, keeping the ops this reader has after it. True if adopted.
 
         A snapshot is refused when it is older than this reader's base, or when its lease term
         is behind the term this reader knows (§1b: a snapshot from an older term is ignored,
-        as any stale write is). And it never replaces what this reader knows: an entry this
-        reader holds with a higher (term, position) than the snapshot's is kept, because a
+        as any stale write is). And it normally never replaces what this reader knows: an entry
+        this reader holds with a higher (term, position) than the snapshot's is kept, because a
         deposed holder that missed its successor's claim can still post a snapshot *later* in
         the log that lacks the successor's writes (review, #263).
+
+        ``trust=True`` is the divergence repair (#477/#834): the snapshot becomes authoritative
+        for every position up to its ``last_pos`` and local entries missing from it are dropped.
+        A reader can otherwise hold an op the pin lacks for ever -- a line the snapshot holder
+        never folded, so the merge keeps the reader's copy and the swarm stays split across
+        every later snapshot. The same stale-snapshot refusals above still protect the reader.
         """
         newer = StateLog.from_snapshot(data)
         if newer.base_pos < self.base_pos:
@@ -456,12 +465,20 @@ class StateLog:
             # The same term, claimed later by another bot that missed the first claim.
             return False
         merged = {k: copy.deepcopy(v) for k, v in newer.base.items()}
-        for key, mine in self.entries.items():
-            if mine.pos > newer.base_pos:
-                continue                               # an op after the snapshot: re-applied
-            theirs = merged.get(key)
-            if theirs is None or self._mine_wins(key, mine, theirs):
-                merged[key] = copy.deepcopy(mine)
+        if trust:
+            for key, mine in self.entries.items():
+                if mine.pos <= newer.base_pos and key not in merged:
+                    logger.warning(
+                        "state: resync dropped local entry %s (term %s, pos %s); "
+                        "the pin at p%s does not have it",
+                        key, mine.term, mine.pos, newer.base_pos)
+        else:
+            for key, mine in self.entries.items():
+                if mine.pos > newer.base_pos:
+                    continue                           # an op after the snapshot: re-applied
+                theirs = merged.get(key)
+                if theirs is None or self._mine_wins(key, mine, theirs):
+                    merged[key] = copy.deepcopy(mine)
         later = [o for o in self.ops if o.pos > newer.base_pos]
         self.base, self.base_pos, self.ops = merged, newer.base_pos, later
         self._refold()

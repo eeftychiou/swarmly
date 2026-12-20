@@ -53,7 +53,7 @@ PARALLEL_CHOICES: Tuple[str, ...] = tuple(str(n) for n in range(1, 9))
 PROJECT_ACTIONS: Tuple[str, ...] = (
     "project.add", "project.assign", "project.unassign", "project.order",
     "project.pause", "project.resume", "project.archive")
-PROJECT_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+PROJECT_KEY_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_.-]*$")
 #: What the page draws for a project: one typed field per action, pressed with the key as
 #: its target. The add row is drawn once in the Projects panel, the rest on each card.
 PROJECT_ROWS: Tuple[Tuple[str, str, str, str, str], ...] = (
@@ -141,6 +141,18 @@ class DeskActions:
             {"key": "max_parallel_turns", "label": "Max parallel turns",
              "value": str(row.max_parallel_turns or ""),
              "choices": _pairs(PARALLEL_CHOICES)},
+            {"key": "monitor_turns_per_hour", "label": "Monitoring turns per hour",
+             "value": ("" if getattr(row, "monitor_turns_per_hour", None) is None
+                       else str(row.monitor_turns_per_hour)),
+             "choices": _pairs(("0", "1", "2", "3", "4", "5", "6", "8", "10", "12", "24"))},
+            {"key": "scratch_days", "label": "Scratch days",
+             "value": ("" if getattr(row, "scratch_days", None) is None
+                       else str(row.scratch_days)),
+             "choices": _pairs(("7", "14", "30", "0"))},
+            {"key": "stall_seconds", "label": "Stall seconds",
+             "value": ("" if getattr(row, "stall_seconds", None) is None
+                       else str(row.stall_seconds)),
+             "choices": _pairs(("0", "60", "120", "300", "600"))},
         ]
 
     def _per_bot_choices(self, action: str,
@@ -153,6 +165,12 @@ class DeskActions:
                 out[alias] = _pairs(row.efforts)
             elif action == "bot.parallel":
                 out[alias] = _pairs(PARALLEL_CHOICES)
+            elif action == "bot.monitor_turns":
+                out[alias] = _pairs(("0", "1", "2", "3", "4", "5", "6", "8", "10", "12", "24"))
+            elif action == "bot.scratch_days":
+                out[alias] = _pairs(("7", "14", "30", "0"))
+            elif action == "bot.stall_seconds":
+                out[alias] = _pairs(("0", "60", "120", "300", "600"))
             else:
                 out[alias] = []
         return out
@@ -228,7 +246,7 @@ class DeskActions:
     async def _project_write(self, key: str, build: Any) -> Tuple[str, bool, str]:
         """CAS one project record like the command does, through the desk's admin door."""
         link = self.state.link
-        for _ in range(3):
+        for _ in range(8):
             await link.store.refresh()
             current = link.store.read(K.project(key))
             ok, payload, message = build(current)
@@ -260,7 +278,7 @@ class DeskActions:
                            current: Optional[Dict[str, Any]]) -> str:
         """The command's duplicate rule: one record per key, one per repo (#606)."""
         if current is not None:
-            return f"Project '{key}' already exists; pass a different key."
+            return f"Project '{key}' already exists; pass a different name."
         for other_key, record in read_store_projects(self.state.link.store).items():
             if other_key != key and str(record.get("repo") or "").strip().lower() \
                     == repo.lower():
@@ -277,8 +295,8 @@ class DeskActions:
                     False, "")
         key = tokens[1] if len(tokens) == 2 else project_key_for(repo)
         if not PROJECT_KEY_RE.fullmatch(key):
-            return (f"Invalid project key {key!r}: use letters, digits, '.', '-' or '_'.",
-                    False, key)
+            return (f"Invalid project key {key!r}: use letters, digits, '.', '-' or '_' "
+                    "and do not start with '.'.", False, key)
 
         def build(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
             duplicate = self._duplicate_project(key, repo, current)
@@ -286,10 +304,11 @@ class DeskActions:
                 return False, None, duplicate
             payload = self._stamped({
                 "repo": repo, "topics": [], "state": "active", "enabled": True,
-                "members": {}, "worktrees": False, "reply_chars": None})
+                "members": {}, "worktrees": False, "reply_chars": None,
+                "monitoring": True, "home_topic": None})
             return True, payload, f"Project '{key}' added (repo={repo}, state=active)."
 
-        # §5.4 parity with ``/project add``: check duplicates and readability first, then
+        # §5.4 parity with ``/project new``: check duplicates and readability first, then
         # re-check the duplicate under the lock inside the CAS (the store CAS is per key,
         # so two adds of one repo under different keys need this lock).
         await self.state.link.store.refresh()
@@ -314,19 +333,18 @@ class DeskActions:
         try:
             roles = role_rules.normalize_roles(tokens[1:])
         except role_rules.UnknownRole as exc:
-            return (f"Unknown role '{exc}'. Roles: {', '.join(role_rules.ROLES)}.",
+            return (role_rules.unknown_role_line(str(exc), role_rules.ROLES),
                     False, key)
         if not roles:
             return "Usage: assign <bot> <role>[,<role>...]", False, key
-        reason = role_rules.check_roles(roles)
-        if reason:
-            return f"Cannot assign {bot} to '{key}': {reason}.", False, key
-
         def build(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
             if current is None:
                 return False, None, f"Unknown project '{key}'."
             members = project_members(current)
             alias = next((name for name in members if name.lower() == bot.lower()), bot)
+            reason = role_rules.check_roles(roles)
+            if reason:
+                return False, None, f"Cannot assign {alias} to '{key}': {reason}."
             ordered = dict(members)
             ordered[alias] = {"roles": list(roles)}
             refusal = self._coordinator_reason(ordered, key, alias, "assign")
@@ -335,7 +353,8 @@ class DeskActions:
             payload = self._stamped({**current, "members": ordered})
             return True, payload, f"Assigned {alias} to '{key}' as {', '.join(roles)}."
 
-        return await self._project_write(key, build)
+        async with self._project_lock:
+            return await self._project_write(key, build)
 
     async def _project_unassign(self, key: str, value: str) -> Tuple[str, bool, str]:
         tokens = value.split()
@@ -355,10 +374,26 @@ class DeskActions:
             refusal = self._coordinator_reason(ordered, key, alias, "unassign")
             if refusal:
                 return False, None, refusal
-            payload = self._stamped({**current, "members": ordered})
+            # #824: remove the bot from every per-topic roster too, in the same write.
+            mapping = dict(current.get("topic_members") or {}) \
+                if isinstance(current.get("topic_members"), dict) else {}
+            if mapping:
+                cleaned = {}
+                for topic_key, roster in mapping.items():
+                    if not isinstance(roster, dict):
+                        cleaned[topic_key] = roster
+                        continue
+                    cleaned[topic_key] = {
+                        name: spec for name, spec in roster.items()
+                        if name.lower() != alias.lower()}
+                payload = {**current, "members": ordered, "topic_members": cleaned}
+            else:
+                payload = {**current, "members": ordered}
+            payload = self._stamped(payload)
             return True, payload, f"Unassigned {alias} from '{key}'."
 
-        return await self._project_write(key, build)
+        async with self._project_lock:
+            return await self._project_write(key, build)
 
     async def _project_order(self, key: str, value: str) -> Tuple[str, bool, str]:
         names = value.split()
@@ -390,7 +425,8 @@ class DeskActions:
             payload = self._stamped({**current, "members": ordered})
             return True, payload, f"Order for '{key}': " + " \u2192 ".join(ordered) + "."
 
-        return await self._project_write(key, build)
+        async with self._project_lock:
+            return await self._project_write(key, build)
 
     async def _project_state(self, key: str, action: str) -> Tuple[str, bool, str]:
         """#607's states (§5.1): ``state`` is the record's word, ``enabled`` rides beside it."""
@@ -427,7 +463,48 @@ class DeskActions:
         here is the desk, which has no agent to pause. A per-bot action without a target is
         refused before this is reached (see :meth:`act`).
         """
-        return target or ("*" if action.startswith("swarm.") else "")
+        return target or ("*" if action.startswith("swarm.") or action == "topic.new"
+                          else "")
+
+    def _topic_new_problem(self, value: str) -> str:
+        """Why a ``topic.new`` form value cannot be sent, or ``""``; nothing is recorded."""
+        from swarmly.telegram.topic_open import TOPIC_NEW_USAGE, parse_topic_new
+        rows = self.state.projects() if self.state is not None else []
+        names: set = set()
+        for row in rows:
+            names.add(str(row.get("key") or "").strip().lower())
+            repo = str(row.get("repo") or "").strip().lower()
+            if repo:
+                names.add(repo)
+                if "/" in repo:
+                    names.add(repo.split("/", 1)[1])
+        names.discard("")
+        title, project_token = parse_topic_new(value, names)
+        if not title.strip():
+            return TOPIC_NEW_USAGE
+        if not project_token:
+            return ""
+        wanted = project_token.strip().lstrip("@").lower()
+        matches = []
+        for row in rows:
+            names = {str(row.get("key") or "").strip().lower()}
+            repo = str(row.get("repo") or "").strip().lower()
+            if repo:
+                names.add(repo)
+                if "/" in repo:
+                    names.add(repo.split("/", 1)[1])
+            if wanted in names:
+                matches.append(row)
+        if not matches:
+            return (f"Unknown project '{project_token}'. Create it with "
+                    "/project new <name> [url] first.")
+        if len(matches) > 1:
+            return f"'{project_token}' names more than one project; type the project key."
+        row = matches[0]
+        if not row.get("enabled", True):
+            state = str(row.get("state") or "paused")
+            return f"Project '{row.get('key')}' is {state}, not active."
+        return ""
 
     async def act(self, request: Mapping[str, Any]) -> Dict[str, Any]:
         """Carry out one page press: refuse, ask again, or post the desk's CONTROL note."""
@@ -455,8 +532,27 @@ class DeskActions:
             # page press. The desk must not even put it on the wire.
             return self._answer(RELEASE_IN_TELEGRAM, refused=press_mod.ACTION_REFUSED,
                                 action=action, target=target)
+        if action == "topic.new":
+            problem = self._topic_new_problem(value)
+            if problem:
+                return self._answer(problem, refused=press_mod.ACTION_REFUSED,
+                                    action=action, target=target)
+        if action == "project.monitor":
+            if not target or target.strip().lower() == "self":
+                return self._answer("that control needs a project; pick one from its card",
+                                    refused=press_mod.TARGET, action=action, target=target)
+            if value not in ("on", "off"):
+                return self._answer("Usage: /monitor@<bot> <project> on|off",
+                                    refused=press_mod.ACTION_REFUSED, action=action,
+                                    target=target)
+            keys = {str(row.get("key") or "") for row in
+                    (self.state.projects() if self.state is not None else [])}
+            if target not in keys:
+                return self._answer(f"Unknown project '{target}'.",
+                                    refused=press_mod.ACTION_REFUSED, action=action,
+                                    target=target)
         quarantined = {str(name).strip().lower() for name in self.quarantine()}
-        if action and not action.startswith("swarm.") and (
+        if action and not action.startswith("swarm.") and action != "topic.new" and (
                 not target or target.strip().lower() == "self"):
             # A per-bot control needs the bot it names. "self" would be read by the worker as
             # the *sender's* bot -- the desk, which has no agent -- so a targetless press would

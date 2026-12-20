@@ -277,15 +277,32 @@ updated_at}` (#551). Extend it:
 | `paused` | no; one transport reply "project X is paused" | skipped | closed `project paused`, never wake | kept |
 | `archived` | no; hidden from the default view | skipped | closed | kept on disk, never deleted by a bot |
 
-### 5.3 Checkouts (D4, agreed)
+### 5.3 Checkouts (D4, agreed; revised #813 slice 8)
 
-- Path (R2): keep #551's `<workspace.root>/<key>-<alias>` (`config.default_project_cwd()`), so no
-  existing checkout moves. `adapter.cwd` is reused when it already is the project's repo (no second
-  clone). The fallback when `workspace.root` is unset must never resolve inside a git work tree.
-- A bot clones on the first beat after it is assigned, never at add time. An unassigned bot never
-  clones. `projects.<key>.cwd` stays a local override.
-- Unassigning or archiving leaves the checkout; the page shows its path and size.
-
+- Path: each bot's only root is its own `adapter.cwd`. A project created with `/project new`
+  stores only its folder *name* (`folder: <name>`) on the record, never a path; each bot keeps
+  its own checkout at `<adapter.cwd>/<name>` (CWD/PROJECTNAME). `workspace.root` is retired
+  and refused by `check`; `projects:` in `config.yaml` is retired and refused too. A legacy
+  absolute `cwd` on an old record is not read (clean slate: old records are removed before
+  deploy). `projects.<key>.cwd` stays a local override; `adapter.cwd` is reused when it already
+  is the project's repo. Each bot's `cwd` is its own plain folder, so no two bots share one
+  checkout and no bot gets another host's path.
+- For projects without a stored `folder`, a bot clones on the first beat after it is assigned,
+  never at add time; an unassigned bot never clones.
+- Worktrees: `/project new` records `worktrees: true` for new projects; a project topic runs in
+  `<project folder>/.swarmly-worktrees/topic-<thread_id>` (chat variant for another chat),
+  created on first use. Orphan topics run in `<adapter.cwd>/_scratch/topic-<thread_id>`,
+  created empty on their first turn and never in `adapter.cwd` itself; `_scratch` is a
+  reserved project name.
+- Cleanup (#813 slice 8): a project topic's worktree is removed with `git worktree remove`
+  when its topic is deleted or unbound, or when its project is archived; a worktree with
+  uncommitted changes is never removed and is reported to the admin. An orphan scratch folder
+  is removed when its topic is deleted or after `limits.scratch_days` (default 14,
+  `/scratch_days@bot` and a dashboard control; 0 disables age cleanup) days without a turn; a
+  scratch folder that is a git repo with uncommitted changes or unpushed commits is never
+  removed and is reported. Removal never follows symlinks (`_scratch` or `topic-*` links are
+  reported and left alone). `/cleanup` lists both kinds of folder with sizes; `/cleanup
+  preview` lists without deleting. Unassigning a member leaves the checkout.
 ### 5.4 Commands (Telegram twins of the page)
 
 Existing `/project list|add|bind|unbind|enable|disable|remove|import` stay. Added: `/project add
@@ -420,7 +437,8 @@ drops a message before a turn (`router.disabled_project_for`, `channel.py`). So:
   is not a member, `IGNORE`**, whoever wrote the message (peer bot, coordinator or `ASSIGN:`).
   No turn, no reply, no notice, zero tokens.
 - One exception: the **admin** naming a non-member gets a single transport line (no model): "I'm
-  not assigned to project X. `/project assign X <bot> <role>` adds me." Rate-limited to once per
+  not assigned to project X. `/topic assign <bot> <role>` in this topic adds me (or
+  `/project assign X <bot> <role>` where the topic has no own roster)." Rate-limited to once per
   topic per hour.
 - The bot still receives the Telegram update (Telegram delivers every group message to every bot
   with privacy mode off); it is dropped on arrival. Membership is also enforced for owed rows,

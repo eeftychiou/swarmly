@@ -170,6 +170,11 @@ class TestClaudeThreadAdapter(unittest.TestCase):
         self.assertEqual(flags, [(True, False), (False, True)])
         self.assertTrue(all(adapter.session_id in c for c in runner.calls))
 
+    def test_a_topic_session_is_derived_from_its_folder(self):
+        one = ClaudeThreadAdapter.derived_session_id("claude", "/one", "tg-7")
+        two = ClaudeThreadAdapter.derived_session_id("claude", "/two", "tg-7")
+        self.assertNotEqual(one, two)
+
     def test_a_new_topic_creates_its_session_without_a_failed_resume(self):
         runner = ScriptedRunner(FakeProcess(result_json("first")),
                                 FakeProcess(result_json("second")))

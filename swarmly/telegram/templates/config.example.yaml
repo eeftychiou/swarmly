@@ -33,27 +33,22 @@ peers:
 
 adapter:
   type: hermes                     # codex | claude | hermes | antigravity | echo | custom
+  # The bot's only working root: a plain folder (not a git checkout), one per bot on a host.
+  # Projects live at <cwd>/<name> and are created with /project new.
   cwd: /home/user/your-project
   timeout_seconds: 900
   max_output_chars: 3500
   # command: 'codex exec --sandbox workspace-write {prompt}'   # override the default template
   # extra_env: { HERMES_PROFILE: coding }
 
-# Optional: per-bot root folder for swarm-managed project checkouts (<root>/<key>-<alias>).
-# workspace:
-#   root: /home/user/swarm
+# The Docker sandbox is on by default for CLI adapters; codex_thread and antigravity_thread
+# cannot run in it and default to off (docs/SANDBOX.md). To run unsandboxed instead:
+# sandbox:
+#   backend: off
 
-# Optional: route Telegram forum topics to project repos and checkouts.
-# Each topic (numeric thread id) is bound to a project and its working directory.
-# projects:
-#   my-project:
-#     repo: your-org/your-project
-#     cwd: /home/user/your-project   # optional when workspace.root is set
-#     topics: [12, 15]
-#     worktrees: true               # optional: create isolated git worktrees per topic
-#     reply_chars: 1500             # optional: this project's topics get a longer reply budget
-#                                   # (default: limits.reply_chars, 500)
-#     setup: auto                   # optional: devenv.setup for this project's folders only
+# The retired workspace root and projects-in-config settings are refused by `check`:
+# projects are created with /project new and live in the state store. See
+# docs/design/projects-and-topics.md.
 
 # Optional: a working dev environment in every folder a turn runs in (docs/SANDBOX.md).
 # auto (the default): a Python project gets .venv with the project installed editable with all
@@ -63,21 +58,27 @@ adapter:
 # devenv:
 #   setup: auto
 #   timeout: 900                    # seconds per setup step
+#   wait: 20                        # seconds a turn waits for the install itself; then it
+#                                   # runs in the background (0: skip waiting for the
+#                                   # install, after up to 30s for the quick plan check)
 
-# Optional: honeytokens (docs/HONEYTOKENS.md). Decoy secrets are planted on the first run
-# where no agent turn should look; a turn that reads one is stopped and the bot frozen.
-# Config-only on purpose: it cannot be switched off from a chat.
+# Honeytokens are on by default (docs/HONEYTOKENS.md): decoy secrets are planted on the first
+# run where no agent turn should look; a turn that reads one is stopped and the bot frozen.
+# Config-only on purpose: it cannot be switched off from a chat. To opt out:
 # security:
-#   honeytokens: true
+#   honeytokens: false
 #   honeytokens_file: ~/.swarmly/honeytokens.json   # the default
 #   # Signed quarantine releases (#676): the admin's Ed25519 public key (base64) pinned on
 #   # every bot; the private key stays in the transport env named below, never here.
 #   admin_public_key: "<base64 public key>"
 #   admin_signing_key_env: SWARMLY_ADMIN_SIGNING_KEY
 
-# Optional: GitHub identity and notifications backstop (required when projects configured)
+# Optional: GitHub identity and notifications backstop (for the GitHub backstop)
 # github:
 #   login: example-bot-login        # this agent's own GitHub account
+#   # logins: [other-swarm-bot]     # optional extra accounts the swarm owns (config-only
+#                                   # identity: owed verdict comments trust these and the
+#                                   # account `gh` is authenticated as, never a chat setting)
 #   token_env: GH_TOKEN             # environment variable holding its GitHub token
 #   poll_minutes: 5                 # check notifications every N minutes (0 disables backstop)
 #   mark_read: true                 # mark handled notifications read on GitHub

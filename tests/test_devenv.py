@@ -7,8 +7,11 @@ standard library (``ModuleNotFoundError: yaml``), so not one test could run.
 
 import asyncio
 import os
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -90,6 +93,24 @@ class TestAutoPlan(unittest.TestCase):
         self.assertIn(dv.MARKER, plan.steps[-1][-1])
         self.assertIn(".venv/bin/python -m pytest", plan.ready)
 
+    def test_the_ready_brief_says_affected_tests_not_the_whole_tree(self):
+        root = folder(**{"pyproject.toml": PYPROJECT})
+        plan = dv.auto_plan(root, posix=True, python="python3", has_uv=False)
+        self.assertIn("affected test files", plan.ready)
+        self.assertIn("leave the full suite to CI", plan.ready)
+
+    def test_the_ready_brief_keeps_the_full_suite_for_a_reviewer(self):
+        root = folder(**{"pyproject.toml": PYPROJECT})
+        reviewer = dv.auto_plan(root, posix=True, python="python3", has_uv=False,
+                                role="reviewer")
+        task = dv.auto_plan(root, posix=True, python="python3", has_uv=False,
+                            reviewing=True)
+        for plan in (reviewer, task):
+            self.assertIn("affected test files locally", plan.ready)
+            self.assertIn("when CI cannot run", plan.ready)
+            self.assertIn("AGENTS.md §1", plan.ready)
+            self.assertNotIn("leave the full suite to CI", plan.ready)
+
     def test_windows_runs_the_venvs_scripts_python(self):
         plan = dv.auto_plan(folder(**{"setup.py": ""}), posix=False, python="py",
                             has_uv=False)
@@ -142,6 +163,18 @@ class TestAutoPlan(unittest.TestCase):
         plan = dv.auto_plan(root, posix=True, python="python3", has_uv=False)
         self.assertEqual(plan.steps, [])
         self.assertIn("uv is not installed", plan.ready)
+
+    def test_every_line_says_the_env_is_the_agents_to_repair(self):
+        """#747: a bot with a broken .venv repairs it rather than asking the operator."""
+        ready = dv.DevenvManager(dv.DevenvSettings(), FakeRunner(), posix=True,
+                                 python="python3").ensure(
+            str(folder(**{"pyproject.toml": PYPROJECT})))
+        failed = dv.DevenvManager(dv.DevenvSettings(), FakeRunner(fail_at="pip"), posix=True,
+                                  python="python3").ensure(
+            str(folder(**{"pyproject.toml": PYPROJECT})))
+        for line in (ready, failed):
+            self.assertIn(dv.SELF_REPAIR, line)
+            self.assertIn("Do not ask the operator", line)
 
     def test_the_manager_asks_for_uv_only_when_a_sync_is_due(self):
         root = folder(**{"pyproject.toml": PYPROJECT, "uv.lock": "lock"})
@@ -207,6 +240,20 @@ class TestManager(unittest.TestCase):
         self.assertEqual(manager.ensure(str(root)), line)
         self.assertEqual([argv for _, argv in runner.calls if "pip" in argv], installs)
 
+    def test_the_ready_brief_changes_with_the_reviewer_task_and_caches_the_env(self):
+        runner, root = FakeRunner(), folder(**{"pyproject.toml": PYPROJECT})
+        manager = self.manager(runner)
+        developer = manager.ensure(str(root))
+        reviewer = manager.ensure(str(root), role="reviewer")
+        task = manager.ensure(str(root), reviewing=True)
+        self.assertIn("affected test files", developer)
+        self.assertIn("leave the full suite to CI", developer)
+        self.assertIn("affected test files locally", reviewer)
+        self.assertIn("when CI cannot run", reviewer)
+        self.assertIn("AGENTS.md §1", reviewer)
+        self.assertIn("AGENTS.md §1", task)
+        self.assertEqual(len([a for _, a in runner.calls if "pip" in a]), 1)
+
     def test_a_failure_is_said_and_retried_later(self):
         now = {"t": 0.0}
         runner, root = FakeRunner(fail_at="pip"), folder(**{"pyproject.toml": PYPROJECT})
@@ -269,6 +316,148 @@ class TestManager(unittest.TestCase):
         self.assertEqual((root / ".venv" / ".gitignore").read_text().strip()[-1:], "*")
 
 
+class TestNotHeldBySetup(unittest.TestCase):
+    """A slow setup goes on in the background; the turn is not held for it."""
+
+    def test_wait_is_parsed(self):
+        self.assertEqual(dv.parse_settings(None).wait, dv.DEFAULT_WAIT)
+        self.assertEqual(dv.parse_settings({"wait": 0}).wait, 0.0)
+        self.assertEqual(dv.parse_settings({"wait": "45"}).wait, 45.0)
+        for bad in (-1, True, "soon", float("inf")):
+            with self.assertRaises(ValueError):
+                dv.parse_settings({"wait": bad})
+
+    def test_a_slow_setup_does_not_hold_the_turn(self):
+        gate = threading.Event()
+        calls = []
+
+        def slow(where, argv, timeout):
+            calls.append(argv)
+            if "pip" in argv:
+                gate.wait(10)
+            return 0, ""
+        root = folder(**{"pyproject.toml": PYPROJECT})
+        manager = dv.DevenvManager(dv.DevenvSettings(), slow, posix=True, python="python3")
+        started = time.monotonic()
+        line = manager.ensure_within(str(root), 0.2)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertIn("still setting up", line)
+        self.assertIn(dv.MARKER, line)
+        # A second turn meanwhile joins the same setup, it does not start another one.
+        self.assertIn("still setting up", manager.ensure_within(str(root), 0.05))
+        setups = [t for t in threading.enumerate()
+                  if t.name == f"devenv-{root.resolve().name}" and t.is_alive()]
+        self.assertEqual(len(setups), 1)
+        gate.set()
+        line = manager.ensure_within(str(root), 5)
+        self.assertIn("Dev environment: ready", line)
+        self.assertEqual(len([argv for argv in calls if "pip" in argv]), 1)
+
+    def test_a_quick_setup_is_reported_in_the_same_turn(self):
+        runner, root = FakeRunner(), folder(**{"pyproject.toml": PYPROJECT})
+        manager = dv.DevenvManager(dv.DevenvSettings(), runner, posix=True, python="python3")
+        self.assertIn("Dev environment: ready", manager.ensure_within(str(root), 5))
+        self.assertEqual(manager.ensure_within(str(root), 0), manager.ensure(str(root)))
+
+    def test_a_resync_removes_the_old_marker_before_it_installs(self):
+        """A re-sync (a changed uv.lock) kept the old marker until its last step, so a turn
+        told to wait for the file saw it at once and ran tests against a half-synced venv."""
+        root = folder(**{"pyproject.toml": PYPROJECT, "uv.lock": "lock",
+                         ".venv__pyvenv.cfg": "home = /usr", f".venv__{dv.STARTED}": ""})
+        (root / ".venv" / dv.MARKER).write_text(f"uv {dv._lock_digest(root)}\n")
+        (root / "uv.lock").write_text("a newer lock")
+        plan = dv.auto_plan(root, posix=True, python="python3", has_uv=True)
+        sync = plan.steps.index(["uv", "sync", "--all-extras", "--frozen", "--quiet"])
+        for step in plan.steps[:sync]:                  # run what comes before the install
+            subprocess.run([sys.executable, *step[1:]], cwd=root, check=True)
+        self.assertFalse((root / ".venv" / dv.MARKER).exists())
+        self.assertTrue((root / ".venv" / dv.STARTED).exists())
+
+    def test_pending_line_never_names_a_stale_marker_before_the_claim_runs(self):
+        """#809: while the claim step has not yet unlinked the old marker, pending_line must
+        not tell the turn to wait for .venv/MARKER (it would see the stale file at once)."""
+        root = folder(**{"pyproject.toml": PYPROJECT, "uv.lock": "lock",
+                         ".venv__pyvenv.cfg": "home = /usr", f".venv__{dv.STARTED}": ""})
+        (root / ".venv" / dv.MARKER).write_text(f"uv {dv._lock_digest(root)}\n")
+        (root / "uv.lock").write_text("a newer lock")
+        claim_gate = threading.Event()
+        claim_done = threading.Event()
+        sync_gate = threading.Event()
+
+        def runner(where, argv, timeout):
+            if argv[:1] == ["uv"] and argv[1:2] == ["--version"]:
+                return 0, "uv 0.5.0"
+            if len(argv) >= 2 and argv[1] == "-c":
+                claim_gate.wait(10)
+                subprocess.run([sys.executable, *argv[1:]], cwd=where, check=True)
+                return 0, ""
+            if argv[:2] == ["uv", "sync"]:
+                claim_done.set()
+                sync_gate.wait(10)
+                return 0, ""
+            return 0, ""
+
+        manager = dv.DevenvManager(dv.DevenvSettings(), runner, posix=True, python="python3")
+        try:
+            started = time.monotonic()
+            before_claim = manager.ensure_within(str(root), 0)
+            self.assertLess(time.monotonic() - started, 1.0)
+            self.assertIn("still setting up", before_claim)
+            self.assertTrue((root / ".venv" / dv.MARKER).is_file())
+            self.assertNotIn(dv.MARKER, before_claim)
+
+            claim_gate.set()
+            self.assertTrue(claim_done.wait(5))
+            after_claim = manager.ensure_within(str(root), 0)
+            self.assertFalse((root / ".venv" / dv.MARKER).exists())
+            self.assertIn(f".venv/{dv.MARKER}", after_claim)
+        finally:
+            claim_gate.set()
+            sync_gate.set()
+
+    def _slow(self, setup, root):
+        gate = threading.Event()
+
+        def runner(where, argv, timeout):
+            if argv[:1] == ["uv"]:
+                return 127, ""
+            if argv[1:3] != ["-m", "venv"] and not (
+                    argv[0].endswith(("python", "python3", "python.exe")) and "-c" in argv):
+                gate.wait(10)
+            return 0, ""
+        manager = dv.DevenvManager(dv.DevenvSettings(setup=setup), runner, posix=True,
+                                   python="python3")
+        try:
+            return manager.ensure_within(str(root), 0.2)
+        finally:
+            gate.set()
+
+    def test_a_setup_that_writes_no_marker_does_not_promise_one(self):
+        for setup, root in (("make dev", folder()),
+                            ("auto", folder(**{"package.json": "{}"}))):
+            line = self._slow(setup, root)
+            self.assertIn("still setting up", line)
+            self.assertNotIn(dv.MARKER, line)
+            self.assertNotIn("pytest", line)
+
+    def test_a_python_setup_names_its_marker(self):
+        line = self._slow("auto", folder(**{"pyproject.toml": PYPROJECT}))
+        self.assertIn(f".venv/{dv.MARKER}", line)
+
+    def test_nothing_to_set_up_says_nothing(self):
+        manager = dv.DevenvManager(dv.DevenvSettings(), FakeRunner(), posix=True,
+                                   python="python3")
+        self.assertEqual(manager.ensure_within(str(folder(**{"README.md": "hi"})), 5), "")
+
+    def test_nothing_to_set_up_says_nothing_even_with_a_zero_wait(self):
+        """QA on #804: a zero wait could return before the plan was made, and a folder with
+        nothing to install was told it was "still setting up"."""
+        for _ in range(50):
+            manager = dv.DevenvManager(dv.DevenvSettings(), FakeRunner(), posix=True,
+                                       python="python3")
+            self.assertEqual(manager.ensure_within(str(folder(**{"README.md": "hi"})), 0), "")
+
+
 class TestSandboxRun(unittest.TestCase):
 
     def test_runs_as_the_agent_in_the_mapped_folder(self):
@@ -304,12 +493,61 @@ class TestTheTurnIsTold(unittest.TestCase):
     def test_the_line_reaches_the_prompt(self):
         channel = make_channel()
         fake = mock.Mock()
-        fake.ensure.return_value = "Dev environment: ready (x)."
+        fake.settings = dv.DevenvSettings(wait=7.0)
+        fake.ensure_within.return_value = "Dev environment: ready (x)."
         channel.__dict__["_devenv"] = fake
         incoming = IncomingMessage(text="hello", author_alias="admin")
         out = asyncio.run(channel._with_dev_env(incoming, "/some/folder"))
         self.assertTrue(out.text.endswith("Dev environment: ready (x)."))
-        fake.ensure.assert_called_once_with("/some/folder")
+        fake.ensure_within.assert_called_once_with("/some/folder", 7.0)
+
+    def test_a_reviewer_or_a_review_task_gets_the_full_suite_brief(self):
+        def fake_line(folder, wait, *, role="", reviewing=False):
+            scope = (dv.REVIEWER_TEST_SCOPE
+                     if reviewing or "reviewer" in role else dv.DEVELOPER_TEST_SCOPE)
+            return f"Dev environment: ready (Python; {scope})."
+
+        for role, text in (("reviewer", "hello"), ("developer", "please review PR #12")):
+            with self.subTest(role=role, text=text):
+                channel = make_channel(make_config(agent={"role": role}))
+                fake = mock.Mock()
+                fake.settings = dv.DevenvSettings(wait=0.0)
+                fake.ensure_within.side_effect = fake_line
+                channel.__dict__["_devenv"] = fake
+                incoming = IncomingMessage(text=text, author_alias="Codex")
+                out = asyncio.run(channel._with_dev_env(incoming, "/some/folder"))
+                self.assertIn("AGENTS.md §1", out.text)
+                self.assertIn("affected test files locally", out.text)
+                self.assertIn("when CI cannot run", out.text)
+                self.assertNotIn("leave the full suite to CI", out.text)
+
+        channel = make_channel()
+        fake = mock.Mock()
+        fake.settings = dv.DevenvSettings(wait=0.0)
+        fake.ensure_within.side_effect = fake_line
+        channel.__dict__["_devenv"] = fake
+        incoming = IncomingMessage(text="hello", author_alias="Codex",
+                                   role_brief="reviewer: reviews pull requests")
+        out = asyncio.run(channel._with_dev_env(incoming, "/some/folder"))
+        self.assertIn("AGENTS.md §1", out.text)
+
+        channel = make_channel(make_config(agent={"role": "developer"}))
+        fake = mock.Mock()
+        fake.settings = dv.DevenvSettings(wait=0.0)
+        fake.ensure_within.side_effect = fake_line
+        channel.__dict__["_devenv"] = fake
+        incoming = IncomingMessage(text="fix #12", author_alias="Codex")
+        out = asyncio.run(channel._with_dev_env(incoming, "/some/folder"))
+        self.assertIn("affected test files", out.text)
+        self.assertIn("leave the full suite to CI", out.text)
+
+    def test_only_a_review_request_counts_as_a_review_turn(self):
+        for text in ("please review PR #12", "please review and QA PR #860 at head abc",
+                     "review #12", "review the PR"):
+            self.assertTrue(dv.is_review_turn(text), text)
+        for text in ("Reviewed PR #862 at 4a85bfc", "fix review comments on PR #860",
+                     "the reviewer will check it", "fix #12"):
+            self.assertFalse(dv.is_review_turn(text), text)
 
     def test_auto_makes_a_manager_and_the_env_switch_turns_it_off(self):
         with mock.patch.dict(os.environ, {"SWARMLY_DEVENV": ""}):

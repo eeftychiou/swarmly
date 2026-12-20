@@ -172,6 +172,26 @@ class TopicInfo:
     open_reason: Optional[str] = None           # why it is not finished (open work), if so
 
 
+@dataclass
+class FolderEntry:
+    """One per-bot folder /cleanup lists/removes: an orphan scratch or a project worktree."""
+
+    kind: str                         # "scratch" or "worktree"
+    path: Path
+    label: str = ""
+    size: int = 0
+    topic: Optional[int] = None
+    project: str = ""
+    base: Optional[Path] = None       # project checkout base for a worktree
+    #: Why the folder must be kept (dirty, symlink, live bound topic), if so.
+    reason: str = ""
+    #: True when the topic is gone / unbound or the project archived.
+    removable: bool = False
+    age_days: Optional[float] = None
+    #: Path shown to the admin, relative (never an absolute host path, #868).
+    display: str = ""
+
+
 class GeneralLedger:
     """The General message ids one transport could still delete, with their timestamps.
 
@@ -383,6 +403,14 @@ class Cleanup:
       offered. An exception means the same; raise
       :class:`~swarmly.telegram.cleanup.DeleteUnavailable` for the ordinary cases.
     * ``cleanup_forget_topic(chat_id, thread_id)`` (awaited): forget it, and tell the peers
+    * ``cleanup_folders() -> List[FolderEntry]`` (optional; #813 slice 8): scratch and
+      worktree folders with sizes and any keep reason
+    * ``cleanup_remove_folder(entry)`` (awaited, optional): remove one clean folder and
+      return ``(removed, reason)``
+    * ``cleanup_scratch_days() -> float`` (optional): age after which an idle scratch folder
+      is removable; 0 disables age-based cleanup
+    * ``cleanup_take_folder_notes() -> List[str]`` (optional): reports from the folder
+      cleanup that just ran (for example a dirty worktree kept)
     """
 
     def __init__(self, host: Any, ledger: GeneralLedger, *, handle: str = "",
@@ -415,9 +443,20 @@ class Cleanup:
         home = int(home)                 # always the home group, wherever it was asked
         if not words:
             finished, kept = self.plan(self.host.cleanup_topics())
-            return await self._delete_topics(home, finished, kept)
+            reply = await self._delete_topics(home, finished, kept)
+            folder = await self._folders_report(delete=True)
+            notes = self._take_folder_notes()
+            if folder:
+                reply += "\n" + folder
+            if notes:
+                reply += "\n" + "\n".join(notes)
+            return reply
         if words == ["preview"]:
-            return self.preview(self.host.cleanup_topics())
+            reply = self.preview(self.host.cleanup_topics())
+            folder = await self._folders_report(delete=False)
+            if folder:
+                reply += "\n" + folder
+            return reply
         if words == ["general"]:
             return await self._delete_messages(home, self.ledger.recent(home, self._clock()))
         if words in (["keep"], ["unkeep"]):
@@ -428,7 +467,11 @@ class Cleanup:
                                 f"admin:{author_id}" if author_id is not None else "admin")
             return f"{self._me()}: {said}."
         if len(words) == 2 and words[0] == "topic":
-            return await self._delete_one(words[1], home)
+            reply = await self._delete_one(words[1], home)
+            notes = self._take_folder_notes()
+            if notes:
+                reply += "\n" + "\n".join(notes)
+            return reply
         return (f"{self._me()}: /cleanup deletes every finished topic. Also: /cleanup preview, "
                 "/cleanup topic <id>, /cleanup general, and in a topic /cleanup keep or "
                 "/cleanup unkeep.")
@@ -511,6 +554,155 @@ class Cleanup:
         if kept:
             lines.append("Kept: " + "; ".join(f"{self._name(t)} ({why})" for t, why in kept))
         return "\n".join(lines)
+
+    # -- folders (scratch and worktrees, #813 slice 8) ----------------------------------
+
+    def _folder_entries(self) -> List[FolderEntry]:
+        getter = getattr(self.host, "cleanup_folders", None)
+        if not callable(getter):
+            return []
+        try:
+            rows = getter() or []
+        except Exception:                              # noqa: BLE001 - never fail cleanup
+            logger.warning("cleanup: could not list folders", exc_info=True)
+            return []
+        out: List[FolderEntry] = []
+        for row in rows:
+            if not isinstance(row, FolderEntry):
+                continue
+            if not row.label:
+                row.label = f"{row.kind} topic {row.topic}" if row.topic else row.kind
+            out.append(row)
+        return out
+
+    def _scratch_days(self) -> float:
+        getter = getattr(self.host, "cleanup_scratch_days", None)
+        if callable(getter):
+            try:
+                return max(0.0, float(getter() or 0.0))
+            except (TypeError, ValueError):
+                return 0.0
+        return 14.0
+
+    def _plan_folders(self, entries: Sequence[FolderEntry],
+                      scratch_days: float) -> Tuple[List[FolderEntry],
+                                                    List[Tuple[FolderEntry, str]]]:
+        """(folders to remove, [(folder kept, why)])."""
+        remove: List[FolderEntry] = []
+        kept: List[Tuple[FolderEntry, str]] = []
+        for entry in entries:
+            if entry.reason:
+                kept.append((entry, entry.reason))
+            elif entry.kind == "scratch":
+                if entry.removable:
+                    remove.append(entry)
+                elif scratch_days > 0 and entry.age_days is not None \
+                        and entry.age_days >= scratch_days:
+                    remove.append(entry)
+                else:
+                    why = (f"idle {entry.age_days:.0f}d" if entry.age_days is not None
+                           else "idle")
+                    kept.append((entry, why))
+            elif entry.kind == "worktree":
+                if entry.removable:
+                    remove.append(entry)
+                else:
+                    kept.append((entry, "bound topic"))
+            else:
+                kept.append((entry, "unknown kind"))
+        return remove, kept
+
+    @staticmethod
+    def _size_label(size: int) -> str:
+        value = max(0, int(size or 0))
+        if value >= 1024 * 1024:
+            return f"{value / (1024 * 1024):.1f} MB"
+        if value >= 1024:
+            return f"{value / 1024:.1f} KB"
+        return f"{value} B"
+
+    @staticmethod
+    def _folder_display(entry: FolderEntry) -> str:
+        """The path shown for *entry*: relative, never an absolute host path (#868)."""
+        shown = (entry.display or "").strip()
+        if shown:
+            return shown
+        path = Path(entry.path)
+        base = Path(entry.base) if entry.base else None
+        if base is not None:
+            try:
+                rel = path.resolve().relative_to(base.resolve())
+            except (OSError, ValueError):
+                rel = None
+            if rel is not None:
+                prefix = base.name
+                if str(rel) == ".":
+                    return prefix or "."
+                return (Path(prefix) / rel).as_posix() if prefix else rel.as_posix()
+        return path.name or "."
+
+    @classmethod
+    def _folder_line(cls, entry: FolderEntry, status: str) -> str:
+        return (f"- {entry.kind} {cls._folder_display(entry)} ({cls._size_label(entry.size)})"
+                + (f" [{entry.label}]" if entry.label and entry.label != entry.kind else "")
+                + f" — {status}")
+
+    async def _folders_report(self, *, delete: bool) -> str:
+        entries = self._folder_entries()
+        if not entries:
+            return ""
+        scratch_days = self._scratch_days()
+        remove, kept = self._plan_folders(entries, scratch_days)
+        if delete:
+            for entry in entries:
+                if (entry.kind == "scratch" and entry.reason and scratch_days > 0
+                        and entry.age_days is not None and entry.age_days >= scratch_days):
+                    logger.warning("cleanup: keeping old scratch folder %s (%s)",
+                                   self._folder_display(entry), entry.reason)
+        removed: set = set()
+        failed: Dict[int, str] = {}
+        if delete:
+            remover = getattr(self.host, "cleanup_remove_folder", None)
+            for entry in remove:
+                if not callable(remover):
+                    failed[id(entry)] = "this transport cannot remove folders"
+                    continue
+                try:
+                    ok, why = await remover(entry)
+                except Exception:                      # noqa: BLE001 - report, go on
+                    logger.exception("cleanup: could not remove %s", entry.path)
+                    ok, why = False, "removal failed"
+                if ok:
+                    removed.add(id(entry))
+                else:
+                    failed[id(entry)] = why or "not removed"
+        lines = [f"Folders ({len(entries)}):"]
+        for entry in sorted(entries, key=lambda e: (e.kind, str(e.path))):
+            if entry in remove:
+                if delete:
+                    if id(entry) in removed:
+                        lines.append(self._folder_line(entry, "deleted"))
+                    else:
+                        lines.append(self._folder_line(
+                            entry, "kept: " + failed.get(id(entry), "not removed")))
+                else:
+                    lines.append(self._folder_line(entry, "would delete"))
+            else:
+                why = next((reason for kept_entry, reason in kept
+                            if kept_entry is entry), "")
+                lines.append(self._folder_line(entry, "kept: " + why if why else "kept"))
+        return "\n".join(lines)
+
+    def _take_folder_notes(self) -> List[str]:
+        taker = getattr(self.host, "cleanup_take_folder_notes", None)
+        if not callable(taker):
+            return []
+        try:
+            notes = taker() or []
+        except Exception:                              # noqa: BLE001 - never fail cleanup
+            logger.warning("cleanup: could not read folder notes", exc_info=True)
+            return []
+        return [str(note) for note in notes if str(note).strip()]
 
     async def _delete_messages(self, chat_id: int, ids: Sequence[int]) -> str:
         ids = list(ids)

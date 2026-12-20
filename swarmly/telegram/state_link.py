@@ -558,11 +558,18 @@ class StateLink:
         return said
 
     # -- links and work items (phase 5) -------------------------------------------------------
-    def _ops(self, thread_id: Optional[int] = None) -> Any:
+    def _ops(self, thread_id: Optional[int] = None, *,
+             check_duplicate: bool = False) -> Any:
         from swarmly.telegram.registry_ops import RegistryOps
-        return RegistryOps(self.store, home=int(self.channel.config.identity.home_channel_id
-                                                or 0),
-                           repo=self.registry._repo(thread_id), clock=self.clock)
+        dup = (lambda ref: self._open_work_topic(ref, exclude_thread_id=thread_id)) \
+            if check_duplicate else None
+        return RegistryOps(
+            self.store,
+            home=int(self.channel.config.identity.home_channel_id or 0),
+            repo=self.registry._repo(thread_id),
+            clock=self.clock,
+            duplicate_owner=dup,
+        )
 
     def note_reply(self, chat_id: int, thread_id: Optional[int], text: str,
                    named: Optional[list] = None) -> None:
@@ -570,9 +577,21 @@ class StateLink:
         holder only -- it alone writes topic records). The peers it names (``named``: their
         Telegram handles) are linked too: the coordinator's mention is how an agent joins a
         topic. Refused lines are reported back, never dropped quietly (#719)."""
-        from swarmly.state.links import parse_lines_with_refusals
+        from swarmly.state.links import AssignLine, parse_lines_with_refusals
         lines, refused = parse_lines_with_refusals(text) if text else ([], [])
         handles = list(named or [])
+        check = getattr(self.channel, "_unbound_topic", None)
+        if callable(check) and check(chat_id, thread_id):
+            # #884: ASSIGN is refused in a topic with no project; the channel's reply path
+            # posts the "bind first" line and removes the line from the prose. Do not link
+            # the target or record the assignment, and do not report a separate refusal.
+            kept = [line for line in lines if not isinstance(line, AssignLine)]
+            if len(kept) != len(lines):
+                lines = kept
+                handles = []
+            if refused:
+                refused = [(line, why) for line, why in refused
+                           if not line.strip().upper().startswith("ASSIGN:")]
         self._record_in_topic(chat_id, thread_id, lines, handles,
                               K.norm(self.channel.config.identity.alias),
                               refused=refused)
@@ -650,7 +669,7 @@ class StateLink:
             refusals: List[Tuple[str, str]] = list(malformed)
             try:
                 async with self.topic_lock:
-                    ops = self._ops(thread_id)
+                    ops = self._ops(thread_id, check_duplicate=True)
                     await store.refresh()
                     topic = ops.topic(thread_id, name)
                     start = len(topic.history)
@@ -846,15 +865,10 @@ class StateLink:
                 out.append((place[0], store.read(key) or {}))
         return out
 
-    def topic_for_refs(self, refs: list, repo: Optional[str] = None) -> Optional[tuple]:
-        """The open topic whose explicit links name one of ``refs`` (``#12``) in ``repo``
-        (default: the one repo this swarm's projects share; with several, a number is matched
-        in any of them, and one that two repos' links both name routes nothing, #518); legacy
-        guesses do not count. A work item first, then a tracking link, then a reference;
-        within each, the link added most recently
-        (the admin's ``/topic #N`` re-adds it), then the newer topic. Matched on the link's URL,
-        not its title (a titled link keeps routing, and #40 in another repo is not this repo's
-        #40). A topic deleted here, or found closed, is never the answer."""
+    def _refs_topic(self, refs: list, repo: Optional[str], role: Optional[str], *,
+                    want_closed: bool) -> Optional[tuple]:
+        """The open topic whose explicit links name one of ``refs`` (``#12``) in ``repo``,
+        among links that are closed (``want_closed``) or not. See :meth:`topic_for_refs`."""
         import re
         if self.store is None or not refs:
             return None
@@ -870,20 +884,55 @@ class StateLink:
             for link in data.get("links") or []:
                 if link.get("added_by") == "legacy" or link.get("provider") != "github":
                     continue
+                if role is not None and link.get("role") != role:
+                    continue
                 found = re.match(r"https://github\.com/([^/]+/[^/]+)/(?:issues|pull)/(\d+)",
                                  str(link.get("ref") or ""))
                 if not found or (repo and found.group(1).lower() != repo):
                     continue
-                if found.group(2) in wanted and link.get("status") != "closed":
-                    matched.add(found.group(1).lower())
-                    score = rank.get(link.get("role"), 3)
-                    recent = (str(link.get("added_at") or ""), int(topic_id))
-                    if best is None or score < best[0] or \
-                            (score == best[0] and recent > best[1]):
-                        best = (score, recent, topic_id)
+                if found.group(2) not in wanted:
+                    continue
+                if (link.get("status") == "closed") != want_closed:
+                    continue
+                if want_closed and link.get("role") != "work":
+                    continue                         # only a work link can be reopened (#886)
+                matched.add(found.group(1).lower())
+                score = rank.get(link.get("role"), 3)
+                recent = (str(link.get("added_at") or ""), int(topic_id))
+                if best is None or score < best[0] or \
+                        (score == best[0] and recent > best[1]):
+                    best = (score, recent, topic_id)
         if best is None or len(matched) > 1:
             return None                                # none, or two repos' #N: no guess
         return int(self.channel.config.identity.home_channel_id or 0), int(best[2])
+
+    def topic_for_refs(self, refs: list, repo: Optional[str] = None,
+                       role: Optional[str] = None) -> Optional[tuple]:
+        """The open topic whose explicit links name one of ``refs`` (``#12``) in ``repo``
+        (default: the one repo this swarm's projects share; with several, a number is matched
+        in any of them, and one that two repos' links both name routes nothing, #518); legacy
+        guesses do not count. With *role* given, only a link of that role matches (#866: a
+        closed tracking issue follows its ``tracking`` link). A work item first, then a
+        tracking link, then a reference; within each, the link added most recently
+        (the admin's ``/topic #N`` re-adds it), then the newer topic. Matched on the link's URL,
+        not its title (a titled link keeps routing, and #40 in another repo is not this repo's
+        #40). A topic deleted here, or found closed, is never the answer.
+
+        #886: synchronous callers (chat refs, private hand-offs) cannot check GitHub, so
+        this stays open-only. The watcher asks :meth:`closed_topic_for_refs` after verifying
+        the item is still open on GitHub, and reopens the link."""
+        return self.open_topic_for_refs(refs, repo, role)
+
+    def open_topic_for_refs(self, refs: list, repo: Optional[str] = None,
+                            role: Optional[str] = None) -> Optional[tuple]:
+        """Only the topic whose *open* explicit link names one of ``refs`` (#886)."""
+        return self._refs_topic(refs, repo, role, want_closed=False)
+
+    def closed_topic_for_refs(self, refs: list, repo: Optional[str] = None,
+                              role: Optional[str] = None) -> Optional[tuple]:
+        """The open topic whose *closed work* link names one of ``refs`` (#886), or None.
+        Callers check the item is still open on GitHub before routing there."""
+        return self._refs_topic(refs, repo, role, want_closed=True)
 
     def topic_gone(self, thread_id: int, *, deleted: bool) -> None:
         """A topic was deleted or closed: this bot routes nothing to it. A deleted one
@@ -927,6 +976,149 @@ class StateLink:
     def topic_seen(self, thread_id: int) -> None:
         """A message was seen in a topic: it is open again, if a post had found it closed."""
         self._closed.discard(int(thread_id))
+
+    async def activate_link(self, thread_id: int, repo: str, number: int,
+                            *, is_pr: bool = False) -> bool:
+        """Reopen a closed work link whose GitHub item is still open (#886).
+
+        New activity on ``repo#number`` still routes to the topic that linked it closed; the
+        lease holder marks that link active again -- status ``open``, and a ``done`` phase back
+        to ``review`` for a PR or ``development`` for an issue -- with its history recorded.
+        """
+        import re
+        store = self.store
+        if store is None or not getattr(store, "ready", False) or thread_id is None \
+                or not store.holds_lease():
+            return False
+        repo_n = str(repo or "").strip().lower()
+        if not repo_n or number is None:
+            return False
+        from swarmly.state.records import Change, RecordError, Topic, now_iso
+        pattern = re.compile(r"https://github\.com/([^/]+/[^/]+)/(?:issues|pull)/(\d+)",
+                             re.IGNORECASE)
+        async with self.topic_lock:
+            await store.refresh()
+            current = store.read(K.topic(int(thread_id)))
+            if not current or current.get("status") == "closed":
+                return False
+            try:
+                topic = Topic.from_dict(current)
+            except RecordError as exc:
+                logger.warning("registry: cannot reopen a link in topic %s: %s", thread_id, exc)
+                return False
+            stamp = now_iso(self.clock)
+            changed = False
+            for link in topic.links:
+                if link.role != "work" or link.status != "closed":
+                    continue
+                found = pattern.match(str(link.ref or ""))
+                if not found or found.group(1).lower() != repo_n \
+                        or int(found.group(2)) != int(number):
+                    continue
+                new_phase = "review" if is_pr else "development"
+                if link.phase == "done":
+                    topic.history.append(Change(at=stamp, field="phase", old=link.phase,
+                                                to=new_phase, by="github", link=link.id))
+                    link.phase, link.phase_at = new_phase, stamp
+                topic.history.append(Change(at=stamp, field="status", old=link.status,
+                                            to="open", by="github", link=link.id))
+                link.status = "open"
+                link.updated_by, link.updated_at = "github", stamp
+                changed = True
+            if not changed:
+                return False
+            result = await store.write(K.topic(int(thread_id)),
+                                       Topic.from_dict(topic.to_dict()).to_dict())
+            if result.applied:
+                logger.info("registry: topic %s link to %s#%s reopened (still open on GitHub)",
+                            thread_id, repo, number)
+            return bool(result.applied)
+
+    @staticmethod
+    def _github_item_key(ref: str) -> Optional[Tuple[str, int]]:
+        import re
+        match = re.match(
+            r"https?://github\.com/([^/]+/[^/]+)/(?:issues|pull)/(\d+)",
+            str(ref or "").strip(), re.IGNORECASE)
+        return (match.group(1).lower(), int(match.group(2))) if match else None
+
+    def _open_work_topic(self, ref: str, *,
+                         exclude_thread_id: Optional[int] = None) -> Optional[int]:
+        """Topic id holding an open ``work`` link for *ref* in the same project, or None (#894)."""
+        store = self.store
+        if store is None:
+            return None
+        target_key = self._github_item_key(ref)
+        target_norm = str(ref or "").strip()
+        gone = self._gone | self._closed
+        router = getattr(self.channel, "router", None)
+        home = int(self.channel.config.identity.home_channel_id or 0)
+        my_project = (router.project_for(home, int(exclude_thread_id), include_disabled=True)
+                      if router is not None and exclude_thread_id is not None else None)
+        for tid, data in self._topic_records():
+            if exclude_thread_id is not None and int(tid) == int(exclude_thread_id):
+                continue
+            if data.get("status") == "closed" or int(tid) in gone:
+                continue
+            if my_project is not None and router is not None:
+                other_proj = router.project_for(home, int(tid), include_disabled=True)
+                if other_proj is not None and other_proj.key != my_project.key:
+                    continue
+            for link in data.get("links") or []:
+                if not isinstance(link, dict):
+                    continue
+                if link.get("role") != "work" or (link.get("status") or "open") != "open":
+                    continue
+                link_ref = str(link.get("ref") or "").strip()
+                if target_key is not None:
+                    if self._github_item_key(link_ref) == target_key:
+                        return int(tid)
+                elif link_ref == target_norm:
+                    return int(tid)
+        return None
+
+    async def link_pr(self, thread_id: int, repo: str, number: int, *,
+                      title: str = "", url: str = "", by: str = "github") -> bool:
+        """Link a newly opened PR as open ``work`` in *thread_id* without a token turn (#894)."""
+        store = self.store
+        if store is None or not getattr(store, "ready", False) or thread_id is None \
+                or not store.holds_lease():
+            return False
+        repo_s = str(repo or "").strip()
+        if not repo_s or number is None:
+            return False
+        ref = str(url or "").strip() or f"https://github.com/{repo_s}/pull/{int(number)}"
+        target_key = self._github_item_key(ref) or (repo_s.lower(), int(number))
+        from swarmly.state.records import Link, RecordError, Topic, now_iso
+        async with self.topic_lock:
+            await store.refresh()
+            current = store.read(K.topic(int(thread_id)))
+            if not current or current.get("status") == "closed":
+                return False
+            try:
+                topic = Topic.from_dict(current)
+            except RecordError as exc:
+                logger.warning("registry: cannot link PR in topic %s: %s", thread_id, exc)
+                return False
+            for existing in topic.links:
+                if self._github_item_key(existing.ref) == target_key:
+                    return False
+            if self._open_work_topic(ref, exclude_thread_id=int(thread_id)) is not None:
+                return False
+            stamp = now_iso(self.clock)
+            label = str(title or "").strip() or f"#{int(number)}"
+            link = Link(
+                id=topic.next_link_id(), provider="github", kind="pr", ref=ref,
+                role="work", title=label, status="open", phase="review", phase_at=stamp,
+                added_by=by, added_at=stamp, updated_by=by, updated_at=stamp,
+            )
+            link.validate()
+            topic.links.append(link)
+            result = await store.write(K.topic(int(thread_id)),
+                                       Topic.from_dict(topic.to_dict()).to_dict())
+            if result.applied:
+                logger.info("registry: linked PR %s#%s into topic %s", repo_s, number, thread_id)
+            return bool(result.applied)
 
     def note_pin(self, chat_id: int, thread_id: Optional[int], refs: list,
                  author_id: Optional[int]) -> None:
@@ -1409,7 +1601,12 @@ class StateLink:
         return bool(result.applied)
 
     def owed_from_store(self) -> list:
-        """Every bot's rows from the store, folded as the gitbus table is (owed.fold)."""
+        """Every bot's rows from the store, folded as the gitbus table is (owed.fold).
+
+        Open rows whose ref is already closed or merged (#801) are left out: the brief and
+        the desk read only live debts. The closed-state reader is the channel's local one
+        (registry + learned GitHub state); a reader that cannot tell keeps the row.
+        """
         from swarmly.telegram.owed import Row, fold
         store = self.store
         if store is None:
@@ -1422,7 +1619,19 @@ class StateLink:
                         rows.append(Row.from_dict(data))
                     except Exception:                  # noqa: BLE001 - one bad row
                         logger.warning("state: an owed row in %s is unreadable", key)
-        return fold(rows)
+        rows = fold(rows)
+        closed = getattr(self.channel, "_owed_ref_closed", None)
+        if callable(closed):
+            kept = []
+            for row in rows:
+                try:
+                    gone = bool(row.is_open and closed(row))
+                except Exception:                  # noqa: BLE001 - unknown keeps the row
+                    gone = False
+                if not gone:
+                    kept.append(row)
+            rows = kept
+        return rows
 
     def _owed_compare(self) -> str:
         """The open rows the store holds: the only table there is since #472."""

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import TYPE_CHECKING, Any, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
 from swarmly.state import keys as K
 from swarmly.state.links import AssignLine, LinkLine, PhaseLine, parse_ref
@@ -30,11 +30,13 @@ DEFAULT_PHASE = "development"
 
 class RegistryOps:
     def __init__(self, store: "StateStore", *, home: int, repo: Optional[str],
-                 clock: Any) -> None:
+                 clock: Any,
+                 duplicate_owner: Optional[Callable[[str], Optional[int]]] = None) -> None:
         self.store = store
         self.home = int(home)
         self.repo = repo
         self.clock = clock
+        self.duplicate_owner = duplicate_owner
 
     # -- reading ---------------------------------------------------------------------------
     def topic(self, thread: int, title: str = "") -> Topic:
@@ -104,6 +106,11 @@ class RegistryOps:
                                  f"owner/name{line.ref.strip()} or the full URL")
             raise ValueError(f"{line.ref} is not a reference this swarm knows")
         existing = self.find(topic, line.ref)
+        if (existing is None or existing.role != "work") and line.role == "work" \
+                and self.duplicate_owner is not None:
+            owner_topic = self.duplicate_owner(parsed.ref)
+            if owner_topic is not None:
+                raise ValueError(f"{parsed.title or parsed.ref} is tracked in topic {owner_topic}")
         stamp = self._stamp()
         if existing is not None:
             if existing.role != line.role:

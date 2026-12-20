@@ -6,16 +6,18 @@ runs as. The sandbox puts each turn's CLI in a Docker container instead, so the 
 run without restrictions, but only inside a box that holds the agent's working folders and its
 own login.
 
-```
-swarmly-telegram --config codex.yaml run --sandbox
-```
-
-or, so the flag is not needed each time, in `config.yaml`:
+The sandbox is **on by default** for CLI adapters (`sandbox.backend: docker`). To run a
+bot directly on the host instead, set in `config.yaml`:
 
 ```yaml
 sandbox:
-  backend: docker
+  backend: off
 ```
+
+`swarmly-telegram --config codex.yaml run --sandbox` turns it on for one run (and
+`--sandbox off` turns it off). `codex_thread` and `antigravity_thread` cannot run in the
+container: they default to `off`, and `check` says so. If Docker is missing, `check` refuses
+to start the bot and names `sandbox.backend`.
 
 Swarmly's command for each CLI does not change. The same `claude -p ...`, `codex exec ...`,
 `agy -p ...`, `dsh --profile headless ...` or `reasonix run ...` runs inside the container through `docker exec`.
@@ -69,8 +71,8 @@ Swarmly's command for each CLI does not change. The same `claude -p ...`, `codex
   `~/.dsh/.env` in the sandbox home, or pass `DEEPSEEK_API_KEY` in as above
   ([SETUP-DSH.md](telegram/SETUP-DSH.md)).
 
-`swarmly-telegram check` shows the mounts and tells you when Docker does not answer or the
-image has not been built.
+`swarmly-telegram check` shows the mounts, refuses to start when Docker does not answer or
+the image has not been built, and says when an adapter cannot be sandboxed.
 
 ## What the container sees
 
@@ -112,7 +114,12 @@ up, inside the container, as the agent (`devenv:` in `config.yaml`, `auto` by de
 - a `package.json` without `node_modules` gets `npm ci` (`npm install` without a lock file).
 
 The turn's prompt then says so, e.g. "run .venv/bin/python -m pytest", or, when the setup
-failed, which step failed and why, so the agent can finish it. A finished Python setup leaves
+failed, which step failed and why, so the agent can finish it. A turn waits up to 30 seconds
+(`PLAN_WAIT`) for the quick plan check (so a folder with nothing to install says nothing even
+with `wait: 0`), and at most `devenv.wait` seconds (20 by default) for the install itself: a
+first install takes minutes, so past that the turn starts anyway, the setup goes on in the
+background, and the prompt says it is not ready yet and (for a Python auto setup) which file
+to wait for before running tests. A new topic answers at once instead of after its install. A finished Python setup leaves
 `.venv/.swarmly-devenv-ok` and is not repeated after a restart, unless `uv.lock` changed
 since (or `.venv` was installed with pip before the image had uv): then it is synced again.
 An image built before uv was added has no uv: rebuild it with `swarmly-telegram
@@ -131,7 +138,7 @@ boundary that a chat command could switch off would not be a boundary.
 
 | Key | Default | What it does |
 |---|---|---|
-| `backend` | `off` | `docker` turns the sandbox on (`run --sandbox` does the same for one run; `--sandbox off` turns it off) |
+| `backend` | `docker` (`off` for `codex_thread` / `antigravity_thread`) | `docker` runs the turn in the container; `off` runs it on the host (`--sandbox` / `--sandbox off` overrides it for one run) |
 | `image` | `swarmly-agent:latest` | the image the container is made from |
 | `home` | `~/.swarmly/sandbox/<alias>` | host folder mounted as `/home/agent` |
 | `mounts` | `[]` | more host folders the container sees |

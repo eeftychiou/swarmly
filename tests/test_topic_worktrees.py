@@ -63,7 +63,7 @@ class TestOneWorkingCopyPerTopic(unittest.TestCase):
             second = channel._workdir_for(GROUP, 15)
             self.assertNotEqual(first, second)
             self.assertTrue(first.is_dir() and second.is_dir())
-            self.assertEqual(first.parent, Path(repo).resolve() / ".swarmly-worktrees")
+            self.assertEqual(first.parent, Path(repo).resolve() / "_scratch")
             self.assertEqual(first.name, "topic-12")
             # And each folder gets its own adapter, so no two topics share a CLI session.
             a12, a15 = channel._adapter_for(GROUP, 12), channel._adapter_for(GROUP, 15)
@@ -78,7 +78,8 @@ class TestOneWorkingCopyPerTopic(unittest.TestCase):
                     adapter={"type": "echo", "cwd": elsewhere},
                     limits=PARALLEL,
                     projects={"webapp": {"repo": "example-org/webapp", "cwd": repo,
-                                         "topics": [12, 15], "worktrees": False}}),
+                                         "topics": [12, 15], "worktrees": False,
+                                         "members": {"Hermes": {"roles": ["coordinator"]}}}}),
                 sender=FakeSender())
             resolved(channel, (GROUP, 12), (GROUP, 15))
             first = channel._workdir_for(GROUP, 12)
@@ -112,11 +113,14 @@ class TestOneWorkingCopyPerTopic(unittest.TestCase):
             self.assertIs(channel._lock_for_key(GROUP, None), channel._turn_lock)
             self.assertIsNot(channel._lock_for_key(GROUP, 12), channel._turn_lock)
 
-    def test_a_topic_without_a_copy_runs_alone_in_the_shared_folder(self):
+    def test_a_project_topic_without_a_copy_runs_alone_in_the_shared_folder(self):
         """A failed worktree never yields a turn beside another one in the shared cwd."""
         with TemporaryDirectory() as tmp:
             channel = AgentChannel(
-                make_config(adapter={"type": "echo", "cwd": tmp}, limits=PARALLEL),
+                make_config(adapter={"type": "echo", "cwd": tmp}, limits=PARALLEL,
+                            projects={"app": {"repo": "org/app", "cwd": tmp,
+                                              "topics": [12, 15], "worktrees": True,
+                                              "members": {"Hermes": {"roles": ["coordinator"]}}}}),
                 sender=FakeSender())
             resolved(channel, (GROUP, 12), (GROUP, 15))
             self.assertEqual(channel._workdir_for(GROUP, 12), Path(tmp).resolve())
@@ -124,14 +128,17 @@ class TestOneWorkingCopyPerTopic(unittest.TestCase):
             self.assertIs(first, channel._turn_lock)
             self.assertIs(channel._lock_for_key(GROUP, 15), first)   # the same, so serialized
 
-    def test_n1_is_unchanged(self):
+    def test_n1_orphan_uses_scratch_while_general_keeps_the_shared_folder(self):
         with TemporaryDirectory() as tmp:
             channel = AgentChannel(
                 make_config(adapter={"type": "echo", "cwd": tmp}),
                 sender=FakeSender())
             self.assertIs(channel._lock_for_key(GROUP, 12), channel._turn_lock)
-            self.assertEqual(channel._workdir_for(GROUP, 12), Path(tmp).resolve())
-            self.assertIs(channel._adapter_for(GROUP, 12), channel.adapter)
+            self.assertEqual(channel._workdir_for(GROUP, 12),
+                             (Path(tmp) / "_scratch" / "topic-12").resolve())
+            self.assertIsNot(channel._adapter_for(GROUP, 12), channel.adapter)
+            self.assertEqual(channel._workdir_for(GROUP, None), Path(tmp).resolve())
+            self.assertIs(channel._adapter_for(GROUP, None), channel.adapter)
             self.assertFalse((Path(tmp) / ".swarmly-worktrees").exists())
 
     def test_where_names_an_unbound_topics_copy_without_making_it(self):
@@ -141,7 +148,7 @@ class TestOneWorkingCopyPerTopic(unittest.TestCase):
                 make_config(adapter={"type": "echo", "cwd": repo}, limits=PARALLEL),
                 sender=FakeSender())
             reply = channel._command_reply("where", event("/where@HermesBot", thread_id=99))
-            target = Path(repo).resolve() / ".swarmly-worktrees" / "topic-99"
+            target = Path(repo).resolve() / "_scratch" / "topic-99"
             self.assertIn(f"workdir={target}", reply)
             self.assertFalse(target.exists())
 
@@ -196,7 +203,7 @@ class TestTwoChatsAreTwoFolders(unittest.TestCase):
         with TemporaryDirectory() as tmp, TemporaryDirectory() as cfg_dir:
             repo = git_repo(tmp)
             config = make_config(adapter={"type": "claude_thread", "cwd": repo},
-                                 limits=PARALLEL)
+                                 limits=PARALLEL, sandbox={"backend": "off"})
             config_file = Path(cfg_dir) / "config.yaml"
             config_file.write_text("agent:\n  name: TestBot\n  alias: hermes\n",
                                    encoding="utf-8")
@@ -218,7 +225,10 @@ class TestTwoChatsAreTwoFolders(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             repo = git_repo(tmp)
             channel = AgentChannel(
-                make_config(adapter={"type": "echo", "cwd": repo}, limits=PARALLEL),
+                make_config(adapter={"type": "echo", "cwd": repo}, limits=PARALLEL,
+                            projects={"app": {"repo": "org/app", "cwd": repo,
+                                              "topics": [12], "worktrees": True,
+                                              "members": {"Hermes": {"roles": ["coordinator"]}}}}),
                 sender=FakeSender())
             with mock.patch.object(channel_mod, "ensure_topic_worktree") as made:
                 self.assertEqual(channel._workdir_for(GROUP, 12), Path(repo).resolve())
@@ -232,7 +242,7 @@ class TestTwoChatsAreTwoFolders(unittest.TestCase):
                 make_config(
                     adapter={"type": "echo", "cwd": repo}, limits=PARALLEL,
                     projects={"webapp": {"repo": "example-org/webapp", "cwd": repo,
-                                         "topics": [12, 15]}}),
+                                         "topics": [12, 15], "members": {"Hermes": {"roles": ["coordinator"]}}}}),
                 sender=FakeSender())
             resolved(channel, (GROUP, 12), (OTHER, 12))
             # project_for binds by (chat_id, thread_id): topic 12 in the *other* chat is not
@@ -251,7 +261,8 @@ class TestOneResolutionPerTopic(unittest.TestCase):
                 make_config(
                     adapter={"type": "echo", "cwd": tmp}, limits=PARALLEL,
                     projects={"webapp": {"repo": "example-org/webapp", "cwd": not_git,
-                                         "topics": [12], "worktrees": False}}),
+                                         "topics": [12], "worktrees": False,
+                                         "members": {"Hermes": {"roles": ["coordinator"]}}}}),
                 sender=FakeSender())
             with mock.patch.object(channel_mod, "ensure_topic_worktree",
                                    return_value=None) as made:
@@ -266,7 +277,10 @@ class TestOneResolutionPerTopic(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             repo = git_repo(tmp)
             channel = AgentChannel(
-                make_config(adapter={"type": "echo", "cwd": repo}, limits=PARALLEL),
+                make_config(adapter={"type": "echo", "cwd": repo}, limits=PARALLEL,
+                            projects={"app": {"repo": "org/app", "cwd": repo,
+                                              "topics": [12], "worktrees": True,
+                                              "members": {"Hermes": {"roles": ["coordinator"]}}}}),
                 sender=FakeSender())
             threads = []
             real = channel_mod.ensure_topic_worktree
@@ -286,11 +300,12 @@ class TestOneResolutionPerTopic(unittest.TestCase):
 class TestThePassthroughUsesTheTopicsFolder(unittest.TestCase):
     """Review blocker 2: `/cli` ran in `adapter.cwd` while holding only the topic's lock."""
 
-    def passthrough(self, cwd: str, **limits):
+    def passthrough(self, cwd: str, projects=None, **limits):
+        extra = {"projects": projects} if projects else {}
         made = make_channel(
             make_config(adapter={"type": "claude",
                                  "command": f"{sys.executable} {{prompt}}", "cwd": cwd},
-                        limits=limits),
+                        limits=limits, **extra),
             adapter=CountingAdapter())
         made.bot = mock.Mock(id=555)                 # a bot with an id, and an editor
         made.bot.edit_message_text = mock.AsyncMock()
@@ -311,7 +326,7 @@ class TestThePassthroughUsesTheTopicsFolder(unittest.TestCase):
                             fake_proc(stdout="ok\n")) as spawned:
                 run(made.handle_event(event("/cli@HermesBot --version", author_id=ADMIN_ID,
                                             username="alice", is_bot=False, thread_id=12)))
-            copy = Path(repo).resolve() / ".swarmly-worktrees" / "topic-12"
+            copy = Path(repo).resolve() / "_scratch" / "topic-12"
             self.assertEqual(Path(spawned.call_args.kwargs["cwd"]), copy)
 
     def test_a_general_passthrough_keeps_the_shared_folder(self):
@@ -325,9 +340,14 @@ class TestThePassthroughUsesTheTopicsFolder(unittest.TestCase):
             self.assertEqual(Path(spawned.call_args.kwargs["cwd"]), Path(repo).resolve())
 
     def test_a_shared_folder_passthrough_refuses_while_general_runs(self):
-        """Above N=1 a topic with no copy takes the shared lock, so the passthrough waits."""
+        """Above N=1 a project topic whose worktree cannot be made takes the shared lock."""
         with TemporaryDirectory() as not_git:
-            made = self.passthrough(not_git, max_parallel_turns=2, allow_shared_cwd=True)
+            made = self.passthrough(
+                not_git,
+                projects={"app": {"repo": "org/app", "cwd": not_git, "topics": [12],
+                                  "worktrees": True,
+                                  "members": {"Hermes": {"roles": ["coordinator"]}}}},
+                max_parallel_turns=2, allow_shared_cwd=True)
 
             async def scenario():
                 await made._turn_lock.acquire()

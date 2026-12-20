@@ -189,6 +189,7 @@ class TestModelCommand(unittest.TestCase):
             seen.append(message.model)
             return None
 
+        channel._topic_adapter = lambda workdir, suffix: channel.adapter
         channel.adapter.respond = capture
         self._say(channel, "/model@HermesBot haiku", thread_id=7)
         self.assertEqual(list(channel._models.values()), ["haiku"])

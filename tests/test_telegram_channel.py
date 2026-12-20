@@ -28,6 +28,7 @@ from unittest.mock import patch
 from tests.aio import run  # noqa: F401  (other test modules import run from here)
 from tests.gitenv import git_env
 from swarmly.telegram.adapters import EchoAdapter, SubprocessAdapter, build_adapter
+from swarmly.telegram.guide import strip_guide_line
 from swarmly.telegram.adapters.antigravity import AntigravityAdapter, AntigravityThreadAdapter
 from swarmly.telegram.adapters.base import AdapterReply, IncomingMessage
 from swarmly.telegram.adapters.codex import CodexAdapter, CodexThreadAdapter
@@ -112,6 +113,11 @@ def make_channel(config: AgentConfig = None, adapter=None, **kwargs):
     channel = AgentChannel(config or make_config(), adapter=adapter or EchoAdapter("Hermes"),
                            sender=sender, clock=kwargs.pop("clock", clock),
                            sleeper=kwargs.pop("sleeper", sleeper))
+    if adapter is not None:
+        # A test-injected runtime stands in for every topic's adapter. Every forum topic
+        # (an orphan included, #813 slice 6) now gets its own adapter, so the fixture
+        # routes the topic adapter through the injected one too.
+        channel._topic_adapter = lambda workdir, suffix: adapter
     channel._test_sender = sender
 
     async def no_subject(subject, *, cwd=None, timeout=30.0):
@@ -343,16 +349,16 @@ class TestAdapterCommands(unittest.TestCase):
 
     def test_antigravity_default_command_is_print_mode(self):
         settings = AntigravityAdapter.default_settings(cwd="/repo")
-        self.assertEqual(settings.command, "agy -p {prompt} --print-timeout 20m --dangerously-skip-permissions")
+        self.assertEqual(settings.command, "agy -p {prompt} --print-timeout 23m --dangerously-skip-permissions")
         adapter = AntigravityAdapter("Antigravity", settings)
-        self.assertEqual(adapter.build_argv("hello"), ["agy", "-p", "hello", "--print-timeout", "20m", "--dangerously-skip-permissions", "--output-format", "json"])
+        self.assertEqual(adapter.build_argv("hello"), ["agy", "-p", "hello", "--print-timeout", "23m", "--dangerously-skip-permissions", "--output-format", "json"])
 
     def test_antigravity_with_conversation_appends_flag(self):
         settings = AntigravityAdapter.default_settings(cwd="/repo", conversation="12345678-1234-5678-1234-567812345678")
         adapter = AntigravityAdapter("Antigravity", settings)
         self.assertEqual(
             adapter.build_argv("hello"),
-            ["agy", "-p", "hello", "--print-timeout", "20m", "--dangerously-skip-permissions", "--output-format", "json", "--conversation", "12345678-1234-5678-1234-567812345678"]
+            ["agy", "-p", "hello", "--print-timeout", "23m", "--dangerously-skip-permissions", "--output-format", "json", "--conversation", "12345678-1234-5678-1234-567812345678"]
         )
 
     def test_antigravity_admin_switch_command(self):
@@ -503,7 +509,8 @@ class TestCheckPreflight(unittest.TestCase):
         from swarmly.telegram.cli import _check
 
         config = make_config(
-            adapter={"type": "codex", "command": "bin/codex exec {prompt}", "cwd": "/repo"}
+            adapter={"type": "codex", "command": "bin/codex exec {prompt}", "cwd": "/repo"},
+            sandbox={"backend": "off"},
         )
         output = io.StringIO()
         with patch("swarmly.telegram.cli.os.path.exists", return_value=True), \
@@ -518,7 +525,8 @@ class TestCheckPreflight(unittest.TestCase):
         output = io.StringIO()
         with patch("swarmly.telegram.cli.shutil.which", return_value=None), \
                 contextlib.redirect_stdout(output):
-            code = asyncio.run(_check(make_config(adapter={"type": "hermes"})))
+            code = asyncio.run(_check(make_config(adapter={"type": "hermes"},
+                                                 sandbox={"backend": "off"})))
 
         self.assertEqual(code, 1)
         self.assertIn("'hermes' not found on PATH", output.getvalue())
@@ -527,7 +535,8 @@ class TestCheckPreflight(unittest.TestCase):
     def test_check_reports_a_missing_program_path_with_path_wording(self):
         from swarmly.telegram.cli import _check
 
-        config = make_config(adapter={"type": "codex", "command": '"/nope/codex" exec {prompt}'})
+        config = make_config(adapter={"type": "codex", "command": '"/nope/codex" exec {prompt}'},
+                             sandbox={"backend": "off"})
         output = io.StringIO()
         with patch("swarmly.telegram.cli.os.path.exists", return_value=False), \
                 contextlib.redirect_stdout(output):
@@ -1069,11 +1078,25 @@ class TestAppendedHandleRouting(unittest.TestCase):
 # --------------------------------------------------------------------------------------
 # 4. Loop guard and pacing (Telegram requires both for bot-to-bot mode)
 # --------------------------------------------------------------------------------------
+class _DistinctReplies(EchoAdapter):
+    """Replies that differ every turn, so the drift duplicate check never absorbs a loop-guard
+    test's echo of the guide note in the brief."""
+
+    def __init__(self, alias="Hermes"):
+        super().__init__(alias)
+        self.count = 0
+
+    async def respond(self, message):
+        self.count += 1
+        return AdapterReply(text=f"[{self.alias}] reply {self.count}: "
+                                 f"{strip_guide_line(message.text).splitlines()[0]}")
+
+
 class TestLoopGuard(unittest.TestCase):
 
     def test_addressed_messages_are_never_cut_off(self):
         config = make_config(limits={"min_seconds_between_messages": 0})
-        channel = make_channel(config)
+        channel = make_channel(config, adapter=_DistinctReplies("Hermes"))
 
         for i in range(10):
             reply = run(channel.handle_event(event(f"@HermesBot turn {i}", message_id=i)))
@@ -1231,7 +1254,7 @@ class TestLoopGuard(unittest.TestCase):
         self.assertIsNotNone(reply, "Actionable peer bot request with question must be answered")
 
     def test_mixed_status_and_imperative_request_is_not_suppressed(self):
-        channel = make_channel()
+        channel = make_channel(adapter=_DistinctReplies("Hermes"))
         messages = (
             "@HermesBot: Acknowledged; please see issue #14.",
             "@HermesBot: Closing here; update the PR description.",
@@ -1261,7 +1284,7 @@ class TestLoopGuard(unittest.TestCase):
 
     def test_agent_turn_cooldown(self):
         config = make_config(limits={"min_seconds_between_agent_turns": 10.0, "min_seconds_between_messages": 0})
-        channel = make_channel(config)
+        channel = make_channel(config, adapter=_DistinctReplies("Hermes"))
         # Turn 1
         reply1 = run(channel.handle_event(event("@HermesBot hello 1", message_id=1)))
         self.assertIsNotNone(reply1)
@@ -1285,7 +1308,7 @@ class TestLoopGuard(unittest.TestCase):
         self.assertEqual(config.limits.min_seconds_between_agent_turns, 60.0)
         self.assertEqual(config.limits.max_messages_per_minute, 18)
 
-        channel = make_channel(config)
+        channel = make_channel(config, adapter=_DistinctReplies("Hermes"))
         # Turn 1
         reply1 = run(channel.handle_event(event("@HermesBot msg 1", message_id=1)))
         self.assertIsNotNone(reply1)
@@ -1941,7 +1964,8 @@ class _GatedAdapter(EchoAdapter):
         self.calls += 1
         self.entered.set()
         await self.release.wait()
-        return AdapterReply(text=f"[{self.alias}] received: {message.text}")
+        from swarmly.telegram.guide import strip_guide_line
+        return AdapterReply(text=f"[{self.alias}] received: {strip_guide_line(message.text)}")
 
 
 def gated_channel(config=None):
@@ -1971,6 +1995,7 @@ def gated_channel(config=None):
     reset_old_release_tracking()
     adapter = _GatedAdapter("Hermes")
     channel.adapter = adapter
+    channel._topic_adapter = lambda workdir, suffix: adapter
     return channel, adapter
 
 

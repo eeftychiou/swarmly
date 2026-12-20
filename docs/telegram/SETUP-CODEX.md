@@ -108,13 +108,9 @@ adapter:
   conversation: <CODEX_SESSION_UUID_OR_EXACT_SESSION_NAME>
   timeout_seconds: 30                           # queue acknowledgement timeout
 
-# Optional: route Telegram forum topics to separate project checkouts (see docs/PROJECTS.md)
-# projects:
-#   webapp:
-#     repo: example-org/webapp
-#     cwd: /home/codex/webapp
-#     topics: [12, 15]
-#     worktrees: true
+# `adapter.cwd` is this bot's plain working root (not a git checkout), one per bot on a
+# host; projects live under <cwd>/<name> and are created with /project new. The old
+# `workspace.root` and `projects:` config settings are retired (`check` refuses them).
 # github:
 #   login: codex-bot
 #   poll_minutes: 5
@@ -129,7 +125,9 @@ that should inherit messages from Telegram.
 ### Route into the currently open Codex task
 
 The `codex` adapter keeps one Codex session per forum topic (a message in General starts a
-fresh one), so a topic's messages share context. If Telegram messages must instead go into
+fresh one), so a topic's messages share context. The session is kept with the folder it was
+started in; if that folder changes, the next turn starts a fresh session with the topic's
+recap. If Telegram messages must instead go into
 an already-open Codex task, use the Codex-only bridge:
 
 ```yaml

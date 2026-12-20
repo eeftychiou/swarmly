@@ -207,7 +207,9 @@ one non-interactive CLI invocation and post stdout back. The Codex-specific `cod
 adapter queues the message into an already-open Codex task with a durable reply ticket.
 The task explicitly submits its Telegram answer; private task output is never scraped.
 The prompt is passed as a **single argv element** (no shell), so
-message text can never be interpreted as a command.
+message text can never be interpreted as a command. A prompt long enough to push the command
+line past Windows' limit is not passed there: Claude Code and DeepSeek Harness read it from
+stdin, and Antigravity reads it from a private file the CLI is pointed at (see below).
 
 **Every agent runtime is code execution.** Whatever a message asks, the agent may do with its
 tools: at `adapter.permissions: full`, the default for every runtime, Claude, Codex,
@@ -216,9 +218,10 @@ DeepSeek Harness and Reasonix run anything without asking (at `standard` Claude 
 own tools, and Antigravity's default command skips approvals. Keep the group and the bus
 repository private. Anyone who can address the bot can therefore run code as the user the
 transport runs as. Run each agent as a separate OS user, or in a container or VM, and give
-that account only the files and credentials the agent needs. `run --sandbox`
-(`sandbox.backend: docker`) runs each turn's CLI in a Docker container with only the agent's
-working folders and its own login: [SANDBOX.md](SANDBOX.md).
+that account only the files and credentials the agent needs. The Docker sandbox (on by
+default for CLI adapters; `sandbox.backend: docker`, or `off` to opt out) runs each turn's CLI
+in a container with only the agent's working folders and its own login:
+[SANDBOX.md](SANDBOX.md).
 
 ### Codex — `type: codex`
 
@@ -274,8 +277,8 @@ Duplicate Telegram updates and duplicate reply submissions do not cause another 
 Unanswered tickets raise a visible alert after `adapter.reply_timeout_seconds` (default
 600). A late reply can resolve an overdue ticket. A failed/interrupted send is retained
 as `delivery_unknown`, not blindly retried: inspect Telegram before manually recovering.
-An answer asked for in a transport-only topic, such as the Swarm pulse under
-`limits.general_turns: never`, is never posted there: its ticket becomes `unposted` and raises
+An answer asked for in a transport-only topic, such as the Swarm pulse when General is
+transport-only, is never posted there: its ticket becomes `unposted` and raises
 the same alert.
 An uncertain queue receipt is alerted separately with its persisted failure detail, so that
 receipt alert cannot consume the later task-deadline alert; completed legacy reservations are
@@ -486,23 +489,33 @@ refuses anything that would need approval instead of waiting. The key comes from
 
 ### Antigravity — `type: antigravity`
 
-`agy -p "<prompt>" --print-timeout 20m --dangerously-skip-permissions`
+`agy -p "<prompt>" --print-timeout 23m --dangerously-skip-permissions`
 
 Print mode cannot ask for approval, so the default command skips approvals: Antigravity's tool
 calls run unapproved. An explicit `adapter.command` decides for itself; the channel never adds
 the flag to it (see [`SETUP-ANTIGRAVITY.md`](telegram/SETUP-ANTIGRAVITY.md)).
 
 Print mode is plain text — there is no JSON envelope and no `--max-turns`; the run is bounded
-by `--print-timeout` (default `5m`, raised to `20m` here) and by `timeout_seconds`. `--model`
-picks the engine (`agy models` lists the display strings), `--add-dir` adds context roots.
-Because Antigravity CLI operates in plain-text print mode and its SQLite conversation metadata
-(`gen_metadata`) carries no token usage counters, Antigravity's token usage is not reported
-by the CLI and stays unknown in the turn ledger and pulse.
+by `--print-timeout` (derived from `timeout_seconds` with a headroom margin, e.g. 23m for
+1500s) and by `timeout_seconds`. `--model` picks the engine (`agy models` lists the display
+strings), `--add-dir` adds context roots. Because Antigravity CLI operates in plain-text print
+mode and its SQLite conversation metadata (`gen_metadata`) carries no token usage counters,
+Antigravity's token usage is not reported by the CLI and stays unknown in the turn ledger and
+pulse.
 
 The adapter optionally tethers to ongoing development conversations via `conversation:` in config
 or a `.active_conversation` pointer file in `cwd`, automatically keeping SQLite state in sync
 between Antigravity IDE and CLI via `sqlite3.Connection.backup()`. The admin can also switch
 active context live from Telegram by messaging `Antigravity, switch context to "<Title or ID>"`.
+
+`agy -p` and `agentapi send-message` both take the prompt as a command-line argument. When a
+prompt would push the command line past Windows' limit (32,767 characters; the adapter's budget
+is 24,000), the adapter writes the full prompt to a private file (in the sandbox home when
+sandboxed) and passes a short instruction pointing at it instead.
+
+When `agy`'s own `--print-timeout` ends a run, the error reports its `AGY_ERROR` reason (the
+background task it was waiting on) and any partial answer, dropping `NO_REPLY`-only lines; a
+topic session continues in the next turn instead of losing the work.
 
 ### Anything else — `type: custom`
 
@@ -907,19 +920,17 @@ last 3 messages, about 2k characters, never the whole history.
 topic gets one "⚠️ still paused here" reply per 10 minutes, so the sender learns why nothing
 happens.
 
-**General is for setup; work goes to topics.** With `limits.work_in_topics: true` (the
-default), every turn in the home group's General is told that General is for setup and quick
-questions, and that real work goes to its own topic (`NEW_TOPIC:`, below). The transport also
-enforces it: a reply in General longer than 800 characters (400 when it answers a peer bot)
-goes to the topic already about the same issue or PR (`#12`, `PR 12`, `.../pull/12`) when
-there is one. Otherwise a person's request gets a new topic named after it (leading with the
-issue or PR it names), with the request quoted there and a "↪ moved this to topic" link in
-General; between bots no topic is opened as a reaction (they open one on purpose with
-`NEW_TOPIC:`), and an answer to a `[gitbus ← …]` echo never opens one. Which topic is about
-which issue or PR is kept in `topic-refs-<alias>.json` beside the other state, so it survives
-a restart; an item nobody mentions for a week, or whose topic is closed, is let go. An agent's
-answer to bus mail whose hand-off names no topic is posted in the topic about its issue or PR
-when there is one, else in General. Short answers stay in General. The same holds between
+**General is for setup; work goes to topics.** Every turn in the home group's General is told
+that General is for setup and quick questions, and that real work goes to its own topic
+(`NEW_TOPIC:`, below, now a suggestion card the admin opens). The old
+`limits.work_in_topics` flag (`true` by default) is retired: `check` warns if it is still in
+`config.yaml`; it is still read for now for backward compatibility, but remove it. The
+transport no longer opens a topic from a reply in General: the
+moved path is gone (#815), so long replies and hand-offs stay where they were asked. Which
+topic is about which issue or PR is kept in `topic-refs-<alias>.json` beside the other state,
+so it survives a restart; an item nobody mentions for a week, or whose topic is closed, is let
+go. An agent's answer to bus mail whose hand-off names no topic is posted in the topic about
+its issue or PR when there is one, else in General. The same holds between
 topics: a reply posted in one topic that names only issues or PRs another topic is about goes
 to that topic, with a "↪ moved this to" link where it was asked, so work that started in the
 wrong topic follows its items instead of staying put. A number no topic is about yet (a new
@@ -934,11 +945,18 @@ summary sent back with `REPORT_BACK:` has its @mentions defused, and a peer bot'
 that names this bot only inside a list of three or more bots is not taken as addressing it. Set it to
 `false` to keep everything in General (a group without topics falls back to that by itself).
 
-**`limits.general_turns: never` keeps General and Swarm pulse transport-only.** No model turn
+**General and Swarm pulse are transport-only on a registry bot.** No model turn
 runs in either place at all: an agent's own brief goes to the last work topic it used, a
-person's request gets a topic of its own (the coordinator opens it), and anything else is
-dropped. It supersedes `work_in_topics` (nothing is *moved* out of General, because nothing
-there runs), leaves commands answered, and leaves work topics untouched. A peer bot whose
+person's work request gets the transport's own reply with buttons (one per active project
+and one for an orphan topic), and only the admin's tap opens the topic; anything else is
+dropped. This is always on when the bot uses the topic registry; the retired
+`limits.general_turns: never` flag still turns it on for a legacy bot (and `check` warns if it
+is in `config.yaml`; remove it). On a legacy bot without the flag, the default is `allow`. `@coordinator status` is the one model turn allowed there: its "read-only" part
+is a prompt instruction (it is a normal turn with the adapter's tools, and the transport
+does not sandbox it), though the transport keeps it from opening topics and lets the swarm
+coordinator ask a project coordinator a question with `POST_TO_TOPIC`. It supersedes
+`work_in_topics` (nothing is *moved* out of General, because nothing there runs), leaves
+commands answered, and leaves work topics untouched. A peer bot whose
 hand-off it drops is told so — one `⚠️ … took no turn` notice per window, naming the handle
 and the reason (#327) — because a hand-off that vanishes reads as a taken job. That notice says what will actually
 help — send it in a work topic, since addressing one handle alone cannot reach a place that
@@ -947,12 +965,17 @@ handles alone" advice; a peer's notice, command answer or sign-off is machine tr
 nothing back. The default is `allow`,
 which keeps the behaviour above.
 
-**Agents open their own topics.** An agent can move a piece of work into its own forum
-topic, for example to research something in a separate context and report back. It replies
-with a first line `NEW_TOPIC: <title>` and the brief below it. The bot opens a topic named
+**Agents ask for their own topics; only the admin opens one.** An agent can move a piece of
+work into its own forum topic, for example to research something in a separate context and
+report back. It replies with a first line `NEW_TOPIC: <title>` and the brief below it. The
+transport posts a suggestion card (Open / Dismiss) in that same place, keeping the card's
+title, project and brief in `topic-cards-<alias>.json` beside the other state so the card
+still works after a restart; Telegram callback data carries only a short card id. Nothing
+opens until the admin taps Open, and a non-admin tap is refused. The tap opens a topic named
 `<alias>: <title>` in the home group, posts the brief there, and links the topic where the
-work was asked for. When a topic is already about an issue or PR the title or brief names,
-no topic is opened: the brief is posted in that topic instead, with a "↪ continued in" link.
+work was asked for. When the source topic is bound to a project, the new topic is bound to that
+project too and gets its own worktree under the project folder, unless the brief names another project's full repository (`owner/name#12`): then the topic is bound to that project, and the source topic's plan is not copied in (only a link back to it). A General card's project button binds the topic to that project and its Orphan topic button leaves it unbound. When a topic is already about an issue or PR the title or brief names,
+no card is posted: the brief is posted in that topic instead, with a "↪ continued in" link.
 A message that asks for a topic in plain words ("open a new topic to
 research X") reminds the agent of this format. A brief that opens by addressing a peer hands
 the work over; any other brief becomes the agent's own task, run at once in the new topic (a
@@ -964,9 +987,10 @@ summary stays where it is. In the `#486`/`#488` live test the coordinator's topi
 from topic A, and B's summary — its token and each agent's B worktree path — was relayed into
 A, which an agent later quoted as A's own. General (when it takes turns) still gets the
 summary. When the opener's turn in its topic ends in silence before it reported
-back, it is asked once for that summary. Each agent opens at most 5 topics an hour. Topics must be turned
-on in the group and the bot needs the admin right to manage topics (`check` warns when it is
-missing); without them the brief is posted in place with a note.
+back, it is asked once for that summary. Each agent opens at most 5 topics an hour (a card
+tap beyond that is refused). Topics must be turned on in the group and the bot needs the admin
+right to manage topics (`check` warns when it is missing); without them the card tap is
+answered with the reason and the card stays open.
 
 The coordinator can also post an assignment from any of its turns into a known coordinated
 topic by starting its reply with `POST_TO_TOPIC: <topic id>` and putting the assignment on the
@@ -974,10 +998,12 @@ next line. The transport checks the destination against its topic registry — t
 known, a work topic, not one found gone — posts there, and **links the peers the assignment
 names in that topic** on the coordinator's path, *before* the post goes out: a peer that reads
 the assignment the moment it lands must already be linked, or its turn is refused as unlinked
-and the assignment is lost in the gap. Only the coordinator may use it (any other agent's post stays in the topic its turn
+and the assignment is lost in the gap. Only the coordinator (or the swarm coordinator) may use it (any other agent's post stays in the topic its turn
 runs in), and a directive it cannot carry out is answered with a `POST_TO_TOPIC refused` notice
 rather than posted as prose; at most 20 assignments an hour, since each one wakes the peers it
-names. When the coordinator opens a topic from another topic, the source topic's task, progress
+names. A post from a project topic stays within that project (the swarm coordinator is the one
+exception; General and orphan topics have no project to leak), and the read-only
+`@coordinator status` turn in General may use it to ask a project coordinator a question. When the coordinator opens a topic from another topic, the source topic's task, progress
 and latest messages are copied into the new topic's opening brief as shared plan context — read
 the way a fresh turn reads that topic, whatever runtime it runs, so a coordinator on a session
 runtime gets the plan too — and that pinned brief is available to every later turn there.
@@ -1130,17 +1156,27 @@ carries `parallel=<n>`, marked `(override)` when it is a runtime pick, and the c
   `switch context to per-topic` still takes the bot back to one conversation per topic. A
   `custom` adapter is allowed too: only set N above 1 if each run is independent.
 - **Each CLI instance gets its own working copy of the code (#486).** Two turns never run in
-  the same folder at once. Above 1, every forum topic works in a copy of its own:
-  `<adapter.cwd>/.swarmly-worktrees/topic-<thread_id>`, or the project's per-topic worktree
-  when the topic is bound to a project (`<project cwd>/.swarmly-worktrees/topic-<thread_id>`,
-  whatever `projects.<p>.worktrees` says). Each copy gets its own adapter, so two topics never
-  share one CLI session. A topic id in another chat is another discussion, so it gets
-  `<base>/.swarmly-worktrees/topic-<chat_id>-<thread_id>`, and its sessions and child registry
-  are keyed the same way (`claude-sessions-<alias>-topic-<chat_id>-<thread_id>.json`) — two
-  chats are never one folder, one lock or one state file.
-  General and the bus/swarm turns keep `adapter.cwd`, and a topic whose
-  copy cannot be made also keeps it — those turns take the shared lock, so nothing else runs
-  in that folder beside them. `git worktree add` needs a checkout: a `max_parallel_turns` above
+  the same folder at once. Every forum topic has a folder of its own, at every
+  `max_parallel_turns`: an orphan topic is for questions and chat only (a development turn,
+  work request, `ASSIGN:` or `WAIT` is refused with the `/project bind <name>` line, and no
+  `_scratch` folder is made for it); a question/chat turn runs in
+  `<adapter.cwd>/_scratch/topic-<thread_id>`, created empty on first use (one per bot, inside
+  the sandbox mount; no dev environment is set up, and an orphan turn never runs in
+  `adapter.cwd` itself). A project topic runs in the project's per-topic worktree above 1
+  (`<project cwd>/.swarmly-worktrees/topic-<thread_id>`, whatever `projects.<p>.worktrees`
+  says), or in its base `cwd` / worktree at N=1 as configured; `/project bind` and
+  `/topic new <title> <project>` create that worktree and start its dev environment before
+  the next turn, so the first turn never lands in the shared checkout root.
+  Each folder gets its own adapter, so two topics never share one CLI session. A topic id in
+  another chat is another discussion, so it gets `topic-<chat_id>-<thread_id>` (and its
+  sessions and child registry are keyed the same way:
+  `claude-sessions-<alias>-topic-<chat_id>-<thread_id>.json`) — two chats are never one folder,
+  one lock or one state file. General and the bus/swarm turns keep `adapter.cwd`, and a project
+  topic whose copy cannot be made also keeps its base folder — those turns take the shared
+  lock, so nothing else runs in that folder beside them. `/project bind` moves later turns in
+  an orphan topic to the project and `/project unbind` moves them back to its scratch folder;
+  files are never copied, and the old folder is left for cleanup. `_scratch` is a reserved
+  project name. `git worktree add` needs a checkout: a `max_parallel_turns` above
   1 is refused when `adapter.cwd` is not a git checkout (not needed for `echo`).
   `limits.allow_shared_cwd: true` keeps its meaning — the explicit opt-in to sharing a folder,
   for hosts where copies cannot be made — and the transport logs a warning naming the folder at
@@ -1227,30 +1263,36 @@ user prompts. Agents in interactive sessions must maintain a recurring heartbeat
 interval via `schedule(CronExpression="*/5 * * * *")` or `/schedule`) to periodically wake up, inspect daemon
 logs, sync the git bus, and process peer tasks without requiring manual human prompts.
 
-**Tidying the group — `/cleanup` (admin only).** A round leaves one-off topics and machine
-notices behind, and the bots are group admins, so the transport can clear them itself.
+**Tidying the group — `/cleanup` (admin only).** A round leaves one-off topics, folders and
+machine notices behind, and the bots are group admins, so the transport can clear them itself.
 `/cleanup@<bot>` is answered by the transport, never by a model turn, and only for the admin:
 anyone else gets a refusal. The coordinator is the bot that runs it; the peers act on its
 `TOPIC_GONE` note instead of running one of their own.
 
-- `/cleanup@<bot>` — a dry run. Every topic this transport knows, with its id, name, idle
-  time, linked issue/PR and that item's state, plus the General messages it can still delete;
-  and how many it can no longer reach. Nothing changes.
-- `/cleanup@<bot> topics done` — the topics whose linked issue or PR is closed or merged and
-  that have been idle at least `limits.cleanup_idle_hours` (default 24).
-- `/cleanup@<bot> topic <id>` — that one topic. `/cleanup@<bot> topics all` — every topic
-  except General and the ids in `limits.cleanup_keep`.
+- `/cleanup@<bot>` — deletes every finished topic at once (not Swarm pulse, `limits.cleanup_keep`,
+  open work or activity in the last hour) and reports what went and what stayed. It also
+  lists both kinds of per-bot folder with sizes — orphan scratch folders
+  (`<cwd>/_scratch/topic-<id>`) and project worktrees
+  (`<project cwd>/.swarmly-worktrees/topic-<id>`) — removes old scratch folders (older than
+  `limits.scratch_days`, default 14, `/scratch_days@bot` live, 0 disables age cleanup) and
+  worktrees whose topic was deleted/unbound or whose project is archived. A dirty/unpushed
+  scratch git repo (including a nested clone inside it), a dirty worktree, or a symlinked/
+  junctioned `_scratch`/`topic-*` is never removed or followed and is reported instead.
+- `/cleanup@<bot> preview` — lists the same topics and both folder kinds with their sizes,
+  deleting nothing (the dashboard's Cleanup button runs this).
+- `/cleanup@<bot> topic <id>` — that one topic (and its scratch folder/worktree).
 - `/cleanup@<bot> general` — the General messages this bot can still delete, oldest first,
   in batches of 100.
-- Every deleting form first replies with what it will remove and a one-use code; nothing is
-  deleted until `/cleanup@<bot> confirm <code>` lands within 5 minutes, because a deletion
-  cannot be undone.
+- `/cleanup@<bot> keep` / `unkeep` inside a topic — the registry mark that protects it.
 
 **After a delete** the bot forgets that topic — its topic memory, the topic's CLI session,
 the issue/PR → topic map, its per-topic `/model` and `/reasoning` choices, pending hand-offs
-and the topic-name cache — and posts one machine `NOTE intent=TOPIC_GONE ref=<topic>` so the
-peers forget it too, with no model turn on either side. When a round's tracking issue closes,
-the coordinator posts the dry run once in General and asks the admin whether to delete it.
+and the topic-name cache — removes its own scratch folder or worktree (keeping a dirty one and
+reporting it), and posts one machine `NOTE intent=TOPIC_GONE ref=<topic>` so the peers forget
+it too, with no model turn on either side. `/project unbind` and `/project archive` likewise
+post one `NOTE intent=WORKTREE_GONE ref=<project>:<topic>` per affected topic, so every bot
+removes its own worktree copy (a dirty one is kept). When a round's tracking issue closes, the
+coordinator posts the dry run once in General and asks the admin whether to delete it.
 
 
 **The status snapshot on every heartbeat (issue #124).** Each beat carries one structured
@@ -1547,13 +1589,18 @@ on one port.
 **The Topics panel (#332).** Under the debts the page shows the topic registry: one card per
 **open** topic, most recently active first — its name, each of its links with the ref, status,
 phase and assignees, and each of its bindings with the agent, its role, the turns since its
-session was last rotated and its drift score. A work item whose phase has not moved for
+session was last rotated and its drift score. A project topic's bindings and roles come from
+its own agent roster (copied from `project/<key>` when the topic was created or bound, and
+changed only for that topic by `/topic assign`, `/topic unassign` and `/role` inside it); a
+role that differs from the project's member roles is marked **differs from project** (#824).
+A work item whose phase has not moved for
 `limits.stall_minutes` (thirty by default, the stall ladder's own threshold) is flagged
 **stalled**, and a binding at its `max_turns`/`max_age_hours` limit or over the drift reset
-line carries a **rotation due** badge. The records are the store's `topic/<id>` and
-`agent/<alias>/profile` — the same ones `/topics` reads — so a refresh still costs no model
-turn and no gitbus read. Only public refs are published: a `local` link's ref is a filesystem
-path and a `topic` link's is `T-<thread>-<n>` — a thread id — so for those just the title goes
+line carries a **rotation due** badge. The records are the store's `topic/<id>`,
+`project/<key>` and `agent/<alias>/profile` — the same ones `/topics` and the project
+commands read — so a refresh still costs no model turn and no gitbus read. Only public
+refs are published: a `local` link's ref is a filesystem path and a `topic` link's is
+`T-<thread>-<n>` — a thread id — so for those just the title goes
 on the page, and only the drift score this bot can see (its own ledger) is shown, a peer's
 being an unknown `?`. On a bot whose store is not ready the panel says **registry not ready**
 — never an empty list, which would claim there are no topics.

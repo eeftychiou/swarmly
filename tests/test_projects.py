@@ -144,7 +144,8 @@ class TestProjectsConfig(unittest.TestCase):
             self.assertFalse(p2.worktrees)
 
             problems = cfg.validate()
-            self.assertEqual(problems, [])
+            self.assertTrue(any("`projects:`" in p and "retired" in p for p in problems),
+                            problems)
 
     def test_config_unknown_keys_flags_typo_inside_project(self):
         with TemporaryDirectory() as tmp:
@@ -637,7 +638,7 @@ class TestProjectChannel(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             config_file = Path(tmp) / "config.yaml"
             config_file.write_text("agent:\n  name: TestBot\n  alias: test\n", encoding="utf-8")
-            cfg = make_config(projects={})
+            cfg = make_config(projects={}, sandbox={"backend": "off"})
             cfg.source_path = config_file
             cfg.identity.alias = "test"
 
@@ -804,12 +805,14 @@ class TestProjectsEndToEnd(unittest.IsolatedAsyncioTestCase):
                         "repo": "example-org/webapp",
                         "cwd": str(webapp_dir),
                         "topics": [12],
+                        "members": {"Hermes": {"roles": ["coordinator"]}},
                         "worktrees": True,
                     },
                     "shop": {
                         "repo": "example-org/shop",
                         "cwd": str(shop_dir),
                         "topics": [21],
+                        "members": {"Hermes": {"roles": ["coordinator"]}},
                         "worktrees": False,
                     },
                 },
@@ -826,10 +829,12 @@ class TestProjectsEndToEnd(unittest.IsolatedAsyncioTestCase):
                 },
             }
 
-            # 1. Load and validate
+            # 1. Load and validate (projects in config.yaml are retired: check refuses the
+            # section, but the routing below still exercises the parsed project records)
             cfg = AgentConfig.from_dict(raw_config)
             errors = cfg.validate()
-            self.assertEqual(errors, [])
+            self.assertTrue(any("`projects:`" in p and "retired" in p for p in errors),
+                            errors)
             self.assertIsNotNone(cfg.github)
             self.assertEqual(cfg.github.login, "swarmly-hermes-bot")
             self.assertEqual(cfg.github.poll_minutes, 5)
@@ -838,6 +843,7 @@ class TestProjectsEndToEnd(unittest.IsolatedAsyncioTestCase):
             # 2. Set up AgentChannel
             sender = FakeSender()
             channel = AgentChannel(cfg, sender=sender)
+            channel.project_auto_pause_reason = lambda key, **_kw: ""
 
             # 3. Simulate first message in topic 12 (webapp, worktrees=True)
             ev1 = event("@HermesBot implement webapp feature", thread_id=12, message_id=101)

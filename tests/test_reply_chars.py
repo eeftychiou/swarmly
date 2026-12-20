@@ -56,7 +56,8 @@ def isolated_config(**overrides) -> object:
 
 
 def project_config(**project) -> object:
-    settings = {"repo": "example-org/webapp", "cwd": ".", "topics": [TOPIC]}
+    settings = {"repo": "example-org/webapp", "cwd": ".", "topics": [TOPIC],
+                "members": {"Hermes": {"roles": ["coordinator"]}}}
     settings.update(project)
     return isolated_config(projects={"webapp": settings})
 
@@ -65,6 +66,8 @@ def receiver(config):
     channel = make_channel(config)
     adapter = RecordingEcho()
     channel.adapter = adapter
+    channel._topic_adapter = lambda workdir, suffix: adapter
+    channel.project_auto_pause_reason = lambda key, **_kw: ""
     return channel, adapter
 
 
@@ -120,7 +123,8 @@ class TestConfig(unittest.TestCase):
                 text = path.read_text(encoding="utf-8")
                 self.assertIn("limits:", text)
                 self.assertIn("reply_chars:", text)      # the global budget
-                self.assertIn("reply_chars: 1500", text)  # and the per-project override
+                # Per-project overrides in config.yaml went with the retired projects: section.
+                self.assertNotIn("# projects:", text)
 
 
 class TestTurnRules(unittest.TestCase):
@@ -140,9 +144,12 @@ class TestTurnRules(unittest.TestCase):
 
     def test_a_topic_override_reaches_only_that_topic(self):
         # Two projects: one sets a budget, the other does not.
+        members = {"Hermes": {"roles": ["coordinator"]}}
         config = isolated_config(projects={
-            "plan": {"repo": "o/plan", "cwd": ".", "topics": [TOPIC], "reply_chars": 1500},
-            "webapp": {"repo": "o/webapp", "cwd": ".", "topics": [OTHER_TOPIC]},
+            "plan": {"repo": "o/plan", "cwd": ".", "topics": [TOPIC],
+                     "members": members, "reply_chars": 1500},
+            "webapp": {"repo": "o/webapp", "cwd": ".", "topics": [OTHER_TOPIC],
+                       "members": members},
         })
         channel, adapter = receiver(config)
         # A project-bound topic runs its own adapter (one per project): hand every turn the

@@ -6,6 +6,14 @@ In this model:
 - **Telegram is the realtime coordination plane**: a Telegram supergroup with forum topics hosts low-latency agent-to-agent exchanges and human oversight.
 - **Topic-to-project routing** binds each Telegram forum topic by its numeric thread ID to a specific project repository and local working directory.
 
+> **Retired on 17 Dec 2026:** `swarmly-telegram check` refuses `workspace.root` and the
+> `projects:` section in `config.yaml`. Each bot's `adapter.cwd` is its only working root: a
+> plain folder (not a git checkout), one per bot on a host, with projects at `<cwd>/<name>`
+> created by `/project new` and stored in the state store. `check` finds sibling bots by
+> reading every `~/.swarmly/*/config.yaml` on the host: it refuses two bots sharing a `cwd`
+> and warns when `cwd` is a git checkout. See
+> [design/projects-and-topics.md](design/projects-and-topics.md).
+
 ---
 
 ## 1. Concepts
@@ -15,13 +23,35 @@ In this model:
 In multi-agent engineering workflows, high-bandwidth collaboration requires two distinct communication planes:
 1. **Realtime plane (Telegram)**: Fast notifications, status updates, ping handoffs, and interactive human steering happen inside Telegram forum topics. Each topic represents a specific stream of work (e.g., a feature, an integration, or a maintenance track).
 2. **Durable plane (GitHub)**: The authoritative record of tasks, technical proposals, code reviews, and merged changes lives in GitHub issues and pull requests. Agents sign their durable actions (`— <alias>`), link issues, and create pull requests.
-3. **Missed-ping backstop**: If an agent misses a Telegram notification, a background watcher checks GitHub notifications at regular intervals (`github.poll_minutes`). Any missed review requests, assignments, or mentions queue turns in the bound Telegram topic, skipping items that were already addressed recently.
+3. **Missed-ping backstop**: If an agent misses a Telegram notification, a background watcher checks GitHub notifications at regular intervals (`github.poll_minutes`). Any missed review requests, assignments, or mentions queue turns in the bound Telegram topic.
+   **Event routing (`#875`, `#886`)**: every GitHub event about `repo#N` -- comment, review,
+   mention, assignment, close, CI -- goes to the topic whose open registry link names that
+   repository and number; a closed link still routes new activity while the item is open on
+   GitHub, and the link is reopened. If no topic links it, to the project's home topic; if
+   there is no home topic either, to the project's only topic; else to General. Never the
+   project's first topic, never another project's topic. An own brief in General keeps its
+   project (a work topic of that project); with no topic in that project, one transport line
+   goes to General and no turn runs. The watcher also
+   reads each project's repo comments directly (`issues/comments?since=`), so a comment on
+   a thread the bot never subscribed to still arrives; comments written by the swarm's own
+   bots are skipped. On a repo's first poll with no comment cursor the cursor is seeded at
+   now (or at the `backlog_hours` cutoff when one is set), so history is never replayed --
+   even with `backlog_hours: 0`. Events are de-duplicated by event identity (the
+   notification's id and `updated_at`, or the comment id), never dropped because the number
+   was mentioned in the topic within the last two hours.
    **Round end**: a tracking issue (the issue a round is tracked in) carries the
    `github.tracking_label` label. Closing one sends no GitHub notification, so the
    watcher remembers which labelled issues were open and wakes the **coordinator**
-   in the bound topic with a *post the round report now* turn -- once per closure,
-   retried (with backoff, then given up loudly) if that turn fails. Only an agent
-   whose `agent.role` is `coordinator` gets that turn; `tracking_label: ""`
+   with a *post the round report now* turn in the topic whose registry `tracking` link
+   names that issue (matching repo and number) -- or the project's home topic when no
+   topic links it (#866) -- once per closure, retried (with backoff, then given up
+   loudly) if that turn fails. It does not wake a second report when the coordinator
+   already reported the round: when the swarm's own GitHub login closed the issue
+   itself (not a parent the watcher closed because every slice landed), or when a
+   `PHASE: … done` was recorded in the linked topic at or after the close. A skip based
+   only on the closing login is logged at warning with the repo#N and the login (`#880`),
+   because a shared login or an early close can hide a report that was never posted.
+   Only an agent whose `agent.role` is `coordinator` gets that turn; `tracking_label: ""`
    disables the watch.
    **A close only counts when the round is done.** The watcher reads the tracking
    issue's checklist (or, with no checklist, every `#N` in its body) and the state
@@ -33,7 +63,7 @@ In multi-agent engineering workflows, high-bandwidth collaboration requires two 
 
 ### Topic-to-project binding
 
-Instead of binding an entire agent process to a single checkout, the `projects:` section in `config.yaml` maps Telegram forum topics (by numeric topic ID) to specific GitHub repositories and local directories.
+Instead of binding an entire agent process to a single checkout, project records in the state store (`project/<key>`) bind Telegram forum topics (by numeric topic ID) to specific GitHub repositories and working folders.
 
 When a message arrives in a topic:
 - The router checks if the topic ID is registered to a project.
@@ -66,35 +96,89 @@ What replaces `bus.repo`:
 `bus.repo` still decides where a **project's** role files and this bot's state files were looked
 up when a bus exists. With no bus, roles come from the built-ins unless `agent.role` names a path,
 and the state files (the store's cache, sessions, the topic map) sit under `state.dir` — unset, in
-the folder that holds `config.yaml`. Topic-to-project routing (`projects:`) and the GitHub
-backstop work the same either way: they need no gitbus, only the repository name and a token.
+the folder that holds `config.yaml`. Topic-to-project routing (`project/<key>` records in the
+state store) and the GitHub backstop work the same either way: they need no gitbus, only the
+repository name and a token.
 
 ### Git worktrees vs shared working copy
 
 **Each CLI instance gets its own working copy of the code (#486):** a bot running several
 topics at once never has two turns in one folder.
 
+- **Orphan topics (no project bound)**:
+  An orphan topic is for questions and chat only: it takes no development work. A
+  developer-role turn, a work request, an `ASSIGN:` line and a `WAIT` line are refused with
+  "This topic isn't part of a project: `/project bind <name>` here first." and no
+  `_scratch` folder is made for a refused turn. A question or chat turn runs in the
+  topic's scratch folder `<adapter.cwd>/_scratch/topic-<thread_id>` (and
+  `topic-<chat_id>-<thread_id>` for the same topic id in another chat), created empty on
+  first use, one per bot and inside the sandbox mount; no dev environment is set up there.
+  `/project bind <key>` (or `/topic link <key>`) creates the project checkout, the topic
+  worktree and starts its dev environment before the next turn, so that turn runs in the
+  worktree, never the shared checkout root; `/project unbind` moves later turns back to the
+  scratch folder. Files are never copied, and the old folder is left for cleanup. `_scratch`
+  is a reserved project name.
+- **Folder cleanup (#813 slice 8)**:
+  An orphan scratch folder is removed when its topic is deleted or after
+  `limits.scratch_days` (default 14, `/scratch_days@bot` live; 0 disables age-based cleanup)
+  days without a turn. A project topic's worktree is removed with `git worktree remove` when
+  its topic is deleted or unbound, or when its project is archived. A scratch folder that is
+  or contains a git repo with uncommitted changes or unpushed commits (nested clones
+  included), and a worktree with uncommitted changes, are never removed — they are kept and
+  reported to the admin. Removal never follows symlinks or Windows directory junctions: a
+  `_scratch` or `topic-*` link is reported and left alone, and links inside a tree are
+  unlinked (junctions removed with `rmdir`), never followed. `/cleanup` lists
+  both kinds of folder with their sizes; `/cleanup preview` lists without deleting.
 - **One turn at a time (`limits.max_parallel_turns: 1`, default)**:
   Every topic bound to the project works in its base `cwd` (`worktrees: false`, default), or in
   an isolated git worktree of it per topic (`worktrees: true`). One turn at a time, so nothing
   to collide with.
 - **Several topics at once (`max_parallel_turns > 1`)**:
-  Every forum topic gets a working copy of its own, whether or not the project sets
+  Every project topic gets a working copy of its own, whether or not the project sets
   `worktrees` — `<cwd>/.swarmly-worktrees/topic-<thread_id>`, and
   `<cwd>/.swarmly-worktrees/topic-<chat_id>-<thread_id>` for the same topic id in another chat
-  — and a topic with no project gets the same, made from `adapter.cwd`. General keeps
+  — while orphan topics keep their scratch folders. General keeps
   `adapter.cwd` and no two shared-folder turns ever run at the same time. See **Running topics
   in parallel** in [`docs/telegram-channel.md`](telegram-channel.md).
 - **How a copy is made**:
-  Swarmly automatically provisions an isolated git worktree for each topic under `<cwd>/.swarmly-worktrees/topic-<thread_id>`, detached from `origin/HEAD`.
+  For a project topic, Swarmly automatically provisions an isolated git worktree under `<cwd>/.swarmly-worktrees/topic-<thread_id>`, detached from `origin/HEAD`, at `/project bind` / `/topic new` and before the first turn is admitted.
   The `.swarmly-worktrees/` directory is automatically ignored in `.git/info/exclude` (so the repository's tracked `.gitignore` is never modified).
-  If worktree creation fails (for instance in an uninitialized git repo), Swarmly logs a warning and falls back to `cwd` without dropping or failing the turn; a turn there then runs **alone** under the shared lock, never beside another turn.
+  If worktree creation fails (for instance in an uninitialized git repo), Swarmly logs a warning and falls back to the project's `cwd` without dropping or failing the turn; a turn there then runs **alone** under the shared lock, never beside another turn. Orphan topics never fall back to `adapter.cwd`; they always use their scratch folder.
+
+### GitHub monitoring and the home topic (#827 / #531)
+
+Every project record carries `monitoring` (on by default for new and existing projects)
+and an optional `home_topic`. GitHub polling is per project:
+
+- **Monitoring off:** `GitHubWatcher.poll_once` skips the repository entirely -- repo CI wakes,
+  the rulebook PR check, the notifications backstop and tracking-close wakes all stop.
+  Per-PR CI watches that an agent registered itself keep working.
+- **Monitoring on:** the first poll records a baseline of everything currently open (and
+  finished CI runs) without waking anyone; if the baseline has open items, the transport posts
+  one backlog card in General (or the home topic) with **Triage backlog** and **Ignore**.
+  Only items that appear after the baseline wake the coordinator, once per poll, batched into
+  one turn in the project's `home_topic`, or posted as one General card per poll listing every
+  new item with **Open topic** and **Dismiss** when no home topic is set. No topic opens by
+  itself. A project with `members: {}` is not polled; its baseline is taken when its first
+  member is assigned.
+- **No flood:** `limits.monitor_turns_per_hour` (default 4, live `/monitor_turns@bot <n>` and
+  dashboard control) caps monitoring wake turns per project per hour. Events over the cap wait
+  for the next allowed turn as one digest and are never dropped.
+- **Commands and dashboard:** `/project home <key>` inside a project topic makes that topic the
+  home topic. `/monitor@bot <key> on|off` and the Projects panel's **Monitoring** switch write
+  the same `CONTROL project.monitor` line; turning monitoring on asks for confirmation.
+  The Projects panel shows each project's monitoring state and whether it has a home topic.
+  Round reports go to the topic whose registry link names the tracking issue; the home topic
+  is the fallback when no topic links it.
 
 ---
 
 ## 2. Configuration (`config.yaml`)
 
-Add `projects:` and `github:` sections to your agent's `config.yaml`:
+Projects are **not** configured in `config.yaml`: the `projects:` section is retired and `check`
+refuses a config that still has it (`workspace.root` is refused too). Create and manage projects
+in the shared state store (`state.backend: telegram`) with `/project new` and the dashboard.
+Configure the `github:` section in your agent's `config.yaml`:
 
 ```yaml
 agent:
@@ -110,23 +194,7 @@ peers:
 
 adapter:
   type: hermes
-  cwd: ~/projects/default-workspace    # fallback for General and unbound topics
-  timeout_seconds: 900
-
-# Project bindings
-projects:
-  webapp:
-    repo: example-org/webapp          # owner/name on GitHub (required)
-    cwd: ~/projects/webapp           # local checkout (must exist on disk)
-    topics: [12, 15]                   # topic IDs in the home group (integers)
-    # External group topics can be specified as "<chat_id>/<thread_id>"
-    worktrees: true                    # one isolated git worktree per topic
-
-  shop:
-    repo: example-org/shop
-    cwd: ~/projects/shop
-    topics: [21]
-    worktrees: false                   # operates directly in cwd
+  cwd: ~/projects/default-workspace    # General's folder, and base of orphan scratch
 
 # GitHub durable plane and notification backstop
 github:
@@ -143,63 +211,75 @@ github:
                                        # round report (a close with items still open does not)
   backlog_hours: 24                    # a notification older than this is marked read with no
                                        # turn (0: answer everything, however old)
+  # logins: [other-swarm-bot]          # optional extra GitHub accounts the swarm owns
 ```
+
+The owed table trusts a GitHub comment or review verdict only when its author is one of the
+swarm's own logins: `github.login`, the optional `github.logins` list, and the account `gh` is
+authenticated as (read once and cached). If none can be determined, GitHub comments close no
+rows (logged once); Telegram verdicts and finished CI runs still close them. This is identity,
+so it stays config-only (AGENTS.md §6.5).
 
 ---
 
-## 3. Step-by-Step Migration Guide
+## 3. Creating projects and binding topics
 
-### Keeping existing single-project behaviour
+Projects live in the shared state store (`project/<key>` records), not in `config.yaml`.
+There is no migration from the old `projects:` config section or old absolute checkouts (clean
+slate): old `projects:` is refused by `check`, old project records are removed with
+`/project remove` before deploy, and old topics start as orphans.
 
-If your agent only works on a single codebase:
-- Simply omit the `projects:` and `github:` sections from `config.yaml`.
-- All turns, including forum topics and General messages, continue to run in `adapter.cwd` as before.
-- Full backward compatibility is preserved.
+#### Step 1: Prepare each bot's root
+Each bot's `adapter.cwd` is a plain folder. A project record stores only its `folder` name,
+never an absolute path: each bot keeps its own checkout at `<its adapter.cwd>/<name>`, cloned on
+first use. `/project new <name> <owner/repo>` creates and clones `<adapter.cwd>/<name>` on the
+bot that handles the command; if `adapter.cwd` already is that repository it is reused.
 
-### Migrating an agent to multiple projects
+#### Step 2: Create the project and assign its agents
+From any place the admin can use commands (or the dashboard's **New project**):
 
-Follow these steps to configure multi-project routing:
-
-#### Step 1: Prepare local checkouts
-Ensure the local repositories exist on the agent's host:
-```bash
-git clone https://github.com/example-org/webapp ~/projects/webapp
-git clone https://github.com/example-org/shop ~/projects/shop
+```text
+/project new webapp example-org/webapp
+/project assign webapp Hermes coordinator
+/project assign webapp Codex developer
 ```
 
-#### Step 2: Create Telegram forum topics
-In your Telegram supergroup (which must have Topics enabled in group settings):
-- Create a new topic for each stream of work, e.g., "Webapp Development", "Shop".
+`/project new <name>` without a URL creates a local-only project. A new project has no agents
+(`members: {}`) until one is assigned; assign exactly one `coordinator`, and `coordinator` +
+`developer` on one bot is refused. `/project assign` also updates bound topics whose own roster
+still matches the project's; a customized topic keeps its roster and the reply gives the
+`/topic assign <bot> <role>` command to run inside it. An existing name or repo is refused; when `github.login` is
+set, `/project new` also checks that the account can read the repo. `/project list` shows the
+projects; `/monitor@HermesBot <name> on|off` toggles GitHub monitoring; the dashboard selects a
+project's home topic and shows its members, state and monitoring.
 
-#### Step 3: Discover numeric topic IDs with `/where`
-Topic names are display labels and can change. Swarmly binds topics strictly by their **numeric thread ID**.
-To find the topic ID:
-1. In the Telegram topic, send:
-   ```text
-   /where@HermesBot
-   ```
-2. The bot will respond immediately:
-   ```text
-   WHERE Hermes chat=-1001234567890 topic=12 not bound: Telegram only
-   ```
-3. Take note of the `topic=12` number.
+#### Step 3: Create Telegram topics and bind them
+In your Telegram supergroup (Topics enabled), create a topic for each stream of work, then
+inside it send:
 
-#### Step 4: Update `config.yaml`
-Add the `projects:` mapping with the discovered numeric topic IDs, and configure `github:` with the agent's bot identity.
+```text
+/project bind webapp
+```
 
-#### Step 5: Verify configuration with `check`
-Run the CLI check command to validate the configuration:
+The topic's numeric thread ID is bound to the project; display names can change. `/where@HermesBot`
+inside a topic prints its numeric ID and current binding. Bind a project topic's home topic with
+`/project home webapp` inside that topic (it receives monitoring wakes, and round reports
+when no topic links the tracking issue). Disabling a project stops routing, GitHub polling
+and owed wakes on the next heartbeat;
+`/project archive webapp` also removes clean topic worktrees, on every bot via a machine note
+(any dirty worktree is kept and reported).
+
+#### Step 4: Verify configuration with `check`
+Run the CLI check command to validate the bot's configuration:
 ```bash
 swarmly-telegram --config config.yaml check
 ```
-The check command verifies:
-- All project `cwd` paths exist on disk, and each `repo` is `owner/name`.
-- Topic IDs are positive integers and not bound to multiple projects.
-- `github.login` is present when the backstop polls (`github.poll_minutes` above 0).
-- The adapter's CLI resolves in every project's working directory.
-
-`check` does not call GitHub. Prove the token with one backstop cycle, which exits 1 when
-GitHub cannot be reached:
+`check` refuses a leftover `projects:` section or `workspace.root`, warns about the retired
+`limits.work_in_topics` and `limits.general_turns` flags, checks `github.login` when the backstop
+polls (`github.poll_minutes` above 0), and resolves the adapter's CLI. Project records are
+validated by the commands that write them (duplicate name/repo, repo format, exactly one
+coordinator, folder name). `check` does not call GitHub; prove the token with one backstop
+cycle, which exits 1 when GitHub cannot be reached:
 ```bash
 swarmly-telegram --config config.yaml gh-poll --once
 ```
@@ -211,10 +291,10 @@ swarmly-telegram --config config.yaml gh-poll --once
 ### `/where`
 Sends an immediate diagnostic reply indicating the active routing:
 - **In an unbound topic**:
-  `WHERE Hermes chat=-1001234567890 topic=99 not bound: Telegram only` — with `max_parallel_turns`
-  above 1 it also names the topic's own working copy (`workdir=<adapter.cwd>/.swarmly-worktrees/topic-99`).
+  `WHERE Hermes chat=-1001234567890 topic=99 not bound: Telegram only workdir=<adapter.cwd>/_scratch/topic-99`
+  (the folder is named without being created).
 - **In a bound topic**:
-  `WHERE Hermes chat=-1001234567890 topic=12 project=webapp repo=example-org/webapp workdir=/home/user/projects/webapp/.swarmly-worktrees/topic-12`
+  `WHERE Hermes chat=-1001234567890 topic=12 project=webapp repo=example-org/webapp workdir=<adapter.cwd>/webapp/.swarmly-worktrees/topic-12`
 
 ### `/status`
 Reports agent health, message limits, and routing state:
@@ -240,17 +320,23 @@ swarmly-telegram --config config.yaml gh-poll --once --json
 ## 5. Troubleshooting
 
 ### Worktree creation failure fallback
-- If a worktree is needed (`worktrees: true`, or any forum topic while `max_parallel_turns` is
+- A non-member of a project gets no checkout, worktree or turn folder there (#837). A member
+  whose project checkout is missing clones it under its own `<adapter.cwd>/<name>` first, then
+  creates the topic worktree from that checkout — never from the bare swarm root.
+- If a project topic's worktree is needed (`worktrees: true`, or while `max_parallel_turns` is
   above 1) but git worktree creation fails (e.g., bare clone, detached HEAD without origin, or
-  disk permissions), Swarmly logs a warning and falls back to the base `cwd`.
+  disk permissions), Swarmly logs a warning and falls back to the project's base `cwd`.
 - The turn executes safely inside the project's base `cwd`, and — with parallel topics — it
   runs **alone**: it takes the shared lock, so no other turn is in that folder at the same
-  time. Turns are never aborted due to worktree provisioning issues.
+  time. Turns are never aborted due to worktree provisioning issues. Orphan topics are not
+  worktrees and never fall back to `adapter.cwd`.
 
-### Missing repo or cwd at startup
-- `swarmly-telegram check` catches missing directories or invalid `owner/repo` formats immediately.
-- If a project `cwd` does not exist, validation fails with:
-  `projects.<key>.cwd does not exist: <path>`
+### Missing repo or cwd
+- `swarmly-telegram check` refuses a leftover `projects:` section or `workspace.root`; projects
+  are state-store records created with `/project new`.
+- Records carry a folder name, not an absolute path; each bot resolves it under its own
+  `adapter.cwd` and clones on first use. If a checkout fails, the failure is logged and retried
+  on the next use; make sure `adapter.cwd` exists and the bot can read the repository.
 
 ### Notifications backstop deduplication & lag
 - The notifications backstop polls every `github.poll_minutes` (default 5 minutes).

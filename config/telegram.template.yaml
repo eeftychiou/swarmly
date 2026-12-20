@@ -54,13 +54,19 @@ adapter:
   #   claude       -> claude -p --output-format json <model> <permission flags> -- <prompt>
   #   claude_thread -> the same, continuing one persistent session (--resume <conversation>)
   #   hermes       -> hermes -z <prompt>
-  #   antigravity  -> agy -p <prompt> --print-timeout 20m
+  #   antigravity  -> agy -p <prompt> --print-timeout <derived from timeout_seconds>
   #   echo         -> in-process reply, for bring-up with no runtime installed
   #   custom       -> your own command line, with {prompt} where the text goes
   type: <FILL IN>
 
-  # Working directory the CLI runs in (usually the repository this agent works on).
+  # Working directory the CLI runs in: a plain folder (not a git checkout), one per bot on
+  # a host. Projects live at <cwd>/<name> and are created with /project new. `workspace.root`
+  # and the `projects:` section in config.yaml are retired (`check` refuses them).
   cwd: <FILL IN>                       # e.g. /home/user/your-project
+
+  # The Docker sandbox and honeytokens are on by default for CLI adapters (docs/SANDBOX.md,
+  # docs/HONEYTOKENS.md); codex_thread and antigravity_thread cannot be sandboxed and default
+  # to off. To opt out: sandbox: {backend: off} / security: {honeytokens: false}.
 
   # For codex_thread only: UUID or exact name of the existing Codex session to receive
   # addressed Telegram messages. The active Codex task produces the reply in its own chat.

@@ -43,7 +43,7 @@ import shlex
 import subprocess
 from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from swarmly.telegram.devenv import DevenvSettings
 from swarmly.telegram.devenv import parse_settings as parse_devenv
@@ -243,7 +243,7 @@ KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
     "agent": ("name", "alias", "bot_token", "bot_token_env", "home_channel_id",
               "admin_user_id", "maintainer_username", "allowed_users", "git_name",
               "git_email", "role"),
-    "adapter": ("type", "cwd", "timeout_seconds", "command", "extra_env",
+    "adapter": ("type", "cwd", "timeout_seconds", "stall_seconds", "command", "extra_env",
                 "max_output_chars", "enabled", "conversation", "conversation_id",
                 "reply_state_path", "reply_timeout_seconds", "permissions", "model",
                 "allow_commands", "pass_env", "effort", "git_sync", "session_token_limit", "session_turn_limit"),
@@ -253,7 +253,7 @@ KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
     "fallback": ("gitbus_root", "gitbus_ref", "gitbus_poll_minutes"),
     "projects": ("repo", "cwd", "topics", "worktrees", "reply_chars", "enabled", "state",
                  "members", "setup"),
-    "devenv": ("setup", "timeout"),
+    "devenv": ("setup", "timeout", "wait"),
     "workspace": ("root",),
     "owed": ("adopt_max_age_hours", "unreachable_checks", "max_age_days", "max_lifetime_wakes"),
     "governance": ("protected_paths",),
@@ -261,8 +261,8 @@ KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
                  "review_paths", "admin_public_key", "admin_signing_key_env"),
     "sandbox": ("backend", "image", "home", "mounts", "env", "docker", "network", "memory",
                 "cpus", "pids_limit", "ports", "user"),
-    "github": ("login", "token_env", "poll_minutes", "mark_read", "tracking_label",
-               "backlog_hours"),
+    "github": ("login", "logins", "trusted_logins", "token_env", "poll_minutes", "mark_read",
+               "tracking_label", "backlog_hours"),
     # issue #117: where the pinned dashboard lives -- it rides the heartbeat, so no interval
     "control": ("chat_id", "topic_id"),
     # dashboard v2 §3.3: the standalone desk's Telegram identity
@@ -309,17 +309,37 @@ def unknown_keys(data: Dict[str, Any]) -> List[str]:
     return found
 
 
+#: Headroom kept between agy's own ``--print-timeout`` and the adapter's outer
+#: ``timeout_seconds``, so the CLI exits with its own result before the hard kill (#856).
+ANTIGRAVITY_PRINT_MARGIN_SECONDS = 120
+
+
+def antigravity_print_timeout(timeout_seconds: int) -> str:
+    """The ``--print-timeout`` value for agy, derived from the turn's ``timeout_seconds``.
+
+    It stays below the outer timeout with a margin (at most two minutes) so a print
+    timeout exits cleanly with its error/task and partial answer instead of being killed
+    by the outer cap (#856)."""
+    total = max(1, int(timeout_seconds))
+    margin = min(ANTIGRAVITY_PRINT_MARGIN_SECONDS, max(1, total // 10))
+    limit = max(1, total - margin)
+    if limit < 60:
+        return f"{limit}s"
+    return f"{limit // 60}m"
+
+
 DEFAULT_COMMANDS: Dict[str, str] = {
     # {prompt} is substituted with the incoming message text; {permissions} with the
     # adapter.permissions flags below; {model} with adapter.model's flag and {effort} with
-    # adapter.effort's flag, when set.
+    # adapter.effort's flag, when set. {print_timeout} follows adapter.timeout_seconds
+    # (antigravity: agy's own --print-timeout, kept under the outer timeout, #856).
     # --skip-git-repo-check: a bot's working folder need not be a git repository.
     "codex": "codex exec --skip-git-repo-check {model} {effort} {permissions} {prompt}",
     "hermes": "hermes -z {prompt}",
     "claude": "claude -p --output-format json {model} {effort} {permissions} -- {prompt}",
     # claude_thread adds --resume/--session-id itself (swarmly/telegram/adapters/claude.py).
     "claude_thread": "claude -p --output-format json {model} {effort} {permissions} -- {prompt}",
-    "antigravity": "agy -p {prompt} {model} {effort} --print-timeout 20m "
+    "antigravity": "agy -p {prompt} {model} {effort} --print-timeout {print_timeout} "
                    "--dangerously-skip-permissions",
     # Reasonix (DeepSeek): '--' ends its flags, so a prompt starting with '-' stays the task.
     "reasonix": "reasonix run -p --output-format text {model} {effort} {permissions} -- "
@@ -540,6 +560,7 @@ class AdapterSettings:
     type: str = "echo"
     cwd: Optional[str] = None
     timeout_seconds: int = 900
+    stall_seconds: Optional[float] = None
     command: Optional[str] = None        # overrides the default template for the type
     extra_env: Dict[str, str] = field(default_factory=dict)
     max_output_chars: int = 3500
@@ -654,7 +675,8 @@ class AdapterSettings:
         if effort and self.type in EFFORT_FLAGS:
             effort_flag = EFFORT_FLAGS[self.type].format(effort=effort)
         template = (template.replace("{permissions}", flags).replace("{model}", model_flag)
-                    .replace("{effort}", effort_flag))
+                    .replace("{effort}", effort_flag)
+                    .replace("{print_timeout}", antigravity_print_timeout(self.timeout_seconds)))
         return " ".join(template.split())
 
 
@@ -748,6 +770,117 @@ def _is_git_checkout(folder: Optional[str]) -> bool:
     return res.returncode == 0 and res.stdout.strip() == "true"
 
 
+#: How ``check`` finds the other bots on this host: the same ``~/.swarmly/*/config.yaml``
+#: layout ``swarmly --cli`` (join.py) writes, one folder per bot.
+SIBLING_CONFIG_GLOB = "~/.swarmly/*/config.yaml"
+_DESIGN_POINTER = "docs/design/projects-and-topics.md"
+
+
+def _cwd_key(path: Any) -> str:
+    text = str(path or "").strip()
+    if not text:
+        return ""
+    try:
+        resolved = Path(text).expanduser().resolve()
+    except Exception:                              # noqa: BLE001 - unreadable path: compare text
+        resolved = Path(os.path.abspath(os.path.expanduser(text)))
+    return os.path.normcase(str(resolved))
+
+
+def _sibling_config_paths(home: Optional[Path] = None) -> List[Path]:
+    root = Path(home).expanduser() if home is not None else Path("~/.swarmly").expanduser()
+    try:
+        return sorted(root.glob("*/config.yaml")) if root.is_dir() else []
+    except OSError:
+        return []
+
+
+def _sibling_bot_config(path: Path) -> Optional[Tuple[str, str]]:
+    """``(alias, adapter.cwd)`` from another bot's config.yaml, or None when unreadable."""
+    if not HAS_YAML:
+        return None
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except Exception:                              # noqa: BLE001 - a broken sibling is not ours
+        return None
+    if not isinstance(data, dict):
+        return None
+    agent = data.get("agent") or {}
+    adapter = data.get("adapter") or {}
+    if not isinstance(agent, dict) or not isinstance(adapter, dict):
+        return None
+    alias = str(agent.get("alias") or agent.get("name") or path.parent.name).strip().lstrip("@")
+    cwd = str(adapter.get("cwd") or "").strip()
+    if not alias or not cwd:
+        return None
+    return alias, cwd
+
+
+def same_host_cwd_problems(config: Any, *, home: Optional[Path] = None) -> List[str]:
+    """Problems with two bots on this host sharing one ``adapter.cwd`` (#819).
+
+    Reads every ``~/.swarmly/*/config.yaml`` the way ``join.py`` finds sibling bots, plus
+    the current config (skipped by its resolved source path or its alias/name).
+    """
+    my_cwd = str(getattr(getattr(config, "adapter", None), "cwd", "") or "").strip()
+    if not my_cwd:
+        return []
+    my_key = _cwd_key(my_cwd)
+    if not my_key:
+        return []
+    identity = getattr(config, "identity", None)
+    me = str(getattr(identity, "alias", "") or getattr(identity, "name", "") or "this bot").strip()
+    my_names = {
+        str(getattr(identity, "alias", "") or "").strip().lstrip("@").lower(),
+        str(getattr(identity, "name", "") or "").strip().lstrip("@").lower(),
+    }
+    my_names.discard("")
+    source = getattr(config, "source_path", None)
+    my_source: Optional[Path] = None
+    if source is not None:
+        try:
+            my_source = Path(source).expanduser().resolve()
+        except OSError:
+            my_source = Path(source)
+    problems: List[str] = []
+    for path in _sibling_config_paths(home):
+        try:
+            resolved_path = path.expanduser().resolve()
+        except OSError:
+            resolved_path = path
+        if my_source is not None and resolved_path == my_source:
+            continue
+        info = _sibling_bot_config(path)
+        if info is None:
+            continue
+        other, other_cwd = info
+        if other.lower() in my_names:
+            continue
+        if _cwd_key(other_cwd) != my_key:
+            continue
+        problems.append(
+            f"adapter.cwd {my_cwd} of {me} is the same cwd as {other} on this host: each bot "
+            f"on one host needs its own plain folder (found by reading "
+            f"{SIBLING_CONFIG_GLOB}; see {_DESIGN_POINTER})")
+    return problems
+
+
+def cwd_checkout_warning(config: Any) -> Optional[str]:
+    """The warning for a bot whose ``adapter.cwd`` is itself a git checkout (#819)."""
+    cwd = str(getattr(getattr(config, "adapter", None), "cwd", "") or "").strip()
+    if not cwd:
+        return None
+    path = Path(cwd).expanduser()
+    try:
+        checkout = (path / ".git").exists()
+    except OSError:
+        checkout = False
+    if not checkout:
+        return None
+    return (f"adapter.cwd {cwd} is itself a git checkout: point adapter.cwd at a plain folder "
+            f"(not a checkout); projects live in <cwd>/<name> (see {_DESIGN_POINTER})")
+
+
 def parallel_problem(adapter: "AdapterSettings", limits: "ChannelLimits", n: Any) -> Optional[str]:
     """Why *n* cannot be used as ``limits.max_parallel_turns``, or None when it is valid (#491).
 
@@ -819,6 +952,8 @@ class ChannelLimits:
     #: one dropped (with a word in the topic), which is the order the queue is drained in anyway.
     busy_held_max: int = 50                             # matches the inbox's own MAX_ENTRIES
     max_parallel_turns: int = 1                         # forum topics running a turn at once
+    #: #827 / #531: monitoring wake turns one project may spend per hour (0 = no wakes).
+    monitor_turns_per_hour: int = 4
     allow_shared_cwd: bool = False                      # opt in: parallel topics may share a folder
     max_peer_turns_per_topic: int = 8                   # peer turns in a row per forum topic
     work_in_topics: bool = True                         # General is for setup; work moves to a topic
@@ -922,6 +1057,9 @@ class ChannelLimits:
     #: busy, moved, reminders) once they are this many minutes old. The sweep is a timer of
     #: its own; 0 disables it and leaves the notices standing for /cleanup or the admin.
     ephemeral_notices_minutes: float = 60.0
+    #: #813 slice 8: an orphan topic's scratch folder is removed after this many days
+    #: without a turn (0 disables age-based cleanup; /scratch_days@bot overrides it).
+    scratch_days: float = 14.0
 
     def __post_init__(self) -> None:
         if self.busy_behavior not in BUSY_BEHAVIORS:
@@ -946,14 +1084,15 @@ class ChannelLimits:
                               f"(got {attachment_mb!r}).")
         for key in ("min_seconds_between_messages", "min_seconds_between_agent_turns",
                     "handoff_nudge_minutes", "cleanup_idle_hours",
-                    "ephemeral_notices_minutes",
+                    "ephemeral_notices_minutes", "scratch_days",
                     "turn_silence_minutes", "turn_silence_kill_minutes",
                     "stall_minutes"):
             value = getattr(self, key)
             if (isinstance(value, bool) or not isinstance(value, (int, float))
                     or not math.isfinite(value) or value < 0):
                 unit = ("minutes" if key.endswith("_minutes")
-                        else "hours" if key.endswith("_hours") else "seconds")
+                        else "hours" if key.endswith("_hours")
+                        else "days" if key.endswith("_days") else "seconds")
                 raise ConfigError(f"limits.{key} must be a number of {unit}, 0 or more "
                                   f"(got {value!r}).")
         rate = self.max_messages_per_minute     # 0: use max_group_messages_per_minute
@@ -971,6 +1110,11 @@ class ChannelLimits:
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ConfigError(f"limits.{key} must be a whole number of at least 1 "
                                   f"(got {value!r}).")
+        if isinstance(self.monitor_turns_per_hour, bool) \
+                or not isinstance(self.monitor_turns_per_hour, int) \
+                or self.monitor_turns_per_hour < 0:
+            raise ConfigError("limits.monitor_turns_per_hour must be a whole number of "
+                              f"turns per hour, 0 or more (got {self.monitor_turns_per_hour!r}).")
         # Issue #31: a reply budget above one Telegram message cannot be delivered as one
         # message, so it is refused rather than promised to the agent and then split. The
         # *default* is not an operated setting: a host that lowered max_message_chars below
@@ -1104,12 +1248,11 @@ class WorkspaceSettings:
     root: Optional[str] = None
 
 
-def default_project_cwd(root: Optional[str], key: str, alias: str) -> str:
-    """Default local checkout path for project *key* on this bot: ``<root>/<key>-<alias>``."""
+def default_project_cwd(root: Optional[str], key: str, alias: str = "") -> str:
+    """This bot's folder for project *key*: ``<root>/<key>`` (admin, 17 Dec: CWD/<name>)."""
     if not root:
         return ""
-    slug = re.sub(r"[^a-z0-9_.-]+", "-", str(alias or "").strip().lower()).strip("-._") or "agent"
-    return str(Path(root).expanduser() / f"{key}-{slug}")
+    return str(Path(root).expanduser() / str(key).strip())
 
 
 _ORIGIN_REPO = re.compile(r"github\.com[:/]+([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$")
@@ -1151,41 +1294,74 @@ def checkout_repo(path: Optional[str]) -> str:
     return ""
 
 
-def _inside_git_work_tree(path: Path) -> bool:
-    """Whether *path* is a git work tree, or lies inside one (a ``.git`` entry above it)."""
-    current = path.expanduser()
-    while True:
-        if (current / ".git").exists():
-            return True
-        parent = current.parent
-        if parent == current:               # the filesystem root: nothing above it
-            return False
-        current = parent
+def _project_workspace_root(config: Any, adapter_cwd: str) -> Optional[str]:
+    """The folder this bot keeps project folders under, or ``None``.
+
+    ``workspace.root`` when set, else ``adapter.cwd`` (admin, 17 Dec: every project lives at
+    ``CWD/<name>``; each bot's cwd is its own plain folder). A sandbox mounts ``adapter.cwd``,
+    so its project folders are inside the container too.
+    """
+    root = getattr(getattr(config, "workspace", None), "root", None) or adapter_cwd
+    return str(Path(root).expanduser()) if root else None
 
 
 def project_cwd_for(config: Any, key: str, repo: str) -> str:
     """Where this bot keeps project *key* when config.yaml names no ``projects.<key>.cwd``.
 
     The bot's own ``adapter.cwd`` when that checkout is already *repo* (no second clone of
-    the repo the bot works in); else ``<workspace.root>/<key>-<alias>``; and with no
-    ``workspace.root``, the folder that holds ``adapter.cwd`` stands in for it on a bot that
-    is not sandboxed, so a project added with ``/project add`` needs no config edit there
-    (admin, 8 Dec)."""
+    the repo the bot works in); else ``<root>/<key>``, the root being ``workspace.root`` or
+    ``adapter.cwd`` (admin, 17 Dec: CWD/PROJECTNAME)."""
     adapter_cwd = str(getattr(getattr(config, "adapter", None), "cwd", None) or "").strip()
     alias = str(getattr(getattr(config, "identity", None), "alias", "") or "")
     if adapter_cwd and repo and checkout_repo(adapter_cwd) == str(repo).strip().lower():
         return adapter_cwd
-    root = getattr(getattr(config, "workspace", None), "root", None)
-    sandboxed = bool(getattr(getattr(config, "sandbox", None), "enabled", False))
-    if not root and adapter_cwd and not sandboxed:
-        # A container mounts only its configured roots, so a sandboxed bot never gets the
-        # parent folder (it holds the other bots' checkouts): it needs workspace.root.
-        candidate = Path(adapter_cwd).expanduser().parent
-        # §5.3: the fallback must never resolve inside a git work tree -- a topic worktree
-        # or a sub-folder of a checkout does not stand in for a workspace root.
-        if not _inside_git_work_tree(candidate):
-            root = str(candidate)
+    root = _project_workspace_root(config, adapter_cwd)
     return default_project_cwd(root, key, alias)
+
+
+_FOLDER_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+
+
+def project_folder_name(record: Any, key: str) -> str:
+    """The folder name a project record names for its checkout, never a path.
+
+    ``folder`` when the record has one; else the project key. The old #805 ``cwd`` record
+    field is not read (clean slate, #813 slice 8). Anything that is not one plain name
+    (a ``..``, a separator) falls back to the key."""
+    raw = ""
+    if isinstance(record, Mapping):
+        raw = str(record.get("folder") or "").strip()
+    if raw and _FOLDER_NAME.fullmatch(raw) and raw not in (".", ".."):
+        return raw
+    return str(key).strip()
+
+
+def stored_project_cwd(config: Any, folder: str, repo: str) -> str:
+    """This bot's checkout of a store project: ``<root>/<folder>`` on this host.
+
+    ``adapter.cwd`` when that checkout already is *repo* (no second clone). ``""`` when this
+    bot has no root to put it under."""
+    adapter_cwd = str(getattr(getattr(config, "adapter", None), "cwd", None) or "").strip()
+    if adapter_cwd and repo and checkout_repo(adapter_cwd) == str(repo).strip().lower():
+        return adapter_cwd
+    root = _project_workspace_root(config, adapter_cwd)
+    if not root or not folder:
+        return ""
+    return str(Path(root).expanduser() / folder)
+
+
+def created_project_cwd(config: Any, key: str, repo: str) -> str:
+    """This bot's folder for a project created with ``/project new``: ``<root>/<name>``.
+
+    The root is ``workspace.root`` or ``adapter.cwd``. Reuses ``adapter.cwd`` when it already
+    is *repo*. Returns ``""`` when there is no root."""
+    adapter_cwd = str(getattr(getattr(config, "adapter", None), "cwd", None) or "").strip()
+    if adapter_cwd and repo and checkout_repo(adapter_cwd) == str(repo).strip().lower():
+        return adapter_cwd
+    root = _project_workspace_root(config, adapter_cwd)
+    if not root:
+        return ""
+    return str(Path(root).expanduser() / str(key).strip())
 
 
 @dataclass
@@ -1195,6 +1371,10 @@ class ProjectSettings:
     cwd: str
     topics: List[Tuple[Optional[int], int]]   # (chat_id or None for home group, thread_id)
     worktrees: bool = False
+    #: #827 / #531: GitHub monitoring for this project's repository (on by default).
+    monitoring: bool = True
+    #: The project's home topic (thread id in the home group), or None.
+    home_topic: Optional[int] = None
     #: Issue #31: this project's topics get this reply budget instead of ``limits.reply_chars``.
     #: None (the default) keeps the global one, so a config without it behaves as before.
     reply_chars: Optional[int] = None
@@ -1208,6 +1388,12 @@ class ProjectSettings:
     #: ``devenv.setup`` for this project's folders only (auto, off or a shell command);
     #: None keeps the global one. Config-only, like ``devenv``.
     setup: Optional[str] = None
+    #: Per-topic agent rosters copied from the project when a topic is created or bound
+    #: (#824): ``(chat_id|None, thread_id) -> members`` (alias -> {"roles": [...]}). The
+    #: project record owns them so ``/project unassign`` removes a bot from the project and
+    #: every one of its topics in one compare-and-set write.
+    topic_members: Dict[Tuple[Optional[int], int], Dict[str, Dict[str, List[str]]]] = \
+        field(default_factory=dict)
     _worktrees_explicit: Optional[bool] = field(default=None, repr=False, compare=False)
 
 
@@ -1243,6 +1429,32 @@ def owed_setting_problem(key: str, value: Any) -> Optional[str]:
     return None
 
 
+def scratch_days_problem(value: Any) -> Optional[str]:
+    """Why *value* cannot be used as ``limits.scratch_days``, or None when it is valid."""
+    if isinstance(value, bool):
+        return f"limits.scratch_days must be a number of days (got {value!r})"
+    try:
+        days = float(value)
+    except (TypeError, ValueError):
+        return f"limits.scratch_days must be a number of days (got {value!r})"
+    if not math.isfinite(days) or days < 0:
+        return f"limits.scratch_days must be a non-negative number of days (got {value!r})"
+    return None
+
+
+def stall_seconds_problem(value: Any) -> Optional[str]:
+    """Why *value* cannot be used as ``adapter.stall_seconds``, or None when it is valid."""
+    if isinstance(value, bool):
+        return f"adapter.stall_seconds must be a number of seconds (got {value!r})"
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return f"adapter.stall_seconds must be a number of seconds (got {value!r})"
+    if not math.isfinite(seconds) or seconds < 0:
+        return f"adapter.stall_seconds must be a non-negative number of seconds (got {value!r})"
+    return None
+
+
 @dataclass
 class OwedSettings:
     """Bounds on owed-row adoption, unreachable parking, expiry, and lifetime wakes."""
@@ -1266,6 +1478,9 @@ class OwedSettings:
 @dataclass
 class GitHubSettings:
     login: str
+    #: Extra GitHub logins the swarm owns, for swarms with more than one account (#859):
+    #: identity stays config-only (AGENTS.md §6.5). Lower case, no leading ``@``.
+    logins: List[str] = field(default_factory=list)
     token_env: str = "GH_TOKEN"
     poll_minutes: int = 5
     mark_read: bool = True
@@ -1363,7 +1578,7 @@ class WebSettings:
 
 @dataclass
 class SecuritySettings:
-    """Tripwires the transport runs on every turn (``swarmly/honeytokens.py``). Off by default.
+    """Tripwires the transport runs on every turn (``swarmly/honeytokens.py``). On by default.
 
     Config-only on purpose (AGENTS.md section 6, rule 5): a tripwire that could be switched
     off from a chat or the dashboard is one an agent with the admin's ear could talk off.
@@ -1371,7 +1586,7 @@ class SecuritySettings:
 
     #: Check every turn's output, the CLI's session log and every message in and out for the
     #: decoys ``swarmly-telegram honeytokens plant`` wrote; freeze the bot on a hit.
-    honeytokens: bool = False
+    honeytokens: bool = True
     #: Where the token store is (default ``~/.swarmly/honeytokens.json``).
     honeytokens_file: Optional[str] = None
     #: Same-host quarantine (design v2 §4.3): a trip also stops every bot whose pulse carries
@@ -1426,10 +1641,11 @@ class AgentConfig:
     web: Optional[WebSettings] = None
     #: The topic registry's shared state store (off by default).
     state: StateSettings = field(default_factory=StateSettings)
-    #: Honeytokens and other tripwires (off by default).
+    #: Honeytokens and other tripwires (on by default; turn off with security.honeytokens: false).
     security: SecuritySettings = field(default_factory=SecuritySettings)
-    #: Run the agent's CLI in a container (``sandbox.backend: docker``; off by default).
-    #: Config-only, like ``security``: a boundary a chat could switch off is no boundary.
+    #: Run the agent's CLI in a container (``sandbox.backend: docker``; on by default; off for
+    #: adapters that cannot be sandboxed). Config-only, like ``security``: a boundary a chat
+    #: could switch off is no boundary.
     sandbox: SandboxSettings = field(default_factory=SandboxSettings)
     owed: OwedSettings = field(default_factory=OwedSettings)
     #: Paths whose edits require admin approval before merging or pushing to main/master.
@@ -1447,6 +1663,11 @@ class AgentConfig:
     # Validation must name the key the operator actually wrote — the resolved
     # value is mirrored into ``fallback`` (review N1, PR #60 round 3).
     _bus_poll_minutes_explicit: bool = field(default=False, repr=False, compare=False)
+    #: Retired sections present in the raw config (#819): ``check`` refuses both.
+    _projects_section: bool = field(default=False, repr=False, compare=False)
+    _workspace_section: bool = field(default=False, repr=False, compare=False)
+    #: Retired ``limits`` keys present in the raw config (#813 slice 8); ``check`` warns.
+    _retired_limits: Tuple[str, ...] = field(default_factory=tuple, repr=False, compare=False)
     #: Review P1-7: keys in the raw config that nothing reads (see :func:`unknown_keys`),
     #: and values that are read but ignored (P1-8: handles in ``allowed_users``).
     unknown_keys: List[str] = field(default_factory=list, repr=False, compare=False)
@@ -1487,11 +1708,21 @@ class AgentConfig:
         )
 
         adapter_raw = data.get("adapter") or {}
+        adapter_type = str(adapter_raw.get("type") or "echo").strip().lower()
+        raw_stall = adapter_raw.get("stall_seconds")
+        if raw_stall is None:
+            stall_seconds = 300.0 if adapter_type in ("dsh", "reasonix") else 0.0
+        else:
+            stall_problem = stall_seconds_problem(raw_stall)
+            if stall_problem:
+                raise ConfigError(stall_problem)
+            stall_seconds = float(raw_stall)
         adapter = AdapterSettings(
-            type=str(adapter_raw.get("type") or "echo").strip().lower(),
+            type=adapter_type,
             cwd=adapter_raw.get("cwd"),
             timeout_seconds=_parse_int("adapter.timeout_seconds",
                                        adapter_raw.get("timeout_seconds"), 900, positive=True),
+            stall_seconds=stall_seconds,
             command=adapter_raw.get("command"),
             extra_env={str(k): str(v) for k, v in (adapter_raw.get("extra_env") or {}).items()},
             max_output_chars=_parse_int("adapter.max_output_chars",
@@ -1517,6 +1748,9 @@ class AgentConfig:
         )
 
         limits_raw = data.get("limits") or {}
+        retired_limits = tuple(
+            key for key in ("work_in_topics", "general_turns")
+            if isinstance(limits_raw, dict) and key in limits_raw)
         # #93(2): coerce each declared limit to its default's type, but name the offending key on
         # failure. The bare comprehension let `limits.busy_notice_window_seconds: abc` escape as
         # `ValueError: could not convert string to float: 'abc'` -- no key, no section, and only
@@ -1689,6 +1923,7 @@ class AgentConfig:
         if problem:
             raise ConfigError(problem)
         projects_dict: Dict[str, ProjectSettings] = {}
+        projects_present = "projects" in data and data.get("projects") is not None
         projects_raw = data.get("projects") or {}
         if not isinstance(projects_raw, dict):
             raise ConfigError("projects must be a mapping of project key -> settings "
@@ -1760,6 +1995,7 @@ class AgentConfig:
                 )
 
         workspace_raw = data.get("workspace")
+        workspace_present = "workspace" in data and workspace_raw is not None
         workspace = WorkspaceSettings()
         if isinstance(workspace_raw, dict):
             root_val = workspace_raw.get("root")
@@ -1774,6 +2010,18 @@ class AgentConfig:
         github: Optional[GitHubSettings] = None
         if isinstance(github_raw, dict):
             glogin = str(github_raw.get("login") or "").strip()
+            raw_logins = github_raw.get("logins", github_raw.get("trusted_logins"))
+            if raw_logins is None:
+                raw_logins = []
+            if isinstance(raw_logins, str) or not isinstance(raw_logins, (list, tuple)):
+                raise ConfigError("github.logins must be a list of GitHub logins")
+            glogins: List[str] = []
+            for item in raw_logins:
+                if not isinstance(item, str):
+                    raise ConfigError("github.logins must be a list of GitHub logins")
+                name = item.strip().lstrip("@").strip().lower()
+                if name and name not in glogins:
+                    glogins.append(name)
             gtoken_env = str(github_raw.get("token_env") or "GH_TOKEN").strip()
             gpoll = _parse_int("github.poll_minutes", github_raw.get("poll_minutes"), 5)
             gmark = _parse_bool("github.mark_read", github_raw.get("mark_read", True))
@@ -1783,6 +2031,7 @@ class AgentConfig:
                                     github_raw.get("backlog_hours"), 24.0)
             github = GitHubSettings(
                 login=glogin,
+                logins=glogins,
                 token_env=gtoken_env,
                 poll_minutes=gpoll,
                 mark_read=gmark,
@@ -1916,7 +2165,7 @@ class AgentConfig:
                 review_paths = [item.strip() for item in review_raw if item.strip()]
             security = SecuritySettings(
                 honeytokens=_parse_bool("security.honeytokens",
-                                        security_raw.get("honeytokens", False)),
+                                        security_raw.get("honeytokens", True)),
                 honeytokens_file=file_raw or None,
                 quarantine_host=_parse_bool(
                     "security.quarantine_host",
@@ -1928,11 +2177,13 @@ class AgentConfig:
         elif security_raw is not None:
             raise ConfigError("'security' must be a mapping")
 
+        sandbox_default = "off" if adapter.type in UNSANDBOXABLE_TYPES else "docker"
         try:
             sandbox = parse_sandbox(
                 data.get("sandbox"),
                 roots=[adapter.cwd, *(p.cwd for p in projects_dict.values()),
-                       *([workspace.root] if workspace.root else [])])
+                       *([workspace.root] if workspace.root else [])],
+                default_backend=sandbox_default)
         except ValueError as exc:
             raise ConfigError(str(exc)) from None
         if sandbox.enabled and adapter.type in UNSANDBOXABLE_TYPES:
@@ -1993,9 +2244,12 @@ class AgentConfig:
                    fallback=fallback, bus=bus, projects=projects_dict, workspace=workspace,
                    github=github, control=control, web=web, state=state, security=security,
                    sandbox=sandbox, owed=owed, governance=governance, devenv=devenv,
+                   _retired_limits=retired_limits,
                    desk=desk,
                    public_redactions=public_redactions, swarm=swarm, source_path=source_path,
                    _bus_poll_minutes_explicit=bool(bus_poll_explicit),
+                   _projects_section=projects_present,
+                   _workspace_section=workspace_present,
                    unknown_keys=unknown)
 
     # -- loading -----------------------------------------------------------------------
@@ -2110,18 +2364,29 @@ class AgentConfig:
         elif self.bus.transport == "gdrive" and not (self.bus.gdrive or {}).get("folder_id"):
             problems.append("bus.gdrive.folder_id is required when bus.transport is 'gdrive'")
 
-        if self.workspace.root:
-            w_root = Path(self.workspace.root).expanduser()
-            if w_root.exists() and not w_root.is_dir():
-                problems.append(f"workspace.root is not a directory: {self.workspace.root}")
+        if self._workspace_section or self.workspace.root:
+            problems.append(
+                f"workspace.root is retired: adapter.cwd is the only root; remove it and let "
+                f"projects live at <cwd>/<name> (see {_DESIGN_POINTER})")
+            if self.workspace.root:
+                w_root = Path(self.workspace.root).expanduser()
+                if w_root.exists() and not w_root.is_dir():
+                    problems.append(f"workspace.root is not a directory: {self.workspace.root}")
+        if self._projects_section:
+            problems.append(
+                f"`projects:` in config.yaml is retired: projects live in the state store now; "
+                f"remove the section and create them with /project new (see {_DESIGN_POINTER})")
 
         _REPO_RE = re.compile(r"^[\w.-]+/[\w.-]+$")
         seen_topics: Dict[Tuple[Optional[int], int], str] = {}
         for pkey, proj in self.projects.items():
-            if not re.fullmatch(r"[A-Za-z0-9_.-]+", pkey):
+            if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", pkey):
                 # The key names state files and worktree branches.
                 problems.append(f"projects.{pkey!r}: use letters, digits, '.', '-' or '_' "
-                                "in a project key")
+                                "in a project key, not starting with '.'")
+            if pkey.strip().lower() in ("_scratch", ".swarmly-worktrees"):
+                problems.append(f"projects.{pkey}: the name {pkey!r} is reserved for the "
+                                "per-topic folders under adapter.cwd")
             if not proj.repo:
                 problems.append(f"projects.{pkey}.repo is required")
             elif not _REPO_RE.fullmatch(proj.repo):
@@ -2191,7 +2456,16 @@ class AgentConfig:
                 # Its value reaches the agent's runtime as GH_TOKEN.
                 problems.append(f"github.token_env {self.github.token_env!r} names a bus key or "
                                 "bot token, not a GitHub token")
+        problems.extend(same_host_cwd_problems(self))
         return problems
+
+    def check_notes(self) -> List[str]:
+        """Warnings ``check`` prints beside a usable config (not refusals) (#819)."""
+        notes: List[str] = []
+        warning = cwd_checkout_warning(self)
+        if warning:
+            notes.append(warning)
+        return notes
 
     def is_admin(self, user_id: Optional[int]) -> bool:
         return user_id is not None and self.identity.admin_user_id is not None \

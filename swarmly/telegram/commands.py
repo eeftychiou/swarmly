@@ -31,6 +31,7 @@ DIAG_COMMANDS = ("ping", "status", "diag", "where", "role")
 #: lists each command once per bot, so the rarer ones are left to docs/telegram/COMMANDS.md:
 #: /where and /diag (other names for /status), /storetest, /link, /unlink, /phase, /wakes.
 MENU_COMMANDS: Tuple[Tuple[str, str], ...] = (
+    ("help", "Search the user guide: how to use the swarm (projects, topics, roles, commands)"),
     ("status", "This bot's state, peers, and where it runs"),
     ("usage", "What this bot spent today; add 'all' for the swarm"),
     ("price", "Admin: show or edit the price book (rows, windows, sources)"),
@@ -44,10 +45,13 @@ MENU_COMMANDS: Tuple[Tuple[str, str], ...] = (
     ("model", "Show or set the model for this topic"),
     ("reasoning", "Show or set the reasoning effort for this topic"),
     ("parallel", "Admin: show or set max parallel turns"),
+    ("monitor_turns", "Admin: show or set monitoring turns per hour"),
     ("adopt_max_age_hours", "Admin: show or set owed adoption max age in hours"),
     ("unreachable_checks", "Admin: show or set consecutive 404/unresolved checks to park"),
     ("max_age_days", "Admin: show or set owed row expiry in days"),
     ("max_lifetime_wakes", "Admin: show or set hard wake cap per owed row"),
+    ("scratch_days", "Admin: show or set orphan scratch folder lifetime in days"),
+    ("stall_seconds", "Admin: show or set adapter stall timeout in seconds"),
     ("memory", "Admin: show this bot's memory.md, or clear it"),
     ("role", "Show or set a bot's role"),
     ("ping", "Check that the bot answers"),
@@ -57,15 +61,23 @@ MENU_COMMANDS: Tuple[Tuple[str, str], ...] = (
     ("hold", "Admin: hold the swarm: answer, but start nothing"),
     ("release", "Admin: release a held swarm"),
     ("cli", "Admin: run a native CLI command, no tokens"),
-    ("topic", "Admin: these issues or PRs live in this topic"),
-    ("project", "Admin: list, add from a URL, bind, enable/disable, assign roles, order, "
-                "or import projects"),
+    ("topic", "Admin: open a new topic, or pin these issues or PRs to this topic"),
+    ("project", "Admin: list, new (with an optional URL), bind, enable/disable, assign "
+                "roles, order, or import projects"),
     ("approve", "Admin: approve or revoke a PR head touching protected files"),
     ("cleanup", "Admin: tidy finished topics"),
     ("admit", "Admin: admit a bot to the swarm"),
     ("remove", "Admin: remove a bot from the swarm"),
     ("sync", "Admin: resync the roster"),
 )
+
+#: Commands answered by the transport/membership that are intentionally omitted from the `/` menu.
+HIDDEN_COMMANDS = frozenset({
+    "diag", "effort", "bus", "where", "storetest", "link", "unlink", "phase", "wakes", "rotate",
+})
+EXTRA_KNOWN_COMMANDS = frozenset({"monitor", "monitor_turns_per_hour", "unquarantine"})
+KNOWN_COMMANDS = (frozenset({name for name, _ in MENU_COMMANDS}) | HIDDEN_COMMANDS
+                  | EXTRA_KNOWN_COMMANDS | frozenset(DIAG_COMMANDS))
 
 #: A peer transport's built-in answer to one of those commands (or /model): machine traffic.
 _COMMAND_REPLY = re.compile(r"^(?:@\w+[\s:,]*)*(?:\[[^\]\n]{1,40}\]\s*)?"
@@ -89,23 +101,24 @@ _COMMAND_REPLY = re.compile(r"^(?:@\w+[\s:,]*)*(?:\[[^\]\n]{1,40}\]\s*)?"
                             r"|No approval was recorded for [A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+"
                             r"|No admin approvals recorded\."
                             r"|Admin approvals \(\d+\):"
+                            r"|Swarmly user guide: "
                             r"|Projects \(\d+\):"
                             r"|No projects configured\."
                             r"|No projects in config\.yaml to import\."
-                            r"|Project '[A-Za-z0-9_.-]+' (?:added|enabled|disabled|already exists)"
+                            r"|Project '[A-Za-z0-9_.-]+' (?:created|added|enabled|disabled|already exists)"
                             r"|(?:Bound|Unbound) topic -?\d+ (?:to|from) project "
                             r"|Topic -?\d+ (?:is already|was not) bound to project "
                             r"|Removed project '[A-Za-z0-9_.-]+'"
                             r"|No store record for project '[A-Za-z0-9_.-]+'"
                             r"|Unknown project '[A-Za-z0-9_.-]+'"
-                            r"|Unknown role '[^']+'\. Roles: "
+                            r"|Unknown role '[^']+'\. (?:Did you mean [A-Za-z0-9_-]+\? )?Roles: "
                             r"|Assigned [^\n]{1,80} to '[A-Za-z0-9_.-]+' as "
                             r"|Unassigned [^\n]{1,80} from '[A-Za-z0-9_.-]+'"
                             r"|Order for '[A-Za-z0-9_.-]+': "
-                            r"|Cannot (?:assign|unassign|set the order) "
+                            r"|Cannot (?:add|create|assign|unassign|set the order) "
                             r"|Repository \S+ is already project "
                             r"|GitHub (?:answers 404 for|could not check) "
-                            r"|Invalid repo "
+                            r"|Invalid (?:project name|project key|repo) "
                             r"|Imported \d+ project"
                             r"|All \d+ config\.yaml project"
                             r"|Usage: /project "
@@ -127,10 +140,10 @@ _COMMAND_REPLY = re.compile(r"^(?:@\w+[\s:,]*)*(?:\[[^\]\n]{1,40}\]\s*)?"
 _SETTING_REPLY = re.compile(
     r"^(?:@\w+[\s:,]*)*(?:\[[^\]\n]{1,40}\])?[\w .-]{0,40}?"
     r"(?: (?:runs|reasons at|goes back to) [^\n]{1,60}? (?:here (?:\(|from the next turn)|parallel turn)"
-    r"| (?:uses|goes back to) (?:adopt_max_age_hours|unreachable_checks|max_age_days|max_lifetime_wakes)="
+    r"| (?:uses|goes back to) (?:adopt_max_age_hours|unreachable_checks|max_age_days|max_lifetime_wakes|monitor_turns_per_hour|scratch_days|stall_seconds)="
     r"| kept [^\n]{1,60}?: | cannot (?:switch models|set reasoning effort):"
-    r"|: only the admin can (?:switch my model|set my reasoning effort|change (?:parallel turns|adopt_max_age_hours|unreachable_checks|max_age_days|max_lifetime_wakes))"
-    r"|: /(?:model|reasoning|parallel|adopt_max_age_hours|unreachable_checks|max_age_days|max_lifetime_wakes) takes)")
+    r"|: only the admin can (?:switch my model|set my reasoning effort|change (?:parallel turns|adopt_max_age_hours|unreachable_checks|max_age_days|max_lifetime_wakes|monitor_turns_per_hour|scratch_days|stall_seconds))"
+    r"|: /(?:model|reasoning|parallel|adopt_max_age_hours|unreachable_checks|max_age_days|max_lifetime_wakes|scratch_days|stall_seconds|monitor_turns) takes)")
 
 
 def is_command_reply(text: str) -> bool:

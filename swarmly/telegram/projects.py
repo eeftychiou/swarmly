@@ -9,18 +9,67 @@ from __future__ import annotations
 import os
 import logging
 import re
+import stat
 import subprocess
 import sys
 import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
-from swarmly.telegram.config import AgentConfig, ProjectSettings, project_cwd_for
+from swarmly.telegram.config import (AgentConfig, ProjectSettings, project_cwd_for,
+                                     project_folder_name, stored_project_cwd)
 
 logger = logging.getLogger("swarmly.telegram.projects")
 
 #: Where per-topic working copies live, under the checkout they are made from.
 WORKTREES_DIRNAME = ".swarmly-worktrees"
+#: Where orphan topics keep their per-bot scratch folder: ``<cwd>/_scratch/topic-<id>``.
+SCRATCH_DIRNAME = "_scratch"
+#: Bounds on the scratch walk that decides staleness/dirtiness (#868): a tree deeper than
+#: this many directory levels or with more entries than this is kept, never deleted.
+SCRATCH_WALK_MAX_DEPTH = 6
+SCRATCH_WALK_MAX_ENTRIES = 1000
+#: Dependency/checkout internals skipped by the folder size walk (#868); the dirtiness walk
+#: enters heavy dirs (bounded by the caps) so nested dirty checkouts are found (#877).
+WALK_SKIP_DIRS = frozenset({"node_modules", ".venv", ".git"})
+#: The keep reason reported when a scratch folder exceeds a walk bound (#868).
+SCRATCH_WALK_LIMIT_REASON = "walk limit reached"
+#: The keep reason reported when a scratch walk cannot read a folder (#877).
+SCRATCH_READ_ERROR_REASON = "could not read folder"
+_PLAIN_TOPIC_ID = re.compile(r"^[0-9]+$")
+#: A project key is the record's path segment: never starts with a dot (``.``/``..``/
+#: ``.hidden`` must never derive a checkout path, #844).
+PROJECT_KEY_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_.-]*$")
+
+
+def valid_project_key(key: Any) -> bool:
+    """Whether *key* is a safe project record/path segment (#844)."""
+    return isinstance(key, str) and bool(PROJECT_KEY_RE.fullmatch(key))
+
+
+def orphan_scratch_dir(base_cwd: Union[str, Path], thread_id: Any, *,
+                       chat_id: Optional[int] = None,
+                       home_chat_id: Optional[int] = None) -> Optional[Path]:
+    """``<base_cwd>/_scratch/topic-<id>`` for an orphan topic (#813 slice 6).
+
+    ``None`` when *thread_id* is not a plain integer: a malformed id is never used as a
+    path segment, so it cannot escape ``_scratch``. A topic in another chat gets
+    ``topic-<chat>-<id>`` like the per-topic worktrees, so two chats' topic 12 are two
+    folders.
+    """
+    if isinstance(thread_id, bool) or thread_id is None:
+        return None
+    text = str(thread_id)
+    if not _PLAIN_TOPIC_ID.fullmatch(text):
+        return None
+    leaf = f"topic-{int(text)}"
+    if chat_id is not None and home_chat_id is not None:
+        try:
+            if int(chat_id) != int(home_chat_id):
+                leaf = f"topic-{int(chat_id)}-{int(text)}"
+        except (TypeError, ValueError):
+            pass
+    return Path(base_cwd).expanduser().resolve() / SCRATCH_DIRNAME / leaf
 
 
 #: The add command's short form and the two GitHub spellings it accepts (#606).
@@ -30,7 +79,7 @@ _GITHUB_SSH = re.compile(r"^(?:ssh://)?git@github\.com[:/](.+)$", re.I)
 
 
 def repo_owner_name(value: Any) -> Optional[str]:
-    """``owner/name`` from a shape ``/project add`` accepts, else ``None`` (#606).
+    """``owner/name`` from a shape ``/project new`` accepts, else ``None`` (#606).
 
     Accepts ``https://github.com/o/r`` (with ``.git``, a trailing slash, a query), the SSH
     form ``git@github.com:o/r.git`` (and ``ssh://``), and the short ``o/r``. A URL for another
@@ -234,6 +283,308 @@ def _sandboxed_worktree(base: Path, target: Path, name: str, git: GitRunner) -> 
     return None
 
 
+#: Windows ``FILE_ATTRIBUTE_REPARSE_POINT``. On Python 3.11 a directory junction has this
+#: bit but ``Path.is_symlink()`` is False and ``is_dir(follow_symlinks=False)`` is True, so
+#: checking only ``is_symlink()`` would follow a junction and delete outside the tree (#830).
+_REPARSE_POINT = 0x400
+
+
+def _stat_is_link(st: Any) -> bool:
+    """Whether an lstat result is a symlink, junction, or another Windows reparse point."""
+    try:
+        mode = int(getattr(st, "st_mode", 0) or 0)
+    except (TypeError, ValueError):
+        mode = 0
+    if stat.S_ISLNK(mode):
+        return True
+    try:
+        attrs = int(getattr(st, "st_file_attributes", 0) or 0)
+    except (TypeError, ValueError):
+        attrs = 0
+    return bool(attrs & _REPARSE_POINT)
+
+
+def _is_link(path_or_entry: Union[str, Path, "os.DirEntry[str]"]) -> bool:
+    """True for a symlink, junction or reparse point, without following it."""
+    isjunction = getattr(os.path, "isjunction", None)
+    if callable(isjunction):
+        try:
+            if isjunction(path_or_entry):
+                return True
+        except (OSError, TypeError, ValueError):
+            pass
+    try:
+        if isinstance(path_or_entry, os.DirEntry):
+            st = path_or_entry.stat(follow_symlinks=False)
+        else:
+            st = os.lstat(path_or_entry)
+    except OSError:
+        return False
+    return _stat_is_link(st)
+
+
+def _unlink_link(path: Path) -> None:
+    """Remove a link itself, never its target (``rmdir`` for a Windows directory junction)."""
+    try:
+        os.unlink(path)
+    except OSError:
+        os.rmdir(path)
+
+
+def _unlink_file(path: Path) -> None:
+    """Delete a file, clearing a Windows read-only bit (git object files carry it)."""
+    try:
+        os.unlink(path)
+    except PermissionError:
+        if os.name != "nt":
+            raise
+        os.chmod(path, stat.S_IWRITE)
+        os.unlink(path)
+
+
+def _rmdir_force(path: Path) -> None:
+    """Remove an empty directory, clearing a Windows read-only bit on the folder."""
+    try:
+        os.rmdir(path)
+    except PermissionError:
+        if os.name != "nt":
+            raise
+        os.chmod(path, stat.S_IWRITE)
+        os.rmdir(path)
+
+
+def folder_size(path: Union[str, Path], *,
+                max_depth: int = SCRATCH_WALK_MAX_DEPTH,
+                max_entries: int = SCRATCH_WALK_MAX_ENTRIES) -> int:
+    """Total bytes under *path*, never following symlinks or Windows junctions.
+
+    The walk is bounded (#868): it skips heavy dependency/checkout internals and stops at
+    ``max_depth``/``max_entries``, returning what it counted so far rather than scanning a
+    huge tree (a size listing never needs an exact byte count).
+    """
+    total = 0
+    seen = 0
+    stack: List[Tuple[Path, int]] = [(Path(path), 0)]
+    while stack:
+        current, depth = stack.pop()
+        try:
+            raw = os.scandir(current)
+        except OSError:
+            continue
+        try:
+            for entry in raw:
+                seen += 1
+                if seen > max_entries:
+                    return total
+                if entry.name in WALK_SKIP_DIRS:
+                    continue
+                try:
+                    if _is_link(entry):
+                        total += entry.stat(follow_symlinks=False).st_size
+                    elif entry.is_dir(follow_symlinks=False):
+                        if depth + 1 <= max_depth:
+                            stack.append((Path(entry.path), depth + 1))
+                    elif entry.is_file(follow_symlinks=False):
+                        total += entry.stat(follow_symlinks=False).st_size
+                except OSError:
+                    continue
+        except OSError:
+            continue
+        finally:
+            try:
+                raw.close()
+            except OSError:
+                pass
+    return total
+
+
+def remove_tree_no_follow(path: Union[str, Path], root: Union[str, Path]) -> None:
+    """Remove *path* under *root* without following any symlink or Windows junction.
+
+    A link *path* itself is refused, not unlinked; links *inside* the tree are unlinked
+    (junctions removed with rmdir), never followed. *path* must be a direct child of *root*
+    and *root* must be a real directory, so a linked `_scratch` or `topic-*` can never
+    delete elsewhere.
+    """
+    target = Path(path)
+    base = Path(root)
+    if _is_link(base):
+        raise OSError(f"refusing to remove through symlinked root {base}")
+    base_resolved = base.resolve()
+    if _is_link(target):
+        raise OSError(f"refusing to follow symlink {target}")
+    if not target.exists():
+        return
+    if target.resolve().parent != base_resolved:
+        raise OSError(f"refusing to remove outside {base_resolved}: {target}")
+    if not target.is_dir():
+        raise OSError(f"not a directory: {target}")
+
+    def _remove(folder: Path) -> None:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                child = Path(entry.path)
+                if _is_link(entry):
+                    _unlink_link(child)
+                elif entry.is_dir(follow_symlinks=False):
+                    _remove(child)
+                else:
+                    _unlink_file(child)
+        _rmdir_force(folder)
+
+    _remove(target)
+
+
+def _run_git_folder(path: Union[str, Path], *args: str,
+                    git: Optional["GitRunner"] = None,
+                    timeout: float = 30.0) -> Tuple[int, str]:
+    if git is not None:
+        try:
+            return git(str(path), *args)
+        except Exception as exc:                       # noqa: BLE001 - caller keeps the folder
+            return 1, str(exc)
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(path), *args], capture_output=True, text=True,
+            check=False, timeout=timeout,
+        )
+        return res.returncode, (res.stdout or "") + (res.stderr or "")
+    except Exception as exc:                           # noqa: BLE001 - caller keeps the folder
+        return 1, str(exc)
+
+
+def _git_folder_problem(path: Union[str, Path], *,
+                        git: Optional["GitRunner"] = None,
+                        unpushed: bool) -> str:
+    """A reason to keep a git folder (``"uncommitted changes"``/``"unpushed commits"``), or ``""``."""
+    folder = Path(path)
+    dot_git = folder / ".git"
+    if _is_link(dot_git):
+        return "uncommitted changes"                   # never follow a linked .git
+    if not dot_git.exists():
+        return ""
+    # The repo may be written by an agent: its .git/config must not run a hook/fsmonitor.
+    code, out = _run_git_folder(
+        folder, "-c", "core.fsmonitor=false", "status", "--porcelain", git=git)
+    if code != 0 or out.strip():
+        return "uncommitted changes"
+    if unpushed:
+        code, out = _run_git_folder(
+            folder, "-c", "core.fsmonitor=false",
+            "rev-list", "--count", "--all", "--not", "--remotes", git=git)
+        try:
+            count = int(out.strip().splitlines()[-1]) if code == 0 and out.strip() else 0
+        except (IndexError, ValueError):
+            count = 1
+        if code != 0 or count > 0:
+            return "unpushed commits"
+    return ""
+
+
+def _nested_git_problem(folder: Path, *,
+                        git: Optional["GitRunner"], unpushed: bool,
+                        max_depth: int = SCRATCH_WALK_MAX_DEPTH,
+                        max_entries: int = SCRATCH_WALK_MAX_ENTRIES) -> str:
+    """A nested checkout with work to lose, as ``"<reason> in <relative path>"``.
+
+    Bounded (#868): ``.git`` internals are skipped, heavy dependency dirs are entered so a
+    checkout under e.g. ``.venv/src`` is inspected, and a tree over the depth/entry cap
+    returns :data:`SCRATCH_WALK_LIMIT_REASON` so the folder is kept, never treated as clean.
+    An unreadable folder returns :data:`SCRATCH_READ_ERROR_REASON` (unknown -> keep, #877).
+    """
+    stack: List[Tuple[Path, str, int]] = [(folder, "", 0)]
+    seen = 0
+    while stack:
+        current, rel, depth = stack.pop()
+        try:
+            raw = os.scandir(current)
+        except OSError:
+            return SCRATCH_READ_ERROR_REASON
+        try:
+            try:
+                for entry in raw:
+                    seen += 1
+                    if seen > max_entries:
+                        return SCRATCH_WALK_LIMIT_REASON
+                    if entry.name == ".git" or _is_link(entry):
+                        continue
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                    except OSError:
+                        return SCRATCH_READ_ERROR_REASON
+                    if not is_dir:
+                        continue
+                    if depth + 1 > max_depth:
+                        return SCRATCH_WALK_LIMIT_REASON
+                    child = Path(entry.path)
+                    child_rel = f"{rel}/{entry.name}" if rel else entry.name
+                    child_git = child / ".git"
+                    if _is_link(child_git) or child_git.exists():
+                        trouble = _git_folder_problem(child, git=git, unpushed=unpushed)
+                        if trouble:
+                            return f"{trouble} in {child_rel}"
+                    stack.append((child, child_rel, depth + 1))
+            except OSError:
+                return SCRATCH_READ_ERROR_REASON
+        finally:
+            try:
+                raw.close()
+            except OSError:
+                pass
+    return ""
+
+
+def scratch_folder_problem(path: Union[str, Path],
+                           git: Optional["GitRunner"] = None) -> str:
+    """Why an orphan scratch folder must be kept, or ``""`` when it is clean.
+
+    Agents often clone *into* their scratch folder, so nested git checkouts are inspected
+    too: uncommitted or unpushed work anywhere in the tree keeps the whole folder (#830).
+    """
+    folder = Path(path)
+    trouble = _git_folder_problem(folder, git=git, unpushed=True)
+    if trouble:
+        return trouble
+    return _nested_git_problem(folder, git=git, unpushed=True)
+
+
+def worktree_folder_problem(path: Union[str, Path],
+                            git: Optional["GitRunner"] = None) -> str:
+    """Why a project topic worktree must be kept, or ``""`` when it is clean."""
+    return _git_folder_problem(path, git=git, unpushed=False)
+
+
+def remove_worktree_folder(base_cwd: Union[str, Path], path: Union[str, Path],
+                           git: Optional["GitRunner"] = None) -> Tuple[bool, str]:
+    """Remove one clean worktree with ``git worktree remove``; return (removed, reason)."""
+    base = Path(base_cwd).expanduser()
+    target = Path(path).expanduser()
+    if _is_link(target):
+        return False, "symlink not followed"
+    if not target.exists():
+        return True, ""
+    root = base / WORKTREES_DIRNAME
+    if _is_link(root):
+        return False, "symlink not followed"
+    if target.resolve().parent != root.resolve():
+        return False, "outside the worktrees folder"
+    trouble = worktree_folder_problem(target, git=git)
+    if trouble:
+        return False, trouble
+    code, out = _run_git_folder(base, "worktree", "remove", str(target), git=git)
+    if code != 0:
+        text = out.strip().splitlines()[-1] if out.strip() else "git worktree remove failed"
+        return False, text[:200]
+    if target.exists():
+        # git reported success but left the folder (or a fake runner did): remove the clean
+        # tree safely without following symlinks.
+        try:
+            remove_tree_no_follow(target, root)
+        except OSError as exc:
+            return False, str(exc) or "worktree folder still present"
+    return True, ""
+
+
 _CLONE_LOCK = threading.Lock()
 
 
@@ -298,6 +649,77 @@ def format_store_topics(
     return out
 
 
+def normalize_topic_pair(
+    chat_id: Optional[int], thread_id: int, home_chat_id: Optional[int] = None,
+) -> Tuple[Optional[int], int]:
+    """The canonical key for a per-topic roster: home-group chat is ``None``."""
+    cid = None
+    if chat_id is not None and not (
+            home_chat_id is not None and int(chat_id) == int(home_chat_id)):
+        cid = int(chat_id)
+    return cid, int(thread_id)
+
+
+def parse_topic_members(
+    raw: Any, home_chat_id: Optional[int] = None,
+) -> Dict[Tuple[Optional[int], int], Dict[str, Dict[str, List[str]]]]:
+    """Parse ``topic_members`` from a ``project/<key>`` record.
+
+    Keys use the same shape as ``topics`` (``50`` or ``<chat>/<thread>``). A key present
+    with an empty mapping is a topic with **no agents**, distinct from a missing key (a
+    topic that has not had its roster copied yet, which falls back to the project's members).
+    """
+    if not isinstance(raw, Mapping):
+        return {}
+    out: Dict[Tuple[Optional[int], int], Dict[str, Dict[str, List[str]]]] = {}
+    for key, value in raw.items():
+        pairs = parse_store_topics([key])
+        if not pairs or not isinstance(value, Mapping):
+            continue
+        pair = normalize_topic_pair(pairs[0][0], pairs[0][1], home_chat_id)
+        out[pair] = project_members({"members": value})
+    return out
+
+
+def format_topic_members(
+    mapping: Any, home_chat_id: Optional[int] = None,
+) -> Dict[str, Dict[str, Dict[str, List[str]]]]:
+    """Serialize per-topic rosters for a store ``project/<key>`` record."""
+    out: Dict[str, Dict[str, Dict[str, List[str]]]] = {}
+    if not isinstance(mapping, Mapping):
+        return out
+    for pair, members in mapping.items():
+        try:
+            cid, tid = pair
+            pair = normalize_topic_pair(cid, int(tid), home_chat_id)
+        except (TypeError, ValueError):
+            continue
+        if pair[1] <= 0:
+            continue
+        key = str(pair[1]) if pair[0] is None else f"{pair[0]}/{pair[1]}"
+        out[key] = project_members({"members": members})
+    return out
+
+
+def topic_members_for(
+    project: Any, chat_id: int, thread_id: Optional[int],
+    home_chat_id: Optional[int] = None,
+) -> Optional[Dict[str, Dict[str, List[str]]]]:
+    """A topic's own agent roster, or None when it was never copied (use project members).
+
+    An empty dict is a real answer: copied from a project with no agents, it means nobody.
+    """
+    if thread_id is None:
+        return None
+    mapping = getattr(project, "topic_members", None)
+    if not isinstance(mapping, Mapping) or not mapping:
+        return None
+    pair = normalize_topic_pair(chat_id, thread_id, home_chat_id)
+    if pair in mapping:
+        return project_members({"members": mapping[pair]})
+    return None
+
+
 def project_to_record(
     project: ProjectSettings,
     *,
@@ -320,9 +742,73 @@ def project_to_record(
         "members": project_members(None, getattr(project, "members", None)),
         "worktrees": bool(project.worktrees),
         "reply_chars": project.reply_chars,
+        **({"topic_members": format_topic_members(
+            getattr(project, "topic_members", None), home_chat_id)}
+           if getattr(project, "topic_members", None) else {}),
+        "monitoring": project_monitoring(project),
+        "home_topic": project_home_topic(project),
         "updated_by": str(updated_by or "").strip(),
         "updated_at": str(updated_at or "").strip(),
     }
+
+
+def project_monitoring(record: Any, default: bool = True) -> bool:
+    """``monitoring`` off a project record / project, defaulting **on** (#827 / #531)."""
+    raw = record.get("monitoring") if isinstance(record, Mapping) else getattr(
+        record, "monitoring", None)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    word = str(raw).strip().lower()
+    if word in ("off", "false", "no", "0", "disabled"):
+        return False
+    if word in ("on", "true", "yes", "1", "enabled"):
+        return True
+    return default
+
+
+def project_home_topic(record: Any) -> Optional[int]:
+    """The project's home-topic thread id from a record/project, or None."""
+    raw = record.get("home_topic") if isinstance(record, Mapping) else getattr(
+        record, "home_topic", None)
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    text = str(raw).strip()
+    if not text:
+        return None
+    if text.isdigit():
+        return int(text)
+    pairs = parse_store_topics([raw])
+    if pairs and pairs[0][1] > 0:
+        return int(pairs[0][1])
+    return None
+
+
+def project_fallback_topic(project: Any,
+                           home_chat_id: Optional[int]) -> Optional[Tuple[int, int]]:
+    """Where an event for *project* goes when no topic links its item (#886).
+
+    The project's home topic; else its own topic when it has exactly one; else None (the
+    caller falls back to General). Only this project's own topics are ever returned.
+    """
+    home_thread = project_home_topic(project)
+    if home_thread is not None and home_chat_id is not None:
+        return int(home_chat_id), int(home_thread)
+    topics = list(getattr(project, "topics", None) or [])
+    if len(topics) != 1:
+        return None
+    entry_chat, entry_thread = topics[0]
+    if entry_thread is None:
+        return None
+    chat = entry_chat if entry_chat is not None else home_chat_id
+    if chat is None:
+        return None
+    return int(chat), int(entry_thread)
 
 
 def project_state(project: Any) -> str:
@@ -386,7 +872,9 @@ def read_store_projects(store: Any) -> Dict[str, Dict[str, Any]]:
     out: Dict[str, Dict[str, Any]] = {}
     for store_key in store.keys("project/"):
         pkey = K.project_of(store_key)
-        if not pkey:
+        if not pkey or not valid_project_key(pkey):
+            if pkey:
+                logger.warning("projects: ignoring record with invalid key %r", pkey)
             continue
         val = store.read(store_key)
         if isinstance(val, dict):
@@ -449,6 +937,11 @@ def effective_project_views(
             "state": project_state(project),
             "enabled": bool(project.enabled),
             "members": dict(project.members),
+            "topic_members": format_topic_members(
+                getattr(project, "topic_members", None),
+                getattr(getattr(config, "identity", None), "home_channel_id", None)),
+            "monitoring": project_monitoring(project),
+            "home_topic": project_home_topic(project),
             "topics": [(cid, int(tid)) for cid, tid in project.topics],
         })
     out.sort(key=lambda row: (_PROJECT_STATE_ORDER.get(str(row["state"]), 9), row["key"]))
@@ -465,7 +958,9 @@ def merge_projects(
     is the only source (backward compatible). Otherwise the effective list is the store's
     records overlaid with local ``projects.<key>.cwd`` / ``projects.<key>.worktrees``
     overrides, plus any config-only projects. A store record with ``enabled: false`` wins
-    over config, and missing local ``cwd`` defaults to ``<workspace.root>/<key>-<alias>``.
+    over config. A local ``projects.<key>.cwd`` override wins; otherwise the record's
+    ``folder`` (the checkout ``/project new`` created, #744) is used; with neither, the
+    derived default is ``<workspace.root>/<key>-<alias>`` for assigned bots.
     """
     state_backend = str(getattr(getattr(config, "state", None), "backend", "off") or "off").lower()
     use_store = state_backend == "telegram" and store_records is not None
@@ -476,11 +971,21 @@ def merge_projects(
 
     if use_store:
         for pkey, rec in store_records.items():
-            if not isinstance(rec, Mapping):
+            if not isinstance(rec, Mapping) or not valid_project_key(pkey):
+                logger.warning("projects: ignoring record with invalid key %r", pkey)
                 continue
             local = config_projects.get(pkey)
             repo = str(rec.get("repo") or (local.repo if local else "") or "").strip()
-            if not repo:
+            # §5.3: a local override stands for every bot. Else a record that names its
+            # folder (``folder`` only; the old #805 absolute ``cwd`` field is not read,
+            # clean slate #813 slice 8) is ``<this bot's root>/<folder>``, so each bot has
+            # its own checkout on its own host. Else only an assigned bot gets the derived
+            # per-bot checkout.
+            named = bool(str(rec.get("folder") or "").strip())
+            local_cwd = local.cwd if local and local.cwd else ""
+            # A local-only project (``/project new <name>`` with no URL) has no repo yet,
+            # but its folder name still makes it a project here, with no repo to poll.
+            if not repo and not named and not local_cwd:
                 continue
             if "topics" in rec and rec.get("topics") is not None:
                 topics = parse_store_topics(rec.get("topics"))
@@ -490,9 +995,9 @@ def merge_projects(
             project_state_ = project_record_state(
                 rec, fallback_enabled=bool(local.enabled) if local else True)
             enabled = project_state_ == "active"
-            # §5.3: only an assigned bot gets the derived checkout; a local override is
-            # the admin's own decision and stands either way.
-            cwd = (local.cwd if local and local.cwd else "") or (
+            cwd = local_cwd or (
+                stored_project_cwd(config, project_folder_name(rec, pkey), repo)
+                if named else "") or (
                 project_cwd_for(config, pkey, repo)
                 if project_assigns(rec, alias) else "")
             if local is not None and local._worktrees_explicit is not None:
@@ -526,11 +1031,17 @@ def merge_projects(
                 enabled=enabled,
                 state=project_state_,
                 members=project_members(rec, local.members if local else None),
+                topic_members=parse_topic_members(
+                    rec.get("topic_members"),
+                    getattr(getattr(config, "identity", None), "home_channel_id", None)),
+                monitoring=project_monitoring(rec),
+                home_topic=(project_home_topic(rec) if "home_topic" in rec
+                            else project_home_topic(local)),
                 _worktrees_explicit=wt_explicit,
             )
 
     for pkey, local in config_projects.items():
-        if pkey in merged:
+        if pkey in merged or not valid_project_key(pkey):
             continue
         cwd = local.cwd or (project_cwd_for(config, pkey, local.repo)
                             if project_assigns(local, alias) else "")
@@ -545,6 +1056,11 @@ def merge_projects(
             enabled=state_ == "active",
             state=state_,
             members=project_members(None, local.members),
+            topic_members=parse_topic_members(
+                getattr(local, "topic_members", None),
+                getattr(getattr(config, "identity", None), "home_channel_id", None)),
+            monitoring=project_monitoring(local),
+            home_topic=project_home_topic(local),
             _worktrees_explicit=local._worktrees_explicit,
         )
     return merged
@@ -654,6 +1170,34 @@ class ProjectRouter:
                     elif entry_chat_id == chat_id:
                         return project
         return None
+
+    def project_named(self, text: str, *, repo_only: bool = False) -> Optional[ProjectSettings]:
+        """The one enabled project *text* names, or None when it names none or several.
+
+        A project is named by its full repository (``owner/name``, also in a ref such as
+        ``owner/name#12``) and, unless *repo_only*, by its key or the repository's short
+        name as a whole word ("work on project presshub"). Several projects named at once
+        decide nothing: the caller keeps its default rather than guess.
+        """
+        body = text or ""
+        found: List[ProjectSettings] = []
+        for project in self.enabled_projects():
+            names = []
+            repo = (project.repo or "").strip()
+            if repo:
+                names.append(repo)
+            if not repo_only:
+                names.append(project.key)
+                if "/" in repo:
+                    names.append(repo.split("/", 1)[1])
+            for name in names:
+                if not name:
+                    continue
+                pattern = r"(?<![\w./-])" + re.escape(name) + r"(?![\w/-]|\.\w)"
+                if re.search(pattern, body, re.IGNORECASE):
+                    found.append(project)
+                    break
+        return found[0] if len(found) == 1 else None
 
     def disabled_project_for(self, chat_id: int, thread_id: Optional[int]) -> Optional[ProjectSettings]:
         """Return the disabled ProjectSettings bound to (chat_id, thread_id), if any."""

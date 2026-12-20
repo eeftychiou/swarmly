@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import os
 import tempfile
@@ -16,6 +17,7 @@ from typing import Any, Dict, List, Optional, Sequence
 from swarmly.telegram.adapters import ClaudeThreadAdapter
 from swarmly.telegram.adapters.base import AdapterReply, IncomingMessage
 from swarmly.telegram.adapters import EchoAdapter
+from swarmly.telegram.guide import strip_guide_line
 from swarmly.telegram.topics import TopicMap, context_for, name_from_message, topic_name
 from tests.test_telegram_channel import ADMIN_ID, GROUP, event, make_channel, make_config, run
 
@@ -54,6 +56,11 @@ class Gate(EchoAdapter):
         return False                    # so peer messages see the cooldown
 
     async def respond(self, message):
+        # These tests are about holds, order and turns, not the transport's guide note:
+        # record the brief without it so the expected user text stays readable.
+        stripped = strip_guide_line(message.text)
+        if stripped != message.text:
+            message = dataclasses.replace(message, text=stripped)
         self.seen.append(message)
         self.running += 1
         self.peak = max(self.peak, self.running)
@@ -1289,6 +1296,31 @@ class DiagTests(unittest.TestCase):
         self.assertIn("context=tg-7", line)
         self.assertIn("session=" + ClaudeThreadAdapter.derived_session_id(
             "Hermes", "/w", "tg-7"), line)
+
+    def test_diag_in_a_topic_names_its_session_for_reasonix_and_dsh(self):
+        from swarmly.telegram.adapters.dsh import DshAdapter
+        from swarmly.telegram.adapters.reasonix import ReasonixAdapter
+        from swarmly.telegram.config import AdapterSettings
+
+        for cls, atype, sess in (
+            (ReasonixAdapter, "reasonix", "sess-reasonix-7"),
+            (DshAdapter, "dsh", "sess-dsh-7"),
+        ):
+            with self.subTest(adapter=atype):
+                adapter = cls("Hermes", AdapterSettings(type=atype, cwd="/w",
+                                                        conversation="fallback-conv"))
+                adapter._sessions["tg-7"] = sess
+                channel = make_channel(adapter=adapter)
+                run(channel.handle_event(human("/diag@HermesBot", thread_id=7)))
+                line = channel._test_sender.sent[-1]["text"]
+                self.assertIn("context=tg-7", line)
+                self.assertIn(f"session={sess}", line)
+                self.assertNotIn("fallback-conv", line)
+
+                run(channel.handle_event(human("/diag@HermesBot", thread_id=8)))
+                line8 = channel._test_sender.sent[-1]["text"]
+                self.assertIn("context=tg-8", line8)
+                self.assertNotIn("session=None", line8)
 
 
 class Runner:

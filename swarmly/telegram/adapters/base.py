@@ -13,6 +13,7 @@ substituted as a single argument, so message text containing ``; rm -rf`` is ine
 from __future__ import annotations
 
 import asyncio
+import atexit
 import contextvars
 import hashlib
 import inspect
@@ -25,6 +26,7 @@ import shutil
 import signal
 import tempfile
 import time
+import uuid
 from abc import ABC, abstractmethod
 from pathlib import Path
 from dataclasses import dataclass, field
@@ -54,6 +56,22 @@ _RISKY_PASS_ENV = re.compile(r"^A2A_KEY_|BOT_TOKEN", re.I)
 def is_secret_env(name: str) -> bool:
     """Whether a runtime is kept from inheriting the variable ``name`` (review P0-6)."""
     return name.upper() not in NOT_SECRET_ENV and bool(SECRET_ENV.search(name))
+
+
+def session_folder_key(cwd: Optional[str]) -> str:
+    """The folder a topic's session belongs to, normalized for comparing turns.
+
+    A CLI may tie a saved session to the folder it was recorded in (dsh refuses to resume
+    one elsewhere); adapters store this key beside the session id and start fresh when the
+    folder changes (#883).
+    """
+    return os.path.normcase(os.path.abspath(cwd or os.getcwd()))
+
+
+def same_session_folder(saved: Any, cwd: Optional[str]) -> bool:
+    """Whether a saved folder value names *cwd*; missing saved folders are legacy entries."""
+    return isinstance(saved, str) and bool(saved) \
+        and session_folder_key(saved) == session_folder_key(cwd)
 
 logger = logging.getLogger("swarmly.telegram.adapter")
 
@@ -112,8 +130,61 @@ _ON_WINDOWS = os.name == "nt"
 
 #: Windows caps a whole command line at 32,767 characters; past it CreateProcess fails with
 #: WinError 206 and the turn never starts (live, 22 Oct). A prompt that would push the line
-#: over this goes through stdin instead, for an adapter whose CLI reads it there.
+#: over this goes through stdin instead, for an adapter whose CLI reads it there, or through
+#: a prompt file the CLI is pointed at when it has no stdin prompt option (``agy -p``, #855).
 ARGV_PROMPT_LIMIT = 24_000
+
+
+def prompt_file_pointer(path: str) -> str:
+    """The short instruction that sends a CLI to its full prompt file instead of argv (#855)."""
+    return (f'Read the full instructions in "{path}" and follow them exactly; '
+            "that file is the message you were asked to handle.")
+
+
+_temp_prompt_dir: Optional[str] = None
+
+
+def temp_prompt_file(prompt: str) -> Tuple[str, Callable[[], None]]:
+    """A private temp file holding *prompt*, as ``(path, cleanup)`` (#855).
+
+    The folder is 0700 and removed at exit; files older than a day are pruned when a new
+    one is written (the agentapi path keeps its file for the live IDE turn to read)."""
+    global _temp_prompt_dir
+    if _temp_prompt_dir is None or not os.path.isdir(_temp_prompt_dir):
+        _temp_prompt_dir = tempfile.mkdtemp(prefix="a2a-prompt-")
+        atexit.register(shutil.rmtree, _temp_prompt_dir, True)
+    cutoff = time.time() - 24 * 3600
+    for stale in Path(_temp_prompt_dir).iterdir():
+        try:
+            if stale.is_file() and stale.stat().st_mtime < cutoff:
+                stale.unlink()
+        except OSError:
+            pass
+    fd, name = tempfile.mkstemp(prefix="prompt-", suffix=".txt", dir=_temp_prompt_dir)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(prompt)
+    path = Path(name)
+
+    def cleanup() -> None:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    return str(path), cleanup
+
+
+def overlong_prompt_off_argv(
+        argv: List[str], prompt: str,
+        write_file: Callable[[str], Tuple[str, Callable[[], None]]]
+) -> Tuple[List[str], Optional[Callable[[], None]]]:
+    """``(argv, cleanup)``: replace an overlong prompt with a pointer to a file (#855, #856)."""
+    if not prompt or not any(prompt in word for word in argv):
+        return argv, None
+    if sum(len(word) + 3 for word in argv) <= ARGV_PROMPT_LIMIT:
+        return argv, None
+    place, cleanup = write_file(prompt)
+    pointer = prompt_file_pointer(place)
+    return [word.replace(prompt, pointer) for word in argv], cleanup
 
 
 class BatchFileRefused(RuntimeError):
@@ -177,7 +248,8 @@ def plain(text: str, limit: int = 80) -> str:
 GENERAL_RULE = ("GENERAL: this message is in the group's General topic, which is for setup and "
                 "quick questions only. If answering takes real work (code, research, a review, "
                 "a plan, a discussion with peers), do not do it here: reply with a first line "
-                "NEW_TOPIC: <short title> and the brief, and the work continues in that topic.")
+                "NEW_TOPIC: <short title> and the brief. That posts a suggestion card for the "
+                "admin; only the admin opens a topic.")
 
 
 def discussion_line(message: Any) -> str:
@@ -398,7 +470,7 @@ _TAIL_RULES = [
     "- NO PING-PONG / NO ACK LOOPS: Stay silent ONLY for a pure acknowledgment, status confirmation or sign-off with NO question or requested action. Mixed status plus a request still requires a reply; these silence rules never cancel an action obligation.",
     "- An answer to a question you asked, a confirmation, or a peer's description of itself needs no reply unless it asks you something or hands you work.",
     f"- To stay silent, output exactly {NO_REPLY} and nothing else. Never post why you are not replying.",
-    "- To take work into its own topic (separate research, a side task), reply with a first line NEW_TOPIC: <short title> and the brief below it; mention a peer in the brief to hand it over. In a topic you opened, start your final reply with REPORT_BACK: <summary> to send the summary back where the work was asked for.",
+    "- To take work into its own topic (separate research, a side task), reply with a first line NEW_TOPIC: <short title> and the brief below it; that posts a suggestion card the admin taps to open (never an automatic topic). Mention a peer in the brief to hand it over. In a topic you opened, start your final reply with REPORT_BACK: <summary> to send the summary back where the work was asked for.",
 ]
 
 
@@ -555,7 +627,7 @@ def channel_envelope(message: Any) -> str:
         parts.append(f"discussion {context_id}{topic}")
     elif getattr(message, "general_is_for_setup", False):
         parts.append("in General: setup and quick questions only; move real work to its own "
-                     "topic with a first line NEW_TOPIC: <title>")
+                     "topic with a first line NEW_TOPIC: <title> (the admin gets a card to open)")
     elif getattr(message, "private_chat", False):
         parts.append("in the admin's private chat: no peer sees this")
     proj = plain(getattr(message, "project", None) or "")
@@ -784,12 +856,26 @@ class AgentAdapter(ABC):
 Runner = Callable[[Sequence[str], Optional[str], Dict[str, str], float], Awaitable[Any]]
 
 
+class _RunTimeout(asyncio.TimeoutError):
+    """A CLI timeout or stall carrying whatever output arrived before it was killed (#835)."""
+
+    def __init__(self, stdout: bytes = b"", stderr: bytes = b"", *,
+                 stalled: bool = False, elapsed: float = 0.0) -> None:
+        super().__init__()
+        self.stdout = stdout
+        self.stderr = stderr
+        self.stalled = stalled
+        self.elapsed = elapsed
+
+
 class SubprocessAdapter(AgentAdapter):
     """
     Runs an external CLI once per incoming message and returns its stdout.
 
     ``runner`` is injectable so tests never spawn a process.
     """
+
+    default_stall_seconds: float = 0.0
 
     def __init__(self, alias: str, settings: Optional[AdapterSettings] = None,
                  runner: Optional[Runner] = None,
@@ -836,6 +922,9 @@ class SubprocessAdapter(AgentAdapter):
 
     #: Whether this CLI reads the prompt from stdin when argv carries none (``claude -p``).
     STDIN_PROMPT = False
+    #: Whether an overlong prompt should move to a file the CLI is pointed at, for a CLI
+    #: with no stdin prompt option (``agy -p``, #855).
+    PROMPT_FILE = False
     #: Added to the error when a run exits 0 and prints nothing: what usually causes that.
     EMPTY_OUTPUT_HINT = ""
 
@@ -851,6 +940,33 @@ class SubprocessAdapter(AgentAdapter):
         if out and out[-1] == "--":                 # nothing positional follows it any more
             out = out[:-1]
         return out, prompt
+
+    def _write_prompt_file(self, prompt: str) -> Tuple[str, Callable[[], None]]:
+        """Write *prompt* somewhere the CLI can read, and return ``(path, cleanup)`` (#855).
+
+        In the Docker sandbox the container cannot see the host's temp folder, so the file
+        goes in its home; a host run gets a private temp file. Both are removed once the run
+        has ended."""
+        name = f"prompt-{uuid.uuid4().hex}.txt"
+        if self.sandbox is not None:
+            place = self.sandbox.write_home_file(".swarmly-prompts", name, prompt)
+            host = self.sandbox.home_path(".swarmly-prompts", name)
+
+            def cleanup() -> None:
+                try:
+                    host.unlink()
+                except OSError:
+                    pass
+            return place, cleanup
+        return temp_prompt_file(prompt)
+
+    def prompt_file_off_argv(self, argv: List[str], prompt: str
+                             ) -> Tuple[List[str], Optional[Callable[[], None]]]:
+        """``(argv, cleanup)``: an overlong prompt moves to a file the CLI is pointed at,
+        when this CLI has no stdin prompt (``agy -p``); otherwise argv is unchanged (#855)."""
+        if not self.PROMPT_FILE:
+            return argv, None
+        return overlong_prompt_off_argv(argv, prompt, self._write_prompt_file)
 
     # -- command construction ----------------------------------------------------------
     def build_argv(self, prompt: str) -> List[str]:
@@ -953,11 +1069,76 @@ class SubprocessAdapter(AgentAdapter):
             logger.warning("%s: could not record the CLI pid %s", self.alias,
                            getattr(process, "pid", None), exc_info=True)
         self._note_output()                                  # the run started: not silent yet
+        buffers = (bytearray(), bytearray())
+        raw_stall = getattr(self.settings, "stall_seconds", None)
+        stall = max(0.0, float(self.default_stall_seconds if raw_stall is None else raw_stall))
+        hard = float(self.settings.timeout_seconds)
+        comm_task = asyncio.ensure_future(self._communicate(process, buffers=buffers))
+        stalled = False
+
+        async def _watch_stall() -> None:
+            nonlocal stalled
+            while True:
+                last = self.last_output_at() or started
+                remaining = stall - (time.monotonic() - last)
+                if remaining <= 0:
+                    stalled = True
+                    return
+                await asyncio.sleep(min(remaining, 5.0))
+
+        stall_task = asyncio.ensure_future(_watch_stall()) if stall > 0 else None
         try:
-            stdout, stderr = await asyncio.wait_for(self._communicate(process),
-                                                    timeout=float(self.settings.timeout_seconds))
+            if stall_task is None:
+                stdout, stderr = await asyncio.wait_for(comm_task, timeout=hard)
+            else:
+                done, _ = await asyncio.wait(
+                    {comm_task, stall_task},
+                    timeout=hard,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if comm_task in done:
+                    stall_task.cancel()
+                    stdout, stderr = comm_task.result()
+                else:
+                    comm_task.cancel()
+                    try:
+                        await comm_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                    elapsed = time.monotonic() - started
+                    logger.warning(
+                        "%s: CLI run %s after %.1fs; killing pid %s",
+                        self.alias,
+                        f"stalled ({stall:g}s without output)" if stalled else "ended by TimeoutError",
+                        elapsed,
+                        getattr(process, "pid", "?"),
+                    )
+                    await _kill(process)
+                    self._forget_child(process)
+                    raise _RunTimeout(bytes(buffers[0]), bytes(buffers[1]),
+                                      stalled=stalled, elapsed=elapsed)
+        except asyncio.TimeoutError as exc:
+            if isinstance(exc, _RunTimeout):
+                raise
+            comm_task.cancel()
+            if stall_task is not None:
+                stall_task.cancel()
+            try:
+                await comm_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            elapsed = time.monotonic() - started
+            logger.warning("%s: CLI run ended by %s after %.1fs; killing pid %s", self.alias,
+                           type(exc).__name__, elapsed, getattr(process, "pid", "?"))
+            await _kill(process)
+            self._forget_child(process)
+            raise _RunTimeout(bytes(buffers[0]), bytes(buffers[1]),
+                              stalled=False, elapsed=elapsed) from None
         except BaseException as exc:
-            # A timeout or a /stop cancels the wait, not the program: end it too, or it keeps
+            comm_task.cancel()
+            if stall_task is not None:
+                stall_task.cancel()
+            # A /stop cancels the wait, not the program: end it too, or it keeps
             # running (and editing files) after the channel has moved on.
             logger.warning("%s: CLI run ended by %s after %.1fs; killing pid %s", self.alias,
                            type(exc).__name__, time.monotonic() - started,
@@ -986,7 +1167,8 @@ class SubprocessAdapter(AgentAdapter):
         self._forget_child(process)
         return process, stdout, stderr
 
-    async def _communicate(self, process: Any) -> Tuple[bytes, bytes]:
+    async def _communicate(self, process: Any,
+                           buffers: Optional[Tuple[bytearray, bytearray]] = None) -> Tuple[bytes, bytes]:
         """Read both pipes as they arrive, recording when the CLI last said anything.
 
         ``communicate()`` hands everything back at the end, so a turn that printed for twenty
@@ -1006,7 +1188,8 @@ class SubprocessAdapter(AgentAdapter):
         out, err = getattr(process, "stdout", None), getattr(process, "stderr", None)
         if out is None or err is None or not hasattr(out, "read") or not hasattr(err, "read"):
             return await process.communicate()
-        buffers = (bytearray(), bytearray())
+        if buffers is None:
+            buffers = (bytearray(), bytearray())
 
         tripped = []
 
@@ -1063,15 +1246,26 @@ class SubprocessAdapter(AgentAdapter):
         if rules:
             argv = self.add_system_rules(argv, rules)
         argv, stdin_text = self.prompt_off_argv(argv, prompt)
+        argv, prompt_cleanup = self.prompt_file_off_argv(argv, prompt)
         self._stdin_text.set(stdin_text)
         started = time.monotonic()
         try:
             process, stdout, stderr = await self._run(argv)
-        except asyncio.TimeoutError:
-            return AdapterReply(ok=False, error=f"{self.alias} timed out after "
-                                                f"{self.settings.timeout_seconds}s",
+        except asyncio.TimeoutError as exc:
+            partial_out = _decode(exc.stdout) if isinstance(exc, _RunTimeout) else ""
+            partial_err = _decode(exc.stderr) if isinstance(exc, _RunTimeout) else ""
+            stalled = bool(getattr(exc, "stalled", False))
+            extra_meta = self.partial_meta(partial_out, partial_err) if (partial_out or partial_err) else {}
+            partial = self.partial_text(partial_out) if partial_out else ""
+            raw_stall = getattr(self.settings, "stall_seconds", None)
+            stall = max(0.0, float(self.default_stall_seconds if raw_stall is None else raw_stall))
+            reason = (f"{self.alias} stalled after {stall:g}s with no output"
+                      if stalled else f"{self.alias} timed out after {self.settings.timeout_seconds}s")
+            return AdapterReply(ok=False,
+                                text=(self.trim(partial) if partial else ""),
+                                error=reason,
                                 duration_seconds=time.monotonic() - started,
-                                meta={"timed_out": True})
+                                meta={"timed_out": True, "stalled": stalled, **extra_meta})
         except FileNotFoundError as exc:
             return AdapterReply(ok=False, error=f"{self.alias} could not start: {exc}",
                                 duration_seconds=time.monotonic() - started)
@@ -1084,6 +1278,9 @@ class SubprocessAdapter(AgentAdapter):
         except PermissionError as exc:
             return AdapterReply(ok=False, error=f"{self.alias} permission error (check binary path, cwd, or directory collision): {exc}",
                                 duration_seconds=time.monotonic() - started)
+        finally:
+            if prompt_cleanup is not None:
+                prompt_cleanup()
 
         duration = time.monotonic() - started
         out = _decode(stdout)
@@ -1092,8 +1289,12 @@ class SubprocessAdapter(AgentAdapter):
 
         if returncode != 0:
             summary = self.failure_summary(out, err, returncode)
-            return AdapterReply(ok=False, error=f"{self.alias} failed: {summary}",
-                                duration_seconds=duration, meta={"returncode": returncode})
+            meta = {"returncode": returncode}
+            meta.update(self.failure_meta(out, err, returncode))
+            return AdapterReply(ok=False,
+                                text=self.failure_text(out, err, returncode),
+                                error=f"{self.alias} failed: {summary}",
+                                duration_seconds=duration, meta=meta)
         if not out.strip():
             err_tail = (err or "").strip()
             if err_tail:
@@ -1125,6 +1326,22 @@ class SubprocessAdapter(AgentAdapter):
         """One line saying why a run that exited non-zero failed."""
         detail = (err or out).strip().splitlines()
         return detail[-1] if detail else f"exit code {returncode}"
+
+    def failure_text(self, out: str, err: str, returncode: int) -> str:
+        """Partial answer text kept from a failed run, or ``""`` (#856)."""
+        return ""
+
+    def failure_meta(self, out: str, err: str, returncode: int) -> Dict[str, Any]:
+        """Extra metadata for a failed run (e.g. a timeout flag), or ``{}`` (#856)."""
+        return {}
+
+    def partial_meta(self, out: str, err: str) -> Dict[str, Any]:
+        """Metadata salvaged from partial output when a run stalls or times out (#835)."""
+        return {}
+
+    def partial_text(self, out: str) -> str:
+        """Partial answer text salvaged when a run stalls or times out (#835)."""
+        return ""
 
     def parse_output(self, out: str, duration: float) -> AdapterReply:
         """Turn a successful run's stdout into the reply. Override for structured output."""

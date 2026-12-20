@@ -54,7 +54,9 @@ from swarmly.telegram.adapters.base import (
     looks_like_event_stream,
     project_line,
     rules_digest,
+    same_session_folder,
     save_state,
+    session_folder_key,
     turn_card,
     usage_tokens,
 )
@@ -114,9 +116,13 @@ class ReasonixAdapter(SubprocessAdapter):
         root = Path(home).expanduser()
         return [root / "projects", root / "sessions"]
 
+    default_stall_seconds: float = 300.0
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._sessions: Dict[str, str] = {}              # context_id -> Reasonix session id
+        # context_id -> the working folder its session was created in (#883)
+        self._session_cwds: Dict[str, str] = {}
         # context_id -> hash of the channel rules its session was given: a resumed turn
         # then carries the one-line envelope, not the rules again (they stay in the session).
         self._rules_held: Dict[str, str] = {}
@@ -136,13 +142,26 @@ class ReasonixAdapter(SubprocessAdapter):
             if not isinstance(entry, dict):
                 continue
             session, rules = entry.get("session"), entry.get("rules")
-            if isinstance(session, str) and _SESSION_ID.fullmatch(session):
-                self._sessions[str(context_id)] = session
-                if isinstance(rules, str):
-                    self._rules_held[str(context_id)] = rules
-                turns = entry.get("turns")
-                if isinstance(turns, int) and not isinstance(turns, bool):
-                    self._session_turns[str(context_id)] = turns
+            if not (isinstance(session, str) and _SESSION_ID.fullmatch(session)):
+                continue
+            saved_cwd = entry.get("cwd")
+            if saved_cwd in (None, ""):
+                saved_cwd = None                 # saved before folders were kept: adopt it
+            elif not same_session_folder(saved_cwd, self.settings.cwd):
+                logger.warning("%s: dropping %s session %s for %s: its folder %r is not %r",
+                               self.alias, self.RUNTIME, session, context_id, saved_cwd,
+                               session_folder_key(self.settings.cwd))
+                continue
+            self._sessions[str(context_id)] = session
+            self._session_cwds[str(context_id)] = session_folder_key(self.settings.cwd)
+            if isinstance(rules, str):
+                self._rules_held[str(context_id)] = rules
+            turns = entry.get("turns")
+            if isinstance(turns, int) and not isinstance(turns, bool):
+                self._session_turns[str(context_id)] = turns
+
+    def _session_cwd(self) -> str:
+        return session_folder_key(self.settings.cwd)
 
     def _sessions_supported(self) -> bool:
         """Only a ``reasonix run`` command can be resumed (not a custom wrapper)."""
@@ -156,7 +175,10 @@ class ReasonixAdapter(SubprocessAdapter):
             return "session"
         return "fresh"
 
-    def session_for(self, context_id: Optional[str]) -> Optional[str]:
+    def session_for(self, target: Any) -> Optional[str]:
+        """The topic's session id, given either a ``context_id`` string or an ``IncomingMessage``."""
+        context_id = (target if (target is None or isinstance(target, str))
+                      else getattr(target, "context_id", None))
         return self._sessions.get(context_id) if context_id else None
 
     def forget_session(self, context_id: Optional[str]) -> bool:
@@ -170,15 +192,18 @@ class ReasonixAdapter(SubprocessAdapter):
                   rules: Optional[str] = None) -> None:
         if session:
             self._sessions[context_id] = session
+            self._session_cwds[context_id] = self._session_cwd()
             if rules:
                 self._rules_held[context_id] = rules
         else:
             self._sessions.pop(context_id, None)
+            self._session_cwds.pop(context_id, None)
             self._rules_held.pop(context_id, None)
             self._session_turns.pop(context_id, None)
         save_state(self._state_path, {
             key: {"session": value, "rules": self._rules_held.get(key),
-                  "turns": self._session_turns.get(key, 0)}
+                  "turns": self._session_turns.get(key, 0),
+                  "cwd": self._session_cwds.get(key)}
             for key, value in self._sessions.items()}, f"{self.alias}: {self.RUNTIME} sessions")
 
     def _turn_limit(self) -> int:
@@ -249,13 +274,28 @@ class ReasonixAdapter(SubprocessAdapter):
         lock = self._topic_turns.setdefault(context_id, asyncio.Lock())
         async with lock:
             session = self.session_for(context_id)
+            folder_changed = bool(
+                session and self._session_cwds.get(context_id)
+                and self._session_cwds[context_id] != self._session_cwd())
+            if folder_changed:
+                logger.warning("%s: %s session %s for %s was created in %s, now %s; "
+                               "starting a new one", self.alias, self.RUNTIME, session,
+                               context_id, self._session_cwds.get(context_id),
+                               self._session_cwd())
+                self._remember(context_id, None)
+                session = None
             taking_over = not session and self._handovers.pending(context_id)
             if taking_over:
                 message = dataclasses.replace(
-                    message, text=self._handovers.lead(context_id) + (message.text or ""))
+                    message, text=self._handovers.lead(context_id)
+                    + (message.fresh_text or message.text or ""))
+            elif folder_changed and message.fresh_text:
+                # The turn was built as a resumed one; start the new session from the
+                # catch-up brief the channel put in fresh_text.
+                message = dataclasses.replace(
+                    message, text=NO_HANDOVER_LEAD + message.fresh_text)
             reply = await self._run_in(message, session or "")
-            if session and reply is not None and not reply.ok \
-                    and self.LOST_SESSION in (reply.error or ""):
+            if session and reply is not None and not reply.ok and self._session_lost(reply):
                 logger.warning("%s: session %s for %s is gone; starting a new one",
                                self.alias, session, context_id)
                 self._remember(context_id, None)
@@ -263,7 +303,7 @@ class ReasonixAdapter(SubprocessAdapter):
                     message = dataclasses.replace(
                         message, text=NO_HANDOVER_LEAD + message.fresh_text)
                 reply = await self._run_in(message, "")
-            if reply is not None and reply.ok:
+            if reply is not None and (reply.ok or (reply.meta or {}).get("timed_out")):
                 found = str((reply.meta or {}).get("session_id") or "")
                 digest = self._rules_digest(message)
                 if _SESSION_ID.fullmatch(found) and (
@@ -272,6 +312,7 @@ class ReasonixAdapter(SubprocessAdapter):
                     if found != self.session_for(context_id):
                         self._session_turns.pop(context_id, None)
                     self._remember(context_id, found, digest)
+            if reply is not None and reply.ok:
                 if taking_over:
                     self._handovers.done(context_id)
                 if self.session_for(context_id) and self._count_turn(context_id):
@@ -286,10 +327,23 @@ class ReasonixAdapter(SubprocessAdapter):
         finally:
             self._turn_session.reset(token)
 
+    def _is_lost_session_line(self, line: str) -> bool:
+        return self.LOST_SESSION in line
+
+    def _session_lost(self, reply: Optional[AdapterReply]) -> bool:
+        # #891: only diagnostics on the CLI's stderr may mark a session lost;
+        # a matching phrase in stdout is model/tool output and cannot reset the session.
+        return bool(reply is not None and not reply.ok
+                    and (reply.meta or {}).get("session_lost"))
+
+    def failure_meta(self, out: str, err: str, returncode: int) -> Dict[str, Any]:
+        if any(self._is_lost_session_line(line) for line in (err or "").splitlines()):
+            return {"session_lost": True}
+        return {}
+
     def failure_summary(self, out: str, err: str, returncode: int) -> str:
-        # A lost session is told apart by this line wherever it sits in the output.
-        for line in f"{err}\n{out}".splitlines():
-            if self.LOST_SESSION in line:
+        for line in (err or "").splitlines():
+            if self._is_lost_session_line(line):
                 return line.strip()[:200]
         return super().failure_summary(out, err, returncode)
 

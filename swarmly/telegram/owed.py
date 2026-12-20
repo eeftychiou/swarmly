@@ -29,6 +29,10 @@ they are named here rather than left to the wiring:
 * heads and CI: a **poll of the round's items** -- ``items[*].pr`` with its ``head``, walked by
   the transport -- not a ``ROUND_STATE`` block, which is a model's line and therefore a hint.
   Until that poll runs, these rows do not open; no block will open them.
+* posted verdicts and finished CI runs (#853): a reviewer's or QA's ``Verdict:``/``QA:``
+  statement in a Telegram message, PR comment or review, and the GitHub CI watch's terminal
+  result, each produce a ``verdict``/``ci`` fact attributed to the debtor and head it names --
+  they close WAIT-opened rows even when no round state exists.
 * hand-offs: the durable row **is** the source. The channel's in-memory ``_pending_handoffs``
   is the same debt in a second book -- one that a restart loses -- so the wiring opens a row
   when a hand-off is made and closes it on the peer's reply **in that discussion**
@@ -159,6 +163,48 @@ def closing_refs(body: Any) -> List[str]:
         item = f"#{int(match.group(1))}"
         if item not in found:
             found.append(item)
+    return found
+
+
+#: A review verdict as a bot posts it in chat or on a PR: ``Verdict: merge``, ``**Verdict:
+#: fix-first.**``, ``review verdict (Verdict: merge...)``. The word after the colon is the
+#: vocabulary in :data:`_VERDICT_WORDS`; a "merge it once CI..." instruction is not a verdict.
+_REVIEW_STATEMENT = re.compile(
+    r"(?i)\b(?:verdict|review)\b\W{0,6}(?:\*\*)?[ \t]*"
+    r"(?P<said>fix[\s-]?first|changes(?:\s+requested)?|request[\s-]+changes|rework|"
+    r"approve[ds]?|lgtm|merge(?!\s+(?:it\s+)?(?:once|when|after))|"
+    r"pass(?:ed|es)?|green|fail(?:ed|s)?|red|block)\b")
+
+#: The head a posted message names: a hex token, not the ``#N`` item beside it.
+_HEAD_TOKEN = re.compile(r"(?<![#\w])[0-9a-fA-F]{7,40}\b")
+
+
+def verdict_in_text(text: Any) -> str:
+    """The verdict a posted message states, normalized, or ``""`` when it states none.
+
+    Reads both a review's ``Verdict: <x>`` line and a QA ``QA: pass``/``QA: fail`` statement
+    with the same rules as the merge gate -- so a negated or still-pending QA pass is not a
+    verdict, and a ``Security: pass`` line is not a review verdict (#853).
+    """
+    body = str(text or "")
+    found = _REVIEW_STATEMENT.search(body)
+    if found:
+        return normalize_verdict(found.group("said"))
+    try:
+        from swarmly.telegram.merge_gate import qa_statement
+        qa = qa_statement(body)
+    except Exception:                              # noqa: BLE001 - parsing stays best effort
+        qa = None
+    return qa if qa in (VERDICT_PASS, VERDICT_FAIL) else ""
+
+
+def named_heads(text: Any) -> List[str]:
+    """The commit heads a posted message names, in first-seen order, lower case."""
+    found: List[str] = []
+    for token in _HEAD_TOKEN.findall(str(text or "")):
+        head = token.lower()
+        if head not in found:
+            found.append(head)
     return found
 
 
@@ -614,7 +660,7 @@ def closes(row: Row, fact: Fact) -> Optional[str]:
         head = normalize_head(head)
     except OwedError:
         return None                  # not a sha: it cannot be the head a debt is bound to
-    same_head = (not head or not row.head or head == row.head)
+    same_head = _same_head(head, row.head)
     if fact.kind == "item_done":
         # #603: an authorized PHASE: #N done ends that item's own work -- the progress it owed
         # and any hand-off made about it -- and nothing else in the discussion.
@@ -653,11 +699,11 @@ def closes(row: Row, fact: Fact) -> Optional[str]:
             return f"superseded by {head}"
         return None
     if fact.kind == "verdict":
-        if not same_item or row.kind != "verdict" or not head:
+        if not same_item or row.kind != "verdict" or not head or not row.head:
             return None              # a verdict that names no head answers no verdict debt
         if who and row.debtor and who.lower() != row.debtor.lower():
             return None
-        if head and row.head and head != row.head:
+        if not same_head:
             return None              # a verdict on older code answers nothing here
         return f"{row.debtor} filed {fact.verdict or 'a verdict'}"
     if fact.kind == "reply":
@@ -784,7 +830,8 @@ class OwedStore:
     def __init__(self, alias: str, *, state_dir: Optional[Path] = None, transport: Any = None,
                  root: Optional[Path] = None, clock: Any = time.time,
                  shared: Optional[Callable[[], List["Row"]]] = None,
-                 published: Optional[Callable[[], List["Row"]]] = None):
+                 published: Optional[Callable[[], List["Row"]]] = None,
+                 ref_closed: Optional[Callable[["Row"], bool]] = None):
         self.alias = _alias(alias)
         if not self.alias:
             raise OwedError("an owed store needs the alias of the bot that holds it")
@@ -799,6 +846,11 @@ class OwedStore:
         #: directory no longer holds (a lost directory), never over the ones it does -- the
         #: directory is the truth for its rows, and a re-opened id must not stay closed.
         self.published = published
+        #: A reader that says whether an open row's ref is already closed or merged (#801).
+        #: The channel supplies it from local facts only -- the registry's ``done`` links and
+        #: the GitHub state already learned -- so a read never calls GitHub. A reader that
+        #: cannot tell must keep the row: unknown is not closed.
+        self.ref_closed = ref_closed
         self._unreadable: List[str] = []
 
     @property
@@ -923,13 +975,19 @@ class OwedStore:
         except OSError:                                  # a marker that cannot be written is
             logger.warning("owed: could not update the local-only marker %s", path)
 
-    def load(self) -> List[Row]:
+    def load(self, *, include_gone: bool = False) -> List[Row]:
         """Every row this bot can read: its own state copy **and** the bus documents.
 
         The state copy is the writer's; the documents under the checkout are the swarm's. A
         successor that read only its own state directory answered "nothing is owed" while the
         bus held rows (#173 review, QA), so the two are folded here and every reader -- /owed,
-        settlement, the nudge -- sees the same table.
+        settlement, the nudge -- sees the same table. An open row whose ref is already closed
+        or merged (``ref_closed``, #801) is left out of the read; a reader that cannot tell
+        keeps the row. Closed copies stay, so the fold and a reopen still see them.
+
+        ``include_gone=True`` returns those hidden open rows too: the one caller that must
+        persist their close (``owed_settle_from_github``, #854) cannot enforce the read filter
+        before it has written the closed copy.
         """
         self._unreadable = []
         rows: List[Row] = self.held(self._unreadable)
@@ -958,7 +1016,21 @@ class OwedStore:
                     logger.info("owed: the store's rows cannot be read yet: %s", exc)
                 else:                                # a subclass (RecursionError, ...) is a bug
                     logger.warning("owed: the store's rows could not be read", exc_info=True)
-        return fold(rows)
+        rows = fold(rows)
+        if self.ref_closed is not None and not include_gone:
+            rows = [row for row in rows if not self._ref_gone(row)]
+        return rows
+
+    def _ref_gone(self, row: Row) -> bool:
+        """Whether *row* is open on a ref already closed or merged (#801); unknown keeps it."""
+        if not row.is_open:
+            return False
+        try:
+            return bool(self.ref_closed(row))
+        except Exception:                            # noqa: BLE001 - unknown is not closed
+            logger.debug("owed: could not tell whether %s's ref is closed", row.id,
+                         exc_info=True)
+            return False
 
     def held(self, unreadable: Optional[List[str]] = None) -> List[Row]:
         """The rows in this bot's own state directory, unfolded: the ones it holds, whoever
@@ -980,10 +1052,14 @@ class OwedStore:
         """Row files this store could not read on the last :meth:`load` -- never "no debt"."""
         return list(self._unreadable)
 
-    def open_rows(self, now: Optional[float] = None) -> List[Row]:
-        """Open rows, the most overdue first; tie-broken by id so every bot reads one order."""
+    def open_rows(self, now: Optional[float] = None, *, include_gone: bool = False) -> List[Row]:
+        """Open rows, the most overdue first; tie-broken by id so every bot reads one order.
+
+        *include_gone* keeps rows hidden by the ``ref_closed`` read filter (#854), for the
+        settle that has to write their closure.
+        """
         moment = self.clock() if now is None else float(now)
-        rows = [row for row in self.load() if row.is_open]
+        rows = [row for row in self.load(include_gone=include_gone) if row.is_open]
         return sorted(rows, key=lambda row: (row.deadline or float("inf"), row.id))
 
     def get(self, row_id: str) -> Optional[Row]:

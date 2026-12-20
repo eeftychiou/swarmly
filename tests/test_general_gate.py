@@ -1,8 +1,9 @@
 """General and Swarm pulse are transport-only (topic registry, phase 4).
 
 With ``limits.general_turns: never`` no model turn runs in General or Swarm pulse: an own
-brief goes to the last work topic, a person's request gets a topic of its own, the rest is
-dropped. The default ("allow") keeps today's behaviour.
+brief goes to the last work topic, a person's work request gets the transport's reply with
+buttons (never a topic of its own, #815), the rest is dropped. ``@coordinator status`` is the
+one read-only status turn allowed. The default ("allow") keeps today's behaviour.
 """
 
 import unittest
@@ -34,19 +35,20 @@ def admin(text, thread_id=None):
 
 
 class GeneralGateTests(unittest.TestCase):
-    def test_a_persons_request_in_general_opens_a_topic_instead_of_a_turn(self):
+    def test_a_persons_request_in_general_gets_transport_choices_not_a_topic_or_turn(self):
         channel, adapter, opened = channel_for()
         run(channel.handle_event(admin("@HermesBot please check the CI flakes on main")))
         self.assertEqual(adapter.prompts, [])
-        self.assertEqual(len(opened), 1)
-        title, brief = opened[0]
-        self.assertEqual(title, "please check the CI flakes on main")
-        self.assertIn("Request from @admin in General", brief)
+        self.assertEqual(opened, [])
+        self.assertTrue(any("General is for setup" in m["text"]
+                            for m in channel._test_sender.sent),
+                        channel._test_sender.sent)
+        self.assertNotIn("Request from @admin", channel._test_sender.last)
 
-    def test_only_the_coordinator_opens_it(self):
+    def test_only_the_coordinator_answers_it(self):
         channel, adapter, opened = channel_for(coordinator=False)
         run(channel.handle_event(admin("@HermesBot please check the CI flakes")))
-        self.assertEqual((adapter.prompts, opened), ([], []))
+        self.assertEqual((adapter.prompts, opened, channel._test_sender.sent), ([], [], []))
 
     def test_a_peers_message_in_general_starts_nothing(self):
         channel, adapter, opened = channel_for()
@@ -77,6 +79,49 @@ class GeneralGateTests(unittest.TestCase):
         run(channel.run_transport_turn("[Transport notice] CI went red on #12", GROUP, None))
         self.assertEqual(adapter.prompts, [])
 
+    @staticmethod
+    def _own_brief(project=None, project_repo=None):
+        ev = event("[Transport notice] GitHub event on example-org/presshub#286",
+                   username="Hermes (own brief)", is_bot=True, thread_id=None)
+        ev.self_task = True
+        ev.project = project
+        ev.project_repo = project_repo
+        return ev
+
+    def test_an_own_brief_keeps_its_project_and_never_uses_the_work_place(self):
+        """#886: a presshub brief in General goes to a presshub topic, never swarmly's."""
+        from swarmly.telegram.config import ProjectSettings
+        channel, adapter, _ = channel_for()
+        channel.config.projects = {
+            "webapp": ProjectSettings("webapp", "example-org/webapp", ".", [(None, 9400)]),
+            "presshub": ProjectSettings("presshub", "example-org/presshub", ".",
+                                        [(None, 149205)]),
+        }
+        channel._rebuild_router()
+        channel._last_turn_place = (GROUP, 9400)
+        ev = self._own_brief("presshub", "example-org/presshub")
+        gated = run(channel._general_gate(ev))
+        self.assertIsNone(gated, "the brief was moved, not dropped")
+        self.assertEqual((ev.chat_id, ev.thread_id), (GROUP, 149205),
+                         "case against the bot's generic work place (9400)")
+
+    def test_an_own_brief_for_a_project_with_no_topic_posts_one_line_and_wakes_nobody(self):
+        """#886: no topic in the brief's project -- tell General once, run no turn."""
+        from swarmly.telegram.config import ProjectSettings
+        channel, adapter, _ = channel_for()
+        channel.config.projects = {
+            "webapp": ProjectSettings("webapp", "example-org/webapp", ".", [(None, 9400)]),
+            "presshub": ProjectSettings("presshub", "example-org/presshub", ".", []),
+        }
+        channel._rebuild_router()
+        channel._last_turn_place = (GROUP, 9400)
+        ev = self._own_brief("presshub", "example-org/presshub")
+        gated = run(channel._general_gate(ev))
+        self.assertEqual(adapter.prompts, [])
+        self.assertEqual(ev.thread_id, None, "the brief stays in General, not swarmly's 9400")
+        self.assertEqual(len(channel._test_sender.sent), 1, channel._test_sender.sent)
+        self.assertIn("presshub", channel._test_sender.last)
+
     def test_work_topics_are_untouched(self):
         channel, adapter, opened = channel_for()
         run(channel.handle_event(admin("@HermesBot please check the CI", thread_id=9400)))
@@ -89,14 +134,15 @@ class GeneralGateTests(unittest.TestCase):
         self.assertEqual(adapter.prompts, [])
         self.assertTrue(channel._test_sender.sent, "the command was answered")
 
-    def test_a_request_naming_another_bot_still_gets_a_topic(self):
+    def test_a_request_naming_another_bot_gets_the_transport_choices(self):
         """Review: the coordinator's should_respond dropped "@CodexBot ..." as another peer's,
         and Codex left it to the coordinator -- nobody acted."""
         channel, adapter, opened = channel_for()
         run(channel.handle_event(admin("@CodexBot please check the CI flakes")))
         self.assertEqual(adapter.prompts, [])
-        self.assertEqual(len(opened), 1)
-        self.assertIn("@CodexBot please check the CI flakes", opened[0][1])
+        self.assertEqual(opened, [])
+        self.assertTrue(any("General is for setup" in m["text"]
+                            for m in channel._test_sender.sent), channel._test_sender.sent)
 
     def test_a_peers_request_in_general_is_still_acknowledged(self):
         channel, adapter, _ = channel_for()

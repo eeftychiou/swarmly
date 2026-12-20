@@ -207,7 +207,7 @@ class TelegramStore(StateStore):
         return out
 
     # -- the snapshot ----------------------------------------------------------------------
-    async def _load_snapshot(self) -> None:
+    async def _load_snapshot(self, *, trust: bool = False) -> None:
         try:
             pinned = await self.io.pinned()
         except Exception as exc:                       # noqa: BLE001
@@ -222,7 +222,7 @@ class TelegramStore(StateStore):
             data = json.loads((await pinned.read()).decode("utf-8"))
         except Exception as exc:                       # noqa: BLE001
             raise StoreError(f"the snapshot file could not be read: {exc}") from exc
-        if not self.log.rebase(data):
+        if not self.log.rebase(data, trust=trust):
             logger.warning("state: the pinned snapshot %s is stale (term %s, position %s); "
                            "keeping this bot's state", pinned.message_id, data.get("term"),
                            data.get("last_pos"))

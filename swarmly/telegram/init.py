@@ -66,7 +66,8 @@ def render_config(alias: str, adapter: str, bus_repo: Optional[Path],
     if role:
         swaps.append((r"(?m)^(  )# role: developer( *)", f"role: {_yaml_path(role)}" + " " * 2))
     if honeytokens:
-        swaps.append((r"(?m)^()# security:\n#   honeytokens: true()", "security:\n  honeytokens: true"))
+        swaps.append((r"(?m)^()# security:\n#   honeytokens: (?:true|false)()",
+                      "security:\n  honeytokens: true"))
     if bus_repo is not None:
         ref = f"\n  ref: {_yaml_path(bus_ref)}" if bus_ref else ""
         swaps.append((r"(?m)^()# bus:\n#   repo: /home/user/your-project()$",

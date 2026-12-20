@@ -20,13 +20,13 @@ from tests.test_telegram_channel import ADMIN_ID, event
 
 #: The published surface at 51e010d, in the order the help line has always shown it.
 CURRENT_ACTIONS = [
-    "list", "add", "bind", "unbind", "pause", "resume", "archive", "restore",
+    "list", "new", "add", "bind", "unbind", "home", "pause", "resume", "archive", "restore",
     "disable", "enable", "assign", "unassign", "order", "remove", "import",
 ]
 
 CURRENT_USAGE = (
-    "Usage: /project list | /project add <github-url|owner/repo> [key] [here] | "
-    "/project bind <key> | /project unbind <key> | /project pause <key> | "
+    "Usage: /project list | /project new <name> [url] | "
+    "/project bind <key> | /project unbind <key> | /project home <key> | /project pause <key> | "
     "/project resume <key> | /project archive <key> | /project restore <key> | "
     "/project disable <key> | /project enable <key> | "
     "/project assign <key> <bot> <role>[,<role>...] | "

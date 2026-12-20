@@ -50,7 +50,7 @@ import shutil
 import tempfile
 import uuid
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from swarmly.telegram.cli_defaults import reported_model
 from swarmly.telegram.adapters.base import (
@@ -407,8 +407,11 @@ class ClaudeThreadAdapter(ClaudeAdapter):
         return self.derived_session_id(self.alias, self.settings.cwd, context_id,
                                        self._generations.get(context_id, 0))
 
-    def session_for(self, message: IncomingMessage) -> str:
-        return self.topic_session(getattr(message, "context_id", None))
+    def session_for(self, target: Any) -> str:
+        """The topic's session id, given either a ``context_id`` string or an ``IncomingMessage``."""
+        context_id = (target if (target is None or isinstance(target, str))
+                      else getattr(target, "context_id", None))
+        return self.topic_session(context_id)
 
     def forget_session(self, context_id: Optional[str]) -> bool:
         """A deleted topic's Claude session is dropped (issue #63).

@@ -220,6 +220,32 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(reader.lease().holder, "deepseek")
         self.assertEqual(reader.value("topic/7"), {"n": 2})
 
+    def test_trusted_resync_still_refuses_a_snapshot_from_an_older_term(self):
+        """#834: trusting the pin up to its position must not undo #263's term fence."""
+        reader = self.truth()
+        stale = StateLog()
+        stale.add_all([lease(1, "claudebot", 1, ttl=10 ** 6, at=0),
+                       op(2, "topic/7", 0, "claudebot", {"n": 1}, term=1, at=10)])
+        snapshot = stale.snapshot()
+        snapshot["last_pos"] = 40
+        self.assertFalse(reader.rebase(snapshot, trust=True))
+        self.assertEqual(reader.lease().holder, "deepseek")
+        self.assertEqual(reader.value("topic/7"), {"n": 2})
+
+    def test_trusted_resync_still_refuses_a_same_term_later_claim(self):
+        """#834/#849: trust must not allow a same-term later claim to replace this holder."""
+        reader = self.truth()
+        snapshot = json.loads(json.dumps(reader.snapshot()))
+        lease_entry = snapshot["entries"][K.LEASE]
+        value = dict(lease_entry["value"])
+        value["holder"] = "claudebot"                 # another bot claimed the same term later
+        value["since"] = 10
+        lease_entry["value"] = value
+        snapshot["last_pos"] = 50
+        self.assertFalse(reader.rebase(snapshot, trust=True))
+        self.assertEqual(reader.lease().holder, "deepseek")
+        self.assertEqual(reader.value("topic/7"), {"n": 2})
+
     def test_a_snapshot_never_overwrites_a_newer_entry(self):
         reader = self.truth()
         partial = StateLog()

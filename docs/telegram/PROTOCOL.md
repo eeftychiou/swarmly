@@ -321,11 +321,13 @@ transports emit it as envelopes and record it as state on receipt:
   human-visible line (the old `✅ …` prose) stays in the body.
 - **`ALERT`** — overdue/failure/escalation notices: `intent=OVERDUE|RECEIPT_FAILED|ESCALATION`.
 - **`HELLO`/`STATUS`** — liveness: `intent=ONLINE|OFFLINE`; control acks `intent=FROZEN|RESUMED`.
-- **`NOTE`** — closures and free-form machine notes: `intent=CLOSED|FYI`, and
-  `intent=TOPIC_GONE ref=<thread-id>` when a bot's `/cleanup` deleted a forum topic: every
-  peer forgets it (topic memory, that topic's CLI session, the issue/PR → topic map, its
-  `/model` and `/reasoning` choices, pending hand-offs, the topic-name cache) without a
-  model turn. Only the bot that deleted the topic sends it.
+- **`NOTE`** — closures and free-form machine notes: `intent=CLOSED|FYI`,
+  `intent=TOPIC_GONE ref=<thread-id>` when a bot's `/cleanup` deleted a forum topic (every
+  peer forgets it: topic memory, that topic's CLI session, the issue/PR → topic map, its
+  `/model` and `/reasoning` choices, pending hand-offs, the topic-name cache), and
+  `intent=WORKTREE_GONE ref=<project>:<thread-id>` when a topic was unbound or its project
+  archived (each peer removes its own worktree copy, keeping a dirty one). Neither wakes a
+  model; only the lease holder that made the change sends them.
 
 Receiving transports record these (per-peer last-seen, counters) and **do not dispatch a
 model turn** for them. Fail-open is mandatory: `REQUEST`, `RESPONSE`, `BLOCKED`, unknown
@@ -699,7 +701,9 @@ closed.
 
 ### 11.4 General and Swarm pulse are transport-only
 
-With `limits.general_turns: never` **no model turn ever runs in General or 📡 Swarm pulse**.
+When General is transport-only (a bot on the topic registry, or the retired
+`limits.general_turns: never` flag still set) **no model turn ever runs in General or 📡 Swarm
+pulse**.
 Work a person types in General gets a topic of its own: the transport creates the record, links
 the coordinator, delivers the request there and answers in General with one line. A reply is
 always posted in the topic of its turn and is never moved by the items it names. Transport posts
@@ -757,7 +761,7 @@ that drifts from the code fails the suite.
 | `state.heartbeat_minutes` | `10` | minutes > 0 | 1 | How often each bot writes its heartbeat key, and the registry sync every bot runs at that cadence. |
 | `state.dir` | `unset` | a path | 1 | Where this bot keeps its own state files (the store's cache, sessions, the topic map). |
 | `bus.transport` | `git` | `git`, `folder`, `gdrive`, `telegram` | 3 | `telegram`: gitbus is off; the store is the durable plane (needs `state.backend: telegram`). |
-| `limits.general_turns` | `allow` | `allow`, `never` | 4 | `never`: no model turn in General or Swarm pulse; work typed there gets its own topic. |
+| `limits.general_turns` | `allow` | `allow`, `never` | 4 | Retired (still read for now): `never` keeps General and Swarm pulse transport-only; remove it from new configs. |
 | `adapter.type` | `echo` | any adapter, `claude_thread` for Claude | 7 | `claude_thread`: one resumable session per topic, like the other adapters. |
 | `adapter.session_turn_limit` | `unset` | turns > 0 | 7 | Turns a topic's session may run before the adapter hands over to a new one. |
 | `adapter.session_token_limit` | `unset` | tokens > 0 | 7 | Input tokens a resumed session may reach before the next turn starts a new one. |
@@ -864,7 +868,7 @@ cross-role rules so every turn's prompt stays compact:
   test may pass for the wrong reason. Docs-only PRs and pure refactors state why there is no
   red step.
 - **Control lines (stripped by the transport before posting):**
-  - `NEW_TOPIC: #<n> <title>` — open a topic for a tracking issue.
+  - `NEW_TOPIC: #<n> <title>` — suggest a topic for a tracking issue (a card the admin taps Open to open; no topic opens by itself).
   - `LINK: <ref> [as work|reference|tracking] [— title]` — register a topic link (§11.3).
   - `ASSIGN: @<bot> <ref|L1> as <role>` — assign a linked item to an agent.
   - `PHASE: <ref|L1> <phase>` — update item phase (`research`, `design`, `development`,

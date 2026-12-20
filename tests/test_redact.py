@@ -546,11 +546,13 @@ class TestRefusedTopicTurns(SecretSandbox):
                       "home_channel_id": GROUP, "admin_user_id": ADMIN_ID},
             "adapter": {"type": "echo", "cwd": tmp},
             "projects": {"webapp": {"repo": "example-org/webapp", "cwd": tmp,
-                                    "topics": topic}},
+                                    "topics": topic,
+                                    "members": {"Hermes": {"roles": ["coordinator"]}}}},
             "github": {"login": "hermes-bot", "poll_minutes": 5},
         })
 
     def _poll(self, tmp, chat):
+        from types import SimpleNamespace
         from swarmly.github.client import GitHubClient, Notification
         from swarmly.github.watch import GitHubWatcher
         client = mock.MagicMock(spec=GitHubClient)
@@ -565,8 +567,38 @@ class TestRefusedTopicTurns(SecretSandbox):
             subject_url="https://api.github.com/repos/example-org/webapp/issues/1",
             number=1, updated_at=recent)]
         client.issue_view.return_value = None
+        client.open_pr_checks.return_value = []
+        client.open_prs.return_value = []
+
+        # #875: unlinked events fall back to home topic/General, so route #1 explicitly to
+        # this topic through the registry link to exercise the context-id refusal.
+        class _Link:
+            def topic_for_refs(self, refs, repo=None, role=None):
+                return (chat, THREAD) if "#1" in refs else None
+
+        class _Adapter:
+            async def respond(self, message):
+                return SimpleNamespace(text="ACK", ok=True)
+
+        class _Channel:
+            def __init__(self):
+                self.state_link = _Link()
+                self.adapter = _Adapter()
+
+            def lease_fence(self):
+                return True
+
+            def is_coordinator(self):
+                return False
+
+            def _adapter_for(self, chat_id, thread_id):
+                return self.adapter
+
+            async def send(self, *args, **kwargs):
+                return None
+
         watcher = GitHubWatcher(self._config(tmp, chat), client=client,
-                                state_path=Path(tmp) / "s.json")
+                                state_path=Path(tmp) / "s.json", channel=_Channel())
         return watcher, asyncio.run(watcher.poll_once()), client
 
     def test_a_topic_in_another_group_is_refused_without_the_secret(self):

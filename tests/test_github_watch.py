@@ -6,6 +6,7 @@ import argparse
 import asyncio
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -45,7 +46,8 @@ class FakeAdapter:
         pass
 
 
-def make_test_config(cwd: str, role: str | None = None, **github_kwargs) -> AgentConfig:
+def make_test_config(cwd: str, role: str | None = None, projects: bool = True,
+                     **github_kwargs) -> AgentConfig:
     data = {
         "agent": {
             "name": "AntigravityBot",
@@ -55,21 +57,29 @@ def make_test_config(cwd: str, role: str | None = None, **github_kwargs) -> Agen
             "admin_user_id": 99999,
             **({"role": role} if role else {}),
         },
-        "projects": {
-            "webapp": {
-                "repo": "example-org/webapp",
-                "cwd": cwd,
-                "topics": [12],
-                "worktrees": False,
-            }
-        },
         "github": {
             "login": "test-bot",
             "poll_minutes": 5,
             **github_kwargs,
         },
     }
-    return AgentConfig.from_dict(data)
+    if projects:
+        data["projects"] = {
+            "webapp": {
+                "repo": "example-org/webapp",
+                "cwd": cwd,
+                "topics": [12],
+                "worktrees": False,
+                # #827: a project with no members is not polled.
+                "members": {"Antigravity": {"roles": ["coordinator"]}},
+            }
+        }
+    cfg = AgentConfig.from_dict(data)
+    if projects:
+        # Config-level projects do not parse home_topic (it lives on the store record), so
+        # the fixture sets it directly: the bound topic 12 is the project's home topic.
+        cfg.projects["webapp"].home_topic = 12
+    return cfg
 
 
 class TestGitHubWatch(unittest.IsolatedAsyncioTestCase):
@@ -212,10 +222,14 @@ class TestGitHubWatch(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(outcome.turns_queued, 0)
             self.assertEqual(len(fake_adapter.received), 0)
 
-    async def test_watcher_skips_notifications_handled_in_topic(self):
+    async def test_a_recent_mention_does_not_drop_a_new_notification(self):
+        """#875: has_recent_ref used to drop a new comment because its number was mentioned
+        in the topic within 2 hours. De-duplication is by event id/updated_at, never by a
+        recent mention."""
         with TemporaryDirectory() as tmp:
             cfg = make_test_config(tmp, poll_minutes=5)
             mock_client = MagicMock(spec=GitHubClient)
+            mock_client.issue_view.return_value = None
             mock_client.notifications.return_value = [
                 Notification(
                     id="n42",
@@ -232,16 +246,17 @@ class TestGitHubWatch(unittest.IsolatedAsyncioTestCase):
             fake_channel = MagicMock()
             fake_adapter = FakeAdapter()
             fake_channel._adapter_for.return_value = fake_adapter
-            # Simulate that channel recently saw issue 42 in the topic
+            fake_channel.send = AsyncMock()
+            # The number was just discussed in the topic; that must not suppress the event.
             fake_channel.has_recent_ref.return_value = True
 
             watcher = GitHubWatcher(cfg, client=mock_client, state_path=state_file, channel=fake_channel)
             outcome = await watcher.poll_once()
 
-            self.assertEqual(outcome.turns_queued, 0)
-            self.assertEqual(outcome.turns_skipped, 1)
-            fake_channel.has_recent_ref.assert_called_once_with(-1001234567890, 12, "example-org/webapp", 42)
-            # Notification marked processed so it won't be retried
+            self.assertEqual(outcome.turns_queued, 1)
+            self.assertEqual(len(fake_adapter.received), 1)
+            self.assertIn("example-org/webapp#42", fake_adapter.received[0].text)
+            fake_channel.has_recent_ref.assert_not_called()
             reloaded = NotificationState.load(state_file)
             self.assertTrue(reloaded.is_processed("n42"))
 
@@ -267,7 +282,7 @@ class TestGitHubWatch(unittest.IsolatedAsyncioTestCase):
             watcher = GitHubWatcher(cfg, client=mock_client, state_path=Path(tmp) / "s.json",
                                     channel=fake_channel)
             outcome = await watcher.poll_once()
-            fake_channel.topic_for_text.assert_called_with("#230")
+            fake_channel.topic_for_text.assert_called_with("#230", repo="example-org/webapp")
             self.assertEqual(outcome.delivered_topics, [(-1001234567890, 9400)])
 
     def test_channel_has_recent_ref_detection(self):
@@ -359,7 +374,7 @@ class TestGitHubWatch(unittest.IsolatedAsyncioTestCase):
 
     async def test_cli_gh_poll_once(self):
         with TemporaryDirectory() as tmp:
-            cfg = make_test_config(tmp)
+            cfg = make_test_config(tmp, projects=False)
             from swarmly.telegram.cli import _gh_poll
 
             # Without --once: returns exit code 2
@@ -414,7 +429,7 @@ class TestBackstopFixes(unittest.IsolatedAsyncioTestCase):
         from swarmly.github.watch import GitHubPollOutcome
         from swarmly.telegram import cli
         with TemporaryDirectory() as tmp:
-            cfg = make_test_config(tmp)
+            cfg = make_test_config(tmp, projects=False)
             failed = GitHubPollOutcome(polled_repos=["example-org/webapp"], errors=["x: boom"])
             with patch("swarmly.github.watch.github_poll_once", AsyncMock(return_value=failed)):
                 code = await cli._gh_poll(cfg, argparse.Namespace(once=True, json=False,
@@ -614,17 +629,36 @@ class TestBackstopFixes(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(w._in_backlog(_notif(updated=_stamp(9 * 86400))))
         self.assertTrue(w._in_backlog(_notif(updated=_stamp(9 * 86400))) is False)
 
-    async def test_dedupe_checks_every_topic_of_the_project(self):
+    async def test_a_second_comment_within_two_hours_of_a_mention_is_delivered(self):
+        """#875: comments are de-duplicated by comment id, not by a recent #N mention."""
+        from types import SimpleNamespace as NS
+
+        def comment(cid, body, ago):
+            return NS(id=cid, repo="example-org/webapp", number=14, author="alice",
+                      body=body, created_at=_stamp(ago), updated_at=_stamp(ago),
+                      url=f"https://github.com/example-org/webapp/issues/14#issuecomment-{cid}")
+
         with TemporaryDirectory() as tmp:
             cfg = make_test_config(tmp)
-            cfg.projects["webapp"].topics.append((None, 15))
-            client = MagicMock(spec=GitHubClient)
-            client.notifications.return_value = [_notif(number=14)]
+            client = MagicMock()
+            client.notifications.return_value = []
+            client.issue_view.return_value = None
+            client.issues_with_label.return_value = []
+            client.open_pr_checks.return_value = []
+            client.open_prs.return_value = []
+            client.issue_comments.return_value = [comment("c1", "first", 180)]
             ch = self.channel()
-            ch.has_recent_ref.side_effect = lambda c, t, repo, n: t == 15
-            w = GitHubWatcher(cfg, client=client, state_path=Path(tmp) / "s.json", channel=ch)
-            outcome = await w.poll_once()
-        self.assertEqual((outcome.turns_queued, outcome.turns_skipped), (0, 1))
+            ch.has_recent_ref.return_value = True        # the number was discussed recently
+            w = lambda: GitHubWatcher(cfg, client=client,  # noqa: E731
+                                      state_path=Path(tmp) / "s.json", channel=ch)
+            first = await w().poll_once()
+            client.issue_comments.return_value = [comment("c1", "first", 180),
+                                                  comment("c2", "second", 30)]
+            second = await w().poll_once()
+        self.assertEqual((first.turns_queued, second.turns_queued), (1, 1))
+        self.assertEqual(len(ch._adapter_for.return_value.received), 2)
+        self.assertIn("second", ch._adapter_for.return_value.received[1].text)
+        ch.has_recent_ref.assert_not_called()
 
     async def test_backstop_turns_take_the_topic_lock(self):
         with TemporaryDirectory() as tmp:
@@ -883,6 +917,673 @@ class TestRoundEndReport(unittest.IsolatedAsyncioTestCase):
             client.issues_with_label.side_effect = GitHubError("HTTP 401: Bad credentials")
             outcome = await self.watcher(tmp, client, self.channel()).poll_once()
         self.assertTrue(any("Bad credentials" in e for e in outcome.errors))
+
+
+class TestTrackingCloseRoutesByRegistry(unittest.IsolatedAsyncioTestCase):
+    """Issue #866: a closed tracking issue reports in the topic the registry links it to.
+
+    The registry's explicit tracking link for that repo and number decides the topic; the
+    project's home topic is the fallback (General when there is none), never the project's
+    first topic. A round the coordinator already reported -- it closed the issue itself, or a
+    ``PHASE: ... done`` was posted in the linked topic after the close -- is not reported
+    again."""
+
+    HOME = -1001234567890
+
+    def channel(self):
+        ch = MagicMock()
+        ch.adapter = ch._adapter_for.return_value = FakeAdapter()
+        ch.send = AsyncMock()
+        ch.has_recent_ref.return_value = False
+        ch.is_coordinator.return_value = True
+        return ch
+
+    def watcher(self, tmp, client, ch, *, topics=(12, 55), home=12):
+        cfg = make_test_config(tmp, role="coordinator")
+        cfg.projects["webapp"].topics = [(None, t) for t in topics]
+        cfg.projects["webapp"].home_topic = home
+        return GitHubWatcher(cfg, client=client, state_path=Path(tmp) / "s.json", channel=ch)
+
+    def client(self, *states, close_info=("alice", "2026-12-18T11:00:00Z")):
+        client = MagicMock()
+        client.notifications.return_value = []
+        client.issues_with_label.side_effect = [[_tracking(state=s)] for s in states]
+        client.issue_close_info.return_value = close_info
+        client.open_pr_checks.return_value = []
+        client.open_prs.return_value = []
+        return client
+
+    def state_link(self, topics):
+        from swarmly.state import keys as K
+        from swarmly.telegram.state_link import StateLink
+        records = {K.topic(tid): data for tid, data in topics.items()}
+
+        class DictStore:
+            ready = True
+
+            def keys(self, prefix):
+                return [key for key in records if key.startswith(prefix)]
+
+            def read(self, key):
+                return records.get(key)
+
+            async def refresh(self):
+                pass
+
+            async def write(self, key, value):
+                records[key] = value
+                return SimpleNamespace(applied=True)
+
+            def holds_lease(self):
+                return True
+
+        link = StateLink.__new__(StateLink)
+        link.store = DictStore()
+        link._gone = set()
+        link._closed = set()
+        link.clock = lambda: 0.0
+        link.topic_lock = asyncio.Lock()
+        link.channel = SimpleNamespace(config=SimpleNamespace(
+            identity=SimpleNamespace(home_channel_id=self.HOME)))
+        link.registry = SimpleNamespace(_repo=lambda thread_id=None: "example-org/webapp")
+        return link
+
+    def topic(self, number=34, repo="example-org/webapp", role="tracking", **extra):
+        data = {
+            "topic_id": 55, "chat_id": self.HOME, "title": "Round", "status": "open",
+            "opened_by": "Claudebot", "opened_at": "2026-12-18T10:00:00Z",
+            "links": [{
+                "id": "L1", "provider": "github", "kind": "issue",
+                "ref": f"https://github.com/{repo}/issues/{number}",
+                "role": role, "added_by": "Claudebot",
+                "added_at": "2026-12-18T10:00:00Z",
+            }],
+        }
+        data.update(extra)
+        return data
+
+    async def test_a_linked_tracking_issue_wakes_its_linked_topic_only(self):
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({
+                55: self.topic(),
+                66: self.topic(repo="other-org/other-repo"),
+                # A work link elsewhere is not the tracking link the close follows.
+                77: self.topic(role="work"),
+            })
+            client = self.client("OPEN", "CLOSED")
+            await self.watcher(tmp, client, ch).poll_once()
+            outcome = await self.watcher(tmp, client, ch).poll_once()
+        adapter = ch._adapter_for.return_value
+        self.assertEqual(outcome.turns_queued, 1)
+        self.assertEqual(outcome.delivered_topics, [(self.HOME, 55)])
+        self.assertEqual(len(adapter.received), 1)
+        self.assertEqual(adapter.received[0].context_id, "tg-55")
+        ch.send.assert_called_once()
+        kwargs = ch.send.call_args.kwargs
+        self.assertEqual((kwargs.get("chat_id"), kwargs.get("thread_id")),
+                         (self.HOME, 55))
+
+    async def test_the_coordinator_closing_the_issue_itself_is_not_reported_again(self):
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({55: self.topic()})
+            client = self.client("OPEN", "CLOSED",
+                                 close_info=("test-bot", "2026-12-18T11:09:54Z"))
+            with self.assertLogs("swarmly.github.watch", level="WARNING") as logs:
+                await self.watcher(tmp, client, ch).poll_once()
+                outcome = await self.watcher(tmp, client, ch).poll_once()
+            state = NotificationState.load(Path(tmp) / "s.json")
+        self.assertEqual(outcome.turns_queued, 0)
+        self.assertEqual(ch._adapter_for.return_value.received, [])
+        self.assertEqual(state.pending_reports, {})
+        # #880: a skip that loses the round report when the login is shared is at least loud
+        # and names the item and the closing login.
+        text = "\n".join(logs.output)
+        self.assertIn("example-org/webapp#34", text)
+        self.assertIn("test-bot", text)
+
+    async def test_a_phase_done_after_the_close_in_the_linked_topic_is_not_reported_again(self):
+        history = [{"at": "2026-12-18T11:05:00Z", "field": "phase", "old": "qa",
+                    "to": "done", "by": "Claudebot", "link": "L1"}]
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({55: self.topic(history=history)})
+            client = self.client("OPEN", "CLOSED")
+            await self.watcher(tmp, client, ch).poll_once()
+            outcome = await self.watcher(tmp, client, ch).poll_once()
+        self.assertEqual(outcome.turns_queued, 0)
+        self.assertEqual(ch._adapter_for.return_value.received, [])
+
+    async def test_a_phase_done_before_the_close_does_not_silence_the_report(self):
+        history = [{"at": "2026-12-18T10:55:00Z", "field": "phase", "old": "qa",
+                    "to": "done", "by": "Claudebot", "link": "L1"}]
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({55: self.topic(history=history)})
+            client = self.client("OPEN", "CLOSED")
+            await self.watcher(tmp, client, ch).poll_once()
+            outcome = await self.watcher(tmp, client, ch).poll_once()
+        self.assertEqual(outcome.turns_queued, 1)
+        self.assertEqual(outcome.delivered_topics, [(self.HOME, 55)])
+
+    async def test_an_unlinked_tracking_issue_goes_to_the_home_topic_not_the_first(self):
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({66: self.topic(number=99)})
+            client = self.client("OPEN", "CLOSED")
+            await self.watcher(tmp, client, ch, topics=(12, 55, 88),
+                               home=88).poll_once()
+            outcome = await self.watcher(tmp, client, ch, topics=(12, 55, 88),
+                                         home=88).poll_once()
+        self.assertEqual(outcome.turns_queued, 1)
+        self.assertEqual(outcome.delivered_topics, [(self.HOME, 88)])
+        self.assertEqual(ch._adapter_for.return_value.received[0].context_id, "tg-88")
+
+    async def test_an_unlinked_tracking_issue_goes_to_the_only_topic_without_home(self):
+        """#886: no link and no home topic falls back to the project's only topic."""
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({})
+            client = self.client("OPEN", "CLOSED")
+            await self.watcher(tmp, client, ch, topics=(12,), home=None).poll_once()
+            outcome = await self.watcher(tmp, client, ch, topics=(12,),
+                                         home=None).poll_once()
+        self.assertEqual(outcome.turns_queued, 1)
+        self.assertEqual(outcome.delivered_topics, [(self.HOME, 12)])
+
+    async def test_an_unlinked_tracking_issue_without_home_or_only_topic_goes_to_general(self):
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({})
+            client = self.client("OPEN", "CLOSED")
+            await self.watcher(tmp, client, ch, topics=(12, 55), home=None).poll_once()
+            outcome = await self.watcher(tmp, client, ch, topics=(12, 55),
+                                         home=None).poll_once()
+        self.assertEqual(outcome.turns_queued, 1)
+        self.assertEqual(outcome.delivered_topics, [(self.HOME, None)])
+
+    async def test_a_parent_the_watcher_closed_itself_still_gets_its_report(self):
+        """The watcher closes with the swarm's GitHub login too; its own parent close is
+        still a round end, so the closed-by-swarm check must not swallow it."""
+        body = "- [x] #65\n"
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({55: self.topic()})
+            client = self.client(
+                "OPEN", "CLOSED", close_info=("test-bot", "2026-12-18T11:00:00Z"))
+            client.issues_with_label.side_effect = [
+                [_tracking(state="OPEN", body=body)],
+                [_tracking(state="OPEN", body=body)],
+            ]
+            client.ref_kind_state.side_effect = [
+                ("open", False), ("closed", False), ("closed", False)]
+            client.close_issue.return_value = True
+            await self.watcher(tmp, client, ch).poll_once()
+            outcome = await self.watcher(tmp, client, ch).poll_once()
+        self.assertEqual(outcome.turns_queued, 1)
+        self.assertEqual(outcome.delivered_topics, [(self.HOME, 55)])
+
+
+class TestEventRoutingAndComments(unittest.IsolatedAsyncioTestCase):
+    """Issue #875: every event on repo#N follows the repo-scoped registry link, else the
+    home topic, else General; new issue/PR comments are read directly and are never dropped
+    because the number was mentioned recently."""
+
+    HOME = -1001234567890
+
+    def channel(self):
+        ch = MagicMock()
+        ch.adapter = ch._adapter_for.return_value = FakeAdapter()
+        ch.send = AsyncMock()
+        ch.has_recent_ref.return_value = False
+        ch.is_coordinator.return_value = True
+        ch.lease_fence.return_value = True
+        return ch
+
+    def watcher(self, tmp, client, ch, *, topics=(12, 55), home=12):
+        cfg = make_test_config(tmp, role="coordinator", tracking_label="")
+        cfg.projects["webapp"].topics = [(None, t) for t in topics]
+        cfg.projects["webapp"].home_topic = home
+        return GitHubWatcher(cfg, client=client, state_path=Path(tmp) / "s.json", channel=ch)
+
+    def two_project_watcher(self, tmp, client, ch):
+        data = {
+            "agent": {"name": "AntigravityBot", "alias": "Antigravity",
+                      "bot_token": "123:TEST", "home_channel_id": self.HOME,
+                      "admin_user_id": 99999},
+            "github": {"login": "test-bot", "poll_minutes": 5, "tracking_label": ""},
+            "projects": {
+                "webapp": {"repo": "example-org/webapp", "cwd": tmp, "topics": [12],
+                           "worktrees": False,
+                           "members": {"Antigravity": {"roles": ["coordinator"]}}},
+                "presshub": {"repo": "example-org/presshub", "cwd": tmp, "topics": [21],
+                             "worktrees": False,
+                             "members": {"Antigravity": {"roles": ["coordinator"]}}},
+            },
+        }
+        cfg = AgentConfig.from_dict(data)
+        cfg.projects["webapp"].topics = [(None, 12), (None, 55)]
+        cfg.projects["webapp"].home_topic = 12
+        cfg.projects["presshub"].topics = [(None, 21), (None, 77)]
+        cfg.projects["presshub"].home_topic = 21
+        return GitHubWatcher(cfg, client=client, state_path=Path(tmp) / "s.json", channel=ch)
+
+    def client(self, comments=None, notifications=None):
+        client = MagicMock()
+        client.notifications.return_value = list(notifications or [])
+        client.issues_with_label.return_value = []
+        client.open_pr_checks.return_value = []
+        client.open_prs.return_value = []
+        client.issue_view.return_value = None
+        client.pr_view.return_value = None
+        client.issue_comments.return_value = list(comments or [])
+        return client
+
+    def state_link(self, topics):
+        from swarmly.state import keys as K
+        from swarmly.telegram.state_link import StateLink
+        records = {K.topic(tid): data for tid, data in topics.items()}
+
+        class DictStore:
+            ready = True
+
+            def keys(self, prefix):
+                return [key for key in records if key.startswith(prefix)]
+
+            def read(self, key):
+                return records.get(key)
+
+            async def refresh(self):
+                pass
+
+            async def write(self, key, value):
+                records[key] = value
+                return SimpleNamespace(applied=True)
+
+            def holds_lease(self):
+                return True
+
+        link = StateLink.__new__(StateLink)
+        link.store = DictStore()
+        link._gone = set()
+        link._closed = set()
+        link.clock = lambda: 0.0
+        link.topic_lock = asyncio.Lock()
+        link.channel = SimpleNamespace(config=SimpleNamespace(
+            identity=SimpleNamespace(home_channel_id=self.HOME)))
+        link.registry = SimpleNamespace(_repo=lambda thread_id=None: "example-org/webapp")
+        return link
+
+    def topic(self, tid=55, number=34, repo="example-org/webapp", role="work"):
+        return {
+            "topic_id": tid, "chat_id": self.HOME, "title": "Work", "status": "open",
+            "opened_by": "Claudebot", "opened_at": "2026-12-18T10:00:00Z",
+            "links": [{
+                "id": "L1", "provider": "github", "kind": "issue",
+                "ref": f"https://github.com/{repo}/issues/{number}",
+                "role": role, "added_by": "Claudebot",
+                "added_at": "2026-12-18T10:00:00Z",
+            }],
+        }
+
+    def comment(self, cid="c1", repo="example-org/webapp", number=34, author="alice",
+                body="please fix this", ago=30, url=None):
+        return SimpleNamespace(
+            id=cid, repo=repo, number=number, author=author, body=body,
+            created_at=_stamp(ago), updated_at=_stamp(ago),
+            url=url or f"https://github.com/{repo}/issues/{number}#issuecomment-{cid}")
+
+    async def test_a_github_brief_keeps_its_project_to_the_transport_turn(self):
+        """#886: _deliver hands the project identity on so General's gate keeps the project."""
+        with TemporaryDirectory() as tmp:
+            seen = {}
+
+            class Chan:
+                async def run_transport_turn(self, text, chat_id, thread_id, **kwargs):
+                    seen.update({"text": text, "chat_id": chat_id, "thread_id": thread_id,
+                                 **kwargs})
+                    return SimpleNamespace(ok=True, text="", error="")
+            watcher = GitHubWatcher(make_test_config(tmp, role="coordinator"),
+                                    client=MagicMock(),
+                                    state_path=Path(tmp) / "s.json", channel=Chan())
+            project = watcher.config.projects["webapp"]
+            incoming = IncomingMessage(
+                text="x", author_alias="GitHub", context_id="tg-1",
+                project="webapp", project_repo="example-org/webapp")
+            await watcher._deliver(project, incoming, self.HOME, None, None)
+        self.assertEqual(seen.get("project"), "webapp")
+        self.assertEqual(seen.get("project_repo"), "example-org/webapp")
+
+    async def test_a_linked_issue_comment_goes_to_its_linked_topic_only(self):
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({55: self.topic(number=34)})
+            client = self.client([self.comment()])
+            outcome = await self.watcher(tmp, client, ch).poll_once()
+        self.assertEqual(outcome.turns_queued, 1)
+        self.assertEqual(outcome.delivered_topics, [(self.HOME, 55)])
+        text = ch._adapter_for.return_value.received[0].text
+        self.assertIn("example-org/webapp#34", text)
+        self.assertIn("alice", text)
+        self.assertIn("please fix this", text)
+        self.assertIn("#issuecomment-c1", text)
+
+    async def test_an_unlinked_issue_comment_goes_to_home_topic_not_the_first_topic(self):
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({66: self.topic(tid=66, number=99)})
+            client = self.client([self.comment(number=34)])
+            outcome = await self.watcher(tmp, client, ch, topics=(12, 55, 88),
+                                         home=88).poll_once()
+        self.assertEqual(outcome.turns_queued, 1)
+        self.assertEqual(outcome.delivered_topics, [(self.HOME, 88)])
+
+    async def test_an_unlinked_issue_comment_without_a_home_topic_goes_to_general(self):
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({})
+            client = self.client([self.comment(number=34)])
+            outcome = await self.watcher(tmp, client, ch, topics=(12, 55),
+                                         home=None).poll_once()
+        self.assertEqual(outcome.turns_queued, 1)
+        self.assertEqual(outcome.delivered_topics, [(self.HOME, None)])
+
+    async def test_a_comment_on_a_closed_link_routes_there_and_reopens_it(self):
+        """#886: closed links still route new activity while the item is open on GitHub."""
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            topic = self.topic(tid=149205, number=286, repo="example-org/presshub")
+            topic["links"][0].update(status="closed", phase="done")
+            link = self.state_link({149205: topic})
+            ch.state_link = link
+            comment = self.comment(cid="c286", repo="example-org/presshub", number=286)
+            client = self.client()
+            client.issue_comments.side_effect = lambda repo, since=None: (
+                [comment] if repo == "example-org/presshub" else [])
+            client.ref_kind_state.return_value = ("open", True)
+            watcher = self.two_project_watcher(tmp, client, ch)
+            watcher.config.projects["presshub"].topics = [(None, 149205)]
+            watcher.config.projects["presshub"].home_topic = None
+            outcome = await watcher.poll_once()
+        self.assertEqual(outcome.delivered_topics, [(self.HOME, 149205)])
+        reopened = link.store.read("topic/149205")["links"][0]
+        self.assertEqual(reopened["status"], "open", reopened)
+        self.assertNotEqual(reopened["phase"], "done")
+
+    async def test_a_closed_link_is_not_routed_by_the_topic_for_text_fallback(self):
+        """#886 review: a real registry lookup answering None must not fall through to
+        channel.topic_for_text (which could still answer a closed link)."""
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            topic = self.topic(tid=55, number=34)
+            topic["links"][0].update(status="closed", phase="done")
+            link = self.state_link({55: topic})
+            ch.state_link = link
+            ch.topic_for_text.return_value = (self.HOME, 999)   # would win if fallback used
+            client = self.client([self.comment(number=34)])
+            client.ref_kind_state.return_value = ("open", True)
+            outcome = await self.watcher(tmp, client, ch, topics=(12, 55),
+                                         home=88).poll_once()
+        self.assertEqual(outcome.delivered_topics, [(self.HOME, 55)],
+                         "the closed link's topic, verified on GitHub, not topic_for_text")
+        self.assertEqual(link.store.read("topic/55")["links"][0]["status"], "open")
+
+    async def test_a_closed_link_for_an_item_closed_on_github_does_not_route_there(self):
+        """#886: a closed link routes only while GitHub still says the item is open."""
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            topic = self.topic(tid=55, number=34)
+            topic["links"][0].update(status="closed", phase="done")
+            link = self.state_link({55: topic})
+            ch.state_link = link
+            ch.topic_for_text.return_value = (self.HOME, 999)
+            client = self.client([self.comment(number=34)])
+            client.ref_kind_state.return_value = ("closed", True)
+            outcome = await self.watcher(tmp, client, ch, topics=(12, 55),
+                                         home=88).poll_once()
+        self.assertEqual(outcome.delivered_topics, [(self.HOME, 88)],
+                         "project home, not topic_for_text or the closed link's topic")
+        self.assertEqual(link.store.read("topic/55")["links"][0]["status"], "closed")
+
+    async def test_an_unlinked_comment_without_a_home_topic_goes_to_the_only_topic(self):
+        """#886: no link and no home topic falls back to the project's only topic, not General."""
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({})
+            client = self.client([self.comment(number=34)])
+            outcome = await self.watcher(tmp, client, ch, topics=(12,),
+                                         home=None).poll_once()
+        self.assertEqual(outcome.delivered_topics, [(self.HOME, 12)])
+
+    async def test_a_presshub_event_never_lands_in_another_projects_topic(self):
+        """#886: a presshub item with no link and no home topic never routes into swarmly."""
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({})
+            client = self.client()
+            comment = self.comment(cid="p286", repo="example-org/presshub", number=286)
+            client.issue_comments.side_effect = lambda repo, since=None: (
+                [comment] if repo == "example-org/presshub" else [])
+            watcher = self.two_project_watcher(tmp, client, ch)
+            watcher.config.projects["presshub"].topics = [(None, 77)]
+            watcher.config.projects["presshub"].home_topic = None
+            outcome = await watcher.poll_once()
+        self.assertEqual(outcome.delivered_topics, [(self.HOME, 77)])
+        self.assertNotIn((self.HOME, 55), outcome.delivered_topics)
+        self.assertNotIn((self.HOME, 12), outcome.delivered_topics)
+
+    async def test_two_projects_with_the_same_number_route_comments_by_repo(self):
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({
+                55: self.topic(tid=55, number=34, repo="example-org/webapp"),
+                77: self.topic(tid=77, number=34, repo="example-org/presshub"),
+            })
+            client = self.client()
+            client.issue_comments.side_effect = lambda repo, since=None: (
+                [self.comment(cid="w1", repo=repo, number=34, body="webapp comment")]
+                if repo == "example-org/webapp" else
+                [self.comment(cid="p1", repo=repo, number=34, body="presshub comment")])
+            outcome = await self.two_project_watcher(tmp, client, ch).poll_once()
+        self.assertEqual(outcome.turns_queued, 2)
+        self.assertEqual(outcome.delivered_topics, [(self.HOME, 55), (self.HOME, 77)])
+        texts = [m.text for m in ch._adapter_for.return_value.received]
+        self.assertTrue(any("example-org/webapp#34" in t and "webapp comment" in t
+                            for t in texts))
+        self.assertTrue(any("example-org/presshub#34" in t and "presshub comment" in t
+                            for t in texts))
+
+    async def test_a_comment_on_an_issue_the_bot_never_touched_arrives(self):
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({})
+            client = self.client([self.comment(number=286, body="unsubscribed comment")])
+            outcome = await self.watcher(tmp, client, ch).poll_once()
+        self.assertEqual(outcome.notifications_seen, 0)
+        self.assertEqual(outcome.turns_queued, 1)
+        self.assertIn("unsubscribed comment",
+                      ch._adapter_for.return_value.received[0].text)
+
+    async def test_comments_written_by_swarm_bots_are_skipped(self):
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({})
+            cfg = make_test_config(tmp, role="coordinator", tracking_label="")
+            cfg.projects["webapp"].topics = [(None, 12), (None, 55)]
+            cfg.projects["webapp"].home_topic = 12
+            cfg.peers["DeepSeek"] = "@DeepSeek_dd_bot"
+            client = self.client([
+                self.comment(cid="c1", author="test-bot"),
+                self.comment(cid="c2", author="DeepSeek"),
+            ])
+            w = lambda: GitHubWatcher(cfg, client=client,  # noqa: E731
+                                      state_path=Path(tmp) / "s.json", channel=ch)
+            first = await w().poll_once()
+            second = await w().poll_once()
+        self.assertEqual((first.turns_queued, second.turns_queued), (0, 0))
+        self.assertEqual((first.quiet_skipped, second.quiet_skipped), (0, 0))
+        self.assertEqual(ch._adapter_for.return_value.received, [])
+        ch.send.assert_not_called()
+
+    async def test_a_comment_is_deduped_by_comment_id_across_polls(self):
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({})
+            client = self.client([self.comment(cid="c1")])
+            w = lambda: self.watcher(tmp, client, ch)  # noqa: E731
+            first = await w().poll_once()
+            second = await w().poll_once()
+        self.assertEqual((first.turns_queued, second.turns_queued), (1, 0))
+        self.assertEqual(len(ch._adapter_for.return_value.received), 1)
+
+    async def test_first_poll_with_zero_backlog_seeds_the_cursor_and_skips_history(self):
+        """#881 security: backlog_hours: 0 means no cutoff, never replay a public repo's whole
+        comment history on the first poll. Seed the cursor at now; only newer comments arrive."""
+        import time
+        with TemporaryDirectory() as tmp:
+            cfg = make_test_config(tmp, role="coordinator", tracking_label="",
+                                   backlog_hours=0)
+            cfg.projects["webapp"].topics = [(None, 12), (None, 55)]
+            cfg.projects["webapp"].home_topic = 12
+            ch = self.channel()
+            ch.state_link = self.state_link({})
+            now = time.time()
+            old = self.comment(cid="old", body="historical comment", ago=3600)
+            client = self.client([old])
+            w1 = GitHubWatcher(cfg, client=client, state_path=Path(tmp) / "s.json",
+                               channel=ch)
+            w1._clock = lambda: now
+            first = await w1.poll_once()
+            state = NotificationState.load(Path(tmp) / "s.json")
+            self.assertEqual(first.turns_queued, 0)
+            self.assertEqual(ch._adapter_for.return_value.received, [])
+            self.assertTrue(state.comment_cursors.get("example-org/webapp"))
+            self.assertIsNotNone(client.issue_comments.call_args.args[1])
+            fresh = self.comment(cid="new", body="brand new comment", ago=-60)
+            client.issue_comments.return_value = [old, fresh]
+            w2 = GitHubWatcher(cfg, client=client, state_path=Path(tmp) / "s.json",
+                               channel=ch)
+            w2._clock = lambda: now + 60
+            second = await w2.poll_once()
+        self.assertEqual(second.turns_queued, 1)
+        self.assertEqual(len(ch._adapter_for.return_value.received), 1)
+        self.assertIn("brand new comment", ch._adapter_for.return_value.received[0].text)
+
+    async def test_an_edited_comment_stays_deduped_by_its_comment_id(self):
+        """An edit changes the body (and fingerprint) but not the event: the id decides."""
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({})
+            comment = self.comment(cid="c1", body="version one", ago=60)
+            client = self.client([comment])
+            w = lambda: self.watcher(tmp, client, ch)  # noqa: E731
+            first = await w().poll_once()
+            edited = self.comment(cid="c1", body="version two edited", ago=30)
+            client.issue_comments.return_value = [edited]
+            second = await w().poll_once()
+        self.assertEqual((first.turns_queued, second.turns_queued), (1, 0))
+        self.assertEqual(len(ch._adapter_for.return_value.received), 1)
+
+    async def test_a_notification_and_the_direct_comment_are_delivered_once(self):
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({})
+            created = _stamp(30)
+            comment = self.comment(cid="c1", body="hello there")
+            comment.created_at = comment.updated_at = created
+            client = self.client([comment], [Notification(
+                id="n34", reason="comment", repo="example-org/webapp",
+                subject_title="t", subject_type="Issue",
+                subject_url="https://api.github.com/repos/example-org/webapp/issues/34",
+                number=34, updated_at=_stamp(30))])
+            client.issue_view.return_value = Issue(
+                number=34, title="t", body="x", author="bob", state="OPEN",
+                comments=[IssueComment(author="alice", body="hello there",
+                                       created_at=created)])
+            outcome = await self.watcher(tmp, client, ch).poll_once()
+        self.assertEqual(outcome.turns_queued, 1)
+        self.assertEqual(len(ch._adapter_for.return_value.received), 1)
+
+    async def test_a_comment_delivered_directly_is_not_delivered_again_by_notification(self):
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({})
+            created = _stamp(30)
+            comment = self.comment(cid="c1", body="hello there")
+            comment.created_at = comment.updated_at = created
+            client = self.client([comment], [])
+            w = lambda: self.watcher(tmp, client, ch)  # noqa: E731
+            first = await w().poll_once()
+            client.notifications.return_value = [Notification(
+                id="n34", reason="mention", repo="example-org/webapp",
+                subject_title="t", subject_type="Issue",
+                subject_url="https://api.github.com/repos/example-org/webapp/issues/34",
+                number=34, updated_at=_stamp(20))]
+            client.issue_view.return_value = Issue(
+                number=34, title="t", body="x", author="bob", state="OPEN",
+                comments=[IssueComment(author="alice", body="hello there",
+                                       created_at=created)])
+            client.issue_comments.return_value = []
+            second = await w().poll_once()
+        self.assertEqual((first.turns_queued, second.turns_queued), (1, 0))
+        self.assertEqual(len(ch._adapter_for.return_value.received), 1)
+
+    async def test_a_notification_routes_to_the_repo_scoped_linked_topic(self):
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({55: self.topic(number=230)})
+            client = MagicMock(spec=GitHubClient)
+            client.notifications.return_value = [
+                Notification(id="n230", reason="mention", repo="example-org/webapp",
+                             subject_title="x", subject_type="Issue",
+                             subject_url="https://api.github.com/repos/example-org/webapp/issues/230",
+                             number=230, updated_at=_stamp(60))]
+            client.issue_view.return_value = Issue(number=230, title="x", body="x",
+                                                   author="bob", state="OPEN")
+            client.issues_with_label.return_value = []
+            client.open_pr_checks.return_value = []
+            client.open_prs.return_value = []
+            outcome = await self.watcher(tmp, client, ch).poll_once()
+        self.assertEqual(outcome.delivered_topics, [(self.HOME, 55)])
+
+    async def test_an_unlinked_notification_without_a_home_topic_goes_to_general(self):
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({})
+            client = MagicMock(spec=GitHubClient)
+            client.notifications.return_value = [
+                Notification(id="n34", reason="mention", repo="example-org/webapp",
+                             subject_title="x", subject_type="Issue",
+                             subject_url="https://api.github.com/repos/example-org/webapp/issues/34",
+                             number=34, updated_at=_stamp(60))]
+            client.issue_view.return_value = Issue(number=34, title="x", body="x",
+                                                   author="bob", state="OPEN")
+            client.issues_with_label.return_value = []
+            client.open_pr_checks.return_value = []
+            client.open_prs.return_value = []
+            outcome = await self.watcher(tmp, client, ch, topics=(12, 55),
+                                         home=None).poll_once()
+        self.assertEqual(outcome.delivered_topics, [(self.HOME, None)])
+
+    async def test_a_quiet_ci_line_routes_to_the_repo_scoped_linked_topic(self):
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({55: self.topic(number=230)})
+            client = MagicMock(spec=GitHubClient)
+            client.notifications.return_value = [
+                Notification(id="n230", reason="ci_activity", repo="example-org/webapp",
+                             subject_title="CI failed", subject_type="CheckSuite",
+                             subject_url="https://api.github.com/repos/example-org/webapp/check-suites/1",
+                             number=230, updated_at=_stamp(60))]
+            client.issues_with_label.return_value = []
+            client.open_pr_checks.return_value = []
+            client.open_prs.return_value = []
+            outcome = await self.watcher(tmp, client, ch).poll_once()
+        self.assertEqual(outcome.quiet_skipped, 1)
+        said = ch.send.await_args
+        self.assertEqual((said.kwargs["chat_id"], said.kwargs["thread_id"]),
+                         (self.HOME, 55))
 
 
 class TestARoundEndsOnlyWhenEveryItemIsDone(unittest.IsolatedAsyncioTestCase):

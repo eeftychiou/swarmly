@@ -1734,10 +1734,10 @@ class TestEveryAdminCommandIsAControl(unittest.TestCase):
 
     def test_every_admin_command_is_a_control_or_says_in_words_why_not(self):
         self.assertEqual(ct.admin_gaps(MENU_COMMANDS), [])
-        # The one exclusion left is the one this page cannot make: /topic is bound to the topic
-        # it is typed in, and a topic's thread id never reaches the wire.
+        # /topic new opens a topic from the page's New topic button; the /topic #N pin stays
+        # typed inside the topic, because a topic's thread id never reaches the wire.
         topic = ct.coverage("topic")
-        self.assertEqual(topic.actions, ())
+        self.assertEqual(topic.actions, ("topic.new",))
         self.assertIn("thread id", topic.why)
 
     def test_no_row_names_a_control_that_does_not_exist(self):

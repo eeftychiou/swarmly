@@ -56,7 +56,7 @@ class MessageType:
 #: issue #43): the one list the channel, ``bus-poll`` and the model-text defuse all read.
 MACHINE_STATUS_INTENTS = frozenset({"ONLINE", "OFFLINE", "FROZEN", "RESUMED", "PULSE"})
 MACHINE_NOTE_INTENTS = frozenset({"FYI", "CLOSED", "RECEIPT", "ALERT", "TOPIC_GONE",
-                                  "CONTROL", "PROBE", "STATE", "SNAPSHOT"})
+                                  "WORKTREE_GONE", "CONTROL", "PROBE", "STATE", "SNAPSHOT"})
 
 @dataclass
 class Envelope:

@@ -76,13 +76,12 @@ RUN_ENV = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COM
            "SWARMLY_GH_AUTH")
 
 #: Adapter types that drive a desktop app's live session rather than starting a CLI, so
-#: there is nothing to put in a container.
+#: there is nothing to put in a container; config defaults their sandbox to off.
+UNSANDBOXABLE_TYPES = ("codex_thread", "antigravity_thread")
 #: PATH for anything run as root in the container: system folders only, never the home.
 ROOT_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
 #: The image's own user (docs/SANDBOX.md), which a transport run as root runs it as.
 AGENT_UID = 1000
-
-UNSANDBOXABLE_TYPES = ("codex_thread", "antigravity_thread")
 
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
@@ -93,9 +92,9 @@ class SandboxError(RuntimeError):
 
 @dataclass
 class SandboxSettings:
-    """``sandbox:`` in config.yaml. Off unless ``backend`` is ``docker``."""
+    """``sandbox:`` in config.yaml. On by default (``docker``); off only when chosen."""
 
-    backend: str = "off"
+    backend: str = "docker"
     image: str = DEFAULT_IMAGE
     #: Host folder mounted as the container's home (default ``~/.swarmly/sandbox/<alias>``).
     home: Optional[str] = None
@@ -124,13 +123,25 @@ class SandboxSettings:
         return self.backend == "docker"
 
 
-def parse_settings(raw: Any, *, roots: Sequence[Optional[str]] = ()) -> SandboxSettings:
-    """``sandbox:`` from config.yaml; ValueError names the offending key."""
+def parse_settings(raw: Any, *, roots: Sequence[Optional[str]] = (),
+                   default_backend: str = "docker") -> SandboxSettings:
+    """``sandbox:`` from config.yaml; ValueError names the offending key.
+
+    *default_backend* is ``docker`` for adapters that can run in the container; the config
+    loader passes ``off`` for :data:`UNSANDBOXABLE_TYPES` so they keep passing ``check``.
+    """
     if raw is None:
         raw = {}
     if not isinstance(raw, dict):
         raise ValueError("'sandbox' must be a mapping")
-    backend = str(raw.get("backend") or "off").strip().lower()
+    backend_value = raw.get("backend")
+    if backend_value is None or (isinstance(backend_value, str)
+                                 and not backend_value.strip()):
+        backend = default_backend
+    elif isinstance(backend_value, bool) and not backend_value:
+        backend = "off"                        # YAML `false` / `no`: explicit opt-out
+    else:
+        backend = str(backend_value).strip().lower()
     if backend in ("none", "false", "no"):
         backend = "off"
     if backend not in BACKENDS:
@@ -558,6 +569,8 @@ class DockerSandbox:
         container sees it at. The home is the agent's to change, so a link it planted where
         the folder or file should be is removed first rather than written through."""
         directory = self.host_home
+        if not directory.exists():
+            directory.mkdir(parents=True, exist_ok=True)      # first turn before container ensure
         for part in Path(folder).parts:                       # every level, not the last
             directory = directory / part
             if directory.is_symlink() or (directory.exists() and not directory.is_dir()):

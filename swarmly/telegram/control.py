@@ -97,6 +97,9 @@ class Control:
     #: setting a model took two presses. A settings form starts nothing and stops nothing, so
     #: it is one tap, with the same durable CONTROL line.
     one_tap: bool = False
+    #: Values of a typed control that run on the first tap even though other values ask
+    #: again (#827: turning monitoring off is the safe direction and is one tap).
+    one_tap_values: Tuple[str, ...] = ()
     #: A control that exists only on a message of its own -- the approval card (#674): its
     #: `target` is a card key, which the dashboard and the chat keypad cannot mint. It is
     #: deliberately absent from `control_actions()`, so no pin, page or CONTROL note carries
@@ -120,10 +123,13 @@ CONTROLS: Tuple[Control, ...] = (
     Control("bot.model", "Model", report=True),
     Control("bot.effort", "Effort", report=True),
     Control("bot.parallel", "Parallel turns", report=True),
+    Control("bot.monitor_turns", "Monitoring turns", report=True),
     Control("bot.adopt_max_age_hours", "Adopt max age", report=True),
     Control("bot.unreachable_checks", "Unreachable checks", report=True),
     Control("bot.max_age_days", "Owed max age", report=True),
     Control("bot.max_lifetime_wakes", "Max lifetime wakes", report=True),
+    Control("bot.scratch_days", "Scratch days", report=True),
+    Control("bot.stall_seconds", "Stall seconds", report=True),
     # #451: the whole settings form as one press. Only the fields that changed are in the
     # value, so one Apply is one line -- and no second tap: setting a model or an effort
     # starts nothing, and the admin's complaint was that it took two presses.
@@ -149,6 +155,15 @@ CONTROLS: Tuple[Control, ...] = (
     Control("swarm.remove", "Remove", confirm=True,
             note="takes the bot out of this roster"),
     Control("item.nudge", "Nudge", note="costs the owner a turn"),
+    # #820: opens a topic from the dashboard's Topics panel (a title with an optional project
+    # is typed there). It counts against the hourly cap and asks a second tap like a change.
+    Control("topic.new", "New topic", page_only=True, typed="title [project]",
+            note="opens a forum topic (bound to the named project, or an orphan)"),
+    # #827 / #531: per-project GitHub monitoring. Value is ``on`` or ``off``; turning it on
+    # widens what the swarm watches, so the press asks for a second tap.
+    Control("project.monitor", "Monitoring", page_only=True, typed="on|off", confirm=True,
+            one_tap_values=("off",),
+            note="turns GitHub monitoring on or off for this project"),
     # #674: the approval card's own button. Its target is the card key, and the press records
     # the same governance entry `/approve` writes for the commit the card binds.
     Control("approval", "approve this commit", confirm=True, card_only=True,
@@ -161,8 +176,16 @@ CONTROLS: Tuple[Control, ...] = (
 _CONTROLS = {control.action: control for control in CONTROLS}
 
 
+#: Older/alternative spellings accepted when reading a control by name.
+_CONTROL_ALIASES = {
+    "project.monitoring": "project.monitor",
+    "bot.monitor_turns_per_hour": "bot.monitor_turns",
+}
+
+
 def control(action: str) -> Optional[Control]:
-    return _CONTROLS.get(str(action))
+    name = str(action)
+    return _CONTROLS.get(_CONTROL_ALIASES.get(name, name))
 
 
 def reports() -> Tuple[str, ...]:
@@ -190,10 +213,13 @@ def typed(action: str) -> str:
 SETTING_ACTIONS: Tuple[Tuple[str, str], ...] = (("model", "bot.model"),
                                                 ("effort", "bot.effort"),
                                                 ("max_parallel_turns", "bot.parallel"),
+                                                ("monitor_turns_per_hour", "bot.monitor_turns"),
                                                 ("adopt_max_age_hours", "bot.adopt_max_age_hours"),
                                                 ("unreachable_checks", "bot.unreachable_checks"),
                                                 ("max_age_days", "bot.max_age_days"),
-                                                ("max_lifetime_wakes", "bot.max_lifetime_wakes"))
+                                                ("max_lifetime_wakes", "bot.max_lifetime_wakes"),
+                                                ("scratch_days", "bot.scratch_days"),
+                                                ("stall_seconds", "bot.stall_seconds"))
 
 SETTING_KEYS: Tuple[str, ...] = tuple(key for key, _ in SETTING_ACTIONS)
 
@@ -276,9 +302,10 @@ def peer_self_only(action: str, target: str, alias: str) -> str:
 #: says *sent*, and the bot's card shows the new value only once its own beat reports it: a
 #: forward is not a setting, and a page that claimed otherwise would be guessing.
 REMOTE_PICKS: Tuple[str, ...] = ("bot.model", "bot.effort", "bot.parallel",
+                                    "bot.monitor_turns",
                                     "bot.adopt_max_age_hours", "bot.unreachable_checks",
                                     "bot.max_age_days", "bot.max_lifetime_wakes",
-                                    "bot.settings")
+                                    "bot.scratch_days", "bot.stall_seconds", "bot.settings")
 
 
 def remote_pick(action: str) -> bool:
@@ -322,6 +349,9 @@ class Coverage:
 MENU_COVERAGE: Tuple[Coverage, ...] = (
     # The read commands: a panel of the page is their answer (slice 3, #344). /ping is the
     # pulse age on every bot card, which is what "is it there" asks.
+    Coverage("help", why=(
+        "answered in chat from the packaged user guide; the dashboard has no separate "
+        "help form")),
     Coverage("status", view="swarm"),
     Coverage("usage", view="usage"),
     Coverage("swarm", view="swarm"),
@@ -336,10 +366,13 @@ MENU_COVERAGE: Tuple[Coverage, ...] = (
     Coverage("model", actions=("bot.model",)),
     Coverage("reasoning", actions=("bot.effort",)),
     Coverage("parallel", actions=("bot.parallel",)),
+    Coverage("monitor_turns", actions=("bot.monitor_turns",)),
     Coverage("adopt_max_age_hours", actions=("bot.adopt_max_age_hours",)),
     Coverage("unreachable_checks", actions=("bot.unreachable_checks",)),
     Coverage("max_age_days", actions=("bot.max_age_days",)),
     Coverage("max_lifetime_wakes", actions=("bot.max_lifetime_wakes",)),
+    Coverage("scratch_days", actions=("bot.scratch_days",)),
+    Coverage("stall_seconds", actions=("bot.stall_seconds",)),
     Coverage("memory", actions=("bot.memory",)),
     Coverage("role", actions=("swarm.role",)),
     Coverage("stop", actions=("bot.stop_turn",)),
@@ -353,11 +386,13 @@ MENU_COVERAGE: Tuple[Coverage, ...] = (
     Coverage("remove", actions=("swarm.remove",)),
     Coverage("sync", actions=("swarm.sync",)),
     # And the one that is deliberately *not* a control.
-    Coverage("topic", why=(
-        "/topic binds items to the topic it is typed in, and the page never publishes a "
-        "topic's thread id -- the one identifier a record may not carry -- so a press made "
-        "from it could not name the topic it would bind. It stays a command typed inside "
-        "that topic.")),
+    Coverage("topic", actions=("topic.new",), why=(
+        "/topic new opens a topic through the page's New topic button. /topic link "
+        "is /project bind; /topic #N binds items and /topic assign|unassign changes "
+        "agents and roles in the topic they are "
+        "typed in, and the page never publishes a topic's thread id -- the one identifier "
+        "a record may not carry -- so those stay commands typed inside that topic; the "
+        "Topics panel marks a role that differs from its project.")),
     Coverage("approve", why=(
         "the card's Approve button is the request (#674): it names the PR and binds the "
         "exact commit, and its second tap writes the same entry `/approve` does. The card "
@@ -365,8 +400,8 @@ MENU_COVERAGE: Tuple[Coverage, ...] = (
         "is posted in the bot's topic, not on this page, so the controls are card-only; "
         "/approve stays typed for scripting and when no button can be delivered.")),
     Coverage("project", why=(
-        "/project add/bind/unbind act on the Telegram topic they are typed in (a dashboard "
-        "page never carries raw topic thread ids), and add/remove/import manage swarm-wide "
+        "/project new/bind/unbind act on the Telegram topic they are typed in (a dashboard "
+        "page never carries raw topic thread ids), and new/remove/import manage swarm-wide "
         "project records in the state store.")),
     Coverage("price", why=(
         "the price book is edited from chat in slice 6.4; its rows, windows and source check "
@@ -450,8 +485,10 @@ def keyboard(actions: Iterable[str]) -> List[List[Dict[str, str]]]:
 #: pressing one with a value sets it after the second tap (#153). The list is short on purpose
 #: -- a control joins it when its choices can actually be read in code, with no model turn.
 PICKERS: Tuple[str, ...] = ("bot.model", "bot.effort", "bot.parallel",
+                           "bot.monitor_turns",
                            "bot.adopt_max_age_hours", "bot.unreachable_checks",
                            "bot.max_age_days", "bot.max_lifetime_wakes",
+                           "bot.scratch_days", "bot.stall_seconds",
                            "swarm.role", "swarm.lease")
 
 
