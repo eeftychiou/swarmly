@@ -345,6 +345,29 @@ def _repository_hook(name: str) -> Optional[str]:
     return hook if hook and os.path.isfile(hook) else None
 
 
+def _local_merge_heads(lines: Sequence[str], git: Callable[..., str]) -> List[str]:
+    """Second-parent heads of merge tips going to a protected branch (#540).
+
+    Only a non-empty remote counts: creating ``main`` on an empty remote has nothing to merge
+    into and stays exempt. Nothing here judges the gate; a refused one is left to the caller.
+    """
+    zero = "0" * 40
+    heads: List[str] = []
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        _local_ref, local, remote_ref, remote = parts[:4]
+        if local == zero or local == remote or remote == zero:
+            continue
+        if remote_ref.removeprefix("refs/heads/") not in PROTECTED:
+            continue
+        parents = git("rev-list", "--parents", "-n", "1", local).split()
+        if len(parents) >= 3 and parents[2] not in heads:
+            heads.append(parents[2])
+    return heads
+
+
 def _pre_push(args: Sequence[str]) -> int:
     lines = sys.stdin.read().splitlines()
     why = push_refusal(os.environ.get("SWARMLY_ROLE", ""), lines)
@@ -353,6 +376,16 @@ def _pre_push(args: Sequence[str]) -> int:
         # agent's branch, and a coordinator pushes merges only.
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         report: Dict[str, Any] = {}
+        real_git = os.environ.get("SWARMLY_REAL_GIT") or "git"
+
+        def run_git(*argv: str) -> str:
+            try:
+                done = subprocess.run([real_git, *argv], capture_output=True, text=True,
+                                      timeout=60)
+            except (OSError, subprocess.SubprocessError):
+                return ""
+            return done.stdout if done.returncode == 0 else ""
+
         try:
             from governance import load_approvals, parse_protected_paths_env
             from push_checks import check as push_check, default_git
@@ -360,18 +393,57 @@ def _pre_push(args: Sequence[str]) -> int:
             protected = parse_protected_paths_env(os.environ.get("SWARMLY_PROTECTED_PATHS"))
             found = push_check(lines, os.environ.get("SWARMLY_ROLE", ""),
                                os.environ.get("GIT_AUTHOR_NAME", ""),
-                               default_git(os.environ.get("SWARMLY_REAL_GIT") or "git"),
+                               default_git(real_git),
                                approvals=approvals, protected_paths=protected,
                                data=report)
         except Exception:                              # noqa: BLE001 - a partial install
             found = None                               # must not block every push
             print("swarmly guard: the push checks could not run", file=sys.stderr)
+        if not found:
+            # #540: the permitted local merge path is gated too. A merge tip going to main
+            # is checked against the PR of its second parent; an unresolvable or unreadable
+            # PR refuses (fail closed), never a free pass.
+            heads = _local_merge_heads(lines, run_git)
+            if heads:
+                try:
+                    import merge_gate
+                except Exception:              # noqa: BLE001 - fail closed on the merge path
+                    merge_gate = None
+                    print("swarmly guard: the merge gate could not load", file=sys.stderr)
+                if merge_gate is not None and merge_gate.gate_off(os.environ):
+                    _drift(os.environ.get("SWARMLY_DRIFT_FILE", ""), "merge_gate_bypassed",
+                           f"local merge of {', '.join(head[:7] for head in heads)}: "
+                           "SWARMLY_MERGE_GATE is off")
+                else:
+                    real_gh = os.environ.get("SWARMLY_REAL_GH") or ""
+                    for head in heads:
+                        if merge_gate is None or not real_gh:
+                            found = (
+                                "merge_gate_refused",
+                                f"the merge gate cannot check the local merge of {head[:7]}: "
+                                "gh is not available; refusing until it can",
+                            )
+                            break
+                        detail: Dict[str, Any] = {}
+                        try:
+                            refusal = merge_gate.local_merge_check(
+                                real_gh, head, dict(os.environ), report=detail,
+                            )
+                        except Exception as err:   # noqa: BLE001 - fail closed, not a traceback
+                            refusal = (
+                                f"the merge gate could not run for the local merge of "
+                                f"{head[:7]} ({err}); refusing until it can"
+                            )
+                        if refusal:
+                            report.update(detail)
+                            found = ("merge_gate_refused", refusal)
+                            break
         if found:
             kind, why = found
             _drift(os.environ.get("SWARMLY_DRIFT_FILE", ""), kind, why,
                    data=_report_data(
                        kind, report, args[1] if len(args) > 1 else "",
-                       os.environ.get("SWARMLY_REAL_GIT") or "git"))
+                       real_git))
     if why:
         print(f"swarmly guard: refused the push: {why}.", file=sys.stderr)
         return REFUSED
