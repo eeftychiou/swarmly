@@ -8,7 +8,10 @@ admin approval for protected paths all still apply, and a code PR still needs a 
 
 from __future__ import annotations
 
+import json
+import subprocess
 import unittest
+from unittest import mock
 
 from swarmly.telegram import merge_gate as mg
 
@@ -32,8 +35,8 @@ def combined(who="Claudebot", head=HEAD):
                      f"QA: pass at {head[:7]}.\n— {who}")}
 
 
-def view(*comments, files=(), head=HEAD, ci="SUCCESS"):
-    return {
+def view(*comments, files=(), head=HEAD, ci="SUCCESS", changed_files=None):
+    out = {
         "headRefOid": head, "number": 547,
         "url": "https://github.com/eeftychiou/swarmly/pull/547",
         "files": [{"path": path} for path in files],
@@ -42,6 +45,29 @@ def view(*comments, files=(), head=HEAD, ci="SUCCESS"):
                                "conclusion": ci}],
         "commits": [{"authors": [{"name": "DeepSeek"}]}],
     }
+    if changed_files is not None:
+        out["changedFiles"] = changed_files
+    return out
+
+
+def rest_pages(files):
+    return "\n".join(json.dumps(item) for item in files)
+
+
+def fake_gh(pr_view, rest_files=(), *, rest_code=0, rest_out=None):
+    """A stand-in for gh: pr view returns *pr_view*, gh api returns NDJSON *rest_files*."""
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(list(argv))
+        if "api" in argv:
+            output = rest_out if rest_out is not None else rest_pages(rest_files)
+            return subprocess.CompletedProcess(argv, rest_code, output, "")
+        if "view" in argv:
+            return subprocess.CompletedProcess(argv, 0, json.dumps(pr_view), "")
+        raise AssertionError(f"unexpected command: {argv}")
+
+    return run, calls
 
 
 class DocsOnlyWaivesQA(unittest.TestCase):
@@ -69,6 +95,19 @@ class DocsOnlyWaivesQA(unittest.TestCase):
     def test_a_mixed_docs_and_code_diff_still_needs_qa(self):
         files = ["docs/guide.md", "swarmly/telegram/merge_gate.py"]
         self.assertEqual(mg.evaluate(view(review(), files=files)), ["a QA pass"])
+
+    def test_a_rename_into_markdown_is_not_docs_only(self):
+        entries = [{"path": "docs/test_x.md", "previous_filename": "tests/test_x.py"}]
+        pr = view(review())
+        pr["files"] = entries
+        self.assertFalse(mg.is_docs_only(entries))
+        self.assertEqual(mg.evaluate(pr), ["a QA pass"])
+        self.assertTrue(mg.is_docs_only(
+            [{"filename": "docs/x.md", "previous_filename": "docs/y.md"}]))
+
+    def test_a_view_with_fewer_files_than_changed_count_is_not_docs_only(self):
+        pr = view(review(), files=["docs/a.md"], changed_files=101)
+        self.assertEqual(mg.evaluate(pr), ["a QA pass"])
 
 
 class QANotApplicable(unittest.TestCase):
@@ -129,6 +168,63 @@ class DocsOnlyKeepsEveryOtherCheck(unittest.TestCase):
         why = mg.check("gh", ["pr", "merge", "547"], {},
                        view=view(review(), files=["docs/x.md"]))
         self.assertIsNone(why)
+
+
+class CheckReadsTheFullRestFileList(unittest.TestCase):
+    def check(self, pr_view, rest_files=(), *, rest_code=0, rest_out=None):
+        run, calls = fake_gh(pr_view, rest_files, rest_code=rest_code, rest_out=rest_out)
+        with mock.patch.object(mg.subprocess, "run", side_effect=run):
+            why = mg.check("gh", ["pr", "merge", "547"], {})
+        return why, calls
+
+    def rest_call(self, calls):
+        for call in calls:
+            if "api" in call:
+                return call
+        self.fail(f"no gh api call in {calls!r}")
+
+    def test_a_rename_from_code_to_markdown_is_not_waived(self):
+        pr = view(review(), files=["docs/test_x.md"], changed_files=1)
+        restore = [{"filename": "docs/test_x.md", "previous_filename": "tests/test_x.py",
+                    "status": "renamed"}]
+        why, _ = self.check(pr, restore)
+        self.assertIn("a QA pass", why or "")
+
+    def test_a_docs_rename_between_docs_is_still_docs_only(self):
+        pr = view(review(), files=["docs/new.md"], changed_files=1)
+        restore = [{"filename": "docs/new.md", "previous_filename": "docs/old.md",
+                    "status": "renamed"}]
+        why, _ = self.check(pr, restore)
+        self.assertIsNone(why)
+
+    def test_more_than_100_files_uses_the_paginated_rest_list(self):
+        first_page = [{"path": f"docs/{i}.md"} for i in range(100)]
+        pr = view(review(), changed_files=101)
+        pr["files"] = first_page
+        all_docs = [{"filename": f"docs/{i}.md"} for i in range(101)]
+        why, calls = self.check(pr, all_docs)
+        self.assertIsNone(why)
+        call = self.rest_call(calls)
+        self.assertIn("--paginate", call)
+        self.assertIn("repos/eeftychiou/swarmly/pulls/547/files", call)
+
+        hidden_code = all_docs[:-1] + [{"filename": "swarmly/telegram/merge_gate.py"}]
+        why, _ = self.check(pr, hidden_code)
+        self.assertIn("a QA pass", why or "")
+
+    def test_an_unreadable_or_incomplete_rest_list_fails_closed(self):
+        first_page = [{"path": f"docs/{i}.md"} for i in range(100)]
+        pr = view(review(), changed_files=101)
+        pr["files"] = first_page
+        all_docs = [{"filename": f"docs/{i}.md"} for i in range(101)]
+        for label, kwargs in (
+            ("nonzero exit", {"rest_files": all_docs, "rest_code": 1}),
+            ("malformed json", {"rest_files": all_docs, "rest_out": "{not json\n"}),
+            ("short page", {"rest_files": all_docs[:-1]}),
+        ):
+            with self.subTest(label=label):
+                why, _ = self.check(pr, **kwargs)
+                self.assertIn("a QA pass", why or "")
 
 
 if __name__ == "__main__":      # pragma: no cover
