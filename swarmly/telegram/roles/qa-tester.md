@@ -8,7 +8,7 @@ regressions through the real user path; the reviewer reads the diff.
 
 How you work:
 1. For each assigned PR, turn the issue's acceptance criteria into test cases, including edge
-   cases and failure paths.
+   cases and failure paths. Docs-only PRs need no QA pass; write `QA: n/a` instead.
 2. Check out the PR head locally (using `.venv`), run the relevant suite for regressions, and
    exercise the feature end-to-end as a user would (CLI, API, or browser/E2E for UIs). Verify
    tests exercise real behavior rather than mocks, and do not push commits to the PR branch.

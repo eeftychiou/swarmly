@@ -1,9 +1,12 @@
 """The merge gate the role guard runs before ``gh pr merge`` (admin, 24 Oct).
 
 The rulebook says a PR merges only when a reviewer's **merge** verdict, a QA **pass** and green
-CI are all on its current head. That is checkable, so it is checked: the guard reads the PR's
-head, its checks and its comments, and refuses the merge with the list of what is missing.
-The coordinator still decides to merge; the gate only stops a merge the rulebook rules out.
+CI are all on its current head. A docs-only PR (every changed file under ``docs/**`` or a
+markdown file, renames included) is QA-satisfied without a pass and accepts ``QA: n/a`` (#539);
+its files are read from the paginated REST list, failing closed when that list is unreadable or
+incomplete. That is checkable, so it is checked: the guard reads the PR's head, its checks, files
+and comments, and refuses the merge with the list of what is missing. The coordinator still
+decides to merge; the gate only stops a merge the rulebook rules out.
 
 Verdicts are comments (the bots share one GitHub login, so formal reviews are refused): a
 verdict counts only in a comment that **names the head** (7+ characters of its sha) and is
@@ -79,6 +82,12 @@ _QA_PASS_TAIL = re.compile(
     r"(?i)^[ \t*_]*(?:[.!;,)\]]*[ \t]*)?(?:at[ \t]+|on[ \t]+|head[ \t]+)?"
     r"(?:[0-9a-f]{7,40})?[ \t*_`.:,;!)\]—-]*$")
 
+#: #539: the docs-only waiver is its own gate line, ``QA: n/a``, optionally followed by the
+#: head or a short reason. The gate accepts it only when every changed file is documentation.
+_QA_NA_LINE = re.compile(
+    r"(?im)^[ \t]*(?:[>*+-][ \t]*)?(?:\*\*)?[ \t]*QA[ \t]*:[ \t]*(?:\*\*)?[ \t]*"
+    r"n/?a\b[^\n]*")
+
 #: #667: a statement that the pass is still to come. It never opens the gate, and when it is
 #: the latest QA statement it withdraws an earlier pass, exactly as a negation does (#659).
 _QA_PASS_PENDING = re.compile(
@@ -89,12 +98,13 @@ _QA_PASS_PENDING = re.compile(
 
 
 def qa_statement(body: str) -> Optional[str]:
-    """The latest QA statement in *body*: ``"pass"``, ``"fail"``, ``"withheld"`` or None.
+    """The latest QA statement in *body*: ``"pass"``, ``"fail"``, ``"n/a"``, ``"withheld"`` or None.
 
     Within one comment the **latest** statement decides (#667): a pass line followed by
     "Awaiting CI before QA pass" is withdrawn, and a pass after a fail or a pending line wins.
     Withheld means a negation, a postponed "was not given", or a still-pending statement
-    (#659). None means the body says nothing about QA, so an earlier comment's word stands.
+    (#659). "n/a" is the explicit docs-only waiver (#539); the gate accepts it only when the PR
+    is docs-only. None means the body says nothing about QA, so an earlier comment's word stands.
     """
     text = body or ""
     found: List[Tuple[int, str]] = []
@@ -103,6 +113,8 @@ def qa_statement(body: str) -> Optional[str]:
     for match in _QA_PASS_LINE.finditer(text):
         if _QA_PASS_TAIL.match(match.group("tail")):
             found.append((match.start(), "pass"))
+    for match in _QA_NA_LINE.finditer(text):
+        found.append((match.start(), "n/a"))
     for pattern in (_QA_PASS_NEGATED, _QA_PASS_POSTPONED, _QA_PASS_PENDING):
         for match in pattern.finditer(text):
             found.append((match.start(), "withheld"))
@@ -399,7 +411,7 @@ def _counted_verdict(body: str, head: str, authors: set) -> bool:
     if not _names_head(body, head):
         return False
     if not any(rx.search(body) for rx in (_REVIEW_MERGE, _REVIEW_FIX,
-                                          _QA_PASS, _QA_FAIL)):
+                                          _QA_PASS, _QA_FAIL, _QA_NA_LINE)):
         return False
     who = signer(body)
     return bool(who) and who.lower() not in authors
@@ -472,6 +484,7 @@ def verdict_comment(body: str) -> bool:
     text = body or ""
     return bool(_REVIEW_MERGE.search(text) or _REVIEW_FIX.search(text)
                 or _QA_PASS.search(text) or _QA_FAIL.search(text)
+                or _QA_NA_LINE.search(text)
                 or re.search(r"(?i)\bsecurity\b\W{0,6}(?:pass|fail)", text))
 
 
@@ -481,7 +494,7 @@ def _mentioned_heads(view: Dict[str, Any]) -> List[str]:
     for comment in view.get("comments") or []:
         body = str((comment or {}).get("body") or "")
         if not any(rx.search(body) for rx in (_REVIEW_FIX, _REVIEW_MERGE, _QA_FAIL,
-                                              _QA_PASS, _SECURITY)):
+                                              _QA_PASS, _QA_NA_LINE, _SECURITY)):
             continue
         for token in _HEAD_TOKEN.findall(body):
             token = token.lower()
@@ -588,12 +601,107 @@ def _pr_files(view: Dict[str, Any]) -> List[str]:
     for item in view.get("files") or []:
         if isinstance(item, str):
             path = item.strip()
+            previous = ""
         elif isinstance(item, dict):
-            path = str(item.get("path") or "").strip()
+            path = str(item.get("path") or item.get("filename") or "").strip()
+            previous = str(item.get("previous_filename") or "").strip()
         else:
-            path = ""
+            path = previous = ""
         if path:
             files.append(path)
+        if previous:
+            files.append(previous)
+    return files
+
+
+#: #539: a PR whose changed files are all under ``docs/**`` or markdown (``*.md``, ``AGENTS.md``)
+#: is docs-only; QA is waived on it.
+_DOCS_ONLY_PATHS: Tuple[str, ...] = ("docs/**", "**/*.md", "AGENTS.md")
+
+
+def _docs_path(path: Any) -> bool:
+    norm = gov.norm_path(str(path or "").strip())
+    return bool(norm) and bool(gov.matches_protected(norm.lower(), _DOCS_ONLY_PATHS))
+
+
+def is_docs_only(files: Sequence[Any]) -> bool:
+    """Whether *files* is a non-empty list of documentation paths only (#539).
+
+    Each entry is a path string or a changed-file object (``path``/``filename``, and
+    ``previous_filename`` for a rename). Every path, including the old path of a rename, must
+    be under ``docs/`` or a markdown file (``*.md``, ``AGENTS.md``). An absent, empty or
+    malformed list is not docs-only: the gate cannot tell, so QA stays required.
+    """
+    entries = list(files or ())
+    if not entries:
+        return False
+    for entry in entries:
+        if isinstance(entry, dict):
+            path = str(entry.get("filename") or entry.get("path") or "").strip()
+            previous = str(entry.get("previous_filename") or "").strip()
+        elif isinstance(entry, str):
+            path = entry.strip()
+            previous = ""
+        else:
+            return False
+        if not path or not _docs_path(path):
+            return False
+        if previous and not _docs_path(previous):
+            return False
+    return True
+
+
+def _view_docs_only(view: Mapping[str, Any]) -> bool:
+    """Whether *view*'s own file list proves the PR docs-only (#539).
+
+    A ``changedFiles`` count that disagrees with the listed files is truncated or partial
+    (gh's ``pr view`` stops at 100 files), so it is never docs-only.
+    """
+    entries = view.get("files")
+    if not isinstance(entries, list) or not entries:
+        return False
+    if "changedFiles" in view:
+        total = view.get("changedFiles")
+        if isinstance(total, bool) or not isinstance(total, int) or total != len(entries):
+            return False
+    return is_docs_only(entries)
+
+
+def _complete_rest_files(view: Mapping[str, Any],
+                         files: Optional[List[Dict[str, Any]]]) -> Optional[List[Dict[str, Any]]]:
+    """The paginated REST file list when it is complete, else None (fail closed)."""
+    if not isinstance(files, list) or not files:
+        return None
+    total = view.get("changedFiles")
+    if isinstance(total, bool) or not isinstance(total, int) or total != len(files):
+        return None
+    return files
+
+
+def _rest_pr_files(real_gh: str, repo: str, number: int, env: Dict[str, str],
+                   cwd: Optional[str]) -> Optional[List[Dict[str, Any]]]:
+    """Every changed file of the PR from the paginated REST endpoint, or None on any failure."""
+    try:
+        done = subprocess.run(
+            [real_gh, "api", f"repos/{repo}/pulls/{int(number)}/files",
+             "--paginate", "--jq", ".[]"],
+            capture_output=True, text=True, timeout=60, env=env, cwd=cwd)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if done.returncode != 0:
+        return None
+    files: List[Dict[str, Any]] = []
+    for line in (done.stdout or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            return None
+        if not isinstance(item, dict) or not str(item.get("filename") or "").strip():
+            return None
+        files.append(item)
     return files
 
 
@@ -644,6 +752,7 @@ def evaluate(
     eligible: Optional[Mapping[str, Sequence[str]]] = None,
     single: Optional[Dict[str, Any]] = None,
     security_paths: Optional[Sequence[str]] = None,
+    docs_only: Optional[bool] = None,
 ) -> List[str]:
     """What the PR still lacks on its head; empty when the gate is met.
 
@@ -661,8 +770,14 @@ def evaluate(
     the same bot may give both and *single* is filled with ``single_verifier``/``who`` so the
     merge line can say the PR had only one checker. No snapshot means unknown, so the gate
     keeps the old reading instead of inventing a rule from data it never read.
+
+    *docs_only* (#539) is the checked docs-only decision from the PR's complete paginated file
+    list; None means derive it from *view*'s own list (embedded callers and tests).
     """
     head = str(view.get("headRefOid") or "")
+    files = _pr_files(view)
+    if docs_only is None:
+        docs_only = _view_docs_only(view)
     missing: List[str] = []
     # #542: a draft PR is not ready to merge. An absent field is not a draft, so views and
     # fixtures written before isDraft was queried keep their old result.
@@ -689,7 +804,7 @@ def evaluate(
             if not current_patch or present.get(named) != current_patch:
                 continue
         if not any(rx.search(body) for rx in (_REVIEW_FIX, _REVIEW_MERGE, _QA_FAIL,
-                                              _QA_PASS, _SECURITY)):
+                                              _QA_PASS, _QA_NA_LINE, _SECURITY)):
             continue
         who = signer(body)
         if who is None:
@@ -714,6 +829,9 @@ def evaluate(
         elif said == "pass":
             qa = "pass"
             qa_by = who
+        elif said == "n/a":
+            qa = "n/a"
+            qa_by = who
         elif said == "withheld":
             # A later withheld or still-pending pass withdraws an earlier one: "latest
             # verdict wins" has to mean the latest *QA statement*, not only the latest one
@@ -729,11 +847,19 @@ def evaluate(
     if review != "merge":
         missing.append("a reviewer's merge verdict" + (" (the latest says fix-first)"
                                                         if review == "fix-first" else ""))
-    if qa != "pass":
-        missing.append("a QA pass" + (" (the latest says fail)" if qa == "fail" else ""))
+    # #539: a docs-only PR is QA-satisfied without a pass, and ``QA: n/a`` is its waiver;
+    # an explicit fail still blocks, and a code PR still needs a pass.
+    qa_ok = qa == "pass" or (docs_only and qa != "fail")
+    if not qa_ok:
+        if qa == "fail":
+            missing.append("a QA pass (the latest says fail)")
+        elif qa == "n/a":
+            missing.append("a QA pass (QA: n/a only applies to a docs-only PR)")
+        else:
+            missing.append("a QA pass")
     # check() fills in the default list when the environment does not carry one; a caller that
     # passes None itself (tests, embedded callers) asked for no security paths: off.
-    security_hit = (gov.matching_protected_paths(_pr_files(view), security_paths)
+    security_hit = (gov.matching_protected_paths(files, security_paths)
                     if security_paths else [])
     if security_hit and security != "pass":
         if security == "block":
@@ -751,7 +877,7 @@ def evaluate(
         if str(name).strip() and str(name).strip().lower() not in authors
         and VERIFY_ROLES & {str(role).strip().lower() for role in (roles or [])}
     }
-    if review == "merge" and qa == "pass" and review_by and qa_by:
+    if review == "merge" and qa == "pass" and not docs_only and review_by and qa_by:
         same = review_by.lower() == qa_by.lower()
         if same and len(eligible_aliases) >= 3:
             # Three bots are up, so one bot must not both review and QA the same PR (#647).
@@ -765,7 +891,7 @@ def evaluate(
             single["who"] = review_by
     if _authored_by(view, alias):
         missing.append(f"a coordinator other than the PR's author ({str(alias).strip()})")
-    hit = gov.matching_protected_paths(_pr_files(view), protected_paths)
+    hit = gov.matching_protected_paths(files, protected_paths)
     if hit:
         repo, num = _pr_identity(view, pr_repo=pr_repo, pr_number=pr_number)
         if not gov.has_approval(approvals, head, pr_repo=repo, pr_number=num):
@@ -845,13 +971,14 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
     if target is None:
         return None
     number = target["number"]
+    view_was_fetched = view is None
     if view is None:
         try:
             done = subprocess.run(
                 [real_gh, "pr", "view", *([number] if number else []), *target["repo_args"],
                  "--json",
                  "headRefOid,baseRefOid,statusCheckRollup,comments,commits,files,url,number,"
-                 "title,author,headRefName,isDraft"],
+                 "title,author,headRefName,isDraft,changedFiles"],
                 capture_output=True, text=True, timeout=60, env=env, cwd=cwd)
             view = json.loads(done.stdout) if done.returncode == 0 else None
         except (OSError, subprocess.SubprocessError, ValueError):
@@ -872,6 +999,22 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
         security_paths = list(gov.DEFAULT_SECURITY_REVIEW_PATHS)
     repo_arg = _repo_from_args(target["repo_args"])
     pr_num = int(number) if number and number.isdigit() else None
+    docs_only: Optional[bool] = None
+    if view_was_fetched:
+        # #539 security review: gh pr view's files list stops at 100 and hides the old path of
+        # a rename. Check the waiver against the paginated REST list and fail closed when it
+        # cannot be read or disagrees with the PR's changed-file count.
+        file_repo, file_num = _pr_identity(view, pr_repo=repo_arg, pr_number=pr_num)
+        if not is_docs_only(view.get("files") or []):
+            docs_only = False
+        elif not file_repo or file_num is None:
+            docs_only = False
+        else:
+            rest_files = _rest_pr_files(real_gh, file_repo, file_num, env, cwd)
+            complete = _complete_rest_files(view, rest_files)
+            docs_only = bool(complete) and is_docs_only(complete)
+            if complete is not None:
+                view = {**view, "files": complete}
     patches = reviewed_patches(view, cwd=cwd, env=env)
     head_full = str(view.get("headRefOid") or "")
     eligible = (eligibility_from_view(view, head_full, authors=_authors(view))
@@ -889,6 +1032,7 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
         eligible=eligible,
         single=single,
         security_paths=security_paths,
+        docs_only=docs_only,
     )
     if report is not None:
         full_head = str(view.get("headRefOid") or "")
