@@ -2249,6 +2249,29 @@ class TestADeliberateCloseIsNotReopened(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(notices), 1)
         self.assertIn("by the admin (admin-gh)", notices[0].args[0])
 
+    async def test_a_deliberate_close_notice_is_state_keyed_and_cleans_retry_state(self):
+        close = self.close(actor="test-bot",
+                           comment="Closed on the admin's go (#901).")
+        with TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "s.json"
+            state = NotificationState()
+            state.tracking_open = {"example-org/webapp": [34]}
+            state.blocked_reported = {"example-org/webapp#34": "2026-12-20T11:00:00Z"}
+            state.pending_reports = {
+                "example-org/webapp#34": "Round 2 tracking: whole messages"}
+            state.blocked_closes = {"example-org/webapp#34": "#68 open"}
+            state.save(state_path)
+            client = self.client("CLOSED", close=close)
+            ch = self.channel()
+            outcome = await self.watcher(tmp, client, ch).poll_once()
+            reloaded = NotificationState.load(state_path)
+        self.assertEqual(self.notices(ch), [])          # already reported: no second notice
+        self.assertEqual(ch._adapter_for.return_value.received, [])
+        self.assertEqual(outcome.turns_queued, 0)
+        self.assertEqual(reloaded.pending_reports, {})
+        self.assertEqual(reloaded.blocked_closes, {})
+        self.assertEqual(list(reloaded.blocked_reported), ["example-org/webapp#34"])
+
     async def test_an_admin_clean_close_still_wakes_the_round_report(self):
         with TemporaryDirectory() as tmp:
             client = self.client("OPEN", "CLOSED", body="",
