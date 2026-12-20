@@ -31,6 +31,22 @@ class TestBooleans(unittest.TestCase):
             self.assertIn(f"{section}.enabled", str(caught.exception))
 
 
+class TestGitHubAdminLogins(unittest.TestCase):
+    def test_admin_logins_are_normalised_deduplicated_and_known(self):
+        config = make_config(github={"login": "swarm-bot",
+                                     "admin_logins": [" @Owner-GH ", "owner-gh", "Second"]})
+        self.assertEqual(config.github.admin_logins, ["owner-gh", "second"])
+        self.assertEqual(config.github.logins, [])      # never mistaken for swarm logins
+        self.assertEqual(unknown_keys({"github": {"login": "swarm-bot",
+                                                  "admin_logins": ["owner"]}}), [])
+
+    def test_admin_logins_must_be_a_list_of_strings(self):
+        for bad in ("owner", ["ok", 3], {"owner": True}):
+            with self.assertRaises(ConfigError) as caught:
+                make_config(github={"login": "swarm-bot", "admin_logins": bad})
+            self.assertIn("github.admin_logins", str(caught.exception))
+
+
 class TestNumbers(unittest.TestCase):
 
     def test_zero_is_not_silently_the_default(self):

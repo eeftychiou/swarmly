@@ -10,7 +10,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from swarmly.github.client import GitHubClient, GitHubError, Issue, IssueComment, Notification, PR
+from swarmly.github.client import (GitHubClient, GitHubError, Issue, IssueClose,
+                                  IssueComment, Notification, PR)
 from swarmly.github.watch import (MAX_TURN_ATTEMPTS, GitHubWatcher, NotificationState,
                                   github_poll_once, item_blocker, tracking_item_refs)
 from swarmly.telegram.adapters.base import AdapterReply, IncomingMessage
@@ -791,6 +792,8 @@ class TestRoundEndReport(unittest.IsolatedAsyncioTestCase):
         client = MagicMock(spec=GitHubClient)
         client.notifications.return_value = []
         client.issues_with_label.side_effect = [[_tracking(state=s)] for s in states]
+        client.issue_close_details.return_value = IssueClose(
+            actor="alice", state_reason="completed", closed_at="2026-12-18T11:00:00Z")
         return client
 
     async def test_closing_the_tracking_issue_asks_for_the_round_report_now(self):
@@ -949,6 +952,9 @@ class TestTrackingCloseRoutesByRegistry(unittest.IsolatedAsyncioTestCase):
         client.notifications.return_value = []
         client.issues_with_label.side_effect = [[_tracking(state=s)] for s in states]
         client.issue_close_info.return_value = close_info
+        if close_info is not None:
+            client.issue_close_details.return_value = IssueClose(
+                actor=close_info[0], state_reason="completed", closed_at=close_info[1])
         client.open_pr_checks.return_value = []
         client.open_prs.return_value = []
         return client
@@ -1646,6 +1652,8 @@ class TestARoundEndsOnlyWhenEveryItemIsDone(unittest.IsolatedAsyncioTestCase):
         client.pr_view.side_effect = pr_view
         client.ref_state.side_effect = ref_state
         client.ref_kind_state.side_effect = ref_kind_state
+        client.issue_close_details.return_value = IssueClose(
+            actor="alice", state_reason="completed", closed_at="2026-12-18T11:00:00Z")
         return client
 
     async def test_a_closed_issue_item_is_resolved_without_pr_view(self):
@@ -1741,6 +1749,9 @@ class TestARoundEndsOnlyWhenEveryItemIsDone(unittest.IsolatedAsyncioTestCase):
                 client = MagicMock(spec=GitHubClient)
                 client.notifications.return_value = []
                 client.issues_with_label.return_value = [_tracking(state=state, body=self.BODY)]
+                client.issue_close_details.return_value = IssueClose(
+                    actor="alice", state_reason="completed",
+                    closed_at="2026-12-18T11:00:00Z")
                 client.issue_view.side_effect = lambda repo, number, items=items: Issue(
                     number=int(number), title="", body="", author="claude",
                     state=items.get(int(number), ("issue", "CLOSED"))[1])
@@ -1811,6 +1822,8 @@ class TestAParentClosesWithItsLastSlice(unittest.IsolatedAsyncioTestCase):
         client.issue_view.side_effect = lambda repo, number: Issue(
             number=int(number), title="", body="", author="claude",
             state=items.get(int(number), ("issue", "CLOSED"))[1])
+        client.issue_close_details.return_value = IssueClose(
+            actor="alice", state_reason="completed", closed_at="2026-12-18T11:00:00Z")
         return client
 
     async def test_an_item_read_error_counts_as_unchecked(self):
@@ -2101,8 +2114,9 @@ class TestADeliberateCloseIsNotReopened(unittest.IsolatedAsyncioTestCase):
         ch.is_coordinator.return_value = True
         return ch
 
-    def watcher(self, tmp, client, ch):
-        cfg = make_test_config(tmp, role="coordinator")
+    def watcher(self, tmp, client, ch, *, admin_logins=None):
+        kwargs = {"admin_logins": list(admin_logins)} if admin_logins is not None else {}
+        cfg = make_test_config(tmp, role="coordinator", **kwargs)
         return GitHubWatcher(cfg, client=client, state_path=Path(tmp) / "s.json", channel=ch)
 
     def close(self, *, actor="test-bot", reason="completed",
@@ -2184,6 +2198,112 @@ class TestADeliberateCloseIsNotReopened(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(notices), 1)
         self.assertIn("not planned", notices[0].args[0])
 
+    async def test_an_unknown_actor_gets_a_notice_and_no_turn(self):
+        close = self.close(actor="", reason="completed", comment="closed somehow")
+        with TemporaryDirectory() as tmp:
+            client = self.client("OPEN", "CLOSED", close=close)
+            ch = self.channel()
+            await self.watcher(tmp, client, ch).poll_once()
+            outcome = await self.watcher(tmp, client, ch).poll_once()
+            state = NotificationState.load(Path(tmp) / "s.json")
+        self.assertEqual(ch._adapter_for.return_value.received, [])
+        self.assertEqual(outcome.turns_queued, 0)
+        notices = self.notices(ch)
+        self.assertEqual(len(notices), 1)
+        self.assertIn("leaving it closed", notices[0].args[0])
+        self.assertIn("closer unknown", notices[0].args[0])
+        self.assertEqual(state.pending_reports, {})
+        self.assertEqual(list(state.blocked_reported), ["example-org/webapp#34"])
+
+    async def test_unreadable_close_info_gets_a_notice_and_no_turn(self):
+        with TemporaryDirectory() as tmp:
+            client = self.client("OPEN", "CLOSED")
+            client.issue_close_details.side_effect = GitHubError("HTTP 500")
+            client.issue_close_info.return_value = None
+            ch = self.channel()
+            await self.watcher(tmp, client, ch).poll_once()
+            with self.assertLogs("swarmly.github.watch", level="INFO") as logs:
+                outcome = await self.watcher(tmp, client, ch).poll_once()
+            state = NotificationState.load(Path(tmp) / "s.json")
+        self.assertEqual(ch._adapter_for.return_value.received, [])
+        self.assertEqual(outcome.turns_queued, 0)
+        notices = self.notices(ch)
+        self.assertEqual(len(notices), 1)
+        self.assertIn("leaving it closed", notices[0].args[0])
+        self.assertIn("closer unreadable", "\n".join(logs.output))
+        self.assertEqual(state.pending_reports, {})
+        self.assertEqual(list(state.blocked_reported), ["example-org/webapp#34"])
+
+    async def test_an_admin_login_from_config_is_respected(self):
+        close = self.close(actor="admin-gh", reason="completed", comment="superseded")
+        with TemporaryDirectory() as tmp:
+            client = self.client("OPEN", "CLOSED", close=close, owner="example-org")
+            ch = self.channel()
+            await self.watcher(tmp, client, ch, admin_logins=["Admin-GH"]).poll_once()
+            outcome = await self.watcher(tmp, client, ch,
+                                         admin_logins=["Admin-GH"]).poll_once()
+        self.assertEqual(ch._adapter_for.return_value.received, [])
+        self.assertEqual(outcome.turns_queued, 0)
+        notices = self.notices(ch)
+        self.assertEqual(len(notices), 1)
+        self.assertIn("by the admin (admin-gh)", notices[0].args[0])
+
+    async def test_a_deliberate_close_with_no_open_items_gets_one_notice_not_a_report(self):
+        body = ""
+        with TemporaryDirectory() as tmp:
+            client = MagicMock()
+            client.notifications.return_value = []
+            client.issues_with_label.side_effect = [
+                [_tracking(state="OPEN", body=body)],
+                [_tracking(state="CLOSED", body=body)],
+                [_tracking(state="CLOSED", body=body)],
+            ]
+            client.issue_close_details.return_value = self.close(
+                actor="test-bot", comment="Closed on the admin's go (#901).")
+            client.issue_close_info.return_value = ("test-bot", "2026-12-20T11:38:47Z")
+            client.issue_reopen_actor.return_value = ""
+            client.repo_owner.return_value = "example-org"
+            client.open_pr_checks.return_value = []
+            client.open_prs.return_value = []
+            client.ref_kind_state.side_effect = lambda repo, number: ("closed", False)
+            ch = self.channel()
+            await self.watcher(tmp, client, ch).poll_once()
+            closing = await self.watcher(tmp, client, ch).poll_once()
+            again = await self.watcher(tmp, client, ch).poll_once()
+            state = NotificationState.load(Path(tmp) / "s.json")
+        self.assertEqual((closing.turns_queued, again.turns_queued), (0, 0))
+        self.assertEqual(ch._adapter_for.return_value.received, [])
+        notices = self.notices(ch)
+        self.assertEqual(len(notices), 1)          # one notice, not two paths' worth
+        self.assertIn("leaving it closed", notices[0].args[0])
+        self.assertNotIn("still open", notices[0].args[0])
+        self.assertEqual(state.round_reports, {})
+        self.assertEqual(state.pending_reports, {})
+        self.assertEqual(list(state.blocked_reported), ["example-org/webapp#34"])
+
+    async def test_a_deliberate_close_notice_is_state_keyed_and_cleans_retry_state(self):
+        close = self.close(actor="test-bot",
+                           comment="Closed on the admin's go (#901).")
+        with TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "s.json"
+            state = NotificationState()
+            state.tracking_open = {"example-org/webapp": [34]}
+            state.blocked_reported = {"example-org/webapp#34": "2026-12-20T11:00:00Z"}
+            state.pending_reports = {
+                "example-org/webapp#34": "Round 2 tracking: whole messages"}
+            state.blocked_closes = {"example-org/webapp#34": "#68 open"}
+            state.save(state_path)
+            client = self.client("CLOSED", close=close)
+            ch = self.channel()
+            outcome = await self.watcher(tmp, client, ch).poll_once()
+            reloaded = NotificationState.load(state_path)
+        self.assertEqual(self.notices(ch), [])          # already reported: no second notice
+        self.assertEqual(ch._adapter_for.return_value.received, [])
+        self.assertEqual(outcome.turns_queued, 0)
+        self.assertEqual(reloaded.pending_reports, {})
+        self.assertEqual(reloaded.blocked_closes, {})
+        self.assertEqual(list(reloaded.blocked_reported), ["example-org/webapp#34"])
+
     async def test_a_close_by_an_outside_user_still_wakes_but_does_not_default_to_reopen(self):
         close = self.close(actor="alice", reason="completed", comment="closing this")
         with TemporaryDirectory() as tmp:
@@ -2197,19 +2317,20 @@ class TestADeliberateCloseIsNotReopened(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(received), 1)
         self.assertIn("the round is not over", received[0].text)
         self.assertIn("ask the admin before you reopen", received[0].text)
-        self.assertNotIn("Reopen the issue and keep it open", received[0].text)
+        self.assertNotIn("Reopen the issue", received[0].text)
 
     async def test_a_swarm_reopen_after_a_deliberate_close_is_flagged(self):
         close = self.close(actor="test-bot",
                            comment="Closed on the admin's go (#901).")
         with TemporaryDirectory() as tmp:
-            client = self.client("OPEN", "CLOSED", "OPEN", close=close,
+            client = self.client("OPEN", "CLOSED", "OPEN", "OPEN", close=close,
                                  reopen_actor="test-bot")
             ch = self.channel()
             await self.watcher(tmp, client, ch).poll_once()   # open
             await self.watcher(tmp, client, ch).poll_once()   # deliberate close
             with self.assertLogs("swarmly.github.watch", level="WARNING") as logs:
                 await self.watcher(tmp, client, ch).poll_once()  # reopened by the swarm
+            await self.watcher(tmp, client, ch).poll_once()  # still open: flagged once
             state = NotificationState.load(Path(tmp) / "s.json")
         self.assertEqual(ch._adapter_for.return_value.received, [])
         notices = self.notices(ch)
@@ -2221,6 +2342,7 @@ class TestADeliberateCloseIsNotReopened(unittest.IsolatedAsyncioTestCase):
         self.assertIn("example-org/webapp#34", "\n".join(logs.output))
         self.assertNotIn("example-org/webapp#34", state.round_reports)
         self.assertNotIn("example-org/webapp#34", state.blocked_reported)
+        self.assertEqual(state.deliberate_closes, {})
 
     async def test_a_non_swarm_reopen_after_a_deliberate_close_is_not_flagged(self):
         close = self.close(actor="test-bot",
