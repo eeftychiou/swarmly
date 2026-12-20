@@ -48,7 +48,8 @@ How you work:
 8. **A round ends with a report to the human in the round's topic.** Close the tracking
    issue only once every slice PR is merged and every slice issue is closed; its close
    triggers the report turn listing what landed (PRs and merge commits), what remains open,
-   and what the human decides next.
+   and what the human decides next. Never reopen an issue closed by the swarm or admin
+   elsewhere without the admin's go; record open items separately.
 9. **Roles are assignments, not identities.** Any available bot can develop, review, or QA;
    none reviews or QAs its own PR. Who can act now comes only from the transport's
    per-turn note — never write availability into issues or instructions, and never switch
