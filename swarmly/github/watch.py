@@ -897,26 +897,28 @@ class GitHubWatcher:
                     return IssueClose(actor=actor, closed_at=closed_at)
         return details if self._has_close_fields(details) else None
 
-    async def _deliberate_close(self, repo: str, close: Any) -> Tuple[bool, str]:
-        """Whether a close was deliberate (#910), and a short reason for the log.
+    async def _classify_close(self, repo: str, close: Any) -> Tuple[str, str]:
+        """Classify a close as ``deliberate``, ``unknown`` or ``external`` (#910).
 
         Deliberate: the swarm's own login, a configured admin login (or the repo owner as a
-        weak fallback), or GitHub's ``state_reason == not_planned``. An unknown or unreadable
-        closer also counts as deliberate -- fail safe: notice + no turn, never a reopen wake.
+        weak fallback), or GitHub's ``state_reason == not_planned``. An unreadable answer or
+        a blank actor is ``unknown`` -- fail safe: notice + no turn, but no deliberate-close
+        marker (so a later reopen is not accused of overriding a known decision). Only a
+        known closer outside those sets is ``external`` and wakes the coordinator.
         """
         if close is None:
-            return True, "closer unreadable"
+            return "unknown", "closer unreadable"
         reason = self._close_field(close, "state_reason").lower()
         actor = self._close_field(close, "actor")
         if reason == "not_planned":
-            return True, "not planned"
+            return "deliberate", "not planned"
         who = actor.lower().lstrip("@")
         if not who:
-            return True, "closer unknown"
+            return "unknown", "closer unknown"
         if who in self._swarm_logins():
-            return True, f"closed by the swarm ({actor})"
+            return "deliberate", f"closed by the swarm ({actor})"
         if who in self._admin_logins():
-            return True, f"closed by the admin ({actor})"
+            return "deliberate", f"closed by the admin ({actor})"
         owner_probe = getattr(self.client, "repo_owner", None)
         if callable(owner_probe):
             try:
@@ -926,12 +928,12 @@ class GitHubWatcher:
                                repo, exc_info=True)
                 owner = ""
             if isinstance(owner, str) and owner.strip().lstrip("@").lower() == who:
-                return True, f"closed by the repo owner/admin ({actor})"
-        return False, ""
+                return "deliberate", f"closed by the repo owner/admin ({actor})"
+        return "external", ""
 
     def _deliberate_close_notice(self, repo: str, number: int, issue: Any, close: Any,
                                  blockers: List[str]) -> str:
-        """One line for a deliberate close with work still open (#910); never a turn."""
+        """One line for a deliberate or unknown close (#910); never a turn."""
         title = str(getattr(issue, "title", "") or "(untitled)")
         actor = self._close_field(close, "actor")
         reason = self._close_field(close, "state_reason").lower()
@@ -946,8 +948,8 @@ class GitHubWatcher:
             how = " (closer unknown)"
         items = ", ".join(blockers)
         if items:
-            said = (f"GitHub: {repo}#{number} \"{title}\" was closed{how} with {items} still "
-                    f"open; leaving it closed — {items} stay open on their own.")
+            said = (f"GitHub: {repo}#{number} \"{title}\" was closed{how}; leaving it closed "
+                    f"— still unfinished: {items}.")
         else:
             said = (f"GitHub: {repo}#{number} \"{title}\" was closed{how}; leaving it closed "
                     f"— no round report turn.")
@@ -1053,24 +1055,29 @@ class GitHubWatcher:
             # where _round_already_reported is skipped), but a parent the watcher closed
             # itself stays a real round end.
             close = None
-            deliberate = False
+            kind = "external"
             why = ""
             if number not in closed_by_us:
                 close = await self._tracking_close_details(repo, number)
-                deliberate, why = await self._deliberate_close(repo, close)
+                kind, why = await self._classify_close(repo, close)
             blockers = await self._open_items(repo, issue)
-            if deliberate:
+            if kind in ("deliberate", "unknown"):
                 # One notice line and no turn -- a fresh session must not be told to reopen
-                # a close the swarm or admin decided. State-keyed like blocked_reported so a
-                # repeated poll or the CLI path never double-notices, and pending_reports is
-                # left empty so no retry path treats the closure as still pending.
+                # a close the swarm/admin decided or one whose closer is unknown. State-keyed
+                # like blocked_reported so a repeated poll or the CLI path never double-
+                # notices, and pending_reports is left empty so no retry path treats the
+                # closure as still pending. Only a known deliberate close earns the marker a
+                # later swarm reopen is flagged against.
                 self.state.blocked_closes.pop(report_key, None)
                 self.state.pending_reports.pop(report_key, None)
                 already = report_key in self.state.blocked_reported
                 self.state.blocked_reported[report_key] = _utc()
-                self.state.deliberate_closes[report_key] = (
-                    f"{self._close_field(close, 'actor')}|"
-                    f"{self._close_field(close, 'state_reason').lower()}")
+                if kind == "deliberate":
+                    self.state.deliberate_closes[report_key] = (
+                        f"{self._close_field(close, 'actor')}|"
+                        f"{self._close_field(close, 'state_reason').lower()}")
+                else:
+                    self.state.deliberate_closes.pop(report_key, None)
                 actor = self._close_field(close, "actor")
                 if actor and actor.lower().lstrip("@") in self._swarm_logins():
                     # #880 parity: name the item and the swarm login at warning.
@@ -1083,8 +1090,8 @@ class GitHubWatcher:
                     await self._quiet_notice(
                         chat_id, thread_id,
                         self._deliberate_close_notice(repo, number, issue, close, blockers))
-                logger.info("tracking issue %s closed deliberately (%s); notified without a "
-                            "turn", report_key, why)
+                logger.info("tracking issue %s closed quietly (%s); notified without a turn",
+                            report_key, why)
                 continue
             if blockers:
                 # Issue #65: a tracking issue closed with work still open is not a round

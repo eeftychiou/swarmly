@@ -311,8 +311,10 @@ class TestGitHubClient(unittest.TestCase):
     def test_issue_close_details_reads_actor_reason_and_closing_comment(self):
         issue = "efty-swarm-bot\t2026-12-20T11:38:47Z\tcompleted\tclosed\n"
         comments = (
-            '{"author": "efty-swarm-bot", "body": "earlier"}\n'
-            '{"author": "efty-swarm-bot", "body": "Closed on the admin\'s go (#901)."}\n'
+            '{"author": "efty-swarm-bot", "body": "earlier", '
+            '"created_at": "2026-12-20T11:30:00Z"}\n'
+            '{"author": "efty-swarm-bot", "body": "Closed on the admin\'s go (#901).", '
+            '"created_at": "2026-12-20T11:38:45Z"}\n'
         )
         with patch.object(self.client, "_run",
                           side_effect=[(0, issue, ""), (0, comments, "")]) as run:
@@ -326,6 +328,41 @@ class TestGitHubClient(unittest.TestCase):
         self.assertIn("repos/o/r/issues/620/comments", second)
         self.assertIn("--paginate", second)
         self.assertIn("2026-12-20T11:38:47Z", " ".join(second))
+
+    def test_issue_close_details_quotes_only_a_recent_comment_by_the_closer(self):
+        issue = "efty-swarm-bot\t2026-12-20T11:38:47Z\tcompleted\tclosed\n"
+        comments = (
+            '{"author": "efty-swarm-bot", "body": "stale", '
+            '"created_at": "2026-12-19T10:00:00Z"}\n'
+            '{"author": "alice", "body": "someone else", '
+            '"created_at": "2026-12-20T11:38:40Z"}\n'
+            '{"author": "efty-swarm-bot", "body": "Closed on the admin\'s go (#901).", '
+            '"created_at": "2026-12-20T11:38:45Z"}\n'
+            '{"author": "efty-swarm-bot", "body": "post-close chatter", '
+            '"created_at": "2026-12-20T12:30:00Z"}\n'
+        )
+        with patch.object(self.client, "_run",
+                          side_effect=[(0, issue, ""), (0, comments, "")]):
+            details = self.client.issue_close_details("o/r", 620)
+        self.assertEqual(details.comment, "Closed on the admin\'s go (#901).")
+
+    def test_issue_close_details_drops_foreign_or_stale_closing_comments(self):
+        issue = "efty-swarm-bot\t2026-12-20T11:38:47Z\tcompleted\tclosed\n"
+        cases = [
+            [{"author": "efty-swarm-bot", "body": "weeks old",
+              "created_at": "2026-12-01T09:00:00Z"}],
+            [{"author": "alice", "body": "recent but not the closer",
+              "created_at": "2026-12-20T11:38:45Z"}],
+            [{"author": "efty-swarm-bot", "body": "ten minutes before the close",
+              "created_at": "2026-12-20T11:28:00Z"}],
+            [{"author": "efty-swarm-bot", "body": "no timestamp at all"}],
+        ]
+        for comments in cases:
+            raw = "".join(json.dumps(item) + "\n" for item in comments)
+            with patch.object(self.client, "_run",
+                              side_effect=[(0, issue, ""), (0, raw, "")]):
+                details = self.client.issue_close_details("o/r", 620)
+            self.assertEqual(details.comment, "", comments)
 
     def test_issue_close_details_is_none_for_unknown_or_open(self):
         cases = [
