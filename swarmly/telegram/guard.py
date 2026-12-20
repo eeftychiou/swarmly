@@ -345,11 +345,15 @@ def _repository_hook(name: str) -> Optional[str]:
     return hook if hook and os.path.isfile(hook) else None
 
 
-def _local_merge_heads(lines: Sequence[str], git: Callable[..., str]) -> List[str]:
-    """Second-parent heads of merge tips going to a protected branch (#540).
+def _local_merge_heads(lines: Sequence[str],
+                       git: Callable[..., str]) -> Tuple[List[str], Optional[str]]:
+    """Second-parent heads for every commit pushed along the first-parent chain (#540).
 
-    Only a non-empty remote counts: creating ``main`` on an empty remote has nothing to merge
-    into and stays exempt. Nothing here judges the gate; a refused one is left to the caller.
+    A non-empty push to a protected branch is walked with
+    ``rev-list --first-parent --parents <remote>..<local>``: every commit on that chain must
+    be a two-parent merge, and each merge's second parent is a head the caller gates. A direct
+    commit or a rev-list that cannot be read refuses the push instead of being skipped. The
+    empty-remote first push and non-protected refs contribute nothing.
     """
     zero = "0" * 40
     heads: List[str] = []
@@ -360,12 +364,31 @@ def _local_merge_heads(lines: Sequence[str], git: Callable[..., str]) -> List[st
         _local_ref, local, remote_ref, remote = parts[:4]
         if local == zero or local == remote or remote == zero:
             continue
-        if remote_ref.removeprefix("refs/heads/") not in PROTECTED:
+        branch = remote_ref.removeprefix("refs/heads/")
+        if branch not in PROTECTED:
             continue
-        parents = git("rev-list", "--parents", "-n", "1", local).split()
-        if len(parents) >= 3 and parents[2] not in heads:
-            heads.append(parents[2])
-    return heads
+        out = git("rev-list", "--first-parent", "--parents", f"{remote}..{local}")
+        rows = [row.split() for row in out.splitlines() if row.strip()]
+        if not rows:
+            return heads, (
+                f"the merge gate cannot read the commits pushed to {branch} "
+                f"({remote[:7]}..{local[:7]}); refusing until it can"
+            )
+        for row in rows:
+            if len(row) < 3:
+                return heads, (
+                    f"the push to {branch} contains a direct commit {row[0][:7]} that is "
+                    "not a merge; the coordinator pushes merges only"
+                )
+            if len(row) > 3:
+                return heads, (
+                    f"the push to {branch} contains merge {row[0][:7]} with more than two "
+                    "parents; refusing the local merge"
+                )
+            head = row[2]
+            if head not in heads:
+                heads.append(head)
+    return heads, None
 
 
 def _pre_push(args: Sequence[str]) -> int:
@@ -403,8 +426,10 @@ def _pre_push(args: Sequence[str]) -> int:
             # #540: the permitted local merge path is gated too. A merge tip going to main
             # is checked against the PR of its second parent; an unresolvable or unreadable
             # PR refuses (fail closed), never a free pass.
-            heads = _local_merge_heads(lines, run_git)
-            if heads:
+            heads, chain_refusal = _local_merge_heads(lines, run_git)
+            if chain_refusal:
+                found = ("merge_gate_refused", chain_refusal)
+            elif heads:
                 try:
                     import merge_gate
                 except Exception:              # noqa: BLE001 - fail closed on the merge path
