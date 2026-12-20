@@ -25,12 +25,14 @@ covers code under test that inherits ``os.environ``.
 from __future__ import annotations
 
 import os
+import shlex
 import subprocess
+import sys
 from pathlib import Path
 from typing import Dict, Mapping, Optional, Sequence
 
 __all__ = ["TEST_IDENTITY", "STRIPPED", "STRIPPED_PREFIXES", "strip", "scrub_process",
-           "git_env", "git", "git_out"]
+           "git_env", "git", "git_out", "shim"]
 
 #: The identity test git commands commit with, so no runner's name lands in a test repo.
 TEST_IDENTITY = {
@@ -139,3 +141,33 @@ def git_out(repo, *args: str, **kwargs) -> str:
 def argv_of(command: Sequence[str]) -> bool:
     """Whether ``command`` starts a ``git`` process (used by the CI guard's scanner)."""
     return bool(command) and Path(str(command[0])).name in ("git", "git.exe")
+
+
+def shim(folder, name: str, source: str) -> Path:
+    """Write a fake executable *name* that runs Python *source*, and return the path to run.
+
+    ``subprocess.run([path, ...])`` cannot execute a shebang script on Windows, so the shim is
+    a ``.cmd`` launcher there; POSIX gets an executable shell launcher with the same Python
+    interpreter the test runs under.
+    """
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    script = folder / f"{name}.py"
+    script.write_text(source, encoding="utf-8")
+    if os.name == "nt":
+        launcher = folder / f"{name}.cmd"
+        launcher.write_text(
+            "@echo off\r\n"
+            f'"{sys.executable}" "{script}" %*\r\n'
+            "@exit /b %ERRORLEVEL%\r\n",
+            encoding="utf-8",
+        )
+    else:
+        launcher = folder / name
+        launcher.write_text(
+            "#!/bin/sh\n"
+            f"exec {shlex.quote(sys.executable)} {shlex.quote(str(script))} \"$@\"\n",
+            encoding="utf-8",
+        )
+        launcher.chmod(launcher.stat().st_mode | 0o111)
+    return launcher

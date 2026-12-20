@@ -1,4 +1,5 @@
-"""The merge gate the role guard runs before ``gh pr merge`` (admin, 24 Oct).
+"""The merge gate the role guard runs before ``gh pr merge`` (admin, 24 Oct), and on the
+permitted local ``git merge --no-ff`` push to main (the pre-push hook, #540).
 
 The rulebook says a PR merges only when a reviewer's **merge** verdict, a QA **pass** and green
 CI are all on its current head. A docs-only PR (every changed file under ``docs/**`` or a
@@ -938,8 +939,13 @@ def pr_target(args: Sequence[str]) -> Optional[Dict[str, Any]]:
     return {"number": number, "repo_args": repo_args}
 
 
-def _off(env: Dict[str, str]) -> bool:
+def _off(env: Mapping[str, str]) -> bool:
     return str(env.get("SWARMLY_MERGE_GATE", "")).lower() in ("off", "0", "false", "no")
+
+
+def gate_off(env: Mapping[str, str]) -> bool:
+    """Whether ``SWARMLY_MERGE_GATE`` explicitly switches the gate off (#540)."""
+    return _off(env)
 
 
 def bypassed(args: Sequence[str], env: Any) -> bool:
@@ -950,7 +956,8 @@ def bypassed(args: Sequence[str], env: Any) -> bool:
 def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
           view: Optional[Dict[str, Any]] = None, cwd: Optional[str] = None,
           report: Optional[Dict[str, Any]] = None,
-          outcome: Optional[Dict[str, Any]] = None) -> Optional[str]:
+          outcome: Optional[Dict[str, Any]] = None,
+          require_view: bool = False) -> Optional[str]:
     """Why the merge in *args* is refused, or None to let it run (also when the gate cannot
     read the PR: an unreadable PR is gh's to report, not the gate's to invent).
 
@@ -964,6 +971,9 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
     *outcome*, when given, is filled on a passing gate with ``single_verifier`` (and who gave
     both verdicts) when fewer than three eligible bots were up (#647), so the merge line can
     say the PR had only one checker.
+
+    *require_view* (#540) is for the local merge path: there is no ``gh pr merge`` that will
+    report an unreadable PR itself, so an unreadable view refuses instead of passing.
     """
     if _off(env):
         return None
@@ -984,6 +994,9 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
         except (OSError, subprocess.SubprocessError, ValueError):
             view = None
     if not isinstance(view, dict):
+        if require_view:
+            return (f"the merge gate cannot read pull request {number or 'this merge'}; "
+                    "refusing until it can")
         if number and number.isdigit():
             return None            # gh reports an unreadable PR itself when the merge runs
         return ("the merge gate cannot tell which pull request this merges; "
@@ -1059,3 +1072,58 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
         # the button could not be delivered, so the fallback stays here too (#677).
         said += " Or ask the admin for `/approve`."
     return said
+
+
+def pr_number_for_head(real_gh: str, head: str, env: Dict[str, str], *,
+                       cwd: Optional[str] = None) -> Optional[int]:
+    """The open PR whose head is exactly *head*, or None when that cannot be resolved (#540)."""
+    sha = str(head or "").strip()
+    if not sha:
+        return None
+    try:
+        done = subprocess.run(
+            [real_gh, "pr", "list", "--search", sha, "--state", "open",
+             "--json", "number,headRefOid", "--limit", "50"],
+            capture_output=True, text=True, timeout=60, env=env, cwd=cwd)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if done.returncode != 0:
+        return None
+    try:
+        rows = json.loads(done.stdout or "[]")
+    except ValueError:
+        return None
+    if not isinstance(rows, list):
+        return None
+    matches: List[int] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            return None
+        if str(row.get("headRefOid") or "").lower() != sha.lower():
+            continue
+        number = row.get("number")
+        if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
+            return None
+        matches.append(number)
+    return matches[0] if len(matches) == 1 else None
+
+
+def local_merge_check(real_gh: str, head: str, env: Dict[str, str], *,
+                      cwd: Optional[str] = None,
+                      report: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    """Why the local ``git merge --no-ff`` of *head* is refused, or None (#540).
+
+    The gate runs on the permitted local merge path too: the PR of the merged head must
+    resolve and read, and pass :func:`evaluate` on that head. A missing gh or an unreadable
+    PR is a refusal, never a free pass; only the empty-remote first push never gets here.
+    """
+    if gate_off(env):
+        return None
+    sha = str(head or "").strip()
+    number = pr_number_for_head(real_gh, sha, env, cwd=cwd)
+    if number is None:
+        short = sha[:7] if sha else "unknown"
+        return ("the merge gate cannot resolve the pull request of the merged head "
+                f"{short}; refusing the local merge until it can")
+    return check(real_gh, ["pr", "merge", str(number)], dict(env), cwd=cwd,
+                 report=report, require_view=True)
