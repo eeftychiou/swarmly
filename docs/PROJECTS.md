@@ -67,6 +67,18 @@ In multi-agent engineering workflows, high-bandwidth collaboration requires two 
    otherwise ask the admin before reopening. Clean closes (every item landed) keep the
    round-report flow, and a reopened issue is watched again.
 
+   A close decision is carried across topics (#910): when a coordinator marks an issue done,
+   another topic that links it as `tracking` records a `phase -> done` history entry; when
+   the tracking-close watcher respects a close, the linked topic records the decision and
+   re-homes each still-open or moved-away item as its own `work` link there. An item marked
+   `moved to #N` (for example `- [ ] #68 — moved to #69 (own issue)`) stops counting as a
+   blocking slice in both the broad and the narrow item readings, so a parent whose only
+   slices moved away can close itself; `_item_states` treats items of a parent closed
+   `not_planned` as non-blocking, though the watcher still treats a `not_planned` close
+   with open items as a blocked close (quiet notice, no turn) while a clean `not_planned`
+   close keeps the round-report flow. A `phase -> done` decision already recorded for the
+   linked issue stops a later wake from asking to reopen it.
+
 ### Topic-to-project binding
 
 Instead of binding an entire agent process to a single checkout, project records in the state store (`project/<key>`) bind Telegram forum topics (by numeric topic ID) to specific GitHub repositories and working folders.
