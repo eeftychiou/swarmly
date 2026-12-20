@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import logging
 import os
@@ -12,6 +13,20 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("swarmly.github.client")
+
+#: How near GitHub's ``closed_at`` a comment must be to count as the closing comment (#910).
+CLOSING_COMMENT_WINDOW_SECONDS = 300.0
+
+
+def _parse_iso(stamp: str) -> Optional[datetime.datetime]:
+    """Parse a GitHub ISO-8601 UTC stamp, or ``None`` when it is absent/unreadable."""
+    text = str(stamp or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
 
 
 def _not_a_pull_request_error(err: str) -> bool:
@@ -33,6 +48,15 @@ class IssueComment:
     author: str
     body: str
     created_at: str
+
+
+@dataclass
+class IssueClose:
+    """How an issue was closed (#910): who, why, when, and the closing comment."""
+    actor: str = ""
+    state_reason: str = ""
+    closed_at: str = ""
+    comment: str = ""
 
 
 @dataclass
@@ -763,6 +787,96 @@ class GitHubClient:
         if not login and not closed_at:
             return None
         return login, closed_at
+
+    def issue_close_details(self, repo: str, number: int) -> Optional[IssueClose]:
+        """Who closed the issue, GitHub's ``state_reason``, when, and the closing comment (#910).
+
+        Reads the issue object's ``closed_by``, ``closed_at`` and ``state_reason`` (the closed
+        event's own ``state_reason`` is null in practice), then the last comment at or before
+        the close. ``None`` when GitHub cannot answer or the issue is not closed: an unknown
+        answer is never taken for a deliberate close.
+        """
+        code, out, err = self._run(
+            ["api", f"repos/{repo}/issues/{int(number)}",
+             "--jq", '[((.closed_by.login) // ""), ((.closed_at) // ""), '
+                     '((.state_reason) // ""), ((.state) // "")] | @tsv'],
+            timeout=20.0)
+        if code != 0:
+            logger.warning("issue_close_details(%s, %s) failed (code %d): %s", repo, number,
+                           code, err.strip())
+            return None
+        parts = out.rstrip("\r\n").split("\t")
+        if len(parts) < 4:
+            return None
+        actor, closed_at, reason, state = (part.strip() for part in parts[:4])
+        if state.lower() != "closed" or (not actor and not closed_at):
+            return None
+        comment = ""
+        if closed_at and actor:
+            stamp = closed_at.replace('"', "")
+            code, cout, cerr = self._run(
+                ["api", f"repos/{repo}/issues/{int(number)}/comments", "--paginate",
+                 "--jq", f'.[] | select((.created_at // "") <= "{stamp}") | '
+                         f'{{author: (.user.login // ""), body: (.body // ""), '
+                         f'created_at: (.created_at // "")}}'],
+                timeout=20.0)
+            if code != 0:
+                logger.warning("issue_close_details(%s, %s): closing comment unreadable "
+                               "(code %d): %s", repo, number, code, cerr.strip())
+            else:
+                closed_moment = _parse_iso(closed_at)
+                closer = actor.strip().lstrip("@").lower()
+                for line in reversed(cout.splitlines()):
+                    if not line.strip():
+                        continue
+                    try:
+                        item = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(item, dict):
+                        continue
+                    author = str(item.get("author") or "").strip().lstrip("@").lower()
+                    if author != closer:
+                        continue
+                    created = str(item.get("created_at") or "").strip()
+                    moment = _parse_iso(created)
+                    if closed_moment is not None and moment is not None:
+                        if abs((moment - closed_moment).total_seconds()) \
+                                > CLOSING_COMMENT_WINDOW_SECONDS:
+                            continue
+                    elif not (created and closed_at and created == closed_at):
+                        continue
+                    comment = str(item.get("body") or "")
+                    break
+        return IssueClose(actor=actor, state_reason=reason, closed_at=closed_at,
+                          comment=comment)
+
+    def repo_owner(self, repo: str) -> str:
+        """The login owning *repo* -- the admin's GitHub account on an owner-run repo (#910).
+
+        ``""`` when GitHub cannot answer; the caller then treats the close as unexplained
+        rather than silently suppressing the round-end wake.
+        """
+        code, out, err = self._run(["api", f"repos/{repo}", "--jq", ".owner.login"],
+                                   timeout=15.0)
+        if code != 0:
+            logger.warning("repo_owner(%s) failed (code %d): %s", repo, code, err.strip())
+            return ""
+        lines = [line.strip() for line in out.splitlines() if line.strip()]
+        return lines[0] if lines else ""
+
+    def issue_reopen_actor(self, repo: str, number: int) -> str:
+        """The login that last reopened the issue, or ``""`` when GitHub cannot answer (#910)."""
+        code, out, err = self._run(
+            ["api", f"repos/{repo}/issues/{int(number)}/events", "--paginate",
+             "--jq", '.[] | select(.event == "reopened") | (.actor.login // "")'],
+            timeout=20.0)
+        if code != 0:
+            logger.warning("issue_reopen_actor(%s, %s) failed (code %d): %s", repo, number,
+                           code, err.strip())
+            return ""
+        lines = [line.strip() for line in out.splitlines() if line.strip()]
+        return lines[-1] if lines else ""
 
     def comment(self, repo: str, number: int, body: str) -> bool:
         """Post a comment signed with the agent's identity."""

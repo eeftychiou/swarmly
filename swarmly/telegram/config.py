@@ -261,8 +261,8 @@ KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
                  "review_paths", "admin_public_key", "admin_signing_key_env"),
     "sandbox": ("backend", "image", "home", "mounts", "env", "docker", "network", "memory",
                 "cpus", "pids_limit", "ports", "user"),
-    "github": ("login", "logins", "trusted_logins", "token_env", "poll_minutes", "mark_read",
-               "tracking_label", "backlog_hours"),
+    "github": ("login", "logins", "admin_logins", "trusted_logins", "token_env",
+               "poll_minutes", "mark_read", "tracking_label", "backlog_hours"),
     # issue #117: where the pinned dashboard lives -- it rides the heartbeat, so no interval
     "control": ("chat_id", "topic_id"),
     # dashboard v2 §3.3: the standalone desk's Telegram identity
@@ -1481,6 +1481,10 @@ class GitHubSettings:
     #: Extra GitHub logins the swarm owns, for swarms with more than one account (#859):
     #: identity stays config-only (AGENTS.md §6.5). Lower case, no leading ``@``.
     logins: List[str] = field(default_factory=list)
+    #: The admin's own GitHub login(s) (#910): a tracking issue they close is a deliberate
+    #: close, not an unexplained one. Config-only identity (AGENTS.md §6.5), lower case, no
+    #: leading ``@``; default empty, with the repo owner as a weak fallback.
+    admin_logins: List[str] = field(default_factory=list)
     token_env: str = "GH_TOKEN"
     poll_minutes: int = 5
     mark_read: bool = True
@@ -2022,6 +2026,18 @@ class AgentConfig:
                 name = item.strip().lstrip("@").strip().lower()
                 if name and name not in glogins:
                     glogins.append(name)
+            raw_admins = github_raw.get("admin_logins")
+            if raw_admins is None:
+                raw_admins = []
+            if isinstance(raw_admins, str) or not isinstance(raw_admins, (list, tuple)):
+                raise ConfigError("github.admin_logins must be a list of GitHub logins")
+            gadmin_logins: List[str] = []
+            for item in raw_admins:
+                if not isinstance(item, str):
+                    raise ConfigError("github.admin_logins must be a list of GitHub logins")
+                name = item.strip().lstrip("@").strip().lower()
+                if name and name not in gadmin_logins:
+                    gadmin_logins.append(name)
             gtoken_env = str(github_raw.get("token_env") or "GH_TOKEN").strip()
             gpoll = _parse_int("github.poll_minutes", github_raw.get("poll_minutes"), 5)
             gmark = _parse_bool("github.mark_read", github_raw.get("mark_read", True))
@@ -2032,6 +2048,7 @@ class AgentConfig:
             github = GitHubSettings(
                 login=glogin,
                 logins=glogins,
+                admin_logins=gadmin_logins,
                 token_env=gtoken_env,
                 poll_minutes=gpoll,
                 mark_read=gmark,
