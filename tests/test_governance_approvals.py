@@ -731,6 +731,42 @@ class TestPushChecksProtectedPaths(unittest.TestCase):
             self.assertEqual(env["SWARMLY_APPROVALS_FILE"], str(ap_path))
             self.assertEqual(json.loads(env["SWARMLY_PROTECTED_PATHS"]), ["AGENTS.md"])
 
+            # #540: the local merge path is gated too. The approved push below needs a PR at
+            # this head whose review, QA and security verdicts satisfy the gate.
+            fake_gh = root / "fake-gh"
+            fake_gh.write_text(
+                "#!/bin/sh\n"
+                'case "$1 $2" in\n'
+                '  "pr list") cat "$FAKE_GH_LIST";;\n'
+                '  "pr view") cat "$FAKE_GH_VIEW";;\n'
+                '  "api"*) printf \'{"filename":"AGENTS.md"}\\n\';;\n'
+                '  *) echo "unexpected gh: $*" >&2; exit 2;;\n'
+                "esac\n",
+                encoding="utf-8",
+            )
+            fake_gh.chmod(fake_gh.stat().st_mode | 0o111)
+            list_file = root / "list.json"
+            list_file.write_text(json.dumps([{"number": 1, "headRefOid": pr_head}]),
+                                 encoding="utf-8")
+            view_file = root / "view.json"
+            view_file.write_text(json.dumps({
+                "headRefOid": pr_head, "number": 1,
+                "url": "https://github.com/owner/repo/pull/1",
+                "files": [{"path": "AGENTS.md"}], "changedFiles": 1,
+                "comments": [{"body": (f"Reviewed at {pr_head[:7]}.\nVerdict: merge.\n"
+                                       f"QA: pass at {pr_head[:7]}.\nSecurity: pass\n"
+                                       "— Claudebot")}],
+                "statusCheckRollup": [{"name": "lint", "status": "COMPLETED",
+                                       "conclusion": "SUCCESS"}],
+                "commits": [{"authors": [{"name": "DeepSeek"}]}],
+                "isDraft": False,
+            }), encoding="utf-8")
+            env.update({
+                "SWARMLY_REAL_GH": str(fake_gh),
+                "FAKE_GH_LIST": str(list_file),
+                "FAKE_GH_VIEW": str(view_file),
+            })
+
             # Verify stdlib-only `python -I -S guard.py pre-push` refuses without approval
             stdin_line = f"refs/heads/main {merge_tip} refs/heads/main {base_sha}\n"
             refused = subprocess.run(

@@ -1,0 +1,192 @@
+"""The merge gate on the permitted local merge path (#540, F2).
+
+AGENTS.md §4 says a PR merges as a local ``git merge --no-ff`` plus push, but the gate only
+ran before ``gh pr merge``. The pre-push hook now gates a coordinator merge tip going to main
+against the PR of its second parent, and fails closed when that PR cannot be resolved or
+read. The empty-remote first push stays exempt.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from swarmly.telegram import guard
+from tests.gitenv import TEST_IDENTITY, git_env
+
+GIT_ENV = dict(TEST_IDENTITY, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
+
+
+def git(cwd, *args):
+    done = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True,
+                          env=git_env(**GIT_ENV))
+    if done.returncode != 0:
+        raise AssertionError(f"git {args} failed: {done.stderr}")
+    return done.stdout.strip()
+
+
+class LocalMergeGateTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.work = self.root / "work"
+        self.work.mkdir()
+        git(self.work, "init", "-q", "-b", "main")
+        (self.work / "feature.txt").write_text("base\n", encoding="utf-8")
+        git(self.work, "add", "feature.txt")
+        git(self.work, "commit", "-qm", "base")
+        self.base = git(self.work, "rev-parse", "HEAD")
+        git(self.work, "checkout", "-q", "-b", "feat/x")
+        (self.work / "feature.txt").write_text("changed\n", encoding="utf-8")
+        git(self.work, "commit", "-qam", "change")
+        self.head = git(self.work, "rev-parse", "HEAD")
+        git(self.work, "checkout", "-q", "main")
+        git(self.work, "merge", "-q", "--no-ff", "feat/x", "-m", "Merge feat/x")
+        self.merge_tip = git(self.work, "rev-parse", "HEAD")
+        self.assertNotEqual(self.head, self.merge_tip)
+
+        self.fake_gh = self.root / "fake-gh"
+        self.fake_gh.write_text(
+            "#!/bin/sh\n"
+            'printf \'%s\\n\' "$*" >> "${FAKE_GH_LOG:-/dev/null}"\n'
+            'case "$1 $2" in\n'
+            '  "pr list") cat "$FAKE_GH_LIST"; exit "${FAKE_GH_LIST_CODE:-0}";;\n'
+            '  "pr view") cat "$FAKE_GH_VIEW"; exit "${FAKE_GH_VIEW_CODE:-0}";;\n'
+            '  *) echo "unexpected gh: $*" >&2; exit 2;;\n'
+            "esac\n",
+            encoding="utf-8",
+        )
+        self.fake_gh.chmod(self.fake_gh.stat().st_mode | 0o111)
+        self.list_file = self.root / "list.json"
+        self.view_file = self.root / "view.json"
+        self.log = self.root / "gh.log"
+
+    def view(self, comments=(), *, files=("feature.txt",)):
+        return {
+            "headRefOid": self.head, "number": 42,
+            "url": "https://github.com/eeftychiou/swarmly/pull/42",
+            "files": [{"path": path} for path in files],
+            "comments": [{"body": body} for body in comments],
+            "statusCheckRollup": [{"name": "lint", "status": "COMPLETED",
+                                   "conclusion": "SUCCESS"}],
+            "commits": [{"authors": [{"name": "DeepSeek"}]}],
+            "isDraft": False,
+        }
+
+    def passing_comments(self):
+        return (f"Reviewed at {self.head[:7]}.\nVerdict: merge.\n"
+                f"QA: pass at {self.head[:7]}.\n— Claudebot")
+
+    def pre_push(self, prs, view, *, remote=None, real_gh=None, list_code=0,
+                 role="coordinator", branch="main", drift="", extra_env=None):
+        self.list_file.write_text(json.dumps(prs), encoding="utf-8")
+        self.view_file.write_text(
+            view if isinstance(view, str) else json.dumps(view), encoding="utf-8")
+        env = guard.prepare(
+            self.root / "guard", role, git_env(**GIT_ENV),
+            alias="Claudebot", approvals=str(self.root / "approvals.json"),
+            drift=drift, protected_paths=[], security_paths=[],
+        )
+        env.update({
+            "SWARMLY_REAL_GH": str(self.fake_gh if real_gh is None else real_gh),
+            "FAKE_GH_LIST": str(self.list_file),
+            "FAKE_GH_VIEW": str(self.view_file),
+            "FAKE_GH_LOG": str(self.log),
+            "FAKE_GH_LIST_CODE": str(list_code),
+        })
+        if extra_env:
+            env.update(extra_env)
+        remote_sha = self.base if remote is None else remote
+        line = (f"refs/heads/{branch} {self.merge_tip} "
+                f"refs/heads/{branch} {remote_sha}\n")
+        return subprocess.run(
+            [sys.executable, "-I", "-S", str(Path(guard.__file__).resolve()),
+             "pre-push", "origin", "https://github.com/eeftychiou/swarmly.git"],
+            cwd=str(self.work), input=line, text=True, capture_output=True, env=env,
+        )
+
+    def test_a_local_merge_with_a_passing_gate_is_allowed(self):
+        done = self.pre_push([{"number": 42, "headRefOid": self.head}],
+                             self.view([self.passing_comments()]))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(self.log.exists(), "the merge gate did not ask gh about the PR")
+        logged = self.log.read_text(encoding="utf-8")
+        self.assertIn(f"pr list --search {self.head}", logged)
+        self.assertNotIn(self.merge_tip, logged)
+
+    def test_a_local_merge_without_the_gate_verdicts_is_refused(self):
+        done = self.pre_push([{"number": 42, "headRefOid": self.head}], self.view())
+        self.assertEqual(done.returncode, guard.REFUSED, done.stderr)
+        self.assertIn("merge gate is not met", done.stderr)
+        self.assertIn("a reviewer's merge verdict", done.stderr)
+        self.assertIn("a QA pass", done.stderr)
+        self.assertIn(f"pr list --search {self.head}",
+                      self.log.read_text(encoding="utf-8"))
+
+    def test_an_unresolvable_pr_of_the_merged_head_fails_closed(self):
+        done = self.pre_push([], self.view([self.passing_comments()]))
+        self.assertEqual(done.returncode, guard.REFUSED, done.stderr)
+        self.assertIn("cannot resolve the pull request", done.stderr)
+
+    def test_an_unreadable_pr_view_fails_closed(self):
+        done = self.pre_push([{"number": 42, "headRefOid": self.head}], "{not json")
+        self.assertEqual(done.returncode, guard.REFUSED, done.stderr)
+        self.assertIn("cannot read pull request", done.stderr)
+
+    def test_a_failing_gh_lookup_fails_closed(self):
+        done = self.pre_push([{"number": 42, "headRefOid": self.head}],
+                             self.view([self.passing_comments()]), list_code=1)
+        self.assertEqual(done.returncode, guard.REFUSED, done.stderr)
+        self.assertIn("cannot resolve the pull request", done.stderr)
+
+    def test_a_row_for_another_head_is_not_resolved(self):
+        done = self.pre_push([{"number": 42, "headRefOid": self.merge_tip}],
+                             self.view([self.passing_comments()]))
+        self.assertEqual(done.returncode, guard.REFUSED, done.stderr)
+        self.assertIn("cannot resolve the pull request", done.stderr)
+
+    def test_two_open_prs_at_the_same_head_are_ambiguous_and_refused(self):
+        rows = [{"number": 41, "headRefOid": self.head},
+                {"number": 42, "headRefOid": self.head}]
+        done = self.pre_push(rows, self.view([self.passing_comments()]))
+        self.assertEqual(done.returncode, guard.REFUSED, done.stderr)
+        self.assertIn("cannot resolve the pull request", done.stderr)
+
+    def test_a_missing_gh_fails_closed(self):
+        done = self.pre_push([{"number": 42, "headRefOid": self.head}],
+                             self.view([self.passing_comments()]), real_gh="")
+        self.assertEqual(done.returncode, guard.REFUSED, done.stderr)
+        self.assertIn("gh is not available", done.stderr)
+
+    def test_a_merge_tip_on_a_feature_branch_is_not_gated(self):
+        done = self.pre_push([], self.view(), role="developer", branch="feat/other",
+                             real_gh=str(self.root / "no-gh"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse(self.log.exists())
+
+    def test_gate_off_on_a_local_merge_is_allowed_and_recorded_as_bypass(self):
+        ledger = self.root / "drift.json"
+        done = self.pre_push([], self.view(), real_gh=str(self.root / "no-gh"),
+                             drift=str(ledger),
+                             extra_env={"SWARMLY_MERGE_GATE": "off"})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        inbox = ledger.with_suffix(".inbox.jsonl")
+        self.assertTrue(inbox.is_file(), "the gate-off bypass was not recorded")
+        self.assertIn("merge_gate_bypassed", inbox.read_text(encoding="utf-8"))
+        self.assertFalse(self.log.exists())
+
+    def test_creating_main_on_an_empty_remote_stays_exempt(self):
+        done = self.pre_push([], self.view([self.passing_comments()]),
+                             remote="0" * 40, real_gh=str(self.root / "no-gh"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse(self.log.exists())
+
+
+if __name__ == "__main__":      # pragma: no cover
+    unittest.main()
