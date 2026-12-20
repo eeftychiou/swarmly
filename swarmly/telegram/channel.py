@@ -2100,7 +2100,7 @@ class AgentChannel:
         if command is None or not self._is_known_command(command[0]):
             refusal = self._unbound_turn_refusal(event)
             if refusal:
-                event.unbound = True
+                event.unbound = self._unbound_notice_is_mine(event)
                 return False, refusal
 
         # A peer transport delivers an alias-addressed message by appending its peer's handle;
@@ -2371,7 +2371,15 @@ class AgentChannel:
         """Whether this forum topic belongs to no project at all (General is not one)."""
         if thread_id is None:
             return False
-        return self.router.project_for(chat_id, thread_id, include_disabled=True) is None
+        if self.router.project_for(chat_id, thread_id, include_disabled=True) is not None:
+            return False
+        # A `/project bind` by another bot lands in the store at once, but this bot's router
+        # was only rebuilt on its next heartbeat: a person's first message after the bind
+        # read as "unbound" on every peer (live, 20 Dec, topic 168298). Re-read before
+        # refusing.
+        if self._rebuild_router():
+            return self.router.project_for(chat_id, thread_id, include_disabled=True) is None
+        return True
 
     def _own_role_names(self) -> Set[str]:
         """The role names this bot itself holds in config (agent.role), lower case."""
@@ -2436,6 +2444,22 @@ class AgentChannel:
                     and _UNBOUND_CHAT_WORK.search(body) and issue_refs(body))):
             return "unbound topic: development work needs a project"
         return ""
+
+    def _unbound_notice_is_mine(self, event: ChannelEvent) -> bool:
+        """Whether this bot posts the unbound-topic line for a refused message.
+
+        The bots the message addresses (named, replied to, handed or assigned the work)
+        each answer for themselves. A person's message that addresses no bot is answered
+        once, by the coordinator: before, every bot in the topic posted the line (live,
+        20 Dec: Antigravity and DeepSeek answered a brief meant for the coordinator).
+        """
+        text = event.text or ""
+        if (event.handoff or event.replies_to_bot or self.mentions_me(text)
+                or self._assigns_me(text)):
+            return True
+        if event.author_is_bot or event.replies_to_peer or self._peer_handles_named(text):
+            return False
+        return self._answers_for_swarm()
 
     async def _unbound_notice(self, event: ChannelEvent) -> None:
         """Tell the sender that work in this unbound topic needs a project first (#884)."""

@@ -317,6 +317,13 @@ class StateLink:
                                  author=self.channel._alias_for(event),
                                  text=event.text or "", read_file=read)
         self.refresh_quarantine()
+        if took and not self.read_only:
+            # A peer's `/project bind` must route here from the next message, not the next
+            # heartbeat (live, 20 Dec: peers called a just-bound topic unbound).
+            try:
+                self.sync_projects(self.store)
+            except Exception as exc:                   # noqa: BLE001 - the beat retries
+                logger.warning("state: project sync on a STATE message failed: %s", exc)
         return took
 
     def refresh_quarantine(self) -> None:
