@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -57,7 +59,13 @@ class LocalMergeGateTests(unittest.TestCase):
             'printf \'%s\\n\' "$*" >> "${FAKE_GH_LOG:-/dev/null}"\n'
             'case "$1 $2" in\n'
             '  "pr list") cat "$FAKE_GH_LIST"; exit "${FAKE_GH_LIST_CODE:-0}";;\n'
-            '  "pr view") cat "$FAKE_GH_VIEW"; exit "${FAKE_GH_VIEW_CODE:-0}";;\n'
+            '  "pr view")\n'
+            '    if [ -n "$FAKE_GH_VIEW_DIR" ]; then\n'
+            '      cat "$FAKE_GH_VIEW_DIR/view-$3.json"\n'
+            '    else\n'
+            '      cat "$FAKE_GH_VIEW"\n'
+            '    fi\n'
+            '    exit "${FAKE_GH_VIEW_CODE:-0}";;\n'
             '  *) echo "unexpected gh: $*" >&2; exit 2;;\n'
             "esac\n",
             encoding="utf-8",
@@ -67,10 +75,11 @@ class LocalMergeGateTests(unittest.TestCase):
         self.view_file = self.root / "view.json"
         self.log = self.root / "gh.log"
 
-    def view(self, comments=(), *, files=("feature.txt",)):
+    def view(self, comments=(), *, files=("feature.txt",), head=None, number=42):
+        head = self.head if head is None else head
         return {
-            "headRefOid": self.head, "number": 42,
-            "url": "https://github.com/eeftychiou/swarmly/pull/42",
+            "headRefOid": head, "number": number,
+            "url": f"https://github.com/eeftychiou/swarmly/pull/{number}",
             "files": [{"path": path} for path in files],
             "comments": [{"body": body} for body in comments],
             "statusCheckRollup": [{"name": "lint", "status": "COMPLETED",
@@ -79,15 +88,26 @@ class LocalMergeGateTests(unittest.TestCase):
             "isDraft": False,
         }
 
-    def passing_comments(self):
-        return (f"Reviewed at {self.head[:7]}.\nVerdict: merge.\n"
-                f"QA: pass at {self.head[:7]}.\n— Claudebot")
+    def passing_comments(self, head=None):
+        head = self.head if head is None else head
+        return (f"Reviewed at {head[:7]}.\nVerdict: merge.\n"
+                f"QA: pass at {head[:7]}.\n— Claudebot")
 
-    def pre_push(self, prs, view, *, remote=None, real_gh=None, list_code=0,
-                 role="coordinator", branch="main", drift="", extra_env=None):
+    def pre_push(self, prs, view=None, *, views=None, local_tip=None, remote=None,
+                 real_gh=None, list_code=0, role="coordinator", branch="main",
+                 drift="", extra_env=None):
         self.list_file.write_text(json.dumps(prs), encoding="utf-8")
-        self.view_file.write_text(
-            view if isinstance(view, str) else json.dumps(view), encoding="utf-8")
+        view_dir = ""
+        if views is not None:
+            folder = self.root / "views"
+            folder.mkdir(exist_ok=True)
+            for number, data in views.items():
+                (folder / f"view-{number}.json").write_text(
+                    data if isinstance(data, str) else json.dumps(data), encoding="utf-8")
+            view_dir = str(folder)
+        else:
+            self.view_file.write_text(
+                view if isinstance(view, str) else json.dumps(view), encoding="utf-8")
         env = guard.prepare(
             self.root / "guard", role, git_env(**GIT_ENV),
             alias="Claudebot", approvals=str(self.root / "approvals.json"),
@@ -97,13 +117,15 @@ class LocalMergeGateTests(unittest.TestCase):
             "SWARMLY_REAL_GH": str(self.fake_gh if real_gh is None else real_gh),
             "FAKE_GH_LIST": str(self.list_file),
             "FAKE_GH_VIEW": str(self.view_file),
+            "FAKE_GH_VIEW_DIR": view_dir,
             "FAKE_GH_LOG": str(self.log),
             "FAKE_GH_LIST_CODE": str(list_code),
         })
         if extra_env:
             env.update(extra_env)
         remote_sha = self.base if remote is None else remote
-        line = (f"refs/heads/{branch} {self.merge_tip} "
+        tip = self.merge_tip if local_tip is None else local_tip
+        line = (f"refs/heads/{branch} {tip} "
                 f"refs/heads/{branch} {remote_sha}\n")
         return subprocess.run(
             [sys.executable, "-I", "-S", str(Path(guard.__file__).resolve()),
@@ -180,6 +202,86 @@ class LocalMergeGateTests(unittest.TestCase):
         self.assertTrue(inbox.is_file(), "the gate-off bypass was not recorded")
         self.assertIn("merge_gate_bypassed", inbox.read_text(encoding="utf-8"))
         self.assertFalse(self.log.exists())
+
+    def test_stacked_merges_gate_every_merge_in_the_push(self):
+        git(self.work, "checkout", "-q", "-b", "feat/y")
+        (self.work / "feature2.txt").write_text("y\n", encoding="utf-8")
+        git(self.work, "add", "feature2.txt")
+        git(self.work, "commit", "-qm", "y")
+        head_y = git(self.work, "rev-parse", "HEAD")
+        git(self.work, "checkout", "-q", "main")
+        git(self.work, "merge", "-q", "--no-ff", "feat/y", "-m", "Merge feat/y")
+        tip = git(self.work, "rev-parse", "HEAD")
+        rows = [{"number": 41, "headRefOid": self.head},
+                {"number": 42, "headRefOid": head_y}]
+        views = {
+            41: self.view([], head=self.head, number=41, files=("feature.txt",)),
+            42: self.view([self.passing_comments(head_y)], head=head_y, number=42,
+                          files=("feature2.txt",)),
+        }
+        done = self.pre_push(rows, views=views, local_tip=tip)
+        self.assertEqual(done.returncode, guard.REFUSED, done.stderr)
+        self.assertIn("a reviewer's merge verdict", done.stderr)
+
+    def test_a_direct_commit_under_a_merge_is_refused(self):
+        git(self.work, "checkout", "-q", "-B", "main", self.base)
+        (self.work / "direct.txt").write_text("direct\n", encoding="utf-8")
+        git(self.work, "add", "direct.txt")
+        git(self.work, "commit", "-qm", "direct")
+        git(self.work, "checkout", "-q", "-b", "feat/y", self.base)
+        (self.work / "feature.txt").write_text("y\n", encoding="utf-8")
+        git(self.work, "commit", "-qam", "y")
+        head_y = git(self.work, "rev-parse", "HEAD")
+        git(self.work, "checkout", "-q", "main")
+        git(self.work, "merge", "-q", "--no-ff", "feat/y", "-m", "Merge feat/y")
+        tip = git(self.work, "rev-parse", "HEAD")
+        done = self.pre_push(
+            [{"number": 42, "headRefOid": head_y}],
+            self.view([self.passing_comments(head_y)], head=head_y),
+            local_tip=tip,
+        )
+        self.assertEqual(done.returncode, guard.REFUSED, done.stderr)
+        self.assertIn("not a merge", done.stderr)
+
+    def test_a_failed_rev_list_refuses_the_push(self):
+        real_git = shutil.which("git", path=git_env().get("PATH")) or "git"
+        wrapper = self.root / "git-no-first-parent"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            'for arg in "$@"; do\n'
+            '  [ "$arg" = "--first-parent" ] && exit 128\n'
+            "done\n"
+            f'exec {shlex.quote(real_git)} "$@"\n',
+            encoding="utf-8",
+        )
+        wrapper.chmod(wrapper.stat().st_mode | 0o111)
+        done = self.pre_push(
+            [{"number": 42, "headRefOid": self.head}],
+            self.view([self.passing_comments()]),
+            extra_env={"SWARMLY_REAL_GIT": str(wrapper)},
+        )
+        self.assertEqual(done.returncode, guard.REFUSED, done.stderr)
+        self.assertIn("cannot read the commits", done.stderr)
+
+    def test_an_octopus_merge_is_refused(self):
+        git(self.work, "checkout", "-q", "-B", "main", self.base)
+        git(self.work, "checkout", "-q", "-b", "feat/a")
+        (self.work / "a.txt").write_text("a\n", encoding="utf-8")
+        git(self.work, "add", "a.txt")
+        git(self.work, "commit", "-qm", "a")
+        git(self.work, "checkout", "-q", "-b", "feat/b", self.base)
+        (self.work / "b.txt").write_text("b\n", encoding="utf-8")
+        git(self.work, "add", "b.txt")
+        git(self.work, "commit", "-qm", "b")
+        git(self.work, "checkout", "-q", "main")
+        git(self.work, "merge", "-q", "--no-ff", "feat/a", "feat/b", "-m", "Octopus")
+        tip = git(self.work, "rev-parse", "HEAD")
+        self.assertEqual(len(git(self.work, "rev-list", "--parents", "-n", "1", tip).split()),
+                         4)
+        done = self.pre_push([], self.view(), local_tip=tip,
+                             real_gh=str(self.root / "no-gh"))
+        self.assertEqual(done.returncode, guard.REFUSED, done.stderr)
+        self.assertIn("more than two parents", done.stderr)
 
     def test_creating_main_on_an_empty_remote_stays_exempt(self):
         done = self.pre_push([], self.view([self.passing_comments()]),
