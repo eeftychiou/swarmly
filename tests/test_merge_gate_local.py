@@ -52,9 +52,13 @@ sys.exit(2)
 """
 
 
-def git(cwd, *args):
-    done = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True,
+def git_try(cwd, *args):
+    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True,
                           env=git_env(**GIT_ENV))
+
+
+def git(cwd, *args):
+    done = git_try(cwd, *args)
     if done.returncode != 0:
         raise AssertionError(f"git {args} failed: {done.stderr}")
     return done.stdout.strip()
@@ -234,7 +238,7 @@ class LocalMergeGateTests(unittest.TestCase):
         self.assertEqual(done.returncode, guard.REFUSED, done.stderr)
         self.assertIn("a reviewer's merge verdict", done.stderr)
 
-    def test_a_direct_commit_under_a_merge_is_refused(self):
+    def _direct_commit_under_merge(self):
         git(self.work, "checkout", "-q", "-B", "main", self.base)
         (self.work / "direct.txt").write_text("direct\n", encoding="utf-8")
         git(self.work, "add", "direct.txt")
@@ -245,11 +249,25 @@ class LocalMergeGateTests(unittest.TestCase):
         head_y = git(self.work, "rev-parse", "HEAD")
         git(self.work, "checkout", "-q", "main")
         git(self.work, "merge", "-q", "--no-ff", "feat/y", "-m", "Merge feat/y")
-        tip = git(self.work, "rev-parse", "HEAD")
+        return head_y, git(self.work, "rev-parse", "HEAD")
+
+    def test_a_direct_commit_under_a_merge_is_refused(self):
+        head_y, tip = self._direct_commit_under_merge()
         done = self.pre_push(
             [{"number": 42, "headRefOid": head_y}],
             self.view([self.passing_comments(head_y)], head=head_y),
             local_tip=tip,
+        )
+        self.assertEqual(done.returncode, guard.REFUSED, done.stderr)
+        self.assertIn("not a merge", done.stderr)
+
+    def test_gate_off_still_refuses_a_direct_commit_under_a_merge(self):
+        head_y, tip = self._direct_commit_under_merge()
+        done = self.pre_push(
+            [{"number": 42, "headRefOid": head_y}],
+            self.view([self.passing_comments(head_y)], head=head_y),
+            local_tip=tip, real_gh=str(self.root / "no-gh"),
+            extra_env={"SWARMLY_MERGE_GATE": "off"},
         )
         self.assertEqual(done.returncode, guard.REFUSED, done.stderr)
         self.assertIn("not a merge", done.stderr)
@@ -291,6 +309,68 @@ sys.exit(subprocess.call([{real_git!r}, *args]))
                              real_gh=str(self.root / "no-gh"))
         self.assertEqual(done.returncode, guard.REFUSED, done.stderr)
         self.assertIn("more than two parents", done.stderr)
+
+    def test_an_evil_merge_with_extra_edits_is_refused(self):
+        git(self.work, "checkout", "-q", "-B", "main", self.base)
+        git(self.work, "checkout", "-q", "-b", "feat/evil", self.base)
+        (self.work / "feature.txt").write_text("pr change\n", encoding="utf-8")
+        git(self.work, "commit", "-qam", "pr change")
+        head_e = git(self.work, "rev-parse", "HEAD")
+        git(self.work, "checkout", "-q", "main")
+        git(self.work, "merge", "-q", "--no-ff", "feat/evil", "-m", "Merge feat/evil")
+        (self.work / "sneaky.txt").write_text("not in the PR\n", encoding="utf-8")
+        git(self.work, "add", "sneaky.txt")
+        git(self.work, "commit", "--amend", "--no-edit", "-q")
+        tip = git(self.work, "rev-parse", "HEAD")
+        done = self.pre_push(
+            [{"number": 42, "headRefOid": head_e}],
+            self.view([self.passing_comments(head_e)], head=head_e),
+            local_tip=tip,
+        )
+        self.assertEqual(done.returncode, guard.REFUSED, done.stderr)
+        self.assertIn("differs from a clean merge-tree", done.stderr)
+
+    def test_a_conflict_resolved_merge_is_refused(self):
+        git(self.work, "checkout", "-q", "-B", "main", self.base)
+        (self.work / "feature.txt").write_text("main line\n", encoding="utf-8")
+        git(self.work, "commit", "-qam", "main change")
+        main_sha = git(self.work, "rev-parse", "HEAD")
+        git(self.work, "checkout", "-q", "-b", "feat/conflict", self.base)
+        (self.work / "feature.txt").write_text("pr line\n", encoding="utf-8")
+        git(self.work, "commit", "-qam", "pr change")
+        head_c = git(self.work, "rev-parse", "HEAD")
+        git(self.work, "checkout", "-q", "main")
+        conflict = git_try(self.work, "merge", "--no-ff", "--no-commit", "feat/conflict")
+        self.assertNotEqual(conflict.returncode, 0)
+        (self.work / "feature.txt").write_text("resolved\n", encoding="utf-8")
+        git(self.work, "add", "feature.txt")
+        git(self.work, "commit", "-qm", "Merge feat/conflict")
+        tip = git(self.work, "rev-parse", "HEAD")
+        done = self.pre_push(
+            [{"number": 42, "headRefOid": head_c}],
+            self.view([self.passing_comments(head_c)], head=head_c),
+            local_tip=tip, remote=main_sha,
+        )
+        self.assertEqual(done.returncode, guard.REFUSED, done.stderr)
+        self.assertIn("cannot verify a clean merge-tree", done.stderr)
+
+    def test_a_failed_merge_tree_fails_closed(self):
+        real_git = shutil.which("git", path=git_env().get("PATH")) or "git"
+        wrapper = shim(self.root, "git-no-merge-tree", f"""import subprocess
+import sys
+
+args = sys.argv[1:]
+if "merge-tree" in args:
+    sys.exit(128)
+sys.exit(subprocess.call([{real_git!r}, *args]))
+""")
+        done = self.pre_push(
+            [{"number": 42, "headRefOid": self.head}],
+            self.view([self.passing_comments()]),
+            extra_env={"SWARMLY_REAL_GIT": str(wrapper)},
+        )
+        self.assertEqual(done.returncode, guard.REFUSED, done.stderr)
+        self.assertIn("cannot verify a clean merge-tree", done.stderr)
 
     def test_creating_main_on_an_empty_remote_stays_exempt(self):
         done = self.pre_push([], self.view([self.passing_comments()]),

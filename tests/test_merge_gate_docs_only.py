@@ -219,7 +219,11 @@ class CheckReadsTheFullRestFileList(unittest.TestCase):
         all_docs = [{"filename": f"docs/{i}.md"} for i in range(101)]
         for label, kwargs in (
             ("nonzero exit", {"rest_files": all_docs, "rest_code": 1}),
-            ("malformed json", {"rest_files": all_docs, "rest_out": "{not json\n"}),
+            ("only malformed json", {"rest_files": all_docs, "rest_out": "{not json\n"}),
+            ("malformed line after a complete list", {
+                "rest_files": all_docs,
+                "rest_out": rest_pages(all_docs) + "\n{not json\n",
+            }),
             ("short page", {"rest_files": all_docs[:-1]}),
         ):
             with self.subTest(label=label):
