@@ -664,6 +664,10 @@ def evaluate(
     """
     head = str(view.get("headRefOid") or "")
     missing: List[str] = []
+    # #542: a draft PR is not ready to merge. An absent field is not a draft, so views and
+    # fixtures written before isDraft was queried keep their old result.
+    if view.get("isDraft"):
+        missing.append("a non-draft PR (it is still a draft)")
     ci = _ci(view.get("statusCheckRollup"))
     if ci != "green":
         missing.append(f"green CI (it is {ci})")
@@ -847,7 +851,7 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
                 [real_gh, "pr", "view", *([number] if number else []), *target["repo_args"],
                  "--json",
                  "headRefOid,baseRefOid,statusCheckRollup,comments,commits,files,url,number,"
-                 "title,author,headRefName"],
+                 "title,author,headRefName,isDraft"],
                 capture_output=True, text=True, timeout=60, env=env, cwd=cwd)
             view = json.loads(done.stdout) if done.returncode == 0 else None
         except (OSError, subprocess.SubprocessError, ValueError):
