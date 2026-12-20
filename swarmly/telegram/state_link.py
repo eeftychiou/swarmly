@@ -20,6 +20,7 @@ import asyncio
 import contextlib
 import io
 import logging
+import re
 import time
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 
@@ -48,6 +49,8 @@ def _api_kind(kind: str):
 
 #: The store lease's time to live, as today's lease.
 LEASE_TTL_SECONDS = 600.0
+#: A GitHub issue/PR URL in a registry link (#910).
+_GITHUB_URL = re.compile(r"https://github\.com/([^/\s]+/[^/\s]+)/(?:issues|pull)/(\d+)", re.I)
 #: A new snapshot at most this often, unless many writes piled up since the last one: each
 #: is a message and a pin in Swarm pulse.
 SNAPSHOT_EVERY_SECONDS = 900.0
@@ -679,8 +682,10 @@ class StateLink:
                     saved = await ops.save(thread_id, topic)
                     if saved:
                         done_items = self._done_items(topic, start)
+                        done_links = self._done_links(topic, start)
                 if saved:
                     logger.info("registry: topic %s: %s", thread_id, "; ".join(done))
+                    await self._carry_done_to_tracking(thread_id, done_links, by)
             except Exception:                          # noqa: BLE001 - shadow: never fatal
                 logger.warning("registry: the reply's lines were not recorded", exc_info=True)
                 return
@@ -1034,6 +1039,197 @@ class StateLink:
                             thread_id, repo, number)
             return bool(result.applied)
 
+    async def record_close_decision(self, thread_id: Optional[int], repo: str,
+                                    number: int, *, items: Any = (),
+                                    by: str = "transport", closed_at: str = "",
+                                    note: str = "") -> bool:
+        """Record a tracking close decision in a linked topic's registry (#910 item 3).
+
+        The linked topic's link(s) for ``repo#number`` are marked done (a work link's phase
+        and status, or a ``phase -> done`` history change for a tracking/reference link),
+        and each still-open or moved-away item in *items* becomes its own work link there
+        (unless another topic already tracks it as work). Returns whether a write applied.
+        """
+        store = self.store
+        if store is None or not getattr(store, "ready", False) or thread_id is None \
+                or not store.holds_lease():
+            return False
+        repo_n = str(repo or "").strip().lower()
+        if not repo_n or number is None:
+            return False
+        from swarmly.state.records import RecordError, Topic, now_iso
+        async with self.topic_lock:
+            await store.refresh()
+            current = store.read(K.topic(int(thread_id)))
+            if not current or current.get("status") == "closed":
+                return False
+            try:
+                topic = Topic.from_dict(current)
+            except RecordError as exc:
+                logger.warning("registry: cannot record %s#%s close in topic %s: %s",
+                               repo_n, number, thread_id, exc)
+                return False
+            stamp = str(closed_at or "").strip() or now_iso(self.clock)
+            changed = self._apply_close_decision(topic, repo_n, int(number), items,
+                                                by=by, stamp=stamp)
+            if not changed:
+                return False
+            try:
+                payload = Topic.from_dict(topic.to_dict()).to_dict()
+            except RecordError as exc:
+                logger.warning("registry: invalid record for %s close: %s", repo_n, exc)
+                return False
+            try:
+                result = await store.write(K.topic(int(thread_id)), payload)
+            except Exception:                          # noqa: BLE001 - caller logs, poll lives
+                logger.warning("registry: could not save %s#%s close in topic %s",
+                               repo_n, number, thread_id, exc_info=True)
+                return False
+            applied = bool(getattr(result, "applied", result))
+            if applied:
+                logger.info("registry: topic %s records %s#%s closed (%s)",
+                            thread_id, repo_n, number, note or by)
+            return applied
+
+    def _apply_close_decision(self, topic: Any, repo: str, number: int, items: Any, *,
+                              by: str, stamp: str) -> bool:
+        from swarmly.state.records import Change
+        changed = False
+        for link in topic.links:
+            found = _GITHUB_URL.match(str(link.ref or ""))
+            if not found or found.group(1).lower() != repo \
+                    or int(found.group(2)) != int(number):
+                continue
+            this_link = False
+            if link.role == "work":
+                if link.phase != "done":
+                    topic.history.append(Change(at=stamp, field="phase", old=link.phase,
+                                                to="done", by=by, link=link.id))
+                    link.phase, link.phase_at = "done", stamp
+                    this_link = True
+                if link.status != "closed":
+                    topic.history.append(Change(at=stamp, field="status", old=link.status,
+                                                to="closed", by=by, link=link.id))
+                    link.status = "closed"
+                    this_link = True
+                if this_link:
+                    link.updated_by, link.updated_at = by, stamp
+            else:
+                already = any(change.field == "phase" and change.to == "done"
+                              and change.link == link.id for change in topic.history)
+                if not already:
+                    topic.history.append(Change(at=stamp, field="phase", old=None,
+                                                to="done", by=by, link=link.id))
+                    this_link = True
+            changed = this_link or changed
+        return self._rehome_items(topic, repo, items, by=by, stamp=stamp) or changed
+
+    def _rehome_items(self, topic: Any, repo: str, items: Any, *,
+                      by: str, stamp: str) -> bool:
+        """Add each numbered item as its own work link in *topic* (#910 item 3)."""
+        from swarmly.state.records import Link
+        added = False
+        for raw in items or ():
+            text = str(raw or "").strip().lstrip("#")
+            if not text or not text.split()[0].isdigit():
+                continue
+            item = int(text.split()[0])
+            ref = f"https://github.com/{repo.lower()}/issues/{item}"
+            if any(str(link.ref or "").lower() == ref.lower() for link in topic.links):
+                continue
+            if self._work_topic_elsewhere(topic.topic_id, ref):
+                continue
+            topic.links.append(Link(
+                id=topic.next_link_id(), provider="github", kind="issue", ref=ref,
+                role="work", title=f"#{item}", added_by=by, added_at=stamp,
+                updated_by=by, updated_at=stamp, status="open", phase="development",
+                phase_at=stamp))
+            added = True
+        return added
+
+    def _work_topic_elsewhere(self, topic_id: int, ref: str) -> bool:
+        """Whether another open topic already tracks *ref* as a work link."""
+        want = str(ref or "").lower()
+        for other_id, data in self._topic_records():
+            if int(other_id) == int(topic_id) or data.get("status") == "closed" \
+                    or int(other_id) in self._gone:
+                continue
+            for link in data.get("links") or []:
+                if link.get("role") == "work" \
+                        and str(link.get("ref") or "").lower() == want:
+                    return True
+        return False
+
+    @staticmethod
+    def _done_links(topic: Any, start: int) -> List[Tuple[Any, str]]:
+        """The GitHub links whose phase this change moved to ``done`` (#910 item 3)."""
+        out: List[Tuple[Any, str]] = []
+        for change in topic.history[start:]:
+            if str(getattr(change, "field", "") or "") != "phase" \
+                    or str(getattr(change, "to", "") or "") != "done":
+                continue
+            if str(getattr(change, "by", "") or "").strip().lower() in ("", "github"):
+                continue
+            link = topic.link(str(getattr(change, "link", "") or ""))
+            if link is not None and link.provider == "github":
+                out.append((link, str(getattr(change, "at", "") or "")))
+        return out
+
+    async def _carry_done_to_tracking(self, source_topic_id: Any,
+                                      done_links: List[Tuple[Any, str]],
+                                      by: str) -> None:
+        """Carry a done decision into other topics that link the issue as tracking (#910).
+
+        The caller holds ``topic_lock`` and has already saved its own topic. Other topics'
+        work links are left alone (they keep their own GitHub reconcile); only a tracking
+        link gets the decision recorded, with the source topic not reopened or changed.
+        """
+        store = self.store
+        if not done_links or store is None or not getattr(store, "ready", False) \
+                or not store.holds_lease():
+            return
+        from swarmly.state.records import Change, RecordError, Topic
+        for link, at in done_links:
+            found = _GITHUB_URL.match(str(link.ref or ""))
+            if not found:
+                continue
+            repo_n, number = found.group(1).lower(), int(found.group(2))
+            stamp = at or ""
+            for topic_id, data in self._topic_records():
+                if int(topic_id) == int(source_topic_id) or data.get("status") == "closed" \
+                        or int(topic_id) in self._gone:
+                    continue
+                try:
+                    topic = Topic.from_dict(data)
+                except RecordError:
+                    continue
+                changed = False
+                for target in topic.links:
+                    if target.role != "tracking":
+                        continue
+                    tf = _GITHUB_URL.match(str(target.ref or ""))
+                    if not tf or tf.group(1).lower() != repo_n \
+                            or int(tf.group(2)) != number:
+                        continue
+                    if any(c.field == "phase" and c.to == "done" and c.link == target.id
+                           for c in topic.history):
+                        continue
+                    topic.history.append(Change(at=stamp, field="phase", old=None,
+                                                to="done", by=by, link=target.id))
+                    changed = True
+                if not changed:
+                    continue
+                try:
+                    result = await store.write(K.topic(int(topic_id)),
+                                               Topic.from_dict(topic.to_dict()).to_dict())
+                except Exception:                      # noqa: BLE001 - shadow: never fatal
+                    logger.warning("registry: could not carry %s#%s done to topic %s",
+                                   repo_n, number, topic_id, exc_info=True)
+                    continue
+                if getattr(result, "applied", False):
+                    logger.info("registry: topic %s records %s#%s done (%s)",
+                                topic_id, repo_n, number, by)
+
     @staticmethod
     def _github_item_key(ref: str) -> Optional[Tuple[str, int]]:
         import re
@@ -1372,6 +1568,8 @@ class StateLink:
             return f"Not changed: {exc}"
         if saved:
             self._settle_owed_items(self._done_items(topic, start))
+            await self._carry_done_to_tracking(event.thread_id,
+                                               self._done_links(topic, start), by)
             return f"Recorded: {said}"
         return "The store did not take the change; try again in a moment."
 

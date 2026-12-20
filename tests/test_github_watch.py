@@ -13,7 +13,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from swarmly.github.client import (GitHubClient, GitHubError, Issue, IssueClose,
                                   IssueComment, Notification, PR)
 from swarmly.github.watch import (MAX_TURN_ATTEMPTS, GitHubWatcher, NotificationState,
-                                  github_poll_once, item_blocker, tracking_item_refs)
+                                  github_poll_once, item_blocker, listed_item_refs,
+                                  tracking_item_refs)
 from swarmly.telegram.adapters.base import AdapterReply, IncomingMessage
 from swarmly.telegram.channel import AgentChannel
 from swarmly.telegram.config import AgentConfig
@@ -1104,6 +1105,155 @@ class TestTrackingCloseRoutesByRegistry(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outcome.turns_queued, 1)
         self.assertEqual(outcome.delivered_topics, [(self.HOME, None)])
 
+    async def test_a_registry_done_decision_after_the_close_stops_the_reopen_wake(self):
+        body = "- [ ] #68\n"
+        history = [{"at": "2026-12-18T11:05:00Z", "field": "phase", "to": "done",
+                    "by": "Claudebot", "link": "L1"}]
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({55: self.topic(history=history)})
+            client = self.client("OPEN", "CLOSED")
+            client.issues_with_label.side_effect = [
+                [_tracking(state="OPEN", body=body)],
+                [_tracking(state="CLOSED", body=body)],
+            ]
+            client.issue_close_details.return_value = SimpleNamespace(
+                actor="alice", state_reason="completed",
+                closed_at="2026-12-18T11:00:00Z", comment="")
+            client.ref_kind_state.side_effect = lambda repo, number: ("open", False)
+            await self.watcher(tmp, client, ch).poll_once()
+            outcome = await self.watcher(tmp, client, ch).poll_once()
+        self.assertEqual(outcome.turns_queued, 0)
+        self.assertEqual(ch._adapter_for.return_value.received, [])
+
+    async def test_a_registry_done_decision_before_the_close_also_stops_the_reopen_wake(self):
+        body = "- [ ] #68\n"
+        history = [{"at": "2026-12-18T10:55:00Z", "field": "phase", "to": "done",
+                    "by": "Claudebot", "link": "L1"}]
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({55: self.topic(history=history)})
+            client = self.client("OPEN", "CLOSED")
+            client.issues_with_label.side_effect = [
+                [_tracking(state="OPEN", body=body)],
+                [_tracking(state="CLOSED", body=body)],
+            ]
+            client.issue_close_details.return_value = SimpleNamespace(
+                actor="alice", state_reason="completed",
+                closed_at="2026-12-18T11:00:00Z", comment="")
+            client.ref_kind_state.side_effect = lambda repo, number: ("open", False)
+            await self.watcher(tmp, client, ch).poll_once()
+            outcome = await self.watcher(tmp, client, ch).poll_once()
+        self.assertEqual(outcome.turns_queued, 0)
+        self.assertEqual(ch._adapter_for.return_value.received, [])
+
+    async def test_a_later_phase_after_done_does_not_suppress_the_reopen_wake(self):
+        body = "- [ ] #68\n"
+        history = [
+            {"at": "2026-12-18T11:05:00Z", "field": "phase", "to": "done",
+             "by": "Claudebot", "link": "L1"},
+            {"at": "2026-12-18T11:06:00Z", "field": "phase", "to": "development",
+             "by": "Claudebot", "link": "L1"},
+        ]
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            ch.state_link = self.state_link({55: self.topic(history=history)})
+            client = self.client("OPEN", "CLOSED")
+            client.issues_with_label.side_effect = [
+                [_tracking(state="OPEN", body=body)],
+                [_tracking(state="CLOSED", body=body)],
+            ]
+            client.issue_close_details.return_value = SimpleNamespace(
+                actor="alice", state_reason="completed",
+                closed_at="2026-12-18T11:00:00Z", comment="")
+            client.ref_kind_state.side_effect = lambda repo, number: ("open", False)
+            await self.watcher(tmp, client, ch).poll_once()
+            outcome = await self.watcher(tmp, client, ch).poll_once()
+        self.assertEqual(outcome.turns_queued, 1)
+        received = ch._adapter_for.return_value.received
+        self.assertIn("ask the admin before you reopen", received[0].text)
+
+    async def test_a_deliberate_close_records_the_decision_and_rehomes_open_items(self):
+        body = "- [x] #65\n- [ ] #68\n"
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            link = self.state_link({55: self.topic()})
+            ch.state_link = link
+            client = self.client("OPEN", "CLOSED")
+            client.issues_with_label.side_effect = [
+                [_tracking(state="OPEN", body=body)],
+                [_tracking(state="CLOSED", body=body)],
+            ]
+            client.issue_close_details.return_value = IssueClose(
+                actor="test-bot", state_reason="completed",
+                closed_at="2026-12-18T11:00:00Z")
+            client.issue_close_info.return_value = ("test-bot", "2026-12-18T11:00:00Z")
+            client.ref_kind_state.side_effect = (
+                lambda repo, number: ("closed", False) if int(number) == 65
+                else ("open", False))
+            await self.watcher(tmp, client, ch).poll_once()
+            outcome = await self.watcher(tmp, client, ch).poll_once()
+            record = link.store.read("topic/55")
+        self.assertEqual(outcome.turns_queued, 0)
+        history = record.get("history") or []
+        self.assertTrue(any(c.get("field") == "phase" and c.get("to") == "done"
+                            and c.get("by") not in ("", "github") for c in history),
+                        history)
+        work_refs = [item.get("ref") for item in record.get("links") or []
+                     if item.get("role") == "work"]
+        self.assertIn("https://github.com/example-org/webapp/issues/68", work_refs)
+
+    async def test_an_item_already_tracked_as_work_elsewhere_is_not_duplicated(self):
+        body = "- [x] #65\n- [ ] #68\n"
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            link = self.state_link({
+                55: self.topic(),
+                66: self.topic(number=68, role="work"),
+            })
+            ch.state_link = link
+            client = self.client("OPEN", "CLOSED")
+            client.issues_with_label.side_effect = [
+                [_tracking(state="OPEN", body=body)],
+                [_tracking(state="CLOSED", body=body)],
+            ]
+            client.issue_close_details.return_value = IssueClose(
+                actor="test-bot", state_reason="completed",
+                closed_at="2026-12-18T11:00:00Z")
+            client.issue_close_info.return_value = ("test-bot", "2026-12-18T11:00:00Z")
+            client.ref_kind_state.side_effect = (
+                lambda repo, number: ("closed", False) if int(number) == 65
+                else ("open", False))
+            await self.watcher(tmp, client, ch).poll_once()
+            await self.watcher(tmp, client, ch).poll_once()
+            record = link.store.read("topic/55")
+        work_refs = [item.get("ref") for item in record.get("links") or []
+                     if item.get("role") == "work"]
+        self.assertNotIn("https://github.com/example-org/webapp/issues/68", work_refs)
+
+    async def test_a_moved_only_close_rehomes_the_destination_as_a_work_link(self):
+        body = "- [ ] #68 — moved to #69 (own issue)\n"
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            link = self.state_link({55: self.topic()})
+            ch.state_link = link
+            client = self.client("OPEN", "CLOSED")
+            client.issues_with_label.side_effect = [
+                [_tracking(state="OPEN", body=body)],
+                [_tracking(state="CLOSED", body=body)],
+            ]
+            client.issue_close_details.return_value = IssueClose(
+                actor="test-bot", state_reason="completed",
+                closed_at="2026-12-18T11:00:00Z")
+            client.issue_close_info.return_value = ("test-bot", "2026-12-18T11:00:00Z")
+            await self.watcher(tmp, client, ch).poll_once()
+            outcome = await self.watcher(tmp, client, ch).poll_once()
+            record = link.store.read("topic/55")
+        self.assertEqual(outcome.turns_queued, 0)
+        work_refs = [item.get("ref") for item in record.get("links") or []
+                     if item.get("role") == "work"]
+        self.assertIn("https://github.com/example-org/webapp/issues/69", work_refs)
+
     async def test_a_parent_the_watcher_closed_itself_still_gets_its_report(self):
         """The watcher closes with the swarm's GitHub login too; its own parent close is
         still a round end, so the closed-by-swarm check must not swallow it."""
@@ -1860,6 +2010,20 @@ class TestAParentClosesWithItsLastSlice(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((first.turns_queued, second.turns_queued), (1, 0))
         self.assertIn("post the round report now", ch._adapter_for.return_value.received[0].text)
 
+    async def test_a_parent_whose_only_item_moved_elsewhere_closes_itself(self):
+        body = "- [ ] #68 — moved to #69 (own issue)\n"
+        with TemporaryDirectory() as tmp:
+            client = self.client(["OPEN", "CLOSED"], {}, body=body)
+            ch = self.channel()
+            first = await self.watcher(tmp, client, ch).poll_once()
+            second = await self.watcher(tmp, client, ch).poll_once()
+        client.close_issue.assert_called_once()
+        repo, number, comment = client.close_issue.call_args.args
+        self.assertEqual((repo, number), ("example-org/webapp", 34))
+        self.assertIn("moved", comment.lower())
+        self.assertIn("#69", comment)
+        self.assertEqual((first.turns_queued, second.turns_queued), (1, 0))
+
     async def test_a_parent_with_an_open_slice_stays_open(self):
         items = {65: ("pr", "MERGED"), 68: ("pr", "OPEN")}
         with TemporaryDirectory() as tmp:
@@ -2040,6 +2204,16 @@ class TestTrackingItemRefs(unittest.TestCase):
     def test_the_tracking_issue_itself_is_never_an_item(self):
         self.assertEqual(tracking_item_refs("- [ ] #69\n- [ ] #68\n", own=69), [68])
 
+    def test_a_moved_item_stops_counting_in_both_readings(self):
+        body = "- [ ] #65\n- [ ] #68 — moved to #69 (own issue)\n"
+        self.assertEqual(tracking_item_refs(body, own=34), [65])
+        self.assertEqual(listed_item_refs(body, own=34), ([65], True))
+
+    def test_a_parent_with_only_moved_items_still_states_its_slices(self):
+        body = "- [ ] #68 — moved to #69 (own issue)\n"
+        self.assertEqual(tracking_item_refs(body, own=34), [])
+        self.assertEqual(listed_item_refs(body, own=34), ([], True))
+
     def test_a_closed_issue_is_done_but_a_closed_pull_request_is_not(self):
         # Review of PR #76: a PR closed without merging also reads CLOSED, so the kind decides.
         self.assertEqual(item_blocker("MERGED"), None)
@@ -2194,6 +2368,16 @@ class TestADeliberateCloseIsNotReopened(unittest.IsolatedAsyncioTestCase):
         notices = self.notices(ch)
         self.assertEqual(len(notices), 1)
         self.assertIn("not planned", notices[0].args[0])
+
+    async def test_a_not_planned_parent_marks_its_items_non_blocking(self):
+        close = self.close(actor="someone-else", reason="not_planned", comment="won't do")
+        with TemporaryDirectory() as tmp:
+            client = self.client("OPEN", "CLOSED", close=close)
+            ch = self.channel()
+            watcher = self.watcher(tmp, client, ch)
+            issue = _tracking(state="CLOSED", body=self.BODY)
+            blockers = await watcher._open_items("example-org/webapp", issue)
+        self.assertEqual(blockers, [])
 
     async def test_an_unknown_actor_gets_a_notice_and_no_turn(self):
         close = self.close(actor="", reason="completed", comment="closed somehow")
