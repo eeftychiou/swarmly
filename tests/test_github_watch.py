@@ -1147,6 +1147,37 @@ class TestTrackingCloseRoutesByRegistry(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outcome.turns_queued, 0)
         self.assertEqual(ch._adapter_for.return_value.received, [])
 
+    async def test_a_close_after_an_older_done_and_development_records_done_again(self):
+        body = "- [ ] #68\n"
+        history = [
+            {"at": "2026-12-18T10:00:00Z", "field": "phase", "to": "done",
+             "by": "Claudebot", "link": "L1"},
+            {"at": "2026-12-18T10:05:00Z", "field": "phase", "to": "development",
+             "by": "Claudebot", "link": "L1"},
+        ]
+        with TemporaryDirectory() as tmp:
+            ch = self.channel()
+            link = self.state_link({55: self.topic(history=history)})
+            ch.state_link = link
+            client = self.client("OPEN", "CLOSED")
+            client.issues_with_label.side_effect = [
+                [_tracking(state="OPEN", body=body)],
+                [_tracking(state="CLOSED", body=body)],
+            ]
+            client.issue_close_details.return_value = IssueClose(
+                actor="test-bot", state_reason="completed",
+                closed_at="2026-12-18T11:00:00Z")
+            client.issue_close_info.return_value = ("test-bot", "2026-12-18T11:00:00Z")
+            client.ref_kind_state.side_effect = lambda repo, number: ("open", False)
+            await self.watcher(tmp, client, ch).poll_once()
+            outcome = await self.watcher(tmp, client, ch).poll_once()
+            record = link.store.read("topic/55")
+        self.assertEqual(outcome.turns_queued, 0)
+        phases = [c for c in record.get("history") or []
+                  if c.get("field") == "phase" and c.get("link") == "L1"]
+        self.assertEqual(phases[-1].get("to"), "done", phases)
+        self.assertNotIn(phases[-1].get("by"), ("", "github"))
+
     async def test_a_later_phase_after_done_does_not_suppress_the_reopen_wake(self):
         body = "- [ ] #68\n"
         history = [
@@ -2214,6 +2245,11 @@ class TestTrackingItemRefs(unittest.TestCase):
         self.assertEqual(tracking_item_refs(body, own=34), [])
         self.assertEqual(listed_item_refs(body, own=34), ([], True))
 
+    def test_a_shared_line_keeps_the_slices_that_did_not_move(self):
+        body = "- [ ] #65, #68 — moved to #69 (own issue)\n"
+        self.assertEqual(tracking_item_refs(body, own=34), [65])
+        self.assertEqual(listed_item_refs(body, own=34), ([65], True))
+
     def test_a_closed_issue_is_done_but_a_closed_pull_request_is_not(self):
         # Review of PR #76: a PR closed without merging also reads CLOSED, so the kind decides.
         self.assertEqual(item_blocker("MERGED"), None)
@@ -2368,6 +2404,19 @@ class TestADeliberateCloseIsNotReopened(unittest.IsolatedAsyncioTestCase):
         notices = self.notices(ch)
         self.assertEqual(len(notices), 1)
         self.assertIn("not planned", notices[0].args[0])
+
+    async def test_a_clean_not_planned_close_keeps_the_round_report_flow(self):
+        close = self.close(actor="alice", reason="not_planned", comment="won't do")
+        with TemporaryDirectory() as tmp:
+            client = self.client("OPEN", "CLOSED", body="", close=close)
+            ch = self.channel()
+            await self.watcher(tmp, client, ch).poll_once()
+            outcome = await self.watcher(tmp, client, ch).poll_once()
+        self.assertEqual(self.notices(ch), [])
+        self.assertEqual(outcome.turns_queued, 1)
+        received = ch._adapter_for.return_value.received
+        self.assertEqual(len(received), 1)
+        self.assertIn("post the round report now", received[0].text)
 
     async def test_a_not_planned_parent_marks_its_items_non_blocking(self):
         close = self.close(actor="someone-else", reason="not_planned", comment="won't do")

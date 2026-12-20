@@ -73,9 +73,11 @@ In multi-agent engineering workflows, high-bandwidth collaboration requires two 
    re-homes each still-open or moved-away item as its own `work` link there. An item marked
    `moved to #N` (for example `- [ ] #68 — moved to #69 (own issue)`) stops counting as a
    blocking slice in both the broad and the narrow item readings, so a parent whose only
-   slices moved away can close itself; items of a parent closed `not_planned` also do not
-   block, and a `phase -> done` decision already recorded for the linked issue stops a
-   later wake from asking to reopen it.
+   slices moved away can close itself; `_item_states` treats items of a parent closed
+   `not_planned` as non-blocking, though the watcher still treats a `not_planned` close
+   with open items as a blocked close (quiet notice, no turn) while a clean `not_planned`
+   close keeps the round-report flow. A `phase -> done` decision already recorded for the
+   linked issue stops a later wake from asking to reopen it.
 
 ### Topic-to-project binding
 

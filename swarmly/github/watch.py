@@ -114,6 +114,38 @@ def moved_item_refs(body: str, own: int) -> List[int]:
     return refs
 
 
+def _active_refs(chunk: str, own: int) -> List[int]:
+    """Refs in *chunk* minus each item marked ``moved to #N`` and its destination (#910).
+
+    Only the item immediately before ``moved to`` is dropped, so a shared line
+    ``- [ ] #65, #68 — moved to #69`` keeps #65 while #68 and #69 do not count.
+    """
+    refs: List[int] = []
+
+    def add(found: List[int]) -> None:
+        for number in found:
+            if number != int(own) and number not in refs:
+                refs.append(number)
+
+    def numbers(text: str) -> List[int]:
+        out: List[int] = []
+        for match in _ISSUE_REF.finditer(text):
+            number = int(match.group(1))
+            if number not in out:
+                out.append(number)
+        return out
+
+    pos = 0
+    for moved in _MOVED_ITEM.finditer(chunk):
+        before = numbers(chunk[pos:moved.start()])
+        if before:
+            before.pop()                       # the item just before "moved to" moved away
+        add(before)
+        pos = moved.end()
+    add(numbers(chunk[pos:]))
+    return refs
+
+
 def tracking_item_refs(body: str, own: int) -> List[int]:
     """The issues and PRs a tracking issue lists as its items (issue #65).
 
@@ -131,11 +163,8 @@ def tracking_item_refs(body: str, own: int) -> List[int]:
     chunks = boxes if boxes else text.splitlines()
     refs: List[int] = []
     for chunk in chunks:
-        if _MOVED_ITEM.search(chunk):
-            continue
-        for match in _ISSUE_REF.finditer(chunk):
-            number = int(match.group(1))
-            if number != int(own) and number not in refs:
+        for number in _active_refs(chunk, own):
+            if number not in refs:
                 refs.append(number)
     return refs
 
@@ -176,17 +205,14 @@ def listed_item_refs(body: str, own: int) -> Tuple[List[int], bool]:
         listed = any(refs_in(chunk) for chunk in boxes)
         refs: List[int] = []
         for chunk in boxes:
-            if _MOVED_ITEM.search(chunk):
-                continue                    # moved elsewhere: it states a slice but does not block
-            refs.extend(number for number in refs_in(chunk) if number not in refs)
+            refs.extend(number for number in _active_refs(chunk, own)
+                        if number not in refs)
         return refs, listed
     lines = [line for line in text.splitlines() if _LISTED_LINE.match(line)]
     listed = any(refs_in(line) for line in lines)
     refs = []
     for line in lines:
-        if _MOVED_ITEM.search(line):
-            continue
-        refs.extend(number for number in refs_in(line) if number not in refs)
+        refs.extend(number for number in _active_refs(line, own) if number not in refs)
     return refs, listed
 
 
@@ -770,7 +796,8 @@ class GitHubWatcher:
 
     async def _item_states(self, repo: str, issue: Any,
                            refs: Optional[List[int]] = None, *,
-                           parent_close: Any = _NO_CLOSE) -> List[Tuple[int, Optional[str]]]:
+                           parent_close: Any = _NO_CLOSE,
+                           ignore_not_planned: bool = False) -> List[Tuple[int, Optional[str]]]:
         """``(number, why it blocks)`` for every item the issue's body lists (#65, #227).
 
         ``refs`` is the list to read; the default is the broad reading
@@ -788,7 +815,8 @@ class GitHubWatcher:
         if refs is None:
             refs = tracking_item_refs(getattr(issue, "body", "") or "",
                                       int(getattr(issue, "number", 0) or 0))
-        if str(getattr(issue, "state", "")).upper() == "CLOSED":
+        if str(getattr(issue, "state", "")).upper() == "CLOSED" \
+                and not ignore_not_planned:
             close = parent_close
             if close is _NO_CLOSE:
                 number = getattr(issue, "number", None)
@@ -811,11 +839,11 @@ class GitHubWatcher:
         return states
 
     async def _open_items(self, repo: str, issue: Any, *,
-                          close: Any = _NO_CLOSE) -> List[str]:
+                          close: Any = _NO_CLOSE,
+                          ignore_not_planned: bool = False) -> List[str]:
         """The items of a tracking issue that still block its close (#65), as ``#12 open``."""
-        return [f"#{number} {why}"
-                for number, why in await self._item_states(repo, issue, parent_close=close)
-                if why]
+        return [f"#{number} {why}" for number, why in await self._item_states(
+            repo, issue, parent_close=close, ignore_not_planned=ignore_not_planned) if why]
 
     async def _close_finished_parent(self, repo: str, issue: Any,
                                      outcome: GitHubPollOutcome) -> bool:
@@ -1200,15 +1228,15 @@ class GitHubWatcher:
             if number not in closed_by_us:
                 close = await self._tracking_close_details(repo, number)
                 kind, why = await self._classify_close(repo, close)
-            blockers = await self._open_items(repo, issue, close=close)
-            reason = self._close_field(close, "state_reason").lower()
+            blockers = await self._open_items(repo, issue, close=close,
+                                               ignore_not_planned=True)
             place: Optional[Tuple[int, Optional[int]]] = None
             cross_done = False
             if blockers and kind == "external":
                 place = await self._event_place(project, repo, number, role="tracking")
                 cross_done = self._topic_decision_done(place, repo, number)
             quiet = (bool(blockers) and kind in ("deliberate", "unknown")) \
-                or cross_done or reason == "not_planned"
+                or cross_done
             if quiet:
                 # Issue #65: a tracking issue closed with work still open is not a round end.
                 # #910: a close the swarm/admin decided, one whose closer is unknown, one

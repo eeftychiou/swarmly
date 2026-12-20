@@ -682,10 +682,9 @@ class StateLink:
                     saved = await ops.save(thread_id, topic)
                     if saved:
                         done_items = self._done_items(topic, start)
-                        done_links = self._done_links(topic, start)
-                if saved:
-                    logger.info("registry: topic %s: %s", thread_id, "; ".join(done))
-                    await self._carry_done_to_tracking(thread_id, done_links, by)
+                        logger.info("registry: topic %s: %s", thread_id, "; ".join(done))
+                        await self._carry_done_to_tracking(
+                            thread_id, self._done_links(topic, start), by)
             except Exception:                          # noqa: BLE001 - shadow: never fatal
                 logger.warning("registry: the reply's lines were not recorded", exc_info=True)
                 return
@@ -1091,6 +1090,17 @@ class StateLink:
                             thread_id, repo_n, number, note or by)
             return applied
 
+    @staticmethod
+    def _latest_phase_is_done(topic: Any, link_id: str) -> bool:
+        """Whether the latest phase change on *link_id* is a non-GitHub ``done`` (#910)."""
+        latest = None
+        for change in topic.history:
+            if change.field == "phase" and change.link == link_id:
+                latest = change
+        if latest is None or str(latest.to or "") != "done":
+            return False
+        return str(latest.by or "").strip().lower() not in ("", "github")
+
     def _apply_close_decision(self, topic: Any, repo: str, number: int, items: Any, *,
                               by: str, stamp: str) -> bool:
         from swarmly.state.records import Change
@@ -1115,9 +1125,7 @@ class StateLink:
                 if this_link:
                     link.updated_by, link.updated_at = by, stamp
             else:
-                already = any(change.field == "phase" and change.to == "done"
-                              and change.link == link.id for change in topic.history)
-                if not already:
+                if not self._latest_phase_is_done(topic, link.id):
                     topic.history.append(Change(at=stamp, field="phase", old=None,
                                                 to="done", by=by, link=link.id))
                     this_link = True
@@ -1211,8 +1219,7 @@ class StateLink:
                     if not tf or tf.group(1).lower() != repo_n \
                             or int(tf.group(2)) != number:
                         continue
-                    if any(c.field == "phase" and c.to == "done" and c.link == target.id
-                           for c in topic.history):
+                    if self._latest_phase_is_done(topic, target.id):
                         continue
                     topic.history.append(Change(at=stamp, field="phase", old=None,
                                                 to="done", by=by, link=target.id))
