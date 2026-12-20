@@ -1051,51 +1051,50 @@ class GitHubWatcher:
             if report_key in self.state.round_reports:
                 continue
             issue = closed_now[number]
-            # #910: decide a deliberate close before the blockers branch (the #620 path,
-            # where _round_already_reported is skipped), but a parent the watcher closed
-            # itself stays a real round end.
-            close = None
-            kind = "external"
-            why = ""
-            if number not in closed_by_us:
-                close = await self._tracking_close_details(repo, number)
-                kind, why = await self._classify_close(repo, close)
             blockers = await self._open_items(repo, issue)
-            if kind in ("deliberate", "unknown"):
-                # One notice line and no turn -- a fresh session must not be told to reopen
-                # a close the swarm/admin decided or one whose closer is unknown. State-keyed
-                # like blocked_reported so a repeated poll or the CLI path never double-
-                # notices, and pending_reports is left empty so no retry path treats the
-                # closure as still pending. Only a known deliberate close earns the marker a
-                # later swarm reopen is flagged against.
-                self.state.blocked_closes.pop(report_key, None)
-                self.state.pending_reports.pop(report_key, None)
-                already = report_key in self.state.blocked_reported
-                self.state.blocked_reported[report_key] = _utc()
-                if kind == "deliberate":
-                    self.state.deliberate_closes[report_key] = (
-                        f"{self._close_field(close, 'actor')}|"
-                        f"{self._close_field(close, 'state_reason').lower()}")
-                else:
-                    self.state.deliberate_closes.pop(report_key, None)
-                actor = self._close_field(close, "actor")
-                if actor and actor.lower().lstrip("@") in self._swarm_logins():
-                    # #880 parity: name the item and the swarm login at warning.
-                    logger.warning("tracking close: %s#%s was closed by the swarm itself "
-                                   "(%s); leaving it closed without a round report",
-                                   repo, number, actor)
-                if not already:
-                    chat_id, thread_id = await self._event_place(
-                        project, repo, number, role="tracking")
-                    await self._quiet_notice(
-                        chat_id, thread_id,
-                        self._deliberate_close_notice(repo, number, issue, close, blockers))
-                logger.info("tracking issue %s closed quietly (%s); notified without a turn",
-                            report_key, why)
-                continue
             if blockers:
                 # Issue #65: a tracking issue closed with work still open is not a round
                 # end. Nothing is reported; the coordinator is told what is missing, once.
+                # #910: on this blocked path only, a close the swarm/admin decided or one
+                # whose closer is unknown gets one notice line instead of the reopen wake.
+                # Clean closes (no blockers) keep the round-report flow below, and a parent
+                # the watcher closed itself stays a real round end.
+                close = None
+                kind = "external"
+                why = ""
+                if number not in closed_by_us:
+                    close = await self._tracking_close_details(repo, number)
+                    kind, why = await self._classify_close(repo, close)
+                if kind in ("deliberate", "unknown"):
+                    # State-keyed like blocked_reported so a repeated poll or the CLI path
+                    # never double-notices, and pending_reports is left empty so no retry
+                    # path treats the closure as still pending. Only a known deliberate
+                    # close earns the marker a later swarm reopen is flagged against.
+                    self.state.blocked_closes.pop(report_key, None)
+                    self.state.pending_reports.pop(report_key, None)
+                    already = report_key in self.state.blocked_reported
+                    self.state.blocked_reported[report_key] = _utc()
+                    if kind == "deliberate":
+                        self.state.deliberate_closes[report_key] = (
+                            f"{self._close_field(close, 'actor')}|"
+                            f"{self._close_field(close, 'state_reason').lower()}")
+                    else:
+                        self.state.deliberate_closes.pop(report_key, None)
+                    actor = self._close_field(close, "actor")
+                    if actor and actor.lower().lstrip("@") in self._swarm_logins():
+                        # #880 parity: name the item and the swarm login at warning.
+                        logger.warning("tracking close: %s#%s was closed by the swarm itself "
+                                       "(%s); leaving it closed without a round report",
+                                       repo, number, actor)
+                    if not already:
+                        chat_id, thread_id = await self._event_place(
+                            project, repo, number, role="tracking")
+                        await self._quiet_notice(
+                            chat_id, thread_id,
+                            self._deliberate_close_notice(repo, number, issue, close, blockers))
+                    logger.info("tracking issue %s closed quietly (%s); notified without a "
+                                "turn", report_key, why)
+                    continue
                 self.state.blocked_closes[report_key] = ", ".join(blockers)
                 self.state.pending_reports.setdefault(report_key, issue.title or "(untitled)")
                 logger.warning("tracking issue %s closed with items still open: %s",

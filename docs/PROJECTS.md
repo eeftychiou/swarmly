@@ -57,14 +57,15 @@ In multi-agent engineering workflows, high-bandwidth collaboration requires two 
    issue's checklist (or, with no checklist, every `#N` in its body) and the state
    of each item: an issue has to be closed, a pull request **merged**. If anything
    is still open — or GitHub could not be asked — the close is not a round end: no
-   report turn fires. If the swarm's own GitHub login, a configured `github.admin_logins`
-   login (or the repo owner as a weak fallback) closed it deliberately, GitHub's close
-   reason is `not_planned`, or the closer cannot be read, the linked topic gets one
-   notice line (no turn) and the close is recorded as deliberate; a later reopen by a
-   swarm login is flagged once with a warning notice. Only a known outside closer wakes
-   the coordinator, naming what is still open and telling it to check whether an admin
-   approved the close and otherwise ask the admin before reopening. A reopened issue is
-   watched again, and its next clean closure reports as usual.
+   report turn fires. On that blocked path, if the swarm's own GitHub login, a configured
+   `github.admin_logins` login (or the repo owner as a weak fallback) closed it
+   deliberately, GitHub's close reason is `not_planned`, or the closer cannot be read,
+   the linked topic gets one notice line (no turn) and the close is recorded as blocked; a
+   known deliberate close is also marked so a later reopen by a swarm login is flagged
+   once with a warning notice. Only a known outside closer wakes the coordinator, naming
+   what is still open and telling it to check whether an admin approved the close and
+   otherwise ask the admin before reopening. Clean closes (every item landed) keep the
+   round-report flow, and a reopened issue is watched again.
 
 ### Topic-to-project binding
 
