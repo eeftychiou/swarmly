@@ -352,8 +352,10 @@ def _local_merge_heads(lines: Sequence[str],
     A non-empty push to a protected branch is walked with
     ``rev-list --first-parent --parents <remote>..<local>``: every commit on that chain must
     be a two-parent merge, and each merge's second parent is a head the caller gates. A direct
-    commit or a rev-list that cannot be read refuses the push instead of being skipped. The
-    empty-remote first push and non-protected refs contribute nothing.
+    commit or a rev-list that cannot be read refuses the push instead of being skipped. Each
+    merge's tree must also equal a clean ``merge-tree`` of its parents, so conflict-resolution
+    edits the PR never had (an evil merge) refuse; a failed or conflicted merge-tree fails
+    closed (#909). The empty-remote first push and non-protected refs contribute nothing.
     """
     zero = "0" * 40
     heads: List[str] = []
@@ -384,6 +386,26 @@ def _local_merge_heads(lines: Sequence[str],
                 return heads, (
                     f"the push to {branch} contains merge {row[0][:7]} with more than two "
                     "parents; refusing the local merge"
+                )
+            # ``<commit>:`` names its root tree without ``^``, which cmd.exe eats when git is
+            # a ``.cmd`` shim on Windows (#909 CI).
+            merge_tree = git("rev-parse", f"{row[0]}:").strip()
+            if not merge_tree:
+                return heads, (
+                    f"the push to {branch} cannot read the tree of merge {row[0][:7]}; "
+                    "refusing the local merge"
+                )
+            clean = git("merge-tree", "--write-tree", row[1], row[2]).strip()
+            if not clean:
+                return heads, (
+                    f"the push to {branch} cannot verify a clean merge-tree for "
+                    f"{row[0][:7]}; refusing the local merge"
+                )
+            clean_tree = clean.splitlines()[0].strip()
+            if clean_tree.lower() != merge_tree.lower():
+                return heads, (
+                    f"the push to {branch} has an evil merge {row[0][:7]}: its tree "
+                    "differs from a clean merge-tree; refusing the local merge"
                 )
             head = row[2]
             if head not in heads:
