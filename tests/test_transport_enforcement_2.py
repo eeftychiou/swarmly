@@ -228,6 +228,24 @@ class PRCheckTests(unittest.IsolatedAsyncioTestCase):
                     "body": "Closes #555\n\n**Red:**\nFAILED tests/test_x.py::test_y",
                     "files": [{"path": "swarmly/github/watch.py"}],
                 },
+                {
+                    "number": 311,
+                    "headRefOid": B,
+                    "body": "Closes #556\n\n**Red:**\n",
+                    "files": [{"path": "swarmly/github/watch.py"}],
+                },
+                {
+                    "number": 312,
+                    "headRefOid": M,
+                    "body": "Closes #557\n\n**Red:**\n## Verified\nAll green.\n",
+                    "files": [{"path": "swarmly/github/watch.py"}],
+                },
+                {
+                    "number": 313,
+                    "headRefOid": A,
+                    "body": "Closes #558\n\nNo red:\nFixes the bug.\n",
+                    "files": [{"path": "swarmly/github/watch.py"}],
+                },
             ]
             channel = MagicMock()
             channel.send = AsyncMock()
@@ -247,6 +265,9 @@ class PRCheckTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Red:", said.get(308, ""))
             self.assertNotIn(309, said)
             self.assertNotIn(310, said)
+            self.assertIn("Red:", said.get(311, ""))
+            self.assertIn("Red:", said.get(312, ""))
+            self.assertIn("Red:", said.get(313, ""))
             channel.send.assert_called()
 
 

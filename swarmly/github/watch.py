@@ -2667,24 +2667,27 @@ class GitHubWatcher:
     _TEST_ADDED = re.compile(r"^\+\s*(?:async\s+)?def\s+test_", re.M)
     _SKIP_ADDED = re.compile(r"^\+.*(?:@unittest\.skip|@pytest\.mark\.skip|\.skipTest\()", re.M)
     _RED_HEADING = re.compile(
-        r"(?im)^\s*(?:#+\s*)?(?:\*\*)?Red\b(?:\*\*)?\s*:?\s*(?:\*\*)?\s*$")
+        r"(?im)^[ \t]*(?:#+[ \t]*)?(?:\*\*[ \t]*Red\b[ \t]*:?[ \t]*\*\*|\*\*Red\*\*[ \t]*:?|Red\b[ \t]*:?)[ \t]*$")
     _RED_INLINE = re.compile(
-        r"(?im)^\s*(?:#+\s*)?(?:\*\*)?Red\b(?:\*\*)?\s*:\s*(?:\*\*)?\s*(.+)$")
+        r"(?im)^[ \t]*(?:#+[ \t]*)?(?:\*\*[ \t]*Red\b[ \t]*:[ \t]*\*\*|\*\*Red\*\*[ \t]*:|Red\b[ \t]*:)[ \t]*(.+)$")
     _NO_RED_REASON = re.compile(
-        r"(?im)^\s*(?:#+\s*)?(?:\*\*)?(?:No\s*[- ]?red|Red\s*(?:exempt|skipped))\b"
-        r"(?:\*\*)?\s*:\s*(?:\*\*)?\s*(.+)$")
+        r"(?im)^[ \t]*(?:#+[ \t]*)?(?:\*\*)?(?:No[ \t]*-?[ \t]*red|Red[ \t]*(?:exempt|skipped))\b"
+        r"(?:\*\*)?[ \t]*:[ \t]*(.+)$")
     _NA_OR_NONE = re.compile(r"(?i)^(?:n/?a|none)\b(.*)$")
-    _NEXT_HEADING = re.compile(r"(?m)^\s*#{1,6}\s+\S")
+    _NEXT_HEADING = re.compile(r"(?m)^[ \t]*#{1,6}[ \t]+\S")
 
     @classmethod
     def _has_red_or_reason(cls, body: str) -> bool:
         """Whether *body* includes a non-empty ``Red:`` block or a stated no-red reason (#546)."""
         text = str(body or "")
         for match in cls._NO_RED_REASON.finditer(text):
-            if re.search(r"[A-Za-z0-9]{2,}", match.group(1)):
+            val = match.group(1).strip(" \t*")
+            if re.search(r"[A-Za-z0-9]{2,}", val):
                 return True
         for match in cls._RED_INLINE.finditer(text):
-            val = match.group(1).strip()
+            val = match.group(1).strip(" \t*")
+            if not val:
+                continue
             na_match = cls._NA_OR_NONE.match(val)
             if na_match:
                 if re.search(r"[A-Za-z0-9]{2,}", na_match.group(1)):
