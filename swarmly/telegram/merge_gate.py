@@ -438,6 +438,17 @@ QA_STANDIN_END = "-->"
 #: The roles that may verify a PR: the separation rule counts these holders, never the author.
 VERIFY_ROLES = frozenset({"reviewer", "qa-tester", "qa", "security-reviewer"})
 
+_HEAD_HEX = re.compile(r"^[0-9a-f]{7,40}$")
+
+
+def _head_matches(current: str, held: str) -> bool:
+    """Whether *held* names *current*: 7+ hex characters, equal or a prefix either way."""
+    wanted = str(current or "").strip().lower()
+    other = str(held or "").strip().lower()
+    if not _HEAD_HEX.match(wanted) or not _HEAD_HEX.match(other):
+        return False
+    return wanted.startswith(other) or other.startswith(wanted)
+
 #: Roles whose holder a QA stand-in declaration may cover (#541).
 QA_ROLES = frozenset({"qa-tester", "qa"})
 
@@ -522,7 +533,7 @@ def qa_standins_from_view(view: Mapping[str, Any], head: str, *,
         if not isinstance(row, dict):
             continue
         held = str(row.get("head") or "").strip().lower()
-        if not held or not (wanted.startswith(held) or held.startswith(wanted)):
+        if not _head_matches(wanted, held):
             continue
         alias = str(row.get("alias") or "").strip().lstrip("@").lower()
         if not alias or alias in blocked:
@@ -572,7 +583,7 @@ def eligibility_from_view(view: Mapping[str, Any], head: str, *,
         if not isinstance(row, dict):
             continue                            # a malformed record changes nothing
         held = str(row.get("head") or "").strip().lower()
-        if not held or not (wanted.startswith(held) or held.startswith(wanted)):
+        if not _head_matches(wanted, held):
             continue
         bots = row.get("bots")
         if not isinstance(bots, dict):

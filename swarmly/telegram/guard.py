@@ -103,16 +103,121 @@ def _push_targets_protected(args: Sequence[str], current_branch: Optional[str]) 
     return False
 
 
+#: The gh flags whose value is a file (or API field `key=@file`) a marker could hide in.
+_PAYLOAD_FILE_FLAGS = ("--body-file", "--notes-file", "--input")
+_PAYLOAD_FIELD_FLAGS = ("-F", "--field", "--raw-field", "-f")
+
+
+def _merge_gate_markers() -> "tuple[str, ...]":
+    """The transport's PR marker comments (#541), so a bot cannot forge them."""
+    try:
+        if __package__:
+            from . import merge_gate
+            return (str(merge_gate.ELIGIBLE_MARKER), str(merge_gate.QA_STANDIN_MARKER))
+    except Exception:                              # noqa: BLE001 - loaded as a script
+        pass
+    parent = str(Path(__file__).resolve().parent)
+    if parent not in sys.path:
+        sys.path.insert(0, parent)
+    try:
+        import merge_gate
+        return (str(merge_gate.ELIGIBLE_MARKER), str(merge_gate.QA_STANDIN_MARKER))
+    except Exception:                              # noqa: BLE001 - keep refusing the literals
+        return ("<!-- swarmly-eligibility:", "<!-- swarmly-qa-standin:")
+
+
+def _payload_sources(args: Sequence[str]) -> "list[str]":
+    """File paths (or ``-`` stdin) a gh call reads a comment body or API field from."""
+    words = list(args)
+    out: "list[str]" = []
+    i = 0
+    while i < len(words):
+        word = words[i]
+        name, sep, inline = word.partition("=")
+        if name in _PAYLOAD_FILE_FLAGS:
+            if sep:
+                out.append(inline)
+                i += 1
+            elif i + 1 < len(words):
+                out.append(words[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        if word.startswith("-F") and not word.startswith("--") and len(word) > 2:
+            value = word[2:].removeprefix("=")
+            _, eq, rhs = value.partition("=")
+            if eq:
+                if rhs.startswith("@"):
+                    out.append(rhs[1:])
+            else:
+                out.append(value)              # -F<file> attached shorthand
+            i += 1
+            continue
+        if name in _PAYLOAD_FIELD_FLAGS:
+            if sep:
+                value = inline
+                i += 1
+            elif i + 1 < len(words):
+                value = words[i + 1]
+                i += 2
+            else:
+                i += 1
+                continue
+            if name in ("-F", "--field"):
+                _, eq, rhs = value.partition("=")
+                if eq:
+                    if rhs.startswith("@"):
+                        out.append(rhs[1:])
+                else:
+                    out.append(value)          # gh pr comment -F <file>
+            continue
+        i += 1
+    return out
+
+
+def _marker_write_refusal(args: Sequence[str]) -> Optional[str]:
+    """Why *args* may not write a transport merge-gate marker (#541 security)."""
+    markers = _merge_gate_markers()
+    message = ("the transport owns the merge-gate marker comments (`swarmly-eligibility` / "
+               "`swarmly-qa-standin`); a bot may not write them")
+    for word in args:
+        if any(marker in str(word) for marker in markers):
+            return message
+    for source in _payload_sources(args):
+        if not source or source == "-":
+            return ("the guard cannot inspect a gh body/field read from stdin; pass the "
+                    "text as an argument or a regular file")
+        path = Path(source)
+        try:
+            if not path.exists():
+                continue                       # real gh reports the missing file itself
+            if not path.is_file():
+                return ("the guard cannot inspect a non-regular gh body/field source; pass "
+                        "a regular file or text")
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if any(marker in text for marker in markers):
+            return message
+    return None
+
+
 def refusal(role: str, tool: str, args: Sequence[str],
             current_branch: Optional[str] = None) -> Optional[str]:
     """Why ``role`` may not run ``tool args``, or None when it may."""
     role = (role or "").strip().lower()
-    if not role or role == "coordinator":
+    if not role:
         return None
     if tool == "git":
         args = split_git(args)[1]
     elif tool == "gh":
+        marker = _marker_write_refusal(args)
+        if marker:
+            return marker
         args = split_gh(args)[1]             # `gh -R owner/repo pr merge 5` is a merge (#232)
+    if role == "coordinator":
+        return None
     words = [w.lower() for w in _words(args)]
     if tool == "gh" and words[:2] == ["pr", "merge"]:
         return (f"the {role} does not merge pull requests; say it is ready and the "
