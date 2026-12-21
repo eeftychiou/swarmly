@@ -189,7 +189,7 @@ class PRCheckTests(unittest.IsolatedAsyncioTestCase):
                 {
                     "number": 304,
                     "headRefOid": A,
-                    "body": "Closes #549\n\nNo red: refactor only, no behaviour change.",
+                    "body": "Closes #549\n\nNo red: code cleanup only.",
                     "files": [{"path": "swarmly/github/watch.py"}],
                 },
                 {
@@ -202,6 +202,30 @@ class PRCheckTests(unittest.IsolatedAsyncioTestCase):
                     "number": 306,
                     "headRefOid": M,
                     "body": "Closes #551\n\n## Red\n",
+                    "files": [{"path": "swarmly/github/watch.py"}],
+                },
+                {
+                    "number": 307,
+                    "headRefOid": A,
+                    "body": "Closes #552\n\nFixes the bug in the refactor of the watcher.",
+                    "files": [{"path": "swarmly/github/watch.py"}],
+                },
+                {
+                    "number": 308,
+                    "headRefOid": B,
+                    "body": "Closes #553\n\nRed: n/a",
+                    "files": [{"path": "swarmly/github/watch.py"}],
+                },
+                {
+                    "number": 309,
+                    "headRefOid": M,
+                    "body": "Closes #554\n\n## Red: FAILED tests/test_x.py::test_y",
+                    "files": [{"path": "swarmly/github/watch.py"}],
+                },
+                {
+                    "number": 310,
+                    "headRefOid": A,
+                    "body": "Closes #555\n\n**Red:**\nFAILED tests/test_x.py::test_y",
                     "files": [{"path": "swarmly/github/watch.py"}],
                 },
             ]
@@ -219,6 +243,10 @@ class PRCheckTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(304, said)
             self.assertNotIn(305, said)
             self.assertIn("Red:", said.get(306, ""))
+            self.assertIn("Red:", said.get(307, ""))
+            self.assertIn("Red:", said.get(308, ""))
+            self.assertNotIn(309, said)
+            self.assertNotIn(310, said)
             channel.send.assert_called()
 
 
