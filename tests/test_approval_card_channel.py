@@ -850,6 +850,128 @@ class ProactiveCardTests(unittest.TestCase):
             self.assertTrue(channel._approval_cards[request().key].dismissed)
 
 
+class ApproveListStateTests(unittest.TestCase):
+    """#920: /approve list hides merged/closed PRs, prunes their cards, and fails open."""
+
+    def channel(self, tmp=None):
+        config = make_config(control={"chat_id": GROUP, "topic_id": 307})
+        if tmp:
+            config.source_path = Path(tmp) / "config.yaml"
+            config.state.dir = tmp
+        channel = make_channel(config)
+        channel.bot = FakeBot(shared_pin=True)
+        channel.control_round = lambda: None
+        channel.is_coordinator = lambda now=None: True
+        return channel
+
+    @staticmethod
+    def approval(number, head, *, repo="eeftychiou/swarmly"):
+        return {"repo": repo, "number": number, "head": head,
+                "approved_at": "2026-12-20T10:00:00Z"}
+
+    def listing(self, channel):
+        return run(channel._handle_approve(event(
+            "/approve list", author_id=ADMIN_ID, username="admin", is_bot=False,
+            message_id=30)))
+
+    def test_merged_and_closed_prs_are_hidden_and_counted(self):
+        channel = self.channel()
+        channel._approvals = {
+            "eeftychiou/swarmly#1": self.approval(1, "1" * 40),
+            "eeftychiou/swarmly#2": self.approval(2, "2" * 40),
+            "eeftychiou/swarmly#3": self.approval(3, "3" * 40),
+        }
+        states = {1: "merged", 2: "closed", 3: "open"}
+        channel.approval_state_reader = lambda _repo, number: states[number]
+        reply = self.listing(channel)
+        self.assertIn("Admin approvals (1):", reply)
+        self.assertIn("eeftychiou/swarmly#3", reply)
+        self.assertIn("3333333", reply)
+        self.assertNotIn("eeftychiou/swarmly#1", reply)
+        self.assertNotIn("eeftychiou/swarmly#2", reply)
+        self.assertIn("2 entries for merged/closed PRs hidden", reply)
+
+    def test_merged_and_closed_cards_are_pruned_from_memory_and_file(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            merged = request(number=101, head=HEAD)
+            closed = request(number=102, head=NEW)
+            opened = request(number=103, head="b" * 40)
+            for card_request in (merged, closed, opened):
+                run(channel._post_approval_card(card_request, now=1000.0))
+            cards_path = channel._approval_cards_path()
+            self.assertEqual(len(channel._approval_cards), 3)
+            self.assertEqual(len(json.loads(cards_path.read_text(encoding="utf-8"))["cards"]), 3)
+
+            states = {101: "merged", 102: "closed", 103: "open"}
+            channel.approval_state_reader = lambda _repo, number: states[number]
+            channel._approvals = {"eeftychiou/swarmly#101": self.approval(101, HEAD)}
+            reply = self.listing(channel)
+
+            self.assertNotIn(merged.key, channel._approval_cards)
+            self.assertNotIn(closed.key, channel._approval_cards)
+            self.assertIn(opened.key, channel._approval_cards)
+            saved = json.loads(cards_path.read_text(encoding="utf-8"))["cards"]
+            self.assertEqual([row["request"]["head"] for row in saved], [opened.head])
+            self.assertIn("eeftychiou/swarmly#103", reply)
+            self.assertNotIn("eeftychiou/swarmly#101", reply)
+            self.assertIn("3 entries for merged/closed PRs hidden", reply)
+
+    def test_unknown_state_keeps_the_entry_and_marks_it(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            card_request = request(number=201, head=HEAD)
+            run(channel._post_approval_card(card_request, now=1000.0))
+            channel._approvals = {"eeftychiou/swarmly#201": self.approval(201, HEAD)}
+            channel.approval_state_reader = lambda _repo, _number: None
+            reply = self.listing(channel)
+            self.assertIn("eeftychiou/swarmly#201", reply)
+            self.assertIn("(state unknown)", reply)
+            self.assertGreaterEqual(reply.count("(state unknown)"), 2)
+            self.assertNotIn("hidden", reply)
+            self.assertIn(card_request.key, channel._approval_cards)
+
+    def test_hiding_a_merged_approval_keeps_the_open_prs_approval_unchanged(self):
+        channel = self.channel()
+        open_head, merged_head = "c" * 40, "d" * 40
+        channel._approvals = {
+            "eeftychiou/swarmly#301": self.approval(301, merged_head),
+            "eeftychiou/swarmly#302": self.approval(302, open_head),
+        }
+        states = {301: "merged", 302: "open"}
+        channel.approval_state_reader = lambda _repo, number: states[number]
+        reply = self.listing(channel)
+        self.assertIn("eeftychiou/swarmly#302", reply)
+        self.assertNotIn("eeftychiou/swarmly#301", reply)
+        self.assertTrue(gov.has_approval(channel._approvals, open_head,
+                                         pr_repo="eeftychiou/swarmly", pr_number=302))
+        self.assertTrue(gov.has_approval(channel._approvals, merged_head,
+                                         pr_repo="eeftychiou/swarmly", pr_number=301))
+        self.assertFalse(gov.has_approval(channel._approvals, "e" * 40,
+                                          pr_repo="eeftychiou/swarmly", pr_number=302))
+
+    def test_the_beat_prunes_a_merged_card_and_skips_its_report(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            channel.drift = dr.DriftLedger(Path(tmp) / "drift.json", clock=lambda: 1000.0)
+            merged = request(number=401, head=HEAD)
+            run(channel._post_approval_card(merged, now=1000.0))
+            cards_path = channel._approval_cards_path()
+            channel._approval_pr = lambda repo, head: {
+                "number": 401, "title": "a protected change", "author": "DeepSeek",
+                "branch": "deepseek/671-gate", "head": ""}
+            dr.append_inbox(
+                str(channel.drift.path), "protected_path_unapproved", "push refused",
+                data={"repo": "eeftychiou/swarmly", "branch": "main", "head": HEAD,
+                      "files": ["AGENTS.md"], "asked_by": "DeepSeek"})
+            channel.approval_state_reader = lambda _repo, _number: "merged"
+            posted = run(channel._approvals_tick(now=1001.0))
+            self.assertEqual(posted, 0)
+            self.assertNotIn(merged.key, channel._approval_cards)
+            saved = json.loads(cards_path.read_text(encoding="utf-8"))["cards"]
+            self.assertEqual(saved, [])
+
+
 class MergeReportTests(unittest.TestCase):
     def channel(self):
         channel = make_channel(make_config(control={"chat_id": GROUP, "topic_id": 307}))
