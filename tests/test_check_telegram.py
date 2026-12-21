@@ -144,3 +144,42 @@ class TestGhNote(unittest.TestCase):
     def test_note_until_gh_is_allowed(self):
         self.assertIn("allow_commands: [gh]", self.output([]))
         self.assertNotIn("allow_commands: [gh]", self.output(["gh"]))
+
+
+class TestRoleCapWarning(unittest.TestCase):
+    """#544: check warns when the resolved role body reaches 90% of the hard cap."""
+
+    def output(self, chars):
+        import contextlib
+        import io
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            role_path = Path(tmp) / "long.md"
+            role_path.write_text(
+                f"---\nname: long\ndescription: Long role.\n---\n{'x' * chars}\n",
+                encoding="utf-8")
+            cfg = AgentConfig.from_dict({
+                "agent": {"name": "deepseek_bot", "alias": "DeepSeek", "bot_token": "1:x",
+                          "home_channel_id": -1001234567890, "admin_user_id": 1,
+                          "role": str(role_path)},
+                "adapter": {"type": "echo", "cwd": "."}})
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = asyncio.run(cli._check(cfg))
+        return code, out.getvalue()
+
+    def test_warns_at_90_percent_of_the_cap(self):
+        from swarmly.telegram.roles import MAX_INSTRUCTIONS_CHARS
+        code, text = self.output(MAX_INSTRUCTIONS_CHARS * 9 // 10)
+        self.assertEqual(code, 0)
+        self.assertIn("NOTES:", text)
+        self.assertIn("5400 characters", text)
+        self.assertIn("90% of the 6000-character cap", text)
+        self.assertIn("trim", text.lower())
+
+    def test_stays_quiet_below_90_percent(self):
+        from swarmly.telegram.roles import MAX_INSTRUCTIONS_CHARS
+        code, text = self.output(MAX_INSTRUCTIONS_CHARS * 9 // 10 - 1)
+        self.assertEqual(code, 0)
+        self.assertNotIn("6000-character cap", text)

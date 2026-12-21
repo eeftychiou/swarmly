@@ -154,6 +154,12 @@ class TestSharedRoleRules(unittest.TestCase):
             with self.subTest(role=name):
                 self.assertLessEqual(len(load_role(name).instructions), cap)
 
+    def test_every_builtin_role_body_is_at_most_5000_chars(self):
+        """#544: every built-in role leaves headroom under the 6,000-char hard cap."""
+        for name in BUILTIN_ROLES:
+            with self.subTest(role=name):
+                self.assertLessEqual(len(load_role(name).instructions), 5000)
+
     def test_dispatcher_nudge_and_admin_deploys_rules(self):
         coord = flat("coordinator")
         self.assertIn("You are the one dispatcher", coord)
