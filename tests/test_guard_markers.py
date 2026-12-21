@@ -175,7 +175,7 @@ class EscapedMarkerTests(unittest.TestCase):
 
     def test_json_input_with_unicode_escaped_marker_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
-            for marker in (mg.QA_STANDIN_MARKER, mg.ELIGIBLE_MARKER):
+            for index, marker in enumerate((mg.QA_STANDIN_MARKER, mg.ELIGIBLE_MARKER)):
                 raw, escaped = self.escaped_body(marker)
                 for label, payload in (
                     ("flat", {"body": raw}),
@@ -183,7 +183,7 @@ class EscapedMarkerTests(unittest.TestCase):
                     ("key", {raw: "value"}),
                 ):
                     with self.subTest(marker=marker[:20], payload=label):
-                        path = Path(tmp) / f"{marker[:20]}_{label}.json"
+                        path = Path(tmp) / f"marker{index}_{label}.json"
                         text = json.dumps(payload).replace("<", "\\u003c")
                         self.assertNotIn(marker, text)
                         path.write_text(text, encoding="utf-8")
