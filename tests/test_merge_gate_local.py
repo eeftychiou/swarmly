@@ -92,11 +92,14 @@ class LocalMergeGateTests(unittest.TestCase):
 
     def view(self, comments=(), *, files=("feature.txt",), head=None, number=42):
         head = self.head if head is None else head
+        flat = []
+        for item in comments:
+            flat.extend(item if isinstance(item, (list, tuple)) else [item])
         return {
             "headRefOid": head, "number": number,
             "url": f"https://github.com/eeftychiou/swarmly/pull/{number}",
             "files": [{"path": path} for path in files],
-            "comments": [{"body": body} for body in comments],
+            "comments": [{"body": body} for body in flat],
             "statusCheckRollup": [{"name": "lint", "status": "COMPLETED",
                                    "conclusion": "SUCCESS"}],
             "commits": [{"authors": [{"name": "DeepSeek"}]}],
@@ -105,8 +108,8 @@ class LocalMergeGateTests(unittest.TestCase):
 
     def passing_comments(self, head=None):
         head = self.head if head is None else head
-        return (f"Reviewed at {head[:7]}.\nVerdict: merge.\n"
-                f"QA: pass at {head[:7]}.\n— Claudebot")
+        return [f"Reviewed at {head[:7]}.\nVerdict: merge.\n— Claudebot",
+                f"QA: pass at {head[:7]}.\n— Antigravity"]
 
     def pre_push(self, prs, view=None, *, views=None, local_tip=None, remote=None,
                  real_gh=None, list_code=0, role="coordinator", branch="main",

@@ -17881,12 +17881,13 @@ class AgentChannel:
             return None
 
     def _publish_merge_eligibility(self) -> Optional[Path]:
-        """Write the project's role-holders for the merge gate (#647).
+        """Write the project's role-holders and stand-ins for the merge gate (#647, #541).
 
         These are the **role-holders**, not a live-online list: the guard freezes them on the
         PR at its first verdict, which is what makes a peer going offline later irrelevant.
-        The snapshot is read before the adapter runs, so a verdict this turn posts sees the
-        roster this turn was given.
+        The snapshot also carries the current stand-ins, so the guard can post the QA
+        stand-in declaration bound to the PR and head. The snapshot is read before the
+        adapter runs, so a verdict this turn posts sees the roster this turn was given.
         """
         path = _state_file(self.config, "merge-eligible")
         if path is None:
@@ -17898,10 +17899,13 @@ class AgentChannel:
                 continue
             bots[name] = [part.strip() for part in str(role or "").split(",")
                           if part.strip()]
+        stand_ins = [{"frozen": frozen, "role": role, "stand_in": who}
+                     for frozen, (role, who) in sorted(self.stand_ins().items())]
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_suffix(f".tmp-{os.getpid()}")
-            tmp.write_text(json.dumps({"bots": bots, "at": time.time()},
+            tmp.write_text(json.dumps({"bots": bots, "stand_ins": stand_ins,
+                                       "at": time.time()},
                                       indent=1, sort_keys=True), encoding="utf-8")
             os.replace(tmp, path)
         except OSError:

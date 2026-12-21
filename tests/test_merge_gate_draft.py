@@ -19,16 +19,17 @@ HEAD = "95de3e0bc3af50ba13b6f3cf909c003e2519f40c"
 REASON = "a non-draft PR (it is still a draft)"
 
 
-def comment(who="Claudebot"):
-    return (f"Reviewed at {HEAD[:7]}.\n**Verdict: merge.**\n"
-            f"QA: pass at {HEAD[:7]}.\n— {who}")
+def comments():
+    """A reviewer's merge verdict and a QA pass from separate non-author bots."""
+    return [f"Reviewed at {HEAD[:7]}.\n**Verdict: merge.**\n— Reasonix",
+            f"QA: pass at {HEAD[:7]}.\n— Codex"]
 
 
 def view(*, draft=None):
     out = {
         "headRefOid": HEAD, "number": 547,
         "url": "https://github.com/eeftychiou/swarmly/pull/547",
-        "comments": [{"body": comment()}],
+        "comments": [{"body": body} for body in comments()],
         "statusCheckRollup": [{"name": "lint", "status": "COMPLETED",
                                "conclusion": "SUCCESS"}],
         "commits": [{"authors": [{"name": "DeepSeek"}]}],

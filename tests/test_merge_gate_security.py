@@ -18,12 +18,14 @@ from tests.test_telegram_channel import make_config
 HEAD = "95de3e0bc3af50ba13b6f3cf909c003e2519f40c"
 
 
-def comment(who="Claudebot", *, security=None, head=HEAD):
-    lines = [f"Reviewed at {head[:7]}.", "**Verdict: merge.**", f"QA: pass at {head[:7]}."]
+def comment(who="Claudebot", *, security=None, head=HEAD, qa_who="Antigravity"):
+    """The review verdict (and optional security line) by *who*, plus a separate QA pass."""
+    lines = [f"Reviewed at {head[:7]}.", "**Verdict: merge.**"]
     if security:
         lines.append(f"Security: {security} at {head[:7]}.")
     lines.append(f"— {who}")
-    return {"body": "\n".join(lines)}
+    return [{"body": "\n".join(lines)},
+            {"body": f"QA: pass at {head[:7]}.\n— {qa_who}"}]
 
 
 def security_only(said, who="Claudebot", head=HEAD):
@@ -56,27 +58,27 @@ class SecurityGateTests(unittest.TestCase):
     def test_a_listed_path_needs_a_security_pass(self):
         with TemporaryDirectory() as tmp:
             why = mg.check("gh", ["pr", "merge", "547"], env(tmp, GUARD),
-                           view=view([comment()], files=GUARD))
+                           view=view([*comment()], files=GUARD))
         self.assertIsNotNone(why)
         self.assertIn("Security: pass", why)
 
     def test_a_security_pass_from_a_non_author_allows_the_merge(self):
         with TemporaryDirectory() as tmp:
             why = mg.check("gh", ["pr", "merge", "547"], env(tmp, GUARD),
-                           view=view([comment(security="pass")], files=GUARD))
+                           view=view([*comment(security="pass")], files=GUARD))
         self.assertIsNone(why)
 
     def test_a_security_block_refuses(self):
         with TemporaryDirectory() as tmp:
             why = mg.check("gh", ["pr", "merge", "547"], env(tmp, GUARD),
-                           view=view([comment(security="block")], files=GUARD))
+                           view=view([*comment(security="block")], files=GUARD))
         self.assertIsNotNone(why)
         self.assertIn("Security: block", why)
 
     def test_the_authors_security_pass_is_not_counted(self):
         with TemporaryDirectory() as tmp:
             why = mg.check("gh", ["pr", "merge", "547"], env(tmp, GUARD),
-                           view=view([comment(who="DeepSeek", security="pass")],
+                           view=view([*comment(who="DeepSeek", security="pass")],
                                      files=GUARD))
         self.assertIsNotNone(why)
         self.assertIn("Security: pass", why)
@@ -84,19 +86,19 @@ class SecurityGateTests(unittest.TestCase):
     def test_a_pr_outside_the_paths_needs_no_security(self):
         with TemporaryDirectory() as tmp:
             why = mg.check("gh", ["pr", "merge", "547"], env(tmp, GUARD),
-                           view=view([comment()], files=["README.md"]))
+                           view=view([*comment()], files=["README.md"]))
         self.assertIsNone(why)
 
     def test_a_standalone_security_pass_is_read(self):
         with TemporaryDirectory() as tmp:
             why = mg.check("gh", ["pr", "merge", "547"], env(tmp, GUARD),
-                           view=view([comment(), security_only("pass")], files=GUARD))
+                           view=view([*comment(), security_only("pass")], files=GUARD))
         self.assertIsNone(why)
 
     def test_a_standalone_security_block_refuses(self):
         with TemporaryDirectory() as tmp:
             why = mg.check("gh", ["pr", "merge", "547"], env(tmp, GUARD),
-                           view=view([comment(), security_only("block")], files=GUARD))
+                           view=view([*comment(), security_only("block")], files=GUARD))
         self.assertIsNotNone(why)
         self.assertIn("Security: block", why)
 
@@ -107,14 +109,14 @@ class SecurityGateTests(unittest.TestCase):
             for path in (GUARD[0], ".github/workflows/ci.yml"):
                 with self.subTest(path=path):
                     why = mg.check("gh", ["pr", "merge", "547"], bare,
-                                   view=view([comment()], files=[path]))
+                                   view=view([*comment()], files=[path]))
                     self.assertIsNotNone(why)
                     self.assertIn("Security: pass", why)
 
     def test_an_empty_list_disables_the_requirement(self):
         with TemporaryDirectory() as tmp:
             why = mg.check("gh", ["pr", "merge", "547"], env(tmp, []),
-                           view=view([comment()], files=GUARD))
+                           view=view([*comment()], files=GUARD))
         self.assertIsNone(why)
 
 
