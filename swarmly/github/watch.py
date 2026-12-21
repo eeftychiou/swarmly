@@ -29,6 +29,7 @@ from swarmly.github.client import (GitHubClient, GitHubError, IssueClose, Notifi
                                   PRChecks)
 from swarmly.telegram.adapters.base import IncomingMessage
 from swarmly.telegram.config import AgentConfig, ProjectSettings
+from swarmly.telegram.merge_gate import is_docs_only
 from swarmly.telegram.projects import (ProjectRouter, project_fallback_topic,
                                        project_home_topic, project_members)
 from swarmly.github.monitor_text import fenced_titles, safe_title
@@ -2665,6 +2666,30 @@ class GitHubWatcher:
     _TEST_REMOVED = re.compile(r"^-\s*(?:async\s+)?def\s+test_", re.M)
     _TEST_ADDED = re.compile(r"^\+\s*(?:async\s+)?def\s+test_", re.M)
     _SKIP_ADDED = re.compile(r"^\+.*(?:@unittest\.skip|@pytest\.mark\.skip|\.skipTest\()", re.M)
+    _RED_HEADING = re.compile(r"(?im)^\s*(?:#+\s*)?Red\b\s*:?\s*$")
+    _RED_INLINE = re.compile(r"(?im)^\s*Red\s*:\s*\S+")
+    _NO_RED_REASON = re.compile(
+        r"(?im)^\s*(?:#+\s*)?(?:No\s*[- ]?red|Red\s*(?:exempt|skipped|n/?a))\s*:\s*\S+")
+    _EXEMPT_REASON = re.compile(
+        r"(?i)\b(?:refactor(?:ing)?|infra(?:structure)?|docs[- ]only|no[- ]red[- ]step"
+        r"|no\s+behaviou?r\s+change)\b")
+    _NEXT_HEADING = re.compile(r"(?m)^\s*#{1,6}\s+\S")
+
+    @classmethod
+    def _has_red_or_reason(cls, body: str) -> bool:
+        """Whether *body* includes a non-empty ``Red:`` block or a stated no-red reason (#546)."""
+        text = str(body or "")
+        if cls._RED_INLINE.search(text) or cls._NO_RED_REASON.search(text):
+            return True
+        if cls._EXEMPT_REASON.search(text):
+            return True
+        match = cls._RED_HEADING.search(text)
+        if not match:
+            return False
+        rest = text[match.end():]
+        next_heading = cls._NEXT_HEADING.search(rest)
+        section = rest[:next_heading.start()] if next_heading else rest
+        return bool(section.strip())
 
     async def _check_new_prs(self, project: Any, router: Optional[ProjectRouter],
                              outcome: GitHubPollOutcome) -> None:
@@ -2723,6 +2748,11 @@ class GitHubWatcher:
                 findings.append(f"it removes {removed - added} more test function(s) than it adds")
             if self._SKIP_ADDED.search(diff or ""):
                 findings.append("it adds a test skip")
+            files = pr.get("files")
+            if isinstance(files, list) and files and not is_docs_only(files):
+                if not self._has_red_or_reason(str(pr.get("body") or "")):
+                    findings.append("it has no `Red:` block and no stated no-red reason "
+                                    "(for refactors/infra, add `No red: <reason>`)")
             if not findings:
                 continue
             text = (f"Transport check on #{number} at {head[:7]}: " + "; ".join(findings)
