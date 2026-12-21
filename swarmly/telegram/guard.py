@@ -103,16 +103,121 @@ def _push_targets_protected(args: Sequence[str], current_branch: Optional[str]) 
     return False
 
 
+#: The gh flags whose value is a file (or API field `key=@file`) a marker could hide in.
+_PAYLOAD_FILE_FLAGS = ("--body-file", "--notes-file", "--input")
+_PAYLOAD_FIELD_FLAGS = ("-F", "--field", "--raw-field", "-f")
+
+
+def _merge_gate_markers() -> "tuple[str, ...]":
+    """The transport's PR marker comments (#541), so a bot cannot forge them."""
+    try:
+        if __package__:
+            from . import merge_gate
+            return (str(merge_gate.ELIGIBLE_MARKER), str(merge_gate.QA_STANDIN_MARKER))
+    except Exception:                              # noqa: BLE001 - loaded as a script
+        pass
+    parent = str(Path(__file__).resolve().parent)
+    if parent not in sys.path:
+        sys.path.insert(0, parent)
+    try:
+        import merge_gate
+        return (str(merge_gate.ELIGIBLE_MARKER), str(merge_gate.QA_STANDIN_MARKER))
+    except Exception:                              # noqa: BLE001 - keep refusing the literals
+        return ("<!-- swarmly-eligibility:", "<!-- swarmly-qa-standin:")
+
+
+def _payload_sources(args: Sequence[str]) -> "list[str]":
+    """File paths (or ``-`` stdin) a gh call reads a comment body or API field from."""
+    words = list(args)
+    out: "list[str]" = []
+    i = 0
+    while i < len(words):
+        word = words[i]
+        name, sep, inline = word.partition("=")
+        if name in _PAYLOAD_FILE_FLAGS:
+            if sep:
+                out.append(inline)
+                i += 1
+            elif i + 1 < len(words):
+                out.append(words[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        if word.startswith("-F") and not word.startswith("--") and len(word) > 2:
+            value = word[2:].removeprefix("=")
+            _, eq, rhs = value.partition("=")
+            if eq:
+                if rhs.startswith("@"):
+                    out.append(rhs[1:])
+            else:
+                out.append(value)              # -F<file> attached shorthand
+            i += 1
+            continue
+        if name in _PAYLOAD_FIELD_FLAGS:
+            if sep:
+                value = inline
+                i += 1
+            elif i + 1 < len(words):
+                value = words[i + 1]
+                i += 2
+            else:
+                i += 1
+                continue
+            if name in ("-F", "--field"):
+                _, eq, rhs = value.partition("=")
+                if eq:
+                    if rhs.startswith("@"):
+                        out.append(rhs[1:])
+                else:
+                    out.append(value)          # gh pr comment -F <file>
+            continue
+        i += 1
+    return out
+
+
+def _marker_write_refusal(args: Sequence[str]) -> Optional[str]:
+    """Why *args* may not write a transport merge-gate marker (#541 security)."""
+    markers = _merge_gate_markers()
+    message = ("the transport owns the merge-gate marker comments (`swarmly-eligibility` / "
+               "`swarmly-qa-standin`); a bot may not write them")
+    for word in args:
+        if any(marker in str(word) for marker in markers):
+            return message
+    for source in _payload_sources(args):
+        if not source or source == "-":
+            return ("the guard cannot inspect a gh body/field read from stdin; pass the "
+                    "text as an argument or a regular file")
+        path = Path(source)
+        try:
+            if not path.exists():
+                continue                       # real gh reports the missing file itself
+            if not path.is_file():
+                return ("the guard cannot inspect a non-regular gh body/field source; pass "
+                        "a regular file or text")
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if any(marker in text for marker in markers):
+            return message
+    return None
+
+
 def refusal(role: str, tool: str, args: Sequence[str],
             current_branch: Optional[str] = None) -> Optional[str]:
     """Why ``role`` may not run ``tool args``, or None when it may."""
     role = (role or "").strip().lower()
-    if not role or role == "coordinator":
+    if not role:
         return None
     if tool == "git":
         args = split_git(args)[1]
     elif tool == "gh":
+        marker = _marker_write_refusal(args)
+        if marker:
+            return marker
         args = split_gh(args)[1]             # `gh -R owner/repo pr merge 5` is a merge (#232)
+    if role == "coordinator":
+        return None
     words = [w.lower() for w in _words(args)]
     if tool == "gh" and words[:2] == ["pr", "merge"]:
         return (f"the {role} does not merge pull requests; say it is ready and the "
@@ -264,35 +369,74 @@ def _comment_body(args: Sequence[str]) -> str:
     return ""
 
 
-def _freeze_eligibility(real: str, args: Sequence[str], body: str, gate: Any) -> bool:
-    """Post the frozen eligible set on the PR at its first verdict (#647).
+def _comment_records(real: str, args: Sequence[str], body: str, gate: Any) -> None:
+    """Post the transport's PR records after a verdict comment (#647, #541).
 
-    The record rides the PR itself, not this bot's state folder: the reviewer and the merger
-    are different bots, and a per-bot ledger is invisible to the other one (#681 review).
+    At the first verdict on a head this freezes the eligible role-holders on the PR, so the
+    reviewer's bot and the merger's bot read the same snapshot. At a QA pass by a declared QA
+    stand-in, or by the sole eligible verifier below three, it also posts the QA stand-in
+    declaration bound to repo#PR + head + alias, never for the PR author. Both records ride
+    the PR itself, not this bot's state folder: the reviewer and the merger are different
+    bots, and a per-bot ledger is invisible to the other one (#681 review).
     """
     pr = _comment_pr(split_gh(args)[1])
     if not pr:
-        return False
-    repo = _repo_entry(args)
-    code, out = _gh_run([real, *repo, "pr", "view", pr, "--json", "headRefOid,comments"])
+        return
+    repo_args = _repo_entry(args)
+    code, out = _gh_run([real, *repo_args, "pr", "view", pr, "--json",
+                         "headRefOid,comments,commits,url,number"])
     if code != 0:
-        return False
+        return
     try:
         view = json.loads(out)
     except ValueError:
-        return False
+        return
     if not isinstance(view, dict):
-        return False
+        return
     head = str(view.get("headRefOid") or "")
     named = gate.head_in_body(body, head)
-    if not named or gate.eligibility_from_view(view, named, authors=gate._authors(view)):
-        return False                            # not this head, or already frozen: first wins
-    bots = gate.load_eligibility(dict(os.environ))
-    if not bots:
-        return False
-    record = gate.eligibility_record(named, bots)
-    code, _out = _gh_run([real, *repo, "pr", "comment", pr, "--body", record])
-    return code == 0
+    if not named:
+        return                                  # not this head: nothing to freeze
+    authors = gate._authors(view)
+    env = dict(os.environ)
+    if not gate.eligibility_from_view(view, named, authors=authors):
+        bots = gate.load_eligibility(env)
+        if bots:
+            record = gate.eligibility_record(named, bots)
+            _gh_run([real, *repo_args, "pr", "comment", pr, "--body", record])
+    _declare_qa_standin(real, pr, repo_args, body, gate, view, head, authors, env)
+
+
+def _declare_qa_standin(real: str, pr: str, repo_args: Sequence[str], body: str,
+                        gate: Any, view: Mapping[str, Any], head: str, authors: set,
+                        env: Mapping[str, str]) -> None:
+    """Post the QA stand-in declaration on a QA pass when the transport declares one (#541)."""
+    if gate.qa_statement(body) != "pass":
+        return
+    alias = str(env.get(ALIAS_ENV) or "").strip()
+    if not alias or alias.lower() in authors:
+        return                                  # a stand-in is never the PR author
+    standins = gate.load_standins(env).get(alias.lower(), [])
+    is_qa = any(str(row.get("role") or "").strip().lower() in gate.QA_ROLES
+                for row in standins)
+    verifiers = gate.eligible_verifiers(gate.load_eligibility(env), authors)
+    sole = alias.lower() in verifiers and len(verifiers) < 3
+    if not (is_qa or sole):
+        return
+    repo_name, num = gate._pr_identity(
+        view, pr_repo=gate._repo_from_args(list(repo_args)),
+        pr_number=int(pr) if pr.isdigit() else None)
+    if not repo_name or num is None:
+        return                                  # cannot bind it to repo#PR: fail closed
+    if alias.lower() in gate.qa_standins_from_view(
+            view, head, authors=authors, pr_repo=repo_name, pr_number=num):
+        return                                  # already declared for this PR and head
+    covers = sorted({str(row.get("frozen") or "").strip() for row in standins
+                     if str(row.get("frozen") or "").strip()})
+    record = gate.qa_standin_record(
+        head, alias, repo=repo_name, pr=int(num), covers=covers,
+        reason="stand-in" if is_qa else "sole-verifier")
+    _gh_run([real, *repo_args, "pr", "comment", pr, "--body", record])
 
 
 def _gh_run(argv: Sequence[str]) -> "tuple[int, str]":
@@ -604,10 +748,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             body = _comment_body(split_gh(args)[1])
             if merge_gate.verdict_comment(body):
                 try:
-                    _freeze_eligibility(real, args, body, merge_gate)
+                    _comment_records(real, args, body, merge_gate)
                 except Exception:                  # noqa: BLE001 - the comment already posted
-                    print("swarmly guard: the eligibility record failed; the gate falls "
-                          "back to the live role-holders", file=sys.stderr)
+                    print("swarmly guard: the comment records failed; the gate falls "
+                          "back to the live role-holders/stand-ins", file=sys.stderr)
     # `gh -R owner/repo pr merge 5` merges just as `gh pr merge 5` does, so the comment goes
     # by the subcommand found after the global options -- and repeats that prefix on its own
     # calls, or the SHA and the comment would name this checkout's repository instead (#232).

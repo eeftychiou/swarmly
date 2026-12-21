@@ -231,7 +231,8 @@ class TestTheMergeGateThroughTheGuard(unittest.TestCase):
         self.assertIn("own authors", done.stderr)
 
     def test_a_signed_reviewer_verdict_merges(self):
-        done = self.merge("8", comments=["0636b79 Verdict: merge.\nQA: pass at 0636b79.\n— Reasonix"])
+        done = self.merge("8", comments=["0636b79 Verdict: merge.\n— Reasonix",
+                                         "QA: pass at 0636b79.\n— Antigravity"])
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("merged", done.stdout)
 

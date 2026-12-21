@@ -66,7 +66,10 @@ def _pr_view(*, head=HEAD, files=(), url="https://github.com/eeftychiou/swarmly/
         "url": url,
         "number": number,
         "statusCheckRollup": [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
-        "comments": [{"body": f"Head {head[:7]}: Verdict: merge.\nQA: pass at {head[:7]}.\n— Reasonix"}],
+        "comments": [
+            {"body": f"Head {head[:7]}: Verdict: merge.\n— Reasonix"},
+            {"body": f"QA: pass at {head[:7]}.\n— Antigravity"},
+        ],
         "commits": [{"authors": [{"name": "Codex"}]}],
         "files": [{"path": p} for p in files],
     }
@@ -548,7 +551,7 @@ class TestMergeGateProtectedPaths(unittest.TestCase):
         self.assertEqual(mg.evaluate(view, quarantined={"codex"}), [])
         self.assertEqual(
             mg.evaluate(view, quarantined={"reasonix"}),
-            ["a reviewer's merge verdict", "a QA pass",
+            ["a reviewer's merge verdict",
              "(a verdict signed by a quarantined bot was not counted)"])
 
     def test_merge_gate_check_reads_the_quarantine_file(self):
@@ -567,10 +570,13 @@ class TestMergeGateProtectedPaths(unittest.TestCase):
 
     def test_a_quarantined_bot_is_blocked_by_its_signature_name(self):
         view = _pr_view()
-        view["comments"] = [{"body": f"Head {HEAD[:7]}: Verdict: merge.\nQA: pass at {HEAD[:7]}.\n— Claudebot"}]
+        view["comments"] = [
+            {"body": f"Head {HEAD[:7]}: Verdict: merge.\n— Claudebot"},
+            {"body": f"QA: pass at {HEAD[:7]}.\n— Antigravity"},
+        ]
         self.assertEqual(mg.evaluate(view, quarantined={"claude"}), [])       # alias only
         self.assertEqual(mg.evaluate(view, quarantined={"claude", "claudebot"}),
-                         ["a reviewer's merge verdict", "a QA pass",
+                         ["a reviewer's merge verdict",
                           "(a verdict signed by a quarantined bot was not counted)"])
 
     def test_the_quarantine_file_carries_aliases_and_signatures(self):
@@ -759,9 +765,11 @@ sys.exit(2)
                 "headRefOid": pr_head, "number": 1,
                 "url": "https://github.com/owner/repo/pull/1",
                 "files": [{"path": "AGENTS.md"}], "changedFiles": 1,
-                "comments": [{"body": (f"Reviewed at {pr_head[:7]}.\nVerdict: merge.\n"
-                                       f"QA: pass at {pr_head[:7]}.\nSecurity: pass\n"
-                                       "— Claudebot")}],
+                "comments": [
+                    {"body": (f"Reviewed at {pr_head[:7]}.\nVerdict: merge.\n"
+                              "Security: pass\n— Claudebot")},
+                    {"body": f"QA: pass at {pr_head[:7]}.\n— Antigravity"},
+                ],
                 "statusCheckRollup": [{"name": "lint", "status": "COMPLETED",
                                        "conclusion": "SUCCESS"}],
                 "commits": [{"authors": [{"name": "DeepSeek"}]}],

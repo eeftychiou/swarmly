@@ -63,17 +63,21 @@ class PatchSignatureTests(unittest.TestCase):
         return new_base, run_git(self.repo, "rev-parse", "HEAD", env=self.env)
 
     def view(self, head, base, *comments):
+        flat = []
+        for item in comments:
+            flat.extend(item if isinstance(item, (list, tuple)) else [item])
         return {"headRefOid": head, "baseRefOid": base,
                 "statusCheckRollup": [{"name": "lint", "status": "COMPLETED",
                                        "conclusion": "SUCCESS"}],
-                "comments": [{"body": body} for body in comments],
+                "comments": [{"body": body} for body in flat],
                 "commits": [{"authors": [{"name": "Claudebot"}]}],
                 "files": [{"path": "b.txt"}],
                 "url": "https://github.com/owner/repo/pull/1", "number": 1}
 
     def body(self, head=None):
-        return (f"Reviewed at {(head or self.old_head)[:7]}.\nVerdict: merge.\nQA: pass."
-                + SIGN)
+        at = (head or self.old_head)[:7]
+        return [f"Reviewed at {at}.\nVerdict: merge.\n— Antigravity",
+                f"QA: pass at {at}.\n— Codex"]
 
     def test_a_clean_rebase_keeps_the_signature(self):
         old = mg.patch_signature(self.base, self.old_head, cwd=str(self.repo), env=self.env)
