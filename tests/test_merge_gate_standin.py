@@ -105,6 +105,18 @@ class StandinDeclarationTests(unittest.TestCase):
         missing = mg.evaluate(view([declaration(), verdict()]), eligible=TWO)
         self.assertTrue(any("different bots" in item for item in missing), missing)
 
+    def test_a_declaration_naming_an_author_is_ignored(self):
+        pr_view = view([verdict(), declaration(alias="DeepSeek")])
+        self.assertEqual(mg.qa_standins_from_view(
+            pr_view, HEAD, authors=("DeepSeek",)), set())
+
+    def test_a_view_without_a_pr_identity_fails_closed(self):
+        pr_view = view([verdict(), declaration()], authors=("Antigravity",))
+        pr_view.pop("url")
+        pr_view.pop("number")
+        missing = mg.evaluate(pr_view, eligible=THREE)
+        self.assertTrue(any("different bots" in item for item in missing), missing)
+
     def test_a_declaration_without_a_readable_eligibility_snapshot_fails_closed(self):
         missing = mg.evaluate(view([verdict(), declaration()]))
         self.assertTrue(any("eligibility snapshot" in item for item in missing), missing)
@@ -209,6 +221,51 @@ class GuardStandinDeclarationTests(unittest.TestCase):
             env = {"SWARMLY_ALIAS": "Claudebot",
                    "SWARMLY_MERGE_ELIGIBLE_FILE": self.eligible(tmp, THREE)}
             body = verdict(who="Claudebot")["body"]
+            rows = self.declarations(self.run_guard(env, view([]), body))
+        self.assertEqual(rows, [])
+
+    def test_the_guard_will_not_declare_a_standin_who_authored_the_pr(self):
+        with TemporaryDirectory() as tmp:
+            env = {"SWARMLY_ALIAS": "Reasonix",
+                   "SWARMLY_MERGE_ELIGIBLE_FILE": self.eligible(
+                       tmp,
+                       {"Codex": ["qa-tester"], "Reasonix": ["reviewer"],
+                        "DeepSeek": ["developer"]},
+                       [{"frozen": "Codex", "role": "qa-tester",
+                         "stand_in": "Reasonix"}])}
+            body = verdict(who="Reasonix")["body"]
+            pr_view = view([], authors=("Reasonix",))
+            rows = self.declarations(self.run_guard(env, pr_view, body))
+        self.assertEqual(rows, [])
+
+    def test_the_guard_does_not_declare_a_non_verifier_below_three(self):
+        with TemporaryDirectory() as tmp:
+            env = {"SWARMLY_ALIAS": "DeepSeek",
+                   "SWARMLY_MERGE_ELIGIBLE_FILE": self.eligible(tmp, TWO)}
+            body = verdict(who="DeepSeek")["body"]
+            rows = self.declarations(self.run_guard(env, view([]), body))
+        self.assertEqual(rows, [])
+
+    def test_the_guard_does_not_declare_when_the_pr_identity_is_unreadable(self):
+        with TemporaryDirectory() as tmp:
+            env = {"SWARMLY_ALIAS": "Claudebot",
+                   "SWARMLY_MERGE_ELIGIBLE_FILE": self.eligible(tmp, TWO)}
+            body = verdict(who="Claudebot")["body"]
+            pr_view = view([])
+            pr_view.pop("url")
+            pr_view.pop("number")
+            pr_view.pop("commits")
+            rows = self.declarations(self.run_guard(env, pr_view, body))
+        self.assertEqual(rows, [])
+
+    def test_the_guard_does_not_declare_from_a_malformed_standin_snapshot(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "merge-eligible.json"
+            path.write_text(json.dumps({"bots": THREE, "stand_ins": [{"role": "qa-tester"}]}),
+                            encoding="utf-8")
+            env = {"SWARMLY_ALIAS": "Reasonix",
+                   "SWARMLY_MERGE_ELIGIBLE_FILE": str(path)}
+            body = verdict(who="Reasonix")["body"]
             rows = self.declarations(self.run_guard(env, view([]), body))
         self.assertEqual(rows, [])
 
