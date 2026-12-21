@@ -1,10 +1,11 @@
-"""Per-PR separation in the merge gate (#647).
+"""Per-PR separation in the merge gate (#647, #541).
 
-The author may not give a verdict on its own PR, the merger may not be the author, and when
-three or more eligible role-holders are up the review and QA must come from different bots.
-With fewer, one bot may give both and the merge is marked *single verifier*. Eligibility is
-frozen on the PR at the first verdict, so a peer going offline later cannot change the result
-and the reviewer's bot and the merger's bot read the same record.
+The author may not give a verdict on its own PR, the merger may not be the author, and one
+bot may give both review and QA only when the transport posted a stand-in declaration on the
+PR bound to its repo, head and alias, with a readable eligibility snapshot (#541). That merge
+is marked *single verifier*. Eligibility and the declaration are frozen on the PR at the
+first verdict, so a peer going offline later cannot change the result and the reviewer's bot
+and the merger's bot read the same records.
 """
 
 from __future__ import annotations
@@ -36,6 +37,13 @@ def verdict(body_head=HEAD, who="Claudebot", *, review=True, qa=True):
         lines.append(f"QA: pass at {body_head[:7]}.")
     lines.append(f"— {who}")
     return {"body": "\n".join(lines)}
+
+
+def declaration(head=HEAD, alias="Claudebot", *, repo="eeftychiou/swarmly", pr=547):
+    payload = {"alias": alias, "covers": [], "head": head, "pr": pr,
+               "reason": "stand-in", "repo": repo}
+    return {"body": ("<!-- swarmly-qa-standin: " + json.dumps(payload, sort_keys=True)
+                     + " -->\nQA stand-in declaration for this PR and head.")}
 
 
 def view(comments, *, authors=("Antigravity",), files=None):
@@ -90,29 +98,31 @@ class SeparationTests(unittest.TestCase):
             self.assertIsNotNone(why)
             self.assertIn("a reviewer and a QA from different bots", why)
 
-    def test_two_bots_may_share_and_the_merge_is_single_verifier(self):
+    def test_a_declared_standin_with_two_bots_merges_marked_single_verifier(self):
         with TemporaryDirectory() as tmp:
             env = self.env(Path(tmp) / "merger", TWO)
             outcome = {}
             why = mg.check("gh", ["pr", "merge", "547"], env,
-                           view=view([verdict()]), outcome=outcome)
+                           view=view([verdict(), declaration()]), outcome=outcome)
             self.assertIsNone(why)
             self.assertTrue(outcome.get("single_verifier"))
             self.assertEqual(outcome.get("who"), "Claudebot")
 
     def test_a_peer_offline_after_the_first_verdict_does_not_change_the_result(self):
         with TemporaryDirectory() as tmp:
-            # The reviewer's bot froze THREE on the PR; the merger's bot now sees TWO live.
+            # The reviewer's bot froze THREE and declared the stand-in on the PR; the
+            # merger's bot now sees TWO live: the PR records decide, so it still merges.
             record = mg.eligibility_record(HEAD, THREE)
-            pr_view = view([verdict(), {"body": record}])
+            pr_view = view([verdict(), {"body": record}, declaration()])
             env = self.env(Path(tmp) / "merger", TWO)
-            why = mg.check("gh", ["pr", "merge", "547"], env, view=pr_view)
-            self.assertIsNotNone(why)                # the PR record is what the gate reads
-            self.assertIn("different bots", why)
+            outcome = {}
+            self.assertIsNone(mg.check("gh", ["pr", "merge", "547"], env,
+                                       view=pr_view, outcome=outcome))
+            self.assertTrue(outcome.get("single_verifier"))
 
             # The other direction: frozen at TWO, three live now -> still single verifier.
             record = mg.eligibility_record(HEAD, TWO)
-            pr_view = view([verdict(), {"body": record}])
+            pr_view = view([verdict(), {"body": record}, declaration()])
             env = self.env(Path(tmp) / "merger2", THREE)
             outcome = {}
             self.assertIsNone(mg.check("gh", ["pr", "merge", "547"], env,
@@ -141,7 +151,8 @@ class SeparationTests(unittest.TestCase):
         bots = {"Claudebot": ["reviewer", "qa-tester"],
                 "DeepSeek": ["developer"], "Codex": ["developer"]}
         single = {}
-        missing = mg.evaluate(view([verdict()]), eligible=bots, single=single)
+        missing = mg.evaluate(view([verdict(), declaration()]), eligible=bots,
+                              single=single)
         self.assertEqual(missing, [])
         self.assertTrue(single.get("single_verifier"))
 
@@ -150,8 +161,8 @@ class SeparationTests(unittest.TestCase):
         bots = {"Claudebot": ["reviewer"], "DeepSeek": ["reviewer"],
                 "Codex": ["reviewer"]}
         single = {}
-        missing = mg.evaluate(view([verdict()], authors=("DeepSeek",)), eligible=bots,
-                              single=single)
+        missing = mg.evaluate(view([verdict(), declaration()], authors=("DeepSeek",)),
+                              eligible=bots, single=single)
         self.assertEqual(missing, [])
         self.assertTrue(single.get("single_verifier"))
 
@@ -171,12 +182,10 @@ class SeparationTests(unittest.TestCase):
                                   alias="DeepSeek", eligible=THREE)
             self.assertIn("a coordinator other than the PR's author (DeepSeek)", missing)
 
-    def test_a_shared_reviewer_and_qa_is_allowed_without_a_snapshot(self):
-        """No snapshot means unknown: the gate keeps its old behaviour, it does not guess."""
-        single = {}
-        missing = mg.evaluate(view([verdict()]), single=single)
-        self.assertEqual(missing, [])
-        self.assertFalse(single.get("single_verifier"))
+    def test_a_shared_reviewer_and_qa_without_a_snapshot_fails_closed(self):
+        """No snapshot and no declaration: #541 fails closed instead of guessing."""
+        missing = mg.evaluate(view([verdict()]))
+        self.assertTrue(any("different bots" in item for item in missing), missing)
 
 
 class MergeLineTests(unittest.TestCase):

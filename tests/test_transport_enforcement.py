@@ -317,13 +317,13 @@ class TheNightOf24OctTests(unittest.TestCase):
         self.assertIn("NOT delivered to Antigravity", briefs[0])
         self.assertIn("stand-in Reasonix", briefs[0])
 
-    def test_a_stand_ins_verdict_passes_the_gate_when_it_says_qa(self):
-        """The stand-in note asks for `QA: pass`; a merge verdict alone is not a QA pass."""
+    def test_a_stand_ins_verdict_needs_a_declaration_and_says_qa(self):
+        """The stand-in note asks for `QA: pass`; same signer now needs a declaration (#541)."""
         view = MergeGateTests.view
         bare = f"Re-review at {HEAD[:7]}: 100 passed.\n**Verdict: merge at {HEAD[:7]}.**"
         self.assertEqual(mg.evaluate(view(None, bare + "\n— Reasonix")), ["a QA pass"])
-        self.assertEqual(mg.evaluate(view(None, bare + f"\nQA: pass at {HEAD[:7]}\n— Reasonix")),
-                         [])
+        missing = mg.evaluate(view(None, bare + f"\nQA: pass at {HEAD[:7]}\n— Reasonix"))
+        self.assertTrue(any("different bots" in item for item in missing), missing)
         channel, _ = self.channel()
         self.assertIn("`QA: pass` or `QA: fail`", channel._frozen_peers_note())
 
