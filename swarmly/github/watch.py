@@ -29,6 +29,7 @@ from swarmly.github.client import (GitHubClient, GitHubError, IssueClose, Notifi
                                   PRChecks)
 from swarmly.telegram.adapters.base import IncomingMessage
 from swarmly.telegram.config import AgentConfig, ProjectSettings
+from swarmly.telegram.merge_gate import is_docs_only
 from swarmly.telegram.projects import (ProjectRouter, project_fallback_topic,
                                        project_home_topic, project_members)
 from swarmly.github.monitor_text import fenced_titles, safe_title
@@ -2665,6 +2666,41 @@ class GitHubWatcher:
     _TEST_REMOVED = re.compile(r"^-\s*(?:async\s+)?def\s+test_", re.M)
     _TEST_ADDED = re.compile(r"^\+\s*(?:async\s+)?def\s+test_", re.M)
     _SKIP_ADDED = re.compile(r"^\+.*(?:@unittest\.skip|@pytest\.mark\.skip|\.skipTest\()", re.M)
+    _RED_HEADING = re.compile(
+        r"(?im)^[ \t]*(?:#+[ \t]*)?(?:\*\*[ \t]*Red\b[ \t]*:?[ \t]*\*\*|\*\*Red\*\*[ \t]*:?|Red\b[ \t]*:?)[ \t]*$")
+    _RED_INLINE = re.compile(
+        r"(?im)^[ \t]*(?:#+[ \t]*)?(?:\*\*[ \t]*Red\b[ \t]*:[ \t]*\*\*|\*\*Red\*\*[ \t]*:|Red\b[ \t]*:)[ \t]*(.+)$")
+    _NO_RED_REASON = re.compile(
+        r"(?im)^[ \t]*(?:#+[ \t]*)?(?:\*\*)?(?:No[ \t]*-?[ \t]*red|Red[ \t]*(?:exempt|skipped))\b"
+        r"(?:\*\*)?[ \t]*:[ \t]*(.+)$")
+    _NA_OR_NONE = re.compile(r"(?i)^(?:n/?a|none)\b(.*)$")
+    _NEXT_HEADING = re.compile(r"(?m)^[ \t]*#{1,6}[ \t]+\S")
+
+    @classmethod
+    def _has_red_or_reason(cls, body: str) -> bool:
+        """Whether *body* includes a non-empty ``Red:`` block or a stated no-red reason (#546)."""
+        text = str(body or "")
+        for match in cls._NO_RED_REASON.finditer(text):
+            val = match.group(1).strip(" \t*")
+            if re.search(r"[A-Za-z0-9]{2,}", val):
+                return True
+        for match in cls._RED_INLINE.finditer(text):
+            val = match.group(1).strip(" \t*")
+            if not val:
+                continue
+            na_match = cls._NA_OR_NONE.match(val)
+            if na_match:
+                if re.search(r"[A-Za-z0-9]{2,}", na_match.group(1)):
+                    return True
+                continue
+            return True
+        match = cls._RED_HEADING.search(text)
+        if not match:
+            return False
+        rest = text[match.end():]
+        next_heading = cls._NEXT_HEADING.search(rest)
+        section = rest[:next_heading.start()] if next_heading else rest
+        return bool(section.strip())
 
     async def _check_new_prs(self, project: Any, router: Optional[ProjectRouter],
                              outcome: GitHubPollOutcome) -> None:
@@ -2723,6 +2759,11 @@ class GitHubWatcher:
                 findings.append(f"it removes {removed - added} more test function(s) than it adds")
             if self._SKIP_ADDED.search(diff or ""):
                 findings.append("it adds a test skip")
+            files = pr.get("files")
+            if isinstance(files, list) and files and not is_docs_only(files):
+                if not self._has_red_or_reason(str(pr.get("body") or "")):
+                    findings.append("it has no `Red:` block and no stated no-red reason "
+                                    "(for refactors/infra, add `No red: <reason>`)")
             if not findings:
                 continue
             text = (f"Transport check on #{number} at {head[:7]}: " + "; ".join(findings)
