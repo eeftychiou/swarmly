@@ -200,12 +200,58 @@ class EscapedMarkerTests(unittest.TestCase):
                 raw, escaped = self.escaped_body(marker, escape=escape)
                 query = f'mutation{{addComment(input:{{body:"{escaped}"}}){{clientMutationId}}}}'
                 self.assertNotIn(marker, query)
-                for flag in ("-f", "--raw-field", "--field", "-F"):
-                    with self.subTest(marker=marker[:20], escape=escape, flag=flag):
-                        why = refusal("developer", "gh",
-                                      ["api", "graphql", flag, f"query={query}"])
-                        self.assertIsNotNone(why, flag)
+                shapes = [
+                    ["api", "graphql", "-f", f"query={query}"],
+                    ["api", "graphql", "--raw-field", f"query={query}"],
+                    ["api", "graphql", "--field", f"query={query}"],
+                    ["api", "graphql", "-F", f"query={query}"],
+                    ["api", "graphql", f"--raw-field=query={query}"],
+                    ["api", "graphql", f"--field=query={query}"],
+                    ["api", "graphql", f"-fquery={query}"],
+                    ["api", "graphql", f"-Fquery={query}"],
+                    ["api", "-X", "POST", "graphql", "-f", f"query={query}"],
+                    ["--repo", "eeftychiou/swarmly", "api", "graphql", "-f",
+                     f"query={query}"],
+                ]
+                for args in shapes:
+                    with self.subTest(marker=marker[:20], escape=escape, args=args[:4]):
+                        why = refusal("developer", "gh", args)
+                        self.assertIsNotNone(why, args)
                         self.assertIn("marker", why)
+
+    def test_graphql_escaped_marker_letters_beyond_the_opening_are_refused(self):
+        marker = mg.QA_STANDIN_MARKER
+        raw = marker_body(marker)
+        for escaped in (
+            raw.replace("<!--", "<\\u0021\\u002d\\u002d"),
+            raw.replace("warmly", "w\\u0061rmly"),
+            raw.replace("<!--", "\\u003c\\u0021\\u002d\\u002d"),
+        ):
+            query = f'mutation{{addComment(input:{{body:"{escaped}"}}){{clientMutationId}}}}'
+            self.assertNotIn(marker, query)
+            with self.subTest(escaped=escaped[:20]):
+                why = refusal("developer", "gh",
+                              ["api", "graphql", "-f", f"query={query}"])
+                self.assertIsNotNone(why)
+                self.assertIn("marker", why)
+
+    def test_unreadable_graphql_query_file_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing.graphql"
+            why = refusal("developer", "gh",
+                          ["api", "graphql", "-F", f"query=@{missing}"])
+            self.assertIsNotNone(why)
+            self.assertIn("marker", why)
+
+    def test_non_utf8_json_input_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bad.json"
+            path.write_bytes(b'{"body": "\xff\xfe"}')
+            why = refusal("developer", "gh", [
+                "api", "-X", "POST",
+                "repos/eeftychiou/swarmly/issues/547/comments", "--input", str(path)])
+            self.assertIsNotNone(why)
+            self.assertIn("marker", why)
 
     def test_graphql_query_file_with_escaped_marker_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
