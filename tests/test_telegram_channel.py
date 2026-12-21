@@ -124,6 +124,8 @@ def make_channel(config: AgentConfig = None, adapter=None, **kwargs):
         return None                    # never the real repo's PR state (#190 review)
 
     channel.wake_subject_reader = no_subject
+    # #920: /approve list reads a PR's state; a stub keeps tests off the real `gh`.
+    channel.approval_state_reader = lambda _repo, _number: "open"
     # #208: the channel asks the lease, each turn, whether this bot acts as the coordinator.
     # That read hops to a worker thread, which is one real thread wake-up inside every turn --
     # and these tests drive concurrency with a virtual clock and a fixed number of loop
