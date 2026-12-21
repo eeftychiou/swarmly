@@ -1098,6 +1098,10 @@ class AgentChannel:
         #: How a PR's comments and reviews are read for posted verdicts (#853):
         #: ``(repo, "#N")`` -> entries with ``author``/``body``. None here means `gh`.
         self.owed_verdict_reader: Optional[Callable[..., Any]] = None
+        #: How a PR's state is read for /approve list pruning (#920): ``(repo, number)`` ->
+        #: ``"open"``, ``"closed"``, ``"merged"`` or None when unknown. None means the GitHub
+        #: client's ref state; tests stub it like the readers above.
+        self.approval_state_reader: Optional[Callable[..., Optional[str]]] = None
         #: How the account ``gh`` is authenticated as is read once for trusted verdict
         #: logins (#859); None means the GitHub client's own cached read.
         self.owed_login_reader: Optional[Callable[[], Any]] = None
@@ -18216,6 +18220,7 @@ class AgentChannel:
             self.drift.fold_inbox()
         except Exception:                          # noqa: BLE001 - the rows are already saved
             logger.debug("approval cards: the drift inbox did not fold", exc_info=True)
+        self._prune_approval_cards()
         posted = 0
         for row in list(getattr(self.drift, "rows", ())):
             if getattr(row, "kind", "") not in ("protected_path_unapproved",
@@ -18227,6 +18232,11 @@ class AgentChannel:
                 continue                           # too old to still be a live push
             try:
                 request = await self._approval_request_from(row.data, now=moment)
+                if request is not None and request.kind != approval_mod.RELEASE_KIND \
+                        and request.number and request.repo \
+                        and self._approval_pr_state(request.repo, request.number) \
+                        in ("merged", "closed"):
+                    continue                       # #920: no fresh card for a dead PR
                 if request is not None and await self._post_approval_card(
                         request, now=moment, report_at=float(getattr(row, "at", 0.0) or 0.0)):
                     posted += 1
@@ -18621,7 +18631,66 @@ class AgentChannel:
             return ""
         return self._age_seconds(time.time() - moment)
 
-    def _approval_waiting_lines(self, now: float) -> List[str]:
+    def _approval_pr_state(
+        self, repo: str, number: int,
+        cache: Optional[Dict[Tuple[str, int], Optional[str]]] = None,
+    ) -> Optional[str]:
+        """``open``, ``closed``, ``merged`` or None for a PR (#920), failing toward showing."""
+        key = (str(repo or "").strip().lower(), int(number or 0))
+        if cache is not None and key in cache:
+            return cache[key]
+        state: Optional[str] = None
+        reader = getattr(self, "approval_state_reader", None)
+        try:
+            if callable(reader):
+                state = _ref_state(reader(repo, int(number)))
+            else:
+                state = self._owed_item_state(repo, f"#{int(number)}")
+        except Exception:                              # noqa: BLE001 - keep the entry shown
+            state = None
+        if cache is not None:
+            cache[key] = state
+        return state
+
+    @staticmethod
+    def _approval_pr_ref(key: str, entry: Mapping[str, Any]) -> Optional[Tuple[str, int]]:
+        """The ``(repo, number)`` a recorded approval names, or None for a local-only key."""
+        from swarmly.telegram import governance as gov
+        parsed = gov.parse_pr_ref(str(key))
+        repo = str(entry.get("repo") or (parsed[0] if parsed else "")).strip()
+        raw_number = entry.get("number")
+        if raw_number is None and parsed:
+            raw_number = parsed[1]
+        try:
+            number = int(raw_number)
+        except (TypeError, ValueError):
+            return None
+        if not repo or number <= 0:
+            return None
+        return repo, number
+
+    def _prune_approval_cards(
+        self, states: Optional[Dict[Tuple[str, int], Optional[str]]] = None,
+    ) -> List[approval_mod.Card]:
+        """Drop cards whose PR is merged/closed from memory and the saved file (#920)."""
+        removed: List[approval_mod.Card] = []
+        for key, card in list(self._approval_cards.items()):
+            request = card.request
+            if request.kind == approval_mod.RELEASE_KIND or not request.number \
+                    or not request.repo:
+                continue
+            state = self._approval_pr_state(request.repo, request.number, states)
+            if state in ("merged", "closed"):
+                removed.append(card)
+                self._approval_cards.pop(key, None)
+        if removed:
+            self._save_approval_cards()
+        return removed
+
+    def _approval_waiting_lines(
+        self, now: float,
+        states: Optional[Dict[Tuple[str, int], Optional[str]]] = None,
+    ) -> List[str]:
         """Every card still awaiting a press, with its short head and age (#674 criterion 7)."""
         lines: List[str] = []
         waiting = [card for card in self._approval_cards.values()
@@ -18635,8 +18704,12 @@ class AgentChannel:
             moved = ""
             if card.stale and card.extra.get("moved_to"):
                 moved = f", head moved to {str(card.extra['moved_to'])[:7]}"
+            unknown = ""
+            if request.kind != approval_mod.RELEASE_KIND and request.number and request.repo:
+                if self._approval_pr_state(request.repo, request.number, states) is None:
+                    unknown = " (state unknown)"
             lines.append(f"- {where} head {request.short} ({state} card, "
-                         f"{self._age_seconds(now - card.posted_at)} old{moved})")
+                         f"{self._age_seconds(now - card.posted_at)} old{moved}){unknown}")
         return lines
 
     async def _handle_approve(self, event: ChannelEvent) -> Optional[str]:
@@ -18685,22 +18758,37 @@ class AgentChannel:
                 path = self._approvals_path()
                 approvals = gov.load_approvals(path) if path is not None and path.exists() \
                     else dict(self._approvals)
-            waiting = self._approval_waiting_lines(self._clock())
-            if not approvals and not waiting:
-                return "No admin approvals recorded."
-            lines = ([f"Admin approvals ({len(approvals)}):"] if approvals
-                     else ["No admin approvals recorded."])
+            states: Dict[Tuple[str, int], Optional[str]] = {}
+            approval_lines: List[str] = []
+            hidden = 0
             for key in sorted(approvals):
                 entry = approvals[key]
+                pr = self._approval_pr_ref(key, entry)
+                state = (self._approval_pr_state(pr[0], pr[1], states) if pr else None)
+                if pr and state in ("merged", "closed"):
+                    hidden += 1
+                    continue
                 sha = str(entry.get("head") or "")[:7]
                 when = str(entry.get("approved_at") or "")
                 age = self._iso_age(when)
                 suffix = (f" ({when}, {age} ago)" if when and age
                           else (f" ({when})" if when else ""))
-                lines.append(f"- {key} head {sha}{suffix}")
+                unknown = " (state unknown)" if pr and state is None else ""
+                approval_lines.append(f"- {key} head {sha}{suffix}{unknown}")
+            pruned = self._prune_approval_cards(states)
+            hidden += sum(1 for card in pruned if not card.extra.get("approved_at"))
+            waiting = self._approval_waiting_lines(self._clock(), states)
+            if not approval_lines and not waiting and not hidden:
+                return "No admin approvals recorded."
+            lines = ([f"Admin approvals ({len(approval_lines)}):"] if approval_lines
+                     else ["No admin approvals recorded."])
+            lines.extend(approval_lines)
             if waiting:
                 lines.append(f"Cards waiting ({len(waiting)}):")
                 lines.extend(waiting)
+            if hidden:
+                lines.append(f"{hidden} {'entry' if hidden == 1 else 'entries'} "
+                             "for merged/closed PRs hidden")
             return "\n".join(lines)
 
         if not self._is_admin_event(event):
