@@ -107,6 +107,21 @@ def _push_targets_protected(args: Sequence[str], current_branch: Optional[str]) 
 _PAYLOAD_FILE_FLAGS = ("--body-file", "--notes-file", "--input")
 _PAYLOAD_FIELD_FLAGS = ("-F", "--field", "--raw-field", "-f")
 
+_MARKER_MESSAGE = ("the transport owns the merge-gate marker comments (`swarmly-eligibility` / "
+                   "`swarmly-qa-standin`); a bot may not write them")
+
+#: gh api flags that take a separate value, so their value is not read as the endpoint.
+_API_VALUE_FLAGS = frozenset({
+    "--cache", "-F", "--field", "-H", "--header", "--hostname", "--input",
+    "-q", "--jq", "-X", "--method", "-p", "--preview", "-f", "--raw-field",
+    "-t", "--template", "-R", "--repo", "-c", "--config-dir",
+})
+
+
+def _uninspectable(what: str) -> str:
+    return (f"the guard cannot inspect this gh payload ({what}); refusing because it may "
+            "carry a merge-gate marker")
+
 
 def _merge_gate_markers() -> "tuple[str, ...]":
     """The transport's PR marker comments (#541), so a bot cannot forge them."""
@@ -126,8 +141,109 @@ def _merge_gate_markers() -> "tuple[str, ...]":
         return ("<!-- swarmly-eligibility:", "<!-- swarmly-qa-standin:")
 
 
+def _read_payload_text(source: str) -> "tuple[Optional[str], Optional[str]]":
+    """Read a payload file as strict UTF-8; ``(text, None)`` or ``(None, refusal)``."""
+    if not source:
+        return None, _uninspectable("empty payload source")
+    if source == "-":
+        return None, _uninspectable("body/field read from stdin; pass the text as an "
+                                    "argument or a regular file")
+    path = Path(source)
+    try:
+        if not path.exists():
+            return None, _uninspectable(f"payload file {source!r} does not exist")
+        if not path.is_file():
+            return None, _uninspectable(f"payload source {source!r} is not a regular file")
+        data = path.read_bytes()
+    except (OSError, ValueError) as exc:
+        return None, _uninspectable(f"cannot read payload file {source!r}: {exc}")
+    try:
+        return data.decode("utf-8"), None
+    except UnicodeDecodeError:
+        return None, _uninspectable(f"payload file {source!r} is not UTF-8 text")
+
+
+def _decode_graphql_escapes(text: str) -> str:
+    """Decode GraphQL string-literal escapes (``\\u003c``, ``\\u{3c}``, ...) for matching.
+
+    Raises ``ValueError`` on an escape the guard cannot decode, so the caller fails closed.
+    """
+    simple = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f",
+              "n": "\n", "r": "\r", "t": "\t"}
+    hexdigits = "0123456789abcdefABCDEF"
+    out: "list[str]" = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        if i + 1 >= n:
+            raise ValueError("trailing backslash")
+        nxt = text[i + 1]
+        if nxt in simple:
+            out.append(simple[nxt])
+            i += 2
+            continue
+        if nxt != "u":
+            raise ValueError(f"invalid escape \\{nxt}")
+        if i + 2 < n and text[i + 2] == "{":
+            end = text.find("}", i + 3)
+            if end < 0:
+                raise ValueError("unterminated unicode escape")
+            digits = text[i + 3:end]
+            if not digits or any(c not in hexdigits for c in digits):
+                raise ValueError("invalid unicode escape")
+            code = int(digits, 16)
+            if code > 0x10FFFF:
+                raise ValueError("unicode escape out of range")
+            out.append(chr(code))
+            i = end + 1
+            continue
+        digits = text[i + 2:i + 6]
+        if len(digits) < 4 or any(c not in hexdigits for c in digits):
+            raise ValueError("invalid unicode escape")
+        code = int(digits, 16)
+        i += 6
+        if 0xD800 <= code <= 0xDBFF and i + 6 <= n and text[i:i + 2] == "\\u":
+            low_digits = text[i + 2:i + 6]
+            if len(low_digits) == 4 and all(c in hexdigits for c in low_digits):
+                low = int(low_digits, 16)
+                if 0xDC00 <= low <= 0xDFFF:
+                    code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+                    i += 6
+        out.append(chr(code))
+    return "".join(out)
+
+
+def _json_strings(value: Any):
+    """Yield every string in a decoded JSON value, including object keys."""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            yield item
+        elif isinstance(item, dict):
+            for key, val in item.items():
+                if isinstance(key, str):
+                    yield key
+                stack.append(val)
+        elif isinstance(item, list):
+            stack.extend(item)
+
+
+def _reject_json_constant(value: str) -> Any:
+    raise ValueError(f"invalid JSON constant {value}")
+
+
+def _is_graphql_endpoint(endpoint: str) -> bool:
+    path = str(endpoint or "").strip().split("?", 1)[0].split("#", 1)[0].rstrip("/")
+    return bool(path) and path.rsplit("/", 1)[-1].lower() == "graphql"
+
+
 def _payload_sources(args: Sequence[str]) -> "list[str]":
-    """File paths (or ``-`` stdin) a gh call reads a comment body or API field from."""
+    """File paths (or ``-`` stdin) a non-api gh call reads a comment body or field from."""
     words = list(args)
     out: "list[str]" = []
     i = 0
@@ -176,30 +292,121 @@ def _payload_sources(args: Sequence[str]) -> "list[str]":
     return out
 
 
+def _api_payload_info(args: Sequence[str]) -> Optional[Dict[str, Any]]:
+    """The endpoint, ``--input`` files and fields of a ``gh api`` call, or None."""
+    sub = split_gh(args)[1]
+    if not sub or str(sub[0]).lower() != "api":
+        return None
+    words = [str(word) for word in sub[1:]]
+    endpoint = ""
+    inputs: "list[str]" = []
+    fields: "list[dict]" = []
+
+    def add_field(flag: str, value: str) -> None:
+        key, sep, rhs = value.partition("=")
+        if not sep:
+            fields.append({"key": "", "literal": value, "file": "", "flag": flag})
+        elif flag in ("-F", "--field") and rhs.startswith("@"):
+            fields.append({"key": key, "literal": "", "file": rhs[1:], "flag": flag})
+        else:
+            fields.append({"key": key, "literal": rhs, "file": "", "flag": flag})
+
+    i = 0
+    while i < len(words):
+        word = words[i]
+        if word.startswith("--") and "=" in word:
+            name, _sep, inline = word.partition("=")
+            if name in _API_VALUE_FLAGS:
+                if name == "--input":
+                    inputs.append(inline)
+                elif name in ("-F", "--field", "-f", "--raw-field"):
+                    add_field(name, inline)
+                i += 1
+                continue
+        if word in _API_VALUE_FLAGS:
+            value = words[i + 1] if i + 1 < len(words) else ""
+            i += 2 if i + 1 < len(words) else 1
+            if word == "--input":
+                inputs.append(value)
+            elif word in ("-F", "--field", "-f", "--raw-field"):
+                add_field(word, value)
+            continue
+        if (word.startswith("-F") or word.startswith("-f")) and not word.startswith("--") \
+                and len(word) > 2:
+            add_field(word[:2], word[2:].removeprefix("="))
+            i += 1
+            continue
+        if not word.startswith("-") and not endpoint:
+            endpoint = word
+        i += 1
+    return {"endpoint": endpoint, "inputs": inputs, "fields": fields}
+
+
+def _api_marker_refusal(api: Mapping[str, Any], markers: "tuple[str, ...]") -> Optional[str]:
+    """Inspect a ``gh api`` call's JSON input and GraphQL query before gh runs (#922)."""
+    endpoint = str(api.get("endpoint") or "")
+    graphql = _is_graphql_endpoint(endpoint)
+    for source in api.get("inputs") or ():
+        text, failure = _read_payload_text(str(source))
+        if failure:
+            return failure
+        if any(marker in text for marker in markers):
+            return _MARKER_MESSAGE
+        try:
+            parsed = json.loads(text, parse_constant=_reject_json_constant)
+        except (ValueError, TypeError, RecursionError):
+            return _uninspectable(f"gh api --input {source!r} is not valid JSON")
+        for value in _json_strings(parsed):
+            if any(marker in value for marker in markers):
+                return _MARKER_MESSAGE
+        if graphql and isinstance(parsed, dict) and isinstance(parsed.get("query"), str):
+            try:
+                decoded = _decode_graphql_escapes(parsed["query"])
+            except ValueError:
+                return _uninspectable("the GraphQL query in gh api --input has escapes "
+                                      "the guard cannot decode")
+            if any(marker in decoded for marker in markers):
+                return _MARKER_MESSAGE
+    for field in api.get("fields") or ():
+        key = str(field.get("key") or "").strip().lower()
+        is_query = graphql and key == "query"
+        values: "list[str]" = []
+        if field.get("literal"):
+            values.append(str(field["literal"]))
+        if field.get("file"):
+            text, failure = _read_payload_text(str(field["file"]))
+            if failure:
+                return failure
+            values.append(text)
+        for value in values:
+            if any(marker in value for marker in markers):
+                return _MARKER_MESSAGE
+            if is_query:
+                try:
+                    decoded = _decode_graphql_escapes(value)
+                except ValueError:
+                    return _uninspectable("a gh api GraphQL query has escapes the guard "
+                                          "cannot decode")
+                if any(marker in decoded for marker in markers):
+                    return _MARKER_MESSAGE
+    return None
+
+
 def _marker_write_refusal(args: Sequence[str]) -> Optional[str]:
-    """Why *args* may not write a transport merge-gate marker (#541 security)."""
+    """Why *args* may not write a transport merge-gate marker (#541, #922 security)."""
     markers = _merge_gate_markers()
-    message = ("the transport owns the merge-gate marker comments (`swarmly-eligibility` / "
-               "`swarmly-qa-standin`); a bot may not write them")
     for word in args:
         if any(marker in str(word) for marker in markers):
-            return message
+            return _MARKER_MESSAGE
+    api = _api_payload_info(args)
+    if api is not None:
+        return _api_marker_refusal(api, markers)
     for source in _payload_sources(args):
-        if not source or source == "-":
-            return ("the guard cannot inspect a gh body/field read from stdin; pass the "
-                    "text as an argument or a regular file")
-        path = Path(source)
-        try:
-            if not path.exists():
-                continue                       # real gh reports the missing file itself
-            if not path.is_file():
-                return ("the guard cannot inspect a non-regular gh body/field source; pass "
-                        "a regular file or text")
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
+        text, failure = _read_payload_text(source)
+        if failure:
+            return failure
         if any(marker in text for marker in markers):
-            return message
+            return _MARKER_MESSAGE
     return None
 
 

@@ -164,8 +164,207 @@ class ShortHeadHardeningTests(unittest.TestCase):
         self.assertEqual(mg.eligibility_from_view(rows, HEAD, authors=()), {})
 
 
+class EscapedMarkerTests(unittest.TestCase):
+    """#922: JSON ``--input`` files and GraphQL string escapes are decoded before matching."""
+
+    @staticmethod
+    def escaped_body(marker, escape="\\u003c"):
+        raw = marker_body(marker)
+        escaped = raw.replace("<!--", f"{escape}!--")
+        return raw, escaped
+
+    def test_json_input_with_unicode_escaped_marker_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for index, marker in enumerate((mg.QA_STANDIN_MARKER, mg.ELIGIBLE_MARKER)):
+                raw, escaped = self.escaped_body(marker)
+                for label, payload in (
+                    ("flat", {"body": raw}),
+                    ("nested", {"outer": [{"body": raw}]}),
+                    ("key", {raw: "value"}),
+                ):
+                    with self.subTest(marker=marker[:20], payload=label):
+                        path = Path(tmp) / f"marker{index}_{label}.json"
+                        text = json.dumps(payload).replace("<", "\\u003c")
+                        self.assertNotIn(marker, text)
+                        path.write_text(text, encoding="utf-8")
+                        why = refusal("developer", "gh", [
+                            "api", "-X", "POST",
+                            "repos/eeftychiou/swarmly/issues/547/comments",
+                            "--input", str(path)])
+                        self.assertIsNotNone(why, label)
+                        self.assertIn("marker", why)
+
+    def test_graphql_string_escaped_marker_is_refused(self):
+        for marker in (mg.QA_STANDIN_MARKER, mg.ELIGIBLE_MARKER):
+            for escape in ("\\u003c", "\\u{3c}"):
+                raw, escaped = self.escaped_body(marker, escape=escape)
+                query = f'mutation{{addComment(input:{{body:"{escaped}"}}){{clientMutationId}}}}'
+                self.assertNotIn(marker, query)
+                shapes = [
+                    ["api", "graphql", "-f", f"query={query}"],
+                    ["api", "graphql", "--raw-field", f"query={query}"],
+                    ["api", "graphql", "--field", f"query={query}"],
+                    ["api", "graphql", "-F", f"query={query}"],
+                    ["api", "graphql", f"--raw-field=query={query}"],
+                    ["api", "graphql", f"--field=query={query}"],
+                    ["api", "graphql", f"-fquery={query}"],
+                    ["api", "graphql", f"-Fquery={query}"],
+                    ["api", "-X", "POST", "graphql", "-f", f"query={query}"],
+                    ["--repo", "eeftychiou/swarmly", "api", "graphql", "-f",
+                     f"query={query}"],
+                ]
+                for args in shapes:
+                    with self.subTest(marker=marker[:20], escape=escape, args=args[:4]):
+                        why = refusal("developer", "gh", args)
+                        self.assertIsNotNone(why, args)
+                        self.assertIn("marker", why)
+
+    def test_graphql_escaped_marker_letters_beyond_the_opening_are_refused(self):
+        marker = mg.QA_STANDIN_MARKER
+        raw = marker_body(marker)
+        for escaped in (
+            raw.replace("<!--", "<\\u0021\\u002d\\u002d"),
+            raw.replace("warmly", "w\\u0061rmly"),
+            raw.replace("<!--", "\\u003c\\u0021\\u002d\\u002d"),
+        ):
+            query = f'mutation{{addComment(input:{{body:"{escaped}"}}){{clientMutationId}}}}'
+            self.assertNotIn(marker, query)
+            with self.subTest(escaped=escaped[:20]):
+                why = refusal("developer", "gh",
+                              ["api", "graphql", "-f", f"query={query}"])
+                self.assertIsNotNone(why)
+                self.assertIn("marker", why)
+
+    def test_unreadable_graphql_query_file_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing.graphql"
+            why = refusal("developer", "gh",
+                          ["api", "graphql", "-F", f"query=@{missing}"])
+            self.assertIsNotNone(why)
+            self.assertIn("marker", why)
+
+    def test_non_utf8_json_input_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bad.json"
+            path.write_bytes(b'{"body": "\xff\xfe"}')
+            why = refusal("developer", "gh", [
+                "api", "-X", "POST",
+                "repos/eeftychiou/swarmly/issues/547/comments", "--input", str(path)])
+            self.assertIsNotNone(why)
+            self.assertIn("marker", why)
+
+    def test_graphql_query_file_with_escaped_marker_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for marker in (mg.QA_STANDIN_MARKER, mg.ELIGIBLE_MARKER):
+                raw, escaped = self.escaped_body(marker)
+                query = f'mutation{{addComment(input:{{body:"{escaped}"}}){{clientMutationId}}}}'
+                path = Path(tmp) / "query.graphql"
+                path.write_text(query, encoding="utf-8")
+                for args in (
+                    ["api", "graphql", "-F", f"query=@{path}"],
+                    ["api", "graphql", f"-Fquery=@{path}"],
+                ):
+                    with self.subTest(marker=marker[:20], args=args[-1]):
+                        why = refusal("developer", "gh", args)
+                        self.assertIsNotNone(why)
+                        self.assertIn("marker", why)
+
+    def test_graphql_query_in_json_input_double_escape_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for marker in (mg.QA_STANDIN_MARKER, mg.ELIGIBLE_MARKER):
+                raw, escaped = self.escaped_body(marker)
+                query = (f'mutation{{addComment(input:{{body:"{escaped}"}})'
+                         "{clientMutationId}}")
+                path = Path(tmp) / "graphql.json"
+                path.write_text(json.dumps({"query": query}), encoding="utf-8")
+                with self.subTest(marker=marker[:20]):
+                    why = refusal("developer", "gh", [
+                        "api", "graphql", "--input", str(path)])
+                    self.assertIsNotNone(why)
+                    self.assertIn("marker", why)
+
+    def test_unparseable_json_input_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for text in ("{not json", "[] trailing", '{"body": NaN}'):
+                path = Path(tmp) / "bad.json"
+                path.write_text(text, encoding="utf-8")
+                with self.subTest(text=text):
+                    why = refusal("developer", "gh", [
+                        "api", "-X", "POST",
+                        "repos/eeftychiou/swarmly/issues/547/comments",
+                        "--input", str(path)])
+                    self.assertIsNotNone(why)
+                    self.assertIn("marker", why)
+
+    def test_unreadable_input_file_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing.json"
+            why = refusal("developer", "gh", [
+                "api", "-X", "POST",
+                "repos/eeftychiou/swarmly/issues/547/comments",
+                "--input", str(missing)])
+            self.assertIsNotNone(why)
+            self.assertIn("marker", why)
+
+    def test_malformed_graphql_escape_fails_closed(self):
+        for bad in ('mutation{addComment(input:{body:"\\u12"})}',
+                    'mutation{addComment(input:{body:"\\q"})}'):
+            with self.subTest(query=bad):
+                why = refusal("developer", "gh",
+                              ["api", "graphql", "-f", f"query={bad}"])
+                self.assertIsNotNone(why)
+                self.assertIn("marker", why)
+
+    def test_benign_escaped_inputs_are_allowed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "body.json"
+            path.write_text(
+                '{"body": "\\u003c!-- not a marker --\\u003e", "n": 1}',
+                encoding="utf-8")
+            why = refusal("developer", "gh", [
+                "api", "-X", "POST",
+                "repos/eeftychiou/swarmly/issues/547/comments","--input", str(path)])
+            self.assertIsNone(why, why)
+        query = 'mutation{addComment(input:{body:"\\u003c-- not a marker"}){clientMutationId}}'
+        why = refusal("developer", "gh", ["api", "graphql", "-f", f"query={query}"])
+        self.assertIsNone(why, why)
+
+
 @unittest.skipIf(os.name == "nt", "the POSIX wrapper is tested here")
 class MarkerRefusalThroughGuardTests(unittest.TestCase):
+    def test_the_wrapper_refuses_escaped_json_and_graphql_markers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            log = Path(tmp) / "calls.log"
+            fake = bin_dir / "gh"
+            fake.write_text(
+                "#!/bin/sh\n"
+                'printf "%s\\n" "$*" >> "$GH_LOG"\n'
+                "exit 0\n")
+            fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+            env = prepare(Path(tmp) / "guard", "developer",
+                          {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"},
+                          alias="Claudebot")
+            env = {**env, "GH_LOG": str(log)}
+            path = Path(tmp) / "body.json"
+            text = json.dumps({"body": marker_body()}).replace("<", "\\u003c")
+            path.write_text(text, encoding="utf-8")
+            runs = [
+                ["api", "-X", "POST",
+                 "repos/eeftychiou/swarmly/issues/547/comments", "--input", str(path)],
+                ["api", "graphql", "-f",
+                 'query=mutation{addComment(input:{body:"\\u003c!-- swarmly-qa-standin: x'
+                 ' -->"}){clientMutationId}}'],
+            ]
+            for args in runs:
+                with self.subTest(args=args[:3]):
+                    done = subprocess.run(["gh", *args], env=env,
+                                          capture_output=True, text=True)
+                    self.assertEqual(done.returncode, REFUSED, done.stderr)
+                    self.assertIn("marker", done.stderr)
+            self.assertFalse(log.exists(), "the fake gh was called despite escaped markers")
+
     def test_the_wrapper_refuses_the_marker_and_the_shared_signer_stays_blocked(self):
         for marker in (mg.QA_STANDIN_MARKER, mg.ELIGIBLE_MARKER):
             with self.subTest(marker=marker[:20]), tempfile.TemporaryDirectory() as tmp:
