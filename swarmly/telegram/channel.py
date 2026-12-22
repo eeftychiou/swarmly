@@ -11972,6 +11972,13 @@ class AgentChannel:
         disabled: List[Any] = []
         foreign: List[Tuple[str, int, Optional[int]]] = []
         remaining: List[Any] = []
+        state_ready = self._startup_state_ready()
+        if state_ready:
+            self.state_link.sync_projects(self.state_link.store)
+        open_ids = {row.id for row in rows if row.is_open}
+        self._nonmember_row_since = {
+            rid: ts for rid, ts in self._nonmember_row_since.items() if rid in open_ids
+        }
         for row in rows:
             if not row.is_open:
                 continue
@@ -11985,11 +11992,9 @@ class AgentChannel:
                     disabled.append(row)
                     continue
             if str(row.debtor or "").strip().lower() == me:
-                if self._startup_state_ready():
-                    self.state_link.sync_projects(self.state_link.store)
                 foreign_project = self._row_nonmember_project(row)
                 if foreign_project:
-                    if self._startup_state_ready():
+                    if state_ready:
                         grace = max(0.0, float(self.ROSTER_HOLD_SECONDS))
                         first_seen = self._nonmember_row_since.setdefault(row.id, moment)
                         if moment - first_seen < grace:
@@ -14484,6 +14489,26 @@ class AgentChannel:
                 held = self._roster_held.pop(idx)
                 event = held.event
                 event.roster_rechecked = True
+                nonmember = self._nonmember_project(event)
+                if nonmember:
+                    self.stats.roster_dropped += 1
+                    logger.warning("roster hold: message %s from @%s expired after %ss "
+                                   "still not a member of project %s",
+                                   event.message_id, event.author_username,
+                                   int(round(limit)), nonmember)
+                    try:
+                        await self.send(
+                            f"⚠️ {self.config.identity.alias}: still not a member of "
+                            f"project {nonmember} after {int(round(limit))}s, so this "
+                            f"message from @{event.author_username or 'someone'} could "
+                            "not be taken -- please send it again once the topic roster "
+                            "is updated.",
+                            reply_to_message_id=event.message_id,
+                            chat_id=event.chat_id, thread_id=event.thread_id,
+                            silent=True, notice=True)
+                    except Exception:                  # noqa: BLE001 - a notice is best effort
+                        logger.warning("roster hold: could not post the expiry notice",
+                                       exc_info=True)
                 logger.info("roster hold: replaying message %s from @%s in topic %s",
                             event.message_id, event.author_username, event.thread_id)
                 try:

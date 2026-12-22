@@ -170,14 +170,39 @@ class RosterHoldTests(unittest.TestCase):
 
         run(scenario())
         self.assertEqual(adapter.prompts, [])
+        self.assertEqual(len(channel._roster_held), 0)
         texts = [sent["text"] for sent in channel._test_sender.sent]
         self.assertTrue(any("not assigned to project app" in t for t in texts), texts)
 
+    def test_an_expired_peer_assign_posts_a_visible_notice(self):
+        channel, adapter, _store = roster_channel()
+        now = [1000.0]
+        channel._clock = lambda: now[0]
+        channel.ROSTER_HOLD_SECONDS = 0.05
+
+        async def scenario():
+            await channel.handle_event(assign_event(message_id=212))
+            self.assertEqual(len(channel._roster_held), 1)
+            now[0] += 0.1
+            await asyncio.sleep(0.05)
+            await settle()
+
+        run(scenario())
+        self.assertEqual(adapter.prompts, [])
+        self.assertEqual(len(channel._roster_held), 0)
+        texts = [sent["text"] for sent in channel._test_sender.sent]
+        self.assertTrue(any("not a member of project app" in t and "send it again" in t
+                            for t in texts), texts)
+
     def test_a_bot_removed_before_delivery_does_not_get_through(self):
         channel, adapter, store = roster_channel()
+        now = [1000.0]
+        channel._clock = lambda: now[0]
+        channel.ROSTER_HOLD_SECONDS = 0.05
 
         async def scenario():
             await channel.handle_event(assign_event(message_id=205))
+            self.assertEqual(len(channel._roster_held), 1)
             # Roster updates to add Hermes, then immediately removes Hermes before replay runs.
             store._records["project/app"] = base_project_record(topic_members={
                 str(TOPIC): {
@@ -190,11 +215,13 @@ class RosterHoldTests(unittest.TestCase):
                 str(TOPIC): {"Claudebot": {"roles": ["coordinator"]}},
             })
             channel.state_link.sync_projects(store)
-            channel._on_roster_updated()
+            now[0] += 0.1
+            await asyncio.sleep(0.05)
             await settle()
 
         run(scenario())
         self.assertEqual(adapter.prompts, [])
+        self.assertEqual(len(channel._roster_held), 0)
 
     def test_a_sender_revoked_before_delivery_does_not_get_through(self):
         channel, adapter, store = roster_channel()
@@ -203,6 +230,7 @@ class RosterHoldTests(unittest.TestCase):
             await channel.handle_event(
                 event("@HermesBot please review", author_id=ADMIN_ID, username="admin",
                       is_bot=False, thread_id=TOPIC, message_id=206))
+            self.assertEqual(len(channel._roster_held), 1)
             # Sender is no longer admin/member when the roster catches up.
             channel.config.identity.admin_user_id = 42
             store.pending_ingest = (
@@ -255,6 +283,7 @@ class RosterHoldTests(unittest.TestCase):
             await channel.handle_event(
                 event("just chatting here", author_id=ADMIN_ID, username="admin",
                       is_bot=False, thread_id=TOPIC, message_id=210))
+            self.assertEqual(len(channel._roster_held), 0)
             store.pending_ingest = (
                 "project/app",
                 base_project_record(topic_members={
