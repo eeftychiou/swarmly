@@ -781,6 +781,7 @@ class ChannelEvent:
     real_ingress: bool = False             # set by event_from_aiogram: a Telegram update
     general_status_turn: bool = False      # the @coordinator status turn in General (#815; read-only is prompted, not enforced)
     handoff_relay: bool = False            # replayed from a peer's handoff-queue; never carries admin authority
+    roster_rechecked: bool = False         # #852: replayed once after a topic-roster catch-up wait
 
 
 @dataclass
@@ -875,6 +876,8 @@ class ChannelStats:
     stopped: int = 0                                     # turns cancelled with /stop
     startup_held: int = 0                                # #851: human messages deferred until the state store is ready
     startup_dropped: int = 0                             # #851: deferred messages expired or past the queue ceiling
+    roster_held: int = 0                                 # #852: addressed msgs deferred while topic roster catches up
+    roster_dropped: int = 0                              # #852: roster-deferred msgs past the queue ceiling
 
 
 #: How long after a /release every turn is told that no hold is on (#358).
@@ -906,6 +909,11 @@ class AgentChannel:
     STARTUP_HOLD_NOTICE_SECONDS = 5.0
     STARTUP_HOLD_MAX_PER_TOPIC = 20
     STARTUP_HOLD_TOTAL_MAX = 100
+    #: #852: how long an addressed message waits for a topic-roster STATE update before
+    #: re-checking and refusing as non-member, plus per-topic / overall queue ceilings.
+    ROSTER_HOLD_SECONDS = 15.0
+    ROSTER_HOLD_MAX_PER_TOPIC = 20
+    ROSTER_HOLD_TOTAL_MAX = 100
 
     def __init__(self, config: AgentConfig, adapter: Optional[AgentAdapter] = None,
                  sender: Optional[Callable[[str, Optional[int]], Any]] = None,
@@ -1375,6 +1383,13 @@ class AgentChannel:
         self._startup_watch: Optional[asyncio.Task] = None
         self._startup_drain: Optional[asyncio.Task] = None
         self._startup_ready_event = asyncio.Event()
+        # #852: addressed messages held briefly when the local topic roster still says
+        # non-member, replayed once the roster updates or the bounded wait expires.
+        self._roster_held: List[_StartupHeld] = []
+        self._roster_watch: Optional[asyncio.Task] = None
+        self._roster_drain: Optional[asyncio.Task] = None
+        self._roster_event = asyncio.Event()
+        self._nonmember_row_since: Dict[str, float] = {}
         self._inflight: Set[Tuple[Any, Any]] = set()
         self._shutting_down = False
         # The admin's /hold (admin, 23 Oct): the swarm answers but starts nothing, and no
@@ -11970,8 +11985,16 @@ class AgentChannel:
                     disabled.append(row)
                     continue
             if str(row.debtor or "").strip().lower() == me:
+                if self._startup_state_ready():
+                    self.state_link.sync_projects(self.state_link.store)
                 foreign_project = self._row_nonmember_project(row)
                 if foreign_project:
+                    if self._startup_state_ready():
+                        grace = max(0.0, float(self.ROSTER_HOLD_SECONDS))
+                        first_seen = self._nonmember_row_since.setdefault(row.id, moment)
+                        if moment - first_seen < grace:
+                            continue
+                    self._nonmember_row_since.pop(row.id, None)
                     # §6.4: this bot is not a member of the row's project, so it neither
                     # wakes nor keeps the row. Another bot's row is left alone below.
                     row.state, row.closed_by, row.updated_at = (
@@ -11981,6 +12004,7 @@ class AgentChannel:
                     if target is not None:
                         foreign.append((foreign_project, int(target[0]), target[1]))
                     continue
+                self._nonmember_row_since.pop(row.id, None)
             remaining.append(row)
 
         days = self.max_age_days()
@@ -13995,6 +14019,12 @@ class AgentChannel:
         if self._startup_holds(event):
             await self._hold_for_startup(event)
             return None
+        # #852: if this bot is directly addressed (ASSIGN, mention, reply) in a project topic
+        # and its local router still says non-member, hold briefly for the STATE roster update
+        # instead of dropping permanently.
+        if self._roster_holds(event):
+            await self._hold_for_roster(event)
+            return None
         key = (event.chat_id, event.message_id)
         tracked = event.message_id is not None and not event.self_task
         if tracked:
@@ -14131,22 +14161,32 @@ class AgentChannel:
         except Exception:                              # noqa: BLE001 - a notice is best effort
             logger.warning("startup hold: could not post the drop notice", exc_info=True)
 
-    async def _hold_for_startup(self, event: ChannelEvent) -> None:
-        """Queue a human message for replay once the state store is ready (#851)."""
+    def _hold_queue_status(self, queue: List[_StartupHeld], event: ChannelEvent,
+                           per_topic_max: int, total_max: int) -> Tuple[str, int]:
+        """Check whether *event* is already in *queue* or the queue is at its ceiling."""
         if event.message_id is not None:
             key = (int(event.chat_id), int(event.message_id))
-            for held in self._startup_held:
+            for held in queue:
                 if held.event.message_id is not None and (
                         int(held.event.chat_id), int(held.event.message_id)) == key:
-                    logger.info("startup hold: message %s is already held; ignoring the "
-                                "duplicate copy", event.message_id)
-                    return
+                    return "duplicate", 0
         topic = (event.chat_id, event.thread_id)
-        per_topic = sum(1 for held in self._startup_held
+        per_topic = sum(1 for held in queue
                         if (held.event.chat_id, held.event.thread_id) == topic)
-        per_topic_max = max(1, int(self.STARTUP_HOLD_MAX_PER_TOPIC))
-        total_max = max(1, int(self.STARTUP_HOLD_TOTAL_MAX))
-        if per_topic >= per_topic_max or len(self._startup_held) >= total_max:
+        if per_topic >= max(1, int(per_topic_max)) or len(queue) >= max(1, int(total_max)):
+            return "full", per_topic
+        return "ok", per_topic
+
+    async def _hold_for_startup(self, event: ChannelEvent) -> None:
+        """Queue a human message for replay once the state store is ready (#851)."""
+        status, per_topic = self._hold_queue_status(
+            self._startup_held, event,
+            self.STARTUP_HOLD_MAX_PER_TOPIC, self.STARTUP_HOLD_TOTAL_MAX)
+        if status == "duplicate":
+            logger.info("startup hold: message %s is already held; ignoring the "
+                        "duplicate copy", event.message_id)
+            return
+        if status == "full":
             self.stats.startup_dropped += 1
             logger.warning("startup hold: queue full (%d held in topic %s, %d total); not "
                            "keeping message %s from @%s", per_topic, event.thread_id,
@@ -14307,6 +14347,158 @@ class AgentChannel:
             self._startup_drain = None
             if not self._startup_held:
                 self._startup_noticed.clear()
+
+    # -- roster hold (#852) ----------------------------------------------------------------
+    def _roster_holds(self, event: ChannelEvent) -> bool:
+        """Whether *event* is directly addressed here but blocked by a stale topic roster (#852)."""
+        if event.roster_rechecked:
+            return False
+        if not self._startup_state_ready():
+            return False
+        if event.self_task:
+            return False
+        if parse_command(event.text or "") is not None:
+            return False
+        if event.thread_id is None:
+            return False
+        home = self.config.identity.home_channel_id
+        if home is not None and event.chat_id != home:
+            return False
+        if not self._may_start_turns(event):
+            return False
+        text = self._routing_text(event.text) if event.author_is_bot else (event.text or "")
+        addressed = bool(self.mentions_me(text) or event.replies_to_bot
+                         or self._assigned_to_me(event.text or ""))
+        if not addressed:
+            return False
+        return bool(self._nonmember_project(event))
+
+    async def _hold_for_roster(self, event: ChannelEvent) -> None:
+        """Queue an addressed message briefly while the topic roster catches up (#852)."""
+        status, per_topic = self._hold_queue_status(
+            self._roster_held, event,
+            self.ROSTER_HOLD_MAX_PER_TOPIC, self.ROSTER_HOLD_TOTAL_MAX)
+        if status == "duplicate":
+            logger.info("roster hold: message %s is already held; ignoring the "
+                        "duplicate copy", event.message_id)
+            return
+        if status == "full":
+            self.stats.roster_dropped += 1
+            logger.warning("roster hold: queue full (%d held in topic %s, %d total); not "
+                           "keeping message %s from @%s", per_topic, event.thread_id,
+                           len(self._roster_held), event.message_id,
+                           event.author_username)
+            await self._startup_drop_notice(
+                event,
+                f"⚠️ {self.config.identity.alias}: the roster hold queue is full "
+                f"({per_topic} message(s) held), so this message from "
+                f"@{event.author_username or 'someone'} could not be kept -- please send it "
+                "again.")
+            return
+        self._roster_held.append(_StartupHeld(event=event, at=self._clock()))
+        self.stats.roster_held += 1
+        logger.info("roster hold: message %s from @%s in topic %s waits for topic roster "
+                    "catch-up (%d held)", event.message_id, event.author_username,
+                    event.thread_id, len(self._roster_held))
+        self._ensure_roster_watch()
+
+    def _ensure_roster_watch(self) -> None:
+        task = self._roster_watch
+        if task is not None and not task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self._roster_watch_loop())
+        self._roster_watch = task
+        self._self_tasks.add(task)
+        self._self_tasks = {t for t in self._self_tasks if not t.done()}
+
+    async def _roster_watch_loop(self) -> None:
+        try:
+            while self._roster_held:
+                now = self._clock()
+                limit = max(0.0, float(self.ROSTER_HOLD_SECONDS))
+                if any(not self._nonmember_project(h.event) or now - h.at >= limit
+                       for h in self._roster_held):
+                    store = getattr(self.state_link, "store", None)
+                    refresh = getattr(store, "refresh", None)
+                    if callable(refresh):
+                        try:
+                            await refresh()
+                            self.state_link.sync_projects(store)
+                        except Exception:              # noqa: BLE001 - best effort before expiry
+                            logger.debug("roster hold: refresh failed", exc_info=True)
+                    self._schedule_roster_drain()
+                    return
+                next_due = min(h.at + limit for h in self._roster_held)
+                delay = max(0.01, min(next_due - now, 0.5))
+                self._roster_event.clear()
+                try:
+                    await asyncio.wait_for(self._roster_event.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    pass
+        except asyncio.CancelledError:
+            raise
+        except Exception:                              # noqa: BLE001 - never kill inbound handling
+            logger.warning("roster hold: watch loop failed", exc_info=True)
+        finally:
+            if self._roster_watch is asyncio.current_task():
+                self._roster_watch = None
+
+    def _on_roster_updated(self) -> None:
+        """StateLink calls this when ``project/<key>`` records change: wake held messages."""
+        self._roster_event.set()
+        if self._roster_held:
+            self._schedule_roster_drain()
+
+    def _schedule_roster_drain(self) -> None:
+        if not self._roster_held:
+            return
+        running = self._roster_drain
+        if running is not None and not running.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self._drain_roster_held())
+        self._roster_drain = task
+        self._self_tasks.add(task)
+        self._self_tasks = {t for t in self._self_tasks if not t.done()}
+
+    async def _drain_roster_held(self) -> None:
+        """Replay roster-held messages whose membership caught up or whose wait expired."""
+        try:
+            limit = max(0.0, float(self.ROSTER_HOLD_SECONDS))
+            while self._roster_held:
+                now = self._clock()
+                idx = next(
+                    (i for i, held in enumerate(self._roster_held)
+                     if not self._nonmember_project(held.event) or now - held.at >= limit),
+                    None,
+                )
+                if idx is None:
+                    break
+                held = self._roster_held.pop(idx)
+                event = held.event
+                event.roster_rechecked = True
+                logger.info("roster hold: replaying message %s from @%s in topic %s",
+                            event.message_id, event.author_username, event.thread_id)
+                try:
+                    await self.handle_event(event)
+                except asyncio.CancelledError:
+                    event.roster_rechecked = False
+                    self._roster_held.insert(0, held)
+                    raise
+                except Exception:                      # noqa: BLE001 - one message, not the queue
+                    logger.exception("roster hold: replaying message %s failed",
+                                     event.message_id)
+        finally:
+            self._roster_drain = None
+            if self._roster_held:
+                self._ensure_roster_watch()
 
     def _drain_overflow(self) -> None:
         """Start the oldest held message when the queue has room (#184), one per turn end.
