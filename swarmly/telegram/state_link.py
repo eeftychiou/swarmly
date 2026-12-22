@@ -327,6 +327,8 @@ class StateLink:
                                  author=self.channel._alias_for(event),
                                  text=event.text or "", read_file=read)
         self.refresh_quarantine()
+        if took:
+            self.sync_projects(self.store)
         return took
 
     def refresh_quarantine(self) -> None:
@@ -1661,9 +1663,15 @@ class StateLink:
         if store is None or not store.ready:
             return False
         rebuild = getattr(self.channel, "_rebuild_router", None)
-        if callable(rebuild):
-            return bool(rebuild())
-        return False
+        if not callable(rebuild) or not rebuild():
+            return False
+        notify = getattr(self.channel, "_on_roster_updated", None)
+        if callable(notify):
+            try:
+                notify()
+            except Exception:                      # noqa: BLE001 - a hook must not fail sync
+                logger.warning("state: the roster-update hook failed", exc_info=True)
+        return True
 
     # -- agent stats and drift (phase 8) -------------------------------------------------------
     def agent_stats(self) -> dict:
