@@ -298,6 +298,13 @@ class StateLink:
             self.refresh_quarantine()
             logger.info("state: ready at position %s, hash %s", self.store.log.last_pos,
                         self.store.state_hash())
+            # #851: messages held while the store was loading can now be routed again.
+            notify = getattr(self.channel, "_on_state_ready", None)
+            if callable(notify):
+                try:
+                    notify()
+                except Exception:                  # noqa: BLE001 - a hook must not fail start
+                    logger.warning("state: the ready hook failed", exc_info=True)
         except Exception as exc:                       # noqa: BLE001 - shadow: never fatal
             self.error = f"{type(exc).__name__}: {exc}"[:200]
             logger.warning("state: the store did not start: %s", self.error)

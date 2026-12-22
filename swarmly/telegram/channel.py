@@ -783,6 +783,14 @@ class ChannelEvent:
     handoff_relay: bool = False            # replayed from a peer's handoff-queue; never carries admin authority
 
 
+@dataclass
+class _StartupHeld:
+    """A human message deferred while the shared state store is loading (#851)."""
+
+    event: ChannelEvent
+    at: float
+
+
 @dataclass(frozen=True)
 class ProjectAction:
     """One ``/project`` action: its usage line and the handler that runs it.
@@ -865,6 +873,8 @@ class ChannelStats:
     busy_queued: int = 0                                 # addressed msgs held and run after the turn in flight
     busy_held: int = 0                                   # #184: overflowed to the durable inbox, not dropped
     stopped: int = 0                                     # turns cancelled with /stop
+    startup_held: int = 0                                # #851: human messages deferred until the state store is ready
+    startup_dropped: int = 0                             # #851: deferred messages expired or past the queue ceiling
 
 
 #: How long after a /release every turn is told that no hold is on (#358).
@@ -887,6 +897,15 @@ def _valid_host_fingerprint(value: Any) -> bool:
 
 class AgentChannel:
     """Routes one Telegram group between a set of agent bots and the admin."""
+
+    #: #851: how long a human message may wait for the state store before it expires with a
+    #: visible notice; when the coordinator starts telling the topic it is still starting; and
+    #: the per-topic / overall ceilings on the in-memory hold queue. Class attributes so tests
+    #: and operators can tune them without touching the queue code.
+    STARTUP_HOLD_SECONDS = 120.0
+    STARTUP_HOLD_NOTICE_SECONDS = 5.0
+    STARTUP_HOLD_MAX_PER_TOPIC = 20
+    STARTUP_HOLD_TOTAL_MAX = 100
 
     def __init__(self, config: AgentConfig, adapter: Optional[AgentAdapter] = None,
                  sender: Optional[Callable[[str, Optional[int]], Any]] = None,
@@ -1349,6 +1368,13 @@ class AgentChannel:
         self._paused_queue = PausedQueue(_state_file(config, "paused-queue"),
                                          clock=lambda: self._wall())
         self._paused_drain_task: Optional[asyncio.Task] = None
+        # #851: human messages held while the shared state store is loading. They are replayed
+        # through handle_event once the store is ready, so sender and roster are checked then.
+        self._startup_held: List[_StartupHeld] = []
+        self._startup_noticed: Set[Tuple[Any, Any]] = set()
+        self._startup_watch: Optional[asyncio.Task] = None
+        self._startup_drain: Optional[asyncio.Task] = None
+        self._startup_ready_event = asyncio.Event()
         self._inflight: Set[Tuple[Any, Any]] = set()
         self._shutting_down = False
         # The admin's /hold (admin, 23 Oct): the swarm answers but starts nothing, and no
@@ -13961,6 +13987,14 @@ class AgentChannel:
             return None
         # A message in a topic shows it is there again (a closed topic can be reopened).
         self._dead_topics.discard((event.chat_id, event.thread_id))
+        # #851: while the shared state store is loading, the registry cannot route yet
+        # (`route_facts()` is None), so an unaddressed human message in a home-channel topic
+        # would fall through to the mention rules as "not addressed". Hold it and replay it
+        # through this same path once the store is ready -- sender and roster are re-checked
+        # at delivery time.
+        if self._startup_holds(event):
+            await self._hold_for_startup(event)
+            return None
         key = (event.chat_id, event.message_id)
         tracked = event.message_id is not None and not event.self_task
         if tracked:
@@ -14038,6 +14072,241 @@ class AgentChannel:
             logger.warning("busy queue: could not keep the overflowed message from @%s",
                            event.author_username, exc_info=True)
         return len(held)
+
+    # -- startup hold (#851) ---------------------------------------------------------------
+    def _startup_state_ready(self) -> bool:
+        """Whether the shared state store exists and has finished loading."""
+        link = self.state_link
+        if not getattr(link, "enabled", False):
+            return False
+        store = getattr(link, "store", None)
+        return bool(store is not None and getattr(store, "ready", False))
+
+    def _startup_holds(self, event: ChannelEvent) -> bool:
+        """Whether *event* is a human message to defer while the state store loads."""
+        if not getattr(self.state_link, "enabled", False):
+            return False
+        store = getattr(self.state_link, "store", None)
+        if store is None or getattr(store, "ready", False):
+            return False
+        if event.self_task or event.author_is_bot:
+            return False
+        if parse_command(event.text or "") is not None:
+            return False
+        # A project/registry topic carries the registry route; General and the admin's private
+        # chat are routed by the mention rules and commands and are never delayed.
+        if event.thread_id is None:
+            return False
+        home = self.config.identity.home_channel_id
+        if home is not None and event.chat_id != home:
+            return False
+        try:
+            if self._pulse_topic() == event.thread_id:
+                return False
+        except Exception:                              # noqa: BLE001 - a topic map is not routing
+            pass
+        if not self._may_start_turns(event):
+            return False
+        return True
+
+    def _startup_reports(self, event: ChannelEvent) -> bool:
+        """Whether this bot should tell a topic that its held message was not taken yet.
+
+        The named coordinator takes every person's message in a topic, so it reports for all
+        of them; another bot reports only for a message explicitly addressed to it (a mention,
+        a reply, or an ASSIGN line), which is the only one it would have answered.
+        """
+        if self.is_named_coordinator():
+            return True
+        return bool(self.mentions_me(event.text or "") or event.replies_to_bot
+                    or self._assigned_to_me(event.text or ""))
+
+    async def _startup_drop_notice(self, event: ChannelEvent, line: str) -> None:
+        if not self._startup_reports(event):
+            return
+        try:
+            await self.send(line, reply_to_message_id=event.message_id,
+                            chat_id=event.chat_id, thread_id=event.thread_id,
+                            silent=True, notice=True)
+        except Exception:                              # noqa: BLE001 - a notice is best effort
+            logger.warning("startup hold: could not post the drop notice", exc_info=True)
+
+    async def _hold_for_startup(self, event: ChannelEvent) -> None:
+        """Queue a human message for replay once the state store is ready (#851)."""
+        if event.message_id is not None:
+            key = (int(event.chat_id), int(event.message_id))
+            for held in self._startup_held:
+                if held.event.message_id is not None and (
+                        int(held.event.chat_id), int(held.event.message_id)) == key:
+                    logger.info("startup hold: message %s is already held; ignoring the "
+                                "duplicate copy", event.message_id)
+                    return
+        topic = (event.chat_id, event.thread_id)
+        per_topic = sum(1 for held in self._startup_held
+                        if (held.event.chat_id, held.event.thread_id) == topic)
+        per_topic_max = max(1, int(self.STARTUP_HOLD_MAX_PER_TOPIC))
+        total_max = max(1, int(self.STARTUP_HOLD_TOTAL_MAX))
+        if per_topic >= per_topic_max or len(self._startup_held) >= total_max:
+            self.stats.startup_dropped += 1
+            logger.warning("startup hold: queue full (%d held in topic %s, %d total); not "
+                           "keeping message %s from @%s", per_topic, event.thread_id,
+                           len(self._startup_held), event.message_id,
+                           event.author_username)
+            await self._startup_drop_notice(
+                event,
+                f"⚠️ {self.config.identity.alias}: the startup queue is full "
+                f"({per_topic} message(s) held), so this message from "
+                f"@{event.author_username or 'someone'} could not be kept -- please send it "
+                "again when the bot is answering.")
+            return
+        self._startup_held.append(_StartupHeld(event=event, at=self._clock()))
+        self.stats.startup_held += 1
+        logger.info("startup hold: message %s from @%s in topic %s waits for the state "
+                    "store (%d held)", event.message_id, event.author_username,
+                    event.thread_id, len(self._startup_held))
+        self._ensure_startup_watch()
+
+    def _ensure_startup_watch(self) -> None:
+        task = self._startup_watch
+        if task is not None and not task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:                   # no loop yet: the queue stays held
+            return
+        task = loop.create_task(self._startup_watch_loop())
+        self._startup_watch = task
+        self._self_tasks.add(task)
+        self._self_tasks = {t for t in self._self_tasks if not t.done()}
+
+    def _startup_next_delay(self, now: float) -> float:
+        """How long until the next startup notice or expiry (at most 0.5 s, to notice ready)."""
+        deadlines = []
+        hold = max(0.0, float(self.STARTUP_HOLD_SECONDS))
+        notice = max(0.0, float(self.STARTUP_HOLD_NOTICE_SECONDS))
+        for held in self._startup_held:
+            deadlines.append(held.at + hold)
+            if (held.event.chat_id, held.event.thread_id) not in self._startup_noticed \
+                    and self._startup_reports(held.event):
+                deadlines.append(held.at + notice)
+        if not deadlines:
+            return 0.5
+        delay = min(deadlines) - now
+        return max(0.01, min(delay, 0.5))
+
+    async def _startup_watch_loop(self) -> None:
+        try:
+            while self._startup_held:
+                if self._startup_state_ready():
+                    self._on_state_ready()
+                    return
+                await self._startup_tick()
+                if not self._startup_held:
+                    return
+                if self._startup_state_ready():
+                    self._on_state_ready()
+                    return
+                delay = self._startup_next_delay(self._clock())
+                self._startup_ready_event.clear()
+                try:
+                    await asyncio.wait_for(self._startup_ready_event.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    pass
+        except asyncio.CancelledError:
+            raise
+        except Exception:                              # noqa: BLE001 - never kill inbound handling
+            logger.warning("startup hold: watch loop failed", exc_info=True)
+        finally:
+            if self._startup_watch is asyncio.current_task():
+                self._startup_watch = None
+
+    async def _startup_tick(self, *, now: Optional[float] = None) -> None:
+        """Expire held messages past their bound and post the still-starting notice."""
+        if not self._startup_held:
+            return
+        moment = self._clock() if now is None else float(now)
+        limit = float(self.STARTUP_HOLD_SECONDS)
+        expired: List[_StartupHeld] = []
+        keep: List[_StartupHeld] = []
+        for held in self._startup_held:
+            if moment - held.at >= limit:
+                expired.append(held)
+            else:
+                keep.append(held)
+        self._startup_held = keep
+        for held in expired:
+            self.stats.startup_dropped += 1
+            logger.warning("startup hold: message %s from @%s expired after %ss without the "
+                           "state store ready", held.event.message_id,
+                           held.event.author_username, int(round(limit)))
+            await self._startup_drop_notice(
+                held.event,
+                f"⚠️ {self.config.identity.alias}: the shared state was still not ready "
+                f"after {int(round(limit))}s, so this message from "
+                f"@{held.event.author_username or 'someone'} could not be picked up -- please "
+                "send it again when the bot is answering.")
+        notice = float(self.STARTUP_HOLD_NOTICE_SECONDS)
+        for held in list(self._startup_held):
+            event = held.event
+            key = (event.chat_id, event.thread_id)
+            if key in self._startup_noticed or moment - held.at < notice:
+                continue
+            if not self._startup_reports(event):
+                continue
+            self._startup_noticed.add(key)
+            logger.info("startup hold: telling topic %s this bot is still starting",
+                        event.thread_id)
+            try:
+                await self.send(
+                    f"⏳ {self.config.identity.alias} is still starting; I'll pick this up "
+                    "once the state is ready.",
+                    reply_to_message_id=event.message_id,
+                    chat_id=event.chat_id, thread_id=event.thread_id, notice=True)
+            except Exception:                          # noqa: BLE001 - a notice is best effort
+                logger.warning("startup hold: could not post the still-starting notice",
+                               exc_info=True)
+        topics_left = {(held.event.chat_id, held.event.thread_id)
+                       for held in self._startup_held}
+        self._startup_noticed &= topics_left
+
+    def _on_state_ready(self) -> None:
+        """StateLink calls this when the store finishes loading: replay held messages."""
+        self._startup_ready_event.set()
+        if not self._startup_held or not self._startup_state_ready():
+            return
+        running = self._startup_drain
+        if running is not None and not running.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(self._drain_startup_held())
+        self._startup_drain = task
+        self._self_tasks.add(task)
+        self._self_tasks = {t for t in self._self_tasks if not t.done()}
+
+    async def _drain_startup_held(self) -> None:
+        """Replay held messages oldest first through the normal handle_event path."""
+        try:
+            while self._startup_held and self._startup_state_ready():
+                held = self._startup_held.pop(0)
+                event = held.event
+                logger.info("startup hold: replaying message %s from @%s in topic %s after "
+                            "the state store became ready", event.message_id,
+                            event.author_username, event.thread_id)
+                try:
+                    await self.handle_event(event)
+                except asyncio.CancelledError:
+                    self._startup_held.insert(0, held)
+                    raise
+                except Exception:                      # noqa: BLE001 - one message, not the queue
+                    logger.exception("startup hold: replaying message %s failed",
+                                     event.message_id)
+        finally:
+            self._startup_drain = None
+            if not self._startup_held:
+                self._startup_noticed.clear()
 
     def _drain_overflow(self) -> None:
         """Start the oldest held message when the queue has room (#184), one per turn end.
