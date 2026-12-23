@@ -169,6 +169,44 @@ class TestExistingUsernameEntries(MemberCommandCase):
         self.assertTrue(self.channel._project_member_up("Claude_obot", now=1000.0))
         self.assertTrue(self.channel._project_member_up("Claudebot", now=1000.0))
 
+    def test_self_username_resolves_in_any_case_with_or_without_at(self):
+        from swarmly.telegram.projects import resolve_member_names
+        for spelling in ("Claude_obot", "claude_obot", "@claude_obot", "@CLAUDE_OBOT",
+                         "CLAUDE_OBOT"):
+            with self.subTest(spelling=spelling):
+                self.assertEqual(self.channel.config.bot_alias_for(spelling), "Claudebot")
+                self.assertEqual(
+                    list(resolve_member_names(
+                        {spelling: {"roles": ["coordinator"]}}, self.channel.config)),
+                    ["Claudebot"])
+
+    def test_a_lowercase_existing_username_member_reads_as_its_alias(self):
+        self.add()
+        self.seed(PROJECT, {"claude_obot": {"roles": ["coordinator"]}})
+        project = self.channel.effective_projects()[PROJECT]
+        self.assertEqual(list(project.members), ["Claudebot"])
+        self.assertEqual(self.channel.project_coordinator(project), "Claudebot")
+        self.assertTrue(project_assigns(project, "Claudebot"))
+
+    def test_merging_spellings_never_combines_coordinator_and_developer(self):
+        from swarmly.telegram import role_rules
+        from swarmly.telegram.projects import resolve_member_names
+        for roles in (
+            {"Claude_obot": {"roles": ["developer"]},
+             "Claudebot": {"roles": ["coordinator"]}},
+            {"Claude_obot": {"roles": ["coordinator"]},
+             "Claudebot": {"roles": ["developer"]}},
+            {"claude_obot": {"roles": ["developer", "qa-tester"]},
+             "Claudebot": {"roles": ["coordinator"]}},
+        ):
+            with self.subTest(roles=roles):
+                merged = resolve_member_names(roles, self.channel.config)
+                self.assertEqual(list(merged), ["Claudebot"])
+                got = merged["Claudebot"]["roles"]
+                self.assertIsNone(role_rules.check_roles(got), got)
+                self.assertIn("coordinator", [r.lower() for r in got])
+                self.assertNotIn("developer", [r.lower() for r in got])
+
     def test_an_existing_username_topic_roster_reads_as_its_alias(self):
         self.add()
         self.seed(PROJECT, {"Claude_obot": {"roles": ["coordinator"]}},
@@ -316,6 +354,48 @@ class ProjectLeaseAliasTests(unittest.TestCase):
         self.assertNotIn("Claude_obot", repaired["members"])
         self.assertEqual(list(repaired["topic_members"][str(TOPIC)]),
                          ["Claudebot", "Antigravity"])
+
+    def test_lowercase_username_records_resolve_and_the_repair_sets_audit_fields(self):
+        (claudebot, cstore), (antigravity, _astore) = self.two_bots()
+        for index, spelling in enumerate(("claude_obot", "@claude_obot")):
+            pkey = f"ace{index}"
+            self.loop.run_until_complete(cstore.write(K.project(pkey), {
+                "repo": f"org/{pkey}", "topics": [TOPIC], "state": "active",
+                "enabled": True,
+                "members": {spelling: {"roles": ["coordinator"]},
+                            "Antigravity": {"roles": ["researcher"]}},
+                "updated_by": "OldBot", "updated_at": "2000-01-01T00:00:00Z",
+            }))
+        claims = claudebot.check_project_leases(now=self.clock())
+        self.assertEqual(sorted(claim.alias for claim in claims),
+                         ["Claudebot", "Claudebot"])
+        self.assertEqual(antigravity.check_project_leases(now=self.clock()), [])
+        for index in range(2):
+            pkey = f"ace{index}"
+            repaired = cstore.read(K.project(pkey))
+            self.assertEqual(list(repaired["members"]),
+                             ["Claudebot", "Antigravity"])
+            self.assertEqual(repaired["updated_by"], "Claudebot")
+            self.assertNotEqual(repaired["updated_at"], "2000-01-01T00:00:00Z")
+            self.assertEqual(cstore.read(K.lease(pkey))["holder"], "Claudebot")
+
+    def test_repair_keeps_a_coordinator_when_spellings_combine_developer_and_coordinator(self):
+        (claudebot, cstore), (antigravity, _astore) = self.two_bots()
+        project = {
+            "repo": "org/ace", "topics": [TOPIC], "state": "active", "enabled": True,
+            "members": {"Claude_obot": {"roles": ["developer"]},
+                        "Claudebot": {"roles": ["coordinator"]},
+                        "Antigravity": {"roles": ["researcher"]}},
+        }
+        self.loop.run_until_complete(cstore.write(K.project(PROJECT), project))
+        claims = claudebot.check_project_leases(now=self.clock())
+        self.assertEqual([claim.alias for claim in claims], ["Claudebot"])
+        self.assertEqual(antigravity.check_project_leases(now=self.clock()), [])
+        repaired = cstore.read(K.project(PROJECT))
+        roles = repaired["members"]["Claudebot"]["roles"]
+        self.assertNotIn("developer", [r.lower() for r in roles])
+        self.assertIn("coordinator", [r.lower() for r in roles])
+        self.assertEqual(list(repaired["members"]), ["Claudebot", "Antigravity"])
 
 
 if __name__ == "__main__":

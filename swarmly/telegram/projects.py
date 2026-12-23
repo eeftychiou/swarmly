@@ -16,6 +16,7 @@ import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
+from swarmly.telegram import role_rules
 from swarmly.telegram.config import (AgentConfig, ProjectSettings, project_cwd_for,
                                      project_folder_name, stored_project_cwd)
 
@@ -851,30 +852,56 @@ def project_members(record: Any = None, fallback: Any = None) -> Dict[str, Dict[
     return out
 
 
+def _merge_member_roles(existing: List[str], incoming: List[str]) -> List[str]:
+    """Combine two spellings' roles, keeping the result within the role table (§6.3).
+
+    Only ``coordinator`` + ``developer`` is forbidden. If a merge would hold both on one bot,
+    the coordinator role wins (a project needs one) and the developer role is dropped. Returns
+    a list in first-seen order without duplicates.
+    """
+    merged = list(existing)
+    for role in incoming:
+        if any(str(seen).lower() == str(role).lower() for seen in merged):
+            continue
+        trial = merged + [role]
+        if role_rules.check_roles(trial) is None:
+            merged = trial
+            continue
+        if str(role).strip().lower() == "coordinator":
+            merged = [seen for seen in merged
+                      if str(seen).strip().lower() != "developer"] + [role]
+    return merged
+
+
 def resolve_member_names(members: Any, config: Any) -> Dict[str, Dict[str, List[str]]]:
     """Member map with every name resolved to the bot's canonical alias (#938).
 
     A record written before #938 can hold a bot's Telegram username (``Claude_obot``) where
     the lease and role checks compare aliases (``Claudebot``). Names the config does not
     recognize, and configs without a resolver, pass through unchanged; two spellings of one
-    bot merge into its first position with their roles combined.
+    bot merge into its first position, with a coordinator/dev pair resolved by keeping the
+    coordinator role (§6.3) rather than producing the forbidden combination.
     """
     if not isinstance(members, Mapping):
         return {}
     resolve = getattr(config, "bot_alias_for", None)
     out: Dict[str, Dict[str, List[str]]] = {}
     for name, spec in members.items():
-        raw = str(name or "").strip().lstrip("@")
-        if not raw:
+        text = str(name or "").strip()
+        if not text or not text.lstrip("@"):
             continue
-        alias = resolve(raw) if callable(resolve) else None
-        canonical = str(alias or raw).strip().lstrip("@")
+        alias = resolve(text) if callable(resolve) else None
+        canonical = str(alias if alias is not None else text).strip().lstrip("@")
         roles = [str(role).strip() for role in ((spec or {}).get("roles") or [])
                  if str(role).strip()] if isinstance(spec, Mapping) else []
         if canonical in out:
-            for role in roles:
-                if role not in out[canonical]["roles"]:
-                    out[canonical]["roles"].append(role)
+            before = list(out[canonical]["roles"])
+            merged = _merge_member_roles(before, roles)
+            if len(merged) < len({str(role).lower() for role in [*before, *roles]}):
+                logger.warning(
+                    "projects: merging spellings of %s would combine coordinator and "
+                    "developer; keeping a valid role set", canonical)
+            out[canonical]["roles"] = merged
         else:
             out[canonical] = {"roles": roles}
     return out

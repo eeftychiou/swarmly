@@ -10271,11 +10271,11 @@ class AgentChannel:
             return None
         raw_members = project_members(record)
         fixed_members = self._canonical_member_names(raw_members)
-        changed = list(fixed_members) != list(raw_members)
+        changed = fixed_members != raw_members
         home = self.config.identity.home_channel_id
         raw_topics = parse_topic_members(record.get("topic_members"), home)
         fixed_topics = self._canonical_topic_rosters(raw_topics)
-        if any(list(fixed_topics[pair]) != list(raw_topics[pair]) for pair in raw_topics):
+        if fixed_topics != raw_topics:
             changed = True
         if not changed:
             return None
@@ -10291,9 +10291,11 @@ class AgentChannel:
 
         The store fold gates a project-lease claim by the member names the record carries as
         written, so a record saved before the alias fix has to be repaired before the beat.
-        One CAS write per changed record; order, roles and the other fields are kept.
+        One CAS write per changed record; order, roles and the other fields are kept, and the
+        audit fields name the repairing bot.
         """
         from swarmly.state import keys as K
+        from swarmly.state.records import now_iso
         store = getattr(getattr(self, "state_link", None), "store", None)
         if store is None or not getattr(store, "ready", False):
             return 0
@@ -10312,6 +10314,8 @@ class AgentChannel:
                 fixed = self._canonical_project_record(current)
                 if fixed is None:
                     break
+                fixed["updated_by"] = self.config.identity.alias
+                fixed["updated_at"] = now_iso()
                 result = await store.write(K.project(pkey), fixed)
                 if result.applied:
                     repaired += 1

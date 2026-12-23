@@ -71,8 +71,8 @@ class ProjectCommandCase(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self._workspace = tempfile.TemporaryDirectory()
         self.channel = _make_store_channel(
-            tmp_dir=Path(self._tmp.name), group=FakeGroup(StoreClock()),
-            workspace={"root": self._workspace.name})
+            tmp_dir=Path(self._tmp.name), alias="Claudebot", bot_name="Claude_obot",
+            group=FakeGroup(StoreClock()), workspace={"root": self._workspace.name})
         self.channel.is_coordinator = lambda **_kw: True
         run(self.channel.state_link.store.start())
         self._seq = 0

@@ -2573,14 +2573,13 @@ class AgentConfig:
 
         ``peer_alias_for`` knows only the other bots; a project roster also names this bot,
         and an admin assigning it by its own @username must store the alias every member
-        check compares (#938). A bare configured name is matched case-sensitively so a member
-        named like another spelling of the username is never silently renamed. Returns None
-        for a name this config does not know.
+        check compares (#938). A bot's own username matches in any case, with or without a
+        leading ``@``, the same way a peer's does. Returns None for a name this config does
+        not know.
         """
         if not handle:
             return None
         text = str(handle).strip()
-        explicit = text.startswith("@")
         bare = text.lstrip("@").lower()
         if not bare:
             return None
@@ -2590,13 +2589,10 @@ class AgentConfig:
         peer = self.peer_alias_for(text)
         if peer:
             return str(peer).strip()
-        name = str(self.identity.name or "").strip().lstrip("@")
-        username = str(self.identity.username or "").strip().lstrip("@")
-        candidates = {name, username} - {""}
-        if explicit:
-            if any(bare == candidate.lower() for candidate in candidates):
-                return me
-        elif name and text.lstrip("@") == name:
+        names = {str(self.identity.name or "").strip().lstrip("@").lower(),
+                 str(self.identity.username or "").strip().lstrip("@").lower()}
+        names.discard("")
+        if bare in names:
             return me
         return None
 
