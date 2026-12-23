@@ -59,6 +59,10 @@ CI_SUBJECTS = frozenset({"CheckSuite", "WorkflowRun", "CheckRun"})
 #: review request or assignment on the same thread is a different event and still fires.
 COMMENT_REASONS = frozenset({"comment", "mention", "team_mention", "author"})
 
+#: #943 review: most queued comment events one digest turn carries; the rest stays queued
+#: for the next free comment-turn slot, so one hostile burst cannot become one huge prompt.
+COMMENT_DIGEST_MAX = 20
+
 
 def comment_fingerprint(repo: str, number: Optional[int], author: str,
                         created_at: str, body: str) -> str:
@@ -287,6 +291,12 @@ class NotificationState:
     #: #875: comment fingerprint -> stamp: lets a notification and direct polling recognise
     #: the same human comment and deliver it once.
     comment_keys: Dict[str, str] = field(default_factory=dict)
+    #: #943: per-project comment events waiting for the next allowed comment-turn slot,
+    #: with the text and identity needed to deliver and acknowledge each one; never dropped.
+    comment_pending: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
+    #: #943: per-project timestamps of comment-driven turns in the last hour, a bucket of
+    #: its own separate from ``monitor_turns`` (the cap value itself is shared).
+    comment_turns: Dict[str, List[float]] = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: Optional[Path]) -> "NotificationState":
@@ -378,6 +388,25 @@ class NotificationState:
                             except (TypeError, ValueError):
                                 continue
                         monitor_turns[str(k)] = kept_turns
+            comment_pending: Dict[str, List[Dict[str, Any]]] = {}
+            raw_comment_pending = data.get("comment_pending")
+            if isinstance(raw_comment_pending, dict):
+                for k, values in raw_comment_pending.items():
+                    if isinstance(values, list):
+                        comment_pending[str(k)] = [dict(v) for v in values
+                                                   if isinstance(v, dict)]
+            comment_turns: Dict[str, List[float]] = {}
+            raw_comment_turns = data.get("comment_turns")
+            if isinstance(raw_comment_turns, dict):
+                for k, values in raw_comment_turns.items():
+                    if isinstance(values, list):
+                        kept_turns = []
+                        for v in values:
+                            try:
+                                kept_turns.append(float(v))
+                            except (TypeError, ValueError):
+                                continue
+                        comment_turns[str(k)] = kept_turns
             def _string_map(name: str) -> Dict[str, str]:
                 raw = data.get(name)
                 if not isinstance(raw, dict):
@@ -393,7 +422,9 @@ class NotificationState:
                        monitor_pending=monitor_pending, monitor_turns=monitor_turns,
                        comment_cursors=_string_map("comment_cursors"),
                        processed_comments=_string_map("processed_comments"),
-                       comment_keys=_string_map("comment_keys"))
+                       comment_keys=_string_map("comment_keys"),
+                       comment_pending=comment_pending,
+                       comment_turns=comment_turns)
         except Exception as exc:
             logger.warning("could not load notification state from %s: %s", path, exc)
             return cls()
@@ -421,6 +452,8 @@ class NotificationState:
                 "comment_cursors": self.comment_cursors,
                 "processed_comments": self.processed_comments,
                 "comment_keys": self.comment_keys,
+                "comment_pending": self.comment_pending,
+                "comment_turns": self.comment_turns,
             }
             tmp = path.with_suffix(f".tmp-{os.getpid()}-{int(time.time())}")
             tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
@@ -530,6 +563,8 @@ class GitHubPollOutcome:
     monitor_wakes: int = 0
     monitor_cards: int = 0
     monitor_deferred: int = 0
+    #: #943: comment-driven turns deferred by their own hourly cap.
+    comment_deferred: int = 0
 
 
 #: How long a PR is watched for its checks before the watch is dropped. A PR whose checks
@@ -1442,6 +1477,8 @@ class GitHubWatcher:
         self.state.monitor_seen.pop(pkey, None)
         self.state.monitor_pending.pop(pkey, None)
         self.state.monitor_turns.pop(pkey, None)
+        self.state.comment_pending.pop(pkey, None)
+        self.state.comment_turns.pop(pkey, None)
 
     def _home_place(self, project: Any) -> Optional[Tuple[int, Optional[int]]]:
         thread = project_home_topic(project)
@@ -1630,6 +1667,7 @@ class GitHubWatcher:
         repo-scoped registry link names, else the project's home topic, else General.
         """
         repo = str(getattr(project, "repo", "") or "")
+        pkey = str(getattr(project, "key", "") or "")
         lister = getattr(self.client, "issue_comments", None)
         if not repo or not callable(lister):
             return
@@ -1691,6 +1729,12 @@ class GitHubWatcher:
             created = str(self._comment_field(raw, "created_at", "") or "")
             url = str(self._comment_field(raw, "url", "") or "")
             fingerprint = comment_fingerprint(repo, number, author, created, body)
+            pending_key = f"comment:{cid}"
+            if self._pending_comment(pkey, key=pending_key,
+                                     fingerprint=fingerprint) is not None:
+                logger.debug("comment %s on %s#%s is waiting in the comment digest",
+                             cid, repo, number)
+                continue
             if self.state.comment_key_seen(fingerprint):
                 self.state.mark_comment(cid, stamp)
                 advance(stamp)
@@ -1724,6 +1768,25 @@ class GitHubWatcher:
                     f"{author or 'a contributor'}:\n{fenced_excerpt(body)}")
             if url:
                 text += f"\n{url}"
+            # #943: comment-driven turns have their own hourly bucket; over it, the
+            # comment waits in the persisted digest batch and is never marked processed.
+            if not self._comment_slot_open(pkey):
+                event = {
+                    "key": pending_key,
+                    "fingerprint": fingerprint,
+                    "text": text,
+                    "chat_id": int(chat_id),
+                    "thread_id": thread_id,
+                    "kind": "comment",
+                    "repo": repo,
+                    "cid": cid,
+                    "stamp": stamp,
+                }
+                self._defer_comment(pkey, event)
+                outcome.comment_deferred += 1
+                logger.info("comment %s on %s#%s deferred: %s at its hourly comment cap",
+                            cid, repo, number, pkey)
+                continue
             try:
                 reply = await self._run_turn(project, chat_id, thread_id, text)
             except Exception as exc:                       # noqa: BLE001 - one comment never kills a poll
@@ -1737,6 +1800,7 @@ class GitHubWatcher:
                 self.state.mark_comment(cid, stamp)
                 self.state.mark_comment_key(fingerprint, stamp)
                 advance(stamp)
+                self._record_comment_turn(pkey)
                 outcome.turns_queued += 1
                 outcome.delivered_topics.append(place)
                 logger.info("comment %s on %s#%s queued in %s/%s", cid, repo, number,
@@ -1839,11 +1903,154 @@ class GitHubWatcher:
                 cap = probe()
             else:
                 cap = getattr(self.config.limits, "monitor_turns_per_hour", 4)
-            if isinstance(cap, bool):
-                raise TypeError("bool")
+            if isinstance(cap, bool) or not isinstance(cap, (int, float)):
+                raise TypeError("not a number")
             return max(0, int(cap))
         except (TypeError, ValueError):
             return 4
+
+    # -- #943: comment-driven turns have their own hourly cap and pending batch ----------
+    def _comment_cap(self) -> int:
+        """The hourly cap value, shared with monitoring; comment turns keep a separate
+        bucket and pending batch so neither can starve the other (#882 security co-sign).
+
+        A cap of 0 pauses comment-driven turns too: comments stay queued and are delivered
+        once a positive cap is set, never dropped.
+        """
+        return self._monitor_cap()
+
+    def _comment_turns_for(self, pkey: str) -> List[float]:
+        now = self._now()
+        kept: List[float] = []
+        for raw in self.state.comment_turns.get(pkey, []):
+            try:
+                stamp = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if now - stamp < 3600.0:
+                kept.append(stamp)
+        return kept
+
+    def _comment_slot_open(self, pkey: str) -> bool:
+        return len(self._comment_turns_for(pkey)) < self._comment_cap()
+
+    def _record_comment_turn(self, pkey: str) -> None:
+        turns = self._comment_turns_for(pkey)
+        turns.append(self._now())
+        self.state.comment_turns[pkey] = turns[-50:]
+
+    def _pending_comment(self, pkey: str, *, key: str = "",
+                         fingerprint: str = "") -> Optional[Dict[str, Any]]:
+        """The queued comment event matching *key* or *fingerprint*, if one waits (#943)."""
+        for event in self.state.comment_pending.get(pkey) or []:
+            if not isinstance(event, dict):
+                continue
+            if key and str(event.get("key") or "") == key:
+                return event
+            if fingerprint and str(event.get("fingerprint") or "") == fingerprint:
+                return event
+        return None
+
+    def _defer_comment(self, pkey: str, event: Dict[str, Any]) -> None:
+        """Queue one comment event for the digest (#943)."""
+        self.state.comment_pending.setdefault(pkey, []).append(event)
+
+    async def _ack_comment_event(self, event: Dict[str, Any],
+                                 outcome: GitHubPollOutcome) -> None:
+        """Mark one delivered pending comment acknowledged (#943)."""
+        kind = str(event.get("kind") or "")
+        fingerprint = str(event.get("fingerprint") or "")
+        if kind == "notification":
+            notif_id = str(event.get("notif_id") or "")
+            updated = str(event.get("notif_updated") or "")
+            if notif_id:
+                self.state.mark_processed(notif_id, updated)
+            if fingerprint:
+                self.state.mark_comment_key(fingerprint, updated)
+            if notif_id and self.config.github.mark_read:
+                try:
+                    await self._gh(self.client.mark_notification_read, notif_id)
+                except Exception as exc:               # noqa: BLE001 - already delivered
+                    outcome.errors.append(
+                        f"notification {notif_id}: mark read failed ({exc})")
+                    logger.warning("notification %s: mark read failed: %s", notif_id, exc)
+            return
+        cid = str(event.get("cid") or "")
+        stamp = str(event.get("stamp") or "") or _utc()
+        if cid:
+            self.state.clear_failure(f"comment:{cid}")
+            self.state.mark_comment(cid, stamp)
+        if fingerprint:
+            self.state.mark_comment_key(fingerprint, stamp)
+        repo = str(event.get("repo") or "")
+        if repo and stamp:
+            current = self.state.comment_cursors.get(repo) or ""
+            if stamp > current:
+                self.state.comment_cursors[repo] = stamp
+
+    async def _drain_comment_pending(self, project: Any,
+                                     outcome: GitHubPollOutcome) -> None:
+        """Deliver queued comments as one digest per target topic when a slot is free (#943).
+
+        A batch is acknowledged only after its digest turn succeeds; a failed digest stays
+        queued and is retried on a later poll.
+        """
+        pkey = str(project.key)
+        while True:
+            pending = [event for event in (self.state.comment_pending.get(pkey) or [])
+                       if isinstance(event, dict)]
+            if not pending:
+                return
+            cap = self._comment_cap()
+            if len(self._comment_turns_for(pkey)) >= cap:
+                logger.info("comments: %s at its hourly cap (%d); %d comment(s) wait as a "
+                            "digest", pkey, cap, len(pending))
+                return
+            place = (int(pending[0].get("chat_id") or 0), pending[0].get("thread_id"))
+            group: List[Dict[str, Any]] = []
+            rest: List[Dict[str, Any]] = []
+            for event in pending:
+                same_place = ((int(event.get("chat_id") or 0), event.get("thread_id"))
+                              == place)
+                if same_place and len(group) < COMMENT_DIGEST_MAX:
+                    group.append(event)
+                else:
+                    rest.append(event)
+            pieces = [str(event.get("text") or "") for event in group
+                      if str(event.get("text") or "")]
+            repo = str(getattr(project, "repo", "") or "")
+            text = (f"GitHub comment digest for {project.key} ({repo}): "
+                    f"{len(group)} comment event(s) held by the hourly cap.\n\n"
+                    + "\n\n".join(pieces))
+            if rest:
+                text += (f"\n\n{len(rest)} more wait for the next free comment-turn "
+                         "slot.")
+            try:
+                reply = await self._run_turn(project, place[0], place[1], text)
+            except Exception as exc:                   # noqa: BLE001 - one digest never kills a poll
+                outcome.errors.append(f"comment digest for {pkey}: {exc}")
+                logger.exception("failed to deliver comment digest for %s: %s", pkey, exc)
+                return
+            failed = (not getattr(reply, "ok", True)) if reply is not None else True
+            if failed:
+                reason = str(getattr(reply, "error", "") or "the turn did not complete") \
+                    if reply is not None else "the turn raised"
+                outcome.errors.append(
+                    f"comment digest for {pkey}: turn failed ({reason}); kept for retry")
+                logger.warning("comment digest for %s failed (%s); kept for retry",
+                               pkey, reason)
+                return
+            self._record_comment_turn(pkey)
+            if rest:
+                self.state.comment_pending[pkey] = rest
+            else:
+                self.state.comment_pending.pop(pkey, None)
+            for event in group:
+                await self._ack_comment_event(event, outcome)
+            outcome.turns_queued += 1
+            outcome.delivered_topics.append(place)
+            logger.info("comment digest for %s: %d comment(s) queued in %s/%s",
+                        pkey, len(group), place[0], place[1])
 
     async def _list_open(self, repo: str, names: Tuple[str, ...]) -> Optional[List[Dict[str, Any]]]:
         for name in names:
@@ -2204,7 +2411,8 @@ class GitHubWatcher:
                 continue
             active_projects[pkey] = proj
         for stale in set(self.state.monitor_baseline) | set(self.state.monitor_seen) \
-                | set(self.state.monitor_pending) | set(self.state.monitor_turns):
+                | set(self.state.monitor_pending) | set(self.state.monitor_turns) \
+                | set(self.state.comment_pending) | set(self.state.comment_turns):
             if stale not in projects:
                 self._clear_monitor_state(stale)
         if not active_projects:
@@ -2229,6 +2437,8 @@ class GitHubWatcher:
         for pkey, project in active_projects.items():
             repo = project.repo
             outcome.polled_repos.append(repo)
+            # #943: a queued comment batch gets the first free comment slot of this poll.
+            await self._drain_comment_pending(project, outcome)
             # #827 / #531: baseline or compare the repo's open issues/PRs, and wake/card on
             # only the events after the baseline.
             await self._poll_monitoring(project, router, outcome)
@@ -2304,9 +2514,9 @@ class GitHubWatcher:
 
                 # #875: de-duplication is by event -- the notification's id/updated_at (above),
                 # or the comment identity shared with the direct comment poll below.
+                comment_driven = str(notif.reason or "").strip().lower() in COMMENT_REASONS
                 fingerprint = ""
-                if num is not None and last_comment is not None \
-                        and str(notif.reason or "").strip().lower() in COMMENT_REASONS:
+                if num is not None and last_comment is not None and comment_driven:
                     fingerprint = comment_fingerprint(
                         repo, num, getattr(last_comment, "author", ""),
                         getattr(last_comment, "created_at", ""),
@@ -2319,6 +2529,11 @@ class GitHubWatcher:
                         logger.info("notification %s duplicates the comment already delivered "
                                     "for %s#%s", notif.id, repo, num)
                         continue
+                if comment_driven and self._pending_comment(
+                        pkey, key=f"notification:{notif.id}:{notif.updated_at}",
+                        fingerprint=fingerprint) is not None:
+                    logger.debug("notification %s is waiting in the comment digest", notif.id)
+                    continue
 
                 # The one routing function (#866/#875): explicit repo-scoped registry link,
                 # else the project's home topic, else General -- never the first topic.
@@ -2366,6 +2581,25 @@ class GitHubWatcher:
                     ctx_ok = await self._run_turn_precheck(turn_chat, turn_thread, notif, outcome)
                     if not ctx_ok:
                         continue
+                    # #943: a comment-driven notification shares the project's comment-turn
+                    # bucket; over the cap it waits in the persisted digest batch unread.
+                    if comment_driven and not self._comment_slot_open(pkey):
+                        event = {
+                            "key": f"notification:{notif.id}:{notif.updated_at}",
+                            "fingerprint": fingerprint,
+                            "text": turn_text,
+                            "chat_id": int(turn_chat),
+                            "thread_id": turn_thread,
+                            "kind": "notification",
+                            "repo": repo,
+                            "notif_id": notif.id,
+                            "notif_updated": notif.updated_at,
+                        }
+                        self._defer_comment(pkey, event)
+                        outcome.comment_deferred += 1
+                        logger.info("notification %s deferred: %s at its hourly comment cap",
+                                    notif.id, pkey)
+                        continue
                     reply = await self._run_turn(project, turn_chat, turn_thread, turn_text)
                     if not getattr(reply, "ok", True):
                         # The runtime failed the turn (2.12): the notification stays unread so
@@ -2395,6 +2629,8 @@ class GitHubWatcher:
                     self.state.mark_processed(notif.id, notif.updated_at)
                     if fingerprint:
                         self.state.mark_comment_key(fingerprint, notif.updated_at)
+                    if comment_driven:
+                        self._record_comment_turn(pkey)
                     if self.config.github.mark_read:
                         await self._gh(self.client.mark_notification_read, notif.id)
                     outcome.turns_queued += 1

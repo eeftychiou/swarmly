@@ -175,7 +175,10 @@ baseline and wakes nobody; new items wake the coordinator once in the project's 
 or post one General card with Open topic/Dismiss when no home topic is set. The live cap
 `limits.monitor_turns_per_hour` defaults to 4 (`0` turns monitoring wakes off);
 `/monitor_turns@bot <n>` sets it, and excess events batch into one digest for the next
-allowed turn. A project with no members is not polled until its first member is assigned.
+allowed turn. The same cap value also holds comment-driven turns, counted separately from
+monitoring turns: excess comments queue and drain in digests of up to 20, and `0` pauses
+them too while keeping the comments queued. A project with no members is not polled until
+its first member is assigned.
 
 ## Change runtime settings and use the dashboard
 - Keywords: model, reasoning, effort, parallel, runtime settings, settings, default, dashboard, settings form
