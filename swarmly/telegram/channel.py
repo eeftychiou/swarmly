@@ -5130,6 +5130,67 @@ class AgentChannel:
             self.stats.last_error = "auto-frozen: adapter quota exhausted"
             await self.send(self._frozen_notice(), allow_when_frozen=True, notice=True)
 
+    async def _tell_coordinator_quota_failure(self, event: ChannelEvent, detail: str, *,
+                                              was_coordinator: bool = False) -> bool:
+        """Tell the topic's coordinator that a turn failed on quota (#900 item 3).
+
+        One notice in the topic: which bot failed, on which request, why, and when the freeze
+        ends. The coordinator decides whether to reassign, wait, or return the request to the
+        sender; nothing is queued, returned or reassigned here. A coordinator's own failed turn
+        is already queued for the next coordinator by #885.
+        """
+        if was_coordinator or event.self_task or event.__dict__.get("owed_turn"):
+            return False
+        if not (self._frozen and self._freeze_ref == "quota"):
+            return False
+        if not self._QUOTA_SIGNATURE.search(detail or ""):
+            return False
+        alias = self.config.identity.alias
+        try:
+            target = self._topic_coordinator(event).strip()
+        except Exception:                          # noqa: BLE001 - a failed turn must still end
+            target = ""
+        if target.lstrip("@").lower() == str(alias or "").strip().lower():
+            target = ""
+        sender = str(event.author_username or "").strip().lstrip("@")
+        sender_text = defuse_mentions(f"@{sender}") if sender else (
+            f"user {event.author_id}" if event.author_id is not None else "a peer")
+        request = " ".join(str(event.text or "").split())
+        request = defuse_mentions(request)
+        if len(request) > 240:
+            request = request[:239] + "…"
+        quoted = f'"{request}"' if request else "(no text)"
+        msg = (f"message {event.message_id}" if event.message_id is not None
+               else "a message")
+        why = defuse_mentions(" ".join(str(detail or "").split()))
+        if len(why) > 240:
+            why = why[:239] + "…"
+        why_line = f"Why: {why}" + ("" if why.endswith((".", "!", "?", "…")) else ".")
+        address = f"{self._peer_mention(target)}: " if target else ""
+        text = (f"{address}{alias} failed on quota on request {msg} from {sender_text}: "
+                f"{quoted}. {why_line} {alias} is frozen: {self._freeze_reason()}. "
+                f"Decide whether to reassign this request, wait, or return it to the sender; "
+                f"nothing was changed automatically.")
+        logger.warning("quota failure on %s message %s; telling coordinator %s",
+                       alias, event.message_id, target or "(none)")
+        await self.send(text, reply_to_message_id=event.message_id,
+                        chat_id=event.chat_id, thread_id=event.thread_id,
+                        allow_when_frozen=True)
+        return True
+
+    def _peer_mention(self, alias: str) -> str:
+        """``@username`` for *alias* when a peer username is configured, else the alias."""
+        wanted = str(alias or "").strip()
+        target = ""
+        for name, value in (self.config.peers or {}).items():
+            if str(name).strip().lower() == wanted.lower():
+                target = str(value or "").strip()
+                break
+        bare = target.lstrip("@")
+        if bare and not bare.isdigit():
+            return f"@{bare}"
+        return wanted
+
     def is_routing_coordinator(self, chat_id: Optional[int] = None,
                                thread_id: Optional[int] = None) -> bool:
         holder = str(self.routing_coordinator(chat_id, thread_id) or "").strip().lower()
@@ -17577,6 +17638,9 @@ class AgentChannel:
                 await self._queue_coordinator_handoff(
                     event, reason=self._freeze_ref or "quota")
                 return None
+            if await self._tell_coordinator_quota_failure(event, str(exc),
+                                                          was_coordinator=was_coordinator):
+                return None
             await self.send(f"❌ internal error: {exc}",
                             chat_id=event.chat_id, thread_id=event.thread_id, notice=True)
             return None
@@ -17605,6 +17669,8 @@ class AgentChannel:
             if ticket:
                 self.replies.queue_failed(ticket['id'], "agent had nothing to say")
             await self._note_adapter_failure(str(reply.error or ""))
+            await self._tell_coordinator_quota_failure(
+                event, str(reply.error or ""), was_coordinator=was_coordinator)
             logger.info("%s had nothing to say to @%s; no reply posted",
                         self.config.identity.alias, event.author_username)
             self.stats.ignored += 1
@@ -17623,6 +17689,9 @@ class AgentChannel:
                     and self._frozen):
                 await self._queue_coordinator_handoff(
                     event, reason=self._freeze_ref or "quota")
+                return None
+            if await self._tell_coordinator_quota_failure(event, detail,
+                                                          was_coordinator=was_coordinator):
                 return None
             resume = self._continues_after_timeout(event, reply)
             # A resumable session keeps the work so far (Reasonix recovers the interrupted
@@ -19473,8 +19542,8 @@ class AgentChannel:
             return None
         return self.router.project_for(event.chat_id, event.thread_id)
 
-    def _approval_wake_target(self, event: ChannelEvent) -> str:
-        """The alias that should take the merge turn for an approval in this topic (#691).
+    def _topic_coordinator(self, event: ChannelEvent) -> str:
+        """The alias that coordinates this topic, empty when nobody does.
 
         The project lease holder for a project's topic, else the swarm lease holder, else the
         coordinator the admin named. For a project topic with no live lease the project's own
@@ -19485,7 +19554,7 @@ class AgentChannel:
         try:
             target = str(self.routing_coordinator(event.chat_id, event.thread_id) or "").strip()
         except Exception:                          # noqa: BLE001 - unknown is not this bot
-            logger.warning("approve: could not read the topic's coordinator", exc_info=True)
+            logger.warning("could not read the topic's coordinator", exc_info=True)
             target = ""
         if target:
             return target
@@ -19501,6 +19570,10 @@ class AgentChannel:
             return str(self.named_coordinator() or "").strip()
         except Exception:                          # noqa: BLE001 - no name, no target
             return ""
+
+    def _approval_wake_target(self, event: ChannelEvent) -> str:
+        """The alias that should take the merge turn for an approval in this topic (#691)."""
+        return self._topic_coordinator(event)
 
     def _approval_wakes_me(self, event: ChannelEvent, *, speaks: bool) -> bool:
         """Whether this bot is the one that should take the turn after an admin approval (#691).
