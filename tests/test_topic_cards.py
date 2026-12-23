@@ -591,6 +591,58 @@ class TopicChoiceCardTests(unittest.TestCase):
         edited_buttons = [label for label, _ in flatten(bot.edits[-1]["reply_markup"])]
         self.assertEqual(edited_buttons, ["Open new topic", "Stay here"])
 
+    def test_choice_card_closed_store_record_refuses_without_posting(self):
+        cfg = make_config(limits={"general_turns": "allow", "min_seconds_between_messages": 0})
+        channel, bot = channel_with(
+            Scripted("NEW_TOPIC: #945 review\n@CodexBot review #945."), config=cfg)
+        sent = self.record_sends(channel)
+        channel.topics.remember(GROUP, 9500, "Swarmly Theme 4")
+        channel.state_link.topic_for_refs = self.linked({"#945": (GROUP, 9500)})
+        run(channel.handle_event(ask("@HermesBot review #945", thread_id=9400, message_id=7)))
+        buttons = flatten(bot.sent[0]["reply_markup"])
+
+        channel.state_link.store = types.SimpleNamespace(
+            ready=False,
+            keys=lambda prefix="": [],
+            read=lambda key: {"status": "closed"} if key == "topic/9500" else None,
+        )
+        cb, ans = callback(buttons[0][1])
+        run(channel._on_aiogram_callback(cb))
+        self.assertIn("closed or deleted", ans[0].lower())
+        self.assertEqual(sent, [])
+        cb_stay, ans_stay = callback(buttons[2][1])
+        run(channel._on_aiogram_callback(cb_stay))
+        self.assertIn("stayed", ans_stay[0].lower())
+
+    def test_choice_card_topic_gone_on_send_never_reroutes_to_general(self):
+        from unittest import mock
+        from swarmly.telegram.channel import TopicGone
+        cfg = make_config(limits={"general_turns": "allow", "min_seconds_between_messages": 0})
+        channel, bot = channel_with(
+            Scripted("NEW_TOPIC: #945 review\n@CodexBot review #945."), config=cfg)
+        channel.topics.remember(GROUP, 9500, "Swarmly Theme 4")
+        channel.state_link.topic_for_refs = self.linked({"#945": (GROUP, 9500)})
+        run(channel.handle_event(ask("@HermesBot review #945", thread_id=9400, message_id=7)))
+        buttons = flatten(bot.sent[0]["reply_markup"])
+
+        sent_threads = []
+        async def fail_gone(text, reply_to=None, chat_id=None, on_attempt=None,
+                            return_message_id=False, allow_when_frozen=False,
+                            address_peers=True, thread_id=None, silent=False, notice=False):
+            sent_threads.append((thread_id, text))
+            if thread_id == 9500:
+                raise TopicGone("thread deleted")
+            return None
+        channel._send_locked = fail_gone
+        channel._send_rest_in_general = mock.AsyncMock()
+
+        cb, ans = callback(buttons[0][1])
+        run(channel._on_aiogram_callback(cb))
+        self.assertIn("closed or deleted", ans[0].lower())
+        channel._send_rest_in_general.assert_not_called()
+        self.assertFalse(any(tid is None for tid, _ in sent_threads), sent_threads)
+        self.assertFalse(any("continued in" in txt for _, txt in sent_threads), sent_threads)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -220,7 +220,9 @@ def keyboard(card: Card) -> List[List[Dict[str, Any]]]:
     if card.kind == CHOICE:
         rows: List[List[Dict[str, Any]]] = []
         if card.target_thread_id is not None:
-            short_target = (card.target_title or f"topic {card.target_thread_id}").strip()
+            from swarmly.github.monitor_text import safe_title
+            short_target = safe_title(
+                (card.target_title or f"topic {card.target_thread_id}").strip())
             if len(short_target) > 32:
                 short_target = short_target[:31] + "…"
             rows.append([{
