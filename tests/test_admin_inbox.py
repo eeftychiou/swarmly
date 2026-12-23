@@ -89,7 +89,8 @@ class AdminInboxTests(unittest.TestCase):
 
     def test_i1_plain_store_write_ignored_and_i3_no_turns_in_inbox(self):
         ch = self._channel(reply_text="SHOULD NOT RUN", limits={"admin_inbox_topic_id": 50})
-        # I1: plain store write does not override inbox
+        # I1: plain store write does not override inbox; ADMIN_INBOX is HOLDER-owned
+        self.assertEqual(K.owner(K.ADMIN_INBOX), K.HOLDER)
         ch.state_link.store = types.SimpleNamespace(
             ready=True,
             read=lambda k: {"thread_id": 777, "bound_by": 99999} if k == K.ADMIN_INBOX else None,
@@ -329,7 +330,11 @@ class AdminInboxTests(unittest.TestCase):
             ch = self._channel(limits={"admin_inbox_topic_id": 50})
             ch.bot = FullRetireBot(shared_pin=True)
             ch.config.identity.alias = "Hermes"
-            ch.config.peers = {"Antigravity": "AntigravityBot", "Codex": "CodexBot"}
+            ch.config.peers = {
+                "Antigravity": "AntigravityBot",
+                "Claudebot": "ClaudebotBot",
+                "Codex": "CodexBot",
+            }
             ch.config.security.admin_public_key = public
             ch.config.security.admin_signing_key_env = "TEST_ADMIN_RELEASE_KEY"
             ch.state_link = types.SimpleNamespace(
@@ -372,11 +377,13 @@ class AdminInboxTests(unittest.TestCase):
                 extra={"origin_chat_id": GROUP, "pointer_message_id": 101})
             ch._approval_cards[req_old.key] = old_card
             ch._started_wall_at = now - 1.0
+            ch._bot_online = lambda a: str(a).lower() in ("hermes", "claudebot", "antigravity")
             ch._elected_releaser = lambda ev, v=None: "antigravity"
+            # Non-elected clean online peer ("claudebot") must be rejected by election guard
             ev_unelected = event(
                 f"RELEASE event={ev_key} code=111222 released=codex reason=honeytoken at=now",
                 author_id=98, is_bot=True, message_id=140)
-            ch._record_release_card(ev_unelected, "codex")
+            ch._record_release_card(ev_unelected, "claudebot")
             self.assertEqual(ch._quarantine_cards[ev_key]["alias"], "hermes")
 
             async def _accept_and_retire():
@@ -428,7 +435,11 @@ class AdminInboxTests(unittest.TestCase):
             ch = self._channel(limits={"admin_inbox_topic_id": 50})
             ch.bot = FullRetireBot(shared_pin=True)
             ch.config.identity.alias = "Hermes"
-            ch.config.peers = {"Antigravity": "AntigravityBot", "Codex": "CodexBot"}
+            ch.config.peers = {
+                "Antigravity": "AntigravityBot",
+                "Claudebot": "ClaudebotBot",
+                "Codex": "CodexBot",
+            }
             ch.config.security.admin_public_key = public
             ch.config.security.admin_signing_key_env = "TEST_ADMIN_RELEASE_KEY"
             ch.state_link = types.SimpleNamespace(
