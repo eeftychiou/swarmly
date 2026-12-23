@@ -32,7 +32,7 @@ from swarmly.telegram.config import AgentConfig, ProjectSettings
 from swarmly.telegram.merge_gate import is_docs_only
 from swarmly.telegram.projects import (ProjectRouter, project_fallback_topic,
                                        project_home_topic, project_members)
-from swarmly.github.monitor_text import fenced_titles, safe_title
+from swarmly.github.monitor_text import fenced_excerpt, fenced_titles, safe_title
 from swarmly.telegram.redact import Redactor
 
 if TYPE_CHECKING:
@@ -1718,9 +1718,10 @@ class GitHubWatcher:
                     f"comment {cid} on {repo}#{number}: refused: {blocked}")
                 logger.error("comment %s on %s#%s refused: %s", cid, repo, number, blocked)
                 continue
-            excerpt = body.strip()[:200]
+            # #942 security: anyone can comment on a public repo; fence the excerpt as
+            # labelled untrusted external data so it cannot address the swarm or a command.
             text = (f"GitHub comment on {repo}#{number} by "
-                    f"{author or 'a contributor'}: {excerpt}")
+                    f"{author or 'a contributor'}:\n{fenced_excerpt(body)}")
             if url:
                 text += f"\n{url}"
             try:
@@ -2288,7 +2289,7 @@ class GitHubWatcher:
                         actor = (last_comment.author if last_comment and last_comment.author
                                  else "") or pr.author
                         user = actor or "a contributor"
-                        said = last_comment.body[:200] if last_comment and last_comment.body else ""
+                        said = last_comment.body if last_comment and last_comment.body else ""
                         snippet = said or pr.title or snippet
                 elif num is not None:
                     issue = await self._gh(self.client.issue_view, repo, num)
@@ -2296,10 +2297,10 @@ class GitHubWatcher:
                         if issue.comments:
                             last_comment = issue.comments[-1]
                             user = last_comment.author or issue.author or "a contributor"
-                            snippet = last_comment.body[:200]
+                            snippet = last_comment.body or ""
                         else:
                             user = issue.author or "a contributor"
-                            snippet = issue.body[:200] if issue.body else issue.title
+                            snippet = issue.body if issue.body else issue.title
 
                 # #875: de-duplication is by event -- the notification's id/updated_at (above),
                 # or the comment identity shared with the direct comment poll below.
@@ -2342,15 +2343,17 @@ class GitHubWatcher:
                     logger.info("notification %s: %s; posted one line, no turn", notif.id, quiet)
                     continue
 
-                # Frame turn message
+                # Frame turn message; every snippet/comment excerpt is untrusted data (#942).
                 if notif.reason == "review_requested":
                     turn_text = f"GitHub review requested on {repo}#{num} by {user}"
                 elif notif.reason == "assign":
                     turn_text = f"GitHub assignment: {repo}#{num} by {user}"
                 elif notif.reason in ("mention", "team_mention"):
-                    turn_text = f"GitHub notification: {user} mentioned you on {repo}#{num}: {snippet}"
+                    turn_text = (f"GitHub notification: {user} mentioned you on "
+                                 f"{repo}#{num}:\n{fenced_excerpt(snippet)}")
                 else:
-                    turn_text = f"GitHub notification ({notif.reason}): {user} on {repo}#{num}: {snippet}"
+                    turn_text = (f"GitHub notification ({notif.reason}): {user} on "
+                                 f"{repo}#{num}:\n{fenced_excerpt(snippet)}")
                 link = self._item_link(repo, num, notif.subject_type)
                 if link:
                     turn_text += f"\n{link}"
