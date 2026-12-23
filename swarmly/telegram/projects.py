@@ -220,6 +220,8 @@ def ensure_topic_worktree(base_cwd: Union[str, Path], name: str, *,
     target = topic_worktree_path(base, name)
     if target.exists() or not create:
         return target
+    if not (base / ".git").exists():
+        return None
     _ensure_git_exclude(base, git)
     if git is not None:
         return _sandboxed_worktree(base, target, name, git)
@@ -1091,7 +1093,15 @@ def ensure_project_checkout(
             ):
                 return target
         if not project.repo:
-            return None
+            if target.is_file():
+                logger.warning("projects: %s exists as a file; cannot create folder", target)
+                return None
+            try:
+                target.mkdir(parents=True, exist_ok=True)
+                return target
+            except OSError as exc:
+                logger.warning("projects: could not create folder %s: %s", target, exc)
+                return None
         url = f"https://github.com/{project.repo}"
         try:
             target.parent.mkdir(parents=True, exist_ok=True)

@@ -17616,6 +17616,20 @@ class AgentChannel:
         # §7.2: the billing context is fixed when the turn starts, before the model runs.
         context = self._turn_context(event)
         was_coordinator = self.is_routing_coordinator(event.chat_id, event.thread_id)
+        if (event.thread_id is not None
+                and self.router.project_for(event.chat_id, event.thread_id) is not None):
+            workdir = self._workdir_for(event.chat_id, event.thread_id)
+            if not workdir.is_dir():
+                if ticket:
+                    self.replies.queue_failed(ticket["id"], "project working folder missing")
+                self.stats.errors += 1
+                self.stats.last_error = f"working folder {workdir} does not exist"
+                await self.send(
+                    f"❌ {self.config.identity.alias} could not start this turn: working folder "
+                    f"{workdir} does not exist and could not be created.",
+                    reply_to_message_id=event.message_id,
+                    chat_id=event.chat_id, thread_id=event.thread_id, notice=True)
+                return None
         try:
             reply = await self._respond(incoming, event)
             self.record_turn(started=wall_started, ended=time.time(), event=event, reply=reply,
