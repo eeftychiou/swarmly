@@ -149,18 +149,24 @@ def release_request(event: str, aliases: Sequence[str], *, asked_by: str = "",
                    aliases=names, asked_by=asked_by, at=at)
 
 
-def render(request: Request) -> str:
+def render(request: Request, *, allow_approve: bool = True) -> str:
     """The card body: branch, subject, files and why -- readable without a commit id."""
     if request.kind == RELEASE_KIND:
         names = ", ".join(f"`{alias}`" for alias in request.aliases) or "the quarantined bots"
+        action_line = (
+            f"{APPROVE_LABEL} asks a second tap to confirm; {DISMISS_LABEL} closes the card "
+            "without releasing."
+            if allow_approve else
+            f"No admin signing key is configured for button release; {DISMISS_LABEL} closes "
+            "the card without releasing.")
         return "\n".join([
             f"🔓 Quarantine release — event `{request.event or request.short}`",
             f"Releases: {names}.",
             "Why: a honeytoken or quarantine stop is lifted only by the admin; this card's "
             "approval signs the admin release record for this exact event and its aliases.",
-            f"{APPROVE_LABEL} asks a second tap to confirm; {DISMISS_LABEL} closes the card "
-            "without releasing.",
-            "Typed `/approve release <event> <code>` takes the same signing path."])
+            action_line,
+            "Typed `/unquarantine@<bot> <code>` (local fallback) or "
+            "`/approve release <event> <code>`."])
     where = (f"{request.repo}#{request.number}" if request.number
              else f"{request.repo} branch `{request.branch or '?'}`")
     lines = [f"🔐 Approval needed — {where}"]
@@ -262,7 +268,8 @@ def request_from_report(data: Any) -> Optional[Request]:
 
 
 def keyboard(request: Request, *, stale: bool = False,
-             approved: bool = False, dismissed: bool = False
+             approved: bool = False, dismissed: bool = False,
+             allow_approve: bool = True
              ) -> List[List[Dict[str, str]]]:
     """The card's buttons: the Approve/Dismiss decision row and a secondary View PR link.
 
@@ -273,10 +280,11 @@ def keyboard(request: Request, *, stale: bool = False,
     """
     rows: List[List[Dict[str, str]]] = []
     if not (stale or approved or dismissed):
-        rows.append([
-            {"text": APPROVE_LABEL, "callback_data": callback_data(request)},
-            {"text": DISMISS_LABEL, "callback_data": dismiss_callback_data(request)},
-        ])
+        row: List[Dict[str, str]] = []
+        if allow_approve:
+            row.append({"text": APPROVE_LABEL, "callback_data": callback_data(request)})
+        row.append({"text": DISMISS_LABEL, "callback_data": dismiss_callback_data(request)})
+        rows.append(row)
     if request.number:
         rows.append([{"text": VIEW_LABEL, "url": request.url}])
     return rows

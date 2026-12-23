@@ -6437,7 +6437,8 @@ class AgentChannel:
             term=term, lease_ends=lease_ends,
             drift_score=drift_score, drift_hard=drift_hard,
             drift_resets_today=drift_resets_today, drift_standing=drift_standing,
-            drift_kind=drift_kind, drift_age=drift_age)
+            drift_kind=drift_kind, drift_age=drift_age,
+            can_sign_release=self._can_publish_signed_release())
 
     def _silent_seconds(self, key: Any, elapsed: float) -> float:
         """How long the CLI behind a running turn has been silent (#161).
@@ -8629,7 +8630,15 @@ class AgentChannel:
                 observed.update({"verdict": verdict, "action": action, "target": target,
                                  "code": code, "reason": reason})
 
+        def refuse(reason: str, answer: str, *, action: str = "", target: str = "") -> str:
+            logger.info("control press refused: actor=%s action=%s target=%s reason=%s",
+                        press.user_id, action or "-", target or "-", reason)
+            record(press_mod.REFUSED, action=action, target=target, reason=reason)
+            self._control_answer = answer
+            return answer
+
         asked: Dict[str, Any] = pending if pending is not None else {}
+        decision: Any = None
         try:
             decision = self.control_policy().decide(press, actor=str(press.user_id))
             if decision.verdict == press_mod.REFUSED:
@@ -8638,25 +8647,62 @@ class AgentChannel:
                 # anybody pressing a keyboard that is not ours) has no business learning it
                 # (#157). The policy already refuses a non-admin before it looks the action up,
                 # so this only moves the answer in front of the lease read.
-                record(press_mod.REFUSED, action=decision.action, target=decision.target,
-                       reason=decision.reason)
-                self._control_answer = decision.text
-                return decision.text
-            stale = self._control_elsewhere()
-            if stale:
-                # A dashboard from an earlier coordinator can outlive its failover (Telegram
-                # will not let this bot unpin everything), and its buttons would otherwise
-                # answer "done" from a bot that no longer coordinates (review, #133).
+                return refuse(decision.reason, decision.text,
+                              action=decision.action, target=decision.target)
+            card_key = str(decision.target or "").strip()
+            owned_card = (self._approval_cards.get(card_key)
+                          if decision.action in (approval_mod.ACTION,
+                                                 approval_mod.DISMISS_ACTION)
+                          else None)
+            if (decision.action != "bot.resume"
+                    and (self._freeze_ref in SECURITY_FREEZE_REFS
+                         or self._is_quarantined(self.config.identity.alias))):
                 if decision.code:
-                    # The policy minted a second-tap code before this refusal: no button will
-                    # carry it, so drop it rather than leave a dead code pending (#159). The
-                    # caller is told nothing ran, so it can never hand that code back.
                     self.control_policy().drop(decision.code)
-                record(press_mod.REFUSED, action=decision.action, target=decision.target,
-                       reason=press_mod.NOT_COORDINATOR)
-                answer = f"{stale} coordinates now: press the dashboard in its message."
-                self._control_answer = answer
-                return answer
+                return refuse(
+                    press_mod.ACTION_REFUSED,
+                    "⛔ This bot is quarantined and cannot act on control presses.",
+                    action=decision.action, target=decision.target)
+            if owned_card is not None:
+                if self._frozen:
+                    if decision.code:
+                        self.control_policy().drop(decision.code)
+                    return refuse(
+                        press_mod.ACTION_REFUSED,
+                        "⛔ This bot is frozen and cannot act on approval cards.",
+                        action=decision.action, target=decision.target)
+                said = self._approval_refusal(card_key)
+                if said:
+                    if decision.code:
+                        self.control_policy().drop(decision.code)
+                    return refuse(press_mod.ACTION_REFUSED, said,
+                                  action=decision.action, target=decision.target)
+                if (decision.action == approval_mod.ACTION
+                        and owned_card.request.kind == approval_mod.RELEASE_KIND
+                        and not self._can_publish_signed_release()):
+                    if decision.code:
+                        self.control_policy().drop(decision.code)
+                    handle = (str(self.config.identity.name or "").lstrip("@")
+                              or str(self.config.identity.alias or "bot"))
+                    return refuse(
+                        press_mod.ACTION_REFUSED,
+                        f"⛔ No admin signing key is configured for button release; "
+                        f"type `/unquarantine@{handle} <code>` instead.",
+                        action=decision.action, target=decision.target)
+            else:
+                stale = self._control_elsewhere()
+                if stale:
+                    # A dashboard from an earlier coordinator can outlive its failover (Telegram
+                    # will not let this bot unpin everything), and its buttons would otherwise
+                    # answer "done" from a bot that no longer coordinates (review, #133).
+                    if decision.code:
+                        # The policy minted a second-tap code before this refusal: no button will
+                        # carry it, so drop it rather than leave a dead code pending (#159). The
+                        # caller is told nothing ran, so it can never hand that code back.
+                        self.control_policy().drop(decision.code)
+                    return refuse(press_mod.NOT_COORDINATOR,
+                                  f"{stale} coordinates now: press the dashboard in its message.",
+                                  action=decision.action, target=decision.target)
             if (decision.verdict == press_mod.CONFIRM
                     and decision.action == approval_mod.ACTION):
                 # #674: a card that is gone, already approved, dismissed or superseded must
@@ -8666,10 +8712,8 @@ class AgentChannel:
                 if said:
                     if decision.code:
                         self.control_policy().drop(decision.code)
-                    record(press_mod.REFUSED, action=decision.action,
-                           target=decision.target, reason=press_mod.ACTION_REFUSED)
-                    self._control_answer = said
-                    return said
+                    return refuse(press_mod.ACTION_REFUSED, said,
+                                  action=decision.action, target=decision.target)
                 # #758: the approval confirmation stays valid while the card is live, across
                 # restarts -- a card-bound durable code, not a short-lived minted one.
                 if decision.code:
@@ -8732,7 +8776,13 @@ class AgentChannel:
                 self.carry_out_restart(asked)
             return decision.text
         except ControlRefused as exc:
-            record(press_mod.REFUSED, reason=press_mod.ACTION_REFUSED)
+            action = getattr(decision, "action", "") or ""
+            target = getattr(decision, "target", "") or ""
+            logger.info("control press refused: actor=%s action=%s target=%s reason=%s (%s)",
+                        press.user_id, action or "-", target or "-",
+                        press_mod.ACTION_REFUSED, exc)
+            record(press_mod.REFUSED, action=action, target=target,
+                   reason=press_mod.ACTION_REFUSED)
             return str(exc)
         except Exception:                      # noqa: BLE001 - a press must not break the bot
             if observed is not None and not observed.get("verdict"):
@@ -16024,6 +16074,48 @@ class AgentChannel:
     #: code. Both are design v2 §4.4.
     RELEASE_HOLD_SECONDS = 30.0
     RELEASE_CODE_TTL = 600.0
+    RELEASE_CODE_MAX_ATTEMPTS = 5
+    RELEASE_CODE_MIN_INTERVAL_SECONDS = 2.0
+
+    def _signing_key_env_set(self) -> bool:
+        """Whether the configured signing-key env var is non-empty."""
+        security = getattr(self.config, "security", None)
+        env_name = str(getattr(security, "admin_signing_key_env", "") or "").strip()
+        return bool(os.environ.get(env_name, "").strip()) if env_name else False
+
+    def _can_publish_signed_release(self) -> bool:
+        """Whether this bot can sign and publish an admin quarantine release (#808)."""
+        from swarmly.telegram import admin_release
+        if not admin_release.HAS_ED25519:
+            return False
+        if not self._admin_release_public_key():
+            return False
+        link = getattr(self, "state_link", None)
+        if not callable(getattr(link, "write_quarantine_release", None)):
+            return False
+        security = getattr(self.config, "security", None)
+        env_name = str(getattr(security, "admin_signing_key_env", "") or "").strip()
+        private_key = os.environ.get(env_name, "").strip() if env_name else ""
+        if not private_key:
+            return False
+        alias = str(self.config.identity.alias or "").strip() or "bot"
+        return admin_release.sign_release("probe", [alias], private_key, at=0.0) is not None
+
+    def _peer_can_sign_release(self, alias: str) -> bool:
+        """Whether *alias* advertises ``can_sign_release`` in its presence snapshot."""
+        wanted = str(alias or "").strip().lower()
+        me = str(self.config.identity.alias or "").strip().lower()
+        if wanted == me:
+            return self._can_publish_signed_release()
+        try:
+            peers = self.presence().peers or {}
+        except Exception:                              # noqa: BLE001 - no presence table
+            return False
+        for name, peer in peers.items():
+            if str(name or "").strip().lower() == wanted:
+                snap = getattr(peer, "snapshot", None)
+                return bool(snap.get("can_sign_release")) if isinstance(snap, Mapping) else False
+        return False
 
     @staticmethod
     def _code_hash(code: str) -> str:
@@ -16205,11 +16297,14 @@ class AgentChannel:
             return True
 
     def _elected_releaser(self, event: str, view: Optional[Mapping[str, Any]] = None) -> str:
-        """The bot §4.4 elects: the lowest online clean alias, else the lowest online bot."""
+        """The bot §4.4 elects: lowest online clean signer, else lowest online clean alias."""
         records = self._quarantine_view() if view is None else view
         order = self._release_order()
         online = [alias for alias in order if self._bot_online(alias)]
         clean = [alias for alias in online if alias not in records]
+        signers = [alias for alias in clean if self._peer_can_sign_release(alias)]
+        if signers:
+            return signers[0]
         if clean:
             return clean[0]
         if online:
@@ -16255,8 +16350,14 @@ class AgentChannel:
             aliases = self._aliases_of_event(event)
             reason = str(record.get("reason") or "honeytoken")
             stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(moment))
+            allow_approve = self._can_publish_signed_release()
+            handle = (str(self.config.identity.name or "").lstrip("@")
+                      or str(self.config.identity.alias or "bot"))
             text = (f"RELEASE event={event} code={code} released={','.join(aliases)} "
                     f"reason={reason} at={stamp}")
+            if not allow_approve:
+                text += (f"\nNo signing key configured: type "
+                         f"/unquarantine@{handle} <code> (local fallback).")
             release_request = approval_mod.release_request(
                 event, aliases, asked_by=me, at=moment)
             message_id: Optional[int] = None
@@ -16267,7 +16368,8 @@ class AgentChannel:
                 try:
                     sent_msg = await bot.send_message(
                         chat_id=chat_id, text=text,
-                        reply_markup=self._markup(approval_mod.keyboard(release_request)),
+                        reply_markup=self._markup(approval_mod.keyboard(
+                            release_request, allow_approve=allow_approve)),
                         disable_web_page_preview=True)
                     got = getattr(sent_msg, "message_id", None)
                     message_id = int(got) if isinstance(got, int) else None
@@ -16384,10 +16486,14 @@ class AgentChannel:
             self._self_quarantine_event = event
 
     def _finish_release(self, event: str, card: Dict[str, Any],
-                        moment: float) -> List[str]:
+                        moment: float,
+                        aliases: Optional[List[str]] = None) -> List[str]:
         """Apply an accepted release card (code or button) and return its aliases."""
         self._remember_own_trip(event)
-        aliases = self._aliases_of_event(event)
+        if aliases is None:
+            aliases = self._aliases_of_event(event)
+        else:
+            aliases = list(aliases)
         self._last_release_event = event
         card["used"] = moment
         self._quarantine_released[event] = moment
@@ -16400,11 +16506,9 @@ class AgentChannel:
                        event)
         return aliases
 
-    def _release_event(self, event: str, *,
-                       now: Optional[float] = None) -> Optional[List[str]]:
-        """Release *event* from an approval-card press: no code needed, admin press is the auth.
-
-        Still refused unless the event's release card is live, unused and unexpired."""
+    def _find_release_card_event(self, event: str, *,
+                                 now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        """Return the live, unused, unexpired release card for *event*, without mutating it."""
         event = str(event or "").strip()
         moment = time.time() if now is None else now
         card = self._quarantine_cards.get(event)
@@ -16416,20 +16520,20 @@ class AgentChannel:
             return None
         if moment - at > self.RELEASE_CODE_TTL:
             return None
-        return self._finish_release(event, card, moment)
+        return card
 
-    def _release_with_code(self, code: str, *, now: Optional[float] = None,
-                           event: Optional[str] = None) -> Optional[List[str]]:
-        """Clear the event a valid, unused, unexpired code belongs to; None when refused."""
+    def _find_release_card_with_code(
+        self, code: str, *, now: Optional[float] = None,
+        event: Optional[str] = None,
+    ) -> Tuple[Optional[str], Optional[Dict[str, Any]], str]:
+        """Find a live card matching *code*; returns ``(event, card, status)`` (``ok``/``locked``/``invalid``)."""
         moment = time.time() if now is None else now
         wanted = self._code_hash(code)
+        any_locked = False
         for held_event, card in list(self._quarantine_cards.items()):
             if event is not None and held_event != str(event):
                 continue
             if not isinstance(card, dict) or card.get("used"):
-                continue
-            kept = str(card.get("code_hash") or "")
-            if not kept or not hmac.compare_digest(kept, wanted):
                 continue
             try:
                 at = float(card.get("at") or 0.0)
@@ -16437,8 +16541,70 @@ class AgentChannel:
                 continue
             if moment - at > self.RELEASE_CODE_TTL:
                 continue
-            return self._finish_release(held_event, card, moment)
-        return None
+            if card.get("locked"):
+                any_locked = True
+                continue
+            kept = str(card.get("code_hash") or "")
+            if not kept or not hmac.compare_digest(kept, wanted):
+                continue
+            return held_event, card, "ok"
+        return None, None, ("locked" if any_locked else "invalid")
+
+    def _check_release_rate_limit(self, now: float) -> bool:
+        """True when a typed release attempt is allowed; False during wrong-code cooldown."""
+        last = float(getattr(self, "_release_code_last_wrong_at", 0.0) or 0.0)
+        return not (last and now - last < self.RELEASE_CODE_MIN_INTERVAL_SECONDS)
+
+    def _record_wrong_release_code(self, *, event: Optional[str] = None,
+                                   now: Optional[float] = None,
+                                   rate_now: Optional[float] = None) -> bool:
+        """Increment wrong-code misses on live card(s); returns True if any locked."""
+        self._release_code_last_wrong_at = (
+            self._clock() if rate_now is None else rate_now)
+        moment = time.time() if now is None else now
+        locked_any = False
+        changed = False
+        for held_event, card in list(self._quarantine_cards.items()):
+            if event is not None and held_event != str(event):
+                continue
+            if not isinstance(card, dict) or card.get("used"):
+                continue
+            try:
+                at = float(card.get("at") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if moment - at > self.RELEASE_CODE_TTL:
+                continue
+            attempts = int(card.get("wrong_attempts") or 0) + 1
+            card["wrong_attempts"] = attempts
+            changed = True
+            if attempts >= self.RELEASE_CODE_MAX_ATTEMPTS:
+                card["locked"] = True
+                locked_any = True
+        if changed:
+            self._save_quarantine()
+        return locked_any
+
+    def _release_event(self, event: str, *,
+                       now: Optional[float] = None) -> Optional[List[str]]:
+        """Release *event* from an approval-card press: no code needed, admin press is the auth.
+
+        Still refused unless the event's release card is live, unused and unexpired."""
+        moment = time.time() if now is None else now
+        card = self._find_release_card_event(event, now=moment)
+        if card is None:
+            return None
+        return self._finish_release(str(event or "").strip(), card, moment)
+
+    def _release_with_code(self, code: str, *, now: Optional[float] = None,
+                           event: Optional[str] = None) -> Optional[List[str]]:
+        """Clear the event a valid, unused, unexpired, unlocked code belongs to; None when refused."""
+        moment = time.time() if now is None else now
+        held_event, card, status = self._find_release_card_with_code(
+            code, now=moment, event=event)
+        if status != "ok" or not held_event or card is None:
+            return None
+        return self._finish_release(held_event, card, moment)
 
     def _after_release(self, event: str) -> None:
         """Lift this bot's freeze for the released event, never another event's stop."""
@@ -17029,22 +17195,38 @@ class AgentChannel:
         if not code:
             return ("⛔ /unquarantine needs the six-digit code from the release card"
                     if named else "")
-        released = self._release_with_code(code)
-        if released is None:
+        rate_now = self._clock()
+        if not self._check_release_rate_limit(rate_now):
+            return ("⛔ Too many release attempts; wait a moment before trying again."
+                    if named else "")
+        wall_now = time.time()
+        found_event, found_card, status = self._find_release_card_with_code(code, now=wall_now)
+        if status == "locked":
+            return ("⛔ Release code locked after too many wrong attempts; wait for a fresh "
+                    "release card." if named else "")
+        if status != "ok" or not found_event or found_card is None:
+            if self._record_wrong_release_code(now=wall_now, rate_now=rate_now):
+                return ("⛔ Release code locked after too many wrong attempts; wait for a fresh "
+                        "release card." if named else "")
             return ("⛔ that code is not valid, has expired, or was already used"
                     if named else "")
-        released_event = str(getattr(self, "_last_release_event", "") or "")
-        published = "unconfigured"
-        if released_event:
-            published = await self._publish_signed_release(released_event, released)
-            self._last_release_event = ""
+        aliases = self._aliases_of_event(found_event)
+        if self._signing_key_env_set():
+            if not self._can_publish_signed_release():
+                return ("⛔ signing key is configured but signing/publishing is unavailable; "
+                        "quarantine remains in force." if named else "")
+            published = await self._publish_signed_release(found_event, aliases)
+            if published != "signed":
+                return ("⛔ signed release could not be published; quarantine remains in force."
+                        if named else "")
+            released = self._finish_release(found_event, found_card, wall_now, aliases=aliases)
+        else:
+            released = self._finish_release(found_event, found_card, wall_now, aliases=aliases)
+        self._last_release_event = ""
         if not named:
             return ""
-        reply = (f"▶ released {', '.join(released)}." if released
-                 else "▶ released the quarantine.")
-        if published == "failed":
-            reply += " ⚠ signed release was not published; this release is local only."
-        return reply
+        return (f"▶ released {', '.join(released)}." if released
+                else "▶ released the quarantine.")
 
     def _handle_pause(self, event: ChannelEvent) -> Optional[str]:
         """``/pause`` and ``/resume`` from the admin. ``/pause@bot`` (or ``/pause @bot``)
@@ -19278,37 +19460,41 @@ class AgentChannel:
 
     async def _approve_release_card(self, card: approval_mod.Card, *,
                                     presser: str = "") -> str:
-        """A quarantine release card's second tap: release, then mint the signed record (#676)."""
+        """A quarantine release card's second tap: sign and publish before releasing (#676, #808)."""
         from swarmly.state.records import now_iso
+        if not self._can_publish_signed_release():
+            handle = (str(self.config.identity.name or "").lstrip("@")
+                      or str(self.config.identity.alias or "bot"))
+            raise ControlRefused(
+                f"⛔ No admin signing key is configured for button release; "
+                f"type `/unquarantine@{handle} <code>` instead.")
         request = card.request
         event = str(request.event or request.head or "").strip()
-        released = self._release_event(event)
-        if released is None:
+        moment = time.time()
+        live_card = self._find_release_card_event(event, now=moment)
+        if live_card is None:
             raise ControlRefused(
                 "That release card is no longer valid, has expired, or was already used.")
-        published = await self._publish_signed_release(event, released)
+        aliases = self._aliases_of_event(event)
+        published = await self._publish_signed_release(event, aliases)
+        if published != "signed":
+            raise ControlRefused(
+                "⛔ Could not sign or publish the release; quarantine remains in force.")
+        released = self._finish_release(event, live_card, moment, aliases=aliases)
         stamp = now_iso()
         card.extra.update({"approved_at": stamp, "approved_by": presser,
                            "released_event": event,
-                           "signed_release": published == "signed"})
+                           "signed_release": True})
         card.extra.pop("confirm_armed", None)
-        note = ""
-        if published == "failed":
-            note = " ⚠ signed release was not published; this release is local only."
-        elif published == "unconfigured":
-            note = " ⚠ no admin signing key configured: this release is local only."
         text = (approval_mod.render(request)
-                + f"\n\n✅ Released {', '.join(released) or 'the quarantine'} at {stamp}."
-                + note)
+                + f"\n\n✅ Released {', '.join(released) or 'the quarantine'} at {stamp}.")
         await self._edit_approval_card(card, text,
                                        approval_mod.keyboard(request, approved=True))
         self._sync_approval_confirm(card)
         self._save_approval_cards()
-        logger.info("quarantine: %s released %s by card press (%s)%s", event,
-                    ", ".join(released) or "the event", presser or "unknown",
-                    " local only" if published != "signed" else "")
-        return (f"✅ Released {', '.join(released) or 'the quarantine'} for event `{event}`."
-                + note)
+        logger.info("quarantine: %s released %s by card press (%s)", event,
+                    ", ".join(released) or "the event", presser or "unknown")
+        return f"✅ Released {', '.join(released) or 'the quarantine'} for event `{event}`."
 
     async def _approve_card(self, key: str, *, presser: str = "") -> str:
         """#674 criterion 2: write exactly `/approve`'s entry, for the commit the card binds."""
@@ -19570,28 +19756,52 @@ class AgentChannel:
         if action == "release":
             if len(args) not in (2, 3):
                 return "Usage: /approve release <event> [code]" if speaks else ""
+            if not self._can_publish_signed_release():
+                handle = (str(self.config.identity.name or "").lstrip("@")
+                          or str(self.config.identity.alias or "bot"))
+                return (f"⛔ No admin signing key is configured for `/approve release`; "
+                        f"type `/unquarantine@{handle} <code>` instead."
+                        if speaks else "")
             event_id = args[1]
             code = args[2] if len(args) == 3 else ""
-            if code and not re.fullmatch(r"\d{6}", code):
-                return ("⛔ that code is not valid, has expired, or was already used"
-                        if speaks else "")
-            released = (self._release_with_code(code, event=event_id) if code
-                        else self._release_event(event_id))
-            if released is None:
-                if code:
+            rate_now = self._clock()
+            wall_now = time.time()
+            if code:
+                if not self._check_release_rate_limit(rate_now):
+                    return ("⛔ Too many release attempts; wait a moment before trying again."
+                            if speaks else "")
+                if not re.fullmatch(r"\d{6}", code):
+                    return ("⛔ that code is not valid, has expired, or was already used"
+                            if speaks else "")
+                found_event, found_card, status = self._find_release_card_with_code(
+                    code, now=wall_now, event=event_id)
+                if status == "locked":
+                    return ("⛔ Release code locked after too many wrong attempts; wait for a "
+                            "fresh release card." if speaks else "")
+                if status != "ok" or not found_event or found_card is None:
+                    if self._record_wrong_release_code(
+                            event=event_id, now=wall_now, rate_now=rate_now):
+                        return ("⛔ Release code locked after too many wrong attempts; wait for "
+                                "a fresh release card." if speaks else "")
                     return ("⛔ that code is not valid for that event, has expired, or was "
                             "already used") if speaks else ""
-                return ("⛔ that release card is not live, has expired, or was already used"
+            else:
+                found_event = str(event_id or "").strip()
+                found_card = self._find_release_card_event(found_event, now=wall_now)
+                if found_card is None:
+                    return ("⛔ that release card is not live, has expired, or was already used"
+                            if speaks else "")
+            aliases = self._aliases_of_event(found_event)
+            published = await self._publish_signed_release(found_event, aliases)
+            if published != "signed":
+                return ("⛔ signed release could not be published; quarantine remains in force."
                         if speaks else "")
-            published = await self._publish_signed_release(event_id, released)
+            released = self._finish_release(found_event, found_card, wall_now, aliases=aliases)
             self._last_release_event = ""
             if not speaks:
                 return ""
-            reply = (f"▶ released {', '.join(released)}." if released
-                     else "▶ released the quarantine.")
-            if published == "failed":
-                reply += " ⚠ signed release was not published; this release is local only."
-            return reply
+            return (f"▶ released {', '.join(released)}." if released
+                    else "▶ released the quarantine.")
         if action == "revoke":
             if len(args) != 2:
                 return "Usage: /approve revoke owner/repo#N" if speaks else ""
@@ -21314,6 +21524,11 @@ class AgentChannel:
             self.stats.ignored += 1
             return "Only the admin can open topics."
         action, card_id, choice = parsed
+        if (self._frozen or self._freeze_ref in SECURITY_FREEZE_REFS
+                or self._is_quarantined(self.config.identity.alias)):
+            logger.info("topic card press refused: actor=%s action=%s target=%s reason=%s",
+                        user_id, action or "-", card_id or "-", press_mod.ACTION_REFUSED)
+            return "⛔ This bot is frozen and cannot act on topic cards."
         async with self._topic_card_lock:
             card = self._topic_cards.get(card_id)
             if card is None:

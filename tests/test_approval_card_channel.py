@@ -1125,6 +1125,101 @@ class MergeReportTests(unittest.TestCase):
             self.assertTrue(card.request.asked_by)
             self.assertIn("eeftychiou/swarmly#547", channel.bot.sent[0]["text"])
 
+    def test_non_coordinator_own_card_approve_and_dismiss_succeed(self):
+        channel = self.channel()
+        channel.current_coordinator = lambda: "Claudebot"
+        req = request()
+        run(channel._post_approval_card(req))
+        asked = {}
+        first = run(channel.handle_control_press(press(ac.callback_data(req)), observed=asked))
+        self.assertEqual(asked.get("verdict"), cp.CONFIRM, first)
+        done = {}
+        reply = run(channel.handle_control_press(
+            press("ctl:confirm:" + asked["code"]), observed=done))
+        self.assertEqual(done.get("verdict"), cp.RUN, reply)
+        self.assertIn("Approved", reply)
+
+        req2 = request(head=NEW, number=PR + 1)
+        run(channel._post_approval_card(req2))
+        dismissed = {}
+        d_reply = run(channel.handle_control_press(
+            press(ac.dismiss_callback_data(req2)), observed=dismissed))
+        self.assertEqual(dismissed.get("verdict"), cp.RUN, d_reply)
+        self.assertIn("Dismissed", d_reply)
+
+    def test_non_coordinator_stale_card_gives_card_refusal_before_lease(self):
+        channel = self.channel()
+        channel.current_coordinator = lambda: "Claudebot"
+        req = request()
+        run(channel._post_approval_card(req))
+        channel._approval_cards[req.key].stale = True
+        channel._approval_cards[req.key].extra["moved_to"] = NEW
+        asked = {}
+        reply = run(channel.handle_control_press(press(ac.callback_data(req)), observed=asked))
+        self.assertEqual(asked.get("verdict"), cp.REFUSED)
+        self.assertIn("head moved", reply)
+        self.assertNotIn("coordinates now", reply)
+
+    def test_refused_control_press_logs_info_with_actor_action_target_reason(self):
+        channel = self.channel()
+        channel.current_coordinator = lambda: "Claudebot"
+        with self.assertLogs("swarmly.telegram", level="INFO") as logs:
+            run(channel.handle_control_press(press("ctl:bot.pause")))
+        self.assertTrue(any(
+            "refused" in line.lower() and str(ADMIN_ID) in line and "bot.pause" in line
+            for line in logs.output), logs.output)
+
+    def test_quarantined_bot_refuses_own_approval_card_press(self):
+        channel = self.channel()
+        req = request()
+        run(channel._post_approval_card(req))
+        channel._frozen = True
+        channel._freeze_ref = "honeytoken"
+        asked = {}
+        reply = run(channel.handle_control_press(press(ac.callback_data(req)), observed=asked))
+        self.assertEqual(asked.get("verdict"), cp.REFUSED, reply)
+        self.assertIn("quarantine", reply.lower())
+
+    def test_quarantined_bot_refuses_any_control_press(self):
+        channel = self.channel()
+        channel._frozen = True
+        channel._freeze_ref = "honeytoken"
+        for data in ("ctl:bot.pause", "ctl:swarm.sync"):
+            asked = {}
+            reply = run(channel.handle_control_press(press(data), observed=asked))
+            self.assertEqual(asked.get("verdict"), cp.REFUSED, reply)
+            self.assertIn("quarantine", reply.lower())
+
+    def test_paused_or_quota_frozen_bot_refuses_approval_card_press(self):
+        for ref in ("pause", "quota"):
+            with self.subTest(ref=ref):
+                channel = self.channel()
+                req = request()
+                run(channel._post_approval_card(req))
+                channel._frozen = True
+                channel._freeze_ref = ref
+                asked = {}
+                reply = run(channel.handle_control_press(
+                    press(ac.callback_data(req)), observed=asked))
+                self.assertEqual(asked.get("verdict"), cp.REFUSED, reply)
+                self.assertIn("frozen", reply.lower())
+
+    def test_frozen_or_quarantined_bot_refuses_topic_card_press_and_logs_info(self):
+        from swarmly.telegram import topic_cards as tc
+        channel = self.channel()
+        card = tc.Card(id="c1", kind=tc.MONITOR, project="swarmly", title="t",
+                       chat_id=GROUP, thread_id=307)
+        channel._topic_cards["c1"] = card
+        channel._frozen = True
+        channel._freeze_ref = "honeytoken"
+        with self.assertLogs("swarmly.telegram", level="INFO") as logs:
+            reply = run(channel.handle_topic_card_press(
+                tc.callback_data("open", "c1"), ADMIN_ID))
+        self.assertIn("frozen", reply.lower())
+        self.assertTrue(any(
+            "topic card press refused" in line.lower() and str(ADMIN_ID) in line
+            for line in logs.output), logs.output)
+
 
 if __name__ == "__main__":      # pragma: no cover
     unittest.main()

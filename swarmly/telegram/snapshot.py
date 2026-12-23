@@ -106,6 +106,8 @@ class Snapshot:
     drift_standing: Optional[str] = None
     drift_kind: Optional[str] = None
     drift_age: Optional[float] = None
+    #: Whether this bot can sign and publish an admin quarantine release (#808).
+    can_sign_release: bool = False
 
     # -- serialisation ---------------------------------------------------------------
     def to_dict(self) -> Dict[str, Any]:
@@ -136,6 +138,7 @@ class Snapshot:
             "drift_standing": self.drift_standing,
             "drift_kind": self.drift_kind,
             "drift_age": self.drift_age,
+            "can_sign_release": bool(self.can_sign_release),
         }
 
     @classmethod
@@ -205,6 +208,7 @@ class Snapshot:
             drift_score=drift_score, drift_hard=drift_hard,
             drift_resets_today=drift_resets_today, drift_standing=drift_standing,
             drift_kind=drift_kind, drift_age=drift_age,
+            can_sign_release=bool(data.get("can_sign_release")),
         )
 
     # -- reading it ------------------------------------------------------------------
