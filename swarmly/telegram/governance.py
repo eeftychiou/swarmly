@@ -59,7 +59,7 @@ def norm_path(path: str) -> str:
 
 
 def _compile_glob(pattern: str) -> "re.Pattern[str]":
-    pat = norm_path(pattern)
+    pat = norm_path(pattern).lower()
     if pat.endswith("/"):
         pat += "**"
     parts: List[str] = ["^"]
@@ -86,9 +86,12 @@ def _compile_glob(pattern: str) -> "re.Pattern[str]":
 
 
 def matches_protected(path: str, patterns: Optional[Sequence[str]] = None) -> bool:
-    """Whether *path* matches any glob in *patterns* (default :data:`DEFAULT_PROTECTED_PATHS`)."""
+    """Whether *path* matches any glob in *patterns* (default :data:`DEFAULT_PROTECTED_PATHS`).
+
+    Matching is case-insensitive (#932): both the pattern and the path are lower-cased.
+    """
     active = DEFAULT_PROTECTED_PATHS if patterns is None else patterns
-    normalized = norm_path(path)
+    normalized = norm_path(path).lower()
     if not normalized:
         return False
     for pat in active:
@@ -102,7 +105,10 @@ def matches_protected(path: str, patterns: Optional[Sequence[str]] = None) -> bo
 def matching_protected_paths(
     files: Sequence[str], patterns: Optional[Sequence[str]] = None,
 ) -> List[str]:
-    """Deduplicated list of paths in *files* matching *patterns*, preserving order."""
+    """Deduplicated list of paths in *files* matching *patterns*, preserving order.
+
+    Matching is case-insensitive (#932); the matched paths keep their original case.
+    """
     active = DEFAULT_PROTECTED_PATHS if patterns is None else patterns
     if not active:
         return []
@@ -115,7 +121,7 @@ def matching_protected_paths(
         norm = norm_path(raw)
         if not norm or norm in seen:
             continue
-        if any(rx.match(norm) for rx in compiled):
+        if any(rx.match(norm.lower()) for rx in compiled):
             seen.add(norm)
             matched.append(norm)
     return matched
