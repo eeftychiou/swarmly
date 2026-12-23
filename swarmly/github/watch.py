@@ -59,6 +59,10 @@ CI_SUBJECTS = frozenset({"CheckSuite", "WorkflowRun", "CheckRun"})
 #: review request or assignment on the same thread is a different event and still fires.
 COMMENT_REASONS = frozenset({"comment", "mention", "team_mention", "author"})
 
+#: #943 review: most queued comment events one digest turn carries; the rest stays queued
+#: for the next free comment-turn slot, so one hostile burst cannot become one huge prompt.
+COMMENT_DIGEST_MAX = 20
+
 
 def comment_fingerprint(repo: str, number: Optional[int], author: str,
                         created_at: str, body: str) -> str:
@@ -1908,7 +1912,11 @@ class GitHubWatcher:
     # -- #943: comment-driven turns have their own hourly cap and pending batch ----------
     def _comment_cap(self) -> int:
         """The hourly cap value, shared with monitoring; comment turns keep a separate
-        bucket and pending batch so neither can starve the other (#882 security co-sign)."""
+        bucket and pending batch so neither can starve the other (#882 security co-sign).
+
+        A cap of 0 pauses comment-driven turns too: comments stay queued and are delivered
+        once a positive cap is set, never dropped.
+        """
         return self._monitor_cap()
 
     def _comment_turns_for(self, pkey: str) -> List[float]:
@@ -1999,16 +2007,24 @@ class GitHubWatcher:
                             "digest", pkey, cap, len(pending))
                 return
             place = (int(pending[0].get("chat_id") or 0), pending[0].get("thread_id"))
-            group = [event for event in pending
-                     if (int(event.get("chat_id") or 0), event.get("thread_id")) == place]
-            rest = [event for event in pending
-                    if (int(event.get("chat_id") or 0), event.get("thread_id")) != place]
+            group: List[Dict[str, Any]] = []
+            rest: List[Dict[str, Any]] = []
+            for event in pending:
+                same_place = ((int(event.get("chat_id") or 0), event.get("thread_id"))
+                              == place)
+                if same_place and len(group) < COMMENT_DIGEST_MAX:
+                    group.append(event)
+                else:
+                    rest.append(event)
             pieces = [str(event.get("text") or "") for event in group
                       if str(event.get("text") or "")]
             repo = str(getattr(project, "repo", "") or "")
             text = (f"GitHub comment digest for {project.key} ({repo}): "
                     f"{len(group)} comment event(s) held by the hourly cap.\n\n"
                     + "\n\n".join(pieces))
+            if rest:
+                text += (f"\n\n{len(rest)} more wait for the next free comment-turn "
+                         "slot.")
             try:
                 reply = await self._run_turn(project, place[0], place[1], text)
             except Exception as exc:                   # noqa: BLE001 - one digest never kills a poll
