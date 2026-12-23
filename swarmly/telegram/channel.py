@@ -8654,14 +8654,21 @@ class AgentChannel:
                           if decision.action in (approval_mod.ACTION,
                                                  approval_mod.DISMISS_ACTION)
                           else None)
+            if (self._freeze_ref in SECURITY_FREEZE_REFS
+                    or self._is_quarantined(self.config.identity.alias)):
+                if decision.code:
+                    self.control_policy().drop(decision.code)
+                return refuse(
+                    press_mod.ACTION_REFUSED,
+                    "⛔ This bot is quarantined and cannot act on control presses.",
+                    action=decision.action, target=decision.target)
             if owned_card is not None:
-                if (self._freeze_ref in SECURITY_FREEZE_REFS
-                        or self._is_quarantined(self.config.identity.alias)):
+                if self._frozen:
                     if decision.code:
                         self.control_policy().drop(decision.code)
                     return refuse(
                         press_mod.ACTION_REFUSED,
-                        "⛔ This bot is quarantined and cannot act on approval cards.",
+                        "⛔ This bot is frozen and cannot act on approval cards.",
                         action=decision.action, target=decision.target)
                 said = self._approval_refusal(card_key)
                 if said:
@@ -21516,6 +21523,11 @@ class AgentChannel:
             self.stats.ignored += 1
             return "Only the admin can open topics."
         action, card_id, choice = parsed
+        if (self._frozen or self._freeze_ref in SECURITY_FREEZE_REFS
+                or self._is_quarantined(self.config.identity.alias)):
+            logger.info("topic card press refused: actor=%s action=%s target=%s reason=%s",
+                        user_id, action or "-", card_id or "-", press_mod.ACTION_REFUSED)
+            return "⛔ This bot is frozen and cannot act on topic cards."
         async with self._topic_card_lock:
             card = self._topic_cards.get(card_id)
             if card is None:

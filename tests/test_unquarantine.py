@@ -877,3 +877,57 @@ class TestSignedReleases(unittest.TestCase):
             alias="Antigravity", at=now, status=snap_nosig.to_dict()))
         ch_nosig._local_quarantine["codex"] = {"event": EVENT, "since": 1.0}
         self.assertEqual(ch_nosig._elected_releaser(EVENT), "hermes")
+
+    def test_one_bot_quarantined_swarm_posts_code_refuses_button_and_allows_typed_unquarantine(self):
+        from swarmly.telegram import admin_release
+        from swarmly.telegram import approval_card as ac
+        from swarmly.telegram import control_press as cp
+        from tests.test_control_center import FakeBot
+        from tests.test_quarantine import _bot
+        from tests.test_telegram_channel import ADMIN_ID
+        private, public = admin_release.generate_keypair()
+        with mock.patch.dict(os.environ, {"TEST_ADMIN_RELEASE_KEY": private}):
+            ch = _bot("Hermes", "HermesBot", {})
+            ch.config.peers = {}
+            ch.config.security.admin_public_key = public
+            ch.config.security.admin_signing_key_env = "TEST_ADMIN_RELEASE_KEY"
+            ch.bot = FakeBot(shared_pin=True)
+            ch._frozen = True
+            ch._freeze_ref = "honeytoken"
+            ch._self_quarantine_event = EVENT
+            ch._local_quarantine["hermes"] = {"event": EVENT, "since": 1.0}
+            self.assertEqual(ch._elected_releaser(EVENT), "hermes")
+            run(ch._maybe_post_release_card(now=time.time()))
+            self.assertEqual(len(ch.bot.sent), 1)
+            m = ch._RELEASE_CARD.match(ch.bot.sent[0]["text"])
+            self.assertIsNotNone(m)
+            code = m.group("code")
+            req = self.release_approval_card(ch)
+            asked = {}
+            refused = run(ch.handle_control_press(
+                cp.Press(user_id=ADMIN_ID, data=ac.callback_data(req), at=time.time()),
+                observed=asked))
+            self.assertEqual(asked.get("verdict"), cp.REFUSED, refused)
+            reply = run(ch.handle_event(admin(f"/unquarantine@HermesBot {code}")))
+            self.assertIn("released hermes", reply)
+            self.assertFalse(ch._frozen)
+
+    def test_typed_approve_release_rate_limits_and_locks_after_misses(self):
+        from swarmly.telegram import admin_release
+        private, public = admin_release.generate_keypair()
+        ch = self.signed_channel(public, private)
+        quarantined(ch, "codex")
+        card(ch)
+        clock = [1000.0]
+        ch._clock = lambda: clock[0]
+        r1 = run(ch.handle_event(admin(f"/approve@HermesBot release {EVENT} 000001")))
+        self.assertIn("not valid", r1)
+        r_fast = run(ch.handle_event(admin(f"/approve@HermesBot release {EVENT} 000002")))
+        self.assertIn("too many", r_fast.lower())
+        for i in range(2, ch.RELEASE_CODE_MAX_ATTEMPTS + 1):
+            clock[0] += 5.0
+            run(ch.handle_event(admin(f"/approve@HermesBot release {EVENT} 00000{i}")))
+        clock[0] += 5.0
+        locked = run(ch.handle_event(admin(f"/approve@HermesBot release {EVENT} 123456")))
+        self.assertIn("locked", locked.lower())
+        self.assertIn("codex", ch._quarantine_view())
