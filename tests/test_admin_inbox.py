@@ -103,14 +103,56 @@ class AdminInboxTests(unittest.TestCase):
             sender="Claudebot", author_id=777700)
         self.assertIsNone(ch_peer._admin_inbox_topic(), res)
 
-        # I1: offline/restarted bot converges via state_link.sync_admin_inbox
-        ch_off = self._channel()
-        fake_store = types.SimpleNamespace(
+        # I1: peer's plain store write is refused even with via="control" & bound_by=ADMIN_ID
+        ch_peer_store = self._channel()
+        peer_store = types.SimpleNamespace(
             ready=True,
+            log={K.ADMIN_INBOX: types.SimpleNamespace(writer="Claudebot")},
             read=lambda k: {"thread_id": 58, "bound_by": ADMIN_ID, "via": "control"}
             if k == K.ADMIN_INBOX else None,
         )
-        self.assertTrue(ch_off.state_link.sync_admin_inbox(fake_store))
+        self.assertFalse(ch_peer_store.state_link.sync_admin_inbox(peer_store))
+        self.assertIsNone(ch_peer_store._admin_inbox_topic())
+
+        # I1: _adopt_admin_inbox_from_store refuses General (0), pulse, and project-bound topics
+        ch_val = self._channel()
+        ch_val._is_pulse = lambda cid, tid: tid == 59
+        ch_val.router.project_for = lambda cid, tid: ("proj" if tid == 62 else None)
+        for bad_tid in (0, 59, 62):
+            bad_store = types.SimpleNamespace(
+                ready=True,
+                log={K.ADMIN_INBOX: types.SimpleNamespace(writer="Hermes")},
+                read=lambda k, t=bad_tid: {"thread_id": t, "bound_by": ADMIN_ID, "via": "control"}
+                if k == K.ADMIN_INBOX else None,
+            )
+            self.assertFalse(ch_val.state_link.sync_admin_inbox(bad_store))
+            self.assertIsNone(ch_val._admin_inbox_topic())
+
+        # Blocker 2: write_admin_inbox awaits async store.write and restarted bot adopts own record
+        stored: dict = {}
+        stored_log: dict = {}
+
+        async def _async_write(key, value):
+            stored[key] = value
+            stored_log[key] = types.SimpleNamespace(writer="Hermes", value=value)
+
+        async_store = types.SimpleNamespace(
+            ready=True,
+            log=stored_log,
+            read=lambda k: stored.get(k),
+            write=_async_write,
+        )
+        ch_writer = self._channel()
+        ch_writer.current_coordinator = lambda *a, **kw: "Hermes"
+        ch_writer.state_link.store = async_store
+        r_bind = run(ch_writer.handle_event(event(
+            "/inbox bind", author_id=ADMIN_ID, is_bot=False, thread_id=58)))
+        self.assertIn("58", r_bind or "")
+        self.assertIn(K.ADMIN_INBOX, stored)
+        self.assertEqual(stored[K.ADMIN_INBOX]["thread_id"], 58)
+
+        ch_off = self._channel()
+        self.assertTrue(ch_off.state_link.sync_admin_inbox(async_store))
         self.assertEqual(ch_off._admin_inbox_topic(), 58)
 
         # Blocker 3: /inbox bind overrides limits.admin_inbox_topic_id (AGENTS §6)
@@ -271,7 +313,21 @@ class AdminInboxTests(unittest.TestCase):
         from swarmly.telegram.presence import Pulse
         private, public = admin_release.generate_keypair()
         with mock.patch.dict(os.environ, {"TEST_ADMIN_RELEASE_KEY": private}):
+            retire_calls = []
+
+            class FullRetireBot(FakeBot):
+                async def edit_message_reply_markup(self, **kw):
+                    retire_calls.append(("strip", kw))
+
+                async def delete_message(self, **kw):
+                    retire_calls.append(("delete", kw))
+
+                async def edit_message_text(self, **kw):
+                    retire_calls.append(("edit", kw))
+                    await super().edit_message_text(**kw)
+
             ch = self._channel(limits={"admin_inbox_topic_id": 50})
+            ch.bot = FullRetireBot(shared_pin=True)
             ch.config.identity.alias = "Hermes"
             ch.config.peers = {"Antigravity": "AntigravityBot", "Codex": "CodexBot"}
             ch.config.security.admin_public_key = public
@@ -280,40 +336,97 @@ class AdminInboxTests(unittest.TestCase):
                 write_quarantine_release=mock.AsyncMock(return_value=True),
                 quarantine={}, quarantine_releases={},
             )
+            # Real _honeytoken_inbound records origin chat_id + thread_id (Blocker 3)
+            hit = types.SimpleNamespace(ids=["ht-1"], describe=lambda: "ht-1", source="msg")
+            ch.honeytokens = types.SimpleNamespace(burn=lambda h: None)
+            ch._alias_for = lambda ev: "codex"
+            ch._write_quarantine = mock.AsyncMock(
+                side_effect=lambda alias, rec, local=False: ch._local_quarantine.__setitem__(
+                    alias.lower(), rec))
+            run(ch._honeytoken_inbound(
+                hit, event("bad", author_id=99, is_bot=True, thread_id=42, message_id=1),
+                announce=False))
             now = time.time()
-            ch._local_quarantine["codex"] = {
-                "event": "g:1", "since": now - 60.0, "chat_id": GROUP, "thread_id": 42}
+            ch._local_quarantine["codex"]["since"] = now - 60.0
+            ch._work_place = lambda: (GROUP, 999)  # unrelated topic; must NOT be used
             run(ch._maybe_post_release_card(now=now))
             self.assertTrue(any(m.get("message_thread_id") == 42 for m in ch.bot.sent))
+            self.assertFalse(any(m.get("message_thread_id") == 999 for m in ch.bot.sent))
             self.assertTrue(any(m.get("message_thread_id") == 50 for m in ch.bot.sent))
 
             # Returning poster (after restart): non-elected peer's replacement is ignored;
-            # elected peer's replacement is accepted.
-            ch._quarantine_cards["g:1"]["at"] = now - 30.0
+            # elected peer's replacement is accepted and old card is retired on FullBot.
+            ch._quarantine_cards["g:1"] = ch._quarantine_cards.pop(f"{GROUP}:1")
+            ev_key = f"{GROUP}:1"
+            ch._local_quarantine["codex"]["event"] = ev_key
+            ch._quarantine_cards[ev_key] = {
+                "code_hash": ch._code_hash("000000"),
+                "alias": "hermes",
+                "at": now - 30.0,
+                "message_id": 100,
+            }
+            req_old = ac.release_request(ev_key, ["codex"], asked_by="hermes", at=now - 30.0)
+            old_card = ac.Card(
+                request=req_old, chat_id=GROUP, thread_id=50, message_id=100,
+                posted_at=now - 30.0,
+                extra={"origin_chat_id": GROUP, "pointer_message_id": 101})
+            ch._approval_cards[req_old.key] = old_card
             ch._started_wall_at = now - 1.0
-            old_msg_id = ch._quarantine_cards["g:1"]["message_id"]
             ch._elected_releaser = lambda ev, v=None: "antigravity"
             ev_unelected = event(
-                "RELEASE event=g:1 code=111222 released=codex reason=honeytoken at=now",
-                author_id=98, is_bot=True, message_id=(old_msg_id or 1) + 40)
+                f"RELEASE event={ev_key} code=111222 released=codex reason=honeytoken at=now",
+                author_id=98, is_bot=True, message_id=140)
             ch._record_release_card(ev_unelected, "codex")
-            self.assertEqual(ch._quarantine_cards["g:1"]["alias"], "hermes")
-            ev_new = event(
-                "RELEASE event=g:1 code=654321 released=codex reason=honeytoken at=now",
-                author_id=99, is_bot=True, message_id=(old_msg_id or 1) + 50)
-            ch._record_release_card(ev_new, "antigravity")
-            self.assertEqual(ch._quarantine_cards["g:1"]["alias"], "antigravity")
+            self.assertEqual(ch._quarantine_cards[ev_key]["alias"], "hermes")
+
+            async def _accept_and_retire():
+                import asyncio
+                ev_new = event(
+                    f"RELEASE event={ev_key} code=654321 released=codex reason=honeytoken at=now",
+                    author_id=99, is_bot=True, message_id=150)
+                ch._record_release_card(ev_new, "antigravity")
+                pending = [t for t in list(ch._self_tasks) if not t.done()]
+                if pending:
+                    await asyncio.gather(*pending)
+
+            run(_accept_and_retire())
+            self.assertEqual(ch._quarantine_cards[ev_key]["alias"], "antigravity")
             self.assertEqual(
-                ch._quarantine_cards["g:1"]["code_hash"], ch._code_hash("654321"))
-            req = ac.release_request("g:1", ["codex"])
-            self.assertTrue(ch._approval_cards[req.key].stale)
+                ch._quarantine_cards[ev_key]["code_hash"], ch._code_hash("654321"))
+            self.assertTrue(ch._approval_cards[req_old.key].stale)
+            self.assertEqual([c[0] for c in retire_calls], ["strip", "delete", "edit"])
+            self.assertEqual(retire_calls[0][1]["message_id"], 100)
+            self.assertEqual(retire_calls[1][1]["message_id"], 100)
+            self.assertEqual(retire_calls[2][1]["message_id"], 101)
+
+            # Unknown origin (thread_id=None): never fabricates _work_place() pointer
+            ch._elected_releaser = lambda ev, v=None: "hermes"
+            ch._local_quarantine["codex"] = {"event": "g:2", "since": now - 60.0}
+            ch.bot.sent.clear()
+            run(ch._maybe_post_release_card(now=now))
+            self.assertFalse(any(m.get("message_thread_id") == 999 for m in ch.bot.sent))
+            self.assertTrue(any(m.get("message_thread_id") == 50 for m in ch.bot.sent))
 
     def test_d3_dead_poster_replaced_immediately_without_waiting_600s(self):
         from swarmly.telegram import admin_release
         from swarmly.telegram.presence import Pulse
         private, public = admin_release.generate_keypair()
         with mock.patch.dict(os.environ, {"TEST_ADMIN_RELEASE_KEY": private}):
+            retire_calls = []
+
+            class FullRetireBot(FakeBot):
+                async def edit_message_reply_markup(self, **kw):
+                    retire_calls.append(("strip", kw))
+
+                async def delete_message(self, **kw):
+                    retire_calls.append(("delete", kw))
+
+                async def edit_message_text(self, **kw):
+                    retire_calls.append(("edit", kw))
+                    await super().edit_message_text(**kw)
+
             ch = self._channel(limits={"admin_inbox_topic_id": 50})
+            ch.bot = FullRetireBot(shared_pin=True)
             ch.config.identity.alias = "Hermes"
             ch.config.peers = {"Antigravity": "AntigravityBot", "Codex": "CodexBot"}
             ch.config.security.admin_public_key = public

@@ -16001,6 +16001,7 @@ class AgentChannel:
         await self._write_quarantine(alias, {
             "since": time.time(), "reason": "honeytoken", "seen_by": alias,
             "self": True, "evidence": list(getattr(hit, "ids", ())),
+            "chat_id": event.chat_id, "thread_id": event.thread_id,
             "event": trip_event})
         name = self.config.identity.name
         await self.send(
@@ -16039,6 +16040,7 @@ class AgentChannel:
                 "since": time.time(), "reason": "honeytoken",
                 "seen_by": self.config.identity.alias, "evidence": list(hit.ids),
                 "message_id": event.message_id, "chat_id": event.chat_id,
+                "thread_id": event.thread_id,
                 "sender_id": event.author_id, "target_id": event.author_id,
                 "event": f"{event.chat_id}:{event.message_id}",
             }, local=private)
@@ -16421,10 +16423,6 @@ class AgentChannel:
             inbox_tid = self._admin_inbox_topic()
             origin_chat = int(record.get("chat_id") or chat_id or 0)
             origin_thread = record.get("thread_id")
-            if origin_thread is None:
-                wp = self._work_place()
-                if wp is not None:
-                    origin_chat, origin_thread = wp
             if inbox_tid and origin_chat and origin_thread is not None and int(origin_thread) != int(inbox_tid):
                 text += f"\nOrigin: {topic_link(origin_chat, int(origin_thread))}"
             if bot is not None and chat_id:
@@ -16559,17 +16557,12 @@ class AgentChannel:
                 old_card.extra.pop("confirm_armed", None)
                 self._sync_approval_confirm(old_card)
                 self._save_approval_cards()
-                try:
-                    loop = asyncio.get_running_loop()
-                    if not loop.is_closed():
-                        loop.create_task(self._retire_inbox_message(
-                            old_card.chat_id, old_card.message_id,
-                            f"🔓 Superseded release card (`{event_id}`).",
-                            pointer_chat_id=old_card.extra.get("origin_chat_id"),
-                            pointer_message_id=old_card.extra.get("pointer_message_id"),
-                            pointer_text=f"🔓 Release card superseded (`{event_id}`)."))
-                except RuntimeError:
-                    pass
+                self._spawn_retire_task(self._retire_inbox_message(
+                    old_card.chat_id, old_card.message_id,
+                    f"🔓 Superseded release card (`{event_id}`).",
+                    pointer_chat_id=old_card.extra.get("origin_chat_id"),
+                    pointer_message_id=old_card.extra.get("pointer_message_id"),
+                    pointer_text=f"🔓 Release card superseded (`{event_id}`)."))
         logger.warning("quarantine: keeping %s's release card for %s", sender, event_id)
         return True
 
@@ -18457,20 +18450,35 @@ class AgentChannel:
         cfg_tid = int(getattr(self.config.limits, "admin_inbox_topic_id", 0) or 0)
         return cfg_tid if cfg_tid > 0 else None
 
+    def _validate_admin_inbox_target(self, chat_id: Optional[int],
+                                     thread_id: Optional[int]) -> Optional[str]:
+        """Return a refusal message if *thread_id* cannot be bound as Admin inbox, else None."""
+        if thread_id is None or int(thread_id) <= 0:
+            return "⛔ General cannot be bound as Admin inbox."
+        if chat_id is not None and self._is_pulse(int(chat_id), int(thread_id)):
+            return "⛔ Swarm pulse cannot be bound as Admin inbox."
+        if chat_id is not None and self.router.project_for(int(chat_id), int(thread_id)) is not None:
+            return "⛔ A project-bound topic cannot be bound as Admin inbox."
+        return None
+
     def _adopt_admin_inbox_from_store(self, raw: Mapping[str, Any]) -> bool:
-        """Adopt ``K.ADMIN_INBOX`` for offline/restarted bots when admin-bound via CONTROL."""
+        """Adopt ``K.ADMIN_INBOX`` on restart only from this bot's own admin-bound record."""
         if raw.get("via") != "control":
             return False
         if not self._is_my_admin(raw.get("bound_by")):
             return False
+        me = str(getattr(self.config.identity, "alias", "") or "").strip().lower()
         writer = str(raw.get("_writer") or "").strip().lower()
-        if writer and self._is_quarantined(writer):
+        if not me or writer != me or self._is_quarantined(writer):
             return False
         try:
             tid = int(raw.get("thread_id") or 0)
         except (TypeError, ValueError):
             return False
-        if tid <= 0 or getattr(self, "_admin_inbox_thread_id", None) == tid:
+        home = self.config.identity.home_channel_id
+        if self._validate_admin_inbox_target(home, tid) is not None:
+            return False
+        if getattr(self, "_admin_inbox_thread_id", None) == tid:
             return False
         self._admin_inbox_thread_id = tid
         self._save_admin_inbox(tid, int(raw["bound_by"]))
@@ -21584,12 +21592,9 @@ class AgentChannel:
                     else "Admin inbox is not bound yet. Run `/inbox bind` inside the target topic.") if speaks else ""
         if args[0].lower() != "bind" or len(args) != 1:
             return "Usage: `/inbox` | `/inbox bind`" if speaks else ""
-        if event.thread_id is None:
-            return "⛔ General cannot be bound as Admin inbox." if speaks else ""
-        if self._is_pulse(int(event.chat_id), event.thread_id):
-            return "⛔ Swarm pulse cannot be bound as Admin inbox." if speaks else ""
-        if self.router.project_for(event.chat_id, event.thread_id) is not None:
-            return "⛔ A project-bound topic cannot be bound as Admin inbox." if speaks else ""
+        refusal = self._validate_admin_inbox_target(event.chat_id, event.thread_id)
+        if refusal is not None:
+            return refusal if speaks else ""
         tid = int(event.thread_id)
         admin_id = int(event.author_id)
         self._admin_inbox_thread_id = tid
@@ -21599,10 +21604,37 @@ class AgentChannel:
             writer = getattr(link, "write_admin_inbox", None)
             if callable(writer):
                 try:
-                    writer(tid, admin_id)
+                    await writer(tid, admin_id)
                 except Exception:                  # noqa: BLE001
                     logger.debug("admin inbox: could not write store record", exc_info=True)
         return f"📥 Admin inbox bound to topic {tid}." if speaks else ""
+
+    def _spawn_retire_task(self, coro: Any) -> Optional[asyncio.Task]:
+        """Track a background retirement task in ``_self_tasks`` and log any failure."""
+        try:
+            loop = asyncio.get_running_loop()
+            if loop.is_closed():
+                coro.close()
+                return None
+            task = loop.create_task(coro)
+        except RuntimeError:
+            coro.close()
+            return None
+        tasks = getattr(self, "_self_tasks", None)
+        if isinstance(tasks, set):
+            tasks.add(task)
+            self._self_tasks = {t for t in tasks if not t.done()}
+
+        def _done(t: asyncio.Task) -> None:
+            if isinstance(getattr(self, "_self_tasks", None), set):
+                self._self_tasks.discard(t)
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    logger.debug("admin inbox: retire task failed", exc_info=exc)
+
+        task.add_done_callback(_done)
+        return task
 
     async def _retire_inbox_message(
         self, chat_id: int, message_id: Optional[int], collapsed_text: str, *,
