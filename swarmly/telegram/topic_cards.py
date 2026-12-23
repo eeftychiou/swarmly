@@ -142,7 +142,8 @@ def render_suggestion(card: Card, alias: str) -> str:
 
 def continue_label(card: Card) -> str:
     """The Continue button label naming the existing target topic (#948)."""
-    name = " ".join((card.target_title or "").split())
+    from swarmly.github.monitor_text import safe_title
+    name = safe_title(" ".join((card.target_title or "").split()))
     if not name and card.target_thread_id is not None:
         name = f"topic {card.target_thread_id}"
     if len(name) > 32:

@@ -21656,8 +21656,11 @@ class AgentChannel:
             card.opened_by = None
         self._save_topic_cards()
         link = topic_link(card.chat_id, card.opened_thread_id)
-        await self._edit_topic_card(
-            card, self._topic_card_text(card) + f"\n\n✅ Opened: {link}")
+        if card.kind == cards_mod.CHOICE:
+            base = f"{self.config.identity.alias or 'The agent'} suggests «{safe_title(card.title)}»."
+        else:
+            base = self._topic_card_text(card)
+        await self._edit_topic_card(card, base + f"\n\n✅ Opened: {link}")
         return f"Opened topic «{card.opened_name}»."
 
     async def _handle_choice_card(self, card: cards_mod.Card, action: str,
@@ -21690,13 +21693,20 @@ class AgentChannel:
             if card.target_chat_id is None or card.target_thread_id is None:
                 return "That target topic is no longer available — choose Open new topic or Stay here."
             target = (int(card.target_chat_id), int(card.target_thread_id))
-            topic_rec = (getattr(getattr(self, "state_link", None), "topics", None) or {}).get(
-                str(target[1]), {})
+            link = getattr(self, "state_link", None)
+            store = getattr(link, "store", None)
+            topic_rec = (store.read(f"topic/{target[1]}")
+                         if store is not None and callable(getattr(store, "read", None))
+                         else None) or {}
             gone = (target in self._dead_topics
+                    or target in self._gone_topics
+                    or target[1] in (getattr(link, "_closed", None) or ())
+                    or target[1] in (getattr(link, "_gone", None) or ())
                     or topic_rec.get("status") == "closed"
                     or bool(topic_rec.get("archived")))
             if not gone:
-                await self._continue_in_topic(self._card_event(card), card.brief, target)
+                await self._continue_in_topic(
+                    self._card_event(card), card.brief, target, allow_reroute=False)
                 gone = target in self._dead_topics
             if gone:
                 return ("That topic was deleted or closed — choose Open new topic or Stay here.")
@@ -21847,12 +21857,18 @@ class AgentChannel:
         return "" if sent is None else sent
 
     async def _continue_in_topic(self, event: ChannelEvent, brief: str,
-                                 topic: Tuple[int, int]) -> Any:
+                                 topic: Tuple[int, int], *,
+                                 allow_reroute: bool = True) -> Any:
         """NEW_TOPIC for an item a topic is already about: the brief goes there instead."""
         chat_id, thread_id = topic
         here = (int(event.chat_id), event.thread_id) == (chat_id, thread_id)
         logger.info("not opening a topic: topic %s is already about the same item", thread_id)
-        sent = await self.send(brief, chat_id=chat_id, thread_id=thread_id, token=True)
+        try:
+            sent = await self.send(brief, chat_id=chat_id, thread_id=thread_id,
+                                   token=True, reroute=allow_reroute)
+        except TopicGone:
+            self._dead_topics.add((chat_id, thread_id))
+            return None
         if (chat_id, thread_id) in self._dead_topics:
             return sent                         # the caller opens a new topic instead
         self._log_topic(chat_id, thread_id, self.config.identity.alias, brief,
@@ -22999,7 +23015,8 @@ class AgentChannel:
                    *, chat_id: Optional[int] = None, thread_id: Optional[int] = None,
                    on_attempt=None, return_message_id: bool = False,
                    allow_when_frozen: bool = False, silent: bool = False,
-                   notice: bool = False, address_peers: bool = True, token: bool = False):
+                   notice: bool = False, address_peers: bool = True, token: bool = False,
+                   reroute: bool = True):
         """Post to the home channel, paced, escaped, and split when it is too long.
 
         A split message goes out as consecutive parts under one hold of the send lock, so
@@ -23079,7 +23096,8 @@ class AgentChannel:
                         self._dead_topics.add(topic)
                         result = None
                         break
-                    if not self.reroute_gone_topics:
+                    if not reroute or not self.reroute_gone_topics:
+                        self._dead_topics.add(topic)
                         raise
                     # The topic went away mid-reply: the rest goes to General, from this part
                     # to the last under General's own lock, so nothing interleaves there.

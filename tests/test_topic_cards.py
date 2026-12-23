@@ -14,6 +14,7 @@ import types
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 from swarmly.telegram.adapters.base import AdapterReply
 from tests.test_telegram_channel import ADMIN_ID, GROUP, event, make_channel, make_config, run
@@ -482,7 +483,11 @@ class TopicChoiceCardTests(unittest.TestCase):
         async def go():
             await channel.handle_event(ask("@HermesBot check #945", thread_id=42))
             await drain(channel)
-        run(go())
+        with mock.patch.object(channel, "_mirror_handoffs", wraps=channel._mirror_handoffs) as mir:
+            run(go())
+        mir.assert_not_called()
+        self.assertEqual(channel._pending_handoffs, {})
+        self.assertEqual(channel._self_tasks, set())
         self.assertFalse(any(tid == 44 for tid, _ in sent_to), sent_to)
         self.assertEqual(bot.created, [])
         card_msg = bot.sent[-1]
@@ -583,6 +588,69 @@ class TopicChoiceCardTests(unittest.TestCase):
         cb_open, _ = callback(btns[1][1])
         run(ch._on_aiogram_callback(cb_open))
         self.assertEqual(bot.created, [(GROUP, "Hermes: #945 Admin inbox")])
+
+    def test_choice_card_closed_store_record_refuses_without_posting(self):
+        cfg = make_config(limits={"general_turns": "allow", "min_seconds_between_messages": 0})
+        ch, bot = channel_with(Scripted("NEW_TOPIC: #945 Admin inbox\nDo #945"), config=cfg)
+        ch.topics.remember(GROUP, 42, "Swarmly outstanding issues")
+        ch.topics.remember(GROUP, 44, "Swarmly Theme 4")
+        ch._topic_for_brief = lambda text: ((GROUP, 44) if "#945" in (text or "") else None)
+        ch.state_link.store = type("FakeStore", (), {
+            "ready": False,
+            "keys": staticmethod(lambda prefix="": []),
+            "read": staticmethod(lambda key: {"status": "closed"} if key == "topic/44" else None),
+        })()
+        posted = []
+        orig_send = ch.send
+
+        async def cap(text, **kw):
+            posted.append((kw.get("thread_id"), text))
+            return await orig_send(text, **kw)
+        ch.send = cap
+
+        run(ch.handle_event(ask("@HermesBot go", thread_id=42)))
+        run(drain(ch))
+        btns = flatten(bot.sent[-1]["reply_markup"])
+        cb_cont, ans = callback(btns[0][1])
+        run(ch._on_aiogram_callback(cb_cont))
+        self.assertIn("deleted or closed", ans[0].lower())
+        self.assertEqual(posted, [])
+        cb_open, _ = callback(btns[1][1])
+        run(ch._on_aiogram_callback(cb_open))
+        self.assertEqual(bot.created, [(GROUP, "Hermes: #945 Admin inbox")])
+
+    def test_choice_card_topic_gone_on_send_never_reroutes_to_general(self):
+        from swarmly.telegram.channel import TopicGone
+        cfg = make_config(limits={"general_turns": "allow", "min_seconds_between_messages": 0})
+        ch, bot = channel_with(Scripted("NEW_TOPIC: #945 Admin inbox\nDo #945"), config=cfg)
+        ch.topics.remember(GROUP, 42, "Swarmly outstanding issues")
+        ch.topics.remember(GROUP, 44, "Swarmly Theme 4")
+        ch._topic_for_brief = lambda text: ((GROUP, 44) if "#945" in (text or "") else None)
+        run(ch.handle_event(ask("@HermesBot go", thread_id=42)))
+        run(drain(ch))
+        btns = flatten(bot.sent[-1]["reply_markup"])
+
+        sent_threads = []
+        async def fail_gone(text, reply_to=None, chat_id=None, on_attempt=None,
+                            return_message_id=False, allow_when_frozen=False,
+                            address_peers=True, thread_id=None, silent=False, notice=False):
+            sent_threads.append((thread_id, text))
+            if thread_id == 44:
+                raise TopicGone("thread deleted")
+            return None
+        ch._send_locked = fail_gone
+        ch._send_rest_in_general = mock.AsyncMock()
+
+        cb_cont, ans = callback(btns[0][1])
+        run(ch._on_aiogram_callback(cb_cont))
+        self.assertIn("deleted or closed", ans[0].lower())
+        ch._send_rest_in_general.assert_not_called()
+        self.assertFalse(any(tid is None for tid, _ in sent_threads), sent_threads)
+        self.assertFalse(any("continued in" in txt for _, txt in sent_threads), sent_threads)
+        # Card stays open so Stay here still works
+        cb_stay, stay_ans = callback(btns[2][1])
+        run(ch._on_aiogram_callback(cb_stay))
+        self.assertIn("kept", stay_ans[0].lower())
 
 
 if __name__ == "__main__":
