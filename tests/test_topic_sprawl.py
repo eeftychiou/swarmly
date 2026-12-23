@@ -34,6 +34,8 @@ class TestNewTopicChecksKnownTopics(unittest.TestCase):
         channel.state_link.topic_for_refs = linked(77, "#37")
         run(channel.handle_event(ask("@HermesBot get #37 reviewed again", message_id=4)))
         self.assertEqual(channel.bot.created, [])
+        self.assertEqual(channel._test_sender.sent, [])
+        run(press_card(channel, label='Continue in "topic 77"'))
         sent = channel._test_sender.sent
         self.assertTrue(any("please re-review #37" in s["text"] for s in sent), sent)
         self.assertTrue(any(s["text"].startswith("↪ continued in") for s in sent), sent)
@@ -46,6 +48,7 @@ class TestNewTopicChecksKnownTopics(unittest.TestCase):
 
         async def scenario():
             await channel.handle_event(ask("@HermesBot QA #37", message_id=4))
+            await press_card(channel, label='Continue in "topic 77"')
             await drain(channel)
         run(scenario())
         self.assertEqual(channel.bot.created, [])

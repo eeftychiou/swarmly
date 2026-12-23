@@ -428,5 +428,169 @@ class PostToTopicScopeTests(unittest.TestCase):
         self.assertIsNone(channel._topic_post_refusal(source, 43))
 
 
+class TopicChoiceCardTests(unittest.TestCase):
+    """#948: NEW_TOPIC never moves work to another topic without the admin's tap."""
+
+    def linked(self, mapping):
+        def lookup(refs, repo=None):
+            for ref in refs:
+                if ref in mapping:
+                    return mapping[ref]
+            return None
+        return lookup
+
+    def record_sends(self, channel):
+        sent = []
+        original_send = channel.send
+
+        async def tracked(text, **kw):
+            result = await original_send(text, **kw)
+            sent.append((text, kw, result))
+            return result
+
+        channel.send = tracked
+        return sent
+
+    def test_title_unlinked_brief_mentions_linked_item_posts_normal_suggestion_card(self):
+        adapter = Scripted(
+            "NEW_TOPIC: #946 Admin inbox\n@CodexBot draft #946 once #945 is done.")
+        channel, bot = channel_with(adapter)
+        sent = self.record_sends(channel)
+        channel.topics.remember(GROUP, 9500, "Swarmly Theme 4")
+        channel.state_link.topic_for_refs = self.linked({"#945": (GROUP, 9500)})
+
+        run(channel.handle_event(ask("@HermesBot design #946", thread_id=9400, message_id=7)))
+        self.assertEqual(bot.created, [])
+        posted_elsewhere = [t for t, kw, _ in sent if kw.get("thread_id") == 9500]
+        self.assertEqual(posted_elsewhere, [], posted_elsewhere)
+        self.assertEqual(len(bot.sent), 1)
+        buttons = [label for label, _ in flatten(bot.sent[0]["reply_markup"])]
+        self.assertEqual(buttons, ["Open", "Dismiss"])
+
+    def test_title_linked_elsewhere_posts_three_button_card_and_continue_posts_there(self):
+        adapter = Scripted("NEW_TOPIC: #945 review\n@CodexBot please review #945.")
+        channel, bot = channel_with(adapter)
+        sent = self.record_sends(channel)
+        channel.topics.remember(GROUP, 9500, "Swarmly Theme 4")
+        channel.state_link.topic_for_refs = self.linked({"#945": (GROUP, 9500)})
+
+        run(channel.handle_event(ask("@HermesBot review #945", thread_id=9400, message_id=7)))
+        self.assertEqual(bot.created, [])
+        self.assertEqual([t for t, kw, _ in sent if kw.get("thread_id") == 9500], [])
+        self.assertEqual(len(bot.sent), 1)
+        card = bot.sent[0]
+        self.assertIn("Swarmly Theme 4", card["text"])
+        buttons = flatten(card["reply_markup"])
+        self.assertEqual(
+            [label for label, _ in buttons],
+            ['Continue in "Swarmly Theme 4"', "Open new topic", "Stay here"])
+        self.assertTrue(all(len(str(data).encode()) <= 64 for _, data in buttons), buttons)
+
+        # Non-admin tap is refused and posts nothing.
+        cb_other, ans_other = callback(buttons[0][1], user=999999)
+        run(channel._on_aiogram_callback(cb_other))
+        self.assertIn("Only the admin", ans_other[0])
+        self.assertEqual([t for t, kw, _ in sent if kw.get("thread_id") == 9500], [])
+
+        # Admin taps Continue in "Swarmly Theme 4".
+        cb, ans = callback(buttons[0][1])
+        run(channel._on_aiogram_callback(cb))
+        self.assertIn("Swarmly Theme 4", ans[0])
+        posted = [t for t, kw, _ in sent if kw.get("thread_id") == 9500]
+        self.assertTrue(any("please review #945" in t for t in posted), posted)
+        self.assertEqual(bot.created, [])
+
+        # Second tap does nothing.
+        before = len(sent)
+        cb2, ans2 = callback(buttons[0][1])
+        run(channel._on_aiogram_callback(cb2))
+        self.assertIn("already handled", ans2[0].lower())
+        self.assertEqual(len(sent), before)
+
+    def test_choice_card_open_new_topic_and_stay_here_buttons(self):
+        # 1) Open new topic
+        adapter1 = Scripted("NEW_TOPIC: #945 review\nCheck #945.", "done")
+        ch1, bot1 = channel_with(adapter1)
+        ch1.topics.remember(GROUP, 9500, "Swarmly Theme 4")
+        ch1.state_link.topic_for_refs = self.linked({"#945": (GROUP, 9500)})
+        run(ch1.handle_event(ask("@HermesBot review #945", thread_id=9400, message_id=7)))
+        buttons1 = flatten(bot1.sent[0]["reply_markup"])
+        cb_open, _ = callback(buttons1[1][1])
+        async def tap1():
+            await ch1._on_aiogram_callback(cb_open)
+            await drain(ch1)
+        run(tap1())
+        self.assertEqual(bot1.created, [(GROUP, "Hermes: #945 review")])
+        cb_open2, ans_open2 = callback(buttons1[1][1])
+        run(ch1._on_aiogram_callback(cb_open2))
+        self.assertIn("already opened", ans_open2[0].lower())
+
+        # 2) Stay here
+        adapter2 = Scripted("NEW_TOPIC: #945 review\nCheck #945 here.", "done")
+        ch2, bot2 = channel_with(adapter2)
+        sent2 = self.record_sends(ch2)
+        ch2.topics.remember(GROUP, 9500, "Swarmly Theme 4")
+        ch2.state_link.topic_for_refs = self.linked({"#945": (GROUP, 9500)})
+        run(ch2.handle_event(ask("@HermesBot review #945", thread_id=9400, message_id=7)))
+        buttons2 = flatten(bot2.sent[0]["reply_markup"])
+        cb_stay, ans_stay = callback(buttons2[2][1])
+        async def tap2():
+            await ch2._on_aiogram_callback(cb_stay)
+            await drain(ch2)
+        run(tap2())
+        self.assertEqual(bot2.created, [])
+        here_posts = [t for t, kw, _ in sent2 if kw.get("thread_id") == 9400]
+        self.assertTrue(any("Check #945 here." in t for t in here_posts), here_posts)
+        cb_stay2, ans_stay2 = callback(buttons2[2][1])
+        run(ch2._on_aiogram_callback(cb_stay2))
+        self.assertIn("already handled", ans_stay2[0].lower())
+
+    def test_choice_card_survives_restart(self):
+        with TemporaryDirectory() as tmp:
+            cfg1 = make_config(
+                limits={"general_turns": "never", "min_seconds_between_messages": 0},
+                state={"dir": tmp},
+            )
+            cfg1.source_path = Path(tmp) / "config.yaml"
+            ch1, bot1 = channel_with(
+                Scripted("NEW_TOPIC: #945 review\n@CodexBot review #945."), config=cfg1)
+            ch1.topics.remember(GROUP, 9500, "Swarmly Theme 4")
+            ch1.state_link.topic_for_refs = self.linked({"#945": (GROUP, 9500)})
+            run(ch1.handle_event(ask("@HermesBot review #945", thread_id=9400, message_id=7)))
+            buttons = flatten(bot1.sent[0]["reply_markup"])
+
+            cfg2 = make_config(
+                limits={"general_turns": "never", "min_seconds_between_messages": 0},
+                state={"dir": tmp},
+            )
+            cfg2.source_path = Path(tmp) / "config.yaml"
+            ch2, _bot2 = channel_with(Scripted("no turn"), config=cfg2)
+            sent2 = self.record_sends(ch2)
+            ch2.topics.remember(GROUP, 9500, "Swarmly Theme 4")
+            cb, ans = callback(buttons[0][1])
+            run(ch2._on_aiogram_callback(cb))
+            self.assertIn("Swarmly Theme 4", ans[0])
+            posted = [t for t, kw, _ in sent2 if kw.get("thread_id") == 9500]
+            self.assertTrue(any("review #945" in t for t in posted), posted)
+
+    def test_choice_card_handles_deleted_or_closed_target_topic_at_tap_time(self):
+        adapter = Scripted("NEW_TOPIC: #945 review\n@CodexBot review #945.")
+        channel, bot = channel_with(adapter)
+        sent = self.record_sends(channel)
+        channel.topics.remember(GROUP, 9500, "Swarmly Theme 4")
+        channel.state_link.topic_for_refs = self.linked({"#945": (GROUP, 9500)})
+        run(channel.handle_event(ask("@HermesBot review #945", thread_id=9400, message_id=7)))
+        buttons = flatten(bot.sent[0]["reply_markup"])
+
+        channel.state_link.topic_gone(9500, deleted=True)
+        cb, ans = callback(buttons[0][1])
+        run(channel._on_aiogram_callback(cb))
+        self.assertIn("closed or deleted", ans[0].lower())
+        self.assertEqual([t for t, kw, _ in sent if kw.get("thread_id") == 9500], [])
+        self.assertTrue(bot.edits)
+        edited_buttons = [label for label, _ in flatten(bot.edits[-1]["reply_markup"])]
+        self.assertEqual(edited_buttons, ["Open new topic", "Stay here"])
+
+
 if __name__ == "__main__":
     unittest.main()
