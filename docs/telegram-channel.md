@@ -974,8 +974,7 @@ still works after a restart; Telegram callback data carries only a short card id
 opens until the admin taps Open, and a non-admin tap is refused. The tap opens a topic named
 `<alias>: <title>` in the home group, posts the brief there, and links the topic where the
 work was asked for. When the source topic is bound to a project, the new topic is bound to that
-project too and gets its own worktree under the project folder, unless the brief names another project's full repository (`owner/name#12`): then the topic is bound to that project, and the source topic's plan is not copied in (only a link back to it). A General card's project button binds the topic to that project and its Orphan topic button leaves it unbound. When a topic is already about an issue or PR the title or brief names,
-no card is posted: the brief is posted in that topic instead, with a "↪ continued in" link.
+project too and gets its own worktree under the project folder, unless the brief names another project's full repository (`owner/name#12`): then the topic is bound to that project, and the source topic's plan is not copied in (only a link back to it). A General card's project button binds the topic to that project and its Orphan topic button leaves it unbound. When the `NEW_TOPIC:` title names an issue or PR that another open topic is already linked to (items merely mentioned in the brief do not match), the transport posts a three-button choice card (**Continue in "<topic>"**, **Open new topic**, **Stay here**) in the source topic; nothing is posted, mirrored or dispatched until the admin taps (#948).
 A message that asks for a topic in plain words ("open a new topic to
 research X") reminds the agent of this format. A brief that opens by addressing a peer hands
 the work over; any other brief becomes the agent's own task, run at once in the new topic (a

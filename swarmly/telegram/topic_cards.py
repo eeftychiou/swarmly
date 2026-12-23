@@ -22,6 +22,7 @@ PREFIX = "ntc:"
 #: Card kinds.
 SUGGESTION = "suggestion"
 GENERAL = "general"
+CHOICE = "choice"
 #: #827 / #531: a General card listing new monitored items, and the baseline backlog card.
 MONITOR = "monitor"
 BACKLOG = "backlog"
@@ -33,6 +34,8 @@ DISMISSED = "dismissed"
 HANDLED = "handled"
 
 OPEN_LABEL = "Open"
+OPEN_NEW_LABEL = "Open new topic"
+STAY_HERE_LABEL = "Stay here"
 DISMISS_LABEL = "Dismiss"
 ORPHAN_LABEL = "Orphan topic"
 OPEN_TOPIC_LABEL = "Open topic"
@@ -84,6 +87,10 @@ class Card:
     text: str = ""
     issue_count: int = 0
     pr_count: int = 0
+    #: #948: target topic when a NEW_TOPIC title matches an already-linked item elsewhere.
+    target_chat_id: Optional[int] = None
+    target_thread_id: Optional[int] = None
+    target_title: str = ""
 
     @property
     def is_open(self) -> bool:
@@ -108,7 +115,7 @@ def parse_callback(data: str) -> Optional[Tuple[str, str, str]]:
     if not text.startswith(PREFIX):
         return None
     parts = text[len(PREFIX):].split(":")
-    if len(parts) == 2 and parts[0] in ("open", "dismiss") and parts[1]:
+    if len(parts) == 2 and parts[0] in ("open", "dismiss", "continue", "stay") and parts[1]:
         return parts[0], parts[1], ""
     if len(parts) == 3 and parts[0] == "pick" and parts[1] and parts[2]:
         return parts[0], parts[1], parts[2]
@@ -130,6 +137,32 @@ def render_suggestion(card: Card, alias: str) -> str:
         lines.append("Brief: " + (brief[:240] + "…" if len(brief) > 240 else brief))
     if card.state == OPEN:
         lines.append(f"Nothing opens until you tap {OPEN_LABEL}.")
+    return "\n".join(lines)
+
+
+def continue_label(card: Card) -> str:
+    """The Continue button label naming the existing target topic (#948)."""
+    name = " ".join((card.target_title or "").split())
+    if not name and card.target_thread_id is not None:
+        name = f"topic {card.target_thread_id}"
+    if len(name) > 32:
+        name = name[:31] + "…"
+    return f'Continue in "{name}"'
+
+
+def render_choice(card: Card, alias: str, *, link: str = "") -> str:
+    """The 3-button topic-choice card body (#948): safe-titled, no dispatch until tapped."""
+    from swarmly.github.monitor_text import safe_title
+    title = safe_title(card.title or "")
+    target = safe_title(card.target_title or "") or (
+        f"topic {card.target_thread_id}" if card.target_thread_id is not None else "that topic")
+    where = f"{target} ({link})" if link else target
+    lines = [f"{alias or 'The agent'} suggests «{title}», already linked in {where}."]
+    brief = safe_title(" ".join((card.brief or "").split()))
+    if brief:
+        lines.append("Brief: " + (brief[:240] + "…" if len(brief) > 240 else brief))
+    if card.state == OPEN:
+        lines.append("Nothing is posted or dispatched until you choose.")
     return "\n".join(lines)
 
 
@@ -171,6 +204,13 @@ def keyboard(card: Card) -> List[List[Dict[str, Any]]]:
     monitoring card's Open topic / Dismiss or Triage backlog / Ignore (#827)."""
     if not card.is_open:
         return []
+    if card.kind == CHOICE:
+        return [
+            [{"text": continue_label(card),
+              "callback_data": callback_data("continue", card.id)}],
+            [{"text": OPEN_NEW_LABEL, "callback_data": callback_data("open", card.id)},
+             {"text": STAY_HERE_LABEL, "callback_data": callback_data("stay", card.id)}],
+        ]
     if card.kind == GENERAL:
         rows = [[{"text": key, "callback_data": callback_data("pick", card.id, str(i))}]
                 for i, key in enumerate(card.projects)]
@@ -207,6 +247,9 @@ def card_to_dict(card: Card) -> Dict[str, Any]:
         "created_at": card.created_at, "opened_by": card.opened_by,
         "repo": card.repo, "items": list(card.items), "text": card.text,
         "issue_count": card.issue_count, "pr_count": card.pr_count,
+        "target_chat_id": card.target_chat_id,
+        "target_thread_id": card.target_thread_id,
+        "target_title": card.target_title,
     }
 
 
@@ -216,7 +259,7 @@ def card_from_dict(row: Any) -> Optional[Card]:
     try:
         card_id = str(row.get("id") or "").strip()
         kind = str(row.get("kind") or "").strip()
-        if not card_id or kind not in (SUGGESTION, GENERAL, MONITOR, BACKLOG):
+        if not card_id or kind not in (SUGGESTION, GENERAL, CHOICE, MONITOR, BACKLOG):
             return None
         chat_id = int(row.get("chat_id") or 0)
         if not chat_id:
@@ -253,6 +296,11 @@ def card_from_dict(row: Any) -> Optional[Card]:
             text=str(row.get("text") or ""),
             issue_count=int(row.get("issue_count") or 0),
             pr_count=int(row.get("pr_count") or 0),
+            target_chat_id=(int(row["target_chat_id"])
+                            if row.get("target_chat_id") is not None else None),
+            target_thread_id=(int(row["target_thread_id"])
+                              if row.get("target_thread_id") is not None else None),
+            target_title=str(row.get("target_title") or ""),
         )
     except (TypeError, ValueError):
         return None

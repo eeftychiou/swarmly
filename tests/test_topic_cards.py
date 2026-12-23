@@ -428,5 +428,162 @@ class PostToTopicScopeTests(unittest.TestCase):
         self.assertIsNone(channel._topic_post_refusal(source, 43))
 
 
+class TopicChoiceCardTests(unittest.TestCase):
+    """#948: NEW_TOPIC never moves work to another topic without the admin's tap."""
+
+    def setup_channel(self, reply_text: str, *, state_dir: str = ""):
+        if state_dir:
+            cfg = make_config(
+                limits={"general_turns": "never", "min_seconds_between_messages": 0},
+                state={"dir": state_dir},
+            )
+            cfg.source_path = Path(state_dir) / "config.yaml"
+            channel, bot = channel_with(Scripted(reply_text), config=cfg)
+        else:
+            channel, bot = channel_with(Scripted(reply_text))
+        channel.topics.remember(GROUP, 42, "Swarmly outstanding issues")
+        channel.topics.remember(GROUP, 44, "Swarmly Theme 4")
+        channel._topic_for_brief = lambda text: (
+            (GROUP, 44) if "#945" in (text or "") else None)
+        return channel, bot
+
+    def test_brief_mentioning_linked_item_does_not_match_when_title_is_unlinked(self):
+        channel, bot = self.setup_channel(
+            "NEW_TOPIC: #946 Admin inbox\n@Codex_dd_bot check once #945 is done")
+        sent_to = []
+        orig_send = channel.send
+
+        async def capture(text, **kw):
+            sent_to.append((kw.get("thread_id"), text))
+            return await orig_send(text, **kw)
+        channel.send = capture
+
+        async def go():
+            await channel.handle_event(ask("@HermesBot plan #946", thread_id=42))
+            await drain(channel)
+        run(go())
+        self.assertFalse(any(tid == 44 for tid, _ in sent_to), sent_to)
+        self.assertEqual(bot.created, [])
+        card_msg = bot.sent[-1]
+        labels = [lbl for lbl, _ in flatten(card_msg["reply_markup"])]
+        self.assertEqual(labels, ["Open", "Dismiss"])
+
+    def test_title_linked_elsewhere_posts_three_button_choice_card_and_dispatches_nothing(self):
+        channel, bot = self.setup_channel(
+            "NEW_TOPIC: #945 Admin inbox\n@Codex_dd_bot check #945")
+        sent_to = []
+        orig_send = channel.send
+
+        async def capture(text, **kw):
+            sent_to.append((kw.get("thread_id"), text))
+            return await orig_send(text, **kw)
+        channel.send = capture
+
+        async def go():
+            await channel.handle_event(ask("@HermesBot check #945", thread_id=42))
+            await drain(channel)
+        run(go())
+        self.assertFalse(any(tid == 44 for tid, _ in sent_to), sent_to)
+        self.assertEqual(bot.created, [])
+        card_msg = bot.sent[-1]
+        self.assertIn("Swarmly Theme 4", card_msg["text"])
+        labels = [lbl for lbl, _ in flatten(card_msg["reply_markup"])]
+        self.assertEqual(labels, ['Continue in "Swarmly Theme 4"', "Open new topic", "Stay here"])
+
+    def test_choice_card_continue_open_and_stay_buttons(self):
+        # 1) Continue in "<topic>"
+        ch1, bot1 = self.setup_channel("NEW_TOPIC: #945 Admin inbox\nDo #945")
+        posted1 = []
+        orig1 = ch1.send
+
+        async def cap1(text, **kw):
+            posted1.append((kw.get("thread_id"), text))
+            return await orig1(text, **kw)
+        ch1.send = cap1
+        run(ch1.handle_event(ask("@HermesBot go", thread_id=42)))
+        run(drain(ch1))
+        btns1 = flatten(bot1.sent[-1]["reply_markup"])
+        cb_cont, ans1 = callback(btns1[0][1])
+
+        async def tap1():
+            await ch1._on_aiogram_callback(cb_cont)
+            await drain(ch1)
+        run(tap1())
+        self.assertTrue(any(tid == 44 and "Do #945" in txt for tid, txt in posted1), posted1)
+        self.assertTrue(ans1)
+        # Second tap does nothing
+        cb_cont2, ans1_2 = callback(btns1[0][1])
+        run(ch1._on_aiogram_callback(cb_cont2))
+        self.assertIn("already", ans1_2[0].lower())
+
+        # 2) Open new topic
+        ch2, bot2 = self.setup_channel("NEW_TOPIC: #945 Admin inbox\nDo #945")
+        run(ch2.handle_event(ask("@HermesBot go", thread_id=42)))
+        run(drain(ch2))
+        btns2 = flatten(bot2.sent[-1]["reply_markup"])
+        cb_open, _ = callback(btns2[1][1])
+
+        async def tap2():
+            await ch2._on_aiogram_callback(cb_open)
+            await drain(ch2)
+        run(tap2())
+        self.assertEqual(bot2.created, [(GROUP, "Hermes: #945 Admin inbox")])
+
+        # 3) Stay here
+        ch3, bot3 = self.setup_channel("NEW_TOPIC: #945 Admin inbox\nStay #945")
+        posted3 = []
+        orig3 = ch3.send
+
+        async def cap3(text, **kw):
+            posted3.append((kw.get("thread_id"), text))
+            return await orig3(text, **kw)
+        ch3.send = cap3
+        run(ch3.handle_event(ask("@HermesBot go", thread_id=42)))
+        run(drain(ch3))
+        btns3 = flatten(bot3.sent[-1]["reply_markup"])
+        cb_stay, _ = callback(btns3[2][1])
+
+        async def tap3():
+            await ch3._on_aiogram_callback(cb_stay)
+            await drain(ch3)
+        run(tap3())
+        self.assertTrue(any(tid == 42 and "Stay #945" in txt for tid, txt in posted3), posted3)
+
+    def test_choice_card_non_admin_refused_and_survives_restart(self):
+        with TemporaryDirectory() as tmp:
+            ch1, bot1 = self.setup_channel(
+                "NEW_TOPIC: #945 Admin inbox\nDo #945", state_dir=tmp)
+            run(ch1.handle_event(ask("@HermesBot go", thread_id=42)))
+            run(drain(ch1))
+            btns = flatten(bot1.sent[-1]["reply_markup"])
+            cb_bad, ans_bad = callback(btns[1][1], user=99999)
+            run(ch1._on_aiogram_callback(cb_bad))
+            self.assertEqual(bot1.created, [])
+            self.assertIn("admin", ans_bad[0].lower())
+
+            ch2, bot2 = self.setup_channel("no turn", state_dir=tmp)
+            cb_ok, _ = callback(btns[1][1])
+
+            async def tap_ok():
+                await ch2._on_aiogram_callback(cb_ok)
+                await drain(ch2)
+            run(tap_ok())
+            self.assertEqual(bot2.created, [(GROUP, "Hermes: #945 Admin inbox")])
+
+    def test_choice_card_deleted_or_closed_target_handled_at_tap_time(self):
+        ch, bot = self.setup_channel("NEW_TOPIC: #945 Admin inbox\nDo #945")
+        run(ch.handle_event(ask("@HermesBot go", thread_id=42)))
+        run(drain(ch))
+        btns = flatten(bot.sent[-1]["reply_markup"])
+        ch._dead_topics.add((GROUP, 44))
+        cb_cont, ans = callback(btns[0][1])
+        run(ch._on_aiogram_callback(cb_cont))
+        self.assertIn("deleted or closed", ans[0].lower())
+        # Card stays open so Open new topic still works
+        cb_open, _ = callback(btns[1][1])
+        run(ch._on_aiogram_callback(cb_open))
+        self.assertEqual(bot.created, [(GROUP, "Hermes: #945 Admin inbox")])
+
+
 if __name__ == "__main__":
     unittest.main()
