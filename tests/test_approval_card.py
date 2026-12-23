@@ -92,6 +92,12 @@ class KeyboardTests(unittest.TestCase):
                 self.assertEqual(rows[0][0]["url"],
                                  "https://github.com/eeftychiou/swarmly/pull/671")
 
+    def test_keyboard_omits_approve_when_allow_approve_is_false(self):
+        req = ac.release_request("self:1", ["codex"])
+        rows = ac.keyboard(req, allow_approve=False)
+        texts = [button["text"] for row in rows for button in row]
+        self.assertEqual(texts, [ac.DISMISS_LABEL])
+
     def test_a_dismissed_card_round_trips_through_its_file_form(self):
         card = ac.Card(request=request(), dismissed=True)
         again = ac.card_from_dict(ac.card_to_dict(card))

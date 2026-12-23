@@ -758,3 +758,114 @@ class TestSignedReleases(unittest.TestCase):
         self.assertIn("codex", ch._quarantine_view())
         self.assertNotIn(EVENT, ch.state_link.quarantine_releases)
         self.assertNotIn("approved_at", ch._approval_cards[request.key].extra)
+
+    def test_option_b_omits_approve_button_and_refuses_armed_confirm_when_unsigned(self):
+        from swarmly.telegram import approval_card as ac
+        from swarmly.telegram import control_press as cp
+        from tests.test_control_center import FakeBot
+        from tests.test_quarantine import _bot
+        from tests.test_telegram_channel import ADMIN_ID
+        ch = _bot("Antigravity", "AntigravityBot",
+                  {"Hermes": "HermesBot", "Codex": "CodexBot"})
+        ch.bot = FakeBot(shared_pin=True)
+        quarantined(ch, "codex")
+        run(ch._maybe_post_release_card(now=time.time()))
+        self.assertEqual(len(ch.bot.sent), 1)
+        markup = ch.bot.sent[-1].get("reply_markup")
+        rows = markup["inline_keyboard"] if isinstance(markup, dict) else markup.inline_keyboard
+        labels = [b["text"] if isinstance(b, dict) else b.text for row in rows for b in row]
+        self.assertNotIn(ac.APPROVE_LABEL, labels)
+        self.assertIn(ac.DISMISS_LABEL, labels)
+
+        req = self.release_approval_card(ch)
+        ch._approval_cards[req.key].extra["confirm_armed"] = True
+        ch.control_policy().remember(ac.confirm_code(req.key), ac.ACTION, req.key,
+                                     actor=str(ADMIN_ID))
+        with self.assertLogs("swarmly.telegram", level="INFO") as logs:
+            asked = {}
+            reply1 = run(ch.handle_control_press(
+                cp.Press(user_id=ADMIN_ID, data=ac.callback_data(req), at=time.time()),
+                observed=asked))
+            done = {}
+            reply2 = run(ch.handle_control_press(
+                cp.Press(user_id=ADMIN_ID, data=f"ctl:confirm:{ac.confirm_code(req.key)}",
+                         at=time.time()), observed=done))
+        self.assertEqual(asked.get("verdict"), cp.REFUSED, reply1)
+        self.assertEqual(done.get("verdict"), cp.REFUSED, reply2)
+        self.assertIn("codex", ch._quarantine_view())
+        self.assertIsNone(ch._quarantine_cards[EVENT].get("used"))
+        self.assertTrue(any("refused" in line.lower() for line in logs.output), logs.output)
+
+    def test_sign_before_finish_keeps_quarantine_when_publish_fails(self):
+        from swarmly.telegram import admin_release
+        from swarmly.telegram import approval_card as ac
+        from swarmly.telegram import control_press as cp
+        from tests.test_telegram_channel import ADMIN_ID
+        private, public = admin_release.generate_keypair()
+        ch = self.signed_channel(public, private)
+        quarantined(ch, "codex")
+        card(ch)
+        req = self.release_approval_card(ch)
+        async def fail_write(_event, _record):
+            return False
+        ch.state_link.write_quarantine_release = fail_write
+        asked = {}
+        run(ch.handle_control_press(
+            cp.Press(user_id=ADMIN_ID, data=ac.callback_data(req), at=time.time()),
+            observed=asked))
+        done = {}
+        reply = run(ch.handle_control_press(
+            cp.Press(user_id=ADMIN_ID, data=f"ctl:confirm:{asked['code']}", at=time.time()),
+            observed=done))
+        self.assertEqual(done.get("verdict"), cp.REFUSED, reply)
+        self.assertIn("codex", ch._quarantine_view())
+        self.assertIsNone(ch._quarantine_cards[EVENT].get("used"))
+
+    def test_typed_unquarantine_rate_limits_and_locks_after_misses(self):
+        ch = channel()
+        quarantined(ch, "codex")
+        card(ch)
+        clock = [1000.0]
+        ch._clock = lambda: clock[0]
+        # Rapid second attempt is rate-limited
+        r1 = command(ch, code="000001")
+        self.assertIn("not valid", r1)
+        r_fast = command(ch, code="000002")
+        self.assertIn("too many", r_fast.lower())
+        # Advance clock past rate limit for remaining misses until lock
+        for i in range(2, ch.RELEASE_CODE_MAX_ATTEMPTS + 1):
+            clock[0] += 5.0
+            command(ch, code=f"00000{i}")
+        clock[0] += 5.0
+        locked_reply = command(ch, code="123456")
+        self.assertIn("locked", locked_reply.lower())
+        self.assertIn("codex", ch._quarantine_view())
+
+    def test_signer_only_election_and_shared_can_sign_release_flag(self):
+        from swarmly.telegram import admin_release
+        from swarmly.telegram import snapshot as snapshot_mod
+        from swarmly.telegram.presence import Pulse
+        from tests.test_quarantine import _bot
+        private, public = admin_release.generate_keypair()
+        with mock.patch.dict(os.environ, {"TEST_ADMIN_RELEASE_KEY": private}):
+            ch_signer = _bot("Hermes", "HermesBot",
+                             {"Antigravity": "AntigravityBot", "Codex": "CodexBot"})
+            ch_signer.config.security.admin_public_key = public
+            ch_signer.config.security.admin_signing_key_env = "TEST_ADMIN_RELEASE_KEY"
+            ch_signer.state_link = type("FakeLink", (), {
+                "write_quarantine_release": staticmethod(lambda *a, **kw: True)
+            })()
+            snap_signer = snapshot_mod.Snapshot.from_dict(ch_signer.status_snapshot().to_dict())
+            self.assertTrue(snap_signer.can_sign_release)
+
+        ch_nosig = _bot("Antigravity", "AntigravityBot",
+                        {"Hermes": "HermesBot", "Codex": "CodexBot"})
+        snap_nosig = snapshot_mod.Snapshot.from_dict(ch_nosig.status_snapshot().to_dict())
+        self.assertFalse(snap_nosig.can_sign_release)
+        now = time.time()
+        ch_nosig.presence().note(Pulse(
+            alias="Hermes", at=now, status=snap_signer.to_dict()))
+        ch_nosig.presence().note(Pulse(
+            alias="Antigravity", at=now, status=snap_nosig.to_dict()))
+        ch_nosig._local_quarantine["codex"] = {"event": EVENT, "since": 1.0}
+        self.assertEqual(ch_nosig._elected_releaser(EVENT), "hermes")
