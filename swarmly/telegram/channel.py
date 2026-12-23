@@ -1176,6 +1176,8 @@ class AgentChannel:
         self._frozen = False
         self._freeze_ref: Optional[str] = None
         self._freeze_until: Optional[float] = None   # wall time a quota freeze lifts itself
+        self._paused_from_quota = False
+        self._paused_quota_until: Optional[float] = None
         self._quota_failures = 0  # #49: consecutive quota-signature adapter failures
         # Issue #32: the revision this process runs from, resolved once at start. /status and
         # every envelope carry this, not whatever the checkout says later: after an admin
@@ -4805,6 +4807,9 @@ class AgentChannel:
         self._frozen = frozen
         self._freeze_ref = ref if frozen else None
         self._freeze_until = until if frozen else None
+        if not frozen or ref != "pause":
+            self._paused_from_quota = False
+            self._paused_quota_until = None
         if frozen and not was:
             self._lease_yield_reason = ref or "freeze"
             self._spawn_freeze_yield()
@@ -4826,8 +4831,12 @@ class AgentChannel:
             return
         try:
             if frozen:
-                path.write_text(json.dumps({"frozen": True, "ref": ref, "at": self._wall(),
-                                            "until": until}))
+                payload: Dict[str, Any] = {"frozen": True, "ref": ref, "at": self._wall(),
+                                          "until": until}
+                if self._paused_from_quota:
+                    payload["paused_from_quota"] = True
+                    payload["paused_quota_until"] = self._paused_quota_until
+                path.write_text(json.dumps(payload))
             elif path.exists():
                 path.unlink()
         except OSError as exc:
@@ -4880,6 +4889,14 @@ class AgentChannel:
         self._frozen = True
         self._freeze_ref = ref
         self._freeze_until = until
+        if ref == "pause" and data.get("paused_from_quota"):
+            paused_until = data.get("paused_quota_until")
+            self._paused_from_quota = True
+            self._paused_quota_until = (float(paused_until)
+                                        if isinstance(paused_until, (int, float)) else None)
+        else:
+            self._paused_from_quota = False
+            self._paused_quota_until = None
         self._lease_yield_reason = ref or "freeze"
         logger.info("freeze state restored from %s (ref=%s)", path, ref)
         await self.send(self._frozen_notice(), allow_when_frozen=True, notice=True)
@@ -5387,6 +5404,8 @@ class AgentChannel:
                 # A newer pulse may correct a saved pause that hid a honeytoken stop, but a
                 # weaker ref never replaces a security one (and the same ref keeps its TTL).
                 if current_ref in SECURITY_FREEZE_REFS and ref not in SECURITY_FREEZE_REFS:
+                    return
+                if current_ref == "quota" and ref == "pause":
                     return
                 if known and current_ref == ref and current.get("ref_known") is not False:
                     return
@@ -15651,7 +15670,10 @@ class AgentChannel:
             return "already"
         if self._frozen or not self._turn_running():
             # Out of quota counts too: a quota freeze lifts itself when the quota resets, and
-            # the pause must outlast that.
+            # the pause must outlast that. Remember the quota freeze so bare /resume restores it.
+            if self._frozen and self._freeze_ref == "quota":
+                self._paused_from_quota = True
+                self._paused_quota_until = self._freeze_until
             self._set_frozen(True, "pause")
             return "paused"
         if not self._pause_pending:
@@ -16668,6 +16690,17 @@ class AgentChannel:
                         "/unquarantine@%s <code>", self.config.identity.alias,
                         self._freeze_ref, self.config.identity.name)
             return False
+        if not named and self._frozen and self._freeze_ref == "quota":
+            self._pause_pending = False
+            self._pause_quiet = False
+            return False
+        if not named and self._paused_from_quota:
+            self._pause_pending = False
+            self._pause_quiet = False
+            until = self._paused_quota_until
+            if until is None or until > self._wall():
+                self._set_frozen(True, "quota", until=until)
+                return False
         was = self._frozen or self._pause_pending
         self._pause_pending = False
         self._pause_quiet = False
@@ -16856,6 +16889,27 @@ class AgentChannel:
             named = bool(self._dropped_handles(text)) or self._direct_chat(event)
             if not named and self._mentions_other_peer(text):
                 return ""                      # /pause @Codex is for Codex
+            if not named and command == "resume":
+                args = command_args(text, keep_handles=True)
+                if args and (len(args) == 1 or (len(args) == 2 and args[1].lower() == "force")):
+                    who = args[0].lstrip("@").lower()
+                    my_names = {
+                        n.lstrip("@").lower()
+                        for n in (self.config.identity.name, self.config.identity.alias,
+                                  getattr(self.config.identity, "username", ""))
+                        if n
+                    }
+                    if who in my_names:
+                        named = True
+                    else:
+                        peer_names = {
+                            str(n).lstrip("@").lower()
+                            for alias, target_name in (self.config.peers or {}).items()
+                            for n in (alias, target_name)
+                            if n
+                        }
+                        if who in peer_names:
+                            return ""
         if not self._is_admin_event(event):
             return "⛔ only the admin can pause or resume the bots" \
                 if named and not event.author_is_bot else ""
@@ -16893,23 +16947,42 @@ class AgentChannel:
         each paused bot's next pulse (by then no bot hands out work anyway)."""
         if command == "resume":
             self._resume_self(named=False)
-            # A peer stopped on a honeytoken stays frozen through a bare /resume.
+            # Only a pause is lifted by a bare /resume; honeytoken stops and quota freezes stay.
             back = sorted(alias for alias, entry in self._peers_frozen.items()
-                          if (entry or {}).get("ref") != "honeytoken")
+                          if (entry or {}).get("ref") == "pause")
             if back:
                 for alias in back:
                     self._peers_frozen.pop(alias, None)
                 save_state(self._peers_frozen_path, self._peers_frozen, "peer freezes")
                 for alias in back:
                     self._peer_back(alias)
-            held = sorted(alias for alias, entry in self._peers_frozen.items()
-                          if (entry or {}).get("ref") == "honeytoken")
-            if self._frozen and self._freeze_ref == "honeytoken":
-                held = sorted(set(held) | {self.config.identity.alias})
-            if held:
-                text = ("▶ Every bot resumed except " + ", ".join(held) + ": stopped on a "
-                        "honeytoken, each needs its /unquarantine@<bot> <code> from its "
+            held_security = sorted(
+                alias for alias, entry in self._peers_frozen.items()
+                if (entry or {}).get("ref") in SECURITY_FREEZE_REFS)
+            if self._frozen and self._freeze_ref in SECURITY_FREEZE_REFS:
+                held_security = sorted(set(held_security) | {self.config.identity.alias})
+            held_quota: Dict[str, Optional[float]] = {
+                alias: entry.get("until")
+                for alias, entry in self.frozen_peers().items()
+                if (entry or {}).get("ref") == "quota"
+            }
+            if self._frozen and self._freeze_ref == "quota":
+                held_quota[self.config.identity.alias] = self._freeze_until
+            all_held = sorted(set(held_security) | set(held_quota))
+            if held_security and not held_quota:
+                text = ("▶ Every bot resumed except " + ", ".join(held_security) + ": stopped "
+                        "on a honeytoken, each needs its /unquarantine@<bot> <code> from its "
                         "release card.")
+            elif all_held:
+                details: List[str] = []
+                if held_security:
+                    details.append(
+                        ", ".join(held_security) + ": stopped on a honeytoken, each needs its "
+                        "/unquarantine@<bot> <code> from its release card.")
+                for alias in sorted(held_quota):
+                    end = describe_until(held_quota[alias])
+                    details.append(f"{alias} stays frozen: quota" + (f" {end}" if end else ""))
+                text = "▶ Every bot resumed except " + ", ".join(all_held) + ".\n" + "\n".join(details)
             else:
                 text = "▶ Every bot resumed."
         else:

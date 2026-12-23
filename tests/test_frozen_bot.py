@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from swarmly.telegram.quota import quota_resets_at, ttl_for
+from swarmly.telegram.quota import describe_until, quota_resets_at, ttl_for
 from tests.test_telegram_channel import ADMIN_ID, event, make_channel, make_config, run
 
 QUOTA_ERROR = "Quota exceeded for this model. Please retry in 2h."
@@ -298,3 +298,70 @@ class TestPauseReachesThePeers(unittest.TestCase):
         self.assertEqual(channel.frozen_peers()["Codex"]["ref"], "pause")
         pulse(False, 31)
         self.assertNotIn("Codex", channel.frozen_peers())
+
+
+class TestBareResumeKeepsQuotaFreeze(unittest.TestCase):
+    """#900: a bare /resume lifts only ref=pause; quota freezes survive it."""
+
+    def test_bare_resume_after_pause_keeps_quota_freeze_and_takes_no_turn(self):
+        channel = frozen_channel()
+        channel.is_coordinator = lambda **_: False
+        until = channel._freeze_until
+        admin_says(channel, "/pause", message_id=10)
+        self.assertTrue(channel._frozen)
+        self.assertEqual(channel._freeze_ref, "pause")
+        self.assertIsNone(channel._freeze_until)
+
+        admin_says(channel, "/resume", message_id=11)
+        self.assertTrue(channel._frozen)
+        self.assertEqual(channel._freeze_ref, "quota")
+        self.assertEqual(channel._freeze_until, until)
+
+        called = []
+        orig_respond = channel.adapter.respond
+
+        async def tracked_respond(msg):
+            called.append(msg)
+            return await orig_respond(msg)
+
+        channel.adapter.respond = tracked_respond
+        admin_says(channel, "@HermesBot take this", message_id=12)
+        self.assertEqual(called, [])
+
+    def test_bare_resume_keeps_quota_peers_and_reports_until_time(self):
+        channel = make_channel()
+        channel.is_coordinator = lambda **_: True
+        channel._wall = lambda: NOW
+        until = NOW + 7200
+        channel._peers_frozen["Codex"] = {"ref": "quota", "until": until}
+        channel._peers_frozen["Antigravity"] = {"ref": "pause", "until": None}
+        channel._test_sender.sent.clear()
+
+        admin_says(channel, "/resume", message_id=10)
+        self.assertNotIn("Antigravity", channel.frozen_peers())
+        self.assertIn("Codex", channel.frozen_peers())
+        self.assertEqual(channel.frozen_peers()["Codex"]["ref"], "quota")
+        self.assertIn("Codex", channel._frozen_peers_note())
+        reply = channel._test_sender.last
+        self.assertIn("Every bot resumed except Codex", reply)
+        self.assertIn(f"Codex stays frozen: quota {describe_until(until)}", reply)
+
+    def test_named_and_forced_resume_lift_quota_freeze(self):
+        for cmd in ("/resume@HermesBot", "/resume Hermes force", "/resume @HermesBot force"):
+            with self.subTest(cmd=cmd):
+                channel = frozen_channel()
+                channel._test_sender.sent.clear()
+                admin_says(channel, cmd, message_id=10)
+                self.assertFalse(channel._frozen)
+                self.assertIsNone(channel._freeze_ref)
+                self.assertIn("intent=RESUMED", channel._test_sender.last)
+
+    def test_forced_resume_for_peer_does_not_trigger_bare_resume(self):
+        channel = frozen_channel()
+        channel.is_coordinator = lambda **_: True
+        channel._peers_frozen["Antigravity"] = {"ref": "pause", "until": None}
+        channel._test_sender.sent.clear()
+        admin_says(channel, "/resume Codex force", message_id=10)
+        self.assertTrue(channel._frozen)
+        self.assertIn("Antigravity", channel.frozen_peers())
+        self.assertEqual(channel._test_sender.sent, [])
