@@ -3214,10 +3214,15 @@ class AgentChannel:
             # #438: the same filters the dashboard's Topics panel reads, so `/topics
             # stage=review` and the panel's own chips answer the same question.
             words = command_args(event.text or "")
-            return self.state_link.registry.describe(
+            desc = self.state_link.registry.describe(
                 self.state_link.store,
                 show_all=any(word.lower() == "all" for word in words),
                 filters=topic_filter.parse(words))
+            if (not words and event.thread_id is not None and not event.author_is_bot
+                    and self._is_admin_event(event)):
+                self._spawn_retire_task(self._maybe_offer_move_card(
+                    int(event.chat_id), int(event.thread_id), event.author_id))
+            return desc
         return self._command_reply(command, event)
 
     def max_parallel_turns(self) -> int:
@@ -11211,6 +11216,27 @@ class AgentChannel:
             store.save_all(closed)
         return [f"{row.debtor} owed {row.owes} ({row.closed_by})" for row in closed]
 
+    def owed_move_item(self, items: Iterable[str], source_thread_id: int,
+                       target_thread_id: int) -> int:
+        """Move open owed rows for *items* from *source_thread_id* to *target_thread_id* (#949)."""
+        from swarmly.telegram.owed import item_of
+        labels = {item_of(i) for i in items if item_of(i)}
+        if not labels:
+            return 0
+        store = self.owed_store()
+        if store is None:
+            return 0
+        src_topic = f"tg-{int(source_thread_id)}"
+        tgt_topic = f"tg-{int(target_thread_id)}"
+        changed = []
+        for row in store.load():
+            if row.state == "open" and row.topic == src_topic and item_of(row.item) in labels:
+                row.topic = tgt_topic
+                changed.append(row)
+        if changed:
+            store.save_all(changed)
+        return len(changed)
+
     def owed_settle_topics_done(self, *, now: Optional[float] = None) -> List[str]:
         """Close the hand-offs made in a topic whose work has all finished since (live, 27 Oct).
 
@@ -18560,6 +18586,10 @@ class AgentChannel:
         refs = issue_refs(" ".join(args))
         if event.thread_id is None or not refs \
                 or not self._work_topic((int(event.chat_id), int(event.thread_id))):
+            if (speaks and event.thread_id is not None and not refs and not args
+                    and self._work_topic((int(event.chat_id), int(event.thread_id)))):
+                self._spawn_retire_task(self._maybe_offer_move_card(
+                    int(event.chat_id), int(event.thread_id), event.author_id))
             return (f"📌 /topic works inside a work topic with the items that live there: "
                     f"/topic #164 #165; bind this topic with /topic link <project>; open a "
                     f"new one with {TOPIC_NEW_USAGE[7:]}") if speaks else ""
@@ -21804,6 +21834,15 @@ class AgentChannel:
                            if card.source_chat_id and card.source_thread_id is not None else "")
             base = cards_mod.render_choice(card, self.config.identity.alias)
             return f"{base}\nOrigin: {origin_link}" if origin_link else base
+        if card.kind == cards_mod.MOVE:
+            base = cards_mod.render_move(card)
+            if (self._admin_inbox_topic() and card.target_chat_id
+                    and card.target_thread_id is not None):
+                origin_link = topic_link(card.target_chat_id, card.target_thread_id)
+                return f"{base}\nOrigin: {origin_link}"
+            return base
+        if card.kind == cards_mod.MOVE_PICK:
+            return cards_mod.render_move_pick(card)
         return cards_mod.render_suggestion(card, self.config.identity.alias)
 
     async def _send_topic_card(self, card: cards_mod.Card, text: str) -> Optional[int]:
@@ -22077,8 +22116,17 @@ class AgentChannel:
                     return "This card has no dismiss button."
                 card.state = cards_mod.DISMISSED
                 self._save_topic_cards()
-                await self._edit_topic_card(
-                    card, self._topic_card_text(card) + "\n\n✖️ Dismissed by the admin.")
+                if self._is_admin_inbox(card.chat_id, card.thread_id):
+                    ptr_chat = (card.target_chat_id if card.kind == cards_mod.MOVE
+                                else card.source_chat_id)
+                    await self._retire_inbox_message(
+                        card.chat_id, card.message_id, "✖️ Dismissed by the admin.",
+                        pointer_chat_id=ptr_chat,
+                        pointer_message_id=card.pointer_message_id,
+                        pointer_text="✖️ Dismissed by the admin.")
+                else:
+                    await self._edit_topic_card(
+                        card, self._topic_card_text(card) + "\n\n✖️ Dismissed by the admin.")
                 logger.info("topic card %s dismissed by %s", card.id, user_id)
                 return "Dismissed."
             if card.kind == cards_mod.SUGGESTION:
@@ -22105,6 +22153,20 @@ class AgentChannel:
                     return await self._open_suggestion_card(card, user_id)
                 if action == "stay":
                     return await self._stay_choice_card(card, user_id)
+                return "That action is not for this card."
+            if card.kind == cards_mod.MOVE:
+                if action == "mv_go":
+                    return await self._execute_move_card(card, user_id)
+                if action == "mv_ref":
+                    return await self._link_ref_move_card(card, user_id)
+                return "That action is not for this card."
+            if card.kind == cards_mod.MOVE_PICK:
+                if action == "mv_item":
+                    return await self._pick_move_item(card, choice)
+                if action == "mv_tgt":
+                    return await self._pick_move_target(card, choice)
+                if action == "mv_go":
+                    return await self._execute_move_card(card, user_id)
                 return "That action is not for this card."
             if card.kind == cards_mod.GENERAL:
                 if action != "pick":
@@ -22242,6 +22304,229 @@ class AgentChannel:
             await self._edit_topic_card(
                 card, self._topic_card_text(card) + "\n\n↩️ Stayed in this topic.")
         return "Stayed in this topic."
+
+    # -- atomic item-move cards (#949) ----------------------------------------------------
+    def _has_active_turn(self, chat_id: Optional[int], thread_id: Optional[int]) -> bool:
+        """Whether a turn is currently running in *(chat_id, thread_id)*."""
+        if chat_id is None or thread_id is None:
+            return False
+        key = (int(chat_id), int(thread_id))
+        return any(not t.done() and self._turn_keys.get(t) == key for t in self._turns)
+
+    def _item_label(self, ref: str, title: str = "") -> str:
+        from swarmly.github.monitor_text import safe_title
+        from swarmly.telegram.owed import item_of
+        short = item_of(ref) or ref
+        clean_title = safe_title(title.strip()) if title.strip() else ""
+        if clean_title and short and short not in clean_title:
+            return f"{short} ({clean_title})"
+        return clean_title or short
+
+    async def _post_move_refusal_card(
+        self, chat_id: int, req_thread_id: int, owner_thread_id: int,
+        ref: str, title: str = "",
+    ) -> Optional[cards_mod.Card]:
+        """Post a #949 refusal move card (in Admin inbox if bound, else requesting topic)."""
+        for existing in self._topic_cards.values():
+            if (existing.kind == cards_mod.MOVE and existing.is_open
+                    and existing.source_thread_id == int(owner_thread_id)
+                    and existing.target_thread_id == int(req_thread_id)
+                    and existing.ref == str(ref)):
+                return existing
+        owner_title = (self.topics.name(chat_id, owner_thread_id) or "another topic").strip()
+        req_title = (self.topics.name(chat_id, req_thread_id) or "this topic").strip()
+        items = self.state_link.open_work_items(int(owner_thread_id))
+        matched = next((i for i in items if i["ref"] == ref), None)
+        item_label = self._item_label(ref, title or (matched["title"] if matched else ""))
+        inbox_tid = self._admin_inbox_topic()
+        dest_tid = int(inbox_tid) if inbox_tid else int(req_thread_id)
+        card = cards_mod.Card(
+            id=cards_mod.new_id(),
+            kind=cards_mod.MOVE,
+            chat_id=int(chat_id),
+            thread_id=dest_tid,
+            title=item_label,
+            source_chat_id=int(chat_id),
+            source_thread_id=int(owner_thread_id),
+            source_text=owner_title,
+            target_chat_id=int(chat_id),
+            target_thread_id=int(req_thread_id),
+            target_title=req_title,
+            ref=str(ref),
+            expected_phase=(matched["phase"] if matched else ""),
+            turn_running=self._has_active_turn(chat_id, owner_thread_id),
+            created_at=time.time(),
+        )
+        while card.id in self._topic_cards:
+            card.id = cards_mod.new_id()
+        self._topic_cards[card.id] = card
+        if inbox_tid and int(req_thread_id) != int(inbox_tid):
+            inbox_link = topic_link(chat_id, int(inbox_tid))
+            ptr = await self._post_inbox_pointer(
+                int(chat_id), int(req_thread_id),
+                f"🔀 Move card for {item_label} posted in Admin inbox ({inbox_link}).")
+            if ptr is not None:
+                card.pointer_message_id = int(ptr)
+        self._save_topic_cards()
+        await self._send_topic_card(card, self._topic_card_text(card))
+        self._save_topic_cards()
+        return card
+
+    async def _maybe_offer_move_card(
+        self, chat_id: int, thread_id: int, author_id: Optional[int] = None,
+    ) -> Optional[cards_mod.Card]:
+        """Post a #949 3-step move picker card if *thread_id* has open work items."""
+        if not self.state_link.store or not getattr(self.state_link.store, "holds_lease", lambda: False)():
+            return None
+        items = self.state_link.open_work_items(int(thread_id))
+        if not items:
+            return None
+        src_title = (self.topics.name(chat_id, thread_id) or "this topic").strip()
+        labels = [self._item_label(i["ref"], i["title"]) for i in items]
+        refs = [i["ref"] for i in items]
+        card = cards_mod.Card(
+            id=cards_mod.new_id(),
+            kind=cards_mod.MOVE_PICK,
+            chat_id=int(chat_id),
+            thread_id=int(thread_id),
+            source_chat_id=int(chat_id),
+            source_thread_id=int(thread_id),
+            source_text=src_title,
+            items=labels,
+            move_stage="pick_item",
+            move_choices=refs,
+            author_id=(int(author_id) if author_id is not None else None),
+            created_at=time.time(),
+        )
+        while card.id in self._topic_cards:
+            card.id = cards_mod.new_id()
+        self._topic_cards[card.id] = card
+        self._save_topic_cards()
+        await self._send_topic_card(card, self._topic_card_text(card))
+        self._save_topic_cards()
+        return card
+
+    async def _pick_move_item(self, card: cards_mod.Card, choice: str) -> str:
+        try:
+            idx = int(choice)
+        except (TypeError, ValueError):
+            return "Invalid item choice."
+        if idx < 0 or idx >= len(card.move_choices):
+            return "That item choice is no longer on the card."
+        ref = card.move_choices[idx]
+        src_tid = card.source_thread_id
+        if src_tid is None:
+            return "Source topic is missing."
+        items = self.state_link.open_work_items(int(src_tid))
+        matched = next((i for i in items if i["ref"] == ref), None)
+        if matched is None:
+            card.state = cards_mod.HANDLED
+            self._save_topic_cards()
+            await self._edit_topic_card(
+                card, "⚠️ Facts changed: that item is no longer open work here.")
+            return "Facts changed: item is no longer open work here."
+        targets = self.state_link.eligible_move_targets(int(src_tid))
+        if not targets:
+            return "No other open topics in this project to move to."
+        card.ref = ref
+        card.title = self._item_label(ref, matched["title"])
+        card.expected_phase = matched["phase"]
+        card.move_stage = "pick_target"
+        card.projects = [t[1] for t in targets]
+        card.move_choices = [str(t[0]) for t in targets]
+        self._save_topic_cards()
+        await self._edit_topic_card(card, self._topic_card_text(card))
+        return "Pick target topic."
+
+    async def _pick_move_target(self, card: cards_mod.Card, choice: str) -> str:
+        try:
+            idx = int(choice)
+        except (TypeError, ValueError):
+            return "Invalid target topic."
+        if idx < 0 or idx >= len(card.move_choices):
+            return "That target topic is no longer on the card."
+        try:
+            tgt_tid = int(card.move_choices[idx])
+        except (TypeError, ValueError):
+            return "Invalid target topic."
+        tgt_title = card.projects[idx] if idx < len(card.projects) else "target topic"
+        src_chat = int(card.source_chat_id or card.chat_id)
+        card.target_chat_id = src_chat
+        card.target_thread_id = tgt_tid
+        card.target_title = tgt_title
+        card.move_stage = "confirm"
+        card.turn_running = self._has_active_turn(src_chat, card.source_thread_id)
+        self._save_topic_cards()
+        await self._edit_topic_card(card, self._topic_card_text(card))
+        return "Confirm move."
+
+    async def _execute_move_card(self, card: cards_mod.Card, user_id: Any) -> str:
+        from swarmly.github.monitor_text import safe_title
+        if card.source_thread_id is None or card.target_thread_id is None or not card.ref:
+            return "Move details are incomplete."
+        by = f"admin:{user_id}" if user_id is not None else "admin"
+        ok, msg, info = await self.state_link.move_work_item(
+            int(card.source_thread_id), int(card.target_thread_id), card.ref,
+            by=by, expected_phase=card.expected_phase)
+        if not ok:
+            if "Facts changed" in msg:
+                card.state = cards_mod.HANDLED
+                self._save_topic_cards()
+                await self._edit_topic_card(card, f"⚠️ {msg}")
+            return msg
+        card.state = cards_mod.HANDLED
+        try:
+            card.opened_by = int(user_id)
+        except (TypeError, ValueError):
+            card.opened_by = None
+        self._save_topic_cards()
+        item_label = safe_title(card.title or card.ref)
+        src_title = safe_title(card.source_text or "the previous topic")
+        tgt_title = safe_title(card.target_title or "the target topic")
+        done_text = f"✅ Moved {item_label} from «{src_title}» to «{tgt_title}»."
+        if self._is_admin_inbox(card.chat_id, card.thread_id):
+            await self._retire_inbox_message(
+                card.chat_id, card.message_id, done_text,
+                pointer_chat_id=card.target_chat_id,
+                pointer_message_id=card.pointer_message_id,
+                pointer_text=done_text)
+        else:
+            await self._edit_topic_card(card, done_text)
+        src_chat = int(card.source_chat_id or card.chat_id)
+        tgt_chat = int(card.target_chat_id or card.chat_id)
+        await self.send(
+            f"↪ Moved {item_label} to «{tgt_title}» (left as reference here).",
+            chat_id=src_chat, thread_id=int(card.source_thread_id),
+            notice=True, address_peers=False)
+        await self.send(
+            f"📥 Moved {item_label} here from «{src_title}».",
+            chat_id=tgt_chat, thread_id=int(card.target_thread_id),
+            notice=True, address_peers=False)
+        return "Moved."
+
+    async def _link_ref_move_card(self, card: cards_mod.Card, user_id: Any) -> str:
+        from swarmly.github.monitor_text import safe_title
+        if card.target_thread_id is None or not card.ref:
+            return "Target topic is missing."
+        by = f"admin:{user_id}" if user_id is not None else "admin"
+        ok, msg = await self.state_link.link_as_reference(
+            int(card.target_thread_id), card.ref, title=card.title, by=by)
+        if not ok:
+            return msg
+        card.state = cards_mod.HANDLED
+        self._save_topic_cards()
+        item_label = safe_title(card.title or card.ref)
+        tgt_title = safe_title(card.target_title or "this topic")
+        done_text = f"🔗 Linked {item_label} as reference in «{tgt_title}»."
+        if self._is_admin_inbox(card.chat_id, card.thread_id):
+            await self._retire_inbox_message(
+                card.chat_id, card.message_id, done_text,
+                pointer_chat_id=card.target_chat_id,
+                pointer_message_id=card.pointer_message_id,
+                pointer_text=done_text)
+        else:
+            await self._edit_topic_card(card, done_text)
+        return "Linked as reference."
 
     async def _open_general_card(self, card: cards_mod.Card, choice: str,
                                  user_id: Any) -> str:
