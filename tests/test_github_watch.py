@@ -1881,7 +1881,9 @@ class TestEventRoutingAndComments(unittest.IsolatedAsyncioTestCase):
             state = NotificationState.load(Path(tmp) / "s.json")
             self.assertFalse(state.comment_processed("c2"))
             self.assertFalse(state.comment_processed("c3"))
-            # Pending survives a restart and still waits inside the window.
+            # Pending survives a restart and still waits inside the window; the source may
+            # go quiet, because the persisted batch alone owns the deferred comments.
+            client.issue_comments.return_value = []
             w2 = self.watcher(tmp, client, ch)
             w2._clock = lambda: clock[0]
             fourth = await w2.poll_once()
@@ -1992,14 +1994,17 @@ class TestEventRoutingAndComments(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(client.mark_notification_read.called)
             state = NotificationState.load(Path(tmp) / "s.json")
             self.assertFalse(state.is_processed("n35"))
-            # A restart inside the hour keeps it pending, once; the source may go quiet.
+            # A restart inside the hour keeps it pending, once, while the source remains.
             w2 = self.watcher(tmp, client, ch)
             w2._clock = lambda: clock[0]
             third = await w2.poll_once()
             self.assertEqual(third.turns_queued, 0)
+            # After a further restart with the source gone, the persisted batch alone drains.
             client.notifications.return_value = []
+            w3 = self.watcher(tmp, client, ch)
+            w3._clock = lambda: clock[0]
             clock[0] += 3601.0
-            fourth = await w2.poll_once()
+            fourth = await w3.poll_once()
             self.assertEqual(fourth.turns_queued, 1)
             received = ch._adapter_for.return_value.received
             self.assertEqual(len(received), 2)
@@ -2011,6 +2016,43 @@ class TestEventRoutingAndComments(unittest.IsolatedAsyncioTestCase):
             client.mark_notification_read.assert_called_once_with("n35")
             state = NotificationState.load(Path(tmp) / "s.json")
             self.assertTrue(state.is_processed("n35"))
+
+    async def test_a_failed_comment_digest_keeps_the_batch_and_retries(self):
+        with TemporaryDirectory() as tmp:
+            clock = [1000.0]
+            ch = self.channel()
+            ch.monitor_turns_per_hour.return_value = 1
+            ch.state_link = self.state_link({})
+            c1 = self.comment(cid="c1", body="first comment")
+            c2 = self.comment(cid="c2", body="second comment", ago=20)
+            client = self.client([c1])
+            w = self.watcher(tmp, client, ch)
+            w._clock = lambda: clock[0]
+            await w.poll_once()
+            client.issue_comments.return_value = [c1, c2]
+            await w.poll_once()
+            # Window passes, but the digest turn fails: not acknowledged, retried next poll.
+            adapter = ch._adapter_for.return_value
+            original = adapter.respond
+            async def failing(message):
+                return AdapterReply(text="", ok=False, error="boom")
+            adapter.respond = failing
+            clock[0] += 3601.0
+            failed = await w.poll_once()
+            self.assertEqual(failed.turns_queued, 0)
+            self.assertEqual(len(failed.errors), 1, failed.errors)
+            self.assertIn("comment digest", failed.errors[0])
+            self.assertIn("boom", failed.errors[0])
+            self.assertFalse(w.state.comment_processed("c2"))
+            # Next poll retries the digest (one turn, still fenced) and acks it.
+            adapter.respond = original
+            client.issue_comments.return_value = []
+            retried = await w.poll_once()
+            self.assertEqual(retried.turns_queued, 1)
+            digest = ch._adapter_for.return_value.received[-1].text
+            self.assertIn("digest", digest.lower())
+            self.assertIn("second comment", digest)
+            self.assertTrue(w.state.comment_processed("c2"))
 
     async def test_a_deferred_comment_is_not_acknowledged_when_state_cannot_save(self):
         clock = [1000.0]
