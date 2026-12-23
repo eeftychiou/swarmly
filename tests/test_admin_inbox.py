@@ -96,12 +96,42 @@ class AdminInboxTests(unittest.TestCase):
         )
         self.assertEqual(ch._admin_inbox_topic(), 50)
 
-        # I1: admin-authored CONTROL op updates unbound peer
+        # I1: peer-bot CONTROL op with bot's own author_id updates unbound peer
         ch_peer = self._channel()
         res = ch_peer.apply_control_note(
-            f"CONTROL admin.inbox_bind target=55 by={ADMIN_ID} at=2026-12-23T23:00:00Z",
-            sender="Claudebot", author_id=ADMIN_ID)
+            f"CONTROL admin.inbox_bind target=* value=55 by={ADMIN_ID} at=2026-12-23T23:00:00Z",
+            sender="Claudebot", author_id=777700)
         self.assertEqual(ch_peer._admin_inbox_topic(), 55, res)
+
+        # I1: offline/restarted bot converges via state_link.sync_admin_inbox
+        ch_off = self._channel()
+        fake_store = types.SimpleNamespace(
+            ready=True,
+            read=lambda k: {"thread_id": 58, "bound_by": ADMIN_ID, "via": "control"}
+            if k == K.ADMIN_INBOX else None,
+        )
+        self.assertTrue(ch_off.state_link.sync_admin_inbox(fake_store))
+        self.assertEqual(ch_off._admin_inbox_topic(), 58)
+
+        # Blocker 3: /inbox bind overrides limits.admin_inbox_topic_id (AGENTS §6)
+        ch_over = self._channel(limits={"admin_inbox_topic_id": 50})
+        ch_over.current_coordinator = lambda *a, **kw: "Hermes"
+        r_over = run(ch_over.handle_event(event(
+            "/inbox bind", author_id=ADMIN_ID, is_bot=False, thread_id=60)))
+        self.assertIn("60", r_over or "")
+        self.assertEqual(ch_over._admin_inbox_topic(), 60)
+        self.assertTrue(ch_over._is_admin_inbox(GROUP, 60))
+        self.assertFalse(ch_over._is_admin_inbox(GROUP, 50))
+
+        # Only speaking bot posts CONTROL admin.inbox_bind (silent peer posts 0 notes)
+        ch_silent = self._channel()
+        ch_silent.current_coordinator = lambda *a, **kw: "Claudebot"
+        ch_silent._test_sender.sent.clear()
+        run(ch_silent.handle_event(event(
+            "/inbox bind", author_id=ADMIN_ID, is_bot=False, thread_id=61)))
+        self.assertEqual(ch_silent._admin_inbox_topic(), 61)
+        self.assertEqual([m for m in ch_silent._test_sender.sent
+                          if "admin.inbox_bind" in m.get("text", "")], [])
 
         # I3: @mention in Admin inbox starts no model turn and enters no memory
         seen = []
@@ -181,6 +211,95 @@ class AdminInboxTests(unittest.TestCase):
         ch.current_coordinator = lambda: "Claudebot"
         run(ch._sync_admin_owed_card(now=1010.0))
         self.assertIsNone(ch._admin_owed_card_id)
+
+    def test_admin_owed_card_renders_real_owed_row_and_resolves_topic(self):
+        from swarmly.telegram import owed as owed_mod
+        ch = self._channel(limits={"admin_inbox_topic_id": 50})
+        ch.current_coordinator = lambda *a, **kw: "Hermes"
+        ch.topics.remember(GROUP, 307, "Swarmly Theme 4")
+        row = owed_mod.Row(kind="admin", item="#946", debtor="admin",
+                           owes="sign-off on #946", topic="tg-307")
+        ch.owed_store = lambda: type("FakeOwed", (), {
+            "open_rows": staticmethod(lambda now: [row])
+        })()
+        run(ch._sync_admin_owed_card(now=1000.0))
+        inbox_msgs = [m for m in ch.bot.sent if m.get("message_thread_id") == 50]
+        text = inbox_msgs[-1]["text"]
+        self.assertIn("sign-off on #946", text)
+        self.assertIn("#946", text)
+        self.assertIn("Swarmly Theme 4", text)
+        self.assertNotIn("tg-307", text)
+
+        # Rebinding to a new inbox topic retires the old owed card
+        ch._admin_inbox_thread_id = 60
+        run(ch._sync_admin_owed_card(now=1005.0))
+        self.assertTrue(any(m.get("message_thread_id") == 60 for m in ch.bot.sent))
+
+    def test_retire_inbox_message_strips_buttons_deletes_or_collapses_and_retires_pointer(self):
+        calls = []
+
+        class FullBot(FakeBot):
+            async def edit_message_reply_markup(self, **kw):
+                calls.append(("strip", kw))
+
+            async def delete_message(self, **kw):
+                calls.append(("delete", kw))
+                if kw.get("message_id") == 999:
+                    raise RuntimeError("too old")
+
+            async def edit_message_text(self, **kw):
+                calls.append(("edit", kw))
+                await super().edit_message_text(**kw)
+
+        ch = self._channel(limits={"admin_inbox_topic_id": 50})
+        ch.bot = FullBot(shared_pin=True)
+        run(ch._retire_inbox_message(
+            GROUP, 100, "✅ Done",
+            pointer_chat_id=GROUP, pointer_message_id=101, pointer_text="✅ Resolved"))
+        self.assertEqual([c[0] for c in calls], ["strip", "delete", "edit"])
+        self.assertEqual(calls[2][1]["message_id"], 101)
+        self.assertEqual(calls[2][1]["text"], "✅ Resolved")
+
+        # Delete failure falls back to edit-collapse
+        calls.clear()
+        run(ch._retire_inbox_message(GROUP, 999, "✅ Collapsed"))
+        self.assertEqual([c[0] for c in calls], ["strip", "delete", "edit"])
+        self.assertEqual(calls[2][1]["text"], "✅ Collapsed")
+
+    def test_release_card_origin_pointer_and_returning_poster_adopts_replacement(self):
+        from swarmly.telegram import admin_release
+        from swarmly.telegram.presence import Pulse
+        private, public = admin_release.generate_keypair()
+        with mock.patch.dict(os.environ, {"TEST_ADMIN_RELEASE_KEY": private}):
+            ch = self._channel(limits={"admin_inbox_topic_id": 50})
+            ch.config.identity.alias = "Hermes"
+            ch.config.peers = {"Antigravity": "AntigravityBot", "Codex": "CodexBot"}
+            ch.config.security.admin_public_key = public
+            ch.config.security.admin_signing_key_env = "TEST_ADMIN_RELEASE_KEY"
+            ch.state_link = types.SimpleNamespace(
+                write_quarantine_release=mock.AsyncMock(return_value=True),
+                quarantine={}, quarantine_releases={},
+            )
+            now = time.time()
+            ch._local_quarantine["codex"] = {
+                "event": "g:1", "since": now - 60.0, "chat_id": GROUP, "thread_id": 42}
+            run(ch._maybe_post_release_card(now=now))
+            self.assertTrue(any(m.get("message_thread_id") == 42 for m in ch.bot.sent))
+            self.assertTrue(any(m.get("message_thread_id") == 50 for m in ch.bot.sent))
+
+            # Returning poster (after restart): Antigravity (online, clean) posts a newer replacement card
+            ch._quarantine_cards["g:1"]["at"] = now - 30.0
+            ch._started_wall_at = now - 1.0
+            old_msg_id = ch._quarantine_cards["g:1"]["message_id"]
+            ev_new = event(
+                "RELEASE event=g:1 code=654321 released=codex reason=honeytoken at=now",
+                author_id=99, is_bot=True, message_id=(old_msg_id or 1) + 50)
+            ch._record_release_card(ev_new, "antigravity")
+            self.assertEqual(ch._quarantine_cards["g:1"]["alias"], "antigravity")
+            self.assertEqual(
+                ch._quarantine_cards["g:1"]["code_hash"], ch._code_hash("654321"))
+            req = ac.release_request("g:1", ["codex"])
+            self.assertTrue(ch._approval_cards[req.key].stale)
 
     def test_d3_dead_poster_replaced_immediately_without_waiting_600s(self):
         from swarmly.telegram import admin_release
