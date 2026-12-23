@@ -21368,6 +21368,8 @@ class AgentChannel:
             return cards_mod.render_monitor(card)
         if card.kind == cards_mod.BACKLOG:
             return cards_mod.render_backlog(card)
+        if card.kind == cards_mod.CHOICE:
+            return cards_mod.render_choice(card, self.config.identity.alias)
         return cards_mod.render_suggestion(card, self.config.identity.alias)
 
     async def _send_topic_card(self, card: cards_mod.Card, text: str) -> Optional[int]:
@@ -21415,35 +21417,76 @@ class AgentChannel:
             logger.warning("topic cards: could not edit card %d", card.message_id,
                            exc_info=True)
 
+    def _topic_title(self, chat_id: int, thread_id: int) -> str:
+        """Human-readable topic title for cards and notices (#948)."""
+        name = self.topics.name(chat_id, thread_id)
+        if name:
+            return str(name)
+        store = getattr(self.state_link, "store", None)
+        if store is not None and callable(getattr(store, "read", None)):
+            from swarmly.state import keys as K
+            row = store.read(K.topic(int(thread_id)))
+            if isinstance(row, dict) and str(row.get("title") or "").strip():
+                return str(row["title"]).strip()
+        return f"topic {thread_id}"
+
+    def _topic_is_closed_or_gone(self, chat_id: Optional[int],
+                                  thread_id: Optional[int]) -> bool:
+        """Whether a target topic is already known closed or deleted (#948)."""
+        if chat_id is None or thread_id is None:
+            return True
+        key = (int(chat_id), int(thread_id))
+        if key in self._dead_topics or key in self._gone_topics:
+            return True
+        tid = int(thread_id)
+        if (tid in getattr(self.state_link, "_gone", ())
+                or tid in getattr(self.state_link, "_closed", ())):
+            return True
+        store = getattr(self.state_link, "store", None)
+        if store is not None and callable(getattr(store, "read", None)):
+            from swarmly.state import keys as K
+            row = store.read(K.topic(tid))
+            if isinstance(row, dict) and row.get("status") == "closed":
+                return True
+        return False
+
     async def _suggest_topic(self, event: ChannelEvent, title: str, brief: str) -> Any:
-        """NEW_TOPIC: post a suggestion card; only the admin's Open tap opens the topic."""
-        about = f"{title}\n{brief}"
-        known = self._topic_for_brief(about)
-        if known is not None and known not in self._dead_topics:
-            sent = await self._continue_in_topic(event, brief, known)
-            if known not in self._dead_topics:
-                return sent
-            logger.info("topic %s is gone; posting a suggestion card for the work", known[1])
+        """NEW_TOPIC: post a suggestion or topic-choice card; nothing posts or opens until tap."""
+        # #948: only the title's item counts as a match (not items merely mentioned in brief),
+        # and a match posts a 3-button choice card rather than auto-continuing without a tap.
+        known = self._topic_for_brief(title)
+        here = (int(event.chat_id), event.thread_id)
+        known_elsewhere = (
+            known is not None
+            and known != here
+            and not self._topic_is_closed_or_gone(known[0], known[1])
+        )
         source_project = (self.router.project_for(event.chat_id, event.thread_id)
                           if event.thread_id is not None else None)
         target_project = self._new_topic_project(event, title, brief, source_project)
         card = cards_mod.Card(
-            id=cards_mod.new_id(), kind=cards_mod.SUGGESTION,
+            id=cards_mod.new_id(),
+            kind=(cards_mod.CHOICE if known_elsewhere else cards_mod.SUGGESTION),
             chat_id=int(event.chat_id), thread_id=event.thread_id,
             title=title, brief=brief, project=_project_key(target_project) or "",
             source_chat_id=int(event.chat_id), source_thread_id=event.thread_id,
             source_message_id=event.message_id, source_text=event.text or "",
             author_id=event.author_id, author_username=event.author_username or "",
             author_is_bot=bool(event.author_is_bot), created_at=self._clock(),
+            target_chat_id=(int(known[0]) if known_elsewhere else None),
+            target_thread_id=(int(known[1]) if known_elsewhere else None),
+            target_title=(self._topic_title(known[0], known[1]) if known_elsewhere else ""),
         )
         while card.id in self._topic_cards:
             card.id = cards_mod.new_id()
         self._topic_cards[card.id] = card
-        sent = await self._send_topic_card(
-            card, cards_mod.render_suggestion(card, self.config.identity.alias))
+        text = (cards_mod.render_choice(card, self.config.identity.alias)
+                if known_elsewhere else
+                cards_mod.render_suggestion(card, self.config.identity.alias))
+        sent = await self._send_topic_card(card, text)
         self._save_topic_cards()
-        logger.info("topic card %s suggests %r (project %r)", card.id, title,
-                    card.project or "none")
+        logger.info("topic card %s (%s) suggests %r (project %r)",
+                    card.id, card.kind, title, card.project or "none")
         return sent
 
     def _is_status_turn(self, event: ChannelEvent) -> bool:
@@ -21581,6 +21624,14 @@ class AgentChannel:
                 if action != "open":
                     return "That action is not for this card."
                 return await self._open_suggestion_card(card, user_id)
+            if card.kind == cards_mod.CHOICE:
+                if action == "continue":
+                    return await self._continue_choice_card(card, user_id)
+                if action == "open":
+                    return await self._open_suggestion_card(card, user_id)
+                if action == "stay":
+                    return await self._stay_choice_card(card, user_id)
+                return "That action is not for this card."
             if card.kind == cards_mod.GENERAL:
                 if action != "pick":
                     return "Pick a project or an orphan topic on the card."
@@ -21641,6 +21692,58 @@ class AgentChannel:
         if refusal:
             return refusal
         return await self._card_open(card, project, user_id)
+
+    async def _continue_choice_card(self, card: cards_mod.Card, user_id: Any) -> str:
+        """Continue a #948 choice card in the already-linked topic, checking it is still open."""
+        if self._topic_is_closed_or_gone(card.target_chat_id, card.target_thread_id):
+            card.target_thread_id = None
+            self._save_topic_cards()
+            await self._edit_topic_card(
+                card, self._topic_card_text(card)
+                + "\n\n⚠️ Target topic is closed or deleted; choose Open new topic or Stay here.")
+            return "That target topic is closed or deleted; tap Open new topic or Stay here."
+        target = (int(card.target_chat_id), int(card.target_thread_id))
+        await self._continue_in_topic(self._card_event(card), card.brief, target)
+        if target in self._dead_topics:
+            card.target_thread_id = None
+            self._save_topic_cards()
+            await self._edit_topic_card(
+                card, self._topic_card_text(card)
+                + "\n\n⚠️ Target topic is closed or deleted; choose Open new topic or Stay here.")
+            return "That target topic is closed or deleted; tap Open new topic or Stay here."
+        card.state = cards_mod.HANDLED
+        card.opened_thread_id = target[1]
+        card.opened_name = card.target_title
+        try:
+            card.opened_by = int(user_id)
+        except (TypeError, ValueError):
+            card.opened_by = None
+        self._save_topic_cards()
+        link = topic_link(target[0], target[1])
+        await self._edit_topic_card(
+            card, self._topic_card_text(card) + f"\n\n↪ Continued in {link}")
+        return f"Continued in «{card.target_title or target[1]}»."
+
+    async def _stay_choice_card(self, card: cards_mod.Card, user_id: Any) -> str:
+        """Keep a #948 choice card's brief in the source topic."""
+        chat_id, thread_id = int(card.chat_id), card.thread_id
+        await self.send(card.brief, chat_id=chat_id, thread_id=thread_id, token=True)
+        self._log_topic(chat_id, thread_id, self.config.identity.alias, card.brief,
+                        self.last_first_message_id)
+        self._mirror_handoffs(card.brief, chat_id, thread_id, self.last_first_message_id,
+                              asker=self._asker(self._card_event(card)))
+        if not hands_over(card.brief, self._peer_handle()):
+            self._run_own_task(f"{SELF_TASK_NOTE}\n\n{card.brief}", chat_id, thread_id,
+                               self.topics.name(chat_id, thread_id))
+        card.state = cards_mod.HANDLED
+        try:
+            card.opened_by = int(user_id)
+        except (TypeError, ValueError):
+            card.opened_by = None
+        self._save_topic_cards()
+        await self._edit_topic_card(
+            card, self._topic_card_text(card) + "\n\n↩️ Stayed in this topic.")
+        return "Stayed in this topic."
 
     async def _open_general_card(self, card: cards_mod.Card, choice: str,
                                  user_id: Any) -> str:
