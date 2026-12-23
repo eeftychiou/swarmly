@@ -27,6 +27,8 @@ MONITOR = "monitor"
 BACKLOG = "backlog"
 #: #948: a NEW_TOPIC whose title names an item already linked in another topic.
 CHOICE = "choice"
+#: #950: the coordinator's Admin owed summary card in Admin inbox.
+OWED = "owed"
 
 #: Card states.
 OPEN = "open"
@@ -42,6 +44,7 @@ OPEN_NEW_TOPIC_LABEL = "Open new topic"
 STAY_HERE_LABEL = "Stay here"
 TRIAGE_LABEL = "Triage backlog"
 IGNORE_LABEL = "Ignore"
+REFRESH_LABEL = "🔄 Refresh"
 #: The button label for a project choice on a General card.
 PICK_LABEL = "project"
 #: The pick value that names an orphan topic (no project).
@@ -92,6 +95,8 @@ class Card:
     target_chat_id: Optional[int] = None
     target_thread_id: Optional[int] = None
     target_title: str = ""
+    #: #950: origin-topic pointer message id when the card was routed to Admin inbox.
+    pointer_message_id: Optional[int] = None
 
     @property
     def is_open(self) -> bool:
@@ -116,7 +121,7 @@ def parse_callback(data: str) -> Optional[Tuple[str, str, str]]:
     if not text.startswith(PREFIX):
         return None
     parts = text[len(PREFIX):].split(":")
-    if len(parts) == 2 and parts[0] in ("open", "dismiss", "continue", "stay") and parts[1]:
+    if len(parts) == 2 and parts[0] in ("open", "dismiss", "continue", "stay", "refresh") and parts[1]:
         return parts[0], parts[1], ""
     if len(parts) == 3 and parts[0] == "pick" and parts[1] and parts[2]:
         return parts[0], parts[1], parts[2]
@@ -210,6 +215,8 @@ def keyboard(card: Card) -> List[List[Dict[str, Any]]]:
             {"text": OPEN_TOPIC_LABEL, "callback_data": callback_data("open", card.id)},
             {"text": DISMISS_LABEL, "callback_data": callback_data("dismiss", card.id)},
         ]]
+    if card.kind == OWED:
+        return [[{"text": REFRESH_LABEL, "callback_data": callback_data("refresh", card.id)}]]
     if card.kind == CHOICE:
         rows: List[List[Dict[str, Any]]] = []
         if card.target_thread_id is not None:
@@ -248,6 +255,7 @@ def card_to_dict(card: Card) -> Dict[str, Any]:
         "target_chat_id": card.target_chat_id,
         "target_thread_id": card.target_thread_id,
         "target_title": card.target_title,
+        "pointer_message_id": card.pointer_message_id,
     }
 
 
@@ -257,7 +265,7 @@ def card_from_dict(row: Any) -> Optional[Card]:
     try:
         card_id = str(row.get("id") or "").strip()
         kind = str(row.get("kind") or "").strip()
-        if not card_id or kind not in (SUGGESTION, GENERAL, MONITOR, BACKLOG, CHOICE):
+        if not card_id or kind not in (SUGGESTION, GENERAL, MONITOR, BACKLOG, CHOICE, OWED):
             return None
         chat_id = int(row.get("chat_id") or 0)
         if not chat_id:
@@ -299,6 +307,8 @@ def card_from_dict(row: Any) -> Optional[Card]:
             target_thread_id=(int(row["target_thread_id"])
                               if row.get("target_thread_id") is not None else None),
             target_title=str(row.get("target_title") or ""),
+            pointer_message_id=(int(row["pointer_message_id"])
+                                if row.get("pointer_message_id") is not None else None),
         )
     except (TypeError, ValueError):
         return None

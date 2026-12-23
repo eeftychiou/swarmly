@@ -153,6 +153,7 @@ project with no eligible member is auto-paused. `/project order` sets that order
 ## Merge gate, review verdicts and approvals
 - Keywords: merge gate, merge, verdict, review, qa, security, approve, protected paths, approval
 - Commands: `/approve`, `/approve owner/repo#N <head-sha>`, `/approve list`, `/approve revoke owner/repo#N`
+- Admin inbox: `/inbox`, `/inbox bind` (bind an unbound topic as the Admin inbox; approval, release, and topic-choice cards route there with an origin pointer, and the coordinator keeps an Admin owed card with Refresh)
 Bots share one GitHub account, so formal GitHub reviews are unavailable; formal gates are
 signed PR comments naming the real head. A reviewer posts `Verdict: merge` or
 `Verdict: fix-first`; QA posts `QA: pass` or `QA: fail` (on its own line at the head);

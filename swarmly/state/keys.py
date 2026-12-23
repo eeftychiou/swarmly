@@ -31,6 +31,7 @@ from typing import Optional, Tuple
 LEASE = "lease"
 OWED = "owed"
 GOVERNANCE_APPROVALS = "governance/approvals"
+ADMIN_INBOX = "admin_inbox"
 
 _TOPIC = re.compile(r"^topic/(-?\d+)$")
 _TOPIC_AGENT = re.compile(r"^topic/(-?\d+)/agent/([A-Za-z0-9_.-]+)$")
@@ -140,7 +141,7 @@ def project_of(key: str) -> Optional[str]:
 
 def owner(key: str) -> str:
     """``HOLDER``, ``ANYONE`` or the (lower-case) alias that alone may write ``key``."""
-    if key in (LEASE, GOVERNANCE_APPROVALS) or _PROJECT.match(key) \
+    if key in (LEASE, GOVERNANCE_APPROVALS, ADMIN_INBOX) or _PROJECT.match(key) \
             or _ACCOUNT.match(key) or _PRICE.match(key) \
             or _LEASE_KEY.match(key) or _QUARANTINE.match(key) \
             or _QUARANTINE_RELEASE.match(key):

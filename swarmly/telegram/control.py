@@ -409,6 +409,8 @@ MENU_COVERAGE: Tuple[Coverage, ...] = (
     Coverage("account", why=(
         "billing accounts and plan fees are edited from chat in slice 6.4; their controls "
         "reach the page with the Turns & costs panel in Phase 7 (#545).")),
+    Coverage("inbox", why=(
+        "/inbox bind acts on the Telegram topic it is typed in (#950).")),
 )
 
 _COVERAGE: Dict[str, Coverage] = {row.command: row for row in MENU_COVERAGE}
