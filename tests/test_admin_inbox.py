@@ -209,6 +209,31 @@ class AdminInboxTests(unittest.TestCase):
             self.assertEqual(ch._quarantine_cards["g:1"]["alias"], "hermes")
             self.assertTrue(any(m.get("message_thread_id") == 50 for m in ch.bot.sent))
 
+    def test_record_release_card_rejects_unelected_replacement_when_poster_dead(self):
+        from swarmly.telegram.presence import Pulse
+        ch = self._channel(limits={"admin_inbox_topic_id": 50})
+        ch.config.identity.alias = "Codex"
+        ch.config.peers = {"Antigravity": "AntigravityBot", "Hermes": "HermesBot",
+                           "DeepSeek": "DeepSeekBot"}
+        now = time.time()
+        ch._local_quarantine["codex"] = {"event": "g:1", "since": now - 60.0}
+        ch._quarantine_cards["g:1"] = {
+            "code_hash": ch._code_hash("111111"), "alias": "antigravity",
+            "at": now - 10.0, "message_id": 100,
+        }
+        ch.presence().note(Pulse(alias="Antigravity", at=now - 1000.0))
+        ch._bot_online = lambda a: str(a).lower() in ("hermes", "deepseek")
+        # DeepSeek sorts before Hermes, so DeepSeek is elected (not Hermes)
+        ch._elected_releaser = lambda ev, v=None: "deepseek"
+        ev_bad = event("RELEASE event=g:1 code=222222 released=codex reason=honeytoken at=now",
+                       author_id=99, is_bot=True, message_id=200)
+        ch._record_release_card(ev_bad, "hermes")
+        self.assertEqual(ch._quarantine_cards["g:1"]["alias"], "antigravity")
+        ev_ok = event("RELEASE event=g:1 code=333333 released=codex reason=honeytoken at=now",
+                      author_id=98, is_bot=True, message_id=201)
+        ch._record_release_card(ev_ok, "deepseek")
+        self.assertEqual(ch._quarantine_cards["g:1"]["alias"], "deepseek")
+
 
 if __name__ == "__main__":
     unittest.main()

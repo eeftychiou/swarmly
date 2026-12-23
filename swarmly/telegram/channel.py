@@ -9946,6 +9946,10 @@ class AgentChannel:
                 await self._maybe_post_release_card()
             except Exception:                              # noqa: BLE001 - a tick must never die silently
                 logger.exception("quarantine release check failed")
+            try:
+                await self._sync_admin_owed_card()
+            except Exception:                              # noqa: BLE001 - a tick must never die silently
+                logger.exception("admin owed card sync failed")
 
     # -- durable-plane fallback --------------------------------------------------------
     def _gitbus_root(self) -> Path:
@@ -16487,8 +16491,9 @@ class AgentChannel:
             if existing.get("used"):
                 return True             # released; a later card cannot re-open it
             if age <= self.RELEASE_CODE_TTL:
-                if self._release_poster_dead(existing.get("alias"), self._quarantine_view()):
-                    earlier = True
+                view_now = self._quarantine_view()
+                if self._release_poster_dead(existing.get("alias"), view_now):
+                    earlier = (sender == self._elected_releaser(event_id, view_now))
                 else:
                     earlier = self._earlier_card(event, event_id, existing)
                 if not earlier:
