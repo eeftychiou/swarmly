@@ -863,3 +863,111 @@ class TestProjectCwdFromAdapterCwd(unittest.TestCase):
             self.assertEqual(checkout_repo(str(home)), "owner/name")
             self.assertEqual(checkout_repo(str(Path(tmp) / "missing")), "")
         self.assertEqual(project_cwd_for(make_config(), "x", "o/x"), "")
+
+
+class TestProjectFolderWithoutUrl(unittest.TestCase):
+    """#937: a project created without a GitHub URL still gets its folder before a turn."""
+
+    def _channel(self, root: Path, *, max_parallel_turns: int = 1):
+        group = FakeGroup(StoreClock(NOW))
+        ch = _make_store_channel(
+            tmp_dir=root,
+            alias="Hermes",
+            bot_name="HermesBot",
+            role="coordinator",
+            group=group,
+            extra={
+                "adapter": {"type": "echo", "cwd": str(root)},
+                "limits": {"max_parallel_turns": max_parallel_turns,
+                           "min_seconds_between_messages": 0,
+                           "min_seconds_between_agent_turns": 0,
+                           "selftest_seconds": 0},
+            },
+            fake_add_clone=False,
+        )
+        ch.bot = None
+        ch.is_coordinator = lambda **_: True
+        ch.project_auto_pause_reason = lambda key, **_kw: ""
+        return ch
+
+    def test_no_url_project_creates_folder_before_turn_for_single_and_parallel(self):
+        for parallel in (1, 2):
+            with self.subTest(max_parallel_turns=parallel):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp).resolve()
+                    # Even if adapter.cwd is inside a git repo, no worktree is made from it.
+                    (root / ".git").mkdir()
+                    channel = self._channel(root, max_parallel_turns=parallel)
+
+                    async def go():
+                        await channel.state_link.store.start()
+                        await channel.handle_event(event(
+                            "/project new ace", author_id=ADMIN_ID, username="alice",
+                            is_bot=False, message_id=1))
+                        await channel.handle_event(event(
+                            "/project assign ace Hermes coordinator", author_id=ADMIN_ID,
+                            username="alice", is_bot=False, message_id=2))
+                        await channel.handle_event(event(
+                            "/project bind ace", author_id=ADMIN_ID, username="alice",
+                            is_bot=False, thread_id=555, message_id=3))
+
+                        target = root / "ace"
+                        # Note: /project new may create the folder or not; either way /where
+                        # must not create it if missing, and a turn must have it present.
+                        if target.exists():
+                            target.rmdir()
+                        await channel.handle_event(event(
+                            "/where@HermesBot", author_id=ADMIN_ID, username="alice",
+                            is_bot=False, thread_id=555, message_id=4))
+                        self.assertFalse(target.exists())
+
+                        channel._test_sender.sent.clear()
+                        await channel.handle_event(event(
+                            "@HermesBot hello", author_id=ADMIN_ID, username="alice",
+                            is_bot=False, thread_id=555, message_id=5))
+                        self.assertTrue(target.is_dir())
+                        self.assertFalse((target / ".swarmly-worktrees").exists())
+                        reply = channel._test_sender.last
+                        self.assertIn("[Hermes] received:", reply)
+
+                    run(go())
+
+    def test_uncreatable_folder_refuses_turn_plainly_without_calling_adapter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            channel = self._channel(root, max_parallel_turns=1)
+
+            async def go():
+                await channel.state_link.store.start()
+                await channel.handle_event(event(
+                    "/project new ace", author_id=ADMIN_ID, username="alice",
+                    is_bot=False, message_id=1))
+                await channel.handle_event(event(
+                    "/project assign ace Hermes coordinator", author_id=ADMIN_ID,
+                    username="alice", is_bot=False, message_id=2))
+                await channel.handle_event(event(
+                    "/project bind ace", author_id=ADMIN_ID, username="alice",
+                    is_bot=False, thread_id=555, message_id=3))
+                target = root / "ace"
+                if target.exists():
+                    target.rmdir()
+                # Block folder creation by placing a regular file at <adapter.cwd>/ace.
+                target.write_text("not a dir", encoding="utf-8")
+
+                called = []
+                orig = channel.adapter.respond
+
+                async def tracked(msg):
+                    called.append(msg)
+                    return await orig(msg)
+
+                channel.adapter.respond = tracked
+                channel._test_sender.sent.clear()
+                await channel.handle_event(event(
+                    "@HermesBot hello", author_id=ADMIN_ID, username="alice",
+                    is_bot=False, thread_id=555, message_id=4))
+                self.assertEqual(called, [])
+                reply = channel._test_sender.last
+                self.assertIn("does not exist and could not be created", reply)
+
+            run(go())
