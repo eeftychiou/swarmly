@@ -16069,6 +16069,12 @@ class AgentChannel:
     RELEASE_CODE_MAX_ATTEMPTS = 5
     RELEASE_CODE_MIN_INTERVAL_SECONDS = 2.0
 
+    def _signing_key_env_set(self) -> bool:
+        """Whether the configured signing-key env var is non-empty."""
+        security = getattr(self.config, "security", None)
+        env_name = str(getattr(security, "admin_signing_key_env", "") or "").strip()
+        return bool(os.environ.get(env_name, "").strip()) if env_name else False
+
     def _can_publish_signed_release(self) -> bool:
         """Whether this bot can sign and publish an admin quarantine release (#808)."""
         from swarmly.telegram import admin_release
@@ -17197,23 +17203,22 @@ class AgentChannel:
             return ("⛔ that code is not valid, has expired, or was already used"
                     if named else "")
         aliases = self._aliases_of_event(found_event)
-        if self._can_publish_signed_release():
+        if self._signing_key_env_set():
+            if not self._can_publish_signed_release():
+                return ("⛔ signing key is configured but signing/publishing is unavailable; "
+                        "quarantine remains in force." if named else "")
             published = await self._publish_signed_release(found_event, aliases)
             if published != "signed":
                 return ("⛔ signed release could not be published; quarantine remains in force."
                         if named else "")
             released = self._finish_release(found_event, found_card, wall_now, aliases=aliases)
         else:
-            published = await self._publish_signed_release(found_event, aliases)
             released = self._finish_release(found_event, found_card, wall_now, aliases=aliases)
         self._last_release_event = ""
         if not named:
             return ""
-        reply = (f"▶ released {', '.join(released)}." if released
-                 else "▶ released the quarantine.")
-        if published == "failed":
-            reply += " ⚠ signed release was not published; this release is local only."
-        return reply
+        return (f"▶ released {', '.join(released)}." if released
+                else "▶ released the quarantine.")
 
     def _handle_pause(self, event: ChannelEvent) -> Optional[str]:
         """``/pause`` and ``/resume`` from the admin. ``/pause@bot`` (or ``/pause @bot``)
@@ -19743,6 +19748,12 @@ class AgentChannel:
         if action == "release":
             if len(args) not in (2, 3):
                 return "Usage: /approve release <event> [code]" if speaks else ""
+            if not self._can_publish_signed_release():
+                handle = (str(self.config.identity.name or "").lstrip("@")
+                          or str(self.config.identity.alias or "bot"))
+                return (f"⛔ No admin signing key is configured for `/approve release`; "
+                        f"type `/unquarantine@{handle} <code>` instead."
+                        if speaks else "")
             event_id = args[1]
             code = args[2] if len(args) == 3 else ""
             rate_now = self._clock()
@@ -19773,23 +19784,16 @@ class AgentChannel:
                     return ("⛔ that release card is not live, has expired, or was already used"
                             if speaks else "")
             aliases = self._aliases_of_event(found_event)
-            if self._can_publish_signed_release():
-                published = await self._publish_signed_release(found_event, aliases)
-                if published != "signed":
-                    return ("⛔ signed release could not be published; quarantine remains in "
-                            "force." if speaks else "")
-                released = self._finish_release(found_event, found_card, wall_now, aliases=aliases)
-            else:
-                published = await self._publish_signed_release(found_event, aliases)
-                released = self._finish_release(found_event, found_card, wall_now, aliases=aliases)
+            published = await self._publish_signed_release(found_event, aliases)
+            if published != "signed":
+                return ("⛔ signed release could not be published; quarantine remains in force."
+                        if speaks else "")
+            released = self._finish_release(found_event, found_card, wall_now, aliases=aliases)
             self._last_release_event = ""
             if not speaks:
                 return ""
-            reply = (f"▶ released {', '.join(released)}." if released
-                     else "▶ released the quarantine.")
-            if published == "failed":
-                reply += " ⚠ signed release was not published; this release is local only."
-            return reply
+            return (f"▶ released {', '.join(released)}." if released
+                    else "▶ released the quarantine.")
         if action == "revoke":
             if len(args) != 2:
                 return "Usage: /approve revoke owner/repo#N" if speaks else ""

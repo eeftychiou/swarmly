@@ -545,18 +545,26 @@ class TestSignedReleases(unittest.TestCase):
             self.assertFalse(second._frozen)
             self.assertIsNone(second._freeze_ref)
 
-    def test_an_unusable_signing_key_reports_local_only(self):
+    def test_an_unusable_signing_key_refuses_and_keeps_quarantine(self):
         from swarmly.crypto import KeyPair
         pair = KeyPair.generate_ed25519("admin")
         ch = self.signed_channel(pair.public_key, "not-a-valid-private-key")
         quarantined(ch, "codex")
         card(ch)
-        with self.assertLogs("swarmly.telegram", level="WARNING") as logs:
-            reply = command(ch)
+        reply = command(ch)
+        self.assertIn("quarantine remains in force", reply)
+        self.assertIn("codex", ch._quarantine_view())
+        self.assertNotIn(EVENT, ch.state_link.quarantine_releases)
+
+    def test_typed_unquarantine_allows_local_fallback_only_when_env_unset(self):
+        from swarmly.crypto import KeyPair
+        pair = KeyPair.generate_ed25519("admin")
+        ch = self.signed_channel(pair.public_key, "")
+        quarantined(ch, "codex")
+        card(ch)
+        reply = command(ch)
         self.assertIn("released codex", reply)
-        self.assertIn("local only", reply)
-        self.assertTrue(any("not-a-valid-private-key" not in line and "local only" in line
-                            for line in logs.output), logs.output)
+        self.assertNotIn("codex", ch._quarantine_view())
         self.assertNotIn(EVENT, ch.state_link.quarantine_releases)
 
     def test_a_signed_record_replayed_for_another_event_is_ignored(self):
@@ -670,18 +678,18 @@ class TestSignedReleases(unittest.TestCase):
                             for line in logs.output), logs.output)
         self.assertEqual(getattr(ch.state_link, "quarantine_releases", {}), {})
 
-    def test_typed_approve_release_reports_local_only_for_an_unusable_key(self):
+    def test_typed_approve_release_refuses_when_signing_unavailable(self):
         from swarmly.crypto import KeyPair
         pair = KeyPair.generate_ed25519("admin")
-        ch = self.signed_channel(pair.public_key, "not-a-valid-private-key")
-        quarantined(ch, "codex")
-        card(ch)
-        with self.assertLogs("swarmly.telegram", level="WARNING") as logs:
-            reply = run(ch.handle_event(admin(f"/approve@HermesBot release {EVENT}")))
-        self.assertIn("released codex", reply)
-        self.assertIn("local only", reply)
-        self.assertTrue(any("local only" in line for line in logs.output), logs.output)
-        self.assertNotIn(EVENT, ch.state_link.quarantine_releases)
+        for key in ("not-a-valid-private-key", ""):
+            with self.subTest(key=key):
+                ch = self.signed_channel(pair.public_key, key)
+                quarantined(ch, "codex")
+                card(ch)
+                reply = run(ch.handle_event(admin(f"/approve@HermesBot release {EVENT}")))
+                self.assertIn("/unquarantine@", reply)
+                self.assertIn("codex", ch._quarantine_view())
+                self.assertNotIn(EVENT, ch.state_link.quarantine_releases)
 
     def test_typed_approve_release_refuses_an_expired_release_card(self):
         from swarmly.telegram import admin_release
