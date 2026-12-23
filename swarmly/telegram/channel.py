@@ -121,6 +121,8 @@ from swarmly.telegram.projects import (
     project_state,
     project_to_record,
     read_store_projects,
+    resolve_member_names,
+    resolve_topic_members,
     remove_tree_no_follow,
     remove_worktree_folder,
     repo_owner_name,
@@ -2360,8 +2362,9 @@ class AgentChannel:
         home = self.config.identity.home_channel_id
         own = topic_members_for(project, chat_id, thread_id, home)
         if own is not None:
-            return own
-        return project_members(None, getattr(project, "members", None))
+            return self._canonical_member_names(own)
+        return self._canonical_member_names(
+            project_members(None, getattr(project, "members", None)))
 
     def _topic_has_own_roster(self, chat_id: int, thread_id: Optional[int]) -> bool:
         """Whether this topic has its own copied roster (even empty), not the fallback."""
@@ -2377,7 +2380,7 @@ class AgentChannel:
         """Whether this bot is in a member roster (empty means nobody, #824/P3)."""
         mine = {str(self.config.identity.alias or "").strip().lstrip("@").lower(),
                 str(self.config.identity.name or "").strip().lstrip("@").lower()}
-        return any(str(name).strip().lstrip("@").lower() in mine for name in members)
+        return any(self._canonical_bot_name(name).lower() in mine for name in members)
 
     def _nonmember_topic(self, chat_id: int, thread_id: Optional[int]) -> str:
         """The project whose topic this bot is not a member of, or "" (§6.4).
@@ -9982,7 +9985,8 @@ class AgentChannel:
         project = self.effective_projects().get(str(key or "").strip())
         if project is None or not getattr(project, "enabled", True):
             return None
-        members = project_members(project, getattr(project, "members", None))
+        members = self._canonical_member_names(
+            project_members(project, getattr(project, "members", None)))
         if not members:
             return None
         store = getattr(getattr(self, "state_link", None), "store", None)
@@ -10022,9 +10026,28 @@ class AgentChannel:
         holder_fn = getattr(store, "holder", None)
         return str(holder_fn() or "").strip() if callable(holder_fn) else ""
 
+    def _canonical_bot_name(self, name: Any) -> str:
+        """The canonical member name: the bot's alias when recognized, else the name (#938)."""
+        text = str(name or "").strip()
+        if not text:
+            return ""
+        alias = self.config.bot_alias_for(text)
+        raw = text.lstrip("@")
+        return str(alias or raw).strip().lstrip("@")
+
+    def _canonical_member_names(self, members: Any) -> Dict[str, Dict[str, List[str]]]:
+        """Member map with every key resolved to its bot alias (#938)."""
+        return resolve_member_names(members, self.config)
+
+    def _canonical_topic_rosters(self, mapping: Any) -> Dict[Any, Dict[str, Dict[str, List[str]]]]:
+        """Every roster in a ``topic_members`` mapping with its keys resolved (#938)."""
+        return resolve_topic_members(mapping, self.config)
+
     def project_coordinator(self, project: Any) -> str:
         """The member a project's lease normally goes to: the first with the coordinator role."""
-        for alias, spec in project_members(project, getattr(project, "members", None)).items():
+        members = self._canonical_member_names(
+            project_members(project, getattr(project, "members", None)))
+        for alias, spec in members.items():
             roles = [str(role).strip().lower() for role in (spec.get("roles") or [])]
             if "coordinator" in roles:
                 return alias
@@ -10032,7 +10055,8 @@ class AgentChannel:
 
     def _project_member_order(self, project: Any) -> list:
         """The succession order: the regular coordinator, then the members after it."""
-        members = list(project_members(project, getattr(project, "members", None)))
+        members = list(self._canonical_member_names(
+            project_members(project, getattr(project, "members", None))))
         regular = str(self.project_coordinator(project) or "").strip().lower()
         for place, name in enumerate(members):
             if str(name).strip().lower() == regular:
@@ -10041,8 +10065,10 @@ class AgentChannel:
 
     def _project_may_coordinate(self, project: Any, alias: str) -> bool:
         """Whether *alias* may hold coordinator beside its own roles (developer is banned)."""
-        wanted = str(alias or "").strip().lower()
-        for name, spec in project_members(project, getattr(project, "members", None)).items():
+        wanted = self._canonical_bot_name(alias).lower()
+        members = self._canonical_member_names(
+            project_members(project, getattr(project, "members", None)))
+        for name, spec in members.items():
             if str(name).strip().lower() != wanted:
                 continue
             roles = [str(role).strip().lower() for role in (spec.get("roles") or [])]
@@ -10051,6 +10077,7 @@ class AgentChannel:
 
     def _project_member_up(self, alias: str, *, now: float) -> bool:
         """Whether *alias* can act now: not down, held, frozen or quarantined (§6.3)."""
+        alias = self._canonical_bot_name(alias)
         name = str(alias or "").strip().lower()
         me = str(self.config.identity.alias or "").strip().lower()
         if name == me:
@@ -10091,7 +10118,8 @@ class AgentChannel:
         project = self.effective_projects().get(str(key or "").strip())
         if project is None or not getattr(project, "enabled", True):
             return empty
-        members = project_members(project, getattr(project, "members", None))
+        members = self._canonical_member_names(
+            project_members(project, getattr(project, "members", None)))
         if not members:
             return empty
         moment = self._lease_clock() if now is None else float(now)
@@ -10237,6 +10265,86 @@ class AgentChannel:
             return None                           # an earlier member is the one to claim
         return None                               # no candidate: derived auto-pause
 
+    def _canonical_project_record(self, record: Any) -> Optional[Dict[str, Any]]:
+        """*record* with member and topic-roster names canonicalized, else None (#938)."""
+        if not isinstance(record, dict):
+            return None
+        raw_members = project_members(record)
+        fixed_members = self._canonical_member_names(raw_members)
+        changed = list(fixed_members) != list(raw_members)
+        home = self.config.identity.home_channel_id
+        raw_topics = parse_topic_members(record.get("topic_members"), home)
+        fixed_topics = self._canonical_topic_rosters(raw_topics)
+        if any(list(fixed_topics[pair]) != list(raw_topics[pair]) for pair in raw_topics):
+            changed = True
+        if not changed:
+            return None
+        fixed = dict(record)
+        if "members" in record:
+            fixed["members"] = fixed_members
+        if record.get("topic_members"):
+            fixed["topic_members"] = format_topic_members(fixed_topics, home)
+        return fixed
+
+    async def _repair_project_records(self) -> int:
+        """Rewrite project records that name a bot by its @username with its alias (#938).
+
+        The store fold gates a project-lease claim by the member names the record carries as
+        written, so a record saved before the alias fix has to be repaired before the beat.
+        One CAS write per changed record; order, roles and the other fields are kept.
+        """
+        from swarmly.state import keys as K
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        if store is None or not getattr(store, "ready", False):
+            return 0
+        try:
+            await store.refresh()
+        except Exception:                      # noqa: BLE001 - a repair is best-effort
+            logger.warning("project alias repair could not refresh the store", exc_info=True)
+            return 0
+        repaired = 0
+        for pkey, record in read_store_projects(store).items():
+            if self._canonical_project_record(record) is None:
+                continue
+            for _ in range(4):
+                await store.refresh()
+                current = store.read(K.project(pkey))
+                fixed = self._canonical_project_record(current)
+                if fixed is None:
+                    break
+                result = await store.write(K.project(pkey), fixed)
+                if result.applied:
+                    repaired += 1
+                    break
+        if repaired:
+            self._rebuild_router()
+        return repaired
+
+    def _repair_project_records_blocking(self) -> None:
+        """Run the alias repair from the lease beat: on this bot's loop when there is one."""
+        loop = self.__dict__.get("_loop")
+        if loop is not None and not loop.is_closed():
+            try:
+                if asyncio.get_running_loop() is loop:
+                    return                     # never block the loop it would run on
+            except RuntimeError:
+                pass
+            try:
+                if not loop.is_running():
+                    loop.run_until_complete(self._repair_project_records())
+                else:
+                    from swarmly.telegram.store_lease import CALL_SECONDS
+                    asyncio.run_coroutine_threadsafe(
+                        self._repair_project_records(), loop).result(timeout=CALL_SECONDS)
+                return
+            except Exception:                  # noqa: BLE001 - a beat must not die here
+                logger.warning("project alias repair failed", exc_info=True)
+                return
+        try:
+            asyncio.run(self._repair_project_records())
+        except Exception:                      # noqa: BLE001 - a beat must not die here
+            logger.warning("project alias repair failed", exc_info=True)
+
     def check_project_leases(self, *, now: Optional[float] = None) -> list:
         """Beat the project leases: renew, fail over, hand back (#642/#643).
 
@@ -10246,13 +10354,14 @@ class AgentChannel:
         """
         if not self.store_lease_on():
             return []
+        self._repair_project_records_blocking()
         self.__dict__["_project_claimed_now"] = set()
         moment = self._lease_clock() if now is None else float(now)
         renew = float(getattr(self.config.limits, "lease_renew_seconds", 120.0) or 120.0)
         claimed = []
         for key, project in self.effective_projects().items():
             if not getattr(project, "enabled", True) or not project_assigns(
-                    project, self.config.identity.alias):
+                    project, self.config.identity.alias, self.config):
                 continue
             try:
                 claim = self._project_lease_beat(key, project, moment, renew)
@@ -18305,7 +18414,8 @@ class AgentChannel:
             return "Usage: /topic assign <bot> <role>[,<role>...]"
         if action == "unassign" and len(args) != 2:
             return "Usage: /topic unassign <bot>"
-        bot = args[1].strip().lstrip("@")
+        bot_input = str(args[1]).strip()
+        bot = bot_input.lstrip("@")
         if not bot:
             return "Usage: /topic assign <bot> <role>[,<role>...]"
         roles: List[str] = []
@@ -18332,17 +18442,18 @@ class AgentChannel:
                     updated_at=now_iso(), home_chat_id=home)
             else:
                 base = dict(base)
-            members = project_members(base)
-            mapping = parse_topic_members(base.get("topic_members"), home)
+            members = self._canonical_member_names(project_members(base))
+            mapping = self._canonical_topic_rosters(
+                parse_topic_members(base.get("topic_members"), home))
             if pair in mapping:
                 roster = self._roster_copy(mapping[pair])
             else:
                 roster = self._roster_copy(members)       # legacy topic: seed from project
-            canonical = self.config.peer_alias_for(bot) or bot
+            canonical = self._canonical_bot_name(bot_input)
             in_topic = next((name for name in roster
-                             if name.lower() in (canonical.lower(), bot.lower())), None)
+                             if name.lower() == canonical.lower()), None)
             in_project = next((name for name in members
-                               if name.lower() in (canonical.lower(), bot.lower())), None)
+                               if name.lower() == canonical.lower()), None)
             alias = in_topic or in_project or canonical
             if action == "assign":
                 reason = role_rules.check_roles(roles)
@@ -18371,8 +18482,7 @@ class AgentChannel:
                     project_changed = True
                 mapping[pair] = updated_roster
                 base["topic_members"] = format_topic_members(mapping, home)
-                if project_changed:
-                    base["members"] = updated_members
+                base["members"] = updated_members if project_changed else members
                 base["updated_by"] = self.config.identity.alias
                 base["updated_at"] = now_iso()
                 where = f"this topic and project '{pkey}'" if project_changed else "this topic"
@@ -18388,6 +18498,7 @@ class AgentChannel:
             roster = trial
             mapping[pair] = roster
             base["topic_members"] = format_topic_members(mapping, home)
+            base["members"] = members
             base["updated_by"] = self.config.identity.alias
             base["updated_at"] = now_iso()
             return True, base, f"Unassigned {in_topic} from this topic."
@@ -18476,9 +18587,11 @@ class AgentChannel:
                 project, updated_by=self.config.identity.alias,
                 updated_at=now_iso(), home_chat_id=home)
             base = dict(base)
-            mapping = parse_topic_members(base.get("topic_members"), home)
+            members = self._canonical_member_names(project_members(base))
+            mapping = self._canonical_topic_rosters(
+                parse_topic_members(base.get("topic_members"), home))
             roster = (self._roster_copy(mapping[pair]) if pair in mapping
-                      else self._roster_copy(project_members(base)))
+                      else self._roster_copy(members))
             existing = next((name for name in roster
                              if name.lower() == alias.lower()), None)
             if existing is None:
@@ -18512,6 +18625,8 @@ class AgentChannel:
                                      f"have more than one coordinator ({', '.join(holders)}).")
             mapping[pair] = updated
             base["topic_members"] = format_topic_members(mapping, home)
+            if "members" in base:
+                base["members"] = members
             base["updated_by"] = self.config.identity.alias
             base["updated_at"] = now_iso()
             return True, base, f"Updated {existing} in this topic from " \
@@ -20016,12 +20131,16 @@ class AgentChannel:
                 parsed.append((None, int(thread_id)))
             base["topics"] = format_store_topics(parsed, home)
             # #824: the new topic's own roster starts as a copy of the project's members.
-            mapping = parse_topic_members(base.get("topic_members"), home)
+            members = self._canonical_member_names(project_members(base))
+            mapping = self._canonical_topic_rosters(
+                parse_topic_members(base.get("topic_members"), home))
             pair = normalize_topic_pair(int(home), int(thread_id), home)
             if pair not in mapping:
                 mapping[pair] = {name: {"roles": list(spec.get("roles") or [])}
-                                 for name, spec in project_members(base).items()}
+                                 for name, spec in members.items()}
             base["topic_members"] = format_topic_members(mapping, home)
+            if "members" in base:
+                base["members"] = members
             if not keep_worktrees_false:
                 base["worktrees"] = True
             base["updated_by"] = self.config.identity.alias
@@ -20095,15 +20214,19 @@ class AgentChannel:
                 ]
                 msg = f"Unbound topic {event.thread_id} from project '{pkey}'."
             base["topics"] = format_store_topics(parsed_topics, home)
-            mapping = parse_topic_members(base.get("topic_members"), home)
+            members = self._canonical_member_names(project_members(base))
+            mapping = self._canonical_topic_rosters(
+                parse_topic_members(base.get("topic_members"), home))
             pair = normalize_topic_pair(int(event.chat_id), int(event.thread_id), home)
             if action == "bind" and pair not in mapping:
                 # #824: copying the project members into the topic's own roster.
                 mapping[pair] = {name: {"roles": list(spec.get("roles") or [])}
-                                 for name, spec in project_members(base).items()}
+                                 for name, spec in members.items()}
             elif action == "unbind":
                 mapping.pop(pair, None)
             base["topic_members"] = format_topic_members(mapping, home)
+            if "members" in base:
+                base["members"] = members
             if action == "unbind" and project_home_topic(base) == int(event.thread_id):
                 base["home_topic"] = None
             base["updated_by"] = self.config.identity.alias
@@ -20457,7 +20580,8 @@ class AgentChannel:
         pkey = args[1].strip()
         if not _PROJECT_KEY_RE.fullmatch(pkey):
             return f"Unknown project '{pkey}'."
-        bot = str(args[2]).strip().lstrip("@")
+        bot_input = str(args[2]).strip()
+        bot = bot_input.lstrip("@")
         if not bot:
             return f"Usage: /project {action} <key> <bot>"
         roles: List[str] = []
@@ -20481,10 +20605,12 @@ class AgentChannel:
                 )
             else:
                 base = dict(base)
-            members = project_members(base)
-            canonical = self.config.peer_alias_for(bot) or bot
+            members = self._canonical_member_names(project_members(base))
+            mapping = self._canonical_topic_rosters(
+                parse_topic_members(base.get("topic_members"), home))
+            canonical = self._canonical_bot_name(bot_input)
             existing = next((alias for alias in members
-                             if alias.lower() in (canonical.lower(), bot.lower())), None)
+                             if alias.lower() == canonical.lower()), None)
             alias = existing or canonical
             if action == "assign":
                 # P4 (#824): the role table check runs inside the CAS against this record.
@@ -20497,8 +20623,7 @@ class AgentChannel:
                                          f"members.")
                 wanted: List[str] = []
                 for raw in args[2:]:
-                    one = str(raw).strip().lstrip("@")
-                    one = self.config.peer_alias_for(one) or one
+                    one = self._canonical_bot_name(raw)
                     match = next((name for name in members
                                   if name.lower() == one.lower()), None)
                     if match is None:
@@ -20513,6 +20638,8 @@ class AgentChannel:
                     return False, None, ("Cannot set the order: missing "
                                          + ", ".join(missing) + ".")
                 ordered = {name: members[name] for name in wanted}
+                if mapping:
+                    base["topic_members"] = format_topic_members(mapping, home)
             else:
                 ordered = dict(members)
                 kept_topics: List[Tuple[Optional[int], int]] = []
@@ -20520,7 +20647,6 @@ class AgentChannel:
                     ordered[alias] = {"roles": list(roles)}
                     # #839: a topic whose roster still matches the project gains the
                     # change; a topic with its own roster keeps it and is reported below.
-                    mapping = parse_topic_members(base.get("topic_members"), home)
                     if mapping:
                         for pair, roster in list(mapping.items()):
                             if self._same_roster(roster, members):
@@ -20535,7 +20661,6 @@ class AgentChannel:
                     del ordered[alias]
                     # #824: one write removes the bot from the project and from every
                     # topic roster of that project.
-                    mapping = parse_topic_members(base.get("topic_members"), home)
                     if mapping:
                         for pair, roster in list(mapping.items()):
                             cleaned = {

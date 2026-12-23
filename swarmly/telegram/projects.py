@@ -851,18 +851,61 @@ def project_members(record: Any = None, fallback: Any = None) -> Dict[str, Dict[
     return out
 
 
-def project_assigns(project: Any, alias: str) -> bool:
+def resolve_member_names(members: Any, config: Any) -> Dict[str, Dict[str, List[str]]]:
+    """Member map with every name resolved to the bot's canonical alias (#938).
+
+    A record written before #938 can hold a bot's Telegram username (``Claude_obot``) where
+    the lease and role checks compare aliases (``Claudebot``). Names the config does not
+    recognize, and configs without a resolver, pass through unchanged; two spellings of one
+    bot merge into its first position with their roles combined.
+    """
+    if not isinstance(members, Mapping):
+        return {}
+    resolve = getattr(config, "bot_alias_for", None)
+    out: Dict[str, Dict[str, List[str]]] = {}
+    for name, spec in members.items():
+        raw = str(name or "").strip().lstrip("@")
+        if not raw:
+            continue
+        alias = resolve(raw) if callable(resolve) else None
+        canonical = str(alias or raw).strip().lstrip("@")
+        roles = [str(role).strip() for role in ((spec or {}).get("roles") or [])
+                 if str(role).strip()] if isinstance(spec, Mapping) else []
+        if canonical in out:
+            for role in roles:
+                if role not in out[canonical]["roles"]:
+                    out[canonical]["roles"].append(role)
+        else:
+            out[canonical] = {"roles": roles}
+    return out
+
+
+def resolve_topic_members(mapping: Any, config: Any) -> Dict[Any, Dict[str, Dict[str, List[str]]]]:
+    """Canonicalize every roster in a ``topic_members`` mapping (#938)."""
+    if not isinstance(mapping, Mapping):
+        return {}
+    return {pair: resolve_member_names(roster, config) for pair, roster in mapping.items()}
+
+
+def project_assigns(project: Any, alias: str, config: Any = None) -> bool:
     """Whether *alias* is assigned to *project* (§5.3).
 
     A record that carries ``members`` assigns its work: an alias outside them is not
     assigned, so it gets no ``<key>-<alias>`` checkout and never clones. A project with no
     members (a config-only project, or a record older than 4.4) keeps the legacy reading:
-    every bot bound to its topics works in it.
+    every bot bound to its topics works in it. With *config*, a member stored as a bot's
+    username counts as its alias (#938).
     """
     members = project_members(project, getattr(project, "members", None))
+    if config is not None:
+        members = resolve_member_names(members, config)
     if not members:
         return True
     name = str(alias or "").strip().lstrip("@").lower()
+    if config is not None:
+        resolve = getattr(config, "bot_alias_for", None)
+        if callable(resolve):
+            name = str(resolve(name) or name).strip().lower()
     return any(str(member).strip().lower() == name for member in members)
 
 
@@ -969,6 +1012,7 @@ def merge_projects(
     config_projects = getattr(config, "projects", None) or {}
     root = getattr(getattr(config, "workspace", None), "root", None)
     alias = getattr(getattr(config, "identity", None), "alias", "")
+    home = getattr(getattr(config, "identity", None), "home_channel_id", None)
     merged: Dict[str, ProjectSettings] = {}
 
     if use_store:
@@ -1001,7 +1045,7 @@ def merge_projects(
                 stored_project_cwd(config, project_folder_name(rec, pkey), repo)
                 if named else "") or (
                 project_cwd_for(config, pkey, repo)
-                if project_assigns(rec, alias) else "")
+                if project_assigns(rec, alias, config) else "")
             if local is not None and local._worktrees_explicit is not None:
                 worktrees = bool(local._worktrees_explicit)
                 wt_explicit: Optional[bool] = local._worktrees_explicit
@@ -1032,10 +1076,10 @@ def merge_projects(
                 reply_chars=reply_chars,
                 enabled=enabled,
                 state=project_state_,
-                members=project_members(rec, local.members if local else None),
-                topic_members=parse_topic_members(
-                    rec.get("topic_members"),
-                    getattr(getattr(config, "identity", None), "home_channel_id", None)),
+                members=resolve_member_names(
+                    project_members(rec, local.members if local else None), config),
+                topic_members=resolve_topic_members(
+                    parse_topic_members(rec.get("topic_members"), home), config),
                 monitoring=project_monitoring(rec),
                 home_topic=(project_home_topic(rec) if "home_topic" in rec
                             else project_home_topic(local)),
@@ -1046,7 +1090,7 @@ def merge_projects(
         if pkey in merged or not valid_project_key(pkey):
             continue
         cwd = local.cwd or (project_cwd_for(config, pkey, local.repo)
-                            if project_assigns(local, alias) else "")
+                            if project_assigns(local, alias, config) else "")
         state_ = project_state(local)
         merged[pkey] = ProjectSettings(
             key=local.key,
@@ -1057,10 +1101,10 @@ def merge_projects(
             reply_chars=local.reply_chars,
             enabled=state_ == "active",
             state=state_,
-            members=project_members(None, local.members),
-            topic_members=parse_topic_members(
-                getattr(local, "topic_members", None),
-                getattr(getattr(config, "identity", None), "home_channel_id", None)),
+            members=resolve_member_names(
+                project_members(None, local.members), config),
+            topic_members=resolve_topic_members(
+                parse_topic_members(getattr(local, "topic_members", None), home), config),
             monitoring=project_monitoring(local),
             home_topic=project_home_topic(local),
             _worktrees_explicit=local._worktrees_explicit,
