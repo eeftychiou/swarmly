@@ -8654,8 +8654,9 @@ class AgentChannel:
                           if decision.action in (approval_mod.ACTION,
                                                  approval_mod.DISMISS_ACTION)
                           else None)
-            if (self._freeze_ref in SECURITY_FREEZE_REFS
-                    or self._is_quarantined(self.config.identity.alias)):
+            if (decision.action != "bot.resume"
+                    and (self._freeze_ref in SECURITY_FREEZE_REFS
+                         or self._is_quarantined(self.config.identity.alias))):
                 if decision.code:
                     self.control_policy().drop(decision.code)
                 return refuse(
