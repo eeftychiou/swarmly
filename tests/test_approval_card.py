@@ -21,9 +21,10 @@ def request(**kw):
 
 class RenderTests(unittest.TestCase):
     def test_the_card_reads_without_a_commit_id(self):
+        from swarmly.github.monitor_text import safe_title
         text = ac.render(request())
         self.assertIn("eeftychiou/swarmly#671", text)
-        self.assertIn("667: a pending QA pass is not a QA pass", text)
+        self.assertIn(safe_title("667: a pending QA pass is not a QA pass"), text)
         self.assertIn("DeepSeek", text)
         self.assertIn("swarmly/telegram/roles/qa-tester.md", text)
         self.assertIn("Touches protected paths", text)

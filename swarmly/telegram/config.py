@@ -1053,6 +1053,8 @@ class ChannelLimits:
     cleanup_idle_hours: float = 24.0
     #: Topic ids ``/cleanup topics all`` must never delete (General is always kept).
     cleanup_keep: List[int] = field(default_factory=list)
+    #: #950: Telegram thread id of the Admin inbox topic (0 = unbound; set via /inbox bind).
+    admin_inbox_topic_id: int = 0
     #: Issue #64: this transport deletes its own machine notices in General (ONLINE, SEEN,
     #: busy, moved, reminders) once they are this many minutes old. The sweep is a timer of
     #: its own; 0 disables it and leaves the notices standing for /cleanup or the admin.

@@ -167,17 +167,20 @@ def render(request: Request, *, allow_approve: bool = True) -> str:
             action_line,
             "Typed `/unquarantine@<bot> <code>` (local fallback) or "
             "`/approve release <event> <code>`."])
+    from swarmly.github.monitor_text import safe_title
+    branch = safe_title(request.branch) if request.branch else ""
     where = (f"{request.repo}#{request.number}" if request.number
-             else f"{request.repo} branch `{request.branch or '?'}`")
+             else f"{request.repo} branch `{branch or '?'}`")
     lines = [f"🔐 Approval needed — {where}"]
-    title = (request.title or request.subject or "").strip()
+    title = safe_title((request.title or request.subject or "").strip())
     if title:
-        lines.append(f"“{title}”" + (f" — {request.author}" if request.author else ""))
+        author = safe_title(request.author) if request.author else ""
+        lines.append(f"“{title}”" + (f" — {author}" if author else ""))
     lines.append("Touches protected paths: " + _files(request.files) + ".")
     lines.append("Why: the push changes governance files; the bots' gates verify the change "
                  "and the admin's sign-off on this exact commit is separate, so no bot can "
                  "approve protected paths alone.")
-    record = f"Commit `{request.short}` on `{request.branch}`" if request.branch \
+    record = f"Commit `{request.short}` on `{branch}`" if branch \
         else f"Commit `{request.short}`"
     lines.append(record + (f" — asked by {request.asked_by}" if request.asked_by else "") + ".")
     lines.append(f"{APPROVE_LABEL} asks a second tap to confirm; {DISMISS_LABEL} closes the "

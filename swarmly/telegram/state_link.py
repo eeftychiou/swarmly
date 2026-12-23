@@ -294,6 +294,7 @@ class StateLink:
                 # These two put the store's record into this bot's local files/router; a
                 # reader (the desk) has neither and must not write either (#588 review).
                 self.sync_approvals(self.store)
+                self.sync_admin_inbox(self.store)
                 self.sync_projects(self.store)
             self.refresh_quarantine()
             logger.info("state: ready at position %s, hash %s", self.store.log.last_pos,
@@ -475,6 +476,8 @@ class StateLink:
             self.refresh_quarantine()
             if self.sync_approvals(store):
                 done.append("approvals")
+            if self.sync_admin_inbox(store):
+                done.append("admin_inbox")
             if self.sync_projects(store):
                 done.append("projects")
             holder_beat = False
@@ -526,6 +529,7 @@ class StateLink:
                 if healed:
                     done.append(healed)
                     self.sync_approvals(store)
+                    self.sync_admin_inbox(store)
                     self.sync_projects(store)
             # The table itself: published every heartbeat, as gitbus pushed each row at once
             # -- a debt must not wait out the state cadence to be seen.
@@ -1655,6 +1659,36 @@ class StateLink:
         mirror = getattr(self.channel, "_mirror_approvals", None)
         if callable(mirror):
             return bool(mirror(cleaned))
+        return False
+
+    async def write_admin_inbox(self, thread_id: int, bound_by: int) -> bool:
+        """Persist ``K.ADMIN_INBOX`` for offline/restarted bots (#950)."""
+        store = self.store
+        if store is None or not getattr(store, "ready", False):
+            return False
+        from swarmly.state.records import now_iso
+        writer = getattr(store, "write", None)
+        if not callable(writer):
+            return False
+        await writer(K.ADMIN_INBOX, {
+            "thread_id": int(thread_id), "bound_by": int(bound_by),
+            "via": "control", "at": now_iso(),
+        })
+        return True
+
+    def sync_admin_inbox(self, store: Any) -> bool:
+        """Adopt ``K.ADMIN_INBOX`` when bound by the admin and written by this bot."""
+        if store is None or not getattr(store, "ready", False):
+            return False
+        raw = store.read(K.ADMIN_INBOX)
+        if not isinstance(raw, dict):
+            return False
+        log = getattr(store, "log", None)
+        entry = log.get(K.ADMIN_INBOX) if log is not None else None
+        writer = str(getattr(entry, "writer", "") or "").strip().lower()
+        adopt = getattr(self.channel, "_adopt_admin_inbox_from_store", None)
+        if callable(adopt):
+            return bool(adopt({**dict(raw), "_writer": writer}))
         return False
 
     # -- swarm-managed projects ----------------------------------------------------------
