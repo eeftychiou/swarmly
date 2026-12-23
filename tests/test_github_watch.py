@@ -2119,6 +2119,84 @@ class TestEventRoutingAndComments(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("WAIT", digest)
             self.assertEqual(link.store.read("topic/55"), before)
 
+    async def test_a_comment_digest_carries_at_most_twenty_events_and_keeps_the_rest(self):
+        with TemporaryDirectory() as tmp:
+            clock = [1000.0]
+            ch = self.channel()
+            ch.monitor_turns_per_hour.return_value = 1
+            ch.state_link = self.state_link({})
+            filler = self.comment(cid="c0", body="filler", ago=300)
+            client = self.client([filler])
+            w = self.watcher(tmp, client, ch)
+            w._clock = lambda: clock[0]
+            await w.poll_once()                       # consumes the only hourly slot
+            queued = [self.comment(cid=f"q{i}", body=f"queued comment #{i:02d}",
+                                   ago=250 - i) for i in range(1, 23)]
+            client.issue_comments.return_value = [filler, *queued]
+            second = await w.poll_once()
+            self.assertEqual(second.turns_queued, 0)
+            self.assertEqual(second.comment_deferred, 22)
+            self.assertEqual(len(ch._adapter_for.return_value.received), 1)
+            # The persisted batch alone owns the queue: the source goes quiet now.
+            client.issue_comments.return_value = []
+            # Next free slot: one digest of 20 events, two left queued and unacknowledged.
+            clock[0] += 3601.0
+            third = await w.poll_once()
+            self.assertEqual(third.turns_queued, 1)
+            received = ch._adapter_for.return_value.received
+            self.assertEqual(len(received), 2)
+            digest = received[-1].text
+            self.assertEqual(digest.count("GitHub comment on "), 20, digest)
+            self.assertIn("queued comment #01", digest)
+            self.assertIn("queued comment #20", digest)
+            self.assertNotIn("queued comment #21", digest)
+            self.assertNotIn("queued comment #22", digest)
+            self.assertIn("2 more wait", digest)
+            state = NotificationState.load(Path(tmp) / "s.json")
+            self.assertTrue(state.comment_processed("q20"))
+            self.assertFalse(state.comment_processed("q21"))
+            self.assertFalse(state.comment_processed("q22"))
+            # The rest drains on the next free slot, never dropped.
+            clock[0] += 3601.0
+            fourth = await w.poll_once()
+            self.assertEqual(fourth.turns_queued, 1)
+            received = ch._adapter_for.return_value.received
+            self.assertEqual(len(received), 3)
+            last = received[-1].text
+            self.assertIn("queued comment #21", last)
+            self.assertIn("queued comment #22", last)
+            self.assertNotIn("queued comment #20", last)
+            self.assertNotIn("more wait", last)
+            state = NotificationState.load(Path(tmp) / "s.json")
+            self.assertTrue(state.comment_processed("q21"))
+            self.assertTrue(state.comment_processed("q22"))
+
+    async def test_cap_zero_pauses_comment_turns_and_keeps_comments_queued(self):
+        with TemporaryDirectory() as tmp:
+            clock = [1000.0]
+            ch = self.channel()
+            ch.monitor_turns_per_hour.return_value = 0
+            ch.state_link = self.state_link({})
+            client = self.client([self.comment(cid="c1", body="held comment")])
+            w = self.watcher(tmp, client, ch)
+            w._clock = lambda: clock[0]
+            held = await w.poll_once()
+            self.assertEqual(held.turns_queued, 0)
+            self.assertEqual(held.comment_deferred, 1)
+            self.assertEqual(len(ch._adapter_for.return_value.received), 0)
+            state = NotificationState.load(Path(tmp) / "s.json")
+            self.assertFalse(state.comment_processed("c1"))
+            # Raising the cap releases the queue without waiting for an hour.
+            ch.monitor_turns_per_hour.return_value = 1
+            client.issue_comments.return_value = []
+            released = await w.poll_once()
+            self.assertEqual(released.turns_queued, 1)
+            received = ch._adapter_for.return_value.received
+            self.assertEqual(len(received), 1)
+            self.assertIn("held comment", received[0].text)
+            state = NotificationState.load(Path(tmp) / "s.json")
+            self.assertTrue(state.comment_processed("c1"))
+
 
 class TestARoundEndsOnlyWhenEveryItemIsDone(unittest.IsolatedAsyncioTestCase):
     """Issue #65: a tracking issue closed with work still open is not a round end.
