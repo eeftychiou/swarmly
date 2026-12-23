@@ -165,6 +165,29 @@ class TestGovernanceConfig(unittest.TestCase):
             "SECURITY.md",
         ])
 
+    def test_protected_path_matching_is_case_insensitive(self):
+        """#932: case variants of protected files are still protected, under their own name."""
+        hits = gov.matching_protected_paths([
+            "README.md",
+            "agents.md",
+            "Docs/ROLES.md",
+            ".GitHub/workflows/x.yml",
+            "swarmly/telegram/Roles/a.md",
+        ])
+        self.assertEqual(hits, [
+            "agents.md",
+            "Docs/ROLES.md",
+            ".GitHub/workflows/x.yml",
+            "swarmly/telegram/Roles/a.md",
+        ])
+        self.assertEqual(
+            gov.matching_protected_paths(["Roles/a.md"], ["roles/**"]), ["Roles/a.md"])
+        self.assertTrue(gov.matches_protected("agents.md"))
+        self.assertTrue(gov.matches_protected("AGENTS.MD"))
+        self.assertTrue(gov.matches_protected("AGENTS.md", ["agents.MD"]))
+        self.assertFalse(gov.matches_protected("agents.md.txt"))
+        self.assertFalse(gov.matches_protected("README.md"))
+
 
 class TestGovernanceStoreKey(unittest.TestCase):
 
@@ -509,6 +532,20 @@ class TestMergeGateProtectedPaths(unittest.TestCase):
     def test_non_protected_files_do_not_need_approval(self):
         view = _pr_view(files=["swarmly/telegram/owed.py", "tests/test_owed.py"])
         self.assertEqual(mg.evaluate(view), [])
+
+    def test_lowercase_agents_md_requires_admin_approval(self):
+        """#932: a PR changing the tracked lowercase agents.md is gated until /approve."""
+        view = _pr_view(files=["agents.md"])
+        self.assertEqual(
+            mg.evaluate(view),
+            [
+                f"admin approval for {HEAD[:7]}: an approval card is waiting above "
+                "(PR changes protected files: agents.md)"
+            ],
+        )
+        approvals = {"eeftychiou/swarmly#547": {"repo": "eeftychiou/swarmly", "number": 547,
+                                                "head": HEAD[:7]}}
+        self.assertEqual(mg.evaluate(view, approvals=approvals), [])
 
     def test_merge_gate_check_reads_approvals_file_and_protected_paths_env(self):
         with tempfile.TemporaryDirectory() as tmp:

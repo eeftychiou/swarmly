@@ -836,6 +836,59 @@ class ProactiveCardTests(unittest.TestCase):
             run(channel._approval_check_pr("eeftychiou/swarmly", PR))
             self.assertEqual(channel.bot.sent, [])
 
+    def test_agents_md_gets_a_card_and_the_gate_refuses_it_until_approve(self):
+        """#932: the tracked lowercase agents.md gets its card and is gated until /approve."""
+        from swarmly.github.client import PR as PRView
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            view = PRView(
+                number=PR, title="project instructions", body="", author="DeepSeek",
+                state="OPEN", head_ref="deepseek/932-agents-md", head=HEAD,
+                files=("agents.md",))
+            channel._gh_client = SimpleNamespace(pr_view=lambda repo, number: view)
+            run(channel._approval_check_pr("eeftychiou/swarmly", PR, place=(GROUP, 307)))
+            self.assertEqual(len(channel.bot.sent), 1)
+            text = channel.bot.sent[0]["text"]
+            self.assertIn("eeftychiou/swarmly#671", text)
+            self.assertIn("`95de3e0`", text)
+            self.assertIn("agents.md", text)
+            card = channel._approval_cards[request(head=HEAD, files=("agents.md",)).key]
+            self.assertEqual(card.request.files, ("agents.md",))
+            self.assertFalse(card.stale)
+            buttons_text = [b[0] for b in flat(channel.bot.sent[0]["reply_markup"])]
+            self.assertIn("✅ Approve", buttons_text)
+
+            gate_view = {
+                "headRefOid": HEAD, "number": PR,
+                "url": f"https://github.com/eeftychiou/swarmly/pull/{PR}",
+                "files": [{"path": "agents.md"}],
+                "statusCheckRollup": [{"name": "ci", "status": "COMPLETED",
+                                       "conclusion": "SUCCESS"}],
+                "comments": [
+                    {"body": f"Head {HEAD[:7]}: Verdict: merge.\n— Antigravity"},
+                    {"body": f"QA: pass at {HEAD[:7]}.\n— Claudebot"},
+                ],
+                "commits": [{"authors": [{"name": "Codex"}]}],
+            }
+            self.assertEqual(
+                mg.evaluate(gate_view, approvals=channel._approvals),
+                [
+                    f"admin approval for {HEAD[:7]}: an approval card is waiting above "
+                    "(PR changes protected files: agents.md)"
+                ],
+            )
+
+            run(channel.handle_event(event(
+                f"/approve eeftychiou/swarmly#{PR} {HEAD[:7]}",
+                author_id=ADMIN_ID, username="admin", is_bot=False,
+                thread_id=307, message_id=10,
+            )))
+            self.assertIn(f"Approved eeftychiou/swarmly#{PR}",
+                          channel._test_sender.sent[-1]["text"])
+            self.assertTrue(gov.has_approval(
+                channel._approvals, HEAD, pr_repo="eeftychiou/swarmly", pr_number=PR))
+            self.assertEqual(mg.evaluate(gate_view, approvals=channel._approvals), [])
+
     def test_a_dismissed_head_is_not_revived_by_a_proactive_check(self):
         with TemporaryDirectory() as tmp:
             channel = self.channel(tmp)
