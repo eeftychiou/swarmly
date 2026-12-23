@@ -2568,6 +2568,34 @@ class AgentConfig:
                     return alias
         return None
 
+    def bot_alias_for(self, handle: Optional[str]) -> Optional[str]:
+        """Resolve a bot named by its alias, @username or configured name to its alias.
+
+        ``peer_alias_for`` knows only the other bots; a project roster also names this bot,
+        and an admin assigning it by its own @username must store the alias every member
+        check compares (#938). A bot's own username matches in any case, with or without a
+        leading ``@``, the same way a peer's does. Returns None for a name this config does
+        not know.
+        """
+        if not handle:
+            return None
+        text = str(handle).strip()
+        bare = text.lstrip("@").lower()
+        if not bare:
+            return None
+        me = str(self.identity.alias or "").strip()
+        if me and bare == me.lstrip("@").lower():
+            return me
+        peer = self.peer_alias_for(text)
+        if peer:
+            return str(peer).strip()
+        names = {str(self.identity.name or "").strip().lstrip("@").lower(),
+                 str(self.identity.username or "").strip().lstrip("@").lower()}
+        names.discard("")
+        if bare in names:
+            return me
+        return None
+
     def peer_username_for(self, alias: Optional[str]) -> Optional[str]:
         """Resolve a peer alias to its Telegram username with leading @."""
         if not alias:
