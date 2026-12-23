@@ -96,12 +96,12 @@ class AdminInboxTests(unittest.TestCase):
         )
         self.assertEqual(ch._admin_inbox_topic(), 50)
 
-        # I1: peer-bot CONTROL op with bot's own author_id updates unbound peer
+        # I1: forged/gitbus CONTROL admin.inbox_bind is refused (no CONTROL backdoor)
         ch_peer = self._channel()
         res = ch_peer.apply_control_note(
             f"CONTROL admin.inbox_bind target=* value=55 by={ADMIN_ID} at=2026-12-23T23:00:00Z",
             sender="Claudebot", author_id=777700)
-        self.assertEqual(ch_peer._admin_inbox_topic(), 55, res)
+        self.assertIsNone(ch_peer._admin_inbox_topic(), res)
 
         # I1: offline/restarted bot converges via state_link.sync_admin_inbox
         ch_off = self._channel()
@@ -287,10 +287,17 @@ class AdminInboxTests(unittest.TestCase):
             self.assertTrue(any(m.get("message_thread_id") == 42 for m in ch.bot.sent))
             self.assertTrue(any(m.get("message_thread_id") == 50 for m in ch.bot.sent))
 
-            # Returning poster (after restart): Antigravity (online, clean) posts a newer replacement card
+            # Returning poster (after restart): non-elected peer's replacement is ignored;
+            # elected peer's replacement is accepted.
             ch._quarantine_cards["g:1"]["at"] = now - 30.0
             ch._started_wall_at = now - 1.0
             old_msg_id = ch._quarantine_cards["g:1"]["message_id"]
+            ch._elected_releaser = lambda ev, v=None: "antigravity"
+            ev_unelected = event(
+                "RELEASE event=g:1 code=111222 released=codex reason=honeytoken at=now",
+                author_id=98, is_bot=True, message_id=(old_msg_id or 1) + 40)
+            ch._record_release_card(ev_unelected, "codex")
+            self.assertEqual(ch._quarantine_cards["g:1"]["alias"], "hermes")
             ev_new = event(
                 "RELEASE event=g:1 code=654321 released=codex reason=honeytoken at=now",
                 author_id=99, is_bot=True, message_id=(old_msg_id or 1) + 50)

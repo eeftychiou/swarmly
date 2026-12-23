@@ -7500,18 +7500,6 @@ class AgentChannel:
             # The presser's bot wrote "self" about itself: it names the sender, never the bot
             # reading it (a dashboard Pause, pressed for the coordinator, froze every peer).
             target = str(sender or "").strip().lower()
-        if note.action == "admin.inbox_bind":
-            if synthetic or not self._is_my_admin(note.by) or self._is_quarantined(who):
-                return "refused: admin.inbox_bind requires a clean peer CONTROL op with admin by="
-            try:
-                tid = int(str(note.value or note.target or "").strip())
-            except (TypeError, ValueError):
-                return "refused: invalid inbox topic id"
-            if tid <= 0:
-                return "refused: invalid inbox topic id"
-            self._admin_inbox_thread_id = tid
-            self._save_admin_inbox(tid, int(note.by))
-            return f"bound Admin inbox to {tid}"
         if note.action == "project.monitor":
             if target in ("", "*", me.lower()):
                 return f"for {note.target}: not a project"
@@ -16522,6 +16510,7 @@ class AgentChannel:
                 if self._release_poster_dead(existing_alias, view_now):
                     earlier = (sender == self._elected_releaser(event_id, view_now))
                 elif (existing_alias == me and sender != me and i_was_away
+                      and sender == self._elected_releaser(event_id, view_now)
                       and not self._release_poster_dead(sender, view_now)
                       and isinstance(event.message_id, int)
                       and isinstance(existing.get("message_id"), int)
@@ -21613,12 +21602,6 @@ class AgentChannel:
                     writer(tid, admin_id)
                 except Exception:                  # noqa: BLE001
                     logger.debug("admin inbox: could not write store record", exc_info=True)
-            try:
-                from swarmly.state.records import now_iso
-                await self._post_control_note(
-                    f"CONTROL admin.inbox_bind target=* value={tid} by={admin_id} at={now_iso()}")
-            except Exception:                      # noqa: BLE001
-                logger.debug("admin inbox: could not post CONTROL note", exc_info=True)
         return f"📥 Admin inbox bound to topic {tid}." if speaks else ""
 
     async def _retire_inbox_message(
