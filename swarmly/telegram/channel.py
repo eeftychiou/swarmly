@@ -5405,7 +5405,10 @@ class AgentChannel:
                 # weaker ref never replaces a security one (and the same ref keeps its TTL).
                 if current_ref in SECURITY_FREEZE_REFS and ref not in SECURITY_FREEZE_REFS:
                     return
-                if current_ref == "quota" and ref == "pause":
+                if current_ref == "quota" and ref == "pause" \
+                        and current.get("ref_known") is not False \
+                        and (current.get("until") is None
+                             or float(current["until"]) > self._wall()):
                     return
                 if known and current_ref == ref and current.get("ref_known") is not False:
                     return
@@ -16691,9 +16694,10 @@ class AgentChannel:
                         self._freeze_ref, self.config.identity.name)
             return False
         if not named and self._frozen and self._freeze_ref == "quota":
-            self._pause_pending = False
-            self._pause_quiet = False
-            return False
+            if self._freeze_until is None or self._freeze_until > self._wall():
+                self._pause_pending = False
+                self._pause_quiet = False
+                return False
         if not named and self._paused_from_quota:
             self._pause_pending = False
             self._pause_quiet = False

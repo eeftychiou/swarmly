@@ -365,3 +365,72 @@ class TestBareResumeKeepsQuotaFreeze(unittest.TestCase):
         self.assertTrue(channel._frozen)
         self.assertIn("Antigravity", channel.frozen_peers())
         self.assertEqual(channel._test_sender.sent, [])
+
+    def test_bare_resume_without_pause_keeps_active_quota_and_lifts_expired_quota(self):
+        channel = frozen_channel()
+        channel.is_coordinator = lambda **_: True
+        until = channel._freeze_until
+        channel._test_sender.sent.clear()
+
+        admin_says(channel, "/resume", message_id=10)
+        self.assertTrue(channel._frozen)
+        self.assertEqual(channel._freeze_ref, "quota")
+        self.assertEqual(channel._freeze_until, until)
+        self.assertIn(f"Hermes stays frozen: quota {describe_until(until)}",
+                      channel._test_sender.last)
+
+        channel._test_wall["t"] = until + 10
+        channel._test_sender.sent.clear()
+        admin_says(channel, "/resume", message_id=11)
+        self.assertFalse(channel._frozen)
+        self.assertIsNone(channel._freeze_ref)
+        self.assertEqual(channel._test_sender.last.split("</b> ")[-1], "▶ Every bot resumed.")
+
+    def test_freeze_from_pulse_keeps_live_quota_but_updates_expired_or_inferred_quota(self):
+        from types import SimpleNamespace as NS
+
+        channel = make_channel()
+        channel._wall = lambda: NOW
+        pause_pulse = NS(frozen=True, status={"state": "paused", "freeze_ref": "pause"})
+
+        channel._peers_frozen["Codex"] = {"ref": "quota", "until": NOW + 600}
+        channel._freeze_from_pulse("Codex", pause_pulse)
+        self.assertEqual(channel._peers_frozen["Codex"]["ref"], "quota")
+        self.assertEqual(channel._peers_frozen["Codex"]["until"], NOW + 600)
+
+        channel._peers_frozen["Codex"] = {"ref": "quota", "until": NOW - 1}
+        channel._freeze_from_pulse("Codex", pause_pulse)
+        self.assertEqual(channel._peers_frozen["Codex"]["ref"], "pause")
+        self.assertIn("Codex", channel.frozen_peers())
+
+        channel._peers_frozen["Codex"] = {"ref": "quota", "until": None, "ref_known": False}
+        channel._freeze_from_pulse("Codex", pause_pulse)
+        self.assertEqual(channel._peers_frozen["Codex"]["ref"], "pause")
+
+    def test_paused_from_quota_survives_restart_before_bare_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "agent.local.yaml"
+            until = NOW + 7200
+
+            cfg1 = make_config()
+            cfg1.source_path = cfg_path
+            ch1 = make_channel(cfg1)
+            ch1._wall = lambda: NOW
+            ch1.is_coordinator = lambda **_: False
+            ch1._set_frozen(True, "quota", until=until)
+            admin_says(ch1, "/pause", message_id=10)
+            self.assertEqual(ch1._freeze_ref, "pause")
+
+            cfg2 = make_config()
+            cfg2.source_path = cfg_path
+            ch2 = make_channel(cfg2)
+            ch2._wall = lambda: NOW
+            ch2.is_coordinator = lambda **_: False
+            run(ch2._restore_freeze_state())
+            self.assertTrue(ch2._frozen)
+            self.assertEqual(ch2._freeze_ref, "pause")
+
+            admin_says(ch2, "/resume", message_id=11)
+            self.assertTrue(ch2._frozen)
+            self.assertEqual(ch2._freeze_ref, "quota")
+            self.assertEqual(ch2._freeze_until, until)
