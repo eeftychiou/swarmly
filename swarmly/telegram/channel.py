@@ -5150,10 +5150,10 @@ class AgentChannel:
             target = self._topic_coordinator(event).strip()
         except Exception:                          # noqa: BLE001 - a failed turn must still end
             target = ""
-        if target.lower() == str(alias or "").strip().lower():
+        if target.lstrip("@").lower() == str(alias or "").strip().lower():
             target = ""
         sender = str(event.author_username or "").strip().lstrip("@")
-        sender_text = f"@{sender}" if sender else (
+        sender_text = defuse_mentions(f"@{sender}") if sender else (
             f"user {event.author_id}" if event.author_id is not None else "a peer")
         request = " ".join(str(event.text or "").split())
         request = defuse_mentions(request)

@@ -107,28 +107,38 @@ class TestQuotaFailureTellsTheCoordinator(unittest.TestCase):
         self.assertTrue(kwargs.get("allow_when_frozen"))
 
     def test_the_notice_is_actionable_for_the_coordinator_only(self):
-        channel, _ = _topic_channel()
-        _request(channel)
-        notice = next(r["text"] for r in channel._test_sender.sent
-                      if "failed on quota" in r["text"])
-        coord_cfg = make_config(
-            agent={"name": "Claude_obot", "alias": "Claudebot", "bot_token": "1:T",
-                   "home_channel_id": GROUP, "admin_user_id": ADMIN_ID},
-            peers={"Hermes": "HermesBot", "Codex": "CodexBot"})
-        coordinator = make_channel(coord_cfg)
-        decision, reason = coordinator.should_respond(event(
-            notice, author_id=901, username="HermesBot", is_bot=True, thread_id=TOPIC,
-            message_id=156000))
-        self.assertTrue(decision, reason)
-        peer_cfg = make_config(
-            agent={"name": "CodexBot", "alias": "Codex", "bot_token": "2:T",
-                   "home_channel_id": GROUP, "admin_user_id": ADMIN_ID},
-            peers={"Claudebot": "@Claude_obot", "Hermes": "HermesBot"})
-        peer = make_channel(peer_cfg)
-        decision, reason = peer.should_respond(event(
-            notice, author_id=901, username="HermesBot", is_bot=True, thread_id=TOPIC,
-            message_id=156000))
-        self.assertFalse(decision, reason)
+        cases = (
+            {"author_id": ADMIN_ID, "username": "alice", "is_bot": False},
+            {"author_id": 202, "username": "CodexBot", "is_bot": True},
+        )
+        for sender in cases:
+            with self.subTest(sender=sender["username"]):
+                channel, _ = _topic_channel()
+                _request(channel, **sender)
+                notice = next(r["text"] for r in channel._test_sender.sent
+                              if "failed on quota" in r["text"])
+                coord_cfg = make_config(
+                    agent={"name": "Claude_obot", "alias": "Claudebot", "bot_token": "1:T",
+                           "home_channel_id": GROUP, "admin_user_id": ADMIN_ID},
+                    peers={"Hermes": "HermesBot", "Codex": "CodexBot"})
+                coordinator = make_channel(coord_cfg)
+                decision, reason = coordinator.should_respond(event(
+                    notice, author_id=901, username="HermesBot", is_bot=True, thread_id=TOPIC,
+                    message_id=156000))
+                self.assertTrue(decision, reason)
+                peer_cfg = make_config(
+                    agent={"name": "CodexBot", "alias": "Codex", "bot_token": "2:T",
+                           "home_channel_id": GROUP, "admin_user_id": ADMIN_ID},
+                    peers={"Claudebot": "@Claude_obot", "Hermes": "HermesBot"})
+                peer = make_channel(peer_cfg)
+                decision, reason = peer.should_respond(event(
+                    notice, author_id=901, username="HermesBot", is_bot=True, thread_id=TOPIC,
+                    message_id=156000))
+                self.assertFalse(decision, reason)
+                if sender["is_bot"]:
+                    # The peer sender is named in the notice but never pinged.
+                    self.assertIn("CodexBot", notice)
+                    self.assertNotIn("@CodexBot", notice)
 
     def test_nothing_is_returned_or_reassigned_automatically(self):
         channel, _ = _topic_channel()
