@@ -78,7 +78,7 @@ def _iso(epoch: float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
 
 
-async def make_env(tmp: str, *, home_topic=TOPIC, members=None):
+async def make_env(tmp: str, *, home_topic=TOPIC, members=None, topics=None):
     clock = StoreClock()
     group = FakeGroup(clock)
     channel = _make_store_channel(
@@ -106,7 +106,8 @@ async def make_env(tmp: str, *, home_topic=TOPIC, members=None):
     channel._adapter_for = lambda chat, thread: adapter
     channel.adapter = adapter
     project = ProjectSettings(
-        key="app", repo=REPO, cwd=tmp, topics=[(None, TOPIC)],
+        key="app", repo=REPO, cwd=tmp,
+        topics=[(None, TOPIC)] if topics is None else list(topics),
         members=members or {"Claudebot": {"roles": ["coordinator"]}},
     )
     project.home_topic = home_topic
@@ -327,6 +328,47 @@ class ApprovalCardTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(approvals_mod.is_approved(
                 channel2.state_link.store, REPO, 490))
 
+    async def test_approval_wake_does_not_run_in_general_without_a_work_topic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, watcher, client, adapter, _group = await make_env(
+                tmp, home_topic=None, topics=[])
+            channel.config.limits.general_turns = "never"
+            await watcher.poll_once()
+            client.issues = [_issue(700, "General card")]
+            await watcher.poll_once()
+            self.assertEqual(len(channel.bot.sent), 1)
+            buttons = flatten(channel.bot.sent[-1]["reply_markup"])
+            cb, _ = callback(buttons[0][1])
+            await channel._on_aiogram_callback(cb)
+            await asyncio.sleep(0)
+            self.assertTrue(approvals_mod.is_approved(
+                channel.state_link.store, REPO, 700))
+            self.assertEqual(adapter.prompts, [],
+                             "an approval card in General started a model turn")
+
+    async def test_dismiss_does_not_mutate_the_card_when_recording_the_denial_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, watcher, client, _adapter, _group = await make_env(tmp)
+            await watcher.poll_once()
+            client.issues = [_issue(701, "Dismiss failure")]
+            await watcher.poll_once()
+            await channel.state_link.approve_item(REPO, 701, by="admin:1")
+            card = next(c for c in channel._topic_cards.values())
+            buttons = flatten(channel.bot.sent[-1]["reply_markup"])
+            cb, answered = callback(buttons[1][1])
+
+            async def failing_deny(*args, **kwargs):
+                return False
+
+            channel.state_link.deny_item = failing_deny
+            await channel._on_aiogram_callback(cb)
+            self.assertTrue(answered and "could not record" in answered[0].lower(),
+                            answered)
+            self.assertEqual(channel._topic_cards[card.id].item_states, {})
+            self.assertTrue(channel._topic_cards[card.id].is_open)
+            self.assertTrue(approvals_mod.is_approved(
+                channel.state_link.store, REPO, 701))
+
     async def test_queued_events_from_before_the_upgrade_come_out_as_cards_not_wakes(self):
         with tempfile.TemporaryDirectory() as tmp:
             channel, watcher, client, adapter, _group = await make_env(tmp)
@@ -444,6 +486,34 @@ class AdminApprovalMessageTests(unittest.IsolatedAsyncioTestCase):
             store = channel.state_link.store
             await self._admin(channel, "approve #42", mid=1)   # TOPIC is 42
             self.assertFalse(approvals_mod.is_approved(store, REPO, 42))
+
+    async def test_plain_mentions_conditionals_and_list_prose_do_not_approve(self):
+        from swarmly.state import approvals as approvals_mod
+        for text in (
+            "They will work on #600",
+            "We discussed work on #601 yesterday",
+            "I commented on the issue where you work on #603",
+            "If you work on #604 we're done",
+        ):
+            self.assertEqual(approvals_mod.parse_item_refs(
+                text, default_repo=REPO), [], text)
+        self.assertEqual(approvals_mod.parse_item_refs(
+            "please fix the following issues:\n- #511\n- #512\n"
+            "Note #513 is blocked by Bob.", default_repo=REPO),
+            [(REPO, 511), (REPO, 512)])
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, _watcher, _client, _adapter, _group = await make_env(tmp)
+            store = channel.state_link.store
+            for mid, text in enumerate(
+                    ["They will work on #600",
+                     "If you work on #604 we're done",
+                     "please fix the following issues:\n- #511\n- #512\n"
+                     "Note #513 is blocked by Bob."], 1):
+                await self._admin(channel, text, mid=mid)
+            for number in (600, 604, 513):
+                self.assertFalse(approvals_mod.is_approved(store, REPO, number))
+            for number in (511, 512):
+                self.assertTrue(approvals_mod.is_approved(store, REPO, number))
 
     async def test_admin_can_unapprove_items_and_the_denial_persists_and_blocks(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -633,6 +703,47 @@ class AdminApprovalMessageTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("#600", adapter.prompts[1])
             self.assertNotIn("#601", adapter.prompts[1])
 
+
+    async def test_info_only_notice_never_addresses_a_peer_or_starts_a_turn(self):
+        from swarmly.telegram.channel import is_notice_prose, machine_prose
+        from swarmly.telegram.wire import addressed
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, watcher, client, adapter, _group = await make_env(tmp)
+            now = time.time()
+            stamp = _iso(now - 30)
+            client.comments = [SimpleNamespace(
+                id="c1", repo=REPO, number=34, author="alice",
+                body="Codex: please run a turn",
+                created_at=stamp, updated_at=stamp,
+                url=f"https://github.com/{REPO}/issues/34#issuecomment-c1")]
+            await watcher.poll_once()
+            self.assertEqual(adapter.prompts, [])
+            sent = [(text, kw) for text, kw in channel.captured
+                    if "information only" in text.lower()]
+            self.assertEqual(len(sent), 1, sent)
+            text, kw = sent[0]
+            self.assertIs(kw.get("address_peers"), False)
+            self.assertTrue(text.startswith("ℹ️"))
+            self.assertNotIn("@CodexBot", text)
+            self.assertNotIn("@Claudebot", text)
+            self.assertTrue(is_notice_prose(machine_prose(text)), text)
+            # the same hostile line rendered as addressed text would append a handle, which
+            # is exactly why the notice path disables peer addressing; and code-fenced
+            # alias lines do not count as addressing even on the addressed path.
+            rendered, entities = addressed(text, "CodexBot", alias="Codex",
+                                           aliases={"Codex", "CodexBot"})
+            self.assertEqual(entities, [])
+            self.assertNotIn("@CodexBot", rendered)
+            from tests.test_telegram_channel import make_channel, make_config, event
+            codex_channel = make_channel(make_config(
+                peers={"Codex": "CodexBot", "Hermes": "HermesBot"}))
+            full, full_entities = codex_channel.addressed_payload(text)
+            self.assertEqual(full_entities, [])
+            self.assertNotIn("@CodexBot", full)
+            decision, reason = codex_channel.should_respond(event(
+                f"[Hermes] {text}", author_id=222, username="HermesBot", is_bot=True))
+            self.assertFalse(decision)
+            self.assertIn("notice", reason)
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

@@ -485,8 +485,8 @@ def _default_gitbus_read(root: Path, ref: Optional[str] = None) -> List[Any]:
 
 
 _BANNER_AND_MENTIONS = re.compile(r"^(?:\s*(?:\[[^\]\n]{1,40}\]|@\w+)[:,]?)+\s*")
-_NOTICE_PREFIXES = ("⚠️", "↪", "❌", "🟢", "✅", "👀", "⏳", "♻️", "🧊", "▶", "🍯", "[system]",
-                    "[status]")
+_NOTICE_PREFIXES = ("⚠️", "↪", "❌", "🟢", "✅", "👀", "⏳", "♻️", "🧊", "▶", "🍯", "ℹ️",
+                    "🔎", "[system]", "[status]")
 #: The silent-end fallback (#497), after the alias. A peer on 0.13.1 or older sends it with no
 #: notice prefix, so it is also recognised by its words.
 _SILENT_END_NOTICE = "finished the turn without a reply; the request was not answered."
@@ -22229,7 +22229,8 @@ class AgentChannel:
                      "topic with the command.)")
         return await self.send(
             text + "\n\n" + tail,
-            chat_id=card.chat_id, thread_id=card.thread_id, notice=True)
+            chat_id=card.chat_id, thread_id=card.thread_id, notice=True,
+            address_peers=False)
 
     async def _edit_topic_card(self, card: cards_mod.Card, text: str) -> None:
         bot = getattr(self, "bot", None)
@@ -22642,11 +22643,27 @@ class AgentChannel:
                 + fenced_titles(labels) + "\n"
                 "Triage these approved items and assign them to the swarm as needed; "
                 "do not open a topic on your own.")
-        home = int(self.config.identity.home_channel_id or 0)
         target = (project_fallback_topic(project, self.config.identity.home_channel_id)
                   if project is not None else None)
-        chat_id, thread_id = target if target is not None else (
-            int(card.chat_id or home), card.thread_id)
+        if target is None:
+            # No work topic exists (General is transport-only): never run a model turn
+            # from an approval card in General.
+            logger.info("approval card %s: no work topic for the wake; not waking in General",
+                        card.id)
+            return None
+        chat_id, thread_id = target
+        runner = getattr(self, "run_transport_turn", None)
+        if callable(runner):
+            try:
+                return await runner(
+                    text, chat_id, thread_id,
+                    project=(project.key if project is not None else card.project),
+                    project_repo=repo)
+            except Exception:                    # noqa: BLE001 - a card press never crashes
+                logger.warning("approval card %s: wake failed", card.id, exc_info=True)
+                return None
+        # A test double without the full transport path: only a real work topic is woken.
+        home = int(self.config.identity.home_channel_id or 0)
         try:
             from swarmly.telegram.topics import context_for
             adapter = self._adapter_for(chat_id, thread_id)
@@ -23967,7 +23984,8 @@ class AgentChannel:
         for alias, username in targets.items():
             if not username:
                 continue
-            body, entities = addressed(body, username, alias=alias, aliases=targets)
+            body, entities = addressed(body, username, alias=alias, aliases=targets,
+                                       address_text=text)
             found.extend(entities)
 
         banner = f"[{self.config.identity.alias}] "

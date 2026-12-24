@@ -2208,7 +2208,8 @@ class GitHubWatcher:
             return False
         body = "ℹ️ Information only (no turn) — " + str(text or "")
         try:
-            await send(body, chat_id=chat_id, thread_id=thread_id, notice=True)
+            await send(body, chat_id=chat_id, thread_id=thread_id, notice=True,
+                       address_peers=False)
             return True
         except Exception:                          # noqa: BLE001 - a notice never fails a poll
             logger.warning("github: could not post an information-only notice", exc_info=True)
@@ -2708,7 +2709,8 @@ class GitHubWatcher:
         if self.channel is None:
             return                           # the CLI path has nowhere to say it
         try:
-            await self.channel.send(text, chat_id=chat_id, thread_id=thread_id, notice=True)
+            await self.channel.send(text, chat_id=chat_id, thread_id=thread_id,
+                                    notice=True, address_peers=False)
         except Exception:                           # noqa: BLE001 - a notice never fails a poll
             logger.warning("github: could not post the status notice", exc_info=True)
 
@@ -3004,7 +3006,7 @@ class GitHubWatcher:
                 chat, thread = await self._event_place(project, repo, number)
                 try:
                     await self.channel.send(f"🔎 {text}", chat_id=chat, thread_id=thread,
-                                            silent=True, notice=True)
+                                            silent=True, notice=True, address_peers=False)
                 except Exception:                         # noqa: BLE001
                     logger.warning("PR check: could not post the finding for #%s", number)
         if changed:

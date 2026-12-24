@@ -82,6 +82,44 @@ _QUESTION_START = re.compile(
     r"(?i)^(?:what|how|why|where|who|when|which|whose|is|are|was|were|do|does|did|"
     r"can|could|should|would|will|shall|may|might|has|have|had)\b")
 _LIST_HINT = re.compile(r"(?i)\b(?:following|the\s+following|these|below)\b")
+_BULLET_LINE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+")
+_ADDRESS_PREFIX = re.compile(r"^(?:\s*(?:\[[^\]\n]{1,40}\]|@\w+))[:,]?\s*")
+_REQUEST_OPENER = re.compile(
+    r"(?i)^\s*(?:(?:please\s+)?(?:can\s+you|could\s+you|would\s+you)\s+(?:please\s+)?|"
+    r"(?:please\s+)?(?:i\s+want\s+you\s+to|i'd\s+like\s+you\s+to|i\s+need\s+you\s+to|"
+    r"let's|lets|go\s+ahead\s+and)\s+|please\s+|you\s+should\s+|just\s+)?"
+    r"(?:work\s+on|approve|fix|handle|take(?:\s+on)?|start|implement|investigate|"
+    r"look\s+into|go\s+ahead\s+with|proceed\s+with|pick\s+up|tackle|do|assign|claim|own|"
+    r"review)\b")
+
+
+def _has_request_opener(text: str) -> Optional[re.Match]:
+    """A request verb anchored at the start of a clause (after an address/please)."""
+    probe = str(text or "")
+    while True:
+        found = _ADDRESS_PREFIX.match(probe)
+        if found is None or found.end() == 0:
+            break
+        probe = probe[found.end():]
+    return _REQUEST_OPENER.match(probe)
+
+
+def _only_refs_remainders(clause: str, refs: Sequence[Tuple[int, int, Any, Any]],
+                          offset: int) -> bool:
+    """Whether a continuation clause holds only refs and list glue (no prose)."""
+    pieces = []
+    last = 0
+    for start, end, _repo, _num in sorted(refs, key=lambda row: row[0]):
+        rel_s, rel_e = start - offset, end - offset
+        if rel_s < last:
+            continue
+        pieces.append(clause[last:rel_s])
+        last = max(last, rel_e)
+    pieces.append(clause[last:])
+    rest = " ".join(pieces)
+    rest = re.sub(r"(?i)\b(?:and|or|also|plus|too|then|item|items|issue|issues)\b", " ", rest)
+    rest = re.sub(r"[\s,;:.!?()\-–—\[\]]+", "", rest)
+    return rest == ""
 
 
 def _unquoted(text: Any) -> str:
@@ -110,10 +148,9 @@ def _is_question(sentence: str) -> bool:
     if text.endswith("?"):
         return True
     if _QUESTION_START.match(text):
-        # "do work on #500" is an imperative, not a question.
-        if not re.match(r"(?i)^do\s+(?:work|fix|approve|handle|take|start|implement|"
-                        r"investigate|look|go|proceed|pick|tackle|assign|claim|own|review)\b",
-                        text):
+        # A polite request opener ("can you work on #500", "do work on #500") is a request,
+        # not a question; only a question mark or an unanchored interrogative is a question.
+        if _has_request_opener(text) is None:
             return True
     return False
 
@@ -196,20 +233,37 @@ def _approved_in_sentence(sentence: str, default_repo: str, *,
     active: Optional[bool] = None
     for cstart, cend, ctext in _clauses(sentence):
         crefs = [row for row in refs if cstart <= row[0] < cend]
-        verbs = [m for m in _REQUEST_VERB.finditer(ctext)
-                 if not _UNREQUEST.search(ctext[max(0, m.start() - 12):m.end() + 8])]
-        clean = any(not _NEGATION.search(ctext[:m.start()]) for m in verbs)
-        if clean:
+        opener = _has_request_opener(ctext)
+        has_neg = bool(_NEGATION.search(_UNREQUEST.sub("", ctext)))
+        has_unrequest = bool(_UNREQUEST.search(ctext))
+        # An anchored request opens approval for this clause; a verb in a relative,
+        # subordinate, conditional or third-person clause does not.
+        if opener is not None:
+            clause_active = True
+            after = ctext[opener.end():]
+            if has_unrequest or _NEGATION.search(_UNREQUEST.sub("", after)):
+                active = False       # a negation after the verb blocks continuations
+            else:
+                active = True
+            # even with a later negation, refs before it in this clause may pass
+        elif has_unrequest or has_neg or re.search(r"(?i)\b\w*(?:work|fix|approve|handle|"
+                                                    r"take|start|implement|investigate|"
+                                                    r"review|assign|claim|own)\w*\b",
+                                                    ctext):
+            clause_active = False
+            active = False
+        elif list_mode:
+            clause_active = True
             active = True
-        elif verbs:
-            active = False
-        elif _NEGATION.search(_UNREQUEST.sub("", ctext)):
-            active = False
-        elif _UNREQUEST.search(ctext):
-            active = False
-        elif list_mode and active is None:
-            active = True
-        if not crefs or active is not True:
+        else:
+            clause_active = active is True
+            if clause_active and crefs and not _only_refs_remainders(ctext, crefs, cstart):
+                clause_active = False
+                active = False
+            elif clause_active and not crefs:
+                # glue-only or prose-only clause: let a ref-bearing continuation decide
+                pass
+        if not crefs or not clause_active:
             continue
         for start, _end, raw_repo, num in crefs:
             local = ctext[:start - cstart]
@@ -261,24 +315,26 @@ def parse_item_refs(text: str, default_repo: str = "",
         if not line:
             list_mode = False
             continue
+        bullet = bool(_BULLET_LINE.match(raw_line))
+        if list_mode and not bullet:
+            list_mode = False
         line_pairs: List[Tuple[str, int]] = []
         for sentence in _sentences(line):
             extra: List[Tuple[int, int, str, int]] = []
-            if list_mode and repo_default:
+            if list_mode and bullet and repo_default:
                 found = re.match(r"^(?:[-*•]|\d+[.)])?\s*#?(\d{1,7})\b", sentence)
                 if found and not _NEGATION.search(sentence[:found.start(1)]):
                     extra.append((found.start(1), found.end(1), repo_default,
                                   int(found.group(1))))
             pairs = _approved_in_sentence(
-                sentence, repo_default, list_mode=list_mode, extra=extra)
+                sentence, repo_default, list_mode=bool(list_mode and bullet),
+                extra=extra)
             add(pairs)
             line_pairs.extend(pairs)
-        has_verb = bool(_REQUEST_VERB.search(line)) and not _UNREQUEST.search(line)
-        if has_verb and (_LIST_HINT.search(line)
-                         or line.rstrip().endswith(":") or ":" in line):
+        opened = _has_request_opener(line.lstrip("-*•0123456789.) ")) is not None
+        if opened and _LIST_HINT.search(line):
             list_mode = True
-        elif list_mode and not re.match(r"^\s*(?:[-*•]|\d+[.)])", line) \
-                and not line_pairs and not _HAS_REF_LINE(line):
+        elif list_mode and not bullet:
             list_mode = False
     return out
 
