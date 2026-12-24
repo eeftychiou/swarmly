@@ -1027,6 +1027,72 @@ def _enrich_drift(drift: Dict[str, Any], *, snapshots: Sequence[Snapshot] = (),
     return drift
 
 
+def _valid_quarantine_id(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return False
+    return value != 0
+
+
+def verify_quarantine_record(
+    alias: Any, record: Any, *,
+    desk_id: Any = None,
+    desk_alias: str = "",
+    inbound_evidence: Optional[Mapping[Any, Mapping[str, Any]]] = None,
+    allow_peer_inbound: bool = False,
+) -> bool:
+    """Verify a shared ``quarantine/<alias>`` record (#570, #951)."""
+    if not isinstance(record, Mapping):
+        return False
+    target_id = record.get("target_id")
+    sender_id = record.get("sender_id")
+    evidence = record.get("evidence")
+    writer = str(record.get("_writer") or "").strip().lower()
+    alias_l = str(alias or "").strip().lower()
+    if not alias_l:
+        return False
+    if target_id is not None and not _valid_quarantine_id(target_id):
+        return False
+    if desk_id is not None and (
+            (target_id is not None and str(target_id) == str(desk_id))
+            or (sender_id is not None and str(sender_id) == str(desk_id))
+            or (desk_alias and alias_l == desk_alias)):
+        return False
+    elif desk_alias and alias_l == desk_alias:
+        return False
+    seen_by = str(record.get("seen_by") or "").strip().lower()
+    if record.get("self") or seen_by == alias_l:
+        return bool(writer) and writer == alias_l
+    if not (_valid_quarantine_id(record.get("chat_id"))
+            and _valid_quarantine_id(record.get("message_id"))):
+        return False
+    if not _valid_quarantine_id(sender_id):
+        return False
+    if (not isinstance(evidence, (list, tuple)) or not evidence
+            or not all(isinstance(item, str) for item in evidence)):
+        return False
+    if inbound_evidence is not None:
+        own = inbound_evidence.get((record.get("chat_id"), record.get("message_id")))
+        if not own:
+            return False
+        own_sender, own_evidence = own.get("sender_id"), own.get("evidence")
+        if not _valid_quarantine_id(own_sender):
+            return False
+        if str(own_sender) != str(sender_id):
+            return False
+        if str(own.get("sender") or "").lower() != alias_l:
+            return False
+        if desk_id is not None and str(own_sender) == str(desk_id):
+            return False
+        if (not isinstance(own_evidence, (list, tuple))
+                or not all(isinstance(item, str) for item in own_evidence)):
+            return False
+        return bool(set(evidence) & set(own_evidence))
+    if allow_peer_inbound:
+        # Desk has no _inbound_evidence: require an authenticated non-target peer writer.
+        return bool(writer) and writer != alias_l and (not seen_by or writer == seen_by)
+    return False
+
+
 def fold_quarantine_view(
     shared: Optional[Mapping[str, Any]], *,
     sticky: Optional[Mapping[str, Any]] = None,

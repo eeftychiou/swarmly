@@ -16913,9 +16913,15 @@ class AgentChannel:
                 desk_alias=self._desk_alias(),
                 remember_fn=_remember,
             )
-        except Exception:                              # noqa: BLE001 - never stop routing
+        except Exception:                              # noqa: BLE001 - fail closed to sticky/local
             logger.warning("quarantine: the shared view could not be folded", exc_info=True)
             records = {}
+            for a, rec in (self._sticky_quarantine or {}).items():
+                if isinstance(rec, dict) and not self._quarantine_released_event(rec, a):
+                    records[str(a).lower()] = dict(rec)
+            for a, rec in (getattr(self, "_local_quarantine", None) or {}).items():
+                if isinstance(rec, dict) and not self._quarantine_released_event(rec, a):
+                    records[str(a).lower()] = dict(rec)
         if changed:
             self._save_quarantine()
         return records
@@ -17089,50 +17095,15 @@ class AgentChannel:
 
     def _quarantine_verified(self, alias: str, record: Any) -> bool:
         """A shared record counts only if its store writer or our own copy backs it."""
-        if not isinstance(record, dict):
-            return False
+        from swarmly.telegram import webui
         desk_id = getattr(getattr(self.config, "desk", None), "user_id", None)
-        desk_alias = self._desk_alias()
-        target_id = record.get("target_id")
-        sender_id = record.get("sender_id")
-        evidence = record.get("evidence")
-        writer = str(record.get("_writer") or "").strip().lower()
-        if target_id is not None and not self._valid_quarantine_id(target_id):
-            return False                     # a malformed value is not evidence
-        if desk_id is not None and (
-                (target_id is not None and str(target_id) == str(desk_id))
-                or (sender_id is not None and str(sender_id) == str(desk_id))
-                or (desk_alias and str(alias).lower() == desk_alias)):
-            return False                          # the desk is never quarantined
-        if (record.get("self")
-                or str(record.get("seen_by") or "").lower() == str(alias).lower()):
-            # Only the bot the store says wrote the key may self-quarantine: a peer's
-            # value in quarantine/<alias> is not evidence that alias tripped (#570 B1).
-            return bool(writer) and writer == str(alias).lower()
-        if not (self._valid_quarantine_id(record.get("chat_id"))
-                and self._valid_quarantine_id(record.get("message_id"))):
-            return False
-        if not self._valid_quarantine_id(sender_id):
-            return False                     # missing ids match each other, not the message
-        if (not isinstance(evidence, (list, tuple))
-                or not all(isinstance(item, str) for item in evidence)):
-            return False
-        own = self._inbound_evidence.get((record.get("chat_id"), record.get("message_id")))
-        if not own:
-            return False
-        own_sender, own_evidence = own.get("sender_id"), own.get("evidence")
-        if not self._valid_quarantine_id(own_sender):
-            return False
-        if str(own_sender) != str(sender_id):
-            return False
-        if str(own.get("sender") or "").lower() != str(alias).lower():
-            return False                     # the copy must be a message from the key's alias
-        if desk_id is not None and str(own_sender) == str(desk_id):
-            return False
-        if (not isinstance(own_evidence, (list, tuple))
-                or not all(isinstance(item, str) for item in own_evidence)):
-            return False
-        return bool(set(evidence) & set(own_evidence))
+        return webui.verify_quarantine_record(
+            alias, record,
+            desk_id=desk_id,
+            desk_alias=self._desk_alias(),
+            inbound_evidence=self._inbound_evidence,
+            allow_peer_inbound=False,
+        )
 
     def _is_quarantined(self, alias: Any) -> bool:
         wanted = str(alias or "").strip().lower()

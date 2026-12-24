@@ -259,9 +259,19 @@ class DeskState:
         from swarmly.telegram import admin_release, webui
         shared = getattr(self.link, "quarantine", None) or {}
         releases = getattr(self.link, "quarantine_releases", None) or {}
-        public_key = str(getattr(getattr(self.channel.config, "security", None),
-                                 "admin_public_key", "") or "").strip()
-        verify_fn = getattr(self.channel, "_quarantine_verified", None)
+        public_key = str(
+            getattr(self.config, "admin_public_key", "")
+            or getattr(getattr(self.channel.config, "security", None), "admin_public_key", "")
+            or ""
+        ).strip()
+        desk_alias = str(getattr(self.config, "name", "") or "").strip().lower()
+        channel_verify = getattr(self.channel, "_quarantine_verified", None)
+
+        def _verify(alias: str, record: Any) -> bool:
+            if callable(channel_verify):
+                return bool(channel_verify(alias, record))
+            return webui.verify_quarantine_record(
+                alias, record, desk_alias=desk_alias, allow_peer_inbound=True)
 
         def _released(record: Any, alias: str) -> bool:
             ev = str((record or {}).get("event") or "").strip()
@@ -274,7 +284,7 @@ class DeskState:
         return webui.fold_quarantine_view(
             shared,
             released_fn=_released,
-            verify_fn=(verify_fn if callable(verify_fn) else None),
+            verify_fn=_verify,
         )
 
     def admin_inbox_topic_id(self) -> Optional[int]:

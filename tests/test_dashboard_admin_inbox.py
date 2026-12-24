@@ -213,36 +213,64 @@ class DashboardAdminInboxTests(unittest.TestCase):
         from swarmly.telegram.desk.state import DeskState
         private, public = admin_release.generate_keypair()
         with tempfile.TemporaryDirectory() as tmp:
-            ch = self._channel(tmp=tmp)
-            ch.config.security.admin_public_key = public
-            link = types.SimpleNamespace(
-                quarantine={"codex": {"event": "g:99", "since": 10.0, "reason": "honeytoken"}},
-                quarantine_releases={"g:99": {"event": "g:99", "aliases": ["codex"], "signature": "forged"}},
+            # Real DeskState(DeskConfig(..., admin_public_key=public)) — no stubs
+            dcfg = DeskConfig(
+                bot_token="123456:TEST",
+                name="DeskBot",
+                home_channel_id=GROUP,
+                admin_user_id=ADMIN_ID,
+                state_dir=Path(tmp),
+                admin_public_key=public,
             )
-            ds = DeskState.__new__(DeskState)
-            ds.channel = ch
-            ds.link = link
+            ds = DeskState(dcfg)
+            ds.link.quarantine = {
+                "codex": {
+                    "event": "g:99", "since": 10.0, "reason": "honeytoken",
+                    "self": True, "_writer": "codex",
+                },
+                "forged": {
+                    "event": "g:100", "since": 10.0, "reason": "honeytoken",
+                    "self": True, "_writer": "evil",
+                },
+                "inbound_peer": {
+                    "event": "g:101", "since": 11.0, "reason": "honeytoken",
+                    "seen_by": "antigravity", "_writer": "antigravity",
+                    "chat_id": GROUP, "message_id": 55, "sender_id": 777,
+                    "evidence": ["ht-1"],
+                },
+            }
+            ds.link.quarantine_releases = {
+                "g:99": {"event": "g:99", "aliases": ["codex"], "signature": "forged"},
+            }
 
-            # 1. Unverified quarantine record is excluded
-            ch._quarantine_verified = lambda a, r: False
-            self.assertEqual(ds.quarantine_view(), {})
+            # 1. Forged self-quarantine rejected; genuine self + peer-inbound kept; forged release ignored
+            q_view = ds.quarantine_view()
+            self.assertIn("codex", q_view)
+            self.assertIn("inbound_peer", q_view)
+            self.assertNotIn("forged", q_view)
 
-            # 2. Verified quarantine record + forged/unsigned release stays quarantined
-            ch._quarantine_verified = lambda a, r: True
-            self.assertIn("codex", ds.quarantine_view())
-
-            # 3. Signed release covers codex -> released
+            # 2. Signed release covers codex -> released
             signed = admin_release.sign_release("g:99", ["codex"], private, at=20.0)
-            link.quarantine_releases["g:99"] = signed
-            self.assertEqual(ds.quarantine_view(), {})
+            ds.link.quarantine_releases["g:99"] = signed
+            q_view2 = ds.quarantine_view()
+            self.assertNotIn("codex", q_view2)
+            self.assertIn("inbound_peer", q_view2)
 
-            # 4. Malformed record / raising released_fn in fold_quarantine_view never raises
+            # 3. Malformed record / raising released_fn in fold_quarantine_view never raises
             def _boom(rec, alias):
                 raise ValueError("malformed")
 
             folded = webui.fold_quarantine_view(
                 {"bad": {"event": "x"}}, released_fn=_boom, verify_fn=lambda a, r: True)
             self.assertEqual(folded, {})
+
+            # 4. Channel._quarantine_view outer fallback preserves sticky/local records
+            ch = self._channel(tmp=tmp)
+            ch._sticky_quarantine["codex"] = {"event": "g:1", "since": 5.0}
+            with unittest.mock.patch.object(
+                    webui, "fold_quarantine_view", side_effect=RuntimeError("boom")):
+                fallback = ch._quarantine_view()
+            self.assertIn("codex", fallback)
 
     def test_release_card_summary_hides_event_and_mismatched_alias_and_stale_poster_status(self):
         from swarmly.telegram.desk.state import DeskState
