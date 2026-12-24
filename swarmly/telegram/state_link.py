@@ -683,6 +683,7 @@ class StateLink:
         async def record() -> None:
             done_items: List[str] = []
             refusals: List[Tuple[str, str]] = list(malformed)
+            move_cards: List[Tuple[int, str, str]] = []
             try:
                 async with self.topic_lock:
                     ops = self._ops(thread_id, check_duplicate=True)
@@ -690,7 +691,31 @@ class StateLink:
                     topic = ops.topic(thread_id, name)
                     start = len(topic.history)
                     done = ops.apply(topic, lines, by)
-                    refusals += self._line_refusals(lines, done)
+                    raw_refusals = self._line_refusals(lines, done)
+                    for line, said in zip(lines, done):
+                        if (isinstance(said, str) and said.startswith("refused:")
+                                and getattr(line, "role", None) == "work"
+                                and getattr(line, "ref", None)):
+                            m_owner = re.search(r"is tracked in topic (-?\d+)\b", said)
+                            owner_tid = (int(m_owner.group(1)) if m_owner
+                                         else self._open_work_topic(
+                                             line.ref, exclude_thread_id=thread_id))
+                            if owner_tid is not None:
+                                move_cards.append((
+                                    int(owner_tid), str(line.ref),
+                                    str(getattr(line, "title", "") or "")))
+                    if move_cards:
+                        from swarmly.github.monitor_text import safe_title
+                        by_tid = {tid: (self._topic_title(chat_id, tid) or "another topic")
+                                  for tid, _, _ in move_cards}
+                        for idx, (r_line, r_why) in enumerate(raw_refusals):
+                            for tid, title_s in by_tid.items():
+                                marker = f"is tracked in topic {tid}"
+                                if marker in r_why:
+                                    r_why = r_why.replace(
+                                        marker, f"is open work in «{safe_title(title_s)}»")
+                            raw_refusals[idx] = (r_line, r_why)
+                    refusals += raw_refusals
                     done += [ops.link_agent(topic, alias, by) for alias in agents]
                     saved = await ops.save(thread_id, topic)
                     if saved:
@@ -702,6 +727,13 @@ class StateLink:
                 logger.warning("registry: the reply's lines were not recorded", exc_info=True)
                 return
             await self._report_refusals(chat_id, thread_id, refusals)
+            post_move = getattr(self.channel, "_post_move_refusal_card", None)
+            if callable(post_move):
+                for owner_tid, ref_s, title_s in move_cards:
+                    try:
+                        await post_move(chat_id, int(thread_id), owner_tid, ref_s, title_s)
+                    except Exception:                  # noqa: BLE001
+                        logger.debug("registry: could not post move refusal card", exc_info=True)
             self._settle_owed_items(done_items)
         task = asyncio.get_running_loop().create_task(record())
         self._tasks = getattr(self, "_tasks", set())
@@ -1335,6 +1367,268 @@ class StateLink:
             if result.applied:
                 logger.info("registry: linked PR %s#%s into topic %s", repo_s, number, thread_id)
             return bool(result.applied)
+
+    def _topic_title(self, chat_id: int, thread_id: int) -> str:
+        topics_mem = getattr(self.channel, "topics", None)
+        if topics_mem is not None and chat_id:
+            name = topics_mem.name(int(chat_id), int(thread_id))
+            if name:
+                return str(name).strip()
+        store = self.store
+        if store is not None:
+            data = store.read(K.topic(int(thread_id)))
+            if isinstance(data, dict) and data.get("title"):
+                return str(data["title"]).strip()
+        return ""
+
+    def open_work_items(self, thread_id: int) -> List[Dict[str, str]]:
+        """Open ``work`` links in *thread_id* (#949)."""
+        store = self.store
+        if store is None:
+            return []
+        data = store.read(K.topic(int(thread_id)))
+        if not isinstance(data, dict) or data.get("status") == "closed":
+            return []
+        items: List[Dict[str, str]] = []
+        for link in data.get("links") or []:
+            if not isinstance(link, dict):
+                continue
+            if link.get("role") != "work" or (link.get("status") or "open") != "open":
+                continue
+            ref = str(link.get("ref") or "").strip()
+            if not ref:
+                continue
+            items.append({
+                "ref": ref,
+                "title": str(link.get("title") or "").strip(),
+                "phase": str(link.get("phase") or "").strip(),
+                "kind": str(link.get("kind") or "").strip(),
+            })
+        return items
+
+    def eligible_move_targets(self, source_thread_id: int) -> List[Tuple[int, str]]:
+        """Open, same-project topics that can receive a moved item from *source_thread_id* (#949)."""
+        store = self.store
+        if store is None:
+            return []
+        gone = self._gone | self._closed
+        router = getattr(self.channel, "router", None)
+        home = int(self.channel.config.identity.home_channel_id or 0)
+        src_proj = (router.project_for(home, int(source_thread_id), include_disabled=True)
+                    if router is not None else None)
+        inbox_fn = getattr(self.channel, "_admin_inbox_topic", None)
+        inbox_tid = inbox_fn() if callable(inbox_fn) else None
+        pulse_fn = getattr(self.channel, "_is_pulse", None)
+        topics_mem = getattr(self.channel, "topics", None)
+        out: List[Tuple[int, str]] = []
+        for tid, data in self._topic_records():
+            if int(tid) == int(source_thread_id):
+                continue
+            if data.get("status") == "closed" or int(tid) in gone:
+                continue
+            if inbox_tid is not None and int(tid) == int(inbox_tid):
+                continue
+            if callable(pulse_fn) and home and pulse_fn(home, int(tid)):
+                continue
+            if src_proj is not None and router is not None:
+                tgt_proj = router.project_for(home, int(tid), include_disabled=True)
+                if tgt_proj is not None and tgt_proj.key != src_proj.key:
+                    continue
+            title = (str(data.get("title") or "").strip()
+                     or (topics_mem.name(home, int(tid)) if topics_mem and home else "")
+                     or f"Topic {tid}")
+            out.append((int(tid), title))
+        return out
+
+    async def link_as_reference(self, thread_id: int, ref: str, *,
+                                title: str = "", by: str = "admin") -> Tuple[bool, str]:
+        """Link *ref* as ``reference`` in *thread_id* (#949)."""
+        store = self.store
+        if store is None or not getattr(store, "ready", False) or not store.holds_lease():
+            return False, "Store is not ready or this bot does not hold the lease."
+        from swarmly.state.links import LinkLine
+        home = int(self.channel.config.identity.home_channel_id or 0)
+        name = (self.channel.topics.name(home, int(thread_id))
+                if getattr(self.channel, "topics", None) and home else "") or ""
+        async with self.topic_lock:
+            ops = self._ops(int(thread_id))
+            await store.refresh()
+            topic = ops.topic(int(thread_id), name)
+            done = ops.apply(topic, [LinkLine(ref=ref, role="reference", title=title)], by)
+            if done and str(done[0]).startswith("refused:"):
+                return False, str(done[0])
+            saved = await ops.save(int(thread_id), topic)
+            return (True, "linked") if saved else (False, "Could not save topic record.")
+
+    async def move_work_item(
+        self, source_thread_id: int, target_thread_id: int, ref: str, *,
+        by: str = "admin", expected_phase: str = "",
+    ) -> Tuple[bool, str, Dict[str, Any]]:
+        """Atomically move *ref* (and its PRs/owed rows) from *source* to *target* (#949)."""
+        store = self.store
+        if store is None or not getattr(store, "ready", False) or not store.holds_lease():
+            return False, "Store is not ready or this bot does not hold the lease.", {}
+        if int(source_thread_id) == int(target_thread_id):
+            return False, "Source and target topic are the same.", {}
+        home = int(self.channel.config.identity.home_channel_id or 0)
+        router = getattr(self.channel, "router", None)
+        if router is not None and home:
+            src_proj = router.project_for(home, int(source_thread_id), include_disabled=True)
+            tgt_proj = router.project_for(home, int(target_thread_id), include_disabled=True)
+            if src_proj is not None and tgt_proj is not None and src_proj.key != tgt_proj.key:
+                return (False,
+                        f"Cannot move between different projects ({src_proj.key} vs {tgt_proj.key}).",
+                        {})
+        from swarmly.state.records import Assignment, Change, Link, RecordError, Topic, now_iso
+        target_key = self._github_item_key(ref)
+        target_norm = str(ref or "").strip()
+
+        def _matches(link_ref: str) -> bool:
+            if target_key is not None:
+                return self._github_item_key(link_ref) == target_key
+            return str(link_ref or "").strip() == target_norm
+
+        async with self.topic_lock:
+            await store.refresh()
+            gone = self._gone | self._closed
+            if int(target_thread_id) in gone:
+                return False, "Target topic is closed or gone.", {}
+            src_raw = store.read(K.topic(int(source_thread_id)))
+            if not isinstance(src_raw, dict):
+                return False, "Facts changed: source topic record no longer exists.", {}
+            tgt_raw = store.read(K.topic(int(target_thread_id)))
+            if isinstance(tgt_raw, dict) and tgt_raw.get("status") == "closed":
+                return False, "Target topic is closed.", {}
+            try:
+                src_topic = Topic.from_dict(src_raw)
+                tgt_name = ((self.channel.topics.name(home, int(target_thread_id))
+                             if getattr(self.channel, "topics", None) and home else "")
+                            or f"Topic {target_thread_id}")
+                stamp = now_iso(self.clock)
+                tgt_topic = (Topic.from_dict(tgt_raw) if isinstance(tgt_raw, dict)
+                             else Topic(topic_id=int(target_thread_id), chat_id=home,
+                                        title=tgt_name, status="open",
+                                        opened_by=by, opened_at=stamp))
+            except RecordError as exc:
+                return False, f"Invalid topic record: {exc}", {}
+
+            src_link = next(
+                (l for l in src_topic.links
+                 if l.role == "work" and (l.status or "open") == "open" and _matches(l.ref)),
+                None,
+            )
+            if src_link is None:
+                return False, "Facts changed: item is no longer open work in the source topic.", {}
+            if expected_phase and str(src_link.phase or "") != expected_phase:
+                return (False,
+                        f"Facts changed: item phase is now {src_link.phase} (was {expected_phase}).",
+                        {})
+
+            # Identify linked PRs in source_topic belonging to this item.
+            open_non_pr = [l for l in src_topic.links
+                           if l.role == "work" and (l.status or "open") == "open"
+                           and l.kind != "pr"]
+            item_num_tag = f"#{target_key[1]}" if target_key else ""
+            to_move = [src_link]
+            for pr_link in src_topic.links:
+                if pr_link is src_link or pr_link.kind != "pr":
+                    continue
+                if pr_link.role != "work" or (pr_link.status or "open") != "open":
+                    continue
+                if len(open_non_pr) == 1 or (
+                        item_num_tag and item_num_tag in (pr_link.title or "")):
+                    to_move.append(pr_link)
+
+            moved_refs: List[str] = []
+            moved_phase = str(src_link.phase or "development")
+            moved_title = str(src_link.title or src_link.ref)
+            for item in to_move:
+                moved_refs.append(item.ref)
+                copied_assignees = [
+                    Assignment(agent=a.agent, role=a.role,
+                               assigned_by=a.assigned_by, assigned_at=a.assigned_at)
+                    for a in item.assignees
+                ]
+                item_key = self._github_item_key(item.ref)
+                existing_tgt = next(
+                    (tl for tl in tgt_topic.links
+                     if (self._github_item_key(tl.ref) == item_key if item_key
+                         else tl.ref == item.ref)),
+                    None,
+                )
+                if existing_tgt is not None:
+                    existing_tgt.role = "work"
+                    existing_tgt.status = "open"
+                    existing_tgt.phase = item.phase or "development"
+                    existing_tgt.phase_at = item.phase_at or stamp
+                    existing_tgt.assignees = copied_assignees
+                    if item.title:
+                        existing_tgt.title = item.title
+                    existing_tgt.updated_by = by
+                    existing_tgt.updated_at = stamp
+                else:
+                    new_link = Link(
+                        id=tgt_topic.next_link_id(), provider=item.provider, kind=item.kind,
+                        ref=item.ref, role="work", title=item.title, status="open",
+                        phase=item.phase or "development", phase_at=item.phase_at or stamp,
+                        assignees=copied_assignees, added_by=by, added_at=stamp,
+                        updated_by=by, updated_at=stamp,
+                    )
+                    new_link.validate()
+                    tgt_topic.links.append(new_link)
+
+                # Leave a reference link in the old topic
+                src_topic.history.append(Change(
+                    at=stamp, field="status", old="work", to="reference", by=by, link=item.id))
+                item.role = "reference"
+                item.status = None
+                item.phase = None
+                item.phase_at = None
+                item.assignees = []
+                item.updated_by = by
+                item.updated_at = stamp
+
+            src_out = Topic.from_dict(src_topic.to_dict()).to_dict()
+            tgt_out = Topic.from_dict(tgt_topic.to_dict()).to_dict()
+            src_k = K.topic(int(source_thread_id))
+            tgt_k = K.topic(int(target_thread_id))
+
+            write_many = getattr(store, "write_many", None)
+            try:
+                if callable(write_many):
+                    results = await write_many([(src_k, src_out), (tgt_k, tgt_out)])
+                    if len(results) != 2 or not all(getattr(r, "applied", False) for r in results):
+                        if len(results) == 2:
+                            if getattr(results[0], "applied", False) and not getattr(results[1], "applied", False):
+                                await store.write(src_k, src_raw)
+                            elif getattr(results[1], "applied", False) and not getattr(results[0], "applied", False):
+                                await store.write(tgt_k, tgt_raw)
+                        return False, "Save failed; neither topic was changed.", {}
+                else:
+                    r1 = await store.write(src_k, src_out)
+                    if not getattr(r1, "applied", True):
+                        return False, "Save failed; neither topic was changed.", {}
+                    r2 = await store.write(tgt_k, tgt_out)
+                    if not getattr(r2, "applied", True):
+                        await store.write(src_k, src_raw)
+                        return False, "Save failed; neither topic was changed.", {}
+            except Exception as exc:                  # noqa: BLE001
+                return False, f"Save failed ({exc}); neither topic was changed.", {}
+
+            owed_warning = ""
+            owed_fn = getattr(self.channel, "owed_move_item", None)
+            if callable(owed_fn):
+                try:
+                    owed_fn(moved_refs, int(source_thread_id), int(target_thread_id))
+                except Exception as exc:                  # noqa: BLE001
+                    logger.warning("owed: could not move rows for %s", moved_refs, exc_info=True)
+                    owed_warning = f"Owed rows were not moved ({exc})."
+            return True, "moved", {
+                "title": moved_title,
+                "phase": moved_phase,
+                "moved_refs": moved_refs,
+                "owed_warning": owed_warning,
+            }
 
     def note_pin(self, chat_id: int, thread_id: Optional[int], refs: list,
                  author_id: Optional[int]) -> None:
