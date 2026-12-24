@@ -15270,19 +15270,60 @@ class AgentChannel:
             self.topics.touch(event.chat_id, event.thread_id)
             if in_home_channel:
                 self.state_link.topic_seen(event.thread_id)  # open again, if it was closed
-        # #967: an admin Telegram message naming a GitHub item approves it for LINK/ASSIGN/
-        # PHASE; a peer bot, own brief, transport wake or GitHub text never does.
+        # #967 / #971: an admin Telegram message clearly requesting work on / approving an
+        # item approves it; "unapprove #N" takes it back; a peer bot, own brief, transport
+        # wake or GitHub text never does.  /approve stays the protected-path command.
         if (event.text and not event.author_is_bot and not event.self_task
                 and not getattr(event, "from_model", False)
                 and self._is_admin_event(event)):
-            hook = getattr(self.state_link, "note_admin_approvals", None)
-            if callable(hook):
-                try:
-                    await hook(event.text, event.chat_id, event.thread_id,
-                               event.author_id)
-                except Exception:                      # noqa: BLE001 - never fail routing
-                    logger.warning("approvals: could not record an admin approval",
-                                   exc_info=True)
+            parsed_approval_cmd = parse_command(event.text or "")
+            is_protected_approve = bool(parsed_approval_cmd
+                                        and parsed_approval_cmd[0] == "approve")
+            approved: list = []
+            unapproved: list = []
+            if not is_protected_approve:
+                hook = getattr(self.state_link, "note_admin_approvals", None)
+                if callable(hook):
+                    try:
+                        approved = await hook(event.text, event.chat_id,
+                                              event.thread_id, event.author_id) or []
+                    except Exception:                  # noqa: BLE001 - never fail routing
+                        logger.warning("approvals: could not record an admin approval",
+                                       exc_info=True)
+                unhook = getattr(self.state_link, "note_admin_unapprovals", None)
+                if callable(unhook):
+                    try:
+                        unapproved = await unhook(
+                            event.text, event.chat_id, event.thread_id,
+                            event.author_id) or []
+                    except Exception:                  # noqa: BLE001 - never fail routing
+                        logger.warning("approvals: could not record an admin unapproval",
+                                       exc_info=True)
+            if approved or unapproved:
+                speaks = self._answers_for_swarm()
+                target = parsed_approval_cmd[1] if parsed_approval_cmd else None
+                if target:
+                    speaks = (speaks or target.lstrip("@").lower()
+                              == self.config.identity.name.lstrip("@").lower())
+                if speaks:
+                    if approved:
+                        names = ", ".join(f"{repo}#{int(num)}"
+                                          for repo, num in approved)
+                        await self.send(
+                            f"✅ Approved: {names}", chat_id=event.chat_id,
+                            thread_id=event.thread_id, notice=True, silent=True,
+                            address_peers=False)
+                    if unapproved:
+                        names = ", ".join(f"{repo}#{int(num)}"
+                                          for repo, num in unapproved)
+                        await self.send(
+                            f"✖️ Unapproved: {names}", chat_id=event.chat_id,
+                            thread_id=event.thread_id, notice=True, silent=True,
+                            address_peers=False)
+                if unapproved and not approved:
+                    # an admin unapproval is a transport action, not a model turn
+                    self.stats.handled += 1
+                    return None
         # Nothing to answer: no text and nothing attached is a service message (a topic opened
         # or renamed, a pin). It has taught the name above and is never a turn. Live, 25 Oct:
         # with registry routing the coordinator takes every person's message in a work topic,
@@ -22402,32 +22443,46 @@ class AgentChannel:
                     return await self._card_open(card, project, user_id)
                 return "That action is not for this card."
             if card.kind == cards_mod.APPROVAL:
+                if action not in ("approve", "dismiss"):
+                    return "That action is not for this card."
+                items = self._approval_card_items(card)
+                try:
+                    index = int(choice)
+                except (TypeError, ValueError):
+                    return "That item is not on this card."
+                if index < 0 or index >= len(items):
+                    return "That item is not on this card."
+                item = items[index]
+                state = str((card.item_states or {}).get(str(index)) or "")
+                if state in ("approved", "dismissed"):
+                    return "That item was already handled."
                 if action == "approve":
                     approved = await self._record_approval_decisions(
-                        card, user_id, approved=True)
-                    if card.items and not approved:
+                        card, user_id, approved=True, item_index=index)
+                    if not approved:
                         return "Could not record the approval; try again in a moment."
-                    card.state = cards_mod.HANDLED
-                    self._save_topic_cards()
-                    await self._edit_topic_card(
-                        card, self._topic_card_text(card)
-                        + "\n\n✅ Approved by the admin.")
-                    await self._wake_approved_items(card, approved)
-                    logger.info("approval card %s approved by %s: %s",
-                                card.id, user_id,
-                                ", ".join(str(i.get("number")) for i in approved))
-                    return "Approved."
-                if action == "dismiss":
+                    card.item_states[str(index)] = "approved"
+                    card.text = ((card.text or "").rstrip()
+                                 + f"\n\n✅ Approved: {safe_title(item['label'])}")
+                else:
                     await self._record_approval_decisions(
-                        card, user_id, approved=False)
-                    card.state = cards_mod.DISMISSED
-                    self._save_topic_cards()
-                    await self._edit_topic_card(
-                        card, self._topic_card_text(card)
-                        + "\n\n✖️ Dismissed by the admin.")
-                    logger.info("approval card %s dismissed by %s", card.id, user_id)
-                    return "Dismissed."
-                return "That action is not for this card."
+                        card, user_id, approved=False, item_index=index)
+                    card.item_states[str(index)] = "dismissed"
+                    card.text = ((card.text or "").rstrip()
+                                 + f"\n\n✖️ Dismissed: {safe_title(item['label'])}")
+                if all(str(i) in (card.item_states or {})
+                       for i in range(len(items))):
+                    card.state = cards_mod.HANDLED
+                self._save_topic_cards()
+                await self._edit_topic_card(card, self._topic_card_text(card))
+                if action == "approve":
+                    await self._wake_approved_items(card, approved)
+                    logger.info("approval card %s item %s approved by %s: %s",
+                                card.id, index, user_id, item.get("number"))
+                    return "Approved."
+                logger.info("approval card %s item %s dismissed by %s",
+                            card.id, index, user_id)
+                return "Dismissed."
             if action == "dismiss":
                 if card.kind == cards_mod.GENERAL:
                     return "This card has no dismiss button."
@@ -22516,9 +22571,13 @@ class AgentChannel:
         return out
 
     async def _record_approval_decisions(self, card: cards_mod.Card, user_id: Any,
-                                         *, approved: bool) -> List[Dict[str, Any]]:
-        """Write the admin's tap into the shared approval store (#967)."""
+                                         *, approved: bool,
+                                         item_index: Optional[int] = None
+                                         ) -> List[Dict[str, Any]]:
+        """Write the admin's tap into the shared approval store (#967/#971)."""
         items = self._approval_card_items(card)
+        if item_index is not None:
+            items = items[item_index:item_index + 1]
         by = f"admin:{user_id}" if user_id is not None else "admin"
         store = getattr(self.state_link, "store", None)
         has_store = bool(store is not None and getattr(store, "ready", False))

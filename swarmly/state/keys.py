@@ -21,6 +21,7 @@ key                        only writer
 ``probe/<a>/<anything>``   agent ``<a>`` (shadow-mode heartbeats, store tests)
 ``release/<event>``        any bot recording the admin's signed quarantine release (#676)
 ``approval/<repo>#<n>``     any bot recording the admin's approval of a GitHub item (#967)
+``approval-legacy``         any bot recording the pre-upgrade link snapshot (#971)
 =========================  =====================================================
 """
 
@@ -33,6 +34,7 @@ LEASE = "lease"
 OWED = "owed"
 GOVERNANCE_APPROVALS = "governance/approvals"
 APPROVAL_PREFIX = "approval/"
+APPROVAL_LEGACY = "approval-legacy"
 ADMIN_INBOX = "admin_inbox"
 
 _TOPIC = re.compile(r"^topic/(-?\d+)$")
@@ -155,7 +157,7 @@ def project_of(key: str) -> Optional[str]:
 
 def owner(key: str) -> str:
     """``HOLDER``, ``ANYONE`` or the (lower-case) alias that alone may write ``key``."""
-    if key in (LEASE, GOVERNANCE_APPROVALS) or _PROJECT.match(key) \
+    if key in (LEASE, GOVERNANCE_APPROVALS, APPROVAL_LEGACY) or _PROJECT.match(key) \
             or _ACCOUNT.match(key) or _PRICE.match(key) \
             or _LEASE_KEY.match(key) or _QUARANTINE.match(key) \
             or _QUARANTINE_RELEASE.match(key) or _APPROVAL.match(key):

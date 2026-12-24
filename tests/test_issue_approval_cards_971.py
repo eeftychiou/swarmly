@@ -164,7 +164,8 @@ class ApprovalCardTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("#484", card["text"])
             self.assertIn("#485", card["text"])
             buttons = flatten(card["reply_markup"])
-            self.assertEqual([label for label, _ in buttons], ["Approve", "Dismiss"])
+            self.assertEqual([label for label, _ in buttons],
+                             ["Approve", "Dismiss"] * 3)
             self.assertEqual(adapter.prompts, [], "a new-item card started a model turn")
             self.assertEqual(outcome.turns_queued, 0)
             self.assertEqual(outcome.monitor_wakes, 0)
@@ -383,6 +384,208 @@ class InfoOnlyCommentNotificationTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any(cid == GROUP and tid == TOPIC and "unlinked note" in text
                                 and "information only" in text.lower()
                                 for cid, tid, text in posted), posted)
+
+
+class AdminApprovalMessageTests(unittest.IsolatedAsyncioTestCase):
+    async def _admin(self, channel, text, mid=1, raw=None):
+        await channel.handle_event(event(
+            text, author_id=ADMIN_ID, username="admin", is_bot=False,
+            message_id=mid, thread_id=TOPIC, raw=raw))
+        await asyncio.sleep(0)
+
+    async def test_only_a_clear_request_approves_the_named_items(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, _watcher, _client, _adapter, _group = await make_env(tmp)
+            store = channel.state_link.store
+            cases = [
+                ("Please work on #500", 500, True),
+                ("work on 501", 501, True),
+                ("approve https://github.com/org/app/issues/502", 502, True),
+                ("work on #503, not #504", 503, True),
+                ("work on #503, not #504", 504, False),
+                ("don't work on #505", 505, False),
+                ("what is #506 about?", 506, False),
+                ("not #507 yet", 507, False),
+                ("I saw #508 today", 508, False),
+                ("> work on #509\n\nwork on #510", 509, False),
+                ("> work on #509\n\nwork on #510", 510, True),
+                ("please fix the following issues:\n- #511\n- #512", 511, True),
+                ("please fix the following issues:\n- #511\n- #512", 512, True),
+            ]
+            for index, (text, number, expected) in enumerate(cases):
+                await self._admin(channel, text, mid=index + 1)
+                self.assertEqual(
+                    approvals_mod.is_approved(store, REPO, number), expected,
+                    f"{text!r} -> #{number}")
+            # a forwarded message is not the admin's own request
+            await self._admin(channel, "work on #513", mid=99,
+                              raw=SimpleNamespace(forward_origin=object()))
+            self.assertFalse(approvals_mod.is_approved(store, REPO, 513))
+            # one confirmation line names the items it approved (and not the negated one)
+            lines = [text for text, _kw in channel.captured
+                     if "approved" in text.lower()]
+            self.assertTrue(any("#500" in t for t in lines), lines)
+            self.assertTrue(any("#503" in t and "#504" not in t for t in lines), lines)
+            self.assertTrue(any("#511" in t and "#512" in t for t in lines), lines)
+
+    async def test_admin_can_unapprove_items_and_the_denial_persists_and_blocks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, watcher, _client, adapter, _group = await make_env(tmp)
+            store = channel.state_link.store
+            await self._admin(channel, "work on #520 and #521", mid=1)
+            self.assertTrue(approvals_mod.is_approved(store, REPO, 520))
+            self.assertTrue(approvals_mod.is_approved(store, REPO, 521))
+            await self._admin(channel, "unapprove #520", mid=2)
+            self.assertFalse(approvals_mod.is_approved(store, REPO, 520))
+            self.assertTrue(approvals_mod.is_approved(store, REPO, 521))
+            denied = store.read(K.approval(REPO, 520))
+            self.assertEqual(denied.get("approved"), False, denied)
+            # an item already linked as open work is still refused after unapprove
+            stamp = now_iso()
+            topic = Topic(
+                topic_id=TOPIC, chat_id=GROUP, title="round", status="open",
+                opened_by="admin", opened_at=stamp, last_activity=stamp,
+                links=[Link(
+                    id="L1", provider="github", kind="issue",
+                    ref=f"https://github.com/{REPO}/issues/520", role="work",
+                    title="#520", status="open", phase="development",
+                    phase_at=stamp, added_by="admin", added_at=stamp,
+                    updated_by="admin", updated_at=stamp,
+                )],
+            )
+            await store.write(K.topic(TOPIC), topic.to_dict())
+            await store.refresh()
+            channel.state_link.note_reply(
+                GROUP, TOPIC,
+                "LINK: o/r#520 as work\nASSIGN: @DeepSeek #520 as developer\n"
+                "PHASE: #520 review")
+            for task in list(getattr(channel.state_link, "_tasks", ())):
+                await task
+            record = Topic.from_dict(store.read(K.topic(TOPIC)))
+            self.assertEqual([(a.agent, a.role) for a in record.link("L1").assignees], [])
+            self.assertEqual(record.link("L1").phase, "development")
+            # inheritance never overrides the denial
+            self.assertFalse(await approvals_mod.record_approval(
+                store, REPO, 520, by="github:test-bot", source="inherited"))
+            self.assertFalse(approvals_mod.is_approved(store, REPO, 520))
+            # the admin can approve it again, and /unapprove works as a command too
+            await self._admin(channel, "approve #520", mid=3)
+            self.assertTrue(approvals_mod.is_approved(store, REPO, 520))
+            await self._admin(channel, "/unapprove #521", mid=4)
+            self.assertFalse(approvals_mod.is_approved(store, REPO, 521))
+
+    async def test_unapproval_survives_handover_and_inheritance_does_not_restore_it(self):
+        clock = StoreClock()
+        shared = MemoryLog(clock=clock)
+        a = MemoryStore("Claudebot", shared, clock=clock)
+        b = MemoryStore("DeepSeek", shared, clock=clock)
+        await a.start()
+        await b.start()
+        await approvals_mod.record_approval(a, REPO, 530, by="admin:1")
+        await approvals_mod.record_denial(a, REPO, 530, by="admin:2")
+        await b.refresh()
+        self.assertFalse(approvals_mod.is_approved(b, REPO, 530))
+        self.assertFalse(await approvals_mod.record_approval(
+            b, REPO, 530, by="github:test-bot", source="inherited"))
+        c = MemoryStore("Reasonix", shared, clock=clock)
+        await c.start()
+        self.assertFalse(approvals_mod.is_approved(c, REPO, 530))
+
+    async def test_pre_upgrade_tracking_links_approve_and_children_inherit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, watcher, client, _adapter, _group = await make_env(tmp)
+            store = channel.state_link.store
+            stamp = now_iso()
+            topic = Topic(
+                topic_id=TOPIC, chat_id=GROUP, title="round", status="open",
+                opened_by="admin", opened_at=stamp, last_activity=stamp,
+                links=[Link(
+                    id="L1", provider="github", kind="issue",
+                    ref=f"https://github.com/{REPO}/issues/901", role="tracking",
+                    title="#901", added_by="admin", added_at=stamp,
+                    updated_by="admin", updated_at=stamp,
+                )],
+            )
+            await store.write(K.topic(TOPIC), topic.to_dict())
+            await store.refresh()
+            await watcher.poll_once()                         # baseline + migration
+            self.assertTrue(approvals_mod.is_approved(store, REPO, 901))
+            # a later tracking link is not retroactively approved
+            later = Topic.from_dict(store.read(K.topic(TOPIC)))
+            later.links.append(Link(
+                id="L2", provider="github", kind="issue",
+                ref=f"https://github.com/{REPO}/issues/902", role="tracking",
+                title="#902", added_by="admin", added_at=now_iso(),
+                updated_by="admin", updated_at=now_iso(),
+            ))
+            await store.write(K.topic(TOPIC), later.to_dict())
+            await store.refresh()
+            self.assertFalse(approvals_mod.is_approved(store, REPO, 902))
+            # a swarm-opened child under the approved tracking issue inherits
+            client.issues = [{
+                "number": 903, "title": "child of 901",
+                "body": "Part of #901\n\n\u2014 Claudebot",
+                "author": {"login": "test-bot"},
+                "url": f"https://github.com/{REPO}/issues/903",
+            }]
+            await watcher.poll_once()
+            self.assertTrue(approvals_mod.is_approved(store, REPO, 903))
+
+    async def test_each_item_on_a_card_has_its_own_approve_dismiss_buttons(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, watcher, client, adapter, _group = await make_env(tmp)
+            await watcher.poll_once()
+            client.issues = [_issue(600, "One"), _issue(601, "Two"), _issue(602, "Three")]
+            await watcher.poll_once()
+            card_send = channel.bot.sent[-1]
+            buttons = flatten(card_send["reply_markup"])
+            self.assertEqual([label for label, _ in buttons],
+                             ["Approve", "Dismiss"] * 3)
+            card = next(c for c in channel._topic_cards.values())
+            # approve only the first item: one wake, only #600 approved
+            first, _ = callback(buttons[0][1])
+            await channel._on_aiogram_callback(first)
+            await asyncio.sleep(0)
+            self.assertTrue(approvals_mod.is_approved(
+                channel.state_link.store, REPO, 600))
+            self.assertFalse(approvals_mod.is_approved(
+                channel.state_link.store, REPO, 601))
+            self.assertFalse(approvals_mod.is_approved(
+                channel.state_link.store, REPO, 602))
+            self.assertEqual(len(adapter.prompts), 1)
+            self.assertIn("#600", adapter.prompts[0])
+            self.assertNotIn("#601", adapter.prompts[0])
+            # the card is still open with buttons for the other two items
+            remaining = flatten(channel.bot.edits[-1]["reply_markup"])
+            self.assertEqual([label for label, _ in remaining],
+                             ["Approve", "Dismiss"] * 2)
+            # dismiss the second item: denial only, no second wake
+            dismiss_second, _ = callback(remaining[1][1])
+            await channel._on_aiogram_callback(dismiss_second)
+            await asyncio.sleep(0)
+            self.assertFalse(approvals_mod.is_approved(
+                channel.state_link.store, REPO, 601))
+            self.assertEqual(channel.state_link.store.read(
+                K.approval(REPO, 601)).get("approved"), False)
+            self.assertEqual(len(adapter.prompts), 1)
+            # per-item states survive a card reload
+            from swarmly.telegram import topic_cards as cards_mod
+            reloaded = channel._load_topic_cards()[card.id]
+            self.assertEqual(reloaded.item_states.get("0"), "approved")
+            self.assertEqual(reloaded.item_states.get("1"), "dismissed")
+            self.assertTrue(reloaded.is_open)
+            self.assertEqual(len(cards_mod.keyboard(reloaded)), 1)
+            # approve the third item
+            third = flatten(channel.bot.edits[-1]["reply_markup"])[0][1]
+            cb3, _ = callback(third)
+            await channel._on_aiogram_callback(cb3)
+            await asyncio.sleep(0)
+            self.assertTrue(approvals_mod.is_approved(
+                channel.state_link.store, REPO, 602))
+            self.assertEqual(len(adapter.prompts), 2)
+            self.assertIn("#602", adapter.prompts[1])
+            self.assertNotIn("#600", adapter.prompts[1])
+            self.assertNotIn("#601", adapter.prompts[1])
 
 
 if __name__ == "__main__":  # pragma: no cover

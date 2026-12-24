@@ -181,16 +181,29 @@ and an optional `home_topic`. GitHub polling is per project:
   until the admin approves it (the transport refuses those lines otherwise).
 - **New items wait for the admin.** After the baseline, new issues and new PRs from outside the
   swarm post **one approval card per poll** in the project's `home_topic` (General when it has
-  none), listing every new item and carrying **Approve** and **Dismiss** buttons. This applies
-  to every author, the admin's GitHub account included. No model turn, link or assignment
-  happens before the tap. **Approve** records the admin's approval for the card's items in the
-  shared state store and wakes the coordinator once for those approved items only;
-  **Dismiss** records a denial and wakes nobody. Both buttons are admin-only, a second tap
-  does nothing, and the card is persisted so it survives a restart. A swarm account's own
-  item opened for approved work inherits that approval through a body `Part of` / `Closes`
-  reference (decided by the configured GitHub login, never by a body signature); with no
-  approved parent it needs the card too. A project with `members: {}` is not polled; its
-  baseline is taken when its first member is assigned.
+  none), listing every new item. Each item has its own **Approve** and **Dismiss** buttons, so
+  acting on one item leaves the others waiting. This applies to every author, the admin's
+  GitHub account included. No model turn, link or assignment happens before the tap.
+  **Approve** records the admin's approval for that item in the shared state store and wakes
+  the coordinator once for that approved item only; **Dismiss** records a denial for that item
+  and wakes nobody. Both buttons are admin-only, a second tap on the same item does nothing,
+  and the card and its per-item states are persisted so they survive a restart. A swarm
+  account's own item opened for approved work inherits that approval through a body `Part of`
+  / `Closes` reference (decided by the configured GitHub login, never by a body signature);
+  with no approved parent it needs the card too. A project with `members: {}` is not polled;
+  its baseline is taken when its first member is assigned.
+- **What approves, and how to take it back.** Only a clear admin request in Telegram approves
+  an item: "work on #500", "approve #500", a full GitHub URL, a list after "please fix the
+  following issues:", and similar direct requests, with or without `#`. A question, a
+  negation ("don't work on #500", "not #500 yet"), a plain mention, a quoted/blockquote or
+  forwarded message approves nothing; in "work on #500, not #501" only #500 is approved. The
+  transport answers with one line naming the items it approved. The admin can take an
+  approval back with a message or `/unapprove #500`; the denial is stored per repo and
+  number, survives restart and handover, inheritance never overrides it, and later `LINK:`
+  (work/tracking), `ASSIGN:` and `PHASE:` are refused even on an already-linked open item.
+  That is separate from `/approve revoke`, which still revokes protected-path PR approvals.
+  Tracking issues linked before this upgrade (on an issue still open) count as approved, so
+  their swarm-opened children inherit; later links never create an approval.
 - **Comments and notifications start no turn.** A comment, mention, subscription, assignment
   or review request on an item linked to a topic posts one **information only** notice in that
   topic; on an unlinked item it posts in the project's home topic (General when there is

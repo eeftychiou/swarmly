@@ -2040,6 +2040,10 @@ class GitHubWatcher:
             return False
         login = approvals_mod.author_login(raw)
         swarm_logins = set(self._swarm_logins())
+        try:
+            await approvals_mod.ensure_legacy_approvals(store)
+        except Exception:                              # noqa: BLE001 - never fail a poll
+            logger.warning("approvals: legacy snapshot failed", exc_info=True)
         parent = approvals_mod.inherits_approval(
             store, repo, number, body=raw.get("body") or "", author=login,
             swarm_logins=swarm_logins, parents=parents)
@@ -2444,6 +2448,14 @@ class GitHubWatcher:
             logger.info("github: not the coordinator on the bus; skipping this poll")
             return outcome
 
+        store = getattr(getattr(self.channel, "state_link", None), "store", None) \
+            if self.channel is not None else None
+        if store is not None and getattr(store, "ready", False):
+            try:
+                from swarmly.state import approvals as approvals_mod
+                await approvals_mod.ensure_legacy_approvals(store)
+            except Exception:                              # noqa: BLE001 - never fail a poll
+                logger.warning("approvals: legacy snapshot failed", exc_info=True)
         login = (self.config.github.login or "").strip().lower()
         router = (
             self.channel.router

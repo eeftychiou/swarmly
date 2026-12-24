@@ -114,6 +114,8 @@ class Card:
     move_choices: List[str] = field(default_factory=list)
     expected_phase: str = ""
     turn_running: bool = False
+    #: #971: per-item decision state on an approval card (item index -> approved/dismissed).
+    item_states: Dict[str, str] = field(default_factory=dict)
 
     @property
     def is_open(self) -> bool:
@@ -127,7 +129,7 @@ def new_id() -> str:
 
 def callback_data(action: str, card_id: str, choice: str = "") -> str:
     """The callback data for one card button, always inside Telegram's 64-byte budget."""
-    if action in ("pick", "mv_item", "mv_tgt"):
+    if action in ("pick", "mv_item", "mv_tgt", "approve", "dismiss") and choice != "":
         return f"{PREFIX}{action}:{card_id}:{choice}"
     return f"{PREFIX}{action}:{card_id}"
 
@@ -142,9 +144,11 @@ def parse_callback(data: str) -> Optional[Tuple[str, str, str]]:
             "open", "dismiss", "approve", "continue", "stay", "refresh", "mv_go",
             "mv_ref") and parts[1]:
         return parts[0], parts[1], ""
-    if len(parts) == 3 and parts[0] in ("pick", "mv_item", "mv_tgt") and parts[1] and parts[2]:
+    if len(parts) == 3 and parts[0] in (
+            "pick", "mv_item", "mv_tgt", "approve", "dismiss") \
+            and parts[1] and parts[2]:
         return parts[0], parts[1], parts[2]
-    if len(parts) == 2 and parts[0] in ("triage", "ignore", "approve") and parts[1]:
+    if len(parts) == 2 and parts[0] in ("triage", "ignore") and parts[1]:
         return parts[0], parts[1], ""
     return None
 
@@ -270,10 +274,18 @@ def keyboard(card: Card) -> List[List[Dict[str, Any]]]:
             {"text": IGNORE_LABEL, "callback_data": callback_data("ignore", card.id)},
         ]]
     if card.kind == APPROVAL:
-        return [[
-            {"text": APPROVE_LABEL, "callback_data": callback_data("approve", card.id)},
-            {"text": DISMISS_LABEL, "callback_data": callback_data("dismiss", card.id)},
-        ]]
+        rows: List[List[Dict[str, Any]]] = []
+        for index, _item in enumerate(card.items):
+            state = str((card.item_states or {}).get(str(index)) or "")
+            if state in ("approved", "dismissed"):
+                continue
+            rows.append([
+                {"text": APPROVE_LABEL,
+                 "callback_data": callback_data("approve", card.id, str(index))},
+                {"text": DISMISS_LABEL,
+                 "callback_data": callback_data("dismiss", card.id, str(index))},
+            ])
+        return rows
     if card.kind == MONITOR:
         return [[
             {"text": OPEN_TOPIC_LABEL, "callback_data": callback_data("open", card.id)},
@@ -356,6 +368,7 @@ def card_to_dict(card: Card) -> Dict[str, Any]:
         "move_choices": list(card.move_choices),
         "expected_phase": card.expected_phase,
         "turn_running": card.turn_running,
+        "item_states": dict(card.item_states or {}),
     }
 
 
@@ -373,6 +386,9 @@ def card_from_dict(row: Any) -> Optional[Card]:
         if not chat_id:
             return None
         projects = row.get("projects")
+        raw_item_states = row.get("item_states")
+        item_states = ({str(k): str(v) for k, v in raw_item_states.items()}
+                       if isinstance(raw_item_states, dict) else {})
         return Card(
             id=card_id,
             kind=kind,
@@ -416,6 +432,7 @@ def card_from_dict(row: Any) -> Optional[Card]:
             move_choices=[str(c) for c in (row.get("move_choices") or ()) if str(c)],
             expected_phase=str(row.get("expected_phase") or ""),
             turn_running=bool(row.get("turn_running")),
+            item_states=item_states,
         )
     except (TypeError, ValueError):
         return None

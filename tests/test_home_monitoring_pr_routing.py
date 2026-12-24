@@ -188,8 +188,7 @@ class TestHomeMonitoringPrRouting(unittest.TestCase):
             _seed_topic(
                 channel.state_link.store,
                 160599,
-                [_work_link("L1", "https://github.com/eeftychiou/swarmly/issues/885",
-                            status="closed")],
+                [_work_link("L1", "https://github.com/eeftychiou/swarmly/issues/885")],
             )
             client.item_states[("eeftychiou/swarmly", 885)] = ("open", False)
             run(watcher.poll_once())
