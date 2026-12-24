@@ -237,6 +237,7 @@ def notes_from(pulses: Dict[str, Any], table: Any, *, now: float,
             pulse = Pulse.from_dict(record)
         except (ValueError, TypeError):
             continue
-        table.note(pulse, seen_at=now)
+        import dataclasses
+        table.note(dataclasses.replace(pulse, alias=alias), seen_at=now)
         counted += 1
     return counted

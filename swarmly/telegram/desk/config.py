@@ -42,7 +42,8 @@ except ImportError:                        # pragma: no cover - the telegram ext
 
 #: The keys ``desk.yaml`` reads. Anything else is a typo until this list grows.
 KNOWN_KEYS = ("name", "bot_token", "bot_token_env", "home_channel_id", "admin_user_id",
-              "state_dir", "state_topic_id", "web_port", "public_host", "github")
+              "state_dir", "state_topic_id", "web_port", "public_host", "github",
+              "admin_public_key")
 
 #: A private group's message link, ``https://t.me/c/<id>/<topic>/<message>``.
 _CHAT_LINK = re.compile(r"(?:https?://)?t\.me/c/(\d+)(?:/\d+)*/?")
@@ -133,6 +134,8 @@ class DeskConfig:
     #: The name the Mini App is opened under (Tailscale Funnel). Empty: a loopback page only,
     #: which needs no ``initData``; with a name, every state read needs the desk's own login.
     public_host: str = ""
+    #: Optional Ed25519 public key for verifying quarantine release records (#951).
+    admin_public_key: str = ""
     #: The account the workers poll with (optional): ``project.add`` checks readability.
     github: Optional[DeskGitHub] = None
     source_path: Optional[Path] = None
@@ -188,6 +191,7 @@ class DeskConfig:
             state_topic_id=_as_int("state_topic_id", raw.get("state_topic_id")),
             web_port=int(web_port if web_port is not None else 8787),
             public_host=str(raw.get("public_host") or "").strip().lower(),
+            admin_public_key=str(raw.get("admin_public_key") or "").strip(),
             github=github,
             source_path=source_path,
             unknown_keys=_unknown_keys(data, raw),

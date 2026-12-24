@@ -12,6 +12,7 @@ so the table keys on that. Presence is advisory, as it is for every worker.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import time
@@ -165,10 +166,23 @@ class DeskState:
             pulse = Pulse.from_dict(json.loads(body)) if body else None
         except (ValueError, TypeError):
             pulse = None
+        sender_handle = self.channel._alias_for(event)
+        resolved = ""
+        agent_for = getattr(self.link, "agent_for_handle", None)
+        if sender_handle and callable(agent_for):
+            resolved = str(agent_for(sender_handle) or "").strip()
         if pulse is None:
             # Unreadable, but still a sign of life; the alias is the sender's handle.
-            self.presence.seen(self.channel._alias_for(event), now)
+            self.presence.seen(resolved or sender_handle, now)
             return True
+        if resolved:
+            auth_alias = resolved
+        elif sender_handle and pulse.alias.strip().lower() == sender_handle:
+            auth_alias = pulse.alias.strip()
+        else:
+            auth_alias = sender_handle or pulse.alias
+        if auth_alias:
+            pulse = dataclasses.replace(pulse, alias=auth_alias)
         self.presence.note(pulse, seen_at=now)
         return True
 
@@ -221,7 +235,7 @@ class DeskState:
         for alias, peer in sorted(self.presence.peers.items()):
             if peer.snapshot:
                 try:
-                    rows.append(Snapshot.from_dict(peer.snapshot))
+                    rows.append(Snapshot.from_dict({**dict(peer.snapshot), "alias": str(alias)}))
                     continue
                 except (ValueError, TypeError):
                     logger.warning("desk: unreadable snapshot from %s", alias)
@@ -253,6 +267,56 @@ class DeskState:
         except Exception:                              # noqa: BLE001 - a page, not /owed
             logger.warning("desk: the owed table is not readable", exc_info=True)
             return []
+
+    def quarantine_view(self) -> Dict[str, Dict[str, Any]]:
+        """Active quarantine records via ``webui.fold_quarantine_view`` with full verification (#951)."""
+        from swarmly.telegram import admin_release, webui
+        shared = getattr(self.link, "quarantine", None) or {}
+        releases = getattr(self.link, "quarantine_releases", None) or {}
+        public_key = str(
+            getattr(self.config, "admin_public_key", "")
+            or getattr(getattr(self.channel.config, "security", None), "admin_public_key", "")
+            or ""
+        ).strip()
+        desk_alias = str(getattr(self.config, "name", "") or "").strip().lower()
+        channel_verify = getattr(self.channel, "_quarantine_verified", None)
+
+        def _verify(alias: str, record: Any) -> bool:
+            if callable(channel_verify):
+                return bool(channel_verify(alias, record))
+            return webui.verify_quarantine_record(
+                alias, record, desk_alias=desk_alias, allow_peer_inbound=False)
+
+        def _released(record: Any, alias: str) -> bool:
+            ev = str((record or {}).get("event") or "").strip()
+            if not ev:
+                return False
+            rel = releases.get(ev)
+            return bool(isinstance(rel, dict) and admin_release.verify_release(
+                rel, ev, public_key, alias=str(alias or "").strip().lower()))
+
+        return webui.fold_quarantine_view(
+            shared,
+            released_fn=_released,
+            verify_fn=_verify,
+        )
+
+    def admin_inbox_topic_id(self) -> Optional[int]:
+        """Bound Admin inbox topic id from the store or config (#951)."""
+        from swarmly.state import keys as K
+        store = getattr(self.link, "store", None)
+        if store is not None and getattr(store, "ready", False):
+            raw = store.read(K.ADMIN_INBOX)
+            if isinstance(raw, dict):
+                try:
+                    tid = int(raw.get("thread_id") or 0)
+                    if tid > 0:
+                        return tid
+                except (TypeError, ValueError):
+                    pass
+        cfg_tid = int(getattr(getattr(self.channel.config, "limits", None),
+                              "admin_inbox_topic_id", 0) or 0)
+        return cfg_tid if cfg_tid > 0 else None
 
     def projects(self) -> List[Dict[str, Any]]:
         """The effective projects from the desk's read-only store (#596).

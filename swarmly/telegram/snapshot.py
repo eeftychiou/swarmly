@@ -28,6 +28,40 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 #: Running a turn, or waiting for one.
+
+_PENDING_FIELDS = ("card_token", "kind", "binding", "short_head",
+                   "status", "posted_at", "message_id", "summary")
+
+
+def _clean_pending_approvals(raw: Any) -> List[Dict[str, Any]]:
+    """Whitelist pending Admin inbox card summaries (D2/T5/T6: no chat id, card_url, or raw event)."""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    from swarmly.github.monitor_text import safe_title
+    cleaned: List[Dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        msg_id = item.get("message_id")
+        try:
+            posted_at = float(item.get("posted_at") or 0.0)
+        except (TypeError, ValueError):
+            posted_at = 0.0
+        kind_s = str(item.get("kind") or "")[:24]
+        is_release = kind_s in ("quarantine_release", "release")
+        entry: Dict[str, Any] = {
+            "card_token": str(item.get("card_token") or "")[:32],
+            "kind": kind_s,
+            "binding": "" if is_release else safe_title(str(item.get("binding") or "")),
+            "short_head": "" if is_release else str(item.get("short_head") or "")[:12],
+            "status": str(item.get("status") or "open")[:24],
+            "posted_at": posted_at,
+            "message_id": (int(msg_id) if isinstance(msg_id, int) and not isinstance(msg_id, bool)
+                           else None),
+            "summary": safe_title(str(item.get("summary") or "")),
+        }
+        cleaned.append(entry)
+    return cleaned
 IDLE = "idle"
 BUSY = "busy"
 #: Paused by the admin, or frozen on a quota.
@@ -108,6 +142,8 @@ class Snapshot:
     drift_age: Optional[float] = None
     #: Whether this bot can sign and publish an admin quarantine release (#808).
     can_sign_release: bool = False
+    #: Whitelisted summary of pending Admin inbox / approval cards (#951). None = unknown.
+    pending_approvals: Optional[List[Dict[str, Any]]] = None
 
     # -- serialisation ---------------------------------------------------------------
     def to_dict(self) -> Dict[str, Any]:
@@ -139,6 +175,8 @@ class Snapshot:
             "drift_kind": self.drift_kind,
             "drift_age": self.drift_age,
             "can_sign_release": bool(self.can_sign_release),
+            "pending_approvals": (_clean_pending_approvals(self.pending_approvals)
+                                  if self.pending_approvals is not None else None),
         }
 
     @classmethod
@@ -209,6 +247,8 @@ class Snapshot:
             drift_resets_today=drift_resets_today, drift_standing=drift_standing,
             drift_kind=drift_kind, drift_age=drift_age,
             can_sign_release=bool(data.get("can_sign_release")),
+            pending_approvals=(_clean_pending_approvals(data.get("pending_approvals"))
+                               if data.get("pending_approvals") is not None else None),
         )
 
     # -- reading it ------------------------------------------------------------------
