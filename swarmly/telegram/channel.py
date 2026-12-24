@@ -8193,6 +8193,7 @@ class AgentChannel:
         """``send_message`` keyword arguments for a control message, topic included when set."""
         if thread_id is not None:
             kwargs["message_thread_id"] = thread_id
+        kwargs.setdefault("parse_mode", None)
         return {"chat_id": chat_id, **kwargs}
 
     async def _offer_confirm(self, decision: Any, *,
@@ -16553,6 +16554,7 @@ class AgentChannel:
                     send_kw: Dict[str, Any] = {
                         "chat_id": chat_id,
                         "text": text,
+                        "parse_mode": None,
                         "reply_markup": self._markup(approval_mod.keyboard(
                             release_request, allow_approve=allow_approve)),
                         "disable_web_page_preview": True,
@@ -16577,6 +16579,12 @@ class AgentChannel:
                     continue
                 got = getattr(self, "last_sent_message_id", None)
                 message_id = int(got) if isinstance(got, int) else None
+            old_mid = (existing.get("message_id")
+                       if isinstance(existing, dict)
+                       and str(existing.get("alias") or "").strip().lower() == me
+                       else None)
+            old_card = (self._approval_cards.get(release_request.key)
+                        if release_request.bound() else None)
             self._quarantine_cards[event] = {
                 "code_hash": self._code_hash(code), "alias": me, "at": moment,
                 "message_id": message_id}
@@ -16599,6 +16607,19 @@ class AgentChannel:
                 self._approval_cards[release_request.key] = card
                 self._save_approval_cards()
             self._save_quarantine()
+            if old_card is not None and not old_card.stale and old_card.message_id != message_id:
+                old_card.stale = True
+                old_card.extra.pop("confirm_armed", None)
+                self._sync_approval_confirm(old_card)
+                await self._retire_inbox_message(
+                    old_card.chat_id, old_card.message_id,
+                    f"🔓 Expired release card (`{event}`).",
+                    pointer_chat_id=old_card.extra.get("origin_chat_id"),
+                    pointer_message_id=old_card.extra.get("pointer_message_id"),
+                    pointer_text=f"🔓 Release card replaced (`{event}`).")
+            elif isinstance(old_mid, int) and old_mid != message_id and chat_id:
+                await self._retire_inbox_message(
+                    chat_id, old_mid, f"🔓 Expired release card (`{event}`).")
             logger.warning("quarantine: %s posts the release card for %s", me, event)
 
     def _record_release_card(self, event: ChannelEvent, alias: str) -> bool:
@@ -16788,6 +16809,51 @@ class AgentChannel:
                 continue
             return held_event, card, "ok"
         return None, None, ("locked" if any_locked else "invalid")
+
+    def _live_release_card_hint(self, now: float) -> str:
+        """Where the newest live release card lives (with link, never the code)."""
+        latest: Optional[Tuple[float, str, Dict[str, Any]]] = None
+        for held_event, card in list(self._quarantine_cards.items()):
+            if not isinstance(card, dict) or card.get("used"):
+                continue
+            try:
+                at = float(card.get("at") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if now - at > self.RELEASE_CODE_TTL:
+                continue
+            if latest is None or at >= latest[0]:
+                latest = (at, held_event, card)
+        if latest is None:
+            return ""
+        _, held_event, card = latest
+        inbox_tid = self._admin_inbox_topic()
+        chat_id = int(self.config.identity.home_channel_id or 0)
+        thread_id: Optional[int] = int(inbox_tid) if inbox_tid else None
+        message_id = card.get("message_id") if isinstance(card.get("message_id"), int) else None
+        req = approval_mod.release_request(held_event, self._aliases_of_event(held_event))
+        ac_card = self._approval_cards.get(req.key) if req.bound() else None
+        if ac_card is not None and not ac_card.stale:
+            if ac_card.chat_id:
+                chat_id = int(ac_card.chat_id)
+            thread_id = int(ac_card.thread_id) if ac_card.thread_id is not None else None
+            if isinstance(ac_card.message_id, int):
+                message_id = ac_card.message_id
+        if inbox_tid and thread_id == int(inbox_tid):
+            place = "Admin inbox"
+        elif thread_id is not None:
+            place = f"topic {thread_id}"
+        else:
+            place = "the channel"
+        link = ""
+        if chat_id and chat_id < 0:
+            if thread_id is not None and isinstance(message_id, int) and message_id > 0:
+                link = f"{topic_link(chat_id, thread_id)}/{message_id}"
+            elif thread_id is not None:
+                link = topic_link(chat_id, thread_id)
+            elif isinstance(message_id, int) and message_id > 0:
+                link = topic_link(chat_id, message_id)
+        return f"; current release card is in {place}" + (f" ({link})" if link else "") + "."
 
     def _check_release_rate_limit(self, now: float) -> bool:
         """True when a typed release attempt is allowed; False during wrong-code cooldown."""
@@ -17417,7 +17483,7 @@ class AgentChannel:
                 return ("⛔ Release code locked after too many wrong attempts; wait for a fresh "
                         "release card." if named else "")
             return ("⛔ that code is not valid, has expired, or was already used"
-                    if named else "")
+                    + self._live_release_card_hint(wall_now) if named else "")
         aliases = self._aliases_of_event(found_event)
         if self._signing_key_env_set():
             if not self._can_publish_signed_release():
@@ -19636,7 +19702,7 @@ class AgentChannel:
         if card.extra.get("origin_chat_id") and card.extra.get("origin_thread_id") is not None:
             text += f"\nOrigin: {topic_link(card.extra['origin_chat_id'], card.extra['origin_thread_id'])}"
         kwargs: Dict[str, Any] = {
-            "chat_id": int(card.chat_id), "text": text,
+            "chat_id": int(card.chat_id), "text": self.format_outgoing(text),
             "reply_markup": self._markup(approval_mod.keyboard(card.request)),
             "disable_web_page_preview": True}
         if card.thread_id is not None:
@@ -19675,7 +19741,8 @@ class AgentChannel:
             return False
         try:
             await bot.edit_message_text(chat_id=int(card.chat_id),
-                                        message_id=int(card.message_id), text=text,
+                                        message_id=int(card.message_id),
+                                        text=self.format_outgoing(text),
                                         reply_markup=self._markup(rows),
                                         disable_web_page_preview=True)
         except Exception:                          # noqa: BLE001 - the card still stands
