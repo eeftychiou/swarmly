@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import html
+import inspect
 import json
 import contextvars
 import hashlib
@@ -21906,7 +21907,8 @@ class AgentChannel:
                           brief_builder: Optional[Callable[[Optional[Any], Optional[int]], str]] = None,
                           run_task: bool = True,
                           announce: bool = True,
-                          copy_plan: bool = True) -> Any:
+                          copy_plan: bool = True,
+                          pre_brief_check: Optional[Callable[[], Any]] = None) -> Any:
         """Open a forum topic for the brief (topic_open.py), or say why not.
 
         A model reply never reaches this directly: ``NEW_TOPIC:`` posts a suggestion card and
@@ -21967,6 +21969,22 @@ class AgentChannel:
             return await self.send(f"{brief}\n\n({why})", chat_id=event.chat_id,
                                    thread_id=event.thread_id, token=True)
         self._topics_opened.append(now)
+        if pre_brief_check is not None:
+            try:
+                checked = pre_brief_check()
+                if inspect.isawaitable(checked):
+                    checked = await checked
+            except Exception as exc:               # noqa: BLE001 - fail closed
+                checked = f"could not check approval: {exc}"
+            if checked is not True:
+                why_check = (str(checked) if isinstance(checked, str) and checked
+                             else "approval was withdrawn")
+                logger.warning("topic %r (thread %s) refused before its brief: %s",
+                               name, thread_id, why_check)
+                if outcome is not None:
+                    outcome["reason"] = why_check
+                    outcome["opened"] = False
+                return None
         self.topics.remember(home, thread_id, name, current=True)
         self.topics.touch(home, thread_id)       # opened now: active, never "finished"
         self._topic_origins[(home, thread_id)] = (event.chat_id, event.thread_id)
@@ -22848,10 +22866,23 @@ class AgentChannel:
                                 ) -> Tuple[bool, str, Optional[int], str]:
         home = int(self.config.identity.home_channel_id or 0)
         from swarmly.state import approvals as approvals_mod
+        if not self._home_coord_holder_ready():
+            return False, "the lease holder must open the topic", None, ""
         if not approvals_mod.is_approved(self.state_link.store, repo, number):
             return False, f"#{int(number)} is not approved any more", None, ""
         title_text = f"#{int(number)} {title}".strip()
         brief = self._approval_topic_brief(project, repo, number, title, ref, kind)
+
+        async def still_approved():
+            if not self._home_coord_holder_ready():
+                return "the lease holder must open the topic"
+            try:
+                await self.state_link.store.refresh()
+            except Exception:                      # noqa: BLE001 - best effort
+                pass
+            if not approvals_mod.is_approved(self.state_link.store, repo, number):
+                return f"#{int(number)} is not approved any more"
+            return True
         event = ChannelEvent(
             text=f"GitHub #{int(number)} approved",
             chat_id=int(source_chat if source_chat is not None else home),
@@ -22863,11 +22894,29 @@ class AgentChannel:
         await self._open_topic(
             event, title_text, brief, project=project, check_known=False,
             from_card=True, outcome=outcome, run_task=False, announce=True,
-            copy_plan=False)
+            copy_plan=False, pre_brief_check=still_approved)
         if not outcome.get("opened"):
-            return False, str(outcome.get("reason") or "could not open a topic"), None, ""
+            reason = str(outcome.get("reason") or "could not open a topic")
+            try:
+                await self.state_link.store.refresh()
+            except Exception:                      # noqa: BLE001
+                pass
+            if not approvals_mod.is_approved(self.state_link.store, repo, number):
+                await self.state_link.clear_waiting(repo, number)
+            return False, reason, None, ""
         thread_id = int(outcome["thread_id"])
         name = str(outcome.get("name") or title_text)
+        # The topic may have been opened while the admin unapproved the item or the
+        # coordinator lease moved; never move/link/wake for a withdrawn approval.
+        if not self._home_coord_holder_ready():
+            return False, "the lease holder must open the topic", thread_id, name
+        try:
+            await self.state_link.store.refresh()
+        except Exception:                          # noqa: BLE001
+            pass
+        if not approvals_mod.is_approved(self.state_link.store, repo, number):
+            await self.state_link.clear_waiting(repo, number)
+            return False, f"#{int(number)} is not approved any more", thread_id, name
         if existing_work is not None and int(existing_work) != thread_id:
             ok, msg, _info = await self.state_link.move_work_item(
                 int(existing_work), thread_id, ref, by=by)
@@ -22939,6 +22988,16 @@ class AgentChannel:
         ref = self._issue_ref(repo, number, kind)
         by = f"admin:{user_id}" if user_id is not None else "admin"
         existing = self.state_link.open_work_topic(ref)
+        if not self._home_coord_holder_ready():
+            if existing is None:
+                await self.state_link.mark_waiting(
+                    repo, number, ref=ref, kind=kind, title=title,
+                    project=str(getattr(project, "key", "") or card.project),
+                    by=by, manual=False)
+            else:
+                await self.state_link.clear_waiting(repo, number)
+            return (f"Approved; #{number} is waiting for the coordinator (the lease "
+                    "holder) to open a topic.")
         if existing is None:
             await self.state_link.mark_waiting(
                 repo, number, ref=ref, kind=kind, title=title,
@@ -22963,7 +23022,19 @@ class AgentChannel:
         title = self._approval_item_title(label, number)
         ref = self._issue_ref(repo, number, kind)
         by = f"admin:{user_id}" if user_id is not None else "admin"
+        from swarmly.state import approvals as approvals_mod
         existing = self.state_link.open_work_topic(ref)
+        if not self._home_coord_holder_ready():
+            if existing is None:
+                await self.state_link.mark_waiting(
+                    repo, number, ref=ref, kind=kind, title=title,
+                    project=str(getattr(project, "key", "") or card.project),
+                    by=by, manual=False)
+                return (f"Approved; #{number} is waiting for the coordinator (the lease "
+                        "holder) to open a topic.")
+            await self.state_link.clear_waiting(repo, number)
+            return (f"Approved; #{number} is already open work — the coordinator (the "
+                    "lease holder) must move it.")
         if existing is not None:
             await self.state_link.clear_waiting(repo, number)
             await self._post_topic_pick_card(
@@ -22980,6 +23051,9 @@ class AgentChannel:
             by=by, source_chat=card.chat_id, source_thread=card.thread_id)
         if ok:
             return f"Approved; {msg}."
+        if not approvals_mod.is_approved(self.state_link.store, repo, number):
+            await self.state_link.clear_waiting(repo, number)
+            return f"Not approved: #{number} is not approved any more."
         return f"Approved; #{number} is waiting for a topic ({msg})."
 
     async def _finish_topic_pick(self, card: cards_mod.Card, suffix: str) -> None:
@@ -23008,6 +23082,15 @@ class AgentChannel:
             await self.state_link.clear_waiting(repo, number)
             return f"#{number} is not approved any more."
         existing = self.state_link.open_work_topic(ref)
+        if not self._home_coord_holder_ready():
+            if existing is None:
+                await self.state_link.mark_waiting(
+                    repo, number, ref=ref, kind=kind, title=title,
+                    project=str(getattr(project, "key", "") or card.project),
+                    by=by, manual=False)
+                return (f"#{number} is waiting for the coordinator (the lease holder) "
+                        "to open a topic.")
+            return f"#{number} is already open work; the coordinator (the lease holder) must move it."
         if choice == "n":
             if existing is None:
                 await self.state_link.mark_waiting(
@@ -23019,6 +23102,10 @@ class AgentChannel:
                 existing_work=existing, by=by,
                 source_chat=card.chat_id, source_thread=card.thread_id)
             if not ok:
+                if not approvals_mod.is_approved(self.state_link.store, repo, number):
+                    await self.state_link.clear_waiting(repo, number)
+                    await self._finish_topic_pick(card, f"✖️ {msg}.")
+                    return msg
                 if existing is None:
                     await self._finish_topic_pick(
                         card, f"⏳ Waiting for a topic: {msg}.")
@@ -23063,16 +23150,27 @@ class AgentChannel:
         await self._finish_topic_pick(card, f"✅ #{number} is now worked in «{target_title}».")
         return f"#{number} is now worked in «{target_title}»."
 
+    def _home_coord_holder_ready(self) -> bool:
+        """Whether this bot holds the store lease and coordinator authority (#988)."""
+        link = getattr(self, "state_link", None)
+        store = getattr(link, "store", None)
+        if not getattr(link, "enabled", False) or store is None \
+                or not getattr(store, "ready", False):
+            return False
+        try:
+            if not store.holds_lease():
+                return False
+            if self.is_coordinator():
+                return True
+            answers = getattr(self, "_answers_for_swarm", None)
+            return bool(callable(answers) and answers())
+        except Exception:                          # noqa: BLE001
+            return False
+
     async def _recover_waiting_issues(self) -> int:
         """Open topics for approved items left waiting (#980), at most once each."""
         store = getattr(self.state_link, "store", None)
-        if not getattr(self.state_link, "enabled", False) or store is None \
-                or not getattr(store, "ready", False):
-            return 0
-        try:
-            if not self.is_coordinator() and not store.holds_lease():
-                return 0
-        except Exception:                          # noqa: BLE001
+        if store is None or not self._home_coord_holder_ready():
             return 0
         from swarmly.state import approvals as approvals_mod
         opened = 0
@@ -23080,8 +23178,9 @@ class AgentChannel:
         # while an Approve press is creating the first one (#988 review).
         async with self._topic_card_lock:
             for repo, number, record in approvals_mod.waiting_items(store):
-                ref = str(record.get("ref") or self._issue_ref(
-                    repo, number, str(record.get("kind") or "issue")))
+                kind = str(record.get("kind") or "issue")
+                # Derive the item from the key (repo#number), never trust record["ref"].
+                ref = self._issue_ref(repo, number, kind)
                 existing = self.state_link.open_work_topic(ref)
                 if existing is not None:
                     await approvals_mod.clear_waiting(store, repo, number)
@@ -23095,7 +23194,6 @@ class AgentChannel:
                 if project is None or not getattr(project, "enabled", True) \
                         or not project_home_coordination(project):
                     continue
-                kind = str(record.get("kind") or "issue")
                 title = str(record.get("title") or f"#{number}")
                 ok, _msg, _tid, _name = await self._open_issue_topic(
                     project, repo, number, title, ref, kind=kind, existing_work=None,

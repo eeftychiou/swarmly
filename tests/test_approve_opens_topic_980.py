@@ -464,6 +464,119 @@ class ApproveOpensTopicTests(unittest.IsolatedAsyncioTestCase):
                              "a concurrent beat opened an extra (orphan) topic")
             self.assertEqual(len(_open_work(channel, 620)), 1)
 
+    async def test_unapproved_during_existing_work_open_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, _watcher, _client, adapter, _group = await make_env(tmp)
+            project = _enable(channel)
+            await _seed_work(channel, 630)
+            await _post_card(channel, project, 630, "Unapproved while moving")
+            approve = flatten(channel.bot.sent[-1]["reply_markup"])[0][1]
+            cb, _ = callback(approve)
+            await channel._on_aiogram_callback(cb)
+            await asyncio.sleep(0)
+            ask = channel.bot.sent[-1]
+            new_btn = _button(ask["reply_markup"], "Open new topic")
+            self.assertIsNotNone(new_btn)
+            original = channel.bot.create_forum_topic
+
+            async def deny_on_create(chat_id, name):
+                await channel.state_link.deny_item(REPO, 630, by="admin:1",
+                                                   source="card")
+                return await original(chat_id=chat_id, name=name)
+
+            channel.bot.create_forum_topic = deny_on_create
+            cb2, answered = callback(new_btn[1])
+            await channel._on_aiogram_callback(cb2)
+            await asyncio.sleep(0)
+            self.assertTrue(answered and "not approved" in answered[0].lower(),
+                            answered)
+            self.assertEqual([tid for tid, _ in _open_work(channel, 630)], [TOPIC],
+                             "the unapproved issue's work link was moved")
+            self.assertEqual(adapter.prompts, [], "the unapproved issue woke a turn")
+            self.assertEqual(_waiting_keys(channel), [])
+
+    async def test_unapproved_during_new_issue_open_does_not_link_or_wake(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, _watcher, _client, adapter, _group = await make_env(tmp)
+            project = _enable(channel)
+            await _post_card(channel, project, 631, "Unapproved while opening")
+            original = channel.bot.create_forum_topic
+
+            async def deny_on_create(chat_id, name):
+                await channel.state_link.deny_item(REPO, 631, by="admin:1",
+                                                   source="card")
+                return await original(chat_id=chat_id, name=name)
+
+            channel.bot.create_forum_topic = deny_on_create
+            cb, answered = callback(flatten(channel.bot.sent[-1]["reply_markup"])[0][1])
+            await channel._on_aiogram_callback(cb)
+            await asyncio.sleep(0)
+            self.assertTrue(answered and "not approved" in answered[0].lower(),
+                            answered)
+            self.assertFalse(str(answered[0]).lower().startswith("approved"), answered)
+            self.assertEqual(_open_work(channel, 631), [])
+            self.assertEqual(adapter.prompts, [], "the unapproved issue woke a turn")
+            self.assertEqual(_waiting_keys(channel), [])
+            new_briefs = [text for text, kw in channel.captured
+                          if kw.get("thread_id") not in (None, TOPIC)
+                          and "#631" in text]
+            self.assertEqual(new_briefs, [],
+                             "the unapproved issue posted a topic brief")
+
+    async def test_non_lease_card_holder_does_not_open_a_topic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, _watcher, _client, adapter, _group = await make_env(tmp)
+            project = _enable(channel)
+            await _post_card(channel, project, 632, "Not lease holder")
+            await channel.state_link.store.release_lease()
+            cb, answered = callback(flatten(channel.bot.sent[-1]["reply_markup"])[0][1])
+            await channel._on_aiogram_callback(cb)
+            await asyncio.sleep(0)
+            self.assertEqual(channel.bot.created, [],
+                             "a non-lease card holder opened a topic")
+            self.assertTrue(_waiting_keys(channel))
+            self.assertEqual(adapter.prompts, [], "a non-lease card holder woke a turn")
+            self.assertTrue(answered and any(word in answered[0].lower()
+                                             for word in ("waiting", "coordinator",
+                                                          "holder")), answered)
+            await channel.state_link.store.claim_lease(10 ** 6)
+            await channel.state_link.beat()
+            await asyncio.sleep(0)
+            self.assertEqual(len(channel.bot.created), 1)
+            self.assertEqual(len(_open_work(channel, 632)), 1)
+            self.assertEqual(_waiting_keys(channel), [])
+
+    async def test_non_lease_picker_holder_does_not_open_a_topic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, _watcher, _client, adapter, _group = await make_env(tmp)
+            project = _enable(channel)
+            await _post_card(channel, project, 633, "Not holder picker")
+            choose = _button(channel.bot.sent[-1]["reply_markup"], "Choose topic")
+            self.assertIsNotNone(choose)
+            cb, _ = callback(choose[1])
+            await channel._on_aiogram_callback(cb)
+            await asyncio.sleep(0)
+            picker = channel.bot.sent[-1]
+            new_btn = _button(picker["reply_markup"], "Open new topic")
+            self.assertIsNotNone(new_btn)
+            await channel.state_link.store.release_lease()
+            cb2, answered = callback(new_btn[1])
+            await channel._on_aiogram_callback(cb2)
+            await asyncio.sleep(0)
+            self.assertEqual(channel.bot.created, [],
+                             "a non-lease picker press opened a topic")
+            self.assertTrue(_waiting_keys(channel))
+            self.assertEqual(adapter.prompts, [], "a non-lease picker press woke a turn")
+            self.assertTrue(answered and any(word in answered[0].lower()
+                                             for word in ("waiting", "coordinator",
+                                                          "holder")), answered)
+            await channel.state_link.store.claim_lease(10 ** 6)
+            await channel.state_link.beat()
+            await asyncio.sleep(0)
+            self.assertEqual(len(channel.bot.created), 1)
+            self.assertEqual(len(_open_work(channel, 633)), 1)
+            self.assertEqual(_waiting_keys(channel), [])
+
     async def test_project_setting_is_off_by_default_and_toggle_is_stored(self):
         with tempfile.TemporaryDirectory() as tmp:
             channel, _watcher, _client, _adapter, _group = await make_env(tmp)
