@@ -29,35 +29,39 @@ def view(*comments, ci="SUCCESS", status="COMPLETED"):
             "commits": [{"authors": [{"name": "Claudebot"}]}]}
 
 
-def body(text="Verdict: merge.\nQA: pass.", head=OLD, signed=True):
-    tail = "\n— Antigravity" if signed else ""
-    return f"Reviewed at {head[:7]}.\n{text}{tail}"
+def bodies(head=OLD):
+    """A reviewer's merge verdict and a QA pass from separate non-author bots."""
+    at = head[:7]
+    return (f"Reviewed at {at}.\nVerdict: merge.\n— Antigravity",
+            f"QA: pass at {at}.\n— Codex")
 
 
 class VerdictCarryTests(unittest.TestCase):
 
     def test_a_verdict_carries_when_the_patch_is_unchanged(self):
-        missing = mg.evaluate(view(body()), patches={HEAD: SAME, OLD: SAME})
+        missing = mg.evaluate(view(*bodies()), patches={HEAD: SAME, OLD: SAME})
         self.assertEqual(missing, [])
 
     def test_a_verdict_does_not_carry_when_the_patch_changed(self):
-        missing = mg.evaluate(view(body()), patches={HEAD: SAME, OLD: OTHER})
+        missing = mg.evaluate(view(*bodies()), patches={HEAD: SAME, OLD: OTHER})
         self.assertIn("a reviewer's merge verdict", missing)
         self.assertIn("a QA pass", missing)
 
     def test_a_head_with_no_recorded_patch_never_carries(self):
         """Fail closed: no fingerprint for the reviewed head is a fresh review, not a pass."""
-        missing = mg.evaluate(view(body()), patches={HEAD: SAME})
+        missing = mg.evaluate(view(*bodies()), patches={HEAD: SAME})
         self.assertIn("a reviewer's merge verdict", missing)
         self.assertIn("a QA pass", missing)
 
     def test_the_new_head_still_needs_its_own_green_ci(self):
-        missing = mg.evaluate(view(body(), ci="", status="IN_PROGRESS"),
+        missing = mg.evaluate(view(*bodies(), ci="", status="IN_PROGRESS"),
                               patches={HEAD: SAME, OLD: SAME})
         self.assertEqual(missing, ["green CI (it is pending)"])
 
     def test_carry_does_not_rescue_an_unsigned_verdict(self):
-        missing = mg.evaluate(view(body(signed=False)), patches={HEAD: SAME, OLD: SAME})
+        unsigned = (f"Reviewed at {OLD[:7]}.\nVerdict: merge.",
+                    f"QA: pass at {OLD[:7]}.\n— Codex")
+        missing = mg.evaluate(view(*unsigned), patches={HEAD: SAME, OLD: SAME})
         self.assertIn("a reviewer's merge verdict", missing)
         self.assertIn("unsigned", missing[-1])
 
@@ -68,7 +72,8 @@ class VerdictCarryTests(unittest.TestCase):
         self.assertIn("own authors", missing[-1])
 
     def test_a_later_fix_first_on_the_old_patch_still_blocks_after_a_carry(self):
-        comments = view(body("Verdict: merge.\nQA: pass."), body("Verdict: fix-first."))
+        fix = f"Reviewed at {OLD[:7]}.\nVerdict: fix-first.\n— Antigravity"
+        comments = view(*bodies(), fix)
         missing = mg.evaluate(comments, patches={HEAD: SAME, OLD: SAME})
         self.assertEqual(missing, ["a reviewer's merge verdict (the latest says fix-first)"])
 

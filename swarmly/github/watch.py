@@ -25,12 +25,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
 
-from swarmly.github.client import GitHubClient, GitHubError, Notification, PRChecks
+from swarmly.github.client import (GitHubClient, GitHubError, IssueClose, Notification,
+                                  PRChecks)
 from swarmly.telegram.adapters.base import IncomingMessage
 from swarmly.telegram.config import AgentConfig, ProjectSettings
+from swarmly.telegram.merge_gate import is_docs_only
 from swarmly.telegram.projects import (ProjectRouter, project_fallback_topic,
                                        project_home_topic, project_members)
-from swarmly.github.monitor_text import fenced_titles, safe_title
+from swarmly.github.monitor_text import fenced_excerpt, fenced_titles, safe_title
 from swarmly.telegram.redact import Redactor
 
 if TYPE_CHECKING:
@@ -56,6 +58,10 @@ CI_SUBJECTS = frozenset({"CheckSuite", "WorkflowRun", "CheckRun"})
 #: comment fingerprint to de-duplicate a notification against direct comment polling; a
 #: review request or assignment on the same thread is a different event and still fires.
 COMMENT_REASONS = frozenset({"comment", "mention", "team_mention", "author"})
+
+#: #943 review: most queued comment events one digest turn carries; the rest stays queued
+#: for the next free comment-turn slot, so one hostile burst cannot become one huge prompt.
+COMMENT_DIGEST_MAX = 20
 
 
 def comment_fingerprint(repo: str, number: Optional[int], author: str,
@@ -94,7 +100,55 @@ def _utc(now: Optional[float] = None) -> str:
 
 #: A task-list line in a tracking issue body: ``- [ ] #65`` / ``- [x] #68``.
 _CHECKBOX_LINE = re.compile(r"^\s*[-*]\s*\[[ xX]\]\s*(.*)$", re.M)
+#: "no close details supplied": _item_states reads them for a closed parent (#910 item 4).
+_NO_CLOSE = object()
 _ISSUE_REF = re.compile(r"#(\d+)")
+#: An item marked moved to its own issue (#910): ``moved to #639 (own issue)``. It is no
+#: longer this parent's slice, so it stops counting in both readings of the item list.
+_MOVED_ITEM = re.compile(r"\bmoved\s+to\s+(?:its\s+own\s+issue\s+)?#(\d+)\b", re.I)
+
+
+def moved_item_refs(body: str, own: int) -> List[int]:
+    """The destination ``#N`` of each item marked ``moved to #N`` in *body* (#910)."""
+    refs: List[int] = []
+    for line in (body or "").splitlines():
+        for match in _MOVED_ITEM.finditer(line):
+            number = int(match.group(1))
+            if number != int(own) and number not in refs:
+                refs.append(number)
+    return refs
+
+
+def _active_refs(chunk: str, own: int) -> List[int]:
+    """Refs in *chunk* minus each item marked ``moved to #N`` and its destination (#910).
+
+    Only the item immediately before ``moved to`` is dropped, so a shared line
+    ``- [ ] #65, #68 — moved to #69`` keeps #65 while #68 and #69 do not count.
+    """
+    refs: List[int] = []
+
+    def add(found: List[int]) -> None:
+        for number in found:
+            if number != int(own) and number not in refs:
+                refs.append(number)
+
+    def numbers(text: str) -> List[int]:
+        out: List[int] = []
+        for match in _ISSUE_REF.finditer(text):
+            number = int(match.group(1))
+            if number not in out:
+                out.append(number)
+        return out
+
+    pos = 0
+    for moved in _MOVED_ITEM.finditer(chunk):
+        before = numbers(chunk[pos:moved.start()])
+        if before:
+            before.pop()                       # the item just before "moved to" moved away
+        add(before)
+        pos = moved.end()
+    add(numbers(chunk[pos:]))
+    return refs
 
 
 def tracking_item_refs(body: str, own: int) -> List[int]:
@@ -102,7 +156,8 @@ def tracking_item_refs(body: str, own: int) -> List[int]:
 
     The checklist is the list when the body has one -- a ticked box is not proof, the state
     of the item it names decides -- and otherwise every ``#N`` in the body counts. The
-    tracking issue's own number never does.
+    tracking issue's own number never does. An item marked ``moved to #N`` (#910) is no
+    longer this parent's slice and does not count.
 
     This is the **broad** reading, for refusing a close: `#189` mentions eight issues in prose
     and every one of them may be checked. A close nobody asked for is recoverable ("reopen
@@ -110,12 +165,11 @@ def tracking_item_refs(body: str, own: int) -> List[int]:
     """
     text = body or ""
     boxes = _CHECKBOX_LINE.findall(text)
-    chunks = boxes if boxes else [text]
+    chunks = boxes if boxes else text.splitlines()
     refs: List[int] = []
     for chunk in chunks:
-        for match in _ISSUE_REF.finditer(chunk):
-            number = int(match.group(1))
-            if number != int(own) and number not in refs:
+        for number in _active_refs(chunk, own):
+            if number not in refs:
                 refs.append(number)
     return refs
 
@@ -153,15 +207,18 @@ def listed_item_refs(body: str, own: int) -> Tuple[List[int], bool]:
 
     boxes = _CHECKBOX_LINE.findall(text)
     if boxes:
+        listed = any(refs_in(chunk) for chunk in boxes)
         refs: List[int] = []
         for chunk in boxes:
-            refs.extend(number for number in refs_in(chunk) if number not in refs)
-        return refs, bool(refs)
+            refs.extend(number for number in _active_refs(chunk, own)
+                        if number not in refs)
+        return refs, listed
+    lines = [line for line in text.splitlines() if _LISTED_LINE.match(line)]
+    listed = any(refs_in(line) for line in lines)
     refs = []
-    for line in text.splitlines():
-        if _LISTED_LINE.match(line):
-            refs.extend(number for number in refs_in(line) if number not in refs)
-    return refs, bool(refs)
+    for line in lines:
+        refs.extend(number for number in _active_refs(line, own) if number not in refs)
+    return refs, listed
 
 
 def item_blocker(state: Optional[str], *, is_pr: bool = False) -> Optional[str]:
@@ -211,6 +268,10 @@ class NotificationState:
     #: "repo#number" -> when a refused close was reported. Stops a still-closed issue from
     #: re-announcing its refusal on every poll; a reopen clears it.
     blocked_reported: Dict[str, str] = field(default_factory=dict)
+    #: "repo#number" -> "actor|reason" of a deliberate close (the swarm, the admin or
+    #: ``not_planned``; #910). Kept apart from ``blocked_reported`` so a later reopen can tell
+    #: a close the admin decided from one the coordinator was asked to reconsider.
+    deliberate_closes: Dict[str, str] = field(default_factory=dict)
     #: "repo#number" -> when the transport posted its "every listed slice has landed" line on
     #: a parent (#227 review). A close that keeps failing (a locked issue, a token that lost
     #: `issues: write`) must not re-post the same comment on every poll: the note goes once,
@@ -230,6 +291,12 @@ class NotificationState:
     #: #875: comment fingerprint -> stamp: lets a notification and direct polling recognise
     #: the same human comment and deliver it once.
     comment_keys: Dict[str, str] = field(default_factory=dict)
+    #: #943: per-project comment events waiting for the next allowed comment-turn slot,
+    #: with the text and identity needed to deliver and acknowledge each one; never dropped.
+    comment_pending: Dict[str, List[Dict[str, Any]]] = field(default_factory=dict)
+    #: #943: per-project timestamps of comment-driven turns in the last hour, a bucket of
+    #: its own separate from ``monitor_turns`` (the cap value itself is shared).
+    comment_turns: Dict[str, List[float]] = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: Optional[Path]) -> "NotificationState":
@@ -284,6 +351,10 @@ class NotificationState:
             raw_reported = data.get("blocked_reported")
             if isinstance(raw_reported, dict):
                 blocked_reported = {str(k): str(v) for k, v in raw_reported.items()}
+            deliberate_closes: Dict[str, str] = {}
+            raw_deliberate = data.get("deliberate_closes")
+            if isinstance(raw_deliberate, dict):
+                deliberate_closes = {str(k): str(v) for k, v in raw_deliberate.items()}
             parent_notes: Dict[str, str] = {}
             raw_notes = data.get("parent_notes")
             if isinstance(raw_notes, dict):
@@ -317,6 +388,25 @@ class NotificationState:
                             except (TypeError, ValueError):
                                 continue
                         monitor_turns[str(k)] = kept_turns
+            comment_pending: Dict[str, List[Dict[str, Any]]] = {}
+            raw_comment_pending = data.get("comment_pending")
+            if isinstance(raw_comment_pending, dict):
+                for k, values in raw_comment_pending.items():
+                    if isinstance(values, list):
+                        comment_pending[str(k)] = [dict(v) for v in values
+                                                   if isinstance(v, dict)]
+            comment_turns: Dict[str, List[float]] = {}
+            raw_comment_turns = data.get("comment_turns")
+            if isinstance(raw_comment_turns, dict):
+                for k, values in raw_comment_turns.items():
+                    if isinstance(values, list):
+                        kept_turns = []
+                        for v in values:
+                            try:
+                                kept_turns.append(float(v))
+                            except (TypeError, ValueError):
+                                continue
+                        comment_turns[str(k)] = kept_turns
             def _string_map(name: str) -> Dict[str, str]:
                 raw = data.get(name)
                 if not isinstance(raw, dict):
@@ -326,12 +416,15 @@ class NotificationState:
                        failures=failures, tracking_open=tracking_open,
                        round_reports=round_reports, pending_reports=pending_reports,
                        blocked_closes=blocked_closes, blocked_reported=blocked_reported,
+                       deliberate_closes=deliberate_closes,
                        parent_notes=parent_notes,
                        monitor_baseline=monitor_baseline, monitor_seen=monitor_seen,
                        monitor_pending=monitor_pending, monitor_turns=monitor_turns,
                        comment_cursors=_string_map("comment_cursors"),
                        processed_comments=_string_map("processed_comments"),
-                       comment_keys=_string_map("comment_keys"))
+                       comment_keys=_string_map("comment_keys"),
+                       comment_pending=comment_pending,
+                       comment_turns=comment_turns)
         except Exception as exc:
             logger.warning("could not load notification state from %s: %s", path, exc)
             return cls()
@@ -350,6 +443,7 @@ class NotificationState:
                 "pending_reports": self.pending_reports,
                 "blocked_closes": self.blocked_closes,
                 "blocked_reported": self.blocked_reported,
+                "deliberate_closes": self.deliberate_closes,
                 "parent_notes": self.parent_notes,
                 "monitor_baseline": self.monitor_baseline,
                 "monitor_seen": self.monitor_seen,
@@ -358,6 +452,8 @@ class NotificationState:
                 "comment_cursors": self.comment_cursors,
                 "processed_comments": self.processed_comments,
                 "comment_keys": self.comment_keys,
+                "comment_pending": self.comment_pending,
+                "comment_turns": self.comment_turns,
             }
             tmp = path.with_suffix(f".tmp-{os.getpid()}-{int(time.time())}")
             tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
@@ -467,6 +563,8 @@ class GitHubPollOutcome:
     monitor_wakes: int = 0
     monitor_cards: int = 0
     monitor_deferred: int = 0
+    #: #943: comment-driven turns deferred by their own hourly cap.
+    comment_deferred: int = 0
 
 
 #: How long a PR is watched for its checks before the watch is dropped. A PR whose checks
@@ -733,12 +831,16 @@ class GitHubWatcher:
         return await asyncio.to_thread(fn, *args, **kwargs)
 
     async def _item_states(self, repo: str, issue: Any,
-                           refs: Optional[List[int]] = None) -> List[Tuple[int, Optional[str]]]:
+                           refs: Optional[List[int]] = None, *,
+                           parent_close: Any = _NO_CLOSE,
+                           ignore_not_planned: bool = False) -> List[Tuple[int, Optional[str]]]:
         """``(number, why it blocks)`` for every item the issue's body lists (#65, #227).
 
         ``refs`` is the list to read; the default is the broad reading
         (:func:`tracking_item_refs`) the round-end refusal uses. The parent close passes the
         narrow one (:func:`listed_item_refs`), because closing acts on what a body *states*.
+        An item of a parent closed ``not_planned`` does not block (#910 item 4): the parent
+        was deliberately abandoned, not waiting on its items.
 
         One ``gh api`` call per item answers for an issue *or* a pull request at once, the
         same call saying which it is (``ref_kind_state``): a closed issue is done and a closed
@@ -749,6 +851,15 @@ class GitHubWatcher:
         if refs is None:
             refs = tracking_item_refs(getattr(issue, "body", "") or "",
                                       int(getattr(issue, "number", 0) or 0))
+        if str(getattr(issue, "state", "")).upper() == "CLOSED" \
+                and not ignore_not_planned:
+            close = parent_close
+            if close is _NO_CLOSE:
+                number = getattr(issue, "number", None)
+                close = (await self._tracking_close_details(repo, int(number))
+                         if number is not None else None)
+            if self._close_field(close, "state_reason").lower() == "not_planned":
+                return [(int(number), None) for number in refs]
         for number in refs:
             try:
                 answer = await self._gh(self.client.ref_kind_state, repo, number)
@@ -763,9 +874,12 @@ class GitHubWatcher:
                 states.append((number, "unchecked"))
         return states
 
-    async def _open_items(self, repo: str, issue: Any) -> List[str]:
+    async def _open_items(self, repo: str, issue: Any, *,
+                          close: Any = _NO_CLOSE,
+                          ignore_not_planned: bool = False) -> List[str]:
         """The items of a tracking issue that still block its close (#65), as ``#12 open``."""
-        return [f"#{number} {why}" for number, why in await self._item_states(repo, issue) if why]
+        return [f"#{number} {why}" for number, why in await self._item_states(
+            repo, issue, parent_close=close, ignore_not_planned=ignore_not_planned) if why]
 
     async def _close_finished_parent(self, repo: str, issue: Any,
                                      outcome: GitHubPollOutcome) -> bool:
@@ -790,22 +904,35 @@ class GitHubWatcher:
             # Closed already and its round end queued: a GitHub that still answers OPEN for a
             # moment must not earn a second comment.
             return False
-        refs, listed = listed_item_refs(getattr(issue, "body", "") or "", number)
+        body = getattr(issue, "body", "") or ""
+        refs, listed = listed_item_refs(body, number)
         if not listed:
             # The body mentions numbers; it does not state its slices. Closing on a mention is
             # how #189 would close with two of its own items still open (#227 review).
             logger.debug("parent %s#%s states no slices (a mention is not a listing); left open",
                          repo, number)
             return False
-        states = await self._item_states(repo, issue, refs)
-        if not states:
+        moved = moved_item_refs(body, number)
+        states = await self._item_states(repo, issue, refs) if refs else []
+        if refs and not states:
             return False                              # nothing to read: not a parent
         blockers = [(item, why) for item, why in states if why]
         if blockers:
             logger.debug("parent %s#%s stays open: %s", repo, number,
                          ", ".join(f"#{item} {why}" for item, why in blockers))
             return False
-        landed = ", ".join(f"#{item}" for item, _why in states)
+        landed_parts = ", ".join(f"#{item}" for item, _why in states)
+        moved_parts = ", ".join(f"#{item}" for item in moved)
+        if landed_parts and moved_parts:
+            landed = f"{landed_parts}; moved: {moved_parts}"
+            detail = f"{landed_parts} landed; {moved_parts} moved elsewhere"
+        elif landed_parts:
+            landed = detail = landed_parts
+        elif moved_parts:
+            landed = f"moved: {moved_parts}"
+            detail = f"{moved_parts} moved elsewhere"
+        else:
+            landed = detail = "no remaining slices"
         # The note says "this landing was already announced", and it carries **which** landing
         # (#238): a note from an earlier poll whose slices have moved on must not silence the
         # close that finally works. Before this it was a bare timestamp, so the reason for a
@@ -814,8 +941,8 @@ class GitHubWatcher:
         said = self.state.parent_notes.get(key) or ""
         announced = said.split("|", 1)[1] if "|" in said else ""
         comment = "" if announced == landed and announced else (
-            f"Every listed slice has landed ({landed}), so this parent closes itself. "
-            f"— the transport")
+            f"Every listed slice has landed or moved elsewhere ({detail}), so this parent "
+            f"closes itself. — the transport")
         if not await self._gh(self.client.close_issue, repo, number, comment):
             # The line goes out once per landing, not on every poll: a close that keeps
             # failing for the same reason is retried without re-posting its comment (#227
@@ -828,6 +955,247 @@ class GitHubWatcher:
         self.state.parent_notes.pop(key, None)
         logger.info("parent %s#%s closed: every listed item landed (%s)", repo, number, landed)
         return True
+
+    @staticmethod
+    def _close_field(info: Any, name: str) -> str:
+        """Read a close-detail field from an issue-close object or mapping; "" if unreadable."""
+        if info is None:
+            return ""
+        value = info.get(name, "") if isinstance(info, dict) else getattr(info, name, "")
+        return value.strip() if isinstance(value, str) else ""
+
+    @classmethod
+    def _has_close_fields(cls, info: Any) -> bool:
+        """Whether a close-details answer carries any readable field (#910)."""
+        return any(cls._close_field(info, name)
+                   for name in ("actor", "state_reason", "closed_at", "comment"))
+
+    def _admin_logins(self) -> set:
+        """The admin's configured GitHub logins, lower case, ``@`` stripped (#910)."""
+        github = self.config.github
+        names = set()
+        for raw in (getattr(github, "admin_logins", None) or ()):
+            clean = str(raw or "").strip().lstrip("@").lower()
+            if clean:
+                names.add(clean)
+        return names
+
+    async def _tracking_close_details(self, repo: str, number: int) -> Any:
+        """Who closed ``repo#number``, GitHub's reason, and the closing comment (#910).
+
+        Falls back to the older ``(actor, closed_at)`` read when the detailed probe is absent
+        or answers nothing readable. ``None`` means unreadable: the caller fails safe with a
+        notice and no turn, never the reopen wake.
+        """
+        probe = getattr(self.client, "issue_close_details", None)
+        details = None
+        if callable(probe):
+            try:
+                details = await self._gh(probe, repo, number)
+            except Exception:                              # noqa: BLE001 - unknown, never silent
+                logger.warning("tracking close: could not read close details for %s#%s",
+                               repo, number, exc_info=True)
+                details = None
+        if self._has_close_fields(details):
+            return details
+        old_probe = getattr(self.client, "issue_close_info", None)
+        if callable(old_probe):
+            try:
+                info = await self._gh(old_probe, repo, number)
+            except Exception:                              # noqa: BLE001 - unknown, never silent
+                logger.warning("tracking close: could not read who closed %s#%s",
+                               repo, number, exc_info=True)
+                info = None
+            if isinstance(info, (tuple, list)) and len(info) == 2:
+                actor = info[0].strip() if isinstance(info[0], str) else ""
+                closed_at = info[1].strip() if isinstance(info[1], str) else ""
+                if actor or closed_at:
+                    return IssueClose(actor=actor, closed_at=closed_at)
+        return details if self._has_close_fields(details) else None
+
+    async def _classify_close(self, repo: str, close: Any) -> Tuple[str, str]:
+        """Classify a close as ``deliberate``, ``unknown`` or ``external`` (#910).
+
+        Deliberate: the swarm's own login, a configured admin login (or the repo owner as a
+        weak fallback), or GitHub's ``state_reason == not_planned``. An unreadable answer or
+        a blank actor is ``unknown`` -- fail safe: notice + no turn, but no deliberate-close
+        marker (so a later reopen is not accused of overriding a known decision). Only a
+        known closer outside those sets is ``external`` and wakes the coordinator.
+        """
+        if close is None:
+            return "unknown", "closer unreadable"
+        reason = self._close_field(close, "state_reason").lower()
+        actor = self._close_field(close, "actor")
+        if reason == "not_planned":
+            return "deliberate", "not planned"
+        who = actor.lower().lstrip("@")
+        if not who:
+            return "unknown", "closer unknown"
+        if who in self._swarm_logins():
+            return "deliberate", f"closed by the swarm ({actor})"
+        if who in self._admin_logins():
+            return "deliberate", f"closed by the admin ({actor})"
+        owner_probe = getattr(self.client, "repo_owner", None)
+        if callable(owner_probe):
+            try:
+                owner = await self._gh(owner_probe, repo)
+            except Exception:                              # noqa: BLE001 - unknown, never silent
+                logger.warning("tracking close: could not read owner of %s",
+                               repo, exc_info=True)
+                owner = ""
+            if isinstance(owner, str) and owner.strip().lstrip("@").lower() == who:
+                return "deliberate", f"closed by the repo owner/admin ({actor})"
+        return "external", ""
+
+    def _deliberate_close_notice(self, repo: str, number: int, issue: Any, close: Any,
+                                 blockers: List[str], *, why: str = "") -> str:
+        """One line for a deliberate or unknown close (#910); never a turn."""
+        title = str(getattr(issue, "title", "") or "(untitled)")
+        actor = self._close_field(close, "actor")
+        reason = self._close_field(close, "state_reason").lower()
+        comment = " ".join(self._close_field(close, "comment").split())
+        if reason == "not_planned":
+            how = " as not planned"
+        elif why.startswith("closed by the swarm"):
+            how = f" by the swarm ({actor})"
+        elif why.startswith("closed by the admin") or \
+                why.startswith("closed by the repo owner/admin"):
+            how = f" by the admin ({actor})"
+        elif actor:
+            how = f" by {actor}"
+        else:
+            how = " (closer unknown)"
+        items = ", ".join(blockers)
+        if items:
+            said = (f"GitHub: {repo}#{number} \"{title}\" was closed{how}; leaving it closed "
+                    f"— still unfinished: {items}.")
+        else:
+            said = (f"GitHub: {repo}#{number} \"{title}\" was closed{how}; leaving it closed "
+                    f"— no round report turn.")
+        if comment:
+            if len(comment) > 140:
+                comment = comment[:137].rstrip() + "…"
+            said += f" Closing comment: \"{comment}\""
+        return said
+
+    async def _flag_swarm_reopen(self, project: ProjectSettings, repo: str, number: int,
+                                 deliberate: str) -> None:
+        """Flag a swarm reopen of an issue deliberately closed (#910) -- notice + warning.
+
+        Reads who reopened it; an admin or outside reopen is not flagged, and an unreadable
+        answer stays quiet so a GitHub hiccup never becomes a false accusation. The caller
+        already popped the deliberate marker, so one reopen is flagged once.
+        """
+        probe = getattr(self.client, "issue_reopen_actor", None)
+        if not callable(probe):
+            return
+        try:
+            actor = await self._gh(probe, repo, number)
+        except Exception:                                  # noqa: BLE001 - never kills a poll
+            logger.warning("tracking close: could not read who reopened %s#%s",
+                           repo, number, exc_info=True)
+            return
+        if not isinstance(actor, str):
+            return
+        actor = actor.strip().lstrip("@")
+        if not actor or actor.lower() not in self._swarm_logins():
+            return
+        logger.warning("tracking close: %s#%s was reopened by the swarm (%s) after a "
+                       "deliberate close (%s); flagging for the admin", repo, number, actor,
+                       deliberate)
+        chat_id, thread_id = await self._event_place(project, repo, number, role="tracking")
+        await self._quiet_notice(
+            chat_id, thread_id,
+            f"⚠️ GitHub: {repo}#{number} was reopened by the swarm ({actor}) after a "
+            f"deliberate close; flagging for the admin — reopening needs the admin's go.")
+
+    def _topic_decision_done(self, topic: Tuple[int, Optional[int]], repo: str,
+                             number: int) -> bool:
+        """Whether the linked topic's registry records this issue's phase done at/after the
+        close, posted by someone other than GitHub (#910 item 3).
+
+        That is the cross-topic decision carried into the linked topic's registry (for
+        example ``PHASE: #620 done`` written from another topic): a later wake there must
+        not ask the coordinator to reopen the issue.
+        """
+        if topic[1] is None:
+            return False
+        state_link = getattr(self.channel, "state_link", None)
+        store = getattr(state_link, "store", None)
+        reader = getattr(store, "read", None)
+        if not callable(reader):
+            return False
+        try:
+            from swarmly.state import keys as K
+            data = reader(K.topic(int(topic[1])))
+        except Exception:                              # noqa: BLE001 - a lookup, not a gate
+            logger.debug("github: could not read topic %s history", topic[1], exc_info=True)
+            return False
+        if not isinstance(data, dict):
+            return False
+        pattern = re.compile(r"https://github\.com/([^/\s]+/[^/\s]+)/(?:issues|pull)/(\d+)",
+                             re.I)
+        targets = set()
+        for link in data.get("links") or []:
+            if not isinstance(link, dict):
+                continue
+            found = pattern.match(str(link.get("ref") or ""))
+            if not found:
+                continue
+            if found.group(1).lower() == repo.lower() and int(found.group(2)) == int(number):
+                targets.add(str(link.get("id") or ""))
+        if not targets:
+            return False
+        latest: Dict[str, Dict[str, Any]] = {}
+        for change in data.get("history") or []:
+            if not isinstance(change, dict) or change.get("field") != "phase":
+                continue
+            link_id = str(change.get("link") or "")
+            if link_id in targets:
+                latest[link_id] = change          # in order: the last phase change wins
+        for change in latest.values():
+            if change.get("to") != "done":
+                continue
+            by = str(change.get("by") or "").strip().lower()
+            if by not in ("", "github"):
+                return True
+        return False
+
+    async def _record_close_decision(self, thread_id: Optional[int], repo: str, number: int,
+                                     *, issue: Any, blockers: List[str], close: Any,
+                                     why: str = "") -> bool:
+        """Write a respected close decision into the linked topic's registry (#910 item 3).
+
+        The linked topic gets the issue marked done (history or its work link) and every open
+        or moved-away item re-homed as its own work link. Never fails a poll.
+        """
+        if thread_id is None or self.channel is None:
+            return False
+        state_link = getattr(self.channel, "state_link", None)
+        record = getattr(state_link, "record_close_decision", None)
+        if not callable(record):
+            return False
+        items: List[int] = []
+        for text in blockers:
+            found = re.match(r"#(\d+)", str(text).strip())
+            if found:
+                num = int(found.group(1))
+                if num not in items:
+                    items.append(num)
+        body = str(getattr(issue, "body", "") or "")
+        for num in moved_item_refs(body, number):
+            if num not in items:
+                items.append(num)
+        try:
+            result = record(int(thread_id), repo, int(number), items=items, by="transport",
+                            closed_at=self._close_field(close, "closed_at"), note=why)
+            if inspect.isawaitable(result):
+                result = await result
+            return bool(result)
+        except Exception:                              # noqa: BLE001 - never kill a poll
+            logger.warning("tracking close: could not record the %s#%s decision in topic %s",
+                           repo, number, thread_id, exc_info=True)
+            return False
 
     async def _wake_on_tracking_close(self, project: ProjectSettings,
                                       outcome: GitHubPollOutcome,
@@ -874,10 +1242,13 @@ class GitHubWatcher:
         for number in open_now:
             # Reopened: the round runs again, so its next closure earns its own report.
             report_key = f"{repo}#{number}"
+            deliberate = self.state.deliberate_closes.pop(report_key, None)
             self.state.round_reports.pop(report_key, None)
             self.state.pending_reports.pop(report_key, None)
             self.state.blocked_closes.pop(report_key, None)
             self.state.blocked_reported.pop(report_key, None)
+            if deliberate is not None:
+                await self._flag_swarm_reopen(project, repo, number, deliberate)
         self.state.tracking_open[repo] = open_now
 
         # A closure is queued once and stays queued until a report is actually posted, so a
@@ -887,7 +1258,61 @@ class GitHubWatcher:
             if report_key in self.state.round_reports:
                 continue
             issue = closed_now[number]
-            blockers = await self._open_items(repo, issue)
+            close = None
+            kind = "external"
+            why = ""
+            if number not in closed_by_us:
+                close = await self._tracking_close_details(repo, number)
+                kind, why = await self._classify_close(repo, close)
+            blockers = await self._open_items(repo, issue, close=close,
+                                               ignore_not_planned=True)
+            place: Optional[Tuple[int, Optional[int]]] = None
+            cross_done = False
+            if blockers and kind == "external":
+                place = await self._event_place(project, repo, number, role="tracking")
+                cross_done = self._topic_decision_done(place, repo, number)
+            quiet = (bool(blockers) and kind in ("deliberate", "unknown")) \
+                or cross_done
+            if quiet:
+                # Issue #65: a tracking issue closed with work still open is not a round end.
+                # #910: a close the swarm/admin decided, one whose closer is unknown, one
+                # whose parent closed not_planned, or one whose linked topic already recorded
+                # the decision gets one notice line and no turn -- never the reopen wake.
+                # State-keyed like blocked_reported so a repeated poll or the CLI path never
+                # double-notices; pending_reports/blocked_closes are cleared so no retry path
+                # treats the closure as pending. Only a known deliberate close earns the
+                # marker a later swarm reopen is flagged against.
+                if place is None:
+                    place = await self._event_place(project, repo, number, role="tracking")
+                chat_id, thread_id = place
+                self.state.blocked_closes.pop(report_key, None)
+                self.state.pending_reports.pop(report_key, None)
+                already = report_key in self.state.blocked_reported
+                self.state.blocked_reported[report_key] = _utc()
+                if kind == "deliberate":
+                    self.state.deliberate_closes[report_key] = (
+                        f"{self._close_field(close, 'actor')}|"
+                        f"{self._close_field(close, 'state_reason').lower()}")
+                else:
+                    self.state.deliberate_closes.pop(report_key, None)
+                if cross_done:
+                    why = "registry records the issue done"
+                actor = self._close_field(close, "actor")
+                if actor and actor.lower().lstrip("@") in self._swarm_logins():
+                    # #880 parity: name the item and the swarm login at warning.
+                    logger.warning("tracking close: %s#%s was closed by the swarm itself "
+                                   "(%s); leaving it closed without a round report",
+                                   repo, number, actor)
+                if not already:
+                    await self._quiet_notice(
+                        chat_id, thread_id,
+                        self._deliberate_close_notice(repo, number, issue, close, blockers,
+                                                      why=why))
+                await self._record_close_decision(thread_id, repo, number, issue=issue,
+                                                  blockers=blockers, close=close, why=why)
+                logger.info("tracking issue %s closed quietly (%s); notified without a turn",
+                            report_key, why)
+                continue
             if blockers:
                 # Issue #65: a tracking issue closed with work still open is not a round
                 # end. Nothing is reported; the coordinator is told what is missing, once.
@@ -899,14 +1324,22 @@ class GitHubWatcher:
             self.state.blocked_closes.pop(report_key, None)
             self.state.blocked_reported.pop(report_key, None)
             place = await self._event_place(project, repo, number, role="tracking")
+            moved = moved_item_refs(getattr(issue, "body", "") or "", number)
+            record_decision = kind in ("deliberate", "unknown") or bool(moved)
             if await self._round_already_reported(
                     repo, number, closed_by_us=number in closed_by_us, topic=place):
                 # The coordinator already reported this round; record the closure handled so
                 # the same close never wakes a second report.
                 self.state.round_reports[report_key] = _utc()
                 self.state.pending_reports.pop(report_key, None)
+                if record_decision:
+                    await self._record_close_decision(
+                        place[1], repo, number, issue=issue, blockers=[], close=close, why=why)
                 continue
             self.state.pending_reports.setdefault(report_key, issue.title or "(untitled)")
+            if record_decision:
+                await self._record_close_decision(
+                    place[1], repo, number, issue=issue, blockers=[], close=close, why=why)
 
         for report_key in sorted(self.state.pending_reports):
             repo_key, _, number_text = report_key.rpartition("#")
@@ -930,9 +1363,9 @@ class GitHubWatcher:
                 turn_text = (
                     f"GitHub tracking issue {repo}#{number} \"{title}\" was CLOSED, but the "
                     f"round is not over: {still_open} -- so there is no round report to post "
-                    f"yet. Reopen the issue and keep it open until every item is merged (the "
-                    f"report fires on the close that has none left), or say here why the "
-                    f"issue should stay closed."
+                    f"yet. If an admin approved this close (check the closing comment), leave "
+                    f"it closed and record the open items as separate work. Otherwise ask the "
+                    f"admin before you reopen."
                 )
             else:
                 turn_text = (
@@ -1044,6 +1477,8 @@ class GitHubWatcher:
         self.state.monitor_seen.pop(pkey, None)
         self.state.monitor_pending.pop(pkey, None)
         self.state.monitor_turns.pop(pkey, None)
+        self.state.comment_pending.pop(pkey, None)
+        self.state.comment_turns.pop(pkey, None)
 
     def _home_place(self, project: Any) -> Optional[Tuple[int, Optional[int]]]:
         thread = project_home_topic(project)
@@ -1232,6 +1667,7 @@ class GitHubWatcher:
         repo-scoped registry link names, else the project's home topic, else General.
         """
         repo = str(getattr(project, "repo", "") or "")
+        pkey = str(getattr(project, "key", "") or "")
         lister = getattr(self.client, "issue_comments", None)
         if not repo or not callable(lister):
             return
@@ -1293,6 +1729,12 @@ class GitHubWatcher:
             created = str(self._comment_field(raw, "created_at", "") or "")
             url = str(self._comment_field(raw, "url", "") or "")
             fingerprint = comment_fingerprint(repo, number, author, created, body)
+            pending_key = f"comment:{cid}"
+            if self._pending_comment(pkey, key=pending_key,
+                                     fingerprint=fingerprint) is not None:
+                logger.debug("comment %s on %s#%s is waiting in the comment digest",
+                             cid, repo, number)
+                continue
             if self.state.comment_key_seen(fingerprint):
                 self.state.mark_comment(cid, stamp)
                 advance(stamp)
@@ -1320,11 +1762,31 @@ class GitHubWatcher:
                     f"comment {cid} on {repo}#{number}: refused: {blocked}")
                 logger.error("comment %s on %s#%s refused: %s", cid, repo, number, blocked)
                 continue
-            excerpt = body.strip()[:200]
+            # #942 security: anyone can comment on a public repo; fence the excerpt as
+            # labelled untrusted external data so it cannot address the swarm or a command.
             text = (f"GitHub comment on {repo}#{number} by "
-                    f"{author or 'a contributor'}: {excerpt}")
+                    f"{author or 'a contributor'}:\n{fenced_excerpt(body)}")
             if url:
                 text += f"\n{url}"
+            # #943: comment-driven turns have their own hourly bucket; over it, the
+            # comment waits in the persisted digest batch and is never marked processed.
+            if not self._comment_slot_open(pkey):
+                event = {
+                    "key": pending_key,
+                    "fingerprint": fingerprint,
+                    "text": text,
+                    "chat_id": int(chat_id),
+                    "thread_id": thread_id,
+                    "kind": "comment",
+                    "repo": repo,
+                    "cid": cid,
+                    "stamp": stamp,
+                }
+                self._defer_comment(pkey, event)
+                outcome.comment_deferred += 1
+                logger.info("comment %s on %s#%s deferred: %s at its hourly comment cap",
+                            cid, repo, number, pkey)
+                continue
             try:
                 reply = await self._run_turn(project, chat_id, thread_id, text)
             except Exception as exc:                       # noqa: BLE001 - one comment never kills a poll
@@ -1338,6 +1800,7 @@ class GitHubWatcher:
                 self.state.mark_comment(cid, stamp)
                 self.state.mark_comment_key(fingerprint, stamp)
                 advance(stamp)
+                self._record_comment_turn(pkey)
                 outcome.turns_queued += 1
                 outcome.delivered_topics.append(place)
                 logger.info("comment %s on %s#%s queued in %s/%s", cid, repo, number,
@@ -1440,11 +1903,154 @@ class GitHubWatcher:
                 cap = probe()
             else:
                 cap = getattr(self.config.limits, "monitor_turns_per_hour", 4)
-            if isinstance(cap, bool):
-                raise TypeError("bool")
+            if isinstance(cap, bool) or not isinstance(cap, (int, float)):
+                raise TypeError("not a number")
             return max(0, int(cap))
         except (TypeError, ValueError):
             return 4
+
+    # -- #943: comment-driven turns have their own hourly cap and pending batch ----------
+    def _comment_cap(self) -> int:
+        """The hourly cap value, shared with monitoring; comment turns keep a separate
+        bucket and pending batch so neither can starve the other (#882 security co-sign).
+
+        A cap of 0 pauses comment-driven turns too: comments stay queued and are delivered
+        once a positive cap is set, never dropped.
+        """
+        return self._monitor_cap()
+
+    def _comment_turns_for(self, pkey: str) -> List[float]:
+        now = self._now()
+        kept: List[float] = []
+        for raw in self.state.comment_turns.get(pkey, []):
+            try:
+                stamp = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if now - stamp < 3600.0:
+                kept.append(stamp)
+        return kept
+
+    def _comment_slot_open(self, pkey: str) -> bool:
+        return len(self._comment_turns_for(pkey)) < self._comment_cap()
+
+    def _record_comment_turn(self, pkey: str) -> None:
+        turns = self._comment_turns_for(pkey)
+        turns.append(self._now())
+        self.state.comment_turns[pkey] = turns[-50:]
+
+    def _pending_comment(self, pkey: str, *, key: str = "",
+                         fingerprint: str = "") -> Optional[Dict[str, Any]]:
+        """The queued comment event matching *key* or *fingerprint*, if one waits (#943)."""
+        for event in self.state.comment_pending.get(pkey) or []:
+            if not isinstance(event, dict):
+                continue
+            if key and str(event.get("key") or "") == key:
+                return event
+            if fingerprint and str(event.get("fingerprint") or "") == fingerprint:
+                return event
+        return None
+
+    def _defer_comment(self, pkey: str, event: Dict[str, Any]) -> None:
+        """Queue one comment event for the digest (#943)."""
+        self.state.comment_pending.setdefault(pkey, []).append(event)
+
+    async def _ack_comment_event(self, event: Dict[str, Any],
+                                 outcome: GitHubPollOutcome) -> None:
+        """Mark one delivered pending comment acknowledged (#943)."""
+        kind = str(event.get("kind") or "")
+        fingerprint = str(event.get("fingerprint") or "")
+        if kind == "notification":
+            notif_id = str(event.get("notif_id") or "")
+            updated = str(event.get("notif_updated") or "")
+            if notif_id:
+                self.state.mark_processed(notif_id, updated)
+            if fingerprint:
+                self.state.mark_comment_key(fingerprint, updated)
+            if notif_id and self.config.github.mark_read:
+                try:
+                    await self._gh(self.client.mark_notification_read, notif_id)
+                except Exception as exc:               # noqa: BLE001 - already delivered
+                    outcome.errors.append(
+                        f"notification {notif_id}: mark read failed ({exc})")
+                    logger.warning("notification %s: mark read failed: %s", notif_id, exc)
+            return
+        cid = str(event.get("cid") or "")
+        stamp = str(event.get("stamp") or "") or _utc()
+        if cid:
+            self.state.clear_failure(f"comment:{cid}")
+            self.state.mark_comment(cid, stamp)
+        if fingerprint:
+            self.state.mark_comment_key(fingerprint, stamp)
+        repo = str(event.get("repo") or "")
+        if repo and stamp:
+            current = self.state.comment_cursors.get(repo) or ""
+            if stamp > current:
+                self.state.comment_cursors[repo] = stamp
+
+    async def _drain_comment_pending(self, project: Any,
+                                     outcome: GitHubPollOutcome) -> None:
+        """Deliver queued comments as one digest per target topic when a slot is free (#943).
+
+        A batch is acknowledged only after its digest turn succeeds; a failed digest stays
+        queued and is retried on a later poll.
+        """
+        pkey = str(project.key)
+        while True:
+            pending = [event for event in (self.state.comment_pending.get(pkey) or [])
+                       if isinstance(event, dict)]
+            if not pending:
+                return
+            cap = self._comment_cap()
+            if len(self._comment_turns_for(pkey)) >= cap:
+                logger.info("comments: %s at its hourly cap (%d); %d comment(s) wait as a "
+                            "digest", pkey, cap, len(pending))
+                return
+            place = (int(pending[0].get("chat_id") or 0), pending[0].get("thread_id"))
+            group: List[Dict[str, Any]] = []
+            rest: List[Dict[str, Any]] = []
+            for event in pending:
+                same_place = ((int(event.get("chat_id") or 0), event.get("thread_id"))
+                              == place)
+                if same_place and len(group) < COMMENT_DIGEST_MAX:
+                    group.append(event)
+                else:
+                    rest.append(event)
+            pieces = [str(event.get("text") or "") for event in group
+                      if str(event.get("text") or "")]
+            repo = str(getattr(project, "repo", "") or "")
+            text = (f"GitHub comment digest for {project.key} ({repo}): "
+                    f"{len(group)} comment event(s) held by the hourly cap.\n\n"
+                    + "\n\n".join(pieces))
+            if rest:
+                text += (f"\n\n{len(rest)} more wait for the next free comment-turn "
+                         "slot.")
+            try:
+                reply = await self._run_turn(project, place[0], place[1], text)
+            except Exception as exc:                   # noqa: BLE001 - one digest never kills a poll
+                outcome.errors.append(f"comment digest for {pkey}: {exc}")
+                logger.exception("failed to deliver comment digest for %s: %s", pkey, exc)
+                return
+            failed = (not getattr(reply, "ok", True)) if reply is not None else True
+            if failed:
+                reason = str(getattr(reply, "error", "") or "the turn did not complete") \
+                    if reply is not None else "the turn raised"
+                outcome.errors.append(
+                    f"comment digest for {pkey}: turn failed ({reason}); kept for retry")
+                logger.warning("comment digest for %s failed (%s); kept for retry",
+                               pkey, reason)
+                return
+            self._record_comment_turn(pkey)
+            if rest:
+                self.state.comment_pending[pkey] = rest
+            else:
+                self.state.comment_pending.pop(pkey, None)
+            for event in group:
+                await self._ack_comment_event(event, outcome)
+            outcome.turns_queued += 1
+            outcome.delivered_topics.append(place)
+            logger.info("comment digest for %s: %d comment(s) queued in %s/%s",
+                        pkey, len(group), place[0], place[1])
 
     async def _list_open(self, repo: str, names: Tuple[str, ...]) -> Optional[List[Dict[str, Any]]]:
         for name in names:
@@ -1805,7 +2411,8 @@ class GitHubWatcher:
                 continue
             active_projects[pkey] = proj
         for stale in set(self.state.monitor_baseline) | set(self.state.monitor_seen) \
-                | set(self.state.monitor_pending) | set(self.state.monitor_turns):
+                | set(self.state.monitor_pending) | set(self.state.monitor_turns) \
+                | set(self.state.comment_pending) | set(self.state.comment_turns):
             if stale not in projects:
                 self._clear_monitor_state(stale)
         if not active_projects:
@@ -1830,6 +2437,8 @@ class GitHubWatcher:
         for pkey, project in active_projects.items():
             repo = project.repo
             outcome.polled_repos.append(repo)
+            # #943: a queued comment batch gets the first free comment slot of this poll.
+            await self._drain_comment_pending(project, outcome)
             # #827 / #531: baseline or compare the repo's open issues/PRs, and wake/card on
             # only the events after the baseline.
             await self._poll_monitoring(project, router, outcome)
@@ -1890,7 +2499,7 @@ class GitHubWatcher:
                         actor = (last_comment.author if last_comment and last_comment.author
                                  else "") or pr.author
                         user = actor or "a contributor"
-                        said = last_comment.body[:200] if last_comment and last_comment.body else ""
+                        said = last_comment.body if last_comment and last_comment.body else ""
                         snippet = said or pr.title or snippet
                 elif num is not None:
                     issue = await self._gh(self.client.issue_view, repo, num)
@@ -1898,16 +2507,16 @@ class GitHubWatcher:
                         if issue.comments:
                             last_comment = issue.comments[-1]
                             user = last_comment.author or issue.author or "a contributor"
-                            snippet = last_comment.body[:200]
+                            snippet = last_comment.body or ""
                         else:
                             user = issue.author or "a contributor"
-                            snippet = issue.body[:200] if issue.body else issue.title
+                            snippet = issue.body if issue.body else issue.title
 
                 # #875: de-duplication is by event -- the notification's id/updated_at (above),
                 # or the comment identity shared with the direct comment poll below.
+                comment_driven = str(notif.reason or "").strip().lower() in COMMENT_REASONS
                 fingerprint = ""
-                if num is not None and last_comment is not None \
-                        and str(notif.reason or "").strip().lower() in COMMENT_REASONS:
+                if num is not None and last_comment is not None and comment_driven:
                     fingerprint = comment_fingerprint(
                         repo, num, getattr(last_comment, "author", ""),
                         getattr(last_comment, "created_at", ""),
@@ -1920,6 +2529,11 @@ class GitHubWatcher:
                         logger.info("notification %s duplicates the comment already delivered "
                                     "for %s#%s", notif.id, repo, num)
                         continue
+                if comment_driven and self._pending_comment(
+                        pkey, key=f"notification:{notif.id}:{notif.updated_at}",
+                        fingerprint=fingerprint) is not None:
+                    logger.debug("notification %s is waiting in the comment digest", notif.id)
+                    continue
 
                 # The one routing function (#866/#875): explicit repo-scoped registry link,
                 # else the project's home topic, else General -- never the first topic.
@@ -1944,15 +2558,17 @@ class GitHubWatcher:
                     logger.info("notification %s: %s; posted one line, no turn", notif.id, quiet)
                     continue
 
-                # Frame turn message
+                # Frame turn message; every snippet/comment excerpt is untrusted data (#942).
                 if notif.reason == "review_requested":
                     turn_text = f"GitHub review requested on {repo}#{num} by {user}"
                 elif notif.reason == "assign":
                     turn_text = f"GitHub assignment: {repo}#{num} by {user}"
                 elif notif.reason in ("mention", "team_mention"):
-                    turn_text = f"GitHub notification: {user} mentioned you on {repo}#{num}: {snippet}"
+                    turn_text = (f"GitHub notification: {user} mentioned you on "
+                                 f"{repo}#{num}:\n{fenced_excerpt(snippet)}")
                 else:
-                    turn_text = f"GitHub notification ({notif.reason}): {user} on {repo}#{num}: {snippet}"
+                    turn_text = (f"GitHub notification ({notif.reason}): {user} on "
+                                 f"{repo}#{num}:\n{fenced_excerpt(snippet)}")
                 link = self._item_link(repo, num, notif.subject_type)
                 if link:
                     turn_text += f"\n{link}"
@@ -1964,6 +2580,25 @@ class GitHubWatcher:
                 try:
                     ctx_ok = await self._run_turn_precheck(turn_chat, turn_thread, notif, outcome)
                     if not ctx_ok:
+                        continue
+                    # #943: a comment-driven notification shares the project's comment-turn
+                    # bucket; over the cap it waits in the persisted digest batch unread.
+                    if comment_driven and not self._comment_slot_open(pkey):
+                        event = {
+                            "key": f"notification:{notif.id}:{notif.updated_at}",
+                            "fingerprint": fingerprint,
+                            "text": turn_text,
+                            "chat_id": int(turn_chat),
+                            "thread_id": turn_thread,
+                            "kind": "notification",
+                            "repo": repo,
+                            "notif_id": notif.id,
+                            "notif_updated": notif.updated_at,
+                        }
+                        self._defer_comment(pkey, event)
+                        outcome.comment_deferred += 1
+                        logger.info("notification %s deferred: %s at its hourly comment cap",
+                                    notif.id, pkey)
                         continue
                     reply = await self._run_turn(project, turn_chat, turn_thread, turn_text)
                     if not getattr(reply, "ok", True):
@@ -1994,6 +2629,8 @@ class GitHubWatcher:
                     self.state.mark_processed(notif.id, notif.updated_at)
                     if fingerprint:
                         self.state.mark_comment_key(fingerprint, notif.updated_at)
+                    if comment_driven:
+                        self._record_comment_turn(pkey)
                     if self.config.github.mark_read:
                         await self._gh(self.client.mark_notification_read, notif.id)
                     outcome.turns_queued += 1
@@ -2268,6 +2905,41 @@ class GitHubWatcher:
     _TEST_REMOVED = re.compile(r"^-\s*(?:async\s+)?def\s+test_", re.M)
     _TEST_ADDED = re.compile(r"^\+\s*(?:async\s+)?def\s+test_", re.M)
     _SKIP_ADDED = re.compile(r"^\+.*(?:@unittest\.skip|@pytest\.mark\.skip|\.skipTest\()", re.M)
+    _RED_HEADING = re.compile(
+        r"(?im)^[ \t]*(?:#+[ \t]*)?(?:\*\*[ \t]*Red\b[ \t]*:?[ \t]*\*\*|\*\*Red\*\*[ \t]*:?|Red\b[ \t]*:?)[ \t]*$")
+    _RED_INLINE = re.compile(
+        r"(?im)^[ \t]*(?:#+[ \t]*)?(?:\*\*[ \t]*Red\b[ \t]*:[ \t]*\*\*|\*\*Red\*\*[ \t]*:|Red\b[ \t]*:)[ \t]*(.+)$")
+    _NO_RED_REASON = re.compile(
+        r"(?im)^[ \t]*(?:#+[ \t]*)?(?:\*\*)?(?:No[ \t]*-?[ \t]*red|Red[ \t]*(?:exempt|skipped))\b"
+        r"(?:\*\*)?[ \t]*:[ \t]*(.+)$")
+    _NA_OR_NONE = re.compile(r"(?i)^(?:n/?a|none)\b(.*)$")
+    _NEXT_HEADING = re.compile(r"(?m)^[ \t]*#{1,6}[ \t]+\S")
+
+    @classmethod
+    def _has_red_or_reason(cls, body: str) -> bool:
+        """Whether *body* includes a non-empty ``Red:`` block or a stated no-red reason (#546)."""
+        text = str(body or "")
+        for match in cls._NO_RED_REASON.finditer(text):
+            val = match.group(1).strip(" \t*")
+            if re.search(r"[A-Za-z0-9]{2,}", val):
+                return True
+        for match in cls._RED_INLINE.finditer(text):
+            val = match.group(1).strip(" \t*")
+            if not val:
+                continue
+            na_match = cls._NA_OR_NONE.match(val)
+            if na_match:
+                if re.search(r"[A-Za-z0-9]{2,}", na_match.group(1)):
+                    return True
+                continue
+            return True
+        match = cls._RED_HEADING.search(text)
+        if not match:
+            return False
+        rest = text[match.end():]
+        next_heading = cls._NEXT_HEADING.search(rest)
+        section = rest[:next_heading.start()] if next_heading else rest
+        return bool(section.strip())
 
     async def _check_new_prs(self, project: Any, router: Optional[ProjectRouter],
                              outcome: GitHubPollOutcome) -> None:
@@ -2326,6 +2998,11 @@ class GitHubWatcher:
                 findings.append(f"it removes {removed - added} more test function(s) than it adds")
             if self._SKIP_ADDED.search(diff or ""):
                 findings.append("it adds a test skip")
+            files = pr.get("files")
+            if isinstance(files, list) and files and not is_docs_only(files):
+                if not self._has_red_or_reason(str(pr.get("body") or "")):
+                    findings.append("it has no `Red:` block and no stated no-red reason "
+                                    "(for refactors/infra, add `No red: <reason>`)")
             if not findings:
                 continue
             text = (f"Transport check on #{number} at {head[:7]}: " + "; ".join(findings)

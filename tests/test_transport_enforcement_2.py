@@ -159,6 +159,117 @@ class PRCheckTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(body=body):
                 self.assertIsNone(GitHubWatcher._PART_OF.search(body))
 
+    async def test_non_docs_pr_without_red_block_or_reason_warns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = make_test_config(tmp)
+            client = MagicMock(spec=GitHubClient)
+            client.notifications.return_value = []
+            client.issues_with_label.return_value = []
+            client.open_pr_checks.return_value = []
+            client.pr_diff.return_value = ""
+            client.open_prs.return_value = [
+                {
+                    "number": 301,
+                    "headRefOid": A,
+                    "body": "Closes #546\n\nAdds a feature.",
+                    "files": [{"path": "swarmly/github/watch.py"}],
+                },
+                {
+                    "number": 302,
+                    "headRefOid": B,
+                    "body": "Closes #547\n\nUpdates docs.",
+                    "files": [{"path": "docs/telegram/PROTOCOL.md"}],
+                },
+                {
+                    "number": 303,
+                    "headRefOid": M,
+                    "body": "Closes #548\n\n## Red\nFAILED tests/test_x.py::test_y - AssertionError",
+                    "files": [{"path": "swarmly/github/watch.py"}],
+                },
+                {
+                    "number": 304,
+                    "headRefOid": A,
+                    "body": "Closes #549\n\nNo red: code cleanup only.",
+                    "files": [{"path": "swarmly/github/watch.py"}],
+                },
+                {
+                    "number": 305,
+                    "headRefOid": B,
+                    "body": "Closes #550\n\nRed: n/a — infra workflow tweak.",
+                    "files": [{"path": "swarmly/github/watch.py"}],
+                },
+                {
+                    "number": 306,
+                    "headRefOid": M,
+                    "body": "Closes #551\n\n## Red\n",
+                    "files": [{"path": "swarmly/github/watch.py"}],
+                },
+                {
+                    "number": 307,
+                    "headRefOid": A,
+                    "body": "Closes #552\n\nFixes the bug in the refactor of the watcher.",
+                    "files": [{"path": "swarmly/github/watch.py"}],
+                },
+                {
+                    "number": 308,
+                    "headRefOid": B,
+                    "body": "Closes #553\n\nRed: n/a",
+                    "files": [{"path": "swarmly/github/watch.py"}],
+                },
+                {
+                    "number": 309,
+                    "headRefOid": M,
+                    "body": "Closes #554\n\n## Red: FAILED tests/test_x.py::test_y",
+                    "files": [{"path": "swarmly/github/watch.py"}],
+                },
+                {
+                    "number": 310,
+                    "headRefOid": A,
+                    "body": "Closes #555\n\n**Red:**\nFAILED tests/test_x.py::test_y",
+                    "files": [{"path": "swarmly/github/watch.py"}],
+                },
+                {
+                    "number": 311,
+                    "headRefOid": B,
+                    "body": "Closes #556\n\n**Red:**\n",
+                    "files": [{"path": "swarmly/github/watch.py"}],
+                },
+                {
+                    "number": 312,
+                    "headRefOid": M,
+                    "body": "Closes #557\n\n**Red:**\n## Verified\nAll green.\n",
+                    "files": [{"path": "swarmly/github/watch.py"}],
+                },
+                {
+                    "number": 313,
+                    "headRefOid": A,
+                    "body": "Closes #558\n\nNo red:\nFixes the bug.\n",
+                    "files": [{"path": "swarmly/github/watch.py"}],
+                },
+            ]
+            channel = MagicMock()
+            channel.send = AsyncMock()
+            channel.has_recent_ref.return_value = False
+            channel.topic_for_text.return_value = (GROUP, 9400)
+            watcher = GitHubWatcher(cfg, client=client,
+                                    state_path=Path(tmp) / "s.json", channel=channel)
+            await watcher.poll_once()
+            said = {call.args[1]: call.args[2] for call in client.comment.call_args_list}
+            self.assertIn("Red:", said.get(301, ""))
+            self.assertNotIn(302, said)
+            self.assertNotIn(303, said)
+            self.assertNotIn(304, said)
+            self.assertNotIn(305, said)
+            self.assertIn("Red:", said.get(306, ""))
+            self.assertIn("Red:", said.get(307, ""))
+            self.assertIn("Red:", said.get(308, ""))
+            self.assertNotIn(309, said)
+            self.assertNotIn(310, said)
+            self.assertIn("Red:", said.get(311, ""))
+            self.assertIn("Red:", said.get(312, ""))
+            self.assertIn("Red:", said.get(313, ""))
+            channel.send.assert_called()
+
 
 if __name__ == "__main__":
     unittest.main()

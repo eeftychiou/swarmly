@@ -261,8 +261,8 @@ KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
                  "review_paths", "admin_public_key", "admin_signing_key_env"),
     "sandbox": ("backend", "image", "home", "mounts", "env", "docker", "network", "memory",
                 "cpus", "pids_limit", "ports", "user"),
-    "github": ("login", "logins", "trusted_logins", "token_env", "poll_minutes", "mark_read",
-               "tracking_label", "backlog_hours"),
+    "github": ("login", "logins", "admin_logins", "trusted_logins", "token_env",
+               "poll_minutes", "mark_read", "tracking_label", "backlog_hours"),
     # issue #117: where the pinned dashboard lives -- it rides the heartbeat, so no interval
     "control": ("chat_id", "topic_id"),
     # dashboard v2 §3.3: the standalone desk's Telegram identity
@@ -1053,6 +1053,8 @@ class ChannelLimits:
     cleanup_idle_hours: float = 24.0
     #: Topic ids ``/cleanup topics all`` must never delete (General is always kept).
     cleanup_keep: List[int] = field(default_factory=list)
+    #: #950: Telegram thread id of the Admin inbox topic (0 = unbound; set via /inbox bind).
+    admin_inbox_topic_id: int = 0
     #: Issue #64: this transport deletes its own machine notices in General (ONLINE, SEEN,
     #: busy, moved, reminders) once they are this many minutes old. The sweep is a timer of
     #: its own; 0 disables it and leaves the notices standing for /cleanup or the admin.
@@ -1481,6 +1483,10 @@ class GitHubSettings:
     #: Extra GitHub logins the swarm owns, for swarms with more than one account (#859):
     #: identity stays config-only (AGENTS.md §6.5). Lower case, no leading ``@``.
     logins: List[str] = field(default_factory=list)
+    #: The admin's own GitHub login(s) (#910): a tracking issue they close is a deliberate
+    #: close, not an unexplained one. Config-only identity (AGENTS.md §6.5), lower case, no
+    #: leading ``@``; default empty, with the repo owner as a weak fallback.
+    admin_logins: List[str] = field(default_factory=list)
     token_env: str = "GH_TOKEN"
     poll_minutes: int = 5
     mark_read: bool = True
@@ -2022,6 +2028,18 @@ class AgentConfig:
                 name = item.strip().lstrip("@").strip().lower()
                 if name and name not in glogins:
                     glogins.append(name)
+            raw_admins = github_raw.get("admin_logins")
+            if raw_admins is None:
+                raw_admins = []
+            if isinstance(raw_admins, str) or not isinstance(raw_admins, (list, tuple)):
+                raise ConfigError("github.admin_logins must be a list of GitHub logins")
+            gadmin_logins: List[str] = []
+            for item in raw_admins:
+                if not isinstance(item, str):
+                    raise ConfigError("github.admin_logins must be a list of GitHub logins")
+                name = item.strip().lstrip("@").strip().lower()
+                if name and name not in gadmin_logins:
+                    gadmin_logins.append(name)
             gtoken_env = str(github_raw.get("token_env") or "GH_TOKEN").strip()
             gpoll = _parse_int("github.poll_minutes", github_raw.get("poll_minutes"), 5)
             gmark = _parse_bool("github.mark_read", github_raw.get("mark_read", True))
@@ -2032,6 +2050,7 @@ class AgentConfig:
             github = GitHubSettings(
                 login=glogin,
                 logins=glogins,
+                admin_logins=gadmin_logins,
                 token_env=gtoken_env,
                 poll_minutes=gpoll,
                 mark_read=gmark,
@@ -2549,6 +2568,34 @@ class AgentConfig:
             for alias, target in self.peers.items():
                 if str(target).strip() == str(user_id):
                     return alias
+        return None
+
+    def bot_alias_for(self, handle: Optional[str]) -> Optional[str]:
+        """Resolve a bot named by its alias, @username or configured name to its alias.
+
+        ``peer_alias_for`` knows only the other bots; a project roster also names this bot,
+        and an admin assigning it by its own @username must store the alias every member
+        check compares (#938). A bot's own username matches in any case, with or without a
+        leading ``@``, the same way a peer's does. Returns None for a name this config does
+        not know.
+        """
+        if not handle:
+            return None
+        text = str(handle).strip()
+        bare = text.lstrip("@").lower()
+        if not bare:
+            return None
+        me = str(self.identity.alias or "").strip()
+        if me and bare == me.lstrip("@").lower():
+            return me
+        peer = self.peer_alias_for(text)
+        if peer:
+            return str(peer).strip()
+        names = {str(self.identity.name or "").strip().lstrip("@").lower(),
+                 str(self.identity.username or "").strip().lstrip("@").lower()}
+        names.discard("")
+        if bare in names:
+            return me
         return None
 
     def peer_username_for(self, alias: Optional[str]) -> Optional[str]:

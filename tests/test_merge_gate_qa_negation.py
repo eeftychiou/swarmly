@@ -16,16 +16,22 @@ OLD = "7703ca832eff3be83c1926d0308e2f488f841aa0"
 
 
 def view(*comments):
+    flat = []
+    for item in comments:
+        flat.extend(item if isinstance(item, (list, tuple)) else [item])
     return {"headRefOid": HEAD,
             "statusCheckRollup": [{"name": "lint", "status": "COMPLETED",
                                    "conclusion": "SUCCESS"}],
-            "comments": [{"body": body} for body in comments],
+            "comments": [{"body": body} for body in flat],
             "commits": [{"authors": [{"name": "Claudebot"}]}]}
 
 
 def comment(qa="QA: pass.", head=HEAD, signed=True):
-    tail = "\n— Codex" if signed else ""
-    return f"Reviewed at {head[:7]}.\nVerdict: merge.\n{qa}{tail}"
+    """A reviewer's merge verdict plus the QA wording under test, from separate bots."""
+    review_tail = "\n— Reasonix" if signed else ""
+    qa_tail = "\n— Codex" if signed else ""
+    return [f"Reviewed at {head[:7]}.\nVerdict: merge.{review_tail}",
+            f"Reviewed at {head[:7]}.\n{qa}{qa_tail}"]
 
 
 class NegatedQATests(unittest.TestCase):

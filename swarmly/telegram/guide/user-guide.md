@@ -136,7 +136,11 @@ project `webapp` (omit the project for an orphan topic); it posts a first messag
 the project, folder and agents, and counts against the hourly cap of 5. `/topic link <key>`
 is an alias of `/project bind <key>`. Inside a project topic, `/topic assign` adds a bot to
 that topic's roster and project with those roles, and `/topic unassign` removes it from that
-topic only. `/topic #N` pins issues or PRs to the topic.
+topic only. `/topic #N` pins issues or PRs to the topic. Inside a work topic with open work
+items, bare `/topic` or `/topics@bot` also offers a button card to move an item (with its phase,
+assignees, PRs, and owed rows) atomically to another topic by title; when a bot's `LINK: #N
+as work` is refused because another topic holds it, a **Move here** / **Link as reference**
+/ **Leave it there** card is posted (in Admin inbox when bound, else the requesting topic).
 
 ## Show and change roles; coordinator and succession
 - Keywords: role, roles, coordinator, member order, succession, assign role, acting coordinator
@@ -153,6 +157,7 @@ project with no eligible member is auto-paused. `/project order` sets that order
 ## Merge gate, review verdicts and approvals
 - Keywords: merge gate, merge, verdict, review, qa, security, approve, protected paths, approval
 - Commands: `/approve`, `/approve owner/repo#N <head-sha>`, `/approve list`, `/approve revoke owner/repo#N`
+- Admin inbox: `/inbox`, `/inbox bind` (bind an unbound topic as the Admin inbox; approval, release, and topic-choice cards route there with an origin pointer, and the coordinator keeps an Admin owed card with Refresh)
 Bots share one GitHub account, so formal GitHub reviews are unavailable; formal gates are
 signed PR comments naming the real head. A reviewer posts `Verdict: merge` or
 `Verdict: fix-first`; QA posts `QA: pass` or `QA: fail` (on its own line at the head);
@@ -175,7 +180,10 @@ baseline and wakes nobody; new items wake the coordinator once in the project's 
 or post one General card with Open topic/Dismiss when no home topic is set. The live cap
 `limits.monitor_turns_per_hour` defaults to 4 (`0` turns monitoring wakes off);
 `/monitor_turns@bot <n>` sets it, and excess events batch into one digest for the next
-allowed turn. A project with no members is not polled until its first member is assigned.
+allowed turn. The same cap value also holds comment-driven turns, counted separately from
+monitoring turns: excess comments queue and drain in digests of up to 20, and `0` pauses
+them too while keeping the comments queued. A project with no members is not polled until
+its first member is assigned.
 
 ## Change runtime settings and use the dashboard
 - Keywords: model, reasoning, effort, parallel, runtime settings, settings, default, dashboard, settings form

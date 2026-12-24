@@ -190,6 +190,8 @@ class NewTopicOpensTheTopicItAsksForTests(unittest.TestCase):
     def test_the_linked_topic_takes_it(self):
         channel = self.scenario("allow")
         self.assertEqual(channel.bot.created, [])
+        self.assertEqual(channel._test_sender.sent, [])
+        run(press_card(channel, label='Continue in "topic 9500"'))
         texts = [s["text"] for s in channel._test_sender.sent]
         self.assertTrue(any("continued in" in t for t in texts), texts)
 

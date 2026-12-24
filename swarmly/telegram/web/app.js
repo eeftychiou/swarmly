@@ -903,6 +903,62 @@ function deskBanner(desk) {
     (desk.served_by ? " from " + desk.served_by : "") + ".";
 }
 
+function inboxBoard(inbox) {
+  const panel = document.getElementById("inbox");
+  const box = document.getElementById("inbox-rows");
+  if (!panel || !box) return;
+  box.replaceChildren();
+  if (!inbox) {
+    panel.hidden = true;
+    return;
+  }
+  panel.hidden = false;
+  const cards = inbox.cards || [];
+  const quar = inbox.quarantined || [];
+  const owed = inbox.admin_owed || [];
+  const bots = inbox.bot_statuses || {};
+  const unknownBots = Object.keys(bots).filter((b) => bots[b] === "unknown");
+  if (!cards.length && !quar.length && !owed.length && !unknownBots.length) {
+    box.append(el("p", "note", "no pending admin inbox items"));
+    return;
+  }
+  if (unknownBots.length) {
+    box.append(el("p", "note", "summary unknown: " + unknownBots.join(", ")));
+  }
+  cards.forEach((c) => {
+    const row = el("div", "row");
+    const label = [c.bot, c.poster_status, c.kind, c.binding, c.short_head, c.status, c.summary]
+      .filter(Boolean).join(" · ");
+    row.append(el("span", "", label));
+    if (c.link) {
+      let okLink = false;
+      try {
+        const u = new URL(c.link);
+        okLink = u.protocol === "https:" && u.hostname === "t.me";
+      } catch (_) {}
+      if (okLink) {
+        const a = el("a", "", "Open in Telegram");
+        a.href = c.link;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        row.append(el("span", "", " "), a);
+      }
+    }
+    box.append(row);
+  });
+  quar.forEach((q) => {
+    const text = "Quarantined: " + (q.aliases || []).join(", ")
+      + " · " + (q.reason || "honeytoken")
+      + (q.event_token ? " · " + q.event_token : "");
+    box.append(el("div", "row", text));
+  });
+  owed.forEach((r) => {
+    const text = "Admin owed: " + [r.item, r.owes, r.topic].filter(Boolean).join(" · ");
+    box.append(el("div", "row", text));
+  });
+}
+
+
 function render(state) {
   // #481: an open dropdown cannot be redrawn without closing it, so the redraw waits for the
   // pick. The state the tick fetched is kept and drawn on release: held, not skipped.
@@ -919,6 +975,7 @@ function render(state) {
     "refreshed " + state.refreshed +
     (state.coordinator ? " · coordinator " + state.coordinator : " · no coordinator");
   health(state);
+  inboxBoard(state.inbox);
 
   const bots = document.getElementById("bots");
   bots.replaceChildren();

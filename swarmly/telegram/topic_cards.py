@@ -25,6 +25,13 @@ GENERAL = "general"
 #: #827 / #531: a General card listing new monitored items, and the baseline backlog card.
 MONITOR = "monitor"
 BACKLOG = "backlog"
+#: #948: a NEW_TOPIC whose title names an item already linked in another topic.
+CHOICE = "choice"
+#: #950: the coordinator's Admin owed summary card in Admin inbox.
+OWED = "owed"
+#: #949: move-item refusal card and admin-initiated 3-step move picker card.
+MOVE = "move"
+MOVE_PICK = "move_pick"
 
 #: Card states.
 OPEN = "open"
@@ -36,8 +43,16 @@ OPEN_LABEL = "Open"
 DISMISS_LABEL = "Dismiss"
 ORPHAN_LABEL = "Orphan topic"
 OPEN_TOPIC_LABEL = "Open topic"
+OPEN_NEW_TOPIC_LABEL = "Open new topic"
+STAY_HERE_LABEL = "Stay here"
 TRIAGE_LABEL = "Triage backlog"
 IGNORE_LABEL = "Ignore"
+REFRESH_LABEL = "🔄 Refresh"
+MOVE_HERE_LABEL = "Move here"
+LINK_REF_LABEL = "Link as reference"
+LEAVE_THERE_LABEL = "Leave it there"
+MOVE_CONFIRM_LABEL = "Confirm move"
+CANCEL_LABEL = "Cancel"
 #: The button label for a project choice on a General card.
 PICK_LABEL = "project"
 #: The pick value that names an orphan topic (no project).
@@ -84,6 +99,18 @@ class Card:
     text: str = ""
     issue_count: int = 0
     pr_count: int = 0
+    #: #948: existing linked topic offered by a CHOICE card.
+    target_chat_id: Optional[int] = None
+    target_thread_id: Optional[int] = None
+    target_title: str = ""
+    #: #950: origin-topic pointer message id when the card was routed to Admin inbox.
+    pointer_message_id: Optional[int] = None
+    #: #949: atomic item-move card fields.
+    ref: str = ""
+    move_stage: str = ""
+    move_choices: List[str] = field(default_factory=list)
+    expected_phase: str = ""
+    turn_running: bool = False
 
     @property
     def is_open(self) -> bool:
@@ -97,8 +124,8 @@ def new_id() -> str:
 
 def callback_data(action: str, card_id: str, choice: str = "") -> str:
     """The callback data for one card button, always inside Telegram's 64-byte budget."""
-    if action == "pick":
-        return f"{PREFIX}pick:{card_id}:{choice}"
+    if action in ("pick", "mv_item", "mv_tgt"):
+        return f"{PREFIX}{action}:{card_id}:{choice}"
     return f"{PREFIX}{action}:{card_id}"
 
 
@@ -108,9 +135,10 @@ def parse_callback(data: str) -> Optional[Tuple[str, str, str]]:
     if not text.startswith(PREFIX):
         return None
     parts = text[len(PREFIX):].split(":")
-    if len(parts) == 2 and parts[0] in ("open", "dismiss") and parts[1]:
+    if len(parts) == 2 and parts[0] in (
+            "open", "dismiss", "continue", "stay", "refresh", "mv_go", "mv_ref") and parts[1]:
         return parts[0], parts[1], ""
-    if len(parts) == 3 and parts[0] == "pick" and parts[1] and parts[2]:
+    if len(parts) == 3 and parts[0] in ("pick", "mv_item", "mv_tgt") and parts[1] and parts[2]:
         return parts[0], parts[1], parts[2]
     if len(parts) == 2 and parts[0] in ("triage", "ignore") and parts[1]:
         return parts[0], parts[1], ""
@@ -131,6 +159,52 @@ def render_suggestion(card: Card, alias: str) -> str:
     if card.state == OPEN:
         lines.append(f"Nothing opens until you tap {OPEN_LABEL}.")
     return "\n".join(lines)
+
+
+def render_choice(card: Card, alias: str) -> str:
+    """The #948 choice card body when the title's item is already linked elsewhere."""
+    target = card.target_title or (f"topic {card.target_thread_id}" if card.target_thread_id else "another topic")
+    lines = [
+        f"{alias or 'The agent'} asked for topic «{card.title}», "
+        f"which is already linked in «{target}»."
+    ]
+    brief = " ".join((card.brief or "").split())
+    if brief:
+        lines.append("Brief: " + (brief[:240] + "…" if len(brief) > 240 else brief))
+    if card.state == OPEN:
+        lines.append("Nothing is posted, opened, or run until you choose.")
+    return "\n".join(lines)
+
+
+def render_move(card: Card) -> str:
+    """The #949 refusal move card body."""
+    from swarmly.github.monitor_text import safe_title
+    item = safe_title((card.title or card.ref or "Item").strip())
+    old_t = safe_title((card.source_text or "another topic").strip())
+    lines = [f"{item} is open work in «{old_t}»."]
+    if card.target_title:
+        lines.append(f"Requested in «{safe_title(card.target_title)}».")
+    if card.turn_running:
+        lines.append(f"⚠️ A turn is currently running in «{old_t}».")
+    if card.state == OPEN:
+        lines.append("Nothing changes until you choose.")
+    return "\n".join(lines)
+
+
+def render_move_pick(card: Card) -> str:
+    """The #949 admin-initiated 3-step move card body."""
+    from swarmly.github.monitor_text import safe_title
+    src_t = safe_title((card.source_text or "this topic").strip())
+    item = safe_title((card.title or card.ref or "item").strip())
+    if card.move_stage == "pick_target":
+        return f"Move {item} from «{src_t}» to which topic?"
+    if card.move_stage == "confirm":
+        tgt_t = safe_title((card.target_title or "target topic").strip())
+        lines = [f"Move {item} from «{src_t}» to «{tgt_t}»?"]
+        if card.turn_running:
+            lines.append(f"⚠️ A turn is currently running in «{src_t}».")
+        return "\n".join(lines)
+    return f"Choose a work item to move from «{src_t}»:"
 
 
 def render_general(card: Card) -> str:
@@ -187,6 +261,54 @@ def keyboard(card: Card) -> List[List[Dict[str, Any]]]:
             {"text": OPEN_TOPIC_LABEL, "callback_data": callback_data("open", card.id)},
             {"text": DISMISS_LABEL, "callback_data": callback_data("dismiss", card.id)},
         ]]
+    if card.kind == OWED:
+        return [[{"text": REFRESH_LABEL, "callback_data": callback_data("refresh", card.id)}]]
+    if card.kind == MOVE:
+        return [
+            [
+                {"text": MOVE_HERE_LABEL, "callback_data": callback_data("mv_go", card.id)},
+                {"text": LINK_REF_LABEL, "callback_data": callback_data("mv_ref", card.id)},
+            ],
+            [{"text": LEAVE_THERE_LABEL, "callback_data": callback_data("dismiss", card.id)}],
+        ]
+    if card.kind == MOVE_PICK:
+        from swarmly.github.monitor_text import safe_title
+        rows: List[List[Dict[str, Any]]] = []
+        if card.move_stage == "pick_target":
+            for i, label in enumerate(card.projects):
+                short = safe_title(label.strip())[:40]
+                rows.append([{"text": f"«{short}»",
+                              "callback_data": callback_data("mv_tgt", card.id, str(i))}])
+        elif card.move_stage == "confirm":
+            rows.append([
+                {"text": MOVE_CONFIRM_LABEL, "callback_data": callback_data("mv_go", card.id)},
+                {"text": CANCEL_LABEL, "callback_data": callback_data("dismiss", card.id)},
+            ])
+            return rows
+        else:
+            for i, label in enumerate(card.items):
+                short = safe_title(label.strip())[:40]
+                rows.append([{"text": short,
+                              "callback_data": callback_data("mv_item", card.id, str(i))}])
+        rows.append([{"text": CANCEL_LABEL, "callback_data": callback_data("dismiss", card.id)}])
+        return rows
+    if card.kind == CHOICE:
+        rows: List[List[Dict[str, Any]]] = []
+        if card.target_thread_id is not None:
+            from swarmly.github.monitor_text import safe_title
+            short_target = safe_title(
+                (card.target_title or f"topic {card.target_thread_id}").strip())
+            if len(short_target) > 32:
+                short_target = short_target[:31] + "…"
+            rows.append([{
+                "text": f'Continue in "{short_target}"',
+                "callback_data": callback_data("continue", card.id),
+            }])
+        rows.append([
+            {"text": OPEN_NEW_TOPIC_LABEL, "callback_data": callback_data("open", card.id)},
+            {"text": STAY_HERE_LABEL, "callback_data": callback_data("stay", card.id)},
+        ])
+        return rows
     return [[
         {"text": OPEN_LABEL, "callback_data": callback_data("open", card.id)},
         {"text": DISMISS_LABEL, "callback_data": callback_data("dismiss", card.id)},
@@ -207,6 +329,15 @@ def card_to_dict(card: Card) -> Dict[str, Any]:
         "created_at": card.created_at, "opened_by": card.opened_by,
         "repo": card.repo, "items": list(card.items), "text": card.text,
         "issue_count": card.issue_count, "pr_count": card.pr_count,
+        "target_chat_id": card.target_chat_id,
+        "target_thread_id": card.target_thread_id,
+        "target_title": card.target_title,
+        "pointer_message_id": card.pointer_message_id,
+        "ref": card.ref,
+        "move_stage": card.move_stage,
+        "move_choices": list(card.move_choices),
+        "expected_phase": card.expected_phase,
+        "turn_running": card.turn_running,
     }
 
 
@@ -216,7 +347,8 @@ def card_from_dict(row: Any) -> Optional[Card]:
     try:
         card_id = str(row.get("id") or "").strip()
         kind = str(row.get("kind") or "").strip()
-        if not card_id or kind not in (SUGGESTION, GENERAL, MONITOR, BACKLOG):
+        if not card_id or kind not in (
+                SUGGESTION, GENERAL, MONITOR, BACKLOG, CHOICE, OWED, MOVE, MOVE_PICK):
             return None
         chat_id = int(row.get("chat_id") or 0)
         if not chat_id:
@@ -253,6 +385,18 @@ def card_from_dict(row: Any) -> Optional[Card]:
             text=str(row.get("text") or ""),
             issue_count=int(row.get("issue_count") or 0),
             pr_count=int(row.get("pr_count") or 0),
+            target_chat_id=(int(row["target_chat_id"])
+                            if row.get("target_chat_id") is not None else None),
+            target_thread_id=(int(row["target_thread_id"])
+                              if row.get("target_thread_id") is not None else None),
+            target_title=str(row.get("target_title") or ""),
+            pointer_message_id=(int(row["pointer_message_id"])
+                                if row.get("pointer_message_id") is not None else None),
+            ref=str(row.get("ref") or ""),
+            move_stage=str(row.get("move_stage") or ""),
+            move_choices=[str(c) for c in (row.get("move_choices") or ()) if str(c)],
+            expected_phase=str(row.get("expected_phase") or ""),
+            turn_running=bool(row.get("turn_running")),
         )
     except (TypeError, ValueError):
         return None

@@ -18,7 +18,8 @@ from typing import Any, List, Optional, Sequence, Tuple
 
 from swarmly.state import keys as K
 from swarmly.telegram.owed import item_of
-from swarmly.telegram.projects import project_members, project_state
+from swarmly.telegram.projects import (project_members, project_state,
+                                       resolve_member_names)
 
 #: §6.3: the brief is capped at 1,500 characters, so it costs a few hundred tokens per
 #: session rather than per turn.
@@ -83,7 +84,9 @@ def build(channel: Any, project: Any) -> Brief:
     # The store's own record first, so a project paused a turn ago reads paused now, not
     # only after the next router sync; the router's project is the fallback (config-only).
     record = (store.read(K.project(key)) or {}) if ready else {}
-    members = project_members(record, getattr(project, "members", None))
+    members = resolve_member_names(
+        project_members(record, getattr(project, "members", None)),
+        getattr(channel, "config", None))
     brief = Brief(
         key=key,
         repo=str(record.get("repo") or getattr(project, "repo", "") or ""),

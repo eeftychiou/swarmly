@@ -31,7 +31,7 @@ from swarmly.telegram.roles import load_role
 from swarmly.telegram.state_link import StateLink
 from swarmly.telegram.topics import TopicMap
 from tests.aio import run
-from tests.gitenv import git_env
+from tests.gitenv import git_env, shim
 from tests.test_roles import flat
 from tests.test_state_store import Clock as StoreClock, FakeGroup, FakeIO
 from tests.test_telegram_channel import (
@@ -66,7 +66,10 @@ def _pr_view(*, head=HEAD, files=(), url="https://github.com/eeftychiou/swarmly/
         "url": url,
         "number": number,
         "statusCheckRollup": [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
-        "comments": [{"body": f"Head {head[:7]}: Verdict: merge.\nQA: pass at {head[:7]}.\n— Reasonix"}],
+        "comments": [
+            {"body": f"Head {head[:7]}: Verdict: merge.\n— Reasonix"},
+            {"body": f"QA: pass at {head[:7]}.\n— Antigravity"},
+        ],
         "commits": [{"authors": [{"name": "Codex"}]}],
         "files": [{"path": p} for p in files],
     }
@@ -161,6 +164,29 @@ class TestGovernanceConfig(unittest.TestCase):
             "CONTRIBUTING.md",
             "SECURITY.md",
         ])
+
+    def test_protected_path_matching_is_case_insensitive(self):
+        """#932: case variants of protected files are still protected, under their own name."""
+        hits = gov.matching_protected_paths([
+            "README.md",
+            "agents.md",
+            "Docs/ROLES.md",
+            ".GitHub/workflows/x.yml",
+            "swarmly/telegram/Roles/a.md",
+        ])
+        self.assertEqual(hits, [
+            "agents.md",
+            "Docs/ROLES.md",
+            ".GitHub/workflows/x.yml",
+            "swarmly/telegram/Roles/a.md",
+        ])
+        self.assertEqual(
+            gov.matching_protected_paths(["Roles/a.md"], ["roles/**"]), ["Roles/a.md"])
+        self.assertTrue(gov.matches_protected("agents.md"))
+        self.assertTrue(gov.matches_protected("AGENTS.MD"))
+        self.assertTrue(gov.matches_protected("AGENTS.md", ["agents.MD"]))
+        self.assertFalse(gov.matches_protected("agents.md.txt"))
+        self.assertFalse(gov.matches_protected("README.md"))
 
 
 class TestGovernanceStoreKey(unittest.TestCase):
@@ -507,6 +533,20 @@ class TestMergeGateProtectedPaths(unittest.TestCase):
         view = _pr_view(files=["swarmly/telegram/owed.py", "tests/test_owed.py"])
         self.assertEqual(mg.evaluate(view), [])
 
+    def test_lowercase_agents_md_requires_admin_approval(self):
+        """#932: a PR changing the tracked lowercase agents.md is gated until /approve."""
+        view = _pr_view(files=["agents.md"])
+        self.assertEqual(
+            mg.evaluate(view),
+            [
+                f"admin approval for {HEAD[:7]}: an approval card is waiting above "
+                "(PR changes protected files: agents.md)"
+            ],
+        )
+        approvals = {"eeftychiou/swarmly#547": {"repo": "eeftychiou/swarmly", "number": 547,
+                                                "head": HEAD[:7]}}
+        self.assertEqual(mg.evaluate(view, approvals=approvals), [])
+
     def test_merge_gate_check_reads_approvals_file_and_protected_paths_env(self):
         with tempfile.TemporaryDirectory() as tmp:
             ap_path = Path(tmp) / "approvals.json"
@@ -548,7 +588,7 @@ class TestMergeGateProtectedPaths(unittest.TestCase):
         self.assertEqual(mg.evaluate(view, quarantined={"codex"}), [])
         self.assertEqual(
             mg.evaluate(view, quarantined={"reasonix"}),
-            ["a reviewer's merge verdict", "a QA pass",
+            ["a reviewer's merge verdict",
              "(a verdict signed by a quarantined bot was not counted)"])
 
     def test_merge_gate_check_reads_the_quarantine_file(self):
@@ -567,10 +607,13 @@ class TestMergeGateProtectedPaths(unittest.TestCase):
 
     def test_a_quarantined_bot_is_blocked_by_its_signature_name(self):
         view = _pr_view()
-        view["comments"] = [{"body": f"Head {HEAD[:7]}: Verdict: merge.\nQA: pass at {HEAD[:7]}.\n— Claudebot"}]
+        view["comments"] = [
+            {"body": f"Head {HEAD[:7]}: Verdict: merge.\n— Claudebot"},
+            {"body": f"QA: pass at {HEAD[:7]}.\n— Antigravity"},
+        ]
         self.assertEqual(mg.evaluate(view, quarantined={"claude"}), [])       # alias only
         self.assertEqual(mg.evaluate(view, quarantined={"claude", "claudebot"}),
-                         ["a reviewer's merge verdict", "a QA pass",
+                         ["a reviewer's merge verdict",
                           "(a verdict signed by a quarantined bot was not counted)"])
 
     def test_the_quarantine_file_carries_aliases_and_signatures(self):
@@ -730,6 +773,50 @@ class TestPushChecksProtectedPaths(unittest.TestCase):
             )
             self.assertEqual(env["SWARMLY_APPROVALS_FILE"], str(ap_path))
             self.assertEqual(json.loads(env["SWARMLY_PROTECTED_PATHS"]), ["AGENTS.md"])
+
+            # #540: the local merge path is gated too. The approved push below needs a PR at
+            # this head whose review, QA and security verdicts satisfy the gate.
+            fake_gh = shim(root, "fake-gh", """import os
+import sys
+
+args = sys.argv[1:]
+if args[:2] == ["pr", "list"]:
+    with open(os.environ["FAKE_GH_LIST"], encoding="utf-8") as handle:
+        sys.stdout.write(handle.read())
+    sys.exit(0)
+if args[:2] == ["pr", "view"]:
+    with open(os.environ["FAKE_GH_VIEW"], encoding="utf-8") as handle:
+        sys.stdout.write(handle.read())
+    sys.exit(0)
+if args[:1] == ["api"]:
+    sys.stdout.write('{"filename": "AGENTS.md"}\\n')
+    sys.exit(0)
+sys.stderr.write("unexpected gh: %s\\n" % " ".join(args))
+sys.exit(2)
+""")
+            list_file = root / "list.json"
+            list_file.write_text(json.dumps([{"number": 1, "headRefOid": pr_head}]),
+                                 encoding="utf-8")
+            view_file = root / "view.json"
+            view_file.write_text(json.dumps({
+                "headRefOid": pr_head, "number": 1,
+                "url": "https://github.com/owner/repo/pull/1",
+                "files": [{"path": "AGENTS.md"}], "changedFiles": 1,
+                "comments": [
+                    {"body": (f"Reviewed at {pr_head[:7]}.\nVerdict: merge.\n"
+                              "Security: pass\n— Claudebot")},
+                    {"body": f"QA: pass at {pr_head[:7]}.\n— Antigravity"},
+                ],
+                "statusCheckRollup": [{"name": "lint", "status": "COMPLETED",
+                                       "conclusion": "SUCCESS"}],
+                "commits": [{"authors": [{"name": "DeepSeek"}]}],
+                "isDraft": False,
+            }), encoding="utf-8")
+            env.update({
+                "SWARMLY_REAL_GH": str(fake_gh),
+                "FAKE_GH_LIST": str(list_file),
+                "FAKE_GH_VIEW": str(view_file),
+            })
 
             # Verify stdlib-only `python -I -S guard.py pre-push` refuses without approval
             stdin_line = f"refs/heads/main {merge_tip} refs/heads/main {base_sha}\n"

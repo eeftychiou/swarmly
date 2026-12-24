@@ -149,29 +149,38 @@ def release_request(event: str, aliases: Sequence[str], *, asked_by: str = "",
                    aliases=names, asked_by=asked_by, at=at)
 
 
-def render(request: Request) -> str:
+def render(request: Request, *, allow_approve: bool = True) -> str:
     """The card body: branch, subject, files and why -- readable without a commit id."""
     if request.kind == RELEASE_KIND:
         names = ", ".join(f"`{alias}`" for alias in request.aliases) or "the quarantined bots"
+        action_line = (
+            f"{APPROVE_LABEL} asks a second tap to confirm; {DISMISS_LABEL} closes the card "
+            "without releasing."
+            if allow_approve else
+            f"No admin signing key is configured for button release; {DISMISS_LABEL} closes "
+            "the card without releasing.")
         return "\n".join([
             f"🔓 Quarantine release — event `{request.event or request.short}`",
             f"Releases: {names}.",
             "Why: a honeytoken or quarantine stop is lifted only by the admin; this card's "
             "approval signs the admin release record for this exact event and its aliases.",
-            f"{APPROVE_LABEL} asks a second tap to confirm; {DISMISS_LABEL} closes the card "
-            "without releasing.",
-            "Typed `/approve release <event> <code>` takes the same signing path."])
+            action_line,
+            "Typed `/unquarantine@<bot> <code>` (local fallback) or "
+            "`/approve release <event> <code>`."])
+    from swarmly.github.monitor_text import safe_title
+    branch = safe_title(request.branch) if request.branch else ""
     where = (f"{request.repo}#{request.number}" if request.number
-             else f"{request.repo} branch `{request.branch or '?'}`")
+             else f"{request.repo} branch `{branch or '?'}`")
     lines = [f"🔐 Approval needed — {where}"]
-    title = (request.title or request.subject or "").strip()
+    title = safe_title((request.title or request.subject or "").strip())
     if title:
-        lines.append(f"“{title}”" + (f" — {request.author}" if request.author else ""))
+        author = safe_title(request.author) if request.author else ""
+        lines.append(f"“{title}”" + (f" — {author}" if author else ""))
     lines.append("Touches protected paths: " + _files(request.files) + ".")
     lines.append("Why: the push changes governance files; the bots' gates verify the change "
                  "and the admin's sign-off on this exact commit is separate, so no bot can "
                  "approve protected paths alone.")
-    record = f"Commit `{request.short}` on `{request.branch}`" if request.branch \
+    record = f"Commit `{request.short}` on `{branch}`" if branch \
         else f"Commit `{request.short}`"
     lines.append(record + (f" — asked by {request.asked_by}" if request.asked_by else "") + ".")
     lines.append(f"{APPROVE_LABEL} asks a second tap to confirm; {DISMISS_LABEL} closes the "
@@ -262,7 +271,8 @@ def request_from_report(data: Any) -> Optional[Request]:
 
 
 def keyboard(request: Request, *, stale: bool = False,
-             approved: bool = False, dismissed: bool = False
+             approved: bool = False, dismissed: bool = False,
+             allow_approve: bool = True
              ) -> List[List[Dict[str, str]]]:
     """The card's buttons: the Approve/Dismiss decision row and a secondary View PR link.
 
@@ -273,10 +283,11 @@ def keyboard(request: Request, *, stale: bool = False,
     """
     rows: List[List[Dict[str, str]]] = []
     if not (stale or approved or dismissed):
-        rows.append([
-            {"text": APPROVE_LABEL, "callback_data": callback_data(request)},
-            {"text": DISMISS_LABEL, "callback_data": dismiss_callback_data(request)},
-        ])
+        row: List[Dict[str, str]] = []
+        if allow_approve:
+            row.append({"text": APPROVE_LABEL, "callback_data": callback_data(request)})
+        row.append({"text": DISMISS_LABEL, "callback_data": dismiss_callback_data(request)})
+        rows.append(row)
     if request.number:
         rows.append([{"text": VIEW_LABEL, "url": request.url}])
     return rows

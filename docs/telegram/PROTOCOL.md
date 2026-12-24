@@ -859,6 +859,13 @@ cross-role rules so every turn's prompt stays compact:
   character head SHA with `— <alias>` alone on the last line.
   Neither role writes the other's verdict word except a **transport-declared** QA stand-in (never the PR
   author), which still executes real acceptance checks and records the commands and head SHA.
+  The gate records the alias behind each verdict and counts a QA pass from the merge-verdict
+  signer only when a declaration bound to that PR and head is readable; a missing or malformed
+  declaration fails closed (#541). Only the guard posts those records: it refuses any agent
+  `gh` write carrying either marker, and head matching requires at least 7 hex characters.
+  **Docs-only PRs** (every changed file, including a rename's old path, under `docs/**` or
+  markdown `*.md`/`AGENTS.md`) need no QA pass and accept `QA: n/a`; the reviewer's verdict,
+  green CI, the security review and admin approval for protected paths still apply.
 - **Acceptance-test-first:** for behaviour changes, the developer runs the new acceptance test
   against the parent commit and quotes a `Red:` block (test id, command, and assertion failure
   line — not an import, collection, or fixture error) plus `Verified:` (exact commands using

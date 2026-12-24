@@ -31,6 +31,7 @@ from typing import Optional, Tuple
 LEASE = "lease"
 OWED = "owed"
 GOVERNANCE_APPROVALS = "governance/approvals"
+ADMIN_INBOX = "admin_inbox"
 
 _TOPIC = re.compile(r"^topic/(-?\d+)$")
 _TOPIC_AGENT = re.compile(r"^topic/(-?\d+)/agent/([A-Za-z0-9_.-]+)$")
@@ -145,7 +146,7 @@ def owner(key: str) -> str:
             or _LEASE_KEY.match(key) or _QUARANTINE.match(key) \
             or _QUARANTINE_RELEASE.match(key):
         return ANYONE
-    if key == OWED or _TOPIC.match(key):
+    if key in (OWED, ADMIN_INBOX) or _TOPIC.match(key):
         return HOLDER
     for pattern, group in ((_TOPIC_AGENT, 2), (_AGENT, 1), (_PROBE, 1)):
         found = pattern.match(key)

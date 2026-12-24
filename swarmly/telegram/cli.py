@@ -32,6 +32,7 @@ from swarmly import __version__
 from swarmly.logsetup import configure as configure_logging
 from swarmly.telegram.channel import AgentChannel, TopicGone, peer_web_ports
 from swarmly.telegram.config import AgentConfig, ConfigError
+from swarmly.telegram.roles import MAX_INSTRUCTIONS_CHARS
 from swarmly.telegram.sandbox import UNSANDBOXABLE_TYPES
 
 
@@ -491,6 +492,13 @@ async def _check(config: AgentConfig, live: bool = False) -> int:
             role = config.role()
             print(f"role            : {role.name} ({role.source}) — {role.description}"
                   if role else "role            : none")
+            if role is not None:
+                size = len(role.instructions)
+                if size * 10 >= MAX_INSTRUCTIONS_CHARS * 9:
+                    notes.append(
+                        f"role {role.name} body is {size} characters "
+                        f"({size * 100 // MAX_INSTRUCTIONS_CHARS}% of the "
+                        f"{MAX_INSTRUCTIONS_CHARS}-character cap); trim it before adding more")
         except Exception as exc:                           # noqa: BLE001 - listed below too
             print(f"role            : UNREADABLE — {exc}")
     adapter = config.adapter

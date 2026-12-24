@@ -726,6 +726,44 @@ class RoutingAndGitHubTests(unittest.TestCase):
                                lambda self, repo, number: states.get(number)):
             self.assertEqual(asyncio.run(link.reconcile_github(link.store)), 0, "settled")
 
+    def test_a_new_done_is_carried_after_an_older_done_and_development(self):
+        link = self.link_with_topics()
+
+        def command(text, thread):
+            return asyncio.run(link.registry_command(SimpleNamespace(
+                text=text, author_id=1, author_is_bot=False, chat_id=-100, thread_id=thread)))
+        command("/link #34 as tracking", 99)
+        command("/link #34 as work", 33)
+        data = link.store.read("topic/99")
+        data["history"] = [
+            {"at": "2026-12-18T10:00:00Z", "field": "phase", "to": "done",
+             "by": "Claudebot", "link": "L1"},
+            {"at": "2026-12-18T10:05:00Z", "field": "phase", "to": "development",
+             "by": "Claudebot", "link": "L1"},
+        ]
+        asyncio.run(link.store.write("topic/99", data))
+        command("/phase #34 done", 33)
+        history = [c for c in (link.store.read("topic/99").get("history") or [])
+                   if c.get("field") == "phase" and c.get("link") == "L1"]
+        self.assertEqual(history[-1].get("to"), "done", history)
+        self.assertNotIn(history[-1].get("by"), ("", "github"))
+
+    def test_a_done_decision_is_carried_to_a_tracking_link_in_another_topic(self):
+        link = self.link_with_topics()
+
+        def command(text, thread):
+            return asyncio.run(link.registry_command(SimpleNamespace(
+                text=text, author_id=1, author_is_bot=False, chat_id=-100, thread_id=thread)))
+        command("/link #34 as tracking", 99)
+        command("/link #34 as work", 33)
+        command("/phase #34 done", 33)
+        data = link.store.read("topic/99")
+        history = data.get("history") or []
+        self.assertTrue(any(c.get("field") == "phase" and c.get("to") == "done"
+                            and c.get("by") not in ("", "github") for c in history),
+                        history)
+        self.assertEqual(Topic.from_dict(data).link("L1").role, "tracking")
+
     def test_the_channel_asks_the_registry_and_nothing_else(self):
         """#472: there is no second answer, so a config still naming ``links: legacy`` reads
         the registry like every other one."""

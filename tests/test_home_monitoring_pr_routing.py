@@ -140,6 +140,11 @@ class TestHomeMonitoringPrRouting(unittest.TestCase):
         )
         watcher._deliver = fake_deliver
         watcher._may_poll = lambda: True
+
+        async def _no_resolve(*_args, **_kwargs):
+            return None
+
+        channel.resolve_topic_folder = _no_resolve
         return channel, watcher, delivered
 
     def test_bot_pr_closing_linked_issue_routes_to_issue_topic_not_home(self):
@@ -278,12 +283,19 @@ class TestHomeMonitoringPrRouting(unittest.TestCase):
                 )
                 for task in list(getattr(channel.state_link, "_tasks", ())):
                     await task
+                for task in list(getattr(channel, "_self_tasks", ())):
+                    if not task.done():
+                        task.cancel()
+                    try:
+                        await task
+                    except BaseException:
+                        pass
 
             run(do_link())
             topic_b = channel.state_link.store.read(K.topic(160622)) or {}
             self.assertEqual(topic_b.get("links") or [], [])
             sent_b = [t for tid, t in channel._recorded_sends if tid == 160622]
-            self.assertTrue(any("tracked in topic 160599" in t for t in sent_b), sent_b)
+            self.assertTrue(any("is open work in «topic-160599»" in t for t in sent_b), sent_b)
 
     def test_outsider_pr_with_closes_is_neither_linked_nor_suppressed(self):
         with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as ws:

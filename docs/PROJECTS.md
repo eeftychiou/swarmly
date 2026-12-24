@@ -57,9 +57,27 @@ In multi-agent engineering workflows, high-bandwidth collaboration requires two 
    issue's checklist (or, with no checklist, every `#N` in its body) and the state
    of each item: an issue has to be closed, a pull request **merged**. If anything
    is still open — or GitHub could not be asked — the close is not a round end: no
-   report turn fires, and the coordinator is told once, naming what is still open,
-   and asked to reopen the issue and keep it open until every item lands. A reopened
-   issue is watched again, and its next clean closure reports as usual.
+   report turn fires. On that blocked path, if the swarm's own GitHub login, a configured
+   `github.admin_logins` login (or the repo owner as a weak fallback) closed it
+   deliberately, GitHub's close reason is `not_planned`, or the closer cannot be read,
+   the linked topic gets one notice line (no turn) and the close is recorded as blocked; a
+   known deliberate close is also marked so a later reopen by a swarm login is flagged
+   once with a warning notice. Only a known outside closer wakes the coordinator, naming
+   what is still open and telling it to check whether an admin approved the close and
+   otherwise ask the admin before reopening. Clean closes (every item landed) keep the
+   round-report flow, and a reopened issue is watched again.
+
+   A close decision is carried across topics (#910): when a coordinator marks an issue done,
+   another topic that links it as `tracking` records a `phase -> done` history entry; when
+   the tracking-close watcher respects a close, the linked topic records the decision and
+   re-homes each still-open or moved-away item as its own `work` link there. An item marked
+   `moved to #N` (for example `- [ ] #68 — moved to #69 (own issue)`) stops counting as a
+   blocking slice in both the broad and the narrow item readings, so a parent whose only
+   slices moved away can close itself; `_item_states` treats items of a parent closed
+   `not_planned` as non-blocking, though the watcher still treats a `not_planned` close
+   with open items as a blocked close (quiet notice, no turn) while a clean `not_planned`
+   close keeps the round-report flow. A `phase -> done` decision already recorded for the
+   linked issue stops a later wake from asking to reopen it.
 
 ### Topic-to-project binding
 
@@ -212,6 +230,9 @@ github:
   backlog_hours: 24                    # a notification older than this is marked read with no
                                        # turn (0: answer everything, however old)
   # logins: [other-swarm-bot]          # optional extra GitHub accounts the swarm owns
+  # admin_logins: [owner-login]        # optional admin GitHub login(s): a tracking issue
+                                       # they close is a deliberate close, not an unexplained
+                                       # one. Config-only identity; default empty.
 ```
 
 The owed table trusts a GitHub comment or review verdict only when its author is one of the
@@ -470,7 +491,11 @@ would each have to be paid and would buy nothing the swarm uses.
 `KEY`, `PASSWORD`, `SECRET` or `TOKEN`, so `GH_TOKEN` never reaches the commands it runs. The
 dsh adapter therefore also passes the token as `SWARMLY_GH_AUTH` and puts a small `gh` wrapper
 first on that shell's PATH (`~/.local/bin/gh` in the sandbox, `~/.dsh/swarmly/bin/gh` on a
-Linux or macOS host) that sets `GH_TOKEN` from it. Pushes go through `gh` as well. A dsh bot
+Linux or macOS host) that sets `GH_TOKEN` from it. Pushes go through `gh` as well. The
+same filter drops the role guard's `GIT_CONFIG_KEY_0`, so on a host the adapter also moves the
+guard's git settings to `SWARMLY_GIT_CFG_*` and a `git` wrapper beside the `gh` one restores
+them. On a host, point git's credential helper at `gh` by name (`!gh auth git-credential`),
+not by full path, or git skips the wrapper. A dsh bot
 on a Windows host without the sandbox gets no wrapper yet.
 
 **A host whose own `gh` is signed in.** Wherever the token does not reach a command, `gh`

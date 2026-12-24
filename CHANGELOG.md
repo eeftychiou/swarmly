@@ -8,6 +8,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **git works in a dsh turn with a role.** dsh's shell drops every `GIT_CONFIG_KEY_<n>` (its
+  filter matches `KEY`) but keeps `GIT_CONFIG_COUNT`, so with the role guard's
+  `core.hooksPath` every git command there failed with "missing config key
+  GIT_CONFIG_KEY_0" (exit 128). The dsh adapter now moves the set to `SWARMLY_GIT_CFG_*` and
+  a `git` wrapper beside its `gh` one restores it (POSIX host without the sandbox; the
+  sandbox gets no guard settings).
 - **The dev brief's test advice follows the role or task.** Developers keep turns short by
   running the affected test files and leaving the full suite to CI; a bot reviewing a PR is
   told to run the full suite per AGENTS.md §1, and a review request in the message counts

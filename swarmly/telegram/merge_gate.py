@@ -1,15 +1,24 @@
-"""The merge gate the role guard runs before ``gh pr merge`` (admin, 24 Oct).
+"""The merge gate the role guard runs before ``gh pr merge`` (admin, 24 Oct), and on the
+permitted local ``git merge --no-ff`` push to main (the pre-push hook, #540).
 
 The rulebook says a PR merges only when a reviewer's **merge** verdict, a QA **pass** and green
-CI are all on its current head. That is checkable, so it is checked: the guard reads the PR's
-head, its checks and its comments, and refuses the merge with the list of what is missing.
-The coordinator still decides to merge; the gate only stops a merge the rulebook rules out.
+CI are all on its current head. A docs-only PR (every changed file under ``docs/**`` or a
+markdown file, renames included) is QA-satisfied without a pass and accepts ``QA: n/a`` (#539);
+its files are read from the paginated REST list, failing closed when that list is unreadable or
+incomplete. That is checkable, so it is checked: the guard reads the PR's head, its checks, files
+and comments, and refuses the merge with the list of what is missing. The coordinator still
+decides to merge; the gate only stops a merge the rulebook rules out.
 
 Verdicts are comments (the bots share one GitHub login, so formal reviews are refused): a
 verdict counts only in a comment that **names the head** (7+ characters of its sha) and is
 **signed** with a ``— <alias>`` line, as the rulebook asks. A verdict signed by one of the PR's
 own commit authors does not count, so a developer cannot pass its own PR. The latest counted
 comment wins, so a fix-first after a merge verdict on the same head blocks again.
+
+A single bot may give both the review verdict and the QA pass only when the transport
+posted a QA stand-in declaration on the PR bound to its repo, head and alias (never the PR
+author) and the eligibility snapshot is readable (#541); a missing or malformed declaration
+fails closed.
 
 A head change does not always throw the verdicts away (W6, #624): the gate records the
 signature of the commits a verdict was made on (one patch-id per commit), and a comment on an
@@ -79,6 +88,12 @@ _QA_PASS_TAIL = re.compile(
     r"(?i)^[ \t*_]*(?:[.!;,)\]]*[ \t]*)?(?:at[ \t]+|on[ \t]+|head[ \t]+)?"
     r"(?:[0-9a-f]{7,40})?[ \t*_`.:,;!)\]—-]*$")
 
+#: #539: the docs-only waiver is its own gate line, ``QA: n/a``, optionally followed by the
+#: head or a short reason. The gate accepts it only when every changed file is documentation.
+_QA_NA_LINE = re.compile(
+    r"(?im)^[ \t]*(?:[>*+-][ \t]*)?(?:\*\*)?[ \t]*QA[ \t]*:[ \t]*(?:\*\*)?[ \t]*"
+    r"n/?a\b[^\n]*")
+
 #: #667: a statement that the pass is still to come. It never opens the gate, and when it is
 #: the latest QA statement it withdraws an earlier pass, exactly as a negation does (#659).
 _QA_PASS_PENDING = re.compile(
@@ -89,12 +104,13 @@ _QA_PASS_PENDING = re.compile(
 
 
 def qa_statement(body: str) -> Optional[str]:
-    """The latest QA statement in *body*: ``"pass"``, ``"fail"``, ``"withheld"`` or None.
+    """The latest QA statement in *body*: ``"pass"``, ``"fail"``, ``"n/a"``, ``"withheld"`` or None.
 
     Within one comment the **latest** statement decides (#667): a pass line followed by
     "Awaiting CI before QA pass" is withdrawn, and a pass after a fail or a pending line wins.
     Withheld means a negation, a postponed "was not given", or a still-pending statement
-    (#659). None means the body says nothing about QA, so an earlier comment's word stands.
+    (#659). "n/a" is the explicit docs-only waiver (#539); the gate accepts it only when the PR
+    is docs-only. None means the body says nothing about QA, so an earlier comment's word stands.
     """
     text = body or ""
     found: List[Tuple[int, str]] = []
@@ -103,6 +119,8 @@ def qa_statement(body: str) -> Optional[str]:
     for match in _QA_PASS_LINE.finditer(text):
         if _QA_PASS_TAIL.match(match.group("tail")):
             found.append((match.start(), "pass"))
+    for match in _QA_NA_LINE.finditer(text):
+        found.append((match.start(), "n/a"))
     for pattern in (_QA_PASS_NEGATED, _QA_PASS_POSTPONED, _QA_PASS_PENDING):
         for match in pattern.finditer(text):
             found.append((match.start(), "withheld"))
@@ -376,13 +394,75 @@ def load_eligibility(env: Optional[Mapping[str, str]]) -> Dict[str, List[str]]:
     return out
 
 
+def load_standins(env: Optional[Mapping[str, str]]) -> Dict[str, List[Dict[str, str]]]:
+    """``stand-in alias -> [{"frozen": alias, "role": role}]`` from the transport snapshot.
+
+    The snapshot is the same ``merge-eligible.json`` file the channel writes for #647, under
+    its ``stand_ins`` list. A missing or malformed file means none, so no declaration is
+    posted and a shared signer fails closed (#541).
+    """
+    path = eligible_path(env)
+    if not path:
+        return {}
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    rows = data.get("stand_ins") if isinstance(data, dict) else None
+    out: Dict[str, List[Dict[str, str]]] = {}
+    if not isinstance(rows, list):
+        return out
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        who = str(row.get("stand_in") or "").strip().lstrip("@").lower()
+        role = str(row.get("role") or "").strip()
+        if not who or not role:
+            continue
+        out.setdefault(who, []).append({"frozen": str(row.get("frozen") or "").strip(),
+                                       "role": role})
+    return out
+
+
 #: #647: the eligibility record rides one machine comment on the PR, so the reviewer's bot
 #: writes it and the merger's bot reads it — a per-bot ledger would never cross.
 ELIGIBLE_MARKER = "<!-- swarmly-eligibility:"
 ELIGIBLE_END = "-->"
 
+#: #541: the transport's QA stand-in declaration rides a machine comment on the PR too,
+#: bound to repo#PR + head + alias and never the PR author.
+QA_STANDIN_MARKER = "<!-- swarmly-qa-standin:"
+QA_STANDIN_END = "-->"
+
 #: The roles that may verify a PR: the separation rule counts these holders, never the author.
 VERIFY_ROLES = frozenset({"reviewer", "qa-tester", "qa", "security-reviewer"})
+
+_HEAD_HEX = re.compile(r"^[0-9a-f]{7,40}$")
+
+
+def _head_matches(current: str, held: str) -> bool:
+    """Whether *held* names *current*: 7+ hex characters, equal or a prefix either way."""
+    wanted = str(current or "").strip().lower()
+    other = str(held or "").strip().lower()
+    if not _HEAD_HEX.match(wanted) or not _HEAD_HEX.match(other):
+        return False
+    return wanted.startswith(other) or other.startswith(wanted)
+
+#: Roles whose holder a QA stand-in declaration may cover (#541).
+QA_ROLES = frozenset({"qa-tester", "qa"})
+
+
+def eligible_verifiers(eligible: Any, authors: Any = ()) -> set:
+    """Lower-case aliases of non-author project members holding a verifying role (#647)."""
+    blocked = {str(name).strip().lower() for name in (authors or ())
+               if str(name).strip()}
+    return {
+        str(name).strip().lower()
+        for name, roles in (eligible or {}).items()
+        if str(name).strip() and str(name).strip().lower() not in blocked
+        and VERIFY_ROLES & {str(role).strip().lower() for role in (roles or [])}
+    }
 
 
 def eligibility_record(head: str, bots: Mapping[str, Sequence[str]]) -> str:
@@ -399,10 +479,76 @@ def _counted_verdict(body: str, head: str, authors: set) -> bool:
     if not _names_head(body, head):
         return False
     if not any(rx.search(body) for rx in (_REVIEW_MERGE, _REVIEW_FIX,
-                                          _QA_PASS, _QA_FAIL)):
+                                          _QA_PASS, _QA_FAIL, _QA_NA_LINE)):
         return False
     who = signer(body)
     return bool(who) and who.lower() not in authors
+
+
+def qa_standin_record(head: str, alias: str, *, repo: str = "", pr: int = 0,
+                      covers: Sequence[str] = (), reason: str = "stand-in") -> str:
+    """The PR comment where the transport declares *alias* as QA stand-in (#541)."""
+    payload = json.dumps(
+        {"head": str(head), "alias": str(alias), "repo": str(repo), "pr": int(pr or 0),
+         "covers": list(covers), "reason": str(reason), "at": time.time()},
+        sort_keys=True)
+    return (f"{QA_STANDIN_MARKER} {payload} {QA_STANDIN_END}\n"
+            f"QA stand-in declaration for `{str(head)[:7]}`: `{str(alias)}` is the "
+            "declared QA stand-in for this PR and head.")
+
+
+def qa_standins_from_view(view: Mapping[str, Any], head: str, *,
+                          authors: Any = (), pr_repo: str = "",
+                          pr_number: Optional[int] = None) -> set:
+    """Declared QA stand-in aliases (lower-case) for *head* on this PR (#541).
+
+    A declaration counts only after a counted verdict on that head, like the eligibility
+    record (#681 review), only when it names this head and this repo#PR, and never for an
+    author of the PR. A missing tail, malformed JSON, or anything unreadable is ignored, so
+    the caller fails closed instead of guessing.
+    """
+    wanted = str(head).strip().lower()
+    if not wanted:
+        return set()
+    blocked = {str(name).strip().lower() for name in (authors or ())
+               if str(name).strip()}
+    repo, number = _pr_identity(view, pr_repo=pr_repo, pr_number=pr_number)
+    seen_verdict = False
+    out: set = set()
+    for comment in view.get("comments") or []:
+        body = str((comment or {}).get("body") or "")
+        if not seen_verdict:
+            seen_verdict = _counted_verdict(body, wanted, blocked)
+            continue
+        start = body.find(QA_STANDIN_MARKER)
+        if start < 0:
+            continue
+        end = body.find(QA_STANDIN_END, start)
+        if end < 0:
+            continue
+        try:
+            row = json.loads(body[start + len(QA_STANDIN_MARKER):end].strip())
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        held = str(row.get("head") or "").strip().lower()
+        if not _head_matches(wanted, held):
+            continue
+        alias = str(row.get("alias") or "").strip().lstrip("@").lower()
+        if not alias or alias in blocked:
+            continue
+        row_repo = str(row.get("repo") or "").strip().lower()
+        try:
+            row_pr = int(row.get("pr") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not row_repo or not row_pr or not repo or number is None:
+            continue
+        if row_repo != repo.lower() or row_pr != int(number):
+            continue
+        out.add(alias)
+    return out
 
 
 def eligibility_from_view(view: Mapping[str, Any], head: str, *,
@@ -437,7 +583,7 @@ def eligibility_from_view(view: Mapping[str, Any], head: str, *,
         if not isinstance(row, dict):
             continue                            # a malformed record changes nothing
         held = str(row.get("head") or "").strip().lower()
-        if not held or not (wanted.startswith(held) or held.startswith(wanted)):
+        if not _head_matches(wanted, held):
             continue
         bots = row.get("bots")
         if not isinstance(bots, dict):
@@ -472,6 +618,7 @@ def verdict_comment(body: str) -> bool:
     text = body or ""
     return bool(_REVIEW_MERGE.search(text) or _REVIEW_FIX.search(text)
                 or _QA_PASS.search(text) or _QA_FAIL.search(text)
+                or _QA_NA_LINE.search(text)
                 or re.search(r"(?i)\bsecurity\b\W{0,6}(?:pass|fail)", text))
 
 
@@ -481,7 +628,7 @@ def _mentioned_heads(view: Dict[str, Any]) -> List[str]:
     for comment in view.get("comments") or []:
         body = str((comment or {}).get("body") or "")
         if not any(rx.search(body) for rx in (_REVIEW_FIX, _REVIEW_MERGE, _QA_FAIL,
-                                              _QA_PASS, _SECURITY)):
+                                              _QA_PASS, _QA_NA_LINE, _SECURITY)):
             continue
         for token in _HEAD_TOKEN.findall(body):
             token = token.lower()
@@ -588,12 +735,107 @@ def _pr_files(view: Dict[str, Any]) -> List[str]:
     for item in view.get("files") or []:
         if isinstance(item, str):
             path = item.strip()
+            previous = ""
         elif isinstance(item, dict):
-            path = str(item.get("path") or "").strip()
+            path = str(item.get("path") or item.get("filename") or "").strip()
+            previous = str(item.get("previous_filename") or "").strip()
         else:
-            path = ""
+            path = previous = ""
         if path:
             files.append(path)
+        if previous:
+            files.append(previous)
+    return files
+
+
+#: #539: a PR whose changed files are all under ``docs/**`` or markdown (``*.md``, ``AGENTS.md``)
+#: is docs-only; QA is waived on it.
+_DOCS_ONLY_PATHS: Tuple[str, ...] = ("docs/**", "**/*.md", "AGENTS.md")
+
+
+def _docs_path(path: Any) -> bool:
+    norm = gov.norm_path(str(path or "").strip())
+    return bool(norm) and bool(gov.matches_protected(norm.lower(), _DOCS_ONLY_PATHS))
+
+
+def is_docs_only(files: Sequence[Any]) -> bool:
+    """Whether *files* is a non-empty list of documentation paths only (#539).
+
+    Each entry is a path string or a changed-file object (``path``/``filename``, and
+    ``previous_filename`` for a rename). Every path, including the old path of a rename, must
+    be under ``docs/`` or a markdown file (``*.md``, ``AGENTS.md``). An absent, empty or
+    malformed list is not docs-only: the gate cannot tell, so QA stays required.
+    """
+    entries = list(files or ())
+    if not entries:
+        return False
+    for entry in entries:
+        if isinstance(entry, dict):
+            path = str(entry.get("filename") or entry.get("path") or "").strip()
+            previous = str(entry.get("previous_filename") or "").strip()
+        elif isinstance(entry, str):
+            path = entry.strip()
+            previous = ""
+        else:
+            return False
+        if not path or not _docs_path(path):
+            return False
+        if previous and not _docs_path(previous):
+            return False
+    return True
+
+
+def _view_docs_only(view: Mapping[str, Any]) -> bool:
+    """Whether *view*'s own file list proves the PR docs-only (#539).
+
+    A ``changedFiles`` count that disagrees with the listed files is truncated or partial
+    (gh's ``pr view`` stops at 100 files), so it is never docs-only.
+    """
+    entries = view.get("files")
+    if not isinstance(entries, list) or not entries:
+        return False
+    if "changedFiles" in view:
+        total = view.get("changedFiles")
+        if isinstance(total, bool) or not isinstance(total, int) or total != len(entries):
+            return False
+    return is_docs_only(entries)
+
+
+def _complete_rest_files(view: Mapping[str, Any],
+                         files: Optional[List[Dict[str, Any]]]) -> Optional[List[Dict[str, Any]]]:
+    """The paginated REST file list when it is complete, else None (fail closed)."""
+    if not isinstance(files, list) or not files:
+        return None
+    total = view.get("changedFiles")
+    if isinstance(total, bool) or not isinstance(total, int) or total != len(files):
+        return None
+    return files
+
+
+def _rest_pr_files(real_gh: str, repo: str, number: int, env: Dict[str, str],
+                   cwd: Optional[str]) -> Optional[List[Dict[str, Any]]]:
+    """Every changed file of the PR from the paginated REST endpoint, or None on any failure."""
+    try:
+        done = subprocess.run(
+            [real_gh, "api", f"repos/{repo}/pulls/{int(number)}/files",
+             "--paginate", "--jq", ".[]"],
+            capture_output=True, text=True, timeout=60, env=env, cwd=cwd)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if done.returncode != 0:
+        return None
+    files: List[Dict[str, Any]] = []
+    for line in (done.stdout or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            return None
+        if not isinstance(item, dict) or not str(item.get("filename") or "").strip():
+            return None
+        files.append(item)
     return files
 
 
@@ -644,6 +886,7 @@ def evaluate(
     eligible: Optional[Mapping[str, Sequence[str]]] = None,
     single: Optional[Dict[str, Any]] = None,
     security_paths: Optional[Sequence[str]] = None,
+    docs_only: Optional[bool] = None,
 ) -> List[str]:
     """What the PR still lacks on its head; empty when the gate is met.
 
@@ -656,14 +899,25 @@ def evaluate(
     head's, so a clean rebase carries the review and an edited patch does not. Anything absent
     means the comment does not count.
 
-    *eligible* (#647) maps the online project members to their roles, frozen at the PR's first
-    verdict. With three or more, the reviewer and the QA must be different bots; with fewer,
-    the same bot may give both and *single* is filled with ``single_verifier``/``who`` so the
-    merge line can say the PR had only one checker. No snapshot means unknown, so the gate
-    keeps the old reading instead of inventing a rule from data it never read.
+    *eligible* (#647, #541) maps the project members to their roles, frozen at the PR's first
+    verdict. A QA pass from the merge verdict's signer counts only when the transport posted
+    a QA stand-in declaration for this PR and head naming that alias (never the PR author)
+    and *eligible* is readable; otherwise the gate fails closed. With a declaration, or one
+    bot holding a verifying role, *single* is filled with ``single_verifier``/``who`` so the
+    merge line can say the PR had only one checker.
+
+    *docs_only* (#539) is the checked docs-only decision from the PR's complete paginated file
+    list; None means derive it from *view*'s own list (embedded callers and tests).
     """
     head = str(view.get("headRefOid") or "")
+    files = _pr_files(view)
+    if docs_only is None:
+        docs_only = _view_docs_only(view)
     missing: List[str] = []
+    # #542: a draft PR is not ready to merge. An absent field is not a draft, so views and
+    # fixtures written before isDraft was queried keep their old result.
+    if view.get("isDraft"):
+        missing.append("a non-draft PR (it is still a draft)")
     ci = _ci(view.get("statusCheckRollup"))
     if ci != "green":
         missing.append(f"green CI (it is {ci})")
@@ -685,7 +939,7 @@ def evaluate(
             if not current_patch or present.get(named) != current_patch:
                 continue
         if not any(rx.search(body) for rx in (_REVIEW_FIX, _REVIEW_MERGE, _QA_FAIL,
-                                              _QA_PASS, _SECURITY)):
+                                              _QA_PASS, _QA_NA_LINE, _SECURITY)):
             continue
         who = signer(body)
         if who is None:
@@ -710,6 +964,9 @@ def evaluate(
         elif said == "pass":
             qa = "pass"
             qa_by = who
+        elif said == "n/a":
+            qa = "n/a"
+            qa_by = who
         elif said == "withheld":
             # A later withheld or still-pending pass withdraws an earlier one: "latest
             # verdict wins" has to mean the latest *QA statement*, not only the latest one
@@ -725,11 +982,19 @@ def evaluate(
     if review != "merge":
         missing.append("a reviewer's merge verdict" + (" (the latest says fix-first)"
                                                         if review == "fix-first" else ""))
-    if qa != "pass":
-        missing.append("a QA pass" + (" (the latest says fail)" if qa == "fail" else ""))
+    # #539: a docs-only PR is QA-satisfied without a pass, and ``QA: n/a`` is its waiver;
+    # an explicit fail still blocks, and a code PR still needs a pass.
+    qa_ok = qa == "pass" or (docs_only and qa != "fail")
+    if not qa_ok:
+        if qa == "fail":
+            missing.append("a QA pass (the latest says fail)")
+        elif qa == "n/a":
+            missing.append("a QA pass (QA: n/a only applies to a docs-only PR)")
+        else:
+            missing.append("a QA pass")
     # check() fills in the default list when the environment does not carry one; a caller that
     # passes None itself (tests, embedded callers) asked for no security paths: off.
-    security_hit = (gov.matching_protected_paths(_pr_files(view), security_paths)
+    security_hit = (gov.matching_protected_paths(files, security_paths)
                     if security_paths else [])
     if security_hit and security != "pass":
         if security == "block":
@@ -741,27 +1006,28 @@ def evaluate(
                 f"a security review (`Security: pass`) for the listed path(s): {shown}")
     # Eligible = a non-author project member holding a verifying role (#647, §6.1). The
     # snapshot is frozen at the first verdict, so a peer going offline later cannot shrink it.
-    eligible_aliases = {
-        str(name).strip().lower()
-        for name, roles in (eligible or {}).items()
-        if str(name).strip() and str(name).strip().lower() not in authors
-        and VERIFY_ROLES & {str(role).strip().lower() for role in (roles or [])}
-    }
-    if review == "merge" and qa == "pass" and review_by and qa_by:
+    eligible_aliases = eligible_verifiers(eligible, authors)
+    if review == "merge" and qa == "pass" and not docs_only and review_by and qa_by:
         same = review_by.lower() == qa_by.lower()
-        if same and len(eligible_aliases) >= 3:
-            # Three bots are up, so one bot must not both review and QA the same PR (#647).
-            missing.append("a reviewer and a QA from different bots "
-                           "(three eligible bots are up)")
-        elif same and single is not None and eligible_aliases:
-            # Two (or fewer) known bots: one may give both, and the merge is marked single
-            # verifier in its line so the admin can see it had only one checker (#647). No
-            # snapshot at all is unknown, not "two" -- it is never marked from a guess.
-            single["single_verifier"] = True
-            single["who"] = review_by
+        if same:
+            declared = qa_standins_from_view(
+                view, head, authors=authors, pr_repo=pr_repo, pr_number=pr_number)
+            if qa_by.lower() not in declared:
+                # #541: a shared signer fails closed unless the transport declared the QA
+                # stand-in for this PR and head.
+                missing.append("a reviewer and a QA from different bots (or a transport "
+                               "QA stand-in declaration for this PR and head)")
+            elif not eligible_aliases:
+                missing.append("a readable eligibility snapshot for the QA stand-in "
+                               "declaration (it is missing)")
+            elif single is not None:
+                # One bot did both halves (declared stand-in or the sole verifier): the
+                # merge line says so, so the admin can see the PR had only one checker.
+                single["single_verifier"] = True
+                single["who"] = review_by
     if _authored_by(view, alias):
         missing.append(f"a coordinator other than the PR's author ({str(alias).strip()})")
-    hit = gov.matching_protected_paths(_pr_files(view), protected_paths)
+    hit = gov.matching_protected_paths(files, protected_paths)
     if hit:
         repo, num = _pr_identity(view, pr_repo=pr_repo, pr_number=pr_number)
         if not gov.has_approval(approvals, head, pr_repo=repo, pr_number=num):
@@ -808,8 +1074,13 @@ def pr_target(args: Sequence[str]) -> Optional[Dict[str, Any]]:
     return {"number": number, "repo_args": repo_args}
 
 
-def _off(env: Dict[str, str]) -> bool:
+def _off(env: Mapping[str, str]) -> bool:
     return str(env.get("SWARMLY_MERGE_GATE", "")).lower() in ("off", "0", "false", "no")
+
+
+def gate_off(env: Mapping[str, str]) -> bool:
+    """Whether ``SWARMLY_MERGE_GATE`` explicitly switches the gate off (#540)."""
+    return _off(env)
 
 
 def bypassed(args: Sequence[str], env: Any) -> bool:
@@ -820,7 +1091,8 @@ def bypassed(args: Sequence[str], env: Any) -> bool:
 def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
           view: Optional[Dict[str, Any]] = None, cwd: Optional[str] = None,
           report: Optional[Dict[str, Any]] = None,
-          outcome: Optional[Dict[str, Any]] = None) -> Optional[str]:
+          outcome: Optional[Dict[str, Any]] = None,
+          require_view: bool = False) -> Optional[str]:
     """Why the merge in *args* is refused, or None to let it run (also when the gate cannot
     read the PR: an unreadable PR is gh's to report, not the gate's to invent).
 
@@ -832,8 +1104,11 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
     `gh pr merge` posts the same kind of card a refused protected push does.
 
     *outcome*, when given, is filled on a passing gate with ``single_verifier`` (and who gave
-    both verdicts) when fewer than three eligible bots were up (#647), so the merge line can
-    say the PR had only one checker.
+    both verdicts) when one bot gave both halves, declared QA stand-in or sole verifier
+    (#647, #541), so the merge line can say the PR had only one checker.
+
+    *require_view* (#540) is for the local merge path: there is no ``gh pr merge`` that will
+    report an unreadable PR itself, so an unreadable view refuses instead of passing.
     """
     if _off(env):
         return None
@@ -841,18 +1116,22 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
     if target is None:
         return None
     number = target["number"]
+    view_was_fetched = view is None
     if view is None:
         try:
             done = subprocess.run(
                 [real_gh, "pr", "view", *([number] if number else []), *target["repo_args"],
                  "--json",
                  "headRefOid,baseRefOid,statusCheckRollup,comments,commits,files,url,number,"
-                 "title,author,headRefName"],
+                 "title,author,headRefName,isDraft,changedFiles"],
                 capture_output=True, text=True, timeout=60, env=env, cwd=cwd)
             view = json.loads(done.stdout) if done.returncode == 0 else None
         except (OSError, subprocess.SubprocessError, ValueError):
             view = None
     if not isinstance(view, dict):
+        if require_view:
+            return (f"the merge gate cannot read pull request {number or 'this merge'}; "
+                    "refusing until it can")
         if number and number.isdigit():
             return None            # gh reports an unreadable PR itself when the merge runs
         return ("the merge gate cannot tell which pull request this merges; "
@@ -868,6 +1147,22 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
         security_paths = list(gov.DEFAULT_SECURITY_REVIEW_PATHS)
     repo_arg = _repo_from_args(target["repo_args"])
     pr_num = int(number) if number and number.isdigit() else None
+    docs_only: Optional[bool] = None
+    if view_was_fetched:
+        # #539 security review: gh pr view's files list stops at 100 and hides the old path of
+        # a rename. Check the waiver against the paginated REST list and fail closed when it
+        # cannot be read or disagrees with the PR's changed-file count.
+        file_repo, file_num = _pr_identity(view, pr_repo=repo_arg, pr_number=pr_num)
+        if not is_docs_only(view.get("files") or []):
+            docs_only = False
+        elif not file_repo or file_num is None:
+            docs_only = False
+        else:
+            rest_files = _rest_pr_files(real_gh, file_repo, file_num, env, cwd)
+            complete = _complete_rest_files(view, rest_files)
+            docs_only = bool(complete) and is_docs_only(complete)
+            if complete is not None:
+                view = {**view, "files": complete}
     patches = reviewed_patches(view, cwd=cwd, env=env)
     head_full = str(view.get("headRefOid") or "")
     eligible = (eligibility_from_view(view, head_full, authors=_authors(view))
@@ -885,6 +1180,7 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
         eligible=eligible,
         single=single,
         security_paths=security_paths,
+        docs_only=docs_only,
     )
     if report is not None:
         full_head = str(view.get("headRefOid") or "")
@@ -911,3 +1207,58 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
         # the button could not be delivered, so the fallback stays here too (#677).
         said += " Or ask the admin for `/approve`."
     return said
+
+
+def pr_number_for_head(real_gh: str, head: str, env: Dict[str, str], *,
+                       cwd: Optional[str] = None) -> Optional[int]:
+    """The open PR whose head is exactly *head*, or None when that cannot be resolved (#540)."""
+    sha = str(head or "").strip()
+    if not sha:
+        return None
+    try:
+        done = subprocess.run(
+            [real_gh, "pr", "list", "--search", sha, "--state", "open",
+             "--json", "number,headRefOid", "--limit", "50"],
+            capture_output=True, text=True, timeout=60, env=env, cwd=cwd)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if done.returncode != 0:
+        return None
+    try:
+        rows = json.loads(done.stdout or "[]")
+    except ValueError:
+        return None
+    if not isinstance(rows, list):
+        return None
+    matches: List[int] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            return None
+        if str(row.get("headRefOid") or "").lower() != sha.lower():
+            continue
+        number = row.get("number")
+        if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
+            return None
+        matches.append(number)
+    return matches[0] if len(matches) == 1 else None
+
+
+def local_merge_check(real_gh: str, head: str, env: Dict[str, str], *,
+                      cwd: Optional[str] = None,
+                      report: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    """Why the local ``git merge --no-ff`` of *head* is refused, or None (#540).
+
+    The gate runs on the permitted local merge path too: the PR of the merged head must
+    resolve and read, and pass :func:`evaluate` on that head. A missing gh or an unreadable
+    PR is a refusal, never a free pass; only the empty-remote first push never gets here.
+    """
+    if gate_off(env):
+        return None
+    sha = str(head or "").strip()
+    number = pr_number_for_head(real_gh, sha, env, cwd=cwd)
+    if number is None:
+        short = sha[:7] if sha else "unknown"
+        return ("the merge gate cannot resolve the pull request of the merged head "
+                f"{short}; refusing the local merge until it can")
+    return check(real_gh, ["pr", "merge", str(number)], dict(env), cwd=cwd,
+                 report=report, require_view=True)

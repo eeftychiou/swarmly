@@ -154,6 +154,12 @@ class TestSharedRoleRules(unittest.TestCase):
             with self.subTest(role=name):
                 self.assertLessEqual(len(load_role(name).instructions), cap)
 
+    def test_every_builtin_role_body_is_at_most_5000_chars(self):
+        """#544: every built-in role leaves headroom under the 6,000-char hard cap."""
+        for name in BUILTIN_ROLES:
+            with self.subTest(role=name):
+                self.assertLessEqual(len(load_role(name).instructions), 5000)
+
     def test_dispatcher_nudge_and_admin_deploys_rules(self):
         coord = flat("coordinator")
         self.assertIn("You are the one dispatcher", coord)
@@ -291,7 +297,9 @@ class TestRoleOutputContracts(unittest.TestCase):
         for role_name in BUILTIN_ROLES:
             with self.subTest(role=role_name):
                 body = load_role(role_name).instructions.replace("<sha>", head[:7])
-                comment = f"{body}\n— Reasonix"
+                # #547 review follow-up (#541): name the head in front of every body, so a
+                # role whose text names no head cannot pass this sweep vacuously.
+                comment = f"Head {head[:7]}.\n{body}\n— Reasonix"
                 self.assertEqual(
                     evaluate({**base_view, "comments": [{"body": comment}]}),
                     expected.get(role_name, ["a reviewer's merge verdict", "a QA pass"]))

@@ -21,9 +21,10 @@ def request(**kw):
 
 class RenderTests(unittest.TestCase):
     def test_the_card_reads_without_a_commit_id(self):
+        from swarmly.github.monitor_text import safe_title
         text = ac.render(request())
         self.assertIn("eeftychiou/swarmly#671", text)
-        self.assertIn("667: a pending QA pass is not a QA pass", text)
+        self.assertIn(safe_title("667: a pending QA pass is not a QA pass"), text)
         self.assertIn("DeepSeek", text)
         self.assertIn("swarmly/telegram/roles/qa-tester.md", text)
         self.assertIn("Touches protected paths", text)
@@ -91,6 +92,12 @@ class KeyboardTests(unittest.TestCase):
                 self.assertEqual(callbacks, [None])          # only the URL button remains
                 self.assertEqual(rows[0][0]["url"],
                                  "https://github.com/eeftychiou/swarmly/pull/671")
+
+    def test_keyboard_omits_approve_when_allow_approve_is_false(self):
+        req = ac.release_request("self:1", ["codex"])
+        rows = ac.keyboard(req, allow_approve=False)
+        texts = [button["text"] for row in rows for button in row]
+        self.assertEqual(texts, [ac.DISMISS_LABEL])
 
     def test_a_dismissed_card_round_trips_through_its_file_form(self):
         card = ac.Card(request=request(), dismissed=True)

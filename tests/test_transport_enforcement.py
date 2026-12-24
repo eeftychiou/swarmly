@@ -93,9 +93,9 @@ class MergeGateTests(unittest.TestCase):
                 "commits": [{"authors": [{"name": "Codex"}]}]}
 
     def test_met_when_merge_and_qa_pass_name_the_head_and_ci_is_green(self):
-        body = ("Reviewed at 0636b79.\n**Verdict: merge.**\nQA: pass at 0636b79."
-                "\n368 passed.\n— Reasonix")
-        self.assertEqual(mg.evaluate(self.view(body)), [])
+        review = "Reviewed at 0636b79.\n**Verdict: merge.**\n368 passed.\n— Reasonix"
+        qa = "QA: pass at 0636b79.\n— Antigravity"
+        self.assertEqual(mg.evaluate(self.view(review, qa)), [])
 
     def test_a_verdict_on_an_older_head_does_not_count(self):
         body = ("Reviewed at 3bdc901.\nVerdict: merge.\nQA: pass at 3bdc901."
@@ -111,10 +111,12 @@ class MergeGateTests(unittest.TestCase):
         self.assertEqual(missing, ["a reviewer's merge verdict (the latest says fix-first)"])
 
     def test_pending_or_red_ci_blocks(self):
-        body = "0636b79 Verdict: merge.\nQA: pass at 0636b79.\n— Reasonix"
-        self.assertEqual(mg.evaluate(self.view(body, ci="", status="IN_PROGRESS")),
+        review = "0636b79 Verdict: merge.\n— Reasonix"
+        qa = "QA: pass at 0636b79.\n— Antigravity"
+        self.assertEqual(mg.evaluate(self.view(review, qa, ci="", status="IN_PROGRESS")),
                          ["green CI (it is pending)"])
-        self.assertEqual(mg.evaluate(self.view(body, ci="FAILURE")), ["green CI (it is red)"])
+        self.assertEqual(mg.evaluate(self.view(review, qa, ci="FAILURE")),
+                         ["green CI (it is red)"])
 
     def test_an_unsigned_or_own_verdict_does_not_count(self):
         """#247 review: any comment's words opened the gate, the PR's developer's included."""
@@ -129,16 +131,18 @@ class MergeGateTests(unittest.TestCase):
 
     def test_the_coordinator_does_not_merge_a_pr_it_authored(self):
         """#549 review: the author rule skips the author's own verdicts, not their own merge."""
-        body = "0636b79 Verdict: merge.\nQA: pass at 0636b79.\n— Reasonix"
-        self.assertEqual(mg.evaluate(self.view(body), alias="Codex"),
+        review = "0636b79 Verdict: merge.\n— Reasonix"
+        qa = "QA: pass at 0636b79.\n— Antigravity"
+        self.assertEqual(mg.evaluate(self.view(review, qa), alias="Codex"),
                          ["a coordinator other than the PR's author (Codex)"])
-        self.assertEqual(mg.evaluate(self.view(body), alias="Antigravity"), [])
-        self.assertEqual(mg.evaluate(self.view(body)), [])       # no alias: no check
+        self.assertEqual(mg.evaluate(self.view(review, qa), alias="Antigravity"), [])
+        self.assertEqual(mg.evaluate(self.view(review, qa)), [])       # no alias: no check
 
     def test_the_merge_check_reads_the_alias_the_guard_bakes_in(self):
         import json
         from unittest import mock
-        view = self.view("0636b79 Verdict: merge.\nQA: pass at 0636b79.\n— Reasonix")
+        view = self.view("0636b79 Verdict: merge.\n— Reasonix",
+                         "QA: pass at 0636b79.\n— Antigravity")
         done = mock.Mock(returncode=0, stdout=json.dumps(view))
         with mock.patch.object(mg.subprocess, "run", return_value=done):
             why = mg.check("gh", ["pr", "merge", "1"], {"SWARMLY_ALIAS": "Codex"})
@@ -317,13 +321,13 @@ class TheNightOf24OctTests(unittest.TestCase):
         self.assertIn("NOT delivered to Antigravity", briefs[0])
         self.assertIn("stand-in Reasonix", briefs[0])
 
-    def test_a_stand_ins_verdict_passes_the_gate_when_it_says_qa(self):
-        """The stand-in note asks for `QA: pass`; a merge verdict alone is not a QA pass."""
+    def test_a_stand_ins_verdict_needs_a_declaration_and_says_qa(self):
+        """The stand-in note asks for `QA: pass`; same signer now needs a declaration (#541)."""
         view = MergeGateTests.view
         bare = f"Re-review at {HEAD[:7]}: 100 passed.\n**Verdict: merge at {HEAD[:7]}.**"
         self.assertEqual(mg.evaluate(view(None, bare + "\n— Reasonix")), ["a QA pass"])
-        self.assertEqual(mg.evaluate(view(None, bare + f"\nQA: pass at {HEAD[:7]}\n— Reasonix")),
-                         [])
+        missing = mg.evaluate(view(None, bare + f"\nQA: pass at {HEAD[:7]}\n— Reasonix"))
+        self.assertTrue(any("different bots" in item for item in missing), missing)
         channel, _ = self.channel()
         self.assertIn("`QA: pass` or `QA: fail`", channel._frozen_peers_note())
 

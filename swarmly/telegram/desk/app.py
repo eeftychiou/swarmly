@@ -271,13 +271,21 @@ class DeskApp:
             return {"bots": [], "owed": [], "projects": [],
                     "registry": {"ready": False, "topics": []}}
         projects = state.projects()
+        snaps = state.snapshots(now)
+        owed = state.owed()
+        inbox = webui.inbox_view(
+            now=now, snapshots=snaps, quarantine=state.quarantine_view(), owed=owed,
+            home_chat_id=self.config.home_channel_id,
+            inbox_topic_id=state.admin_inbox_topic_id(),
+        )
         return webui.desk_state(
-            now=now, snapshots=state.snapshots(now), usage=state.usage(),
-            roles=state.roles(), lease=state.lease(), owed=state.owed(),
+            now=now, snapshots=snaps, usage=state.usage(),
+            roles=state.roles(), lease=state.lease(), owed=owed,
             registry=state.registry(now, projects=projects), projects=projects,
             store=webui.state_view(backend=state.link.backend, mode=state.link.mode,
                                    enabled=True, ready=state.store_ready()),
-            controls=(self.actions.controls(now=now) if self.actions is not None else None))
+            controls=(self.actions.controls(now=now) if self.actions is not None else None),
+            inbox=inbox)
 
     async def _connect(self) -> None:
         """Verify the token and the configured name *before* changing anything on Telegram.
