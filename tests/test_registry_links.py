@@ -112,7 +112,14 @@ class RegistryOpsTests(unittest.TestCase):
         asyncio.run(self.store.refresh())
         self.ops = RegistryOps(self.store, home=HOME, repo="o/r", clock=self.clock)
 
+    def approve(self, *numbers):
+        from swarmly.state import approvals as approvals_mod
+        for number in numbers:
+            asyncio.run(approvals_mod.record_approval(
+                self.store, "o/r", number, by="admin:1"))
+
     def test_a_round_of_lines(self):
+        self.approve(237, 256)
         topic = self.ops.topic(10134, "Stability round")
         done = self.ops.apply(topic, parse_lines(
             "LINK: #237 as tracking\nLINK: https://github.com/o/r/pull/256\n"
@@ -132,6 +139,7 @@ class RegistryOpsTests(unittest.TestCase):
         self.assertEqual(again.link("L2").phase, "review")
 
     def test_done_closes_the_item_and_bad_lines_are_refused(self):
+        self.approve(5)
         topic = self.ops.topic(7)
         self.ops.apply(topic, parse_lines("LINK: #5"), "claudebot")
         self.ops.apply(topic, [PhaseLine("L1", "done")], "claudebot")
@@ -141,6 +149,7 @@ class RegistryOpsTests(unittest.TestCase):
         self.assertTrue(all(d.startswith("refused") for d in done), done)
 
     def test_a_legacy_link_becomes_explicit(self):
+        self.approve(5)
         topic = self.ops.topic(7)
         topic.links.append(__import__("swarmly.state.records", fromlist=["Link"]).Link(
             id="L1", provider="github", kind="issue", ref="https://github.com/o/r/issues/5",
@@ -151,12 +160,15 @@ class RegistryOpsTests(unittest.TestCase):
         self.assertEqual(len(topic.links), 1)
 
     def test_the_coordinator_role_is_not_assigned(self):
+        self.approve(5)
         topic = self.ops.topic(7)
         self.ops.apply(topic, parse_lines("LINK: #5"), "claudebot")
         done = self.ops.apply(topic, [AssignLine("DeepSeek", "L1", "coordinator")], "claudebot")
         self.assertTrue(done[0].startswith("refused"))
+        self.assertIn("coordinator", done[0])
 
     def test_an_unknown_phase_is_refused_without_changing_the_link(self):
+        self.approve(5)
         topic = self.ops.topic(7)
         self.ops.apply(topic, parse_lines("LINK: #5"), "claudebot")
         done = self.ops.apply(topic, [PhaseLine("L1", "dreaming")], "claudebot")
@@ -195,8 +207,15 @@ class LinkFlowTests(unittest.TestCase):
         asyncio.run(start())
         return link
 
+    def approve(self, link, *numbers):
+        async def go():
+            for number in numbers:
+                await link.approve_item("o/r", number, by="admin:1")
+        asyncio.run(go())
+
     def test_the_coordinators_lines_are_recorded(self):
         link = self.link()
+        self.approve(link, 12)
 
         async def go():
             link.note_reply(-100, 55, "Opening the round.\nLINK: #12\nPHASE: #12 research")
@@ -354,6 +373,8 @@ class LinkFlowTests(unittest.TestCase):
         link = self.link()
         self._record(link)
 
+        self.approve(link, 12)
+
         async def go():
             link.note_reply(-100, 55,
                             "LINK: #12\nASSIGN: @DeepSeek #12 as developer\n"
@@ -388,6 +409,7 @@ class LinkFlowTests(unittest.TestCase):
 
     def test_a_malformed_line_is_reported_when_every_named_peer_is_linked(self):
         link = self.link()
+        self.approve(link, 12)
         self._record(link)
         link.channel.config.peer_alias_for = (
             lambda handle, uid=None: "DeepSeek" if handle == "deepseekbot" else None)
@@ -541,6 +563,7 @@ class LinkFlowTests(unittest.TestCase):
     def test_a_beat_and_a_recorded_line_do_not_lose_each_others_change(self):
         """Review: both rebuilt topic/<id> from one read; the later write dropped the link."""
         link = self.link()
+        self.approve(link, 12)
         link.channel.topics.remember(-100, 55, "round")
         link.channel.topics.touch(-100, 55, when=link.clock())
 

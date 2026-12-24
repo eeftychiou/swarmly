@@ -705,6 +705,118 @@ class StateLink:
             duplicate_owner=dup,
         )
 
+    # -- admin approval of GitHub items (#967 / #970) -----------------------------------
+    def _approval_topic_ids(self, chat_id: int, thread_id: Optional[int]) -> Set[int]:
+        known = getattr(self.channel, "_known_topic_ids", None)
+        if callable(known):
+            try:
+                return set(known(chat_id, thread_id))
+            except Exception:                      # noqa: BLE001 - a lookup is not a gate
+                pass
+        out: Set[int] = set()
+        if thread_id is not None:
+            try:
+                out.add(int(thread_id))
+            except (TypeError, ValueError):
+                pass
+        topics = getattr(self.channel, "topics", None)
+        entries = getattr(topics, "entries", None)
+        if callable(entries):
+            for _chat, tid, _name in entries():
+                if tid is not None:
+                    try:
+                        out.add(int(tid))
+                    except (TypeError, ValueError):
+                        pass
+        return out
+
+    def _approval_default_repo(self, thread_id: Optional[int]) -> str:
+        """The repo a bare ``#N`` in an admin message means (the topic's project)."""
+        registry = getattr(self, "registry", None)
+        repo_fn = getattr(registry, "_repo", None)
+        if callable(repo_fn):
+            try:
+                repo = repo_fn(thread_id)
+                if repo:
+                    return str(repo)
+            except Exception:                      # noqa: BLE001
+                pass
+        eff = getattr(self.channel, "effective_projects", None)
+        projects = eff() if callable(eff) else (
+            getattr(getattr(self.channel, "config", None), "projects", None) or {})
+        repos = {}
+        for project in (projects.values() if isinstance(projects, dict) else ()):
+            if not getattr(project, "enabled", True):
+                continue
+            repo = getattr(project, "repo", None)
+            if repo:
+                repos.setdefault(str(repo).lower(), str(repo))
+        if len(repos) == 1:
+            return next(iter(repos.values()))
+        # An unbound topic with links all in one repo resolves bare #N the same way
+        # RegistryOps.repo_for does; two repos never guess.
+        store = self.store
+        if thread_id is not None and store is not None and getattr(store, "ready", False):
+            try:
+                data = store.read(K.topic(int(thread_id))) or {}
+            except Exception:                      # noqa: BLE001
+                data = {}
+            linked: Dict[str, str] = {}
+            for link in data.get("links") or ():
+                if not isinstance(link, dict) or link.get("provider") != "github":
+                    continue
+                match = re.match(r"^https://github\.com/([^/\s]+/[^/\s]+)/(?:issues|pull)/\d+",
+                                 str(link.get("ref") or ""))
+                if match:
+                    linked.setdefault(match.group(1).lower(), match.group(1))
+            if len(linked) == 1:
+                return next(iter(linked.values()))
+        return ""
+
+    async def approve_item(self, repo: str, number: int, *, by: str = "",
+                           source: str = "admin-message",
+                           inherited_from: str = "") -> bool:
+        """Record the admin's approval for one GitHub item (#967)."""
+        from swarmly.state import approvals as approvals_mod
+        from swarmly.state.records import now_iso
+        store = self.store
+        if store is None or not getattr(store, "ready", False):
+            return False
+        try:
+            return await approvals_mod.record_approval(
+                store, repo, number, by=by, source=source,
+                at=now_iso(self.clock), inherited_from=inherited_from)
+        except Exception:                          # noqa: BLE001 - approval write never fatal
+            logger.warning("registry: could not record approval for %s#%s", repo, number,
+                           exc_info=True)
+            return False
+
+    async def note_admin_approvals(self, text: str, chat_id: int,
+                                   thread_id: Optional[int],
+                                   author_id: Optional[int] = None, *,
+                                   source: str = "admin-message",
+                                   default_repo: Optional[str] = None) -> list:
+        """Approve the GitHub items an admin Telegram message names (#967)."""
+        from swarmly.state import approvals as approvals_mod
+        store = self.store
+        if store is None or not getattr(store, "ready", False) or not (text or "").strip():
+            return []
+        repo = (self._approval_default_repo(thread_id)
+                if default_repo is None else str(default_repo or ""))
+        try:
+            refs = approvals_mod.parse_item_refs(
+                text, default_repo=repo,
+                topic_ids=self._approval_topic_ids(chat_id, thread_id))
+        except Exception:                          # noqa: BLE001
+            logger.warning("registry: could not parse admin approval refs", exc_info=True)
+            return []
+        by = f"admin:{author_id}" if author_id is not None else "admin"
+        approved = []
+        for repo, number in refs:
+            if await self.approve_item(repo, number, by=by, source=source):
+                approved.append((repo, number))
+        return approved
+
     def note_reply(self, chat_id: int, thread_id: Optional[int], text: str,
                    named: Optional[list] = None) -> None:
         """The coordinator's reply in a topic: record its LINK/ASSIGN/PHASE lines (the lease
@@ -1298,7 +1410,13 @@ class StateLink:
 
     def _rehome_items(self, topic: Any, repo: str, items: Any, *,
                       by: str, stamp: str) -> bool:
-        """Add each numbered item as its own work link in *topic* (#910 item 3)."""
+        """Add each approved numbered item as its own work link in *topic* (#910 item 3).
+
+        Rehoming must not manufacture open work links for unapproved issues (#967): a link
+        added here would otherwise pass the legacy open-work approval fallback.  An
+        unapproved item is skipped until the admin approves it.
+        """
+        from swarmly.state.approvals import is_approved
         from swarmly.state.records import Link
         added = False
         for raw in items or ():
@@ -1306,6 +1424,10 @@ class StateLink:
             if not text or not text.split()[0].isdigit():
                 continue
             item = int(text.split()[0])
+            if not is_approved(self.store, repo, item):
+                logger.info("registry: not rehoming unapproved %s#%s in topic %s",
+                            repo, item, topic.topic_id)
+                continue
             ref = f"https://github.com/{repo.lower()}/issues/{item}"
             if any(str(link.ref or "").lower() == ref.lower() for link in topic.links):
                 continue
@@ -1772,6 +1894,9 @@ class StateLink:
                     ops = self._ops(thread_id)
                     await store.refresh()
                     topic = ops.topic(thread_id, name)
+                    await self.note_admin_approvals(
+                        " ".join(refs), chat_id, thread_id, author_id,
+                        default_repo=ops.repo_for(topic) or "")
                     done = ops.apply(topic, lines, by)
                     refusals = self._line_refusals(lines, done)
                     stamp = now_iso(self.clock)
@@ -1970,6 +2095,9 @@ class StateLink:
         ops = self._ops(event.thread_id)
         topic = ops.topic(event.thread_id,
                           self.channel.topics.name(event.chat_id, event.thread_id) or "")
+        await self.note_admin_approvals(
+            event.text or "", event.chat_id, event.thread_id, event.author_id,
+            default_repo=ops.repo_for(topic) or "")
         by = f"admin:{event.author_id}" if event.author_id is not None else "admin"
         from swarmly.state.links import PhaseLine, parse_lines_with_refusals
         from swarmly.state.records import RecordError

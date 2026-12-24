@@ -119,6 +119,8 @@ class PhaseDoneSettles(unittest.TestCase):
         async def start():
             await link.store.start()
             await link.store.claim_lease(10 ** 6)
+            for number in (601, 602):
+                await link.approve_item("o/r", number, by="admin:1")
 
         asyncio.run(start())
         return link, store

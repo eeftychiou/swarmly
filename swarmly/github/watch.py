@@ -1641,6 +1641,15 @@ class GitHubWatcher:
             return False
         return who in self._swarm_names() or who in self._swarm_logins()
 
+    def _is_swarm_login(self, author: str) -> bool:
+        """Whether a GitHub login is a configured swarm account (#967 security review).
+
+        Only ``github.login`` / ``github.logins`` count: a Telegram alias or peer handle is
+        not a GitHub account, so an outside account named like a bot is not the swarm's.
+        """
+        who = str(author or "").strip().lstrip("@").lower()
+        return bool(who and who in self._swarm_logins())
+
     @staticmethod
     def _item_link(repo: str, number: Optional[int], subject_type: str = "") -> str:
         """Human GitHub URL for the event line (issue or pull request), or ``""``."""
@@ -2071,7 +2080,11 @@ class GitHubWatcher:
 
     def _own_issue(self, project: Any, issue: Dict[str, Any]) -> bool:
         """Whether an open issue is the swarm's own and must not wake it (#531 no loops):
-        already linked to a topic, a tracking issue, authored or signed by a swarm agent."""
+        already linked to a topic, a tracking issue, or opened by a swarm account.
+
+        Decided by the author's GitHub login, never by a signature in the body (#967): a
+        body signed with a bot's alias but opened by another account is not the swarm's.
+        """
         number = issue.get("number")
         try:
             number_int = int(number) if number is not None else None
@@ -2081,8 +2094,8 @@ class GitHubWatcher:
             repo = str(getattr(project, "repo", "") or "")
             if self._linked_topic(repo, number_int) is not None:
                 return True
-        names = self._swarm_names()
-        if not names:
+        logins = self._swarm_logins()
+        if not logins:
             return False
         label = str(getattr(self.config.github, "tracking_label", "") or "").strip().lower()
         if label:
@@ -2091,20 +2104,44 @@ class GitHubWatcher:
                 name = (item.get("name") if isinstance(item, dict) else str(item or ""))
                 if str(name or "").strip().lower() == label:
                     return True
-        body = str(issue.get("body") or "")
-        if body:
-            import re as _re
-            for match in _re.finditer(r"(?m)^\s*[\u2014\u2013-]{1,2}\s*([A-Za-z0-9_.@-]+)\s*$", body):
-                if match.group(1).lstrip("@").lower() in names:
-                    return True
-            # Also the inline "— Alias" signature GitHub renders at the end of a body.
-            for name in names:
-                if _re.search(r"(?i)(?:^|\s)[\u2014\u2013-]{1,2}\s*" + _re.escape(name) + r"\b", body):
-                    return True
         author_raw = issue.get("author")
         author = (author_raw.get("login") if isinstance(author_raw, dict)
                   else str(author_raw or ""))
-        return author.strip().lstrip("@").lower() in names
+        return self._is_swarm_login(author)
+
+    async def _record_inherited_approval(self, project: Any,
+                                         raw: Dict[str, Any],
+                                         *, parents: Optional[List[int]] = None) -> bool:
+        """Record inherited approval for a swarm-authored item with an approved parent."""
+        from swarmly.state import approvals as approvals_mod
+        channel = self.channel
+        store = getattr(getattr(channel, "state_link", None), "store", None) \
+            if channel is not None else None
+        if store is None or not getattr(store, "ready", False):
+            return False
+        repo = str(getattr(project, "repo", "") or "").strip()
+        try:
+            number = int(raw.get("number"))
+        except (TypeError, ValueError):
+            return False
+        if not repo or number <= 0:
+            return False
+        login = approvals_mod.author_login(raw)
+        swarm_logins = set(self._swarm_logins())
+        parent = approvals_mod.inherits_approval(
+            store, repo, number, body=raw.get("body") or "", author=login,
+            swarm_logins=swarm_logins, parents=parents)
+        if parent is None:
+            return False
+        key = f"{repo.lower()}#{parent}"
+        try:
+            return await approvals_mod.record_approval(
+                store, repo, number, by=f"github:{login}", source="inherited",
+                at=_utc(), inherited_from=key)
+        except Exception:                              # noqa: BLE001 - never fail a poll
+            logger.warning("approvals: could not record inherited approval for %s#%s",
+                           repo, number, exc_info=True)
+            return False
 
     _PART_OF_NUM = re.compile(r"(?i)\bpart\s+of:?\s+#(\d+)\b")
     _BRANCH_ISSUE = re.compile(r"(?:^|/)(\d+)(?:-|_|$)")
@@ -2134,7 +2171,7 @@ class GitHubWatcher:
         author_raw = raw.get("author")
         author = (author_raw.get("login") if isinstance(author_raw, dict)
                   else str(author_raw or "")).strip().lstrip("@").lower()
-        return bool(author and author in self._swarm_names())
+        return self._is_swarm_login(author)
 
     async def _route_new_pr(self, project: Any, raw: Dict[str, Any]) -> bool:
         """Route a new PR to its issue's linked topic without waking the home topic (#894).
@@ -2156,10 +2193,16 @@ class GitHubWatcher:
                 target = await self._linked_or_reopened_topic(repo, issue_num)
                 if target is None or target[1] is None:
                     continue
+                await self._record_inherited_approval(project, raw)
+                state_link = getattr(self.channel, "state_link", None)
+                store = getattr(state_link, "store", None)
+                if store is not None and getattr(store, "ready", False):
+                    from swarmly.state import approvals as approvals_mod
+                    if not approvals_mod.is_approved(store, repo, pr_num):
+                        continue
                 chat_id, thread_id = target
                 title = safe_title(raw.get("title") or "")
                 url = str(raw.get("url") or "")
-                state_link = getattr(self.channel, "state_link", None)
                 linker = getattr(state_link, "link_pr", None)
                 if callable(linker):
                     try:
@@ -2321,6 +2364,11 @@ class GitHubWatcher:
                 pr_details.append((detail, raw))
         all_tokens = sorted([d[0][0] for d in issue_details] +
                             [d[0][0] for d in pr_details])
+        # #967: swarm-authored children inherit an approved parent's approval through Part of
+        # / Closes, decided by the author login (never a body signature). Record it before
+        # any new item is triaged so a coordinator linking it is not refused.
+        for _detail, raw in issue_details + pr_details:
+            await self._record_inherited_approval(project, raw)
         baseline = self.state.monitor_baseline.get(pkey)
         if baseline is None:
             self.state.monitor_baseline[pkey] = {
