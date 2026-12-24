@@ -1028,9 +1028,14 @@ def _enrich_drift(drift: Dict[str, Any], *, snapshots: Sequence[Snapshot] = (),
 
 
 def _valid_quarantine_id(value: Any) -> bool:
-    if isinstance(value, bool) or not isinstance(value, int):
+    """A Telegram id: an int or non-empty str, never a list/dict/bool (#570 blocker)."""
+    if isinstance(value, bool):
         return False
-    return value != 0
+    if isinstance(value, int):
+        return value != 0
+    if isinstance(value, str):
+        return bool(value.strip())
+    return False
 
 
 def verify_quarantine_record(

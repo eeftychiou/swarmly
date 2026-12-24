@@ -285,7 +285,7 @@ class DeskState:
             if callable(channel_verify):
                 return bool(channel_verify(alias, record))
             return webui.verify_quarantine_record(
-                alias, record, desk_alias=desk_alias, allow_peer_inbound=True)
+                alias, record, desk_alias=desk_alias, allow_peer_inbound=False)
 
         def _released(record: Any, alias: str) -> bool:
             ev = str((record or {}).get("event") or "").strip()

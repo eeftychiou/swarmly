@@ -232,7 +232,7 @@ class DashboardAdminInboxTests(unittest.TestCase):
                     "event": "g:100", "since": 10.0, "reason": "honeytoken",
                     "self": True, "_writer": "evil",
                 },
-                "inbound_peer": {
+                "forged_inbound": {
                     "event": "g:101", "since": 11.0, "reason": "honeytoken",
                     "seen_by": "antigravity", "_writer": "antigravity",
                     "chat_id": GROUP, "message_id": 55, "sender_id": 777,
@@ -243,10 +243,10 @@ class DashboardAdminInboxTests(unittest.TestCase):
                 "g:99": {"event": "g:99", "aliases": ["codex"], "signature": "forged"},
             }
 
-            # 1. Forged self-quarantine rejected; genuine self + peer-inbound kept; forged release ignored
+            # 1. Forged self & peer-written inbound quarantines rejected on desk; genuine self kept
             q_view = ds.quarantine_view()
             self.assertIn("codex", q_view)
-            self.assertIn("inbound_peer", q_view)
+            self.assertNotIn("forged_inbound", q_view)
             self.assertNotIn("forged", q_view)
 
             # 2. Signed release covers codex -> released
@@ -254,7 +254,19 @@ class DashboardAdminInboxTests(unittest.TestCase):
             ds.link.quarantine_releases["g:99"] = signed
             q_view2 = ds.quarantine_view()
             self.assertNotIn("codex", q_view2)
-            self.assertIn("inbound_peer", q_view2)
+
+            # 2b. Numeric-string ids are accepted by verify_quarantine_record (no regression)
+            self.assertTrue(webui.verify_quarantine_record(
+                "codex",
+                {
+                    "chat_id": str(GROUP), "message_id": "55",
+                    "sender_id": "777", "target_id": "777",
+                    "evidence": ["ht-1"],
+                },
+                inbound_evidence={(str(GROUP), "55"): {
+                    "sender_id": "777", "sender": "codex", "evidence": ["ht-1"],
+                }},
+            ))
 
             # 3. Malformed record / raising released_fn in fold_quarantine_view never raises
             def _boom(rec, alias):
@@ -325,6 +337,14 @@ class DashboardAdminInboxTests(unittest.TestCase):
             self.assertEqual(len(real_snaps), 1)
             self.assertEqual(real_snaps[0].alias, "codexbot")
             self.assertEqual(len(real_snaps[0].pending_approvals), 1)
+
+            # pulsebus.notes_from also forces alias from pulse key (I5)
+            from swarmly.telegram.presence import Presence
+            from swarmly.telegram.pulsebus import notes_from
+            tbl = Presence(1000.0, down_after=180.0)
+            notes_from({"Codex": spoof_pulse.to_dict()}, tbl, now=1000.0)
+            self.assertIn("Codex", tbl.peers)
+            self.assertNotIn("Antigravity", tbl.peers)
 
             # Stale snapshot -> unknown; non-stale frozen/down -> poster_status marked
             stale_snap = Snapshot(
