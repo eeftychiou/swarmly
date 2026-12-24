@@ -34,6 +34,8 @@ OWED = "owed"
 #: #949: move-item refusal card and admin-initiated 3-step move picker card.
 MOVE = "move"
 MOVE_PICK = "move_pick"
+#: #979: existing issues with two open work links; the admin picks which topic keeps each.
+DUPLICATES = "duplicates"
 
 #: Card states.
 OPEN = "open"
@@ -56,6 +58,7 @@ LINK_REF_LABEL = "Link as reference"
 LEAVE_THERE_LABEL = "Leave it there"
 MOVE_CONFIRM_LABEL = "Confirm move"
 CANCEL_LABEL = "Cancel"
+KEEP_LABEL = "Keep in"
 #: The button label for a project choice on a General card.
 PICK_LABEL = "project"
 #: The pick value that names an orphan topic (no project).
@@ -116,6 +119,8 @@ class Card:
     turn_running: bool = False
     #: #971: per-item decision state on an approval card (item index -> approved/dismissed).
     item_states: Dict[str, str] = field(default_factory=dict)
+    #: #979: duplicate-work-link rows: {key, ref, label, topics: [{id,title}], resolved}.
+    dupes: List[Dict[str, Any]] = field(default_factory=list)
 
     @property
     def is_open(self) -> bool:
@@ -129,7 +134,8 @@ def new_id() -> str:
 
 def callback_data(action: str, card_id: str, choice: str = "") -> str:
     """The callback data for one card button, always inside Telegram's 64-byte budget."""
-    if action in ("pick", "mv_item", "mv_tgt", "approve", "dismiss") and choice != "":
+    if action in ("pick", "mv_item", "mv_tgt", "approve", "dismiss", "dup") \
+            and choice != "":
         return f"{PREFIX}{action}:{card_id}:{choice}"
     return f"{PREFIX}{action}:{card_id}"
 
@@ -145,7 +151,7 @@ def parse_callback(data: str) -> Optional[Tuple[str, str, str]]:
             "mv_ref") and parts[1]:
         return parts[0], parts[1], ""
     if len(parts) == 3 and parts[0] in (
-            "pick", "mv_item", "mv_tgt", "approve", "dismiss") \
+            "pick", "mv_item", "mv_tgt", "approve", "dismiss", "dup") \
             and parts[1] and parts[2]:
         return parts[0], parts[1], parts[2]
     if len(parts) == 2 and parts[0] in ("triage", "ignore") and parts[1]:
@@ -213,6 +219,24 @@ def render_move_pick(card: Card) -> str:
             lines.append(f"⚠️ A turn is currently running in «{src_t}».")
         return "\n".join(lines)
     return f"Choose a work item to move from «{src_t}»:"
+
+
+def render_duplicates(card: Card) -> str:
+    """The #979 card listing issues with more than one open work link."""
+    lines = ["Some issues have more than one open work link. Pick the topic that keeps each:"]
+    for row in card.dupes or ():
+        label = str(row.get("label") or row.get("ref") or "item").strip()
+        resolved = row.get("resolved")
+        names = []
+        for topic in row.get("topics") or ():
+            title = str(topic.get("title") or topic.get("id") or "topic").strip()
+            mark = " (kept)" if resolved is not None and int(resolved) == int(topic.get("id", 0)) else ""
+            names.append(f"«{title}»{mark}")
+        line = f"{label}: " + ", ".join(names)
+        lines.append(line)
+    if card.state == OPEN:
+        lines.append("Each tap keeps that topic and leaves the other links as references.")
+    return "\n".join(lines)
 
 
 def render_general(card: Card) -> str:
@@ -322,6 +346,23 @@ def keyboard(card: Card) -> List[List[Dict[str, Any]]]:
                               "callback_data": callback_data("mv_item", card.id, str(i))}])
         rows.append([{"text": CANCEL_LABEL, "callback_data": callback_data("dismiss", card.id)}])
         return rows
+    if card.kind == DUPLICATES:
+        from swarmly.github.monitor_text import safe_title
+        rows: List[List[Dict[str, Any]]] = []
+        for i, row in enumerate(card.dupes or ()):
+            if row.get("resolved") is not None:
+                continue
+            label = safe_title(str(row.get("label") or row.get("ref") or "item"))
+            for j, topic in enumerate(row.get("topics") or ()):
+                short = safe_title(str(topic.get("title") or f"topic {topic.get('id')}"))[:32]
+                rows.append([{
+                    "text": f"{KEEP_LABEL} «{short}» #{str(label).lstrip('#')}",
+                    "callback_data": callback_data("dup", card.id, f"{i}-{j}"),
+                }])
+        if rows:
+            rows.append([{"text": DISMISS_LABEL,
+                          "callback_data": callback_data("dismiss", card.id)}])
+        return rows
     if card.kind == CHOICE:
         rows: List[List[Dict[str, Any]]] = []
         if card.target_thread_id is not None:
@@ -369,6 +410,7 @@ def card_to_dict(card: Card) -> Dict[str, Any]:
         "expected_phase": card.expected_phase,
         "turn_running": card.turn_running,
         "item_states": dict(card.item_states or {}),
+        "dupes": [dict(row) for row in (card.dupes or ())],
     }
 
 
@@ -380,7 +422,7 @@ def card_from_dict(row: Any) -> Optional[Card]:
         kind = str(row.get("kind") or "").strip()
         if not card_id or kind not in (
                 SUGGESTION, GENERAL, MONITOR, BACKLOG, APPROVAL, CHOICE, OWED, MOVE,
-                MOVE_PICK):
+                MOVE_PICK, DUPLICATES):
             return None
         chat_id = int(row.get("chat_id") or 0)
         if not chat_id:
@@ -389,6 +431,9 @@ def card_from_dict(row: Any) -> Optional[Card]:
         raw_item_states = row.get("item_states")
         item_states = ({str(k): str(v) for k, v in raw_item_states.items()}
                        if isinstance(raw_item_states, dict) else {})
+        raw_dupes = row.get("dupes")
+        dupes = [dict(d) for d in raw_dupes if isinstance(d, dict)] \
+            if isinstance(raw_dupes, list) else []
         return Card(
             id=card_id,
             kind=kind,
@@ -433,6 +478,7 @@ def card_from_dict(row: Any) -> Optional[Card]:
             expected_phase=str(row.get("expected_phase") or ""),
             turn_running=bool(row.get("turn_running")),
             item_states=item_states,
+            dupes=dupes,
         )
     except (TypeError, ValueError):
         return None

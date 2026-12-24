@@ -183,6 +183,14 @@ class RegistryOps:
         link = self._work(topic, line.ref)
         self._require_link_approval(link)
         agent = line.agent.lstrip("@")
+        if line.role == "developer":
+            taken = next((a for a in link.assignees
+                          if a.role == "developer"
+                          and K.norm(a.agent) != K.norm(agent)), None)
+            if taken is not None:
+                raise ValueError(
+                    f"{link.title or link.ref} already has a developer "
+                    f"({taken.agent}); no second developer is assigned")
         stamp = self._stamp()
         before = [a.agent for a in link.assignees]
         if not any(K.norm(a.agent) == K.norm(agent) and a.role == line.role

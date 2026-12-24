@@ -22,6 +22,8 @@ key                        only writer
 ``release/<event>``        any bot recording the admin's signed quarantine release (#676)
 ``approval/<repo>#<n>``     any bot recording the admin's approval of a GitHub item (#967)
 ``approval-legacy``         any bot recording the pre-upgrade link snapshot (#971)
+``request/<alias>/<id>``    that agent's own transport (a request the lease holder applies)
+``request-acks``            the lease holder of the current term (requests already applied)
 =========================  =====================================================
 """
 
@@ -36,6 +38,8 @@ GOVERNANCE_APPROVALS = "governance/approvals"
 APPROVAL_PREFIX = "approval/"
 APPROVAL_LEGACY = "approval-legacy"
 ADMIN_INBOX = "admin_inbox"
+REQUEST_PREFIX = "request/"
+REQUEST_ACKS = "request-acks"
 
 _TOPIC = re.compile(r"^topic/(-?\d+)$")
 _TOPIC_AGENT = re.compile(r"^topic/(-?\d+)/agent/([A-Za-z0-9_.-]+)$")
@@ -48,6 +52,7 @@ _LEASE_KEY = re.compile(r"^lease/([A-Za-z0-9_.-]+)$")
 _QUARANTINE = re.compile(r"^quarantine/([A-Za-z0-9_.-]+)$")
 _QUARANTINE_RELEASE = re.compile(r"^release/([A-Za-z0-9_.:-]+)$")
 _APPROVAL = re.compile(r"^approval/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)$")
+_REQUEST = re.compile(r"^request/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
 
 #: What ``owner`` returns for a key the lease holder writes.
 HOLDER = "@lease-holder"
@@ -88,6 +93,17 @@ def approval_of(key: str) -> Optional[Tuple[str, int]]:
     """``(repo, number)`` for an ``approval/<owner>/<repo>#<n>`` key, else None."""
     found = _APPROVAL.match(str(key or ""))
     return (found.group(1).lower(), int(found.group(2))) if found else None
+
+
+def request(alias: str, request_id: str) -> str:
+    """A non-lease coordinator's request: ``request/<alias>/<id>``, owned by that bot."""
+    return f"{REQUEST_PREFIX}{norm(alias)}/{str(request_id or '').strip()}"
+
+
+def request_of(key: str) -> Optional[Tuple[str, str]]:
+    """``(alias, request_id)`` for a ``request/<alias>/<id>`` key, else None."""
+    found = _REQUEST.match(str(key or ""))
+    return (found.group(1).lower(), found.group(2)) if found else None
 
 
 def project(key: str) -> str:
@@ -162,9 +178,9 @@ def owner(key: str) -> str:
             or _LEASE_KEY.match(key) or _QUARANTINE.match(key) \
             or _QUARANTINE_RELEASE.match(key) or _APPROVAL.match(key):
         return ANYONE
-    if key in (OWED, ADMIN_INBOX) or _TOPIC.match(key):
+    if key in (OWED, ADMIN_INBOX, REQUEST_ACKS) or _TOPIC.match(key):
         return HOLDER
-    for pattern, group in ((_TOPIC_AGENT, 2), (_AGENT, 1), (_PROBE, 1)):
+    for pattern, group in ((_REQUEST, 1), (_TOPIC_AGENT, 2), (_AGENT, 1), (_PROBE, 1)):
         found = pattern.match(key)
         if found:
             return norm(found.group(group))

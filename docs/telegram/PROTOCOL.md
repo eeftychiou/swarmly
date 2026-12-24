@@ -677,7 +677,16 @@ PHASE: <ref|L1> <phase>
 ```
 
 The admin does the same with `/topic #N`, `/link`, `/unlink` and `/phase`; `/topics` and the
-dashboard show each item and its phase ([COMMANDS.md](COMMANDS.md)). **Ref-learning is gone**
+dashboard show each item and its phase ([COMMANDS.md](COMMANDS.md)). **One issue, one open work
+link:** every path that adds work (`/link`, `/topic`, the registry commands and the dashboard's
+store path) checks for an open work link elsewhere. An admin's request in a topic for an item
+open elsewhere becomes the same atomic move as the move card (phase, assignees, that issue's
+PRs and owed rows), with a one-line notice in both topics; a bot's `LINK:` is refused with the
+move card. A PR link records its issue (from `Closes`/`Part of`), and a second developer is
+refused while one is assigned. A coordinator without the store lease writes `LINK:`/`ASSIGN:`/
+`PHASE:` as a request under `request/<alias>/<id>`; the lease holder applies it and records
+the receipt in `request-acks` (the holder-only store keys). Existing records with two open
+work links are listed on one card where the admin picks the topic that keeps each. **Ref-learning is gone**
 (#472, phase 9c): a number seen in a message's text never adds a link, and it is never what
 moves work — the explicit `LINK:`/`ASSIGN:` lines, `/link` and a GitHub event on an item already
 linked are what link a topic, and **the item's explicit link is what moves a reply or a brief

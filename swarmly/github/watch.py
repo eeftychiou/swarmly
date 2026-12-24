@@ -2122,7 +2122,8 @@ class GitHubWatcher:
                 linker = getattr(state_link, "link_pr", None)
                 if callable(linker):
                     try:
-                        res = linker(thread_id, repo, pr_num, title=title, url=url)
+                        res = linker(thread_id, repo, pr_num, title=title, url=url,
+                                     issue=issue_num)
                         if inspect.isawaitable(res):
                             await res
                     except Exception:                  # noqa: BLE001 - notice still posts
