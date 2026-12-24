@@ -402,6 +402,59 @@ class OneWorkLinkTests(unittest.TestCase):
             self.assertEqual((data.get("links") or [])[0].get("phase"), "qa",
                              "an old request was re-applied after its ack was evicted")
 
+    def test_many_requests_are_cleaned_and_acks_stay_under_the_line_limit(self):
+        import json
+        from swarmly.state.telegram_store import MAX_LINE_CHARS
+        with tempfile.TemporaryDirectory() as tmp:
+            group = FakeGroup(StoreClock())
+            holder = _channel(Path(tmp) / "holder", "Claudebot", group)
+            (Path(tmp) / "requester").mkdir()
+            requester = _channel(Path(tmp) / "requester", "Reasonix", group)
+            run(requester.state_link.store.start())
+            run(holder.state_link.store.start())
+            run(holder.state_link.store.claim_lease(10 ** 6))
+            _grant_coordinator(holder, "Reasonix")
+            run(holder.state_link.approve_item(REPO, 12, by="admin:1"))
+            _seed(holder.state_link.store, 42, "Beta", [
+                _work("L1", "https://github.com/o/r/issues/12", title="#12"),
+            ])
+
+            async def one_request(i):
+                at = f"2026-12-24T01:{i // 60:02d}:{i % 60:02d}Z"
+                payload = _request_payload(
+                    "reasonix", 42,
+                    [{"kind": "phase", "ref": "#12", "phase": "review"}], at)
+                await requester.state_link.store.write(
+                    K.request("Reasonix", f"g{i:04d}"), payload)
+                await holder.state_link.beat()
+                await requester.state_link.beat()
+                await holder.state_link.beat()
+
+            async def go():
+                for i in range(101):
+                    await one_request(i)
+                    ack = holder.state_link.store.read(K.REQUEST_ACKS) or {}
+                    self.assertLess(
+                        len(json.dumps(ack, separators=(",", ":"))), MAX_LINE_CHARS,
+                        f"request-acks exceeded MAX_LINE_CHARS at request {i}")
+                await holder.handle_event(event("/phase #12 qa", author_id=ADMIN_ID,
+                                                username="admin", is_bot=False,
+                                                thread_id=42, message_id=22))
+                await holder.state_link.beat()
+                await requester.state_link.beat()
+                await holder.state_link.beat()
+                data = holder.state_link.store.read(K.topic(42)) or {}
+                self.assertEqual((data.get("links") or [])[0].get("phase"), "qa",
+                                 "an old request replayed after cleanup")
+                self.assertFalse(any(k.startswith(K.REQUEST_PREFIX)
+                                     for k in holder.state_link.store.keys()),
+                                 "acknowledged request keys were not deleted")
+                spilled = [cap for cap, _data in group.files.values()
+                           if "ref=request-acks" in str(cap)]
+                self.assertEqual(spilled, [], "request-acks spilled to a file upload")
+
+            run(go())
+
     def test_duplicate_open_work_links_are_listed_and_admin_picks_the_keeper(self):
         with tempfile.TemporaryDirectory() as tmp:
             group = FakeGroup(StoreClock())

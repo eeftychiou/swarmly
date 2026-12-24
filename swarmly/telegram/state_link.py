@@ -662,6 +662,12 @@ class StateLink:
                 done.append("admin_inbox")
             if self.sync_projects(store):
                 done.append("projects")
+            try:
+                cleaned = await self.cleanup_own_requests()
+                if cleaned:
+                    done.append(f"requests cleaned: {cleaned}")
+            except Exception as exc:               # noqa: BLE001 - shadow: never fatal
+                logger.warning("state: request cleanup failed: %s", exc, exc_info=True)
             holder_beat = False
             if self.lease_mode == "store" and store.holds_lease():
                 holder_beat = True                      # check_lease renews the lease itself
@@ -1161,6 +1167,8 @@ class StateLink:
         }
         try:
             await store.refresh()
+            # Opportunistically drop any of our older requests the holder already acked.
+            await self.cleanup_own_requests()
             result = await store.write(key, payload)
             if not result.applied:
                 logger.warning("registry: request %s was not accepted: %s",
@@ -1363,11 +1371,39 @@ class StateLink:
                     pass
         return out
 
+    async def cleanup_own_requests(self) -> int:
+        """Delete this bot's own request keys once the lease holder has acknowledged them."""
+        store = self.store
+        if store is None or not getattr(store, "ready", False) or self.read_only:
+            return 0
+        alias = K.norm(self.channel.config.identity.alias)
+        prefix = f"{K.REQUEST_PREFIX}{alias}/"
+        own = [key for key in store.keys(prefix) if K.request_of(key) is not None]
+        if not own:
+            return 0
+        raw_ack = store.read(K.REQUEST_ACKS)
+        done = raw_ack.get("done") if isinstance(raw_ack, dict) else None
+        if not isinstance(done, dict):
+            return 0
+        deleted = 0
+        for key in own:
+            if key not in done:
+                continue
+            try:
+                result = await store.write(key, None)
+            except Exception:                      # noqa: BLE001 - retried next beat
+                logger.warning("registry: could not delete acknowledged request %s",
+                               key, exc_info=True)
+                continue
+            if getattr(result, "applied", result):
+                deleted += 1
+        return deleted
+
     async def _write_request_acks(self, store: Any, done: Dict[str, Any]) -> bool:
         from swarmly.state.records import now_iso
-        # Request keys live in the store until their owner removes them, so every applied
-        # key must stay acknowledged: evicting an old ack would make its request apply
-        # again on a later beat (#985 review).
+        # Every applied key stays acknowledged until its owner deletes the request key;
+        # process_requests then prunes the ack map to keys still present, so the store stays
+        # bounded without ever evicting a live request (#985 review).
         try:
             result = await store.write(K.REQUEST_ACKS, {
                 "done": dict(done), "at": now_iso(self.clock)})
@@ -1387,10 +1423,17 @@ class StateLink:
             raw_ack = store.read(K.REQUEST_ACKS)
             done = ({str(k): v for k, v in (raw_ack.get("done") or {}).items()}
                     if isinstance(raw_ack, dict) else {})
+            existing = {key for key in store.keys(K.REQUEST_PREFIX)
+                        if K.request_of(key) is not None}
+            # Requests deleted by their owner need no acknowledgement any more; keeping
+            # the ack map bounded keeps request-acks inside one STATE line (#985 review).
+            pruned = {key: at for key, at in done.items() if key in existing}
+            if pruned != done:
+                done = pruned
+                await self._write_request_acks(store, done)
             rows: List[Tuple[str, str, Dict[str, Any]]] = []
-            for key in store.keys(K.REQUEST_PREFIX):
-                place = K.request_of(key)
-                if place is None or key in done:
+            for key in sorted(existing):
+                if key in done:
                     continue
                 value = store.read(key)
                 if isinstance(value, dict):

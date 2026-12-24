@@ -686,7 +686,9 @@ move card. A PR link records its issue (from `Closes`/`Part of`), and a second d
 refused while one is assigned. A coordinator without the store lease writes `LINK:`/`ASSIGN:`/
 `PHASE:` as a request under `request/<alias>/<id>`; the lease holder checks that the
 requester coordinates that topic from shared records, applies it, and records the receipt in
-`request-acks` (the holder-only store keys, never evicted while the request key exists).
+`request-acks` (the holder-only store keys). The requester deletes its own request key once it
+sees the receipt, and the lease holder prunes `request-acks` to keys still present, so the
+store stays bounded and an old request never replays.
 Existing records with two open work links are listed on one card where the admin picks the
 topic that keeps each. **Ref-learning is gone**
 (#472, phase 9c): a number seen in a message's text never adds a link, and it is never what

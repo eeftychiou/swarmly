@@ -273,7 +273,7 @@ The registry lives in shared state that every bot's transport reads. Four rules 
 
 Readers join these keys into the records of §1a: an assignment's `last_activity`, for example, is read from the agent's own key, not written into the lease holder's.
 
-A bot that needs a lease-holder field changed (for example a coordinator without the swarm's lease writing `LINK:`/`ASSIGN:`/`PHASE:`) writes a request under `request/<alias>/<id>`; the lease holder verifies from shared records that the requester coordinates that topic, checks and applies it, and records the receipt in `request-acks` (kept while the request key exists, so an old request cannot replay). Since keys are disjoint by owner, a merge is a union: there is no conflict to resolve.
+A bot that needs a lease-holder field changed (for example a coordinator without the swarm's lease writing `LINK:`/`ASSIGN:`/`PHASE:`) writes a request under `request/<alias>/<id>`; the lease holder verifies from shared records that the requester coordinates that topic, checks and applies it, and records the receipt in `request-acks`. The requester deletes a request key once it is acknowledged, and the lease holder prunes `request-acks` to keys still in the store, so storage stays bounded and no old request replays. Since keys are disjoint by owner, a merge is a union: there is no conflict to resolve.
 
 **2. Every write is a compare-and-set, stamped with the lease term.**
 
