@@ -824,9 +824,10 @@ bot, read back into every turn.
 heartbeat every `limits.heartbeat_minutes` (default 2) carrying its revision, term, role and,
 while a turn is running, `busy_since`. It is a silent Telegram line (`limits.heartbeat_plane:
 telegram`, the default), in the swarm's own "📡 Swarm pulse" topic, which the coordinator opens
-(`limits.heartbeat_topic_id` names another topic, or `-1` for General), and each beat deletes
-the bot's previous one, so there is one current line per bot (`heartbeat_style: edit` edits a
-single message in place instead). `heartbeat_plane: bus` keeps the earlier per-bot git ref, `refs/pulse/<alias>`,
+(`limits.heartbeat_topic_id` names another topic, or `-1` for General), and each beat edits one
+status message in place (`heartbeat_style: edit`, the default); with `heartbeat_style: repost`
+each beat posts a new line and deletes the previous one, so there is still one current line per
+bot. `heartbeat_plane: bus` keeps the earlier per-bot git ref, `refs/pulse/<alias>`,
 but a heartbeat is a push and a fetch every beat on GitHub, so it is off by default. The pulse
 is machine-class traffic and wakes no turn. The pulse is its own task, never the turn lock, so a turn
 that runs for half an hour still pulses and shows `busy_since` — a long turn reads as work, not as

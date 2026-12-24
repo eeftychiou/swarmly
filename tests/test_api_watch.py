@@ -454,7 +454,7 @@ class KindLabelTests(ApiWatchCase, unittest.TestCase):
 
     def test_channel_pulse_delete_is_labelled_pulse(self):
         from swarmly.telegram import api_watch
-        channel = make_channel()
+        channel = make_channel(make_config(limits={"heartbeat_style": "repost"}))
         channel._sender = None
         seen = []
 

@@ -1003,10 +1003,11 @@ class ChannelLimits:
     #: The forum topic the pulse lives in. 0 (the default): the swarm's own "📡 Swarm pulse"
     #: topic, which the coordinator opens when there is none; -1: General; above 0: that topic.
     heartbeat_topic_id: int = 0
-    #: On the Telegram plane: "repost" posts each beat as a new silent line and deletes the
-    #: previous one, so peers receive an ordinary message; "edit" edits one message in place,
-    #: which relies on Telegram delivering a bot's edits to the other bots.
-    heartbeat_style: str = "repost"
+    #: On the Telegram plane: "edit" (the default) edits one status message in place, so peers
+    #: receive an ``edited_message`` and no new line appears; it relies on Telegram delivering
+    #: a bot's edits to the other bots. "repost" posts each beat as a new silent line and
+    #: deletes the previous one, so peers receive an ordinary message.
+    heartbeat_style: str = "edit"
     #: How many heartbeats a peer may miss before it is DOWN (advisory: the lease, not this,
     #: decides who coordinates).
     peer_down_after: float = 3.0

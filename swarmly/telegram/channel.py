@@ -9763,10 +9763,10 @@ class AgentChannel:
     async def _publish_pulse_line(self, line: str) -> str:
         """Put the pulse on Telegram, as one current line per bot.
 
-        ``limits.heartbeat_style`` "repost" (the default) posts the beat as a new silent line
-        and deletes the previous one, so peers receive an ordinary message. "edit" edits the one
-        status message in place instead (peers receive an ``edited_message``), and a message
-        that cannot be edited any more (deleted, /cleanup) is replaced.
+        ``limits.heartbeat_style`` "edit" (the default) edits the one status message in place
+        (peers receive an ``edited_message``), and a message that cannot be edited any more
+        (deleted, /cleanup) is replaced. "repost" posts the beat as a new silent line and
+        deletes the previous one instead, so peers receive an ordinary message.
         """
         chat = int(self.config.identity.home_channel_id or 0)
         topic = await self._ensure_pulse_topic()
@@ -9777,7 +9777,7 @@ class AgentChannel:
             # this chat (it is still the last pulse anyone sees there).
             stale = ref[2] if ref[0] == chat else None
             ref = None
-        style = str(getattr(self.config.limits, "heartbeat_style", "repost") or "repost")
+        style = str(getattr(self.config.limits, "heartbeat_style", "edit") or "edit")
         edit = getattr(self.bot, "edit_message_text", None) if self.bot is not None else None
         if style.strip().lower() != "edit":
             edit = None                                # repost: a new line, the old one deleted
