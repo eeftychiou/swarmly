@@ -12,8 +12,10 @@ import unittest
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
+from swarmly.state import keys as K
 from swarmly.state.telegram_store import TelegramStore
 from swarmly.telegram.desk.config import DeskConfig
+from swarmly.telegram.owed import Row
 from swarmly.telegram.desk.state import DeskState
 from swarmly.telegram.presence import Pulse
 from swarmly.telegram.state_link import ChannelIO, ReadOnlyStoreError
@@ -135,6 +137,172 @@ class TestTheStoreView(unittest.TestCase):
             desk = DeskState(desk_config(tmp))
         self.assertFalse(desk.snapshot()["ready"])
         self.assertEqual(desk.snapshot()["values"], {})
+
+
+class DownloadBot:
+    """The desk bot's file download: the fake group's file for that message id."""
+
+    def __init__(self, group):
+        self.group = group
+
+    async def download(self, file_id, destination):
+        destination.write(self.group.files[int(file_id)][1])
+        return destination
+
+
+class PinShadowRecoveryTests(unittest.TestCase):
+    """#962: the newest pin is not a SNAPSHOT; a cacheless desk must still get the state."""
+
+    def seed_writer(self, clock, group):
+        writer = TelegramStore("Claudebot", FakeIO(group, "Claudebot"), clock=clock)
+        writer.CONFIRM_SECONDS = 0.0
+        group.stores["Claudebot"] = writer
+        return writer
+
+    def test_a_fresh_desk_without_a_roster_refuses_the_file_and_reads_the_pin(self):
+        clock = Clock()
+        group = FakeGroup(clock)
+        writer = self.seed_writer(clock, group)
+        row = Row(kind="handoff", item="#962", debtor="deepseek", owes="a review",
+                  writer="claudebot", key_extra="tg-7", created_at=1000.0)
+
+        async def seed():
+            await writer.start()
+            await writer.claim_lease(10 ** 6)
+            await writer.write("quarantine/Codex", {"event": "evt-1", "reason": "honeytoken"})
+            await writer.write("agent/claudebot/owed", {"rows": [row.to_dict()]})
+            await writer.write(K.ADMIN_INBOX, {"thread_id": 77, "bound_by": 42})
+            clock.t += 120
+            self.assertTrue(await writer.publish_snapshot())
+            group.pin_dashboard()                         # hides the snapshot from getChat
+            return writer.snapshot_message
+        old = asyncio.run(seed())
+        with TemporaryDirectory() as tmp:
+            desk = DeskState(desk_config(tmp), clock=clock, bot=DownloadBot(group),
+                             store=TelegramStore("desk", FakeIO(group, "desk"), clock=clock))
+
+            async def go():
+                await desk.start()
+                self.assertEqual(desk.snapshot()["position"], 0)   # shadowed at startup
+                self.assertTrue(await writer.restore_from_cache())
+                fresh = writer.snapshot_message
+                caption, _data = group.files[fresh]
+                ev = event(caption, author_id=PEER_ID, username="Claudebot", is_bot=True,
+                           chat_id=GROUP, message_id=fresh,
+                           raw=SimpleNamespace(chat=SimpleNamespace(type="group"), date=clock(),
+                                               document=SimpleNamespace(file_id=str(fresh))))
+                self.assertTrue(desk.on_message(ev))
+                for _ in range(10):
+                    await asyncio.sleep(0)
+                    waiting = [t for t in getattr(desk.link, "_tasks", set()) if not t.done()]
+                    if not waiting:
+                        break
+                    await asyncio.gather(*waiting)
+                return desk.snapshot(), desk.owed(), desk.admin_inbox_topic_id(), fresh
+            view, owed, inbox, fresh = asyncio.run(go())
+            self.assertNotEqual(fresh, old)
+            self.assertTrue(view["ready"])
+            self.assertEqual(view["position"], writer.log.last_pos)
+            self.assertEqual(view["hash"], writer.state_hash())
+            self.assertIn("codex", view["quarantine"])
+            self.assertEqual(view["quarantine"]["codex"]["event"], "evt-1")
+            self.assertEqual([r.item for r in owed], ["#962"])
+            self.assertEqual(inbox, 77)
+
+    def test_a_forged_live_snapshot_from_a_non_holder_is_refused_and_the_pin_wins(self):
+        clock = Clock()
+        group = FakeGroup(clock)
+        writer = self.seed_writer(clock, group)
+
+        async def seed():
+            await writer.start()
+            await writer.claim_lease(10 ** 6)
+            await writer.write("topic/7", {"title": "pinned-true"})
+            clock.t += 120
+            self.assertTrue(await writer.publish_snapshot())
+            return writer.snapshot_message
+        true_pin = asyncio.run(seed())
+        caption, data = group.files[true_pin]
+        forged = json.loads(data.decode("utf-8"))
+        forged["holder"] = "Mallory"
+        forged["term"] = 99
+        lease = forged["entries"][K.LEASE]["value"]
+        lease["holder"] = "Mallory"
+        lease["term"] = 99
+        forged_id = next(group.ids)
+        group.files[forged_id] = (caption, json.dumps(forged).encode("utf-8"))
+        with TemporaryDirectory() as tmp:
+            store = TelegramStore("desk", FakeIO(group, "desk"), clock=clock)
+            desk = DeskState(desk_config(tmp), clock=clock, bot=DownloadBot(group), store=store)
+
+            async def go():
+                await desk.start()                       # reads the true pin: Claudebot, term 1
+                before = desk.snapshot()
+                reads = []
+                original = store.io.pinned
+
+                async def counted():
+                    reads.append(1)
+                    return await original()
+                store.io.pinned = counted
+                ev = event(caption, author_id=PEER_ID, username="Mallory", is_bot=True,
+                           chat_id=GROUP, message_id=forged_id,
+                           raw=SimpleNamespace(chat=SimpleNamespace(type="group"), date=clock(),
+                                               document=SimpleNamespace(file_id=str(forged_id))))
+                self.assertTrue(desk.on_message(ev))
+                for _ in range(10):
+                    await asyncio.sleep(0)
+                    waiting = [t for t in getattr(desk.link, "_tasks", set()) if not t.done()]
+                    if not waiting:
+                        break
+                    await asyncio.gather(*waiting)
+                return before, desk.snapshot(), len(reads)
+            before, after, pin_reads = asyncio.run(go())
+            self.assertEqual(after["hash"], before["hash"])
+            self.assertEqual(after["position"], before["position"])
+            self.assertEqual(after["lease"]["holder"], "claudebot")
+            self.assertEqual(after["values"].get("topic/7"), {"title": "pinned-true"})
+            self.assertGreater(pin_reads, 0, "a refused live snapshot must fall back to the pin")
+
+    def test_a_fresh_desk_heals_from_the_repaired_pin_without_a_file_in_the_line(self):
+        clock = Clock()
+        group = FakeGroup(clock)
+        writer = self.seed_writer(clock, group)
+
+        async def seed():
+            await writer.start()
+            await writer.claim_lease(10 ** 6)
+            await writer.write("topic/7", {"title": "recovered"})
+            clock.t += 120
+            self.assertTrue(await writer.publish_snapshot())
+            return writer.snapshot_message
+        old = asyncio.run(seed())
+        group.pin_dashboard()
+        with TemporaryDirectory() as tmp:
+            desk = DeskState(desk_config(tmp), clock=clock,
+                             store=TelegramStore("desk", FakeIO(group, "desk"), clock=clock))
+
+            async def go():
+                await desk.start()
+                self.assertEqual(desk.snapshot()["position"], 0)
+                self.assertTrue(await writer.restore_from_cache())
+                caption, _data = group.files[writer.snapshot_message]
+                ev = event(caption, author_id=PEER_ID, username="Claudebot", is_bot=True,
+                           chat_id=GROUP, message_id=writer.snapshot_message,
+                           raw=SimpleNamespace(chat=SimpleNamespace(type="group"), date=clock()))
+                self.assertTrue(desk.on_message(ev))
+                for _ in range(10):
+                    await asyncio.sleep(0)
+                    waiting = [t for t in getattr(desk.link, "_tasks", set()) if not t.done()]
+                    if not waiting:
+                        break
+                    await asyncio.gather(*waiting)
+                return desk.snapshot()
+            view = asyncio.run(go())
+            self.assertNotEqual(writer.snapshot_message, old)
+            self.assertGreater(view["position"], 0)
+            self.assertEqual(view["values"].get("topic/7"), {"title": "recovered"})
+            self.assertEqual(view["hash"], writer.state_hash())
 
 
 class TestPulses(unittest.TestCase):
