@@ -23,6 +23,8 @@ from typing import Dict, Iterable, List, Optional
 
 import yaml
 
+from swarmly.telegram import role_rules
+
 BUILTIN_ROLES = ("coordinator", "architect", "developer", "reviewer",
                  "security-reviewer", "qa-tester", "researcher")
 _NAME = re.compile(r"^[a-z][a-z0-9_-]{0,39}$")
@@ -50,7 +52,7 @@ class Role:
         ``peer_roles`` is accepted for callers that still pass it."""
         del peer_roles
         lines = [f"YOUR ROLE IN THE SWARM: {self.name} — {self.description}", "",
-                 self.instructions.strip()]
+                 self.instructions.strip(), "", role_rules.GITHUB_TEXT_RULE]
         return "\n".join(lines)
 
 
