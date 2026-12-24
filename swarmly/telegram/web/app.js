@@ -927,7 +927,7 @@ function inboxBoard(inbox) {
   }
   cards.forEach((c) => {
     const row = el("div", "row");
-    const label = [c.bot, c.kind, c.binding, c.short_head, c.status, c.summary]
+    const label = [c.bot, c.poster_status, c.kind, c.binding, c.short_head, c.status, c.summary]
       .filter(Boolean).join(" · ");
     row.append(el("span", "", label));
     if (c.link) {

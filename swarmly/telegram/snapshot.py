@@ -47,11 +47,13 @@ def _clean_pending_approvals(raw: Any) -> List[Dict[str, Any]]:
             posted_at = float(item.get("posted_at") or 0.0)
         except (TypeError, ValueError):
             posted_at = 0.0
+        kind_s = str(item.get("kind") or "")[:24]
+        is_release = kind_s in ("quarantine_release", "release")
         entry: Dict[str, Any] = {
             "card_token": str(item.get("card_token") or "")[:32],
-            "kind": str(item.get("kind") or "")[:24],
-            "binding": safe_title(str(item.get("binding") or "")),
-            "short_head": str(item.get("short_head") or "")[:12],
+            "kind": kind_s,
+            "binding": "" if is_release else safe_title(str(item.get("binding") or "")),
+            "short_head": "" if is_release else str(item.get("short_head") or "")[:12],
             "status": str(item.get("status") or "open")[:24],
             "posted_at": posted_at,
             "message_id": (int(msg_id) if isinstance(msg_id, int) and not isinstance(msg_id, bool)

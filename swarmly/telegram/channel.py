@@ -6474,18 +6474,27 @@ class AgentChannel:
                 continue
             mid = getattr(card, "message_id", None)
             token = hashlib.sha256(f"{alias}:{key}:{mid}".encode("utf-8")).hexdigest()[:12]
+            kind_s = str(getattr(req, "kind", "approval") or "approval")
+            is_release = kind_s == approval_mod.RELEASE_KIND
             num = getattr(req, "number", 0)
             repo = str(getattr(req, "repo", "") or "")
-            binding = f"{repo}#{num}" if repo and num else (repo or str(getattr(req, "branch", "") or ""))
+            binding = "" if is_release else (
+                f"{repo}#{num}" if repo and num else (repo or str(getattr(req, "branch", "") or "")))
+            short_head = "" if is_release else str(getattr(req, "head", "") or "")[:7]
+            if is_release:
+                aliases_s = ", ".join(str(a) for a in (getattr(req, "aliases", ()) or ()))
+                summary = f"release: {aliases_s}" if aliases_s else "release"
+            else:
+                summary = str(getattr(req, "subject", "") or getattr(req, "title", "") or kind_s)
             out.append({
                 "card_token": token,
-                "kind": str(getattr(req, "kind", "approval") or "approval"),
+                "kind": kind_s,
                 "binding": safe_title(binding),
-                "short_head": str(getattr(req, "head", "") or "")[:7],
+                "short_head": short_head,
                 "status": "confirming" if (getattr(card, "extra", None) or {}).get("confirm_armed") else "open",
                 "posted_at": float(getattr(card, "posted_at", 0.0) or 0.0),
                 "message_id": int(mid) if isinstance(mid, int) and not isinstance(mid, bool) else None,
-                "summary": safe_title(str(getattr(req, "subject", "") or getattr(req, "title", "") or getattr(req, "kind", ""))),
+                "summary": safe_title(summary),
             })
         for cid, tcard in (getattr(self, "_topic_cards", None) or {}).items():
             if not getattr(tcard, "is_open", False):
@@ -6977,7 +6986,8 @@ class AgentChannel:
                 continue                          # this bot, under any of its names
             if peer.snapshot:
                 try:
-                    keep(snapshot_mod.Snapshot.from_dict(peer.snapshot))
+                    canonical = str(self.canonical_peer(alias) or alias)
+                    keep(snapshot_mod.Snapshot.from_dict({**dict(peer.snapshot), "alias": canonical}))
                     continue
                 except Exception:              # noqa: BLE001 - an unreadable peer record
                     logger.warning("control centre: unreadable snapshot from %s", alias)
@@ -7039,7 +7049,12 @@ class AgentChannel:
         """Counts-only pulse line (#951): no titles, subjects, chat ids, or event ids."""
         try:
             snaps = self.control_snapshots(now)
-            n_cards = sum(len(getattr(s, "pending_approvals", None) or ()) for s in snaps)
+            moment = self.presence_clock() if now is None else float(now)
+            n_cards = sum(
+                len(getattr(s, "pending_approvals", None) or ())
+                for s in snaps
+                if not s.is_stale(moment)
+            )
         except Exception:                          # noqa: BLE001
             n_cards = 0
         try:

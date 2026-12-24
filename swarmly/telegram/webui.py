@@ -1118,7 +1118,15 @@ def inbox_view(
         if not alias:
             continue
         pending = getattr(snap, "pending_approvals", None)
-        if pending is None:
+        is_stale = bool(snap.is_stale(now)) if hasattr(snap, "is_stale") else False
+        snap_state = str(getattr(snap, "state", "") or "").strip().lower()
+        if is_stale or snap_state == "down":
+            poster_status = "poster offline"
+        elif snap_state in ("frozen", "paused"):
+            poster_status = f"poster {snap_state}"
+        else:
+            poster_status = ""
+        if pending is None or is_stale:
             bot_statuses[alias] = "unknown"
             continue
         bot_statuses[alias] = len(pending)
@@ -1129,6 +1137,7 @@ def inbox_view(
             link = _telegram_message_link(home_chat_id, inbox_topic_id, mid)
             cards.append({
                 "bot": alias,  # I5: attributed to snapshot's own alias, never self-declared
+                "poster_status": poster_status,
                 "card_token": str(row.get("card_token") or ""),
                 "kind": str(row.get("kind") or ""),
                 "binding": safe_title(str(row.get("binding") or "")),

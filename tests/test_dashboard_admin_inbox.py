@@ -244,6 +244,63 @@ class DashboardAdminInboxTests(unittest.TestCase):
                 {"bad": {"event": "x"}}, released_fn=_boom, verify_fn=lambda a, r: True)
             self.assertEqual(folded, {})
 
+    def test_release_card_summary_hides_event_and_mismatched_alias_and_stale_poster_status(self):
+        from swarmly.telegram.desk.state import DeskState
+        from swarmly.telegram.presence import Peer
+        with tempfile.TemporaryDirectory() as tmp:
+            ch = self._channel(tmp=tmp, limits={"admin_inbox_topic_id": 50})
+            rel_req = ac.release_request("-1001234567890:42", ["codex"], asked_by="hermes", at=10.0)
+            ch._approval_cards[rel_req.key] = ac.Card(
+                request=rel_req, chat_id=GROUP, thread_id=50, message_id=91, posted_at=10.0)
+            summary = ch.pending_approvals_summary()
+            self.assertEqual(len(summary), 1)
+            self.assertEqual(summary[0]["kind"], ac.RELEASE_KIND)
+            self.assertEqual(summary[0]["short_head"], "")
+            self.assertEqual(summary[0]["binding"], "")
+            self.assertNotIn("-100123", json.dumps(summary[0]))
+            self.assertIn("codex", summary[0]["summary"])
+
+            # I5: spoofed snapshot["alias"] = "Antigravity" under peer "Codex" is attributed to Codex
+            spoofed = {
+                "alias": "Antigravity", "state": "idle", "at": 1000.0, "every": 60.0,
+                "pending_approvals": [{"card_token": "x", "kind": "approval", "summary": "For Antigravity"}],
+            }
+            ch.presence().peers["Codex"] = Peer(alias="Codex", snapshot=spoofed, last_seen=1000.0)
+            ch.config.peers["Codex"] = "CodexBot"
+            snaps = ch.control_snapshots(now=1000.0)
+            codex_snap = next(s for s in snaps if s.alias == "Codex")
+            self.assertEqual(len(codex_snap.pending_approvals), 1)
+            self.assertFalse(any(
+                s.alias == "Antigravity" and s.pending_approvals for s in snaps))
+
+            ds = DeskState.__new__(DeskState)
+            ds.clock = lambda: 1000.0
+            ds.presence = types.SimpleNamespace(
+                peers={"Codex": Peer(alias="Codex", snapshot=spoofed, last_seen=1000.0)})
+            ds_snaps = ds.snapshots(now=1000.0)
+            self.assertEqual(ds_snaps[0].alias, "Codex")
+
+            # Stale snapshot -> unknown; non-stale frozen/down -> poster_status marked
+            stale_snap = Snapshot(
+                alias="Codex", state="idle", at=1.0, every=60.0,
+                pending_approvals=[{"card_token": "s", "kind": "approval", "summary": "Old"}])
+            frozen_snap = Snapshot(
+                alias="Reasonix", state="frozen", at=10000.0, every=60.0,
+                pending_approvals=[{"card_token": "f", "kind": "approval", "summary": "FrozenCard"}])
+            down_snap = Snapshot(
+                alias="Hermes", state="down", at=10000.0, every=60.0,
+                pending_approvals=[{"card_token": "d", "kind": "approval", "summary": "DownCard"}])
+            view = webui.inbox_view(
+                now=10000.0,
+                snapshots=[stale_snap, frozen_snap, down_snap],
+                home_chat_id=GROUP, inbox_topic_id=50,
+            )
+            self.assertEqual(view["bot_statuses"]["Codex"], "unknown")
+            self.assertFalse(any(c["bot"] == "Codex" for c in view["cards"]))
+            by_bot = {c["bot"]: c for c in view["cards"]}
+            self.assertEqual(by_bot["Reasonix"]["poster_status"], "poster frozen")
+            self.assertEqual(by_bot["Hermes"]["poster_status"], "poster offline")
+
     def test_web_assets_render_inbox_readonly_with_textcontent(self):
         self.assertIn('id="inbox"', webui._PAGE)
         self.assertIn('id="inbox-rows"', webui._PAGE)

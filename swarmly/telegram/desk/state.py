@@ -221,7 +221,7 @@ class DeskState:
         for alias, peer in sorted(self.presence.peers.items()):
             if peer.snapshot:
                 try:
-                    rows.append(Snapshot.from_dict(peer.snapshot))
+                    rows.append(Snapshot.from_dict({**dict(peer.snapshot), "alias": str(alias)}))
                     continue
                 except (ValueError, TypeError):
                     logger.warning("desk: unreadable snapshot from %s", alias)
