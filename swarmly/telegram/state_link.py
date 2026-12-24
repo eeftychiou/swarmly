@@ -297,6 +297,14 @@ class StateLink:
                 self.sync_admin_inbox(self.store)
                 self.sync_projects(self.store)
             self.refresh_quarantine()
+            if not self.read_only and self.store.snapshot_message is None:
+                try:
+                    if await self.store.restore_from_cache():
+                        logger.info("state: the newest pin was not a snapshot; published a "
+                                    "fresh snapshot")
+                except Exception:                  # noqa: BLE001 - never fail the start
+                    logger.warning("state: could not publish a fresh snapshot at start",
+                                   exc_info=True)
             logger.info("state: ready at position %s, hash %s", self.store.log.last_pos,
                         self.store.state_hash())
             # #851: messages held while the store was loading can now be routed again.
@@ -324,13 +332,82 @@ class StateLink:
             async def read() -> bytes:
                 buffer = await bot.download(document.file_id, destination=io.BytesIO())
                 return buffer.getvalue()
+        intent = str(getattr(envelope, "intent", "") or "").upper()
         took = self.store.ingest(message_id=int(event.message_id or 0), date=_date(raw),
                                  author=self.channel._alias_for(event),
                                  text=event.text or "", read_file=read)
         self.refresh_quarantine()
         if took:
             self.sync_projects(self.store)
+            if intent == "SNAPSHOT":
+                # #962: take the snapshot file this line carries, or re-read the repaired
+                # pin; a cacheless reader heals even while another pin hides it.
+                self._spawn(self._take_snapshot(event, read))
         return took
+
+    async def _take_snapshot(self, event: "ChannelEvent", read: Any) -> None:
+        """Apply a live SNAPSHOT line: its own file first, else the pin it announces."""
+        store = self.store
+        if store is None:
+            return
+        starting = self._starting
+        if starting is not None and not starting.done():
+            try:
+                await starting                    # do not race the start-up read
+            except Exception:                      # noqa: BLE001 - the start-up logged it
+                pass
+        message_id = int(getattr(event, "message_id", 0) or 0)
+        adopted = False
+        if read is not None and message_id > 0:
+            try:
+                data = await read()
+            except Exception:                      # noqa: BLE001 - fall back to the pin
+                logger.warning("state: could not read the SNAPSHOT message %s",
+                               message_id, exc_info=True)
+                data = b""
+            adopted = bool(data) and store.adopt_snapshot(message_id, data)
+        if not adopted:
+            try:
+                await store.refresh()
+            except Exception:                      # noqa: BLE001 - a read, not a start-up
+                logger.warning("state: the snapshot line could not be applied", exc_info=True)
+                return
+        self.error = ""
+        self.refresh_quarantine()
+        if not self.read_only:
+            self.sync_approvals(store)
+            self.sync_admin_inbox(store)
+        self.sync_projects(store)
+        if adopted:
+            logger.info("state: adopted snapshot message %s (position %s)",
+                        message_id, store.log.last_pos)
+
+    async def on_pin_event(self, text: str = "") -> bool:
+        """A pin service message: if it hid the snapshot, the lease holder repairs it (#962).
+
+        Telegram's ``getChat`` returns only the newest pinned message (by sending date). A
+        fresh snapshot posted now has a newer date and is returned again.
+        """
+        if self.read_only or not self.enabled:
+            return False
+        store = self.store
+        if store is None or not store.ready or not store.holds_lease():
+            return False
+        from swarmly.telegram.wire import parse_message
+        try:
+            envelope, _body = parse_message(text or "")
+            if (envelope.intent or "").upper() == "SNAPSHOT":
+                return False
+        except Exception:                          # noqa: BLE001 - not a store line
+            pass
+        try:
+            restored = await store.restore_from_cache()
+        except Exception:                          # noqa: BLE001 - one pin, not the beat
+            logger.warning("state: could not repair a pin over the snapshot", exc_info=True)
+            return False
+        if restored:
+            logger.info("state: a pin hid the snapshot; the holder published a fresh one")
+        return restored
 
     def refresh_quarantine(self) -> None:
         """Rebuild the quarantine view from the store's ``quarantine/<alias>`` keys (#559)."""
@@ -489,8 +566,7 @@ class StateLink:
                 if due and await store.publish_snapshot():
                     self._last_snapshot = moment
                     done.append(f"snapshot to p{store.snapshot_pos}")
-                elif store.snapshot_message is None \
-                        and await store.restore_from_cache():
+                elif await store.restore_from_cache():
                     self._last_snapshot = moment
                     done.append("snapshot restored")
             if moment - self._last_beat >= self.beat_seconds:

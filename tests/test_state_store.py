@@ -549,6 +549,13 @@ class FakeGroup:
             self.stores[alias].ingest(**kwargs)
         self.held = []
 
+    def pin_dashboard(self, caption="SWARM dashboard"):
+        """Pin a newer non-SNAPSHOT message (a dashboard card or an admin topic pin)."""
+        mid = next(self.ids)
+        self.files[mid] = (caption, b"")
+        self.pins.append(mid)
+        return mid
+
 
 class FakeIO(TelegramIO):
     def __init__(self, group, alias):
@@ -834,6 +841,29 @@ class TelegramStoreTests(unittest.TestCase):
             with self.assertRaises(StoreError):
                 await b.start()
             self.assertFalse(b.ready)
+        run(go())
+
+    def test_a_live_snapshot_file_is_adopted_when_a_newer_pin_hides_the_snapshot(self):
+        async def go():
+            a = self.store("Claudebot")
+            await a.start()
+            await a.claim_lease(10 ** 6)
+            await a.write("topic/7", {"n": 1})
+            self.clock.t += 60
+            self.assertTrue(await a.publish_snapshot())
+            snap = a.snapshot_message
+            _caption, data = self.group.files[snap]
+            self.group.pin_dashboard()                 # getChat now returns the dashboard
+            b = self.store("DeepSeek")
+            await b.start()
+            self.assertIsNone(b.read("topic/7"))
+            self.assertTrue(b.adopt_snapshot(snap, data))
+            self.assertTrue(b.ready)
+            self.assertEqual(b.snapshot_message, snap)
+            self.assertEqual(b.read("topic/7"), {"n": 1})
+            self.assertFalse(b.adopt_snapshot(snap - 1, data), "an older message changes nothing")
+            self.assertFalse(b.adopt_snapshot(next(self.group.ids), b"not json"))
+            self.assertEqual(b.read("topic/7"), {"n": 1})
         run(go())
 
     def test_a_lost_pin_is_restored_by_the_lease_holder(self):

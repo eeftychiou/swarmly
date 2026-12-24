@@ -293,13 +293,16 @@ class TelegramStore(StateStore):
 
     # -- recovery when the pin is lost ---------------------------------------------------
     async def restore_from_cache(self) -> bool:
-        """The lease holder publishes its own state when there is no snapshot pinned (what it
-        holds is its folded log, which its local cache mirrors).
+        """The lease holder publishes its own state when there is no snapshot pinned, or when
+        the newest pin is not a snapshot (a dashboard card, a topic pin), hiding it from
+        ``getChat``.
 
         The holder reads every line, so its state is the newest any bot has; the design's
         fuller recovery (every bot offers its cache, the highest wins) comes with phase 3,
         when the lease itself lives here.
         """
+        if not self.holds_lease():
+            return False
         try:
             pinned = await self.io.pinned()
         except Exception:                              # noqa: BLE001
@@ -312,5 +315,38 @@ class TelegramStore(StateStore):
         settled = any(o.at <= moment - SNAPSHOT_SETTLE_SECONDS for o in self.log.ops)
         if not settled and self.log.base_pos == 0:
             return False                               # nothing settled to restore yet
-        logger.warning("state: no snapshot is pinned; publishing this bot's state")
+        logger.warning("state: no readable snapshot pin (none, or the newest is not a "
+                       "snapshot); publishing this bot's state")
         return await self.publish_snapshot(force=True)
+
+    def adopt_snapshot(self, message_id: int, data: bytes) -> bool:
+        """Adopt a live ``SNAPSHOT`` message's file directly, without reading the pin (#962).
+
+        Telegram's ``getChat`` exposes only the newest pinned message (by sending date), so a
+        dashboard or topic pin hides the snapshot from a cacheless reader. The snapshot line
+        itself arrives as a message with the file attached; taking that file is enough.
+        """
+        try:
+            payload = json.loads(data.decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("the snapshot is not a JSON object")
+            if self.snapshot_message is not None and int(message_id) < int(self.snapshot_message):
+                logger.info("state: live snapshot %s is older than this bot's snapshot %s",
+                            message_id, self.snapshot_message)
+                return False
+            if not self.log.rebase(payload):
+                logger.warning("state: live snapshot %s is stale (term %s, position %s); "
+                               "keeping this bot's state", message_id, payload.get("term"),
+                               payload.get("last_pos"))
+                return False
+        except Exception as exc:                       # noqa: BLE001 - one bad file
+            logger.warning("state: live snapshot %s is unusable: %s", message_id, exc)
+            return False
+        self.snapshot_message = int(message_id)
+        self._snapshot_pos = self.log.base_pos
+        self._want_pin = 0
+        self._pin_tries = 0
+        self.log.late = False
+        self.ready = True
+        self._write_cache()
+        return True

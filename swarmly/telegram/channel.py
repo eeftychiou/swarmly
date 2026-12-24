@@ -14429,6 +14429,21 @@ class AgentChannel:
     # ----------------------------------------------------------------------------------
     # Inbound handling
     # ----------------------------------------------------------------------------------
+    async def _on_store_pin(self, event: ChannelEvent) -> None:
+        """A pin service message: let the store's lease holder repair a hidden snapshot (#962)."""
+        link = getattr(self, "state_link", None)
+        if link is None or not getattr(link, "enabled", False):
+            return
+        home = self.config.identity.home_channel_id
+        if home is not None and int(event.chat_id or 0) != int(home):
+            return
+        pinned = getattr(getattr(event, "raw", None), "pinned_message", None)
+        caption = getattr(pinned, "caption", None) or getattr(pinned, "text", None) or ""
+        try:
+            await link.on_pin_event(str(caption))
+        except Exception:                      # noqa: BLE001 - a pin, not the message
+            logger.warning("state: a pin event could not be checked", exc_info=True)
+
     async def handle_event(self, event: ChannelEvent) -> Optional[str]:
         """
         Route one inbound message. Returns the reply text that was posted (or None).
@@ -14437,6 +14452,8 @@ class AgentChannel:
         A message accepted for a turn is kept in the inbox until this returns, so a restart
         that cuts a turn (or a queued message, or a reply not yet posted) runs it again.
         """
+        if getattr(getattr(event, "raw", None), "pinned_message", None) is not None:
+            await self._on_store_pin(event)
         if event.author_is_bot and self._record_release_card(
                 event, self._alias_for(event)):
             self.stats.ignored += 1

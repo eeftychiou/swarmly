@@ -99,6 +99,117 @@ class StateLinkTests(unittest.TestCase):
                              "the /state reply must not @mention the bots it lists")
         self.assertEqual(claude.store.lease().holder, "claudebot")
 
+    def test_a_starting_holder_republishes_a_snapshot_shadowed_at_startup(self):
+        """#962: a newer non-snapshot pin hides the snapshot from getChat at restart."""
+        clock = Clock()
+        group = FakeGroup(clock)
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "state-claudebot.json"
+            writer = TelegramStore("Claudebot", FakeIO(group, "Claudebot"), clock=clock,
+                                   cache=cache)
+            writer.CONFIRM_SECONDS = 0.0
+            group.stores["Claudebot"] = writer
+
+            async def seed():
+                await writer.start()
+                await writer.claim_lease(10 ** 6)
+                await writer.write("topic/7", {"n": 1})
+                clock.t += 60
+                self.assertTrue(await writer.publish_snapshot())
+                old = writer.snapshot_message
+                group.pin_dashboard()
+                return old
+            old = asyncio.run(seed())
+            link = link_for(group, "Claudebot", clock, coordinator=True)
+            store = TelegramStore("Claudebot", FakeIO(group, "Claudebot"), clock=clock,
+                                  cache=cache)
+            store.CONFIRM_SECONDS = 0.0
+            group.stores["Claudebot"] = store
+            link.store = store
+
+            async def restart():
+                await link._start()
+                return store.snapshot_message
+            fresh = asyncio.run(restart())
+            self.assertIsNotNone(fresh, "the holder must publish a fresh snapshot on start")
+            self.assertNotEqual(fresh, old)
+            self.assertEqual(max(group.pins), fresh)
+
+    def test_a_beat_repairs_a_snapshot_shadowed_by_a_newer_pin(self):
+        """#962: a dashboard pinned later must not hide the snapshot from a later reader."""
+        clock = Clock()
+        group = FakeGroup(clock)
+        claude = link_for(group, "Claudebot", clock, coordinator=True)
+
+        async def go():
+            await claude.store.start()
+            await claude.store.claim_lease(10 ** 6)
+            await claude.store.write("topic/7", {"n": 1})
+            clock.t += 60
+            await claude.beat()
+            old = claude.store.snapshot_message
+            self.assertIsNotNone(old)
+            group.pin_dashboard()
+            clock.t += 60
+            await claude.beat()
+            return old
+        old = asyncio.run(go())
+        self.assertNotEqual(claude.store.snapshot_message, old)
+        self.assertEqual(max(group.pins), claude.store.snapshot_message)
+
+    def test_a_pin_event_asks_the_lease_holder_to_republish_the_snapshot(self):
+        """#962: a pin service message is the signal; only the holder can repair the pin."""
+        clock = Clock()
+        group = FakeGroup(clock)
+        claude = link_for(group, "Claudebot", clock, coordinator=True)
+
+        async def go():
+            await claude.store.start()
+            await claude.store.claim_lease(10 ** 6)
+            await claude.store.write("topic/7", {"n": 1})
+            clock.t += 60
+            await claude.beat()
+            old = claude.store.snapshot_message
+            group.pin_dashboard()
+            handler = getattr(claude, "on_pin_event", None)
+            self.assertTrue(callable(handler),
+                            "a pin service message must ask the lease holder to repair the pin")
+            self.assertTrue(await handler("SWARM dashboard"))
+            return old
+        old = asyncio.run(go())
+        self.assertNotEqual(claude.store.snapshot_message, old)
+        self.assertEqual(max(group.pins), claude.store.snapshot_message)
+
+    def test_a_pin_service_message_makes_the_lease_holder_repair_the_pin(self):
+        """#962: the channel hands a pin service message to the store; the holder repairs it."""
+        from tests.test_telegram_channel import GROUP, event, make_channel, make_config
+        clock = Clock()
+        group = FakeGroup(clock)
+        channel = make_channel(make_config(state={"backend": "telegram"}))
+        store = TelegramStore("Hermes", FakeIO(group, "Hermes"), clock=clock)
+        store.CONFIRM_SECONDS = 0.0
+        group.stores["Hermes"] = store
+        channel.state_link.store = store
+
+        async def go():
+            await store.start()
+            await store.claim_lease(10 ** 6)
+            await store.write("topic/7", {"n": 1})
+            clock.t += 60
+            self.assertTrue(await store.publish_snapshot())
+            old = store.snapshot_message
+            group.pin_dashboard()
+            pinned = SimpleNamespace(message_id=max(group.pins), caption="SWARM dashboard",
+                                     text="SWARM dashboard")
+            await channel.handle_event(event(
+                "", author_id=101, username="HermesBot", is_bot=True, chat_id=GROUP,
+                message_id=next(group.ids),
+                raw=SimpleNamespace(pinned_message=pinned)))
+            return old
+        old = asyncio.run(go())
+        self.assertNotEqual(store.snapshot_message, old)
+        self.assertEqual(max(group.pins), store.snapshot_message)
+
     def test_a_registry_error_does_not_stop_the_beat(self):
         clock = Clock()
         group = FakeGroup(clock)
