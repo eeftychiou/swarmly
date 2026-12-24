@@ -43,10 +43,24 @@ class FakeBot:
         self.member = member or SimpleNamespace(status="administrator", can_manage_topics=True)
         self.deleted_webhooks = 0
         self.sent = []
+        self.edits = []
+        self.deleted = []
+        self.editable = True
+        self._next_id = 100
         self.session = SimpleNamespace(close=mock.AsyncMock())
 
     async def send_message(self, **kwargs):
         self.sent.append(kwargs)
+        self._next_id += 1
+        return SimpleNamespace(message_id=self._next_id)
+
+    async def edit_message_text(self, **kwargs):
+        if not self.editable:
+            raise RuntimeError("Bad Request: message to edit not found")
+        self.edits.append(kwargs)
+
+    async def delete_message(self, **kwargs):
+        self.deleted.append((kwargs.get("chat_id"), kwargs.get("message_id")))
 
     async def delete_webhook(self, **kwargs):
         self.deleted_webhooks += 1
@@ -295,6 +309,71 @@ class TestTheDeskPulse(unittest.TestCase):
         self.assertTrue(sent["disable_notification"])
         self.assertIn("intent=PULSE", sent["text"])
 
+    def test_second_beat_edits_in_place_and_does_not_send(self):
+        from swarmly.telegram.desk.app import DeskApp
+        from swarmly.telegram.desk.config import DeskConfig
+        with TemporaryDirectory() as tmp:
+            app = DeskApp(DeskConfig.from_dict({"desk": {
+                "name": "SwarmDeskBot", "bot_token": "1:x", "home_channel_id": HOME,
+                "admin_user_id": 42, "state_dir": tmp}}),
+                bot=FakeBot(), dispatcher=FakeDispatcher(), serve_page=False)
+            self.assertTrue(asyncio.run(app.publish_pulse(now=1000.0)))
+            self.assertTrue(asyncio.run(app.publish_pulse(now=1060.0)))
+            self.assertEqual(len(app.bot.sent), 1)
+            self.assertEqual(len(app.bot.edits), 1)
+            self.assertEqual(app.bot.edits[0]["chat_id"], HOME)
+            self.assertEqual(app.bot.edits[0]["message_id"], 101)
+            self.assertIn("intent=PULSE", app.bot.edits[0]["text"])
+
+    def test_a_deleted_pulse_message_is_replaced(self):
+        from swarmly.telegram.desk.app import DeskApp
+        from swarmly.telegram.desk.config import DeskConfig
+        with TemporaryDirectory() as tmp:
+            app = DeskApp(DeskConfig.from_dict({"desk": {
+                "name": "SwarmDeskBot", "bot_token": "1:x", "home_channel_id": HOME,
+                "admin_user_id": 42, "state_dir": tmp}}),
+                bot=FakeBot(), dispatcher=FakeDispatcher(), serve_page=False)
+            self.assertTrue(asyncio.run(app.publish_pulse(now=1000.0)))
+            app.bot.editable = False
+            self.assertTrue(asyncio.run(app.publish_pulse(now=1060.0)))
+            self.assertEqual(len(app.bot.sent), 2)
+            app.bot.editable = True
+            self.assertTrue(asyncio.run(app.publish_pulse(now=1120.0)))
+            self.assertEqual(len(app.bot.sent), 2)
+            self.assertEqual(app.bot.edits[-1]["message_id"], 102)
+
+    def test_a_restart_edits_the_persisted_pulse_instead_of_sending_a_second_one(self):
+        from swarmly.telegram.desk.app import DeskApp
+        from swarmly.telegram.desk.config import DeskConfig
+        with TemporaryDirectory() as tmp:
+            cfg = {"desk": {"name": "SwarmDeskBot", "bot_token": "1:x",
+                            "home_channel_id": HOME, "admin_user_id": 42,
+                            "state_dir": tmp}}
+            first = DeskApp(DeskConfig.from_dict(cfg), bot=FakeBot(),
+                            dispatcher=FakeDispatcher(), serve_page=False)
+            self.assertTrue(asyncio.run(first.publish_pulse(now=1000.0)))
+            second = DeskApp(DeskConfig.from_dict(cfg), bot=FakeBot(),
+                             dispatcher=FakeDispatcher(), serve_page=False)
+            self.assertTrue(asyncio.run(second.publish_pulse(now=1060.0)))
+            self.assertEqual(len(second.bot.sent), 0)
+            self.assertEqual(len(second.bot.edits), 1)
+            self.assertEqual(second.bot.edits[0]["message_id"], 101)
+
+    def test_edited_message_handler_ignores_commands_and_accepts_pulses(self):
+        app = self._app()
+        dispatcher = app._build_dispatcher()
+        self.assertTrue(dispatcher.edited_message.handlers,
+                        "desk dispatcher must register edited_message")
+        seen = []
+        app.state = SimpleNamespace(on_edited_message=lambda ev: seen.append(ev) or True,
+                                    on_message=lambda ev: False)
+        asyncio.run(app.on_edited_message(SimpleNamespace(
+            message_id=10, chat=SimpleNamespace(id=HOME),
+            from_user=SimpleNamespace(id=5, username="CodexBot", is_bot=True),
+            text="/status@SwarmDeskBot")))
+        self.assertEqual(app.bot.sent, [], "an edited command must never reply")
+        self.assertEqual(len(seen), 1)
+
 
 class TestDeskStart(unittest.TestCase):
     def setUp(self):
@@ -342,7 +421,8 @@ class TestDeskStart(unittest.TestCase):
         from swarmly.telegram.desk.config import DeskConfig
         config = DeskConfig.from_dict({"desk": {
             "name": "SwarmDeskBot", "bot_token": "1:x",
-            "home_channel_id": HOME, "admin_user_id": 42, "web_port": 0}})
+            "home_channel_id": HOME, "admin_user_id": 42, "web_port": 0,
+            "state_dir": self._state.name}})
         app = DeskApp(config, bot=FakeBot(), dispatcher=FakeDispatcher())
         asyncio.run(app.start())
         try:

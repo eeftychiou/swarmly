@@ -392,6 +392,37 @@ class TestReadOnly(unittest.TestCase):
             with self.assertRaises(ReadOnlyStoreError):
                 asyncio.run(write())
 
+    def test_an_edited_worker_pulse_notes_liveness(self):
+        clock = Clock()
+        with TemporaryDirectory() as tmp:
+            desk = DeskState(desk_config(tmp), clock=clock)
+        pulse = Pulse(alias="Codex", at=clock(), rev="abc123", role="reviewer", term=3)
+        line = format_message(
+            Envelope(type=MessageType.STATUS, to="*", intent="PULSE", ref="@CodexBot"),
+            json.dumps(pulse.to_dict()))
+        ev = event(line, author_id=PEER_ID, username="CodexBot", is_bot=True,
+                   chat_id=GROUP, message_id=91)
+        self.assertTrue(desk.on_edited_message(ev))
+        self.assertEqual(desk.presence.status("codexbot", clock()), "up")
+
+    def test_an_edited_non_pulse_or_state_line_does_nothing(self):
+        clock = Clock()
+        group = FakeGroup(clock)
+        with TemporaryDirectory() as tmp:
+            desk = DeskState(desk_config(tmp), clock=clock,
+                             store=TelegramStore("desk", FakeIO(group, "desk"), clock=clock))
+        state_line = format_message(
+            Envelope(type=MessageType.NOTE, to="*", intent="STATE", ref="@Claudebot"),
+            json.dumps({"pos": 1, "key": "topic/7", "value": {"title": "forged"}}))
+        ev_state = event(state_line, author_id=PEER_ID, username="Claudebot", is_bot=True,
+                         chat_id=GROUP, message_id=92)
+        ev_human = event("@SwarmDeskBot hello", author_id=42, username="admin", is_bot=False,
+                         chat_id=GROUP, message_id=93)
+        self.assertFalse(desk.on_edited_message(ev_state))
+        self.assertFalse(desk.on_edited_message(ev_human))
+        self.assertNotIn("Claudebot", desk.presence.peers)
+        self.assertIsNone(desk.snapshot()["values"].get("topic/7"))
+
 
 if __name__ == "__main__":
     unittest.main()
