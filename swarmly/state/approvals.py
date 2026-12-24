@@ -171,41 +171,52 @@ def extract_item_refs(text: str, default_repo: str = "",
     return _extract_refs(text, default_repo, topic_ids)
 
 
+def _clauses(sentence: str) -> List[Tuple[int, int, str]]:
+    """``(start, end, text)`` clause spans split on commas, semicolons and "but"."""
+    spans: List[Tuple[int, int, str]] = []
+    prev = 0
+    for match in re.finditer(r"[,;]|\bbut\b", sentence):
+        spans.append((prev, match.start(), sentence[prev:match.start()]))
+        prev = match.end()
+    spans.append((prev, len(sentence), sentence[prev:]))
+    return spans
+
+
 def _approved_in_sentence(sentence: str, default_repo: str, *,
-                          list_mode: bool = False) -> List[Tuple[str, int]]:
+                          list_mode: bool = False,
+                          extra: Optional[List[Tuple[int, int, str, int]]] = None
+                          ) -> List[Tuple[str, int]]:
     if _is_question(sentence):
         return []
-    refs = _ref_candidates(sentence, default_repo)
+    refs = sorted(_ref_candidates(sentence, default_repo) + list(extra or []),
+                  key=lambda row: row[0])
     if not refs:
         return []
-    verbs = [(m.start(), m.end()) for m in _REQUEST_VERB.finditer(sentence)]
-    # An unapproval/dismiss phrase is never an approval request.
-    verbs = [v for v in verbs
-             if not _UNREQUEST.search(sentence[max(0, v[0] - 12):v[1] + 8])]
-    if not verbs and not list_mode:
-        return []
     out: List[Tuple[str, int]] = []
-    for start, _end, raw_repo, num in sorted(refs, key=lambda row: row[0]):
-        # clause boundary before this ref: comma or semicolon (colon keeps a list request)
-        prefix = sentence[:start]
-        boundary = max(prefix.rfind(","), prefix.rfind(";"))
-        clause = prefix[boundary + 1:]
-        if _NEGATION.search(clause):
+    active: Optional[bool] = None
+    for cstart, cend, ctext in _clauses(sentence):
+        crefs = [row for row in refs if cstart <= row[0] < cend]
+        verbs = [m for m in _REQUEST_VERB.finditer(ctext)
+                 if not _UNREQUEST.search(ctext[max(0, m.start() - 12):m.end() + 8])]
+        clean = any(not _NEGATION.search(ctext[:m.start()]) for m in verbs)
+        if clean:
+            active = True
+        elif verbs:
+            active = False
+        elif _NEGATION.search(_UNREQUEST.sub("", ctext)):
+            active = False
+        elif _UNREQUEST.search(ctext):
+            active = False
+        elif list_mode and active is None:
+            active = True
+        if not crefs or active is not True:
             continue
-        clause_verb = _REQUEST_VERB.search(clause)
-        clause_is_clean = clause_verb is not None and not _NEGATION.search(
-            clause[:clause_verb.start()])
-        if clause_is_clean:
+        for start, _end, raw_repo, num in crefs:
+            local = ctext[:start - cstart]
+            if _NEGATION.search(_UNREQUEST.sub("", local)) \
+                    or _UNREQUEST.search(local):
+                continue
             out.append((str(raw_repo or "").strip(), int(num)))
-            continue
-        if list_mode:
-            out.append((str(raw_repo or "").strip(), int(num)))
-            continue
-        # a continuation clause in a request sentence ("work on #500, #501")
-        if verbs and not _NEGATION.search(clause):
-            # only continue when the clause has no other verb of its own
-            if not _REQUEST_VERB.search(clause):
-                out.append((str(raw_repo or "").strip(), int(num)))
     return out
 
 
@@ -216,19 +227,27 @@ def parse_item_refs(text: str, default_repo: str = "",
     Only a direct, non-negated, non-question request counts.  Quotes, blockquotes and
     forwarded text are ignored; unclear wording approves nothing.  A list introduced by
     "the following issues:" approves the listed items; "work on #500, not #501" approves
-    only #500.
+    only #500, and a negation carries across comma-separated continuation items.
     """
     body = _unquoted(text)
     if not body.strip():
         return []
     repo_default = str(default_repo or "").strip()
+    skip = set()
+    for value in topic_ids or ():
+        try:
+            skip.add(int(value))
+        except (TypeError, ValueError):
+            continue
+    for tid in re.findall(r"\btg-(\d{1,7})\b", body):
+        skip.add(int(tid))
     out: List[Tuple[str, int]] = []
     seen = set()
 
     def add(pairs: Iterable[Tuple[str, int]]) -> None:
         for repo, num in pairs:
             repo_s = str(repo or "").strip().strip("/")
-            if not repo_s or "/" not in repo_s or int(num) <= 0:
+            if not repo_s or "/" not in repo_s or int(num) <= 0 or int(num) in skip:
                 continue
             key = (repo_s.lower(), int(num))
             if key in seen:
@@ -245,32 +264,15 @@ def parse_item_refs(text: str, default_repo: str = "",
         line_pairs: List[Tuple[str, int]] = []
         for sentence in _sentences(line):
             extra: List[Tuple[int, int, str, int]] = []
-            # a list bullet line carrying just a bare number ("- 501")
             if list_mode and repo_default:
                 found = re.match(r"^(?:[-*•]|\d+[.)])?\s*#?(\d{1,7})\b", sentence)
                 if found and not _NEGATION.search(sentence[:found.start(1)]):
                     extra.append((found.start(1), found.end(1), repo_default,
                                   int(found.group(1))))
-            pairs = _approved_in_sentence(sentence, repo_default, list_mode=list_mode)
-            for start, _end, repo, num in _ref_candidates(sentence, repo_default) + extra:
-                if _is_question(sentence):
-                    continue
-                prefix = sentence[:start]
-                boundary = max(prefix.rfind(","), prefix.rfind(";"))
-                clause = prefix[boundary + 1:]
-                if _NEGATION.search(clause):
-                    continue
-                clause_verb = _REQUEST_VERB.search(clause)
-                if clause_verb is not None and not _NEGATION.search(
-                        clause[:clause_verb.start()]):
-                    pairs.append((repo, num))
-                elif list_mode:
-                    pairs.append((repo, num))
-                elif _REQUEST_VERB.search(sentence) and not _REQUEST_VERB.search(clause):
-                    pairs.append((repo, num))
+            pairs = _approved_in_sentence(
+                sentence, repo_default, list_mode=list_mode, extra=extra)
             add(pairs)
             line_pairs.extend(pairs)
-        # activate list mode for lines following "please fix the following issues:"
         has_verb = bool(_REQUEST_VERB.search(line)) and not _UNREQUEST.search(line)
         if has_verb and (_LIST_HINT.search(line)
                          or line.rstrip().endswith(":") or ":" in line):
@@ -286,6 +288,37 @@ def _HAS_REF_LINE(line: str) -> bool:
                 or _HASH_REF.search(line) or _NAMED_REF.search(line))
 
 
+def _unapproval_in_sentence(sentence: str, default_repo: str, *,
+                            extra: Optional[List[Tuple[int, int, str, int]]] = None
+                            ) -> List[Tuple[str, int]]:
+    if _is_question(sentence) or not _UNREQUEST.search(sentence):
+        return []
+    refs = sorted(_ref_candidates(sentence, default_repo) + list(extra or []),
+                  key=lambda row: row[0])
+    out: List[Tuple[str, int]] = []
+    active = False
+    for cstart, cend, ctext in _clauses(sentence):
+        crefs = [row for row in refs if cstart <= row[0] < cend]
+        unmatched = list(_UNREQUEST.finditer(ctext))
+        clean = any(not _NEGATION.search(ctext[:m.start()]) for m in unmatched)
+        if clean:
+            active = True
+        elif unmatched:
+            active = False
+        elif _REQUEST_VERB.search(ctext):
+            active = False
+        elif _NEGATION.search(_UNREQUEST.sub("", ctext)):
+            active = False
+        if not crefs or not active:
+            continue
+        for start, _end, raw_repo, num in crefs:
+            local = ctext[:start - cstart]
+            if _NEGATION.search(_UNREQUEST.sub("", local)):
+                continue
+            out.append((str(raw_repo or "").strip(), int(num)))
+    return out
+
+
 def parse_unapproval_refs(text: str, default_repo: str = "",
                           topic_ids: Iterable[Any] = ()) -> List[Tuple[str, int]]:
     """Items an admin Telegram message clearly asks to unapprove (#971)."""
@@ -293,37 +326,6 @@ def parse_unapproval_refs(text: str, default_repo: str = "",
     if not body.strip():
         return []
     repo_default = str(default_repo or "").strip()
-    out: List[Tuple[str, int]] = []
-    seen = set()
-    for raw_line in body.splitlines():
-        for sentence in _sentences(raw_line):
-            if _is_question(sentence) or not _UNREQUEST.search(sentence):
-                continue
-            candidates = list(_ref_candidates(sentence, repo_default))
-            if repo_default:
-                for found in _BARE_UNAPPROVE.finditer(sentence):
-                    candidates.append((found.start(1), found.end(1), repo_default,
-                                       int(found.group(1))))
-            for start, _end, raw_repo, num in sorted(
-                    candidates, key=lambda row: row[0]):
-                prefix = sentence[:start]
-                boundary = max(prefix.rfind(","), prefix.rfind(";"))
-                clause = prefix[boundary + 1:]
-                if _NEGATION.search(_UNREQUEST.sub("", clause)) \
-                        and re.search(r"(?i)\b(?:don't|do\s+not|not|never|no)\b|\w+n't\b",
-                                      clause):
-                    continue
-                if not _UNREQUEST.search(sentence[:start]):
-                    continue
-                repo_s = str(raw_repo or "").strip().strip("/")
-                if not repo_s or "/" not in repo_s or num <= 0:
-                    continue
-                key = (repo_s.lower(), int(num))
-                if key in seen:
-                    continue
-                seen.add(key)
-                out.append((repo_s, int(num)))
-    # filter topic ids / tg-N tokens the same way as approvals
     skip = set()
     for value in topic_ids or ():
         try:
@@ -332,7 +334,27 @@ def parse_unapproval_refs(text: str, default_repo: str = "",
             continue
     for tid in re.findall(r"\btg-(\d{1,7})\b", body):
         skip.add(int(tid))
-    return [(repo, num) for repo, num in out if num not in skip]
+    out: List[Tuple[str, int]] = []
+    seen = set()
+    for raw_line in body.splitlines():
+        for sentence in _sentences(raw_line):
+            extra: List[Tuple[int, int, str, int]] = []
+            if repo_default:
+                for found in _BARE_UNAPPROVE.finditer(sentence):
+                    extra.append((found.start(1), found.end(1), repo_default,
+                                  int(found.group(1))))
+            for raw_repo, num in _unapproval_in_sentence(
+                    sentence, repo_default, extra=extra):
+                repo_s = str(raw_repo or "").strip().strip("/")
+                if not repo_s or "/" not in repo_s or int(num) <= 0 \
+                        or int(num) in skip:
+                    continue
+                key = (repo_s.lower(), int(num))
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append((repo_s, int(num)))
+    return out
 
 
 def _record_decision(record: Any) -> Optional[bool]:

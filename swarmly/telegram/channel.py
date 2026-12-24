@@ -14559,7 +14559,7 @@ class AgentChannel:
             if _cmd is None or _cmd[0] not in (
                 "project", "status", "where", "diag", "ping", "approve", "inbox",
                 "stop", "pause", "resume", "hold", "release", "unquarantine", "topic", "link",
-                "unlink", "phase",
+                "unlink", "phase", "unapprove",
             ):
                 await self.resolve_topic_folder(event.chat_id, event.thread_id)
             return await self._route_event(event)
@@ -15279,6 +15279,10 @@ class AgentChannel:
             parsed_approval_cmd = parse_command(event.text or "")
             is_protected_approve = bool(parsed_approval_cmd
                                         and parsed_approval_cmd[0] == "approve")
+            is_unapprove_cmd = bool(parsed_approval_cmd
+                                    and parsed_approval_cmd[0] == "unapprove")
+            is_unapprove_msg = bool(re.match(
+                r"(?i)^\s*(?:please\s+)?unapprove\b", event.text or ""))
             approved: list = []
             unapproved: list = []
             if not is_protected_approve:
@@ -15320,10 +15324,32 @@ class AgentChannel:
                             f"✖️ Unapproved: {names}", chat_id=event.chat_id,
                             thread_id=event.thread_id, notice=True, silent=True,
                             address_peers=False)
-                if unapproved and not approved:
-                    # an admin unapproval is a transport action, not a model turn
-                    self.stats.handled += 1
-                    return None
+            if is_unapprove_cmd or is_unapprove_msg:
+                # /unapprove (and a plain "unapprove ...") is a transport action; it never
+                # falls through to a model turn, even with no ref or in General.
+                speaks = self._answers_for_swarm()
+                target = parsed_approval_cmd[1] if parsed_approval_cmd else None
+                if target:
+                    speaks = (speaks or target.lstrip("@").lower()
+                              == self.config.identity.name.lstrip("@").lower())
+                if is_unapprove_cmd and not speaks:
+                    return ""
+                if speaks and not approved and not unapproved:
+                    has_ref = bool(re.search(
+                        r"(?<![\w/])#\d+|https?://github\.com/\S+/(?:issues|pull)/\d+|"
+                        r"\b[\w.-]+/[\w.-]+#\d+", event.text or ""))
+                    line = ("Usage: /unapprove <ref>" if not has_ref else
+                            "Not changed: name the item as owner/name#N or a GitHub "
+                            "URL, or run /unapprove in the project's topic.")
+                    await self.send(line, chat_id=event.chat_id,
+                                    thread_id=event.thread_id, notice=True,
+                                    silent=True, address_peers=False)
+                self.stats.handled += 1
+                return None
+            if unapproved and not approved:
+                # an admin unapproval is a transport action, not a model turn
+                self.stats.handled += 1
+                return None
         # Nothing to answer: no text and nothing attached is a service message (a topic opened
         # or renamed, a pin). It has taught the name above and is never a turn. Live, 25 Oct:
         # with registry routing the coordinator takes every person's message in a work topic,
@@ -22465,8 +22491,10 @@ class AgentChannel:
                     card.text = ((card.text or "").rstrip()
                                  + f"\n\n✅ Approved: {safe_title(item['label'])}")
                 else:
-                    await self._record_approval_decisions(
+                    denied = await self._record_approval_decisions(
                         card, user_id, approved=False, item_index=index)
+                    if not denied:
+                        return "Could not record the dismissal; try again in a moment."
                     card.item_states[str(index)] = "dismissed"
                     card.text = ((card.text or "").rstrip()
                                  + f"\n\n✖️ Dismissed: {safe_title(item['label'])}")
@@ -22594,10 +22622,12 @@ class AgentChannel:
                     done.append(item)
             else:
                 if not has_store:
+                    done.append(item)
                     continue
                 fn = getattr(self.state_link, "deny_item", None)
-                if callable(fn):
-                    await fn(item["repo"], item["number"], by=by, source="card")
+                if callable(fn) and await fn(item["repo"], item["number"],
+                                             by=by, source="card"):
+                    done.append(item)
         return done
 
     async def _wake_approved_items(self, card: cards_mod.Card,

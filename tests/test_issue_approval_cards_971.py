@@ -411,6 +411,11 @@ class AdminApprovalMessageTests(unittest.IsolatedAsyncioTestCase):
                 ("> work on #509\n\nwork on #510", 510, True),
                 ("please fix the following issues:\n- #511\n- #512", 511, True),
                 ("please fix the following issues:\n- #511\n- #512", 512, True),
+                ("don't work on #517, #518", 517, False),
+                ("don't work on #517, #518", 518, False),
+                ("work on #519, not #520, #521", 519, True),
+                ("work on #519, not #520, #521", 520, False),
+                ("work on #519, not #520, #521", 521, False),
             ]
             for index, (text, number, expected) in enumerate(cases):
                 await self._admin(channel, text, mid=index + 1)
@@ -427,6 +432,18 @@ class AdminApprovalMessageTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any("#500" in t for t in lines), lines)
             self.assertTrue(any("#503" in t and "#504" not in t for t in lines), lines)
             self.assertTrue(any("#511" in t and "#512" in t for t in lines), lines)
+
+    async def test_topic_ids_and_tg_tokens_are_never_approved_as_issue_numbers(self):
+        from swarmly.state import approvals as approvals_mod
+        self.assertEqual(approvals_mod.parse_item_refs(
+            "work on tg-189896", default_repo=REPO), [])
+        self.assertEqual(approvals_mod.parse_item_refs(
+            "approve #42", default_repo=REPO, topic_ids=[42]), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, _watcher, _client, _adapter, _group = await make_env(tmp)
+            store = channel.state_link.store
+            await self._admin(channel, "approve #42", mid=1)   # TOPIC is 42
+            self.assertFalse(approvals_mod.is_approved(store, REPO, 42))
 
     async def test_admin_can_unapprove_items_and_the_denial_persists_and_blocks(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -468,11 +485,40 @@ class AdminApprovalMessageTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await approvals_mod.record_approval(
                 store, REPO, 520, by="github:test-bot", source="inherited"))
             self.assertFalse(approvals_mod.is_approved(store, REPO, 520))
-            # the admin can approve it again, and /unapprove works as a command too
-            await self._admin(channel, "approve #520", mid=3)
+            # unapprove only governs its own clause: work on/approve in the same message
+            # still approves the later item
+            await self._admin(channel, "approve #520 and #521", mid=3)
             self.assertTrue(approvals_mod.is_approved(store, REPO, 520))
-            await self._admin(channel, "/unapprove #521", mid=4)
+            self.assertTrue(approvals_mod.is_approved(store, REPO, 521))
+            await self._admin(channel, "unapprove #520, work on #521", mid=4)
+            self.assertFalse(approvals_mod.is_approved(store, REPO, 520))
+            self.assertTrue(approvals_mod.is_approved(store, REPO, 521))
+            await self._admin(channel, "approve #520 and #521", mid=5)
+            await self._admin(channel, "unapprove #520, approve #521", mid=6)
+            self.assertFalse(approvals_mod.is_approved(store, REPO, 520))
+            self.assertTrue(approvals_mod.is_approved(store, REPO, 521))
+            # the admin can approve it again, and /unapprove works as a command too
+            await self._admin(channel, "approve #520", mid=7)
+            self.assertTrue(approvals_mod.is_approved(store, REPO, 520))
+            await self._admin(channel, "/unapprove #521", mid=8)
             self.assertFalse(approvals_mod.is_approved(store, REPO, 521))
+
+    async def test_unapprove_command_is_known_and_never_falls_through_when_empty(self):
+        from swarmly.telegram import commands as commands_mod
+        self.assertIn("unapprove", commands_mod.KNOWN_COMMANDS)
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, _watcher, _client, adapter, _group = await make_env(tmp)
+            # empty command: usage line, no model turn
+            await self._admin(channel, "/unapprove", mid=1)
+            self.assertEqual(adapter.prompts, [])
+            said = [text for text, _kw in channel.captured]
+            self.assertTrue(any("Usage: /unapprove" in t for t in said), said)
+            # in General with no default repo: still consumed/answered, no model turn
+            channel.state_link._approval_default_repo = lambda thread_id: ""
+            await self._admin(channel, "/unapprove #500", mid=2)
+            self.assertEqual(adapter.prompts, [])
+            said = [text for text, _kw in channel.captured]
+            self.assertTrue(any("Not changed" in t for t in said), said)
 
     async def test_unapproval_survives_handover_and_inheritance_does_not_restore_it(self):
         clock = StoreClock()
