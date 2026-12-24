@@ -3218,9 +3218,13 @@ class AgentChannel:
                 self.state_link.store,
                 show_all=any(word.lower() == "all" for word in words),
                 filters=topic_filter.parse(words))
-            if (not words and event.thread_id is not None and not event.author_is_bot
-                    and self._is_admin_event(event)):
-                self._spawn_retire_task(self._maybe_offer_move_card(
+            is_admin = getattr(self, "_is_admin_event", None)
+            spawner = getattr(self, "_spawn_retire_task", None)
+            if (not words and getattr(event, "thread_id", None) is not None
+                    and not getattr(event, "author_is_bot", False)
+                    and callable(is_admin) and is_admin(event)
+                    and callable(spawner)):
+                spawner(self._maybe_offer_move_card(
                     int(event.chat_id), int(event.thread_id), event.author_id))
             return desc
         return self._command_reply(command, event)
@@ -22162,10 +22166,16 @@ class AgentChannel:
                 return "That action is not for this card."
             if card.kind == cards_mod.MOVE_PICK:
                 if action == "mv_item":
+                    if card.move_stage != "pick_item":
+                        return "That step is no longer active on this card."
                     return await self._pick_move_item(card, choice)
                 if action == "mv_tgt":
+                    if card.move_stage != "pick_target":
+                        return "That step is no longer active on this card."
                     return await self._pick_move_target(card, choice)
                 if action == "mv_go":
+                    if card.move_stage != "confirm":
+                        return "That step is no longer active on this card."
                     return await self._execute_move_card(card, user_id)
                 return "That action is not for this card."
             if card.kind == cards_mod.GENERAL:
@@ -22333,8 +22343,10 @@ class AgentChannel:
                     and existing.target_thread_id == int(req_thread_id)
                     and existing.ref == str(ref)):
                 return existing
-        owner_title = (self.topics.name(chat_id, owner_thread_id) or "another topic").strip()
-        req_title = (self.topics.name(chat_id, req_thread_id) or "this topic").strip()
+        owner_title = (self.state_link._topic_title(chat_id, owner_thread_id)
+                       or "another topic")
+        req_title = (self.state_link._topic_title(chat_id, req_thread_id)
+                     or "this topic")
         items = self.state_link.open_work_items(int(owner_thread_id))
         matched = next((i for i in items if i["ref"] == ref), None)
         item_label = self._item_label(ref, title or (matched["title"] if matched else ""))
@@ -22361,10 +22373,13 @@ class AgentChannel:
             card.id = cards_mod.new_id()
         self._topic_cards[card.id] = card
         if inbox_tid and int(req_thread_id) != int(inbox_tid):
+            from swarmly.github.monitor_text import safe_title
             inbox_link = topic_link(chat_id, int(inbox_tid))
+            inbox_label = safe_title(
+                (self.topics.name(chat_id, int(inbox_tid)) or "Admin inbox").strip())
             ptr = await self._post_inbox_pointer(
                 int(chat_id), int(req_thread_id),
-                f"🔀 Move card for {item_label} posted in Admin inbox ({inbox_link}).")
+                f"🔀 Move card for {item_label} posted in {inbox_label} ({inbox_link}).")
             if ptr is not None:
                 card.pointer_message_id = int(ptr)
         self._save_topic_cards()
@@ -22381,7 +22396,7 @@ class AgentChannel:
         items = self.state_link.open_work_items(int(thread_id))
         if not items:
             return None
-        src_title = (self.topics.name(chat_id, thread_id) or "this topic").strip()
+        src_title = self.state_link._topic_title(chat_id, thread_id) or "this topic"
         labels = [self._item_label(i["ref"], i["title"]) for i in items]
         refs = [i["ref"] for i in items]
         card = cards_mod.Card(
@@ -22484,6 +22499,9 @@ class AgentChannel:
         src_title = safe_title(card.source_text or "the previous topic")
         tgt_title = safe_title(card.target_title or "the target topic")
         done_text = f"✅ Moved {item_label} from «{src_title}» to «{tgt_title}»."
+        owed_warn = str((info or {}).get("owed_warning") or "").strip()
+        if owed_warn:
+            done_text += f"\n⚠️ {owed_warn}"
         if self._is_admin_inbox(card.chat_id, card.thread_id):
             await self._retire_inbox_message(
                 card.chat_id, card.message_id, done_text,

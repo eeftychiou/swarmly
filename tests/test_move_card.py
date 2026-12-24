@@ -15,7 +15,7 @@ from swarmly.telegram.owed import Row
 from tests.aio import run
 from tests.test_admin_inbox import callback
 from tests.test_control_center import FakeBot
-from tests.test_telegram_channel import ADMIN_ID, GROUP, make_channel, make_config
+from tests.test_telegram_channel import ADMIN_ID, GROUP, event, make_channel, make_config
 
 
 class _MemStore:
@@ -192,19 +192,41 @@ class MoveCardTests(unittest.TestCase):
             self.assertIsNotNone(card)
             self.assertEqual(card.move_stage, "pick_item")
 
+            # Stale stage guard: mv_go / mv_tgt rejected during pick_item
+            cb_early, ans_early = callback(cards_mod.callback_data("mv_go", card.id))
+            run(ch._on_aiogram_callback(cb_early))
+            self.assertIn("no longer active", ans_early[0].lower())
+
             # Step 1: pick item 0
             cb1, _ = callback(cards_mod.callback_data("mv_item", card.id, "0"))
             run(ch._on_aiogram_callback(cb1))
             self.assertEqual(card.move_stage, "pick_target")
 
+            # Picker survives restart at pick_target stage
+            ch_restarted = self._channel(tmp=tmp, store=store)
+            self.assertEqual(ch_restarted._topic_cards[card.id].move_stage, "pick_target")
+
+            # Active turn in old topic 41 sets turn_running on picker confirm
+            class _FakeTurn:
+                def done(self):
+                    return False
+
+            fut = _FakeTurn()
+            ch_restarted._turns.add(fut)
+            ch_restarted._turn_keys[fut] = (GROUP, 41)
+
             # Step 2: pick target 0 (Target Alpha)
             cb2, _ = callback(cards_mod.callback_data("mv_tgt", card.id, "0"))
-            run(ch._on_aiogram_callback(cb2))
-            self.assertEqual(card.move_stage, "confirm")
+            run(ch_restarted._on_aiogram_callback(cb2))
+            self.assertEqual(ch_restarted._topic_cards[card.id].move_stage, "confirm")
+            self.assertTrue(ch_restarted._topic_cards[card.id].turn_running)
+            self.assertIn(
+                "A turn is currently running",
+                ch_restarted._topic_card_text(ch_restarted._topic_cards[card.id]))
 
             # Step 3: confirm move
             cb3, ans3 = callback(cards_mod.callback_data("mv_go", card.id))
-            run(ch._on_aiogram_callback(cb3))
+            run(ch_restarted._on_aiogram_callback(cb3))
             self.assertIn("Moved", ans3[0])
             self.assertEqual(
                 Topic.from_dict(store.read(K.topic(43))).links[0].role, "work")
@@ -240,6 +262,26 @@ class MoveCardTests(unittest.TestCase):
                 Topic.from_dict(store_fail.read(K.topic(41))).links[0].role, "work")
             self.assertIsNone(store_fail.read(K.topic(42)))
 
+            # First write fails, second write applies on new target (tgt_raw=None) -> target rolled back
+            class _FirstFailStore(_MemStore):
+                async def write_many(self, items):
+                    self.data[items[1][0]] = items[1][1]
+                    return [
+                        types.SimpleNamespace(applied=False, reason="first write CAS failed"),
+                        types.SimpleNamespace(applied=True, reason=""),
+                    ]
+
+            store_ff = _FirstFailStore()
+            self._seed_topic(store_ff, 41, "Swarmly Theme 4", with_pr=False)
+            ch_ff = self._channel(tmp=tmp, store=store_ff)
+            ok3, msg3, _ = run(ch_ff.state_link.move_work_item(
+                41, 42, "https://github.com/eeftychiou/swarmly/issues/946", by="admin"))
+            self.assertFalse(ok3)
+            self.assertIn("neither topic was changed", msg3.lower())
+            self.assertEqual(
+                Topic.from_dict(store_ff.read(K.topic(41))).links[0].role, "work")
+            self.assertIsNone(store_ff.read(K.topic(42)))
+
     def test_facts_changed_and_link_as_reference_and_leave_there(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = _MemStore()
@@ -273,6 +315,64 @@ class MoveCardTests(unittest.TestCase):
             run(ch._on_aiogram_callback(cb_dis))
             self.assertIn("Dismissed", ans_dis[0])
             self.assertEqual(card_dis.state, cards_mod.DISMISSED)
+
+            # Target closed refuses move
+            store.data[K.topic(43)]["status"] = "closed"
+            ok_closed, msg_closed, _ = run(ch.state_link.move_work_item(
+                41, 43, "https://github.com/eeftychiou/swarmly/issues/946", by="admin"))
+            self.assertFalse(ok_closed)
+            self.assertIn("closed", msg_closed.lower())
+
+            # Item unlinked -> facts changed refuses move
+            store.data[K.topic(41)]["links"] = []
+            ok_unlinked, msg_unlinked, _ = run(ch.state_link.move_work_item(
+                41, 42, "https://github.com/eeftychiou/swarmly/issues/946", by="admin"))
+            self.assertFalse(ok_unlinked)
+            self.assertIn("facts changed", msg_unlinked.lower())
+
+    def test_end_to_end_activations_refused_link_bare_topic_and_topics_at_bot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _MemStore()
+            self._seed_topic(store, 41, "Swarmly Theme 4", with_pr=False)
+            ch = self._channel(tmp=tmp, store=store, limits={"admin_inbox_topic_id": 50})
+            ch.current_coordinator = lambda *a, **kw: "Hermes"
+
+            # 1. End-to-end refused LINK: #946 as work in topic 42 via note_reply
+            async def _do_note_reply():
+                ch.state_link.note_reply(
+                    GROUP, 42,
+                    "LINK: https://github.com/eeftychiou/swarmly/issues/946 as work")
+                for task in list(getattr(ch.state_link, "_tasks", ())):
+                    await task
+
+            run(_do_note_reply())
+            sent_42 = [m["text"] for m in ch._test_sender.sent]
+            self.assertTrue(any("is open work in «Swarmly Theme 4»" in t for t in sent_42), sent_42)
+            self.assertFalse(any("tracked in topic 41" in t for t in sent_42), sent_42)
+            self.assertTrue(any(
+                c.kind == cards_mod.MOVE and c.is_open for c in ch._topic_cards.values()))
+
+            # 2. Bare /topic in work topic 41 posts MOVE_PICK card
+            async def _do_topic_cmd():
+                await ch.handle_event(event(
+                    "/topic", author_id=ADMIN_ID, is_bot=False, thread_id=41))
+                for task in list(getattr(ch, "_self_tasks", ())):
+                    await task
+
+            run(_do_topic_cmd())
+            pick_cards = [c for c in ch._topic_cards.values() if c.kind == cards_mod.MOVE_PICK]
+            self.assertEqual(len(pick_cards), 1)
+
+            # 3. /topics@HermesBot in work topic 41 posts MOVE_PICK card
+            async def _do_topics_at_bot():
+                await ch.handle_event(event(
+                    "/topics@HermesBot", author_id=ADMIN_ID, is_bot=False, thread_id=41))
+                for task in list(getattr(ch, "_self_tasks", ())):
+                    await task
+
+            run(_do_topics_at_bot())
+            pick_cards = [c for c in ch._topic_cards.values() if c.kind == cards_mod.MOVE_PICK]
+            self.assertEqual(len(pick_cards), 2)
 
 
 if __name__ == "__main__":

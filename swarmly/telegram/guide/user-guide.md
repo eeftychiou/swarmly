@@ -137,7 +137,7 @@ the project, folder and agents, and counts against the hourly cap of 5. `/topic 
 is an alias of `/project bind <key>`. Inside a project topic, `/topic assign` adds a bot to
 that topic's roster and project with those roles, and `/topic unassign` removes it from that
 topic only. `/topic #N` pins issues or PRs to the topic. Inside a work topic with open work
-items, bare `/topic` or `/topics` also offers a button card to move an item (with its phase,
+items, bare `/topic` or `/topics@bot` also offers a button card to move an item (with its phase,
 assignees, PRs, and owed rows) atomically to another topic by title; when a bot's `LINK: #N
 as work` is refused because another topic holds it, a **Move here** / **Link as reference**
 / **Leave it there** card is posted (in Admin inbox when bound, else the requesting topic).

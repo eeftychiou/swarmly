@@ -691,17 +691,31 @@ class StateLink:
                     topic = ops.topic(thread_id, name)
                     start = len(topic.history)
                     done = ops.apply(topic, lines, by)
-                    refusals += self._line_refusals(lines, done)
+                    raw_refusals = self._line_refusals(lines, done)
                     for line, said in zip(lines, done):
                         if (isinstance(said, str) and said.startswith("refused:")
                                 and getattr(line, "role", None) == "work"
                                 and getattr(line, "ref", None)):
-                            owner_tid = self._open_work_topic(
-                                line.ref, exclude_thread_id=thread_id)
+                            m_owner = re.search(r"is tracked in topic (-?\d+)\b", said)
+                            owner_tid = (int(m_owner.group(1)) if m_owner
+                                         else self._open_work_topic(
+                                             line.ref, exclude_thread_id=thread_id))
                             if owner_tid is not None:
                                 move_cards.append((
                                     int(owner_tid), str(line.ref),
                                     str(getattr(line, "title", "") or "")))
+                    if move_cards:
+                        from swarmly.github.monitor_text import safe_title
+                        by_tid = {tid: (self._topic_title(chat_id, tid) or "another topic")
+                                  for tid, _, _ in move_cards}
+                        for idx, (r_line, r_why) in enumerate(raw_refusals):
+                            for tid, title_s in by_tid.items():
+                                marker = f"is tracked in topic {tid}"
+                                if marker in r_why:
+                                    r_why = r_why.replace(
+                                        marker, f"is open work in «{safe_title(title_s)}»")
+                            raw_refusals[idx] = (r_line, r_why)
+                    refusals += raw_refusals
                     done += [ops.link_agent(topic, alias, by) for alias in agents]
                     saved = await ops.save(thread_id, topic)
                     if saved:
@@ -1354,6 +1368,19 @@ class StateLink:
                 logger.info("registry: linked PR %s#%s into topic %s", repo_s, number, thread_id)
             return bool(result.applied)
 
+    def _topic_title(self, chat_id: int, thread_id: int) -> str:
+        topics_mem = getattr(self.channel, "topics", None)
+        if topics_mem is not None and chat_id:
+            name = topics_mem.name(int(chat_id), int(thread_id))
+            if name:
+                return str(name).strip()
+        store = self.store
+        if store is not None:
+            data = store.read(K.topic(int(thread_id)))
+            if isinstance(data, dict) and data.get("title"):
+                return str(data["title"]).strip()
+        return ""
+
     def open_work_items(self, thread_id: int) -> List[Dict[str, str]]:
         """Open ``work`` links in *thread_id* (#949)."""
         store = self.store
@@ -1574,7 +1601,7 @@ class StateLink:
                         if len(results) == 2:
                             if getattr(results[0], "applied", False) and not getattr(results[1], "applied", False):
                                 await store.write(src_k, src_raw)
-                            elif getattr(results[1], "applied", False) and not getattr(results[0], "applied", False) and tgt_raw is not None:
+                            elif getattr(results[1], "applied", False) and not getattr(results[0], "applied", False):
                                 await store.write(tgt_k, tgt_raw)
                         return False, "Save failed; neither topic was changed.", {}
                 else:
@@ -1588,16 +1615,19 @@ class StateLink:
             except Exception as exc:                  # noqa: BLE001
                 return False, f"Save failed ({exc}); neither topic was changed.", {}
 
+            owed_warning = ""
             owed_fn = getattr(self.channel, "owed_move_item", None)
             if callable(owed_fn):
                 try:
                     owed_fn(moved_refs, int(source_thread_id), int(target_thread_id))
-                except Exception:                  # noqa: BLE001
+                except Exception as exc:                  # noqa: BLE001
                     logger.warning("owed: could not move rows for %s", moved_refs, exc_info=True)
+                    owed_warning = f"Owed rows were not moved ({exc})."
             return True, "moved", {
                 "title": moved_title,
                 "phase": moved_phase,
                 "moved_refs": moved_refs,
+                "owed_warning": owed_warning,
             }
 
     def note_pin(self, chat_id: int, thread_id: Optional[int], refs: list,
