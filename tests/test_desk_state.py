@@ -305,6 +305,226 @@ class PinShadowRecoveryTests(unittest.TestCase):
             self.assertEqual(view["hash"], writer.state_hash())
 
 
+    # -- #976: the desk resolves a SNAPSHOT sender's handle to its swarm alias -------------
+    async def _settle(self, desk):
+        for _ in range(20):
+            await asyncio.sleep(0)
+            waiting = [t for t in getattr(desk.link, "_tasks", set()) if not t.done()]
+            if not waiting:
+                break
+            await asyncio.gather(*waiting)
+
+    @staticmethod
+    def _snapshot_event(caption, clock, file_id, *, username, message_id):
+        return event(caption, author_id=PEER_ID, username=username, is_bot=True,
+                     chat_id=GROUP, message_id=message_id,
+                     raw=SimpleNamespace(chat=SimpleNamespace(type="group"), date=clock(),
+                                         document=SimpleNamespace(file_id=str(file_id))))
+
+    def _seed_desk_state(self, clock, group, profiles):
+        """A holder (alias Claudebot, handle Claude_obot) with an old pinned snapshot."""
+        writer = self.seed_writer(clock, group)
+        stores = {"Claudebot": writer}
+        for alias in profiles:
+            if alias == "Claudebot":
+                continue
+            other = TelegramStore(alias, FakeIO(group, alias), clock=clock)
+            other.CONFIRM_SECONDS = 0.0
+            group.stores[alias] = other
+            stores[alias] = other
+
+        async def seed():
+            for store in stores.values():
+                await store.start()
+            await writer.claim_lease(10 ** 6)
+            for alias, profile in profiles.items():
+                await stores[alias].write(K.agent(alias, "profile"), profile)
+            await writer.write("topic/7", {"n": 1})
+            clock.t += 120
+            self.assertTrue(await writer.publish_snapshot())
+            return writer.snapshot_message
+        return writer, asyncio.run(seed())
+
+    def test_a_desk_with_state_adopts_a_live_snapshot_from_the_holders_handle(self):
+        clock = Clock()
+        group = FakeGroup(clock)
+        writer, old = self._seed_desk_state(clock, group, {
+            "Claudebot": {"alias": "Claudebot", "handle": "Claude_obot"}})
+        with TemporaryDirectory() as tmp:
+            desk = DeskState(desk_config(tmp), clock=clock, bot=DownloadBot(group),
+                             store=TelegramStore("desk", FakeIO(group, "desk"), clock=clock))
+
+            async def go():
+                await desk.start()
+                before = desk.snapshot()
+                self.assertEqual(before["lease"]["holder"], "claudebot")
+                self.assertEqual(before["values"].get("topic/7"), {"n": 1})
+                await writer.write("topic/7", {"n": 2})
+                clock.t += 120
+                self.assertTrue(await writer.publish_snapshot())
+                fresh = writer.snapshot_message
+                self.assertNotEqual(fresh, old)
+                group.pin_dashboard()                 # hides the snapshot from getChat
+                caption, _data = group.files[fresh]
+                reads = []
+                original = desk.link.store.io.pinned
+
+                async def counted():
+                    reads.append(1)
+                    return await original()
+                desk.link.store.io.pinned = counted
+                ev = self._snapshot_event(caption, clock, fresh,
+                                          username="Claude_obot", message_id=fresh)
+                self.assertTrue(desk.on_message(ev))
+                await self._settle(desk)
+                return desk.snapshot(), len(reads)
+
+            view, pin_reads = asyncio.run(go())
+            self.assertEqual(view["values"].get("topic/7"), {"n": 2})
+            self.assertEqual(view["position"], writer.log.last_pos)
+            self.assertEqual(view["hash"], writer.state_hash())
+            self.assertEqual(pin_reads, 0, "the live snapshot was adopted, not re-read from pin")
+
+    def test_live_snapshots_from_another_bot_or_an_unknown_handle_are_refused(self):
+        clock = Clock()
+        group = FakeGroup(clock)
+        writer, _old = self._seed_desk_state(clock, group, {
+            "Claudebot": {"alias": "Claudebot", "handle": "Claude_obot"},
+            "DeepSeek": {"alias": "DeepSeek", "handle": "DeepSeek_dd_bot"}})
+        with TemporaryDirectory() as tmp:
+            desk = DeskState(desk_config(tmp), clock=clock, bot=DownloadBot(group),
+                             store=TelegramStore("desk", FakeIO(group, "desk"), clock=clock))
+
+            async def go():
+                await desk.start()
+                before = desk.snapshot()
+                await writer.write("topic/7", {"n": 2})
+                clock.t += 120
+                self.assertTrue(await writer.publish_snapshot())
+                fresh = writer.snapshot_message
+                group.pin_dashboard()
+                caption, _data = group.files[fresh]
+                reads = []
+                original = desk.link.store.io.pinned
+
+                async def counted():
+                    reads.append(1)
+                    return await original()
+                desk.link.store.io.pinned = counted
+                for username in ("DeepSeek_dd_bot", "StrangerBot"):
+                    ev = self._snapshot_event(caption, clock, fresh, username=username,
+                                              message_id=next(group.ids))
+                    self.assertTrue(desk.on_message(ev))
+                    await self._settle(desk)
+                return before, desk.snapshot(), len(reads)
+
+            before, after, pin_reads = asyncio.run(go())
+            self.assertEqual(after["hash"], before["hash"])
+            self.assertEqual(after["position"], before["position"])
+            self.assertEqual(after["lease"]["holder"], "claudebot")
+            self.assertEqual(after["values"].get("topic/7"), {"n": 1})
+            self.assertGreater(pin_reads, 0, "refused live snapshots fall back to the pin")
+
+    def test_a_username_equal_to_the_holder_alias_but_another_agent_is_refused(self):
+        clock = Clock()
+        group = FakeGroup(clock)
+        writer, _old = self._seed_desk_state(clock, group, {
+            "Claudebot": {"alias": "Claudebot", "handle": "Claude_obot"},
+            "Mallory": {"alias": "Mallory", "handle": "Claudebot"}})
+        with TemporaryDirectory() as tmp:
+            desk = DeskState(desk_config(tmp), clock=clock, bot=DownloadBot(group),
+                             store=TelegramStore("desk", FakeIO(group, "desk"), clock=clock))
+
+            async def go():
+                await desk.start()
+                before = desk.snapshot()
+                await writer.write("topic/7", {"n": 2})
+                clock.t += 120
+                self.assertTrue(await writer.publish_snapshot())
+                fresh = writer.snapshot_message
+                group.pin_dashboard()
+                caption, _data = group.files[fresh]
+                reads = []
+                original = desk.link.store.io.pinned
+
+                async def counted():
+                    reads.append(1)
+                    return await original()
+                desk.link.store.io.pinned = counted
+                # Mallory's Telegram username is "Claudebot" (the holder's alias), carrying
+                # the holder's own snapshot file: it must still be refused.
+                ev = self._snapshot_event(caption, clock, fresh, username="Claudebot",
+                                          message_id=fresh)
+                self.assertTrue(desk.on_message(ev))
+                await self._settle(desk)
+                return before, desk.snapshot(), len(reads)
+
+            before, after, pin_reads = asyncio.run(go())
+            self.assertEqual(after["hash"], before["hash"])
+            self.assertEqual(after["position"], before["position"])
+            self.assertEqual(after["values"].get("topic/7"), {"n": 1})
+            self.assertGreater(pin_reads, 0, "the impostor snapshot must fall back to the pin")
+
+    def test_an_unknown_username_equal_to_the_holder_alias_is_refused(self):
+        clock = Clock()
+        group = FakeGroup(clock)
+        writer, _old = self._seed_desk_state(clock, group, {
+            "Claudebot": {"alias": "Claudebot", "handle": "Claude_obot"}})
+        with TemporaryDirectory() as tmp:
+            desk = DeskState(desk_config(tmp), clock=clock, bot=DownloadBot(group),
+                             store=TelegramStore("desk", FakeIO(group, "desk"), clock=clock))
+
+            async def go():
+                await desk.start()
+                before = desk.snapshot()
+                await writer.write("topic/7", {"n": 2})
+                clock.t += 120
+                self.assertTrue(await writer.publish_snapshot())
+                fresh = writer.snapshot_message
+                group.pin_dashboard()
+                caption, _data = group.files[fresh]
+                ev = self._snapshot_event(caption, clock, fresh, username="Claudebot",
+                                          message_id=fresh)
+                self.assertTrue(desk.on_message(ev))
+                await self._settle(desk)
+                return before, desk.snapshot()
+
+            before, after = asyncio.run(go())
+            self.assertEqual(after["hash"], before["hash"])
+            self.assertEqual(after["position"], before["position"])
+            self.assertEqual(after["values"].get("topic/7"), {"n": 1})
+
+    def test_an_ambiguous_handle_is_refused(self):
+        clock = Clock()
+        group = FakeGroup(clock)
+        writer, _old = self._seed_desk_state(clock, group, {
+            "Claudebot": {"alias": "Claudebot", "handle": "Claude_obot"},
+            "Mallory": {"alias": "Mallory", "handle": "Claude_obot"}})
+        with TemporaryDirectory() as tmp:
+            desk = DeskState(desk_config(tmp), clock=clock, bot=DownloadBot(group),
+                             store=TelegramStore("desk", FakeIO(group, "desk"), clock=clock))
+
+            async def go():
+                await desk.start()
+                before = desk.snapshot()
+                await writer.write("topic/7", {"n": 2})
+                clock.t += 120
+                self.assertTrue(await writer.publish_snapshot())
+                fresh = writer.snapshot_message
+                group.pin_dashboard()
+                caption, _data = group.files[fresh]
+                ev = self._snapshot_event(caption, clock, fresh, username="Claude_obot",
+                                          message_id=fresh)
+                self.assertTrue(desk.on_message(ev))
+                await self._settle(desk)
+                return before, desk.snapshot()
+
+            before, after = asyncio.run(go())
+            self.assertEqual(after["hash"], before["hash"])
+            self.assertEqual(after["position"], before["position"])
+            self.assertEqual(after["values"].get("topic/7"), {"n": 1})
+
+
 class TestPulses(unittest.TestCase):
     def _pulse_event(self):
         pulse = Pulse(alias="Codex", at=1000.0, rev="abc123", role="reviewer", term=3,

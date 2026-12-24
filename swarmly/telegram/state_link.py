@@ -346,11 +346,10 @@ class StateLink:
             if intent == "SNAPSHOT":
                 # #962: take the snapshot file this line carries, or re-read the repaired
                 # pin; a cacheless reader heals even while another pin hides it.
-                self._spawn(self._take_snapshot(event, read, author))
+                self._spawn(self._take_snapshot(event, read))
         return took
 
-    async def _take_snapshot(self, event: "ChannelEvent", read: Any,
-                             author: str = "") -> None:
+    async def _take_snapshot(self, event: "ChannelEvent", read: Any) -> None:
         """Apply a live SNAPSHOT line: its own file first, else the pin it announces."""
         store = self.store
         if store is None:
@@ -371,8 +370,9 @@ class StateLink:
                                message_id, exc_info=True)
                 data = b""
             roster = self._known_roster()
+            sender = self._snapshot_sender_alias(event)
             adopted = bool(data) and store.adopt_snapshot(
-                message_id, data, author, known_members=roster)
+                message_id, data, sender, known_members=roster)
         if not adopted:
             try:
                 await store.refresh()
@@ -388,6 +388,62 @@ class StateLink:
         if adopted:
             logger.info("state: adopted snapshot message %s (position %s)",
                         message_id, store.log.last_pos)
+
+    def _snapshot_sender_alias(self, event: "ChannelEvent") -> str:
+        """The SNAPSHOT sender's swarm alias from verified data, else "" to refuse (#976).
+
+        A worker's channel already maps a peer to its configured alias; the desk's returns
+        the Telegram handle. Resolve that handle through the agents' published profiles (a
+        unique match only), then the configured peers by handle or numeric id (never by an
+        alias name, which a bot could choose as its username), then the bot's own identity.
+        An unknown or ambiguous sender returns "" and the snapshot falls back to the pin.
+        """
+        handle = self._bare(getattr(event, "author_username", ""))
+        user_id = getattr(event, "author_id", None)
+        aliases = self._profile_aliases_for_handle(handle)
+        if len(aliases) > 1:
+            logger.warning("state: SNAPSHOT sender handle %r is ambiguous (%s); refusing",
+                           handle, ", ".join(sorted(aliases)))
+            return ""
+        if len(aliases) == 1:
+            return next(iter(aliases.values()))
+        peers = getattr(getattr(self.channel, "config", None), "peers", None)
+        if isinstance(peers, dict):
+            for alias, target in peers.items():
+                raw = str(target or "").strip()
+                if not raw or not str(alias or "").strip():
+                    continue
+                if raw.isdigit():
+                    if user_id is not None and str(user_id) == raw:
+                        return str(alias).strip()
+                    continue
+                if handle and self._bare(raw) == handle:
+                    return str(alias).strip()
+        identity = getattr(getattr(self.channel, "config", None), "identity", None)
+        if identity is not None and handle and self._bare(
+                getattr(identity, "name", "")) == handle:
+            alias = str(getattr(identity, "alias", "") or "").strip()
+            if alias:
+                return alias
+        return ""
+
+    def _profile_aliases_for_handle(self, handle: str) -> Dict[str, str]:
+        """Agent profiles that publish *handle*: ``{normalized alias: alias}`` (#976)."""
+        bare = self._bare(handle)
+        store = self.store
+        if store is None or not bare:
+            return {}
+        matches: Dict[str, str] = {}
+        for key in store.keys("agent/"):
+            if not key.endswith("/profile"):
+                continue
+            profile = store.read(key) or {}
+            if not isinstance(profile, dict):
+                continue
+            alias = str(profile.get("alias") or "").strip()
+            if alias and self._bare(profile.get("handle")) == bare:
+                matches.setdefault(K.norm(alias), alias)
+        return matches
 
     def _known_roster(self) -> Set[str]:
         """Agent aliases this reader already knows as swarm members (#962 review).
@@ -919,15 +975,14 @@ class StateLink:
     def agent_for_handle(self, handle: str) -> Optional[str]:
         """The alias an agent publishes in its profile, found by its Telegram handle; else
         this bot's peers alias for it. Each bot names its peers its own way, so a link is
-        keyed by the agent's own alias (the profile's), never a peer's spelling (review)."""
+        keyed by the agent's own alias (the profile's), never a peer's spelling (review).
+        A handle published by more than one profile is ambiguous and resolves to None."""
+        aliases = self._profile_aliases_for_handle(handle)
+        if len(aliases) > 1:
+            return None
+        if aliases:
+            return next(iter(aliases.values()))
         bare = self._bare(handle)
-        store = self.store
-        if store is not None and bare:
-            for key in store.keys("agent/"):
-                if key.endswith("/profile"):
-                    profile = store.read(key) or {}
-                    if self._bare(profile.get("handle")) == bare and profile.get("alias"):
-                        return str(profile["alias"])
         fn = getattr(getattr(self.channel, "config", None), "peer_alias_for", None)
         return fn(bare) if bare and callable(fn) else None
 

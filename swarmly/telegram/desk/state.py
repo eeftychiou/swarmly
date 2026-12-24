@@ -68,7 +68,9 @@ class DeskChannel:
         self._efforts: Dict[str, Any] = {}
 
     def _alias_for(self, event: Any) -> str:
-        """The sender's handle: the desk has no alias table, and only metadata uses this."""
+        """The sender's handle: the desk has no alias table. StateLink resolves a SNAPSHOT
+        sender's handle to its swarm alias from published profiles before the holder check
+        (#976); other metadata uses the handle."""
         handle = str(getattr(event, "author_username", "") or "").strip().lstrip("@").lower()
         return handle or str(getattr(event, "author_id", "") or "").strip().lower()
 
