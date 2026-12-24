@@ -680,6 +680,7 @@ def _public_project(project: Mapping[str, Any]) -> Dict[str, Any]:
         "members": project_members(project),
         # #827 / #531: monitoring and whether a home topic is set -- never its thread id.
         "monitoring": bool(project.get("monitoring", True)),
+        "home_coordination": bool(project.get("home_coordination", False)),
         "home_topic": ("set" if project.get("home_topic") is not None else None),
     }
 

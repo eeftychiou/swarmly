@@ -36,6 +36,8 @@ MOVE = "move"
 MOVE_PICK = "move_pick"
 #: #979: existing issues with two open work links; the admin picks which topic keeps each.
 DUPLICATES = "duplicates"
+#: #980: an approved item waiting for a topic: pick an existing topic or open a new one.
+TOPIC_PICK = "topic_pick"
 
 #: Card states.
 OPEN = "open"
@@ -49,6 +51,7 @@ DISMISS_LABEL = "Dismiss"
 ORPHAN_LABEL = "Orphan topic"
 OPEN_TOPIC_LABEL = "Open topic"
 OPEN_NEW_TOPIC_LABEL = "Open new topic"
+CHOOSE_TOPIC_LABEL = "Choose topic"
 STAY_HERE_LABEL = "Stay here"
 TRIAGE_LABEL = "Triage backlog"
 IGNORE_LABEL = "Ignore"
@@ -121,6 +124,8 @@ class Card:
     item_states: Dict[str, str] = field(default_factory=dict)
     #: #979: duplicate-work-link rows: {key, ref, label, topics: [{id,title}], resolved}.
     dupes: List[Dict[str, Any]] = field(default_factory=list)
+    #: #980: an approval card created while the project's home_coordination is on.
+    home_coordination: bool = False
 
     @property
     def is_open(self) -> bool:
@@ -134,8 +139,8 @@ def new_id() -> str:
 
 def callback_data(action: str, card_id: str, choice: str = "") -> str:
     """The callback data for one card button, always inside Telegram's 64-byte budget."""
-    if action in ("pick", "mv_item", "mv_tgt", "approve", "dismiss", "dup") \
-            and choice != "":
+    if action in ("pick", "mv_item", "mv_tgt", "approve", "dismiss", "dup",
+                  "choose", "tpick") and choice != "":
         return f"{PREFIX}{action}:{card_id}:{choice}"
     return f"{PREFIX}{action}:{card_id}"
 
@@ -151,8 +156,8 @@ def parse_callback(data: str) -> Optional[Tuple[str, str, str]]:
             "mv_ref") and parts[1]:
         return parts[0], parts[1], ""
     if len(parts) == 3 and parts[0] in (
-            "pick", "mv_item", "mv_tgt", "approve", "dismiss", "dup") \
-            and parts[1] and parts[2]:
+            "pick", "mv_item", "mv_tgt", "approve", "dismiss", "dup",
+            "choose", "tpick") and parts[1] and parts[2]:
         return parts[0], parts[1], parts[2]
     if len(parts) == 2 and parts[0] in ("triage", "ignore") and parts[1]:
         return parts[0], parts[1], ""
@@ -187,6 +192,20 @@ def render_choice(card: Card, alias: str) -> str:
         lines.append("Brief: " + (brief[:240] + "…" if len(brief) > 240 else brief))
     if card.state == OPEN:
         lines.append("Nothing is posted, opened, or run until you choose.")
+    return "\n".join(lines)
+
+
+def render_topic_pick(card: Card) -> str:
+    """The #980 card: an approved item needs a topic (or use the one it already has)."""
+    from swarmly.github.monitor_text import safe_title
+    item = safe_title((card.title or card.ref or "Item").strip())
+    if card.move_stage == "existing":
+        target = safe_title((card.target_title or "a topic").strip())
+        return (f"{item} is already open work in «{target}». Use that topic or open a new "
+                "one?")
+    lines = [f"{item} is approved and waiting for a topic. Choose a topic or open a new one:"]
+    for title in card.projects or ():
+        lines.append(f"- «{safe_title(str(title).strip())}»")
     return "\n".join(lines)
 
 
@@ -303,12 +322,22 @@ def keyboard(card: Card) -> List[List[Dict[str, Any]]]:
             state = str((card.item_states or {}).get(str(index)) or "")
             if state in ("approved", "dismissed"):
                 continue
-            rows.append([
-                {"text": APPROVE_LABEL,
-                 "callback_data": callback_data("approve", card.id, str(index))},
-                {"text": DISMISS_LABEL,
-                 "callback_data": callback_data("dismiss", card.id, str(index))},
-            ])
+            if getattr(card, "home_coordination", False):
+                rows.append([
+                    {"text": APPROVE_LABEL,
+                     "callback_data": callback_data("approve", card.id, str(index))},
+                    {"text": CHOOSE_TOPIC_LABEL,
+                     "callback_data": callback_data("choose", card.id, str(index))},
+                    {"text": DISMISS_LABEL,
+                     "callback_data": callback_data("dismiss", card.id, str(index))},
+                ])
+            else:
+                rows.append([
+                    {"text": APPROVE_LABEL,
+                     "callback_data": callback_data("approve", card.id, str(index))},
+                    {"text": DISMISS_LABEL,
+                     "callback_data": callback_data("dismiss", card.id, str(index))},
+                ])
         return rows
     if card.kind == MONITOR:
         return [[
@@ -363,6 +392,18 @@ def keyboard(card: Card) -> List[List[Dict[str, Any]]]:
             rows.append([{"text": DISMISS_LABEL,
                           "callback_data": callback_data("dismiss", card.id)}])
         return rows
+    if card.kind == TOPIC_PICK:
+        from swarmly.github.monitor_text import safe_title
+        rows: List[List[Dict[str, Any]]] = []
+        for i, label in enumerate(card.projects or ()):
+            short = safe_title(str(label or "").strip())[:40]
+            rows.append([{"text": f"Use «{short}»",
+                          "callback_data": callback_data("tpick", card.id, str(i))}])
+        rows.append([{"text": OPEN_NEW_TOPIC_LABEL,
+                      "callback_data": callback_data("tpick", card.id, "n")}])
+        rows.append([{"text": CANCEL_LABEL,
+                      "callback_data": callback_data("dismiss", card.id)}])
+        return rows
     if card.kind == CHOICE:
         rows: List[List[Dict[str, Any]]] = []
         if card.target_thread_id is not None:
@@ -411,6 +452,7 @@ def card_to_dict(card: Card) -> Dict[str, Any]:
         "turn_running": card.turn_running,
         "item_states": dict(card.item_states or {}),
         "dupes": [dict(row) for row in (card.dupes or ())],
+        "home_coordination": bool(card.home_coordination),
     }
 
 
@@ -422,7 +464,7 @@ def card_from_dict(row: Any) -> Optional[Card]:
         kind = str(row.get("kind") or "").strip()
         if not card_id or kind not in (
                 SUGGESTION, GENERAL, MONITOR, BACKLOG, APPROVAL, CHOICE, OWED, MOVE,
-                MOVE_PICK, DUPLICATES):
+                MOVE_PICK, DUPLICATES, TOPIC_PICK):
             return None
         chat_id = int(row.get("chat_id") or 0)
         if not chat_id:
@@ -479,6 +521,7 @@ def card_from_dict(row: Any) -> Optional[Card]:
             turn_running=bool(row.get("turn_running")),
             item_states=item_states,
             dupes=dupes,
+            home_coordination=bool(row.get("home_coordination", False)),
         )
     except (TypeError, ValueError):
         return None

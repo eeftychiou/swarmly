@@ -588,6 +588,113 @@ def is_approved(store: Any, repo: str, number: int) -> bool:
     return _legacy_open_work(store, repo, number)
 
 
+def waiting_record(store: Any, repo: str, number: int) -> Optional[Dict[str, Any]]:
+    """The stored waiting-for-topic record for ``repo#number``, or None."""
+    if store is None or not getattr(store, "ready", False):
+        return None
+    try:
+        value = store.read(K.waiting(repo, number))
+    except Exception:                              # noqa: BLE001 - fail closed
+        return None
+    return dict(value) if isinstance(value, dict) else None
+
+
+def is_waiting(store: Any, repo: str, number: int) -> bool:
+    return waiting_record(store, repo, number) is not None
+
+
+def waiting_items(store: Any) -> List[Tuple[str, int, Dict[str, Any]]]:
+    """Every waiting mark in the store, oldest first: ``(repo, number, record)``."""
+    if store is None or not getattr(store, "ready", False):
+        return []
+    out: List[Tuple[str, int, Dict[str, Any]]] = []
+    try:
+        keys = [key for key in store.keys(K.WAITING_PREFIX)
+                if K.waiting_of(key) is not None]
+    except Exception:                              # noqa: BLE001
+        return []
+    for key in keys:
+        parsed = K.waiting_of(key)
+        value = store.read(key)
+        if parsed is None or not isinstance(value, dict):
+            continue
+        out.append((parsed[0], parsed[1], dict(value)))
+    out.sort(key=lambda item: (str(item[2].get("at") or ""), item[0], item[1]))
+    return out
+
+
+async def mark_waiting(store: Any, repo: str, number: int, *, ref: str = "",
+                       kind: str = "issue", title: str = "", project: str = "",
+                       by: str = "", manual: bool = False, at: str = "") -> bool:
+    """Mark ``repo#number`` as approved and waiting for a topic (#980)."""
+    if store is None or not getattr(store, "ready", False):
+        return False
+    repo_s = str(repo or "").strip()
+    try:
+        num = int(number)
+    except (TypeError, ValueError):
+        return False
+    if not repo_s or "/" not in repo_s or num <= 0:
+        return False
+    key = K.waiting(repo_s, num)
+    try:
+        await store.refresh()
+        existing = store.read(key)
+    except Exception:                              # noqa: BLE001 - fail closed
+        return False
+    old = dict(existing) if isinstance(existing, dict) else {}
+    record = {
+        "repo": repo_s,
+        "number": num,
+        "ref": str(ref or old.get("ref") or ""),
+        "kind": str(kind or old.get("kind") or "issue"),
+        "title": str(title or old.get("title") or ""),
+        "project": str(project or old.get("project") or ""),
+        "by": str(by or old.get("by") or ""),
+        "manual": bool(manual),
+        "at": str(old.get("at") or at or ""),
+    }
+    if old and all(old.get(field) == value for field, value in record.items()
+                   if field != "at"):
+        return True
+    try:
+        result = await store.write(key, record)
+    except Exception:                              # noqa: BLE001 - never fatal
+        logger.warning("approvals: could not mark %s#%s waiting", repo_s, num,
+                       exc_info=True)
+        return False
+    if getattr(result, "applied", result):
+        return True
+    try:
+        await store.refresh()
+        return isinstance(store.read(key), dict)
+    except Exception:                              # noqa: BLE001
+        return False
+
+
+async def clear_waiting(store: Any, repo: str, number: int) -> bool:
+    """Clear a waiting mark once the item has an open work link (or is refused)."""
+    if store is None or not getattr(store, "ready", False):
+        return False
+    repo_s = str(repo or "").strip()
+    try:
+        num = int(number)
+    except (TypeError, ValueError):
+        return False
+    if not repo_s or "/" not in repo_s or num <= 0:
+        return False
+    key = K.waiting(repo_s, num)
+    try:
+        await store.refresh()
+        if store.read(key) is None:
+            return True
+        result = await store.write(key, None)
+        return bool(getattr(result, "applied", result))
+    except Exception:                              # noqa: BLE001
+        logger.warning("approvals: could not clear waiting mark %s", key, exc_info=True)
+        return False
+
+
 async def record_approval(store: Any, repo: str, number: int, *, by: str = "",
                           source: str = "admin-message", at: str = "",
                           inherited_from: str = "") -> bool:
@@ -662,6 +769,7 @@ async def record_denial(store: Any, repo: str, number: int, *, by: str = "",
         return False
     if _record_decision(existing) is False \
             and isinstance(existing, dict) and existing.get("source") == str(source or ""):
+        await clear_waiting(store, repo_s, num)
         return True
     record = {
         "approved": False,
@@ -679,6 +787,7 @@ async def record_denial(store: Any, repo: str, number: int, *, by: str = "",
                        exc_info=True)
         return False
     if result.applied:
+        await clear_waiting(store, repo_s, num)
         return True
     try:
         await store.refresh()

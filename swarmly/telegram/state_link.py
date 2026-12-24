@@ -696,6 +696,15 @@ class StateLink:
                     except Exception as exc:           # noqa: BLE001
                         logger.warning("state: duplicate-link check failed: %s", exc,
                                        exc_info=True)
+                recover = getattr(self.channel, "_recover_waiting_issues", None)
+                if callable(recover):
+                    try:
+                        opened = await recover()
+                        if opened:
+                            done.append(f"waiting topics: {opened}")
+                    except Exception as exc:           # noqa: BLE001
+                        logger.warning("state: waiting-topic recovery failed: %s", exc,
+                                       exc_info=True)
             if moment - self._last_beat >= self.beat_seconds:
                 # The registry at the state cadence, not every heartbeat; its own failures
                 # never stop the probe beat or /state's agreement check (review).
@@ -900,6 +909,34 @@ class StateLink:
             logger.warning("registry: could not record denial for %s#%s", repo, number,
                            exc_info=True)
             return False
+
+    async def mark_waiting(self, repo: str, number: int, **kwargs: Any) -> bool:
+        """Mark an approved item waiting for a topic (#980)."""
+        from swarmly.state import approvals as approvals_mod
+        from swarmly.state.records import now_iso
+        if self.store is None or not getattr(self.store, "ready", False):
+            return False
+        kwargs.setdefault("at", now_iso(self.clock))
+        return await approvals_mod.mark_waiting(self.store, repo, number, **kwargs)
+
+    async def clear_waiting(self, repo: str, number: int) -> bool:
+        from swarmly.state import approvals as approvals_mod
+        if self.store is None or not getattr(self.store, "ready", False):
+            return False
+        return await approvals_mod.clear_waiting(self.store, repo, number)
+
+    async def _clear_waiting_for_refs(self, refs: List[str]) -> None:
+        from swarmly.state import approvals as approvals_mod
+        from swarmly.state.approvals import parse_github_item
+        if self.store is None or not getattr(self.store, "ready", False):
+            return
+        seen: Set[Tuple[str, int]] = set()
+        for ref in refs or ():
+            item = parse_github_item(ref)
+            if item is None or item in seen:
+                continue
+            seen.add(item)
+            await approvals_mod.clear_waiting(self.store, item[0], item[1])
 
     async def note_admin_approvals(self, text: str, chat_id: int,
                                    thread_id: Optional[int],
@@ -2123,6 +2160,8 @@ class StateLink:
                         result = await store.write(
                             K.topic(int(thread_id)),
                             Topic.from_dict(topic.to_dict()).to_dict())
+                        if result.applied:
+                            await self._clear_waiting_for_refs([ref])
                         return bool(result.applied)
                     return False
             if self._open_work_topic(ref, exclude_thread_id=int(thread_id)) is not None:
@@ -2142,6 +2181,7 @@ class StateLink:
                                        Topic.from_dict(topic.to_dict()).to_dict())
             if result.applied:
                 logger.info("registry: linked PR %s#%s into topic %s", repo_s, number, thread_id)
+                await self._clear_waiting_for_refs([ref])
             return bool(result.applied)
 
     def _topic_title(self, chat_id: int, thread_id: int) -> str:
@@ -2368,6 +2408,40 @@ class StateLink:
             saved = await ops.save(int(thread_id), topic)
             return (True, "linked") if saved else (False, "Could not save topic record.")
 
+    def open_work_topic(self, ref: str) -> Optional[int]:
+        """The open topic whose work link already holds *ref*, or None."""
+        return self._open_work_topic(ref)
+
+    async def link_work_item(self, thread_id: int, ref: str, *,
+                             title: str = "", by: str = "admin") -> Tuple[bool, str]:
+        """Link *ref* as open work in *thread_id* (admin approval and duplicate checks apply)."""
+        store = self.store
+        if store is None or not getattr(store, "ready", False) or not store.holds_lease():
+            return False, "Store is not ready or this bot does not hold the lease."
+        from swarmly.state.links import LinkLine
+        from swarmly.state.records import RecordError
+        home = int(self.channel.config.identity.home_channel_id or 0)
+        name = (self.channel.topics.name(home, int(thread_id))
+                if getattr(self.channel, "topics", None) and home else "") or ""
+        async with self.topic_lock:
+            ops = self._ops(int(thread_id))
+            await store.refresh()
+            await self.ensure_legacy_approvals()
+            topic = ops.topic(int(thread_id), name)
+            start = len(topic.history)
+            done = ops.apply(topic, [LinkLine(ref=ref, role="work", title=title)], by)
+            if done and str(done[0]).startswith("refused"):
+                return False, str(done[0]).split(":", 1)[-1].strip()
+            try:
+                saved = await ops.save(int(thread_id), topic)
+            except (RecordError, ValueError) as exc:
+                return False, str(exc)
+            if not saved:
+                return False, "Could not save topic record."
+            await self._carry_done_to_tracking(thread_id,
+                                               self._done_links(topic, start), by)
+            return True, "linked"
+
     async def move_work_item(
         self, source_thread_id: int, target_thread_id: int, ref: str, *,
         by: str = "admin", expected_phase: str = "", _locked: bool = False,
@@ -2541,6 +2615,7 @@ class StateLink:
             except Exception as exc:                  # noqa: BLE001
                 return False, f"Save failed ({exc}); neither topic was changed.", {}
 
+            await self._clear_waiting_for_refs(moved_refs)
             owed_warning = ""
             owed_fn = getattr(self.channel, "owed_move_item", None)
             if callable(owed_fn):

@@ -749,6 +749,7 @@ def project_to_record(
             getattr(project, "topic_members", None), home_chat_id)}
            if getattr(project, "topic_members", None) else {}),
         "monitoring": project_monitoring(project),
+        "home_coordination": project_home_coordination(project),
         "home_topic": project_home_topic(project),
         "updated_by": str(updated_by or "").strip(),
         "updated_at": str(updated_at or "").strip(),
@@ -759,6 +760,24 @@ def project_monitoring(record: Any, default: bool = True) -> bool:
     """``monitoring`` off a project record / project, defaulting **on** (#827 / #531)."""
     raw = record.get("monitoring") if isinstance(record, Mapping) else getattr(
         record, "monitoring", None)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    word = str(raw).strip().lower()
+    if word in ("off", "false", "no", "0", "disabled"):
+        return False
+    if word in ("on", "true", "yes", "1", "enabled"):
+        return True
+    return default
+
+
+def project_home_coordination(record: Any, default: bool = False) -> bool:
+    """``home_coordination`` off a project record / project, defaulting **off** (#978)."""
+    raw = record.get("home_coordination") if isinstance(record, Mapping) else getattr(
+        record, "home_coordination", None)
     if raw is None:
         return default
     if isinstance(raw, bool):
@@ -1013,6 +1032,7 @@ def effective_project_views(
                 getattr(project, "topic_members", None),
                 getattr(getattr(config, "identity", None), "home_channel_id", None)),
             "monitoring": project_monitoring(project),
+            "home_coordination": project_home_coordination(project),
             "home_topic": project_home_topic(project),
             "topics": [(cid, int(tid)) for cid, tid in project.topics],
         })
@@ -1108,6 +1128,9 @@ def merge_projects(
                 topic_members=resolve_topic_members(
                     parse_topic_members(rec.get("topic_members"), home), config),
                 monitoring=project_monitoring(rec),
+                home_coordination=(project_home_coordination(rec)
+                                   if "home_coordination" in rec
+                                   else project_home_coordination(local)),
                 home_topic=(project_home_topic(rec) if "home_topic" in rec
                             else project_home_topic(local)),
                 _worktrees_explicit=wt_explicit,
@@ -1133,6 +1156,7 @@ def merge_projects(
             topic_members=resolve_topic_members(
                 parse_topic_members(getattr(local, "topic_members", None), home), config),
             monitoring=project_monitoring(local),
+            home_coordination=project_home_coordination(local),
             home_topic=project_home_topic(local),
             _worktrees_explicit=local._worktrees_explicit,
         )
