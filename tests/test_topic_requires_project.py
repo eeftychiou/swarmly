@@ -186,6 +186,53 @@ class TestUnboundTopicGate(unittest.TestCase):
             self.assertFalse(any(link.get("assignees") for link in topic.get("links") or []),
                              topic)
 
+    def test_an_unaddressed_brief_gets_no_line_from_a_non_coordinator(self):
+        # Live, 20 Dec: a person's brief to the topic (no @handle) drew the unbound line
+        # from every bot; only the coordinator answers a message that addresses nobody.
+        brief = "Start merge gate round 1: one PR per slice, merge #542 then #539."
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, recording = self.channel(Path(tmp), role="developer")
+            channel._answers_for_swarm = lambda: False
+            run(channel.handle_event(admin(brief, thread_id=42, message_id=1)))
+            self.assertEqual(recording.seen, [])
+            sent = [s["text"] for s in channel._test_sender.sent]
+            self.assertFalse(any(UNBOUND_LINE in text for text in sent), sent)
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, recording = self.channel(Path(tmp), role="coordinator")
+            channel._answers_for_swarm = lambda: True
+            run(channel.handle_event(admin(brief, thread_id=42, message_id=1)))
+            self.assertEqual(recording.seen, [])
+            sent = [s["text"] for s in channel._test_sender.sent]
+            self.assertEqual(sum(1 for text in sent if UNBOUND_LINE in text), 1, sent)
+
+    def test_the_coordinator_leaves_the_line_to_the_bot_a_person_named(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, recording = self.channel(Path(tmp), role="coordinator")
+            channel._answers_for_swarm = lambda: True
+            run(channel.handle_event(admin("@ClaudeBot fix #12", thread_id=42,
+                                           message_id=1)))
+            sent = [s["text"] for s in channel._test_sender.sent]
+            self.assertFalse(any(UNBOUND_LINE in text for text in sent), sent)
+
+    def test_a_peer_bind_in_the_store_routes_before_the_next_heartbeat(self):
+        # Live, 20 Dec: Claudebot bound the topic, and the peers still called it unbound
+        # because their router was only rebuilt on the heartbeat.
+        with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as ws:
+            group = FakeGroup(StoreClock())
+            peer = _make_store_channel(
+                tmp_dir=Path(d1), alias="Hermes", bot_name="HermesBot", role="developer",
+                group=group, workspace={"root": ws})
+
+            async def go():
+                await peer.state_link.store.start()
+                self.assertTrue(peer._unbound_topic(GROUP, 42))
+                await peer.state_link.store.write(
+                    K.project("app"), {"repo": "org/app", "topics": [42], "enabled": True})
+                self.assertFalse(peer._unbound_topic(GROUP, 42),
+                                 "a bound topic still read as unbound")
+
+            run(go())
+
     def test_an_unbound_topic_refuses_a_wait_line(self):
         from swarmly.telegram import owed as ow
         with tempfile.TemporaryDirectory() as tmp:
