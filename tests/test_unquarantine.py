@@ -931,3 +931,160 @@ class TestSignedReleases(unittest.TestCase):
         locked = run(ch.handle_event(admin(f"/approve@HermesBot release {EVENT} 123456")))
         self.assertIn("locked", locked.lower())
         self.assertIn("codex", ch._quarantine_view())
+
+    @staticmethod
+    def _html_validating_bot():
+        from html.parser import HTMLParser
+        from tests.test_control_center import FakeBot
+
+        class _StrictHtmlChecker(HTMLParser):
+            def __init__(self):
+                super().__init__(convert_charrefs=False)
+                self.stack = []
+
+            def handle_starttag(self, tag, attrs):
+                self.stack.append(tag)
+
+            def handle_endtag(self, tag):
+                if not self.stack or self.stack[-1] != tag:
+                    raise ValueError(f"Unmatched end tag </{tag}>")
+                self.stack.pop()
+
+            def check(self, text):
+                self.stack.clear()
+                self.feed(text)
+                self.close()
+                if self.stack:
+                    raise ValueError(
+                        f'Can\'t find end tag corresponding to start tag "{self.stack[-1]}"')
+
+        class _HtmlValidatingBot(FakeBot):
+            def __init__(self):
+                super().__init__(shared_pin=True)
+                self.deleted = []
+
+            async def send_message(self, **kwargs):
+                if kwargs.get("parse_mode", "HTML") == "HTML":
+                    _StrictHtmlChecker().check(kwargs.get("text") or "")
+                return await super().send_message(**kwargs)
+
+            async def edit_message_text(self, **kwargs):
+                if kwargs.get("parse_mode", "HTML") == "HTML":
+                    _StrictHtmlChecker().check(kwargs.get("text") or "")
+                return await super().edit_message_text(**kwargs)
+
+            async def delete_message(self, **kwargs):
+                self.deleted.append((kwargs.get("chat_id"), kwargs.get("message_id")))
+                return True
+
+        return _HtmlValidatingBot()
+
+    def test_unsigned_release_card_survives_html_default_parse_mode_and_peer_parses(self):
+        from swarmly.telegram import approval_card as ac
+        from tests.test_quarantine import _bot
+
+        ch = _bot("Antigravity", "Antigravity<Bot>&1", {"Codex": "CodexBot"})
+        ch.bot = self._html_validating_bot()
+        ch.send = mock.AsyncMock(return_value=True)
+        ch._local_quarantine["codex"] = {
+            "event": EVENT, "since": 1.0, "reason": "honeytoken <alert> & check"}
+        run(ch._maybe_post_release_card(now=time.time()))
+        self.assertEqual(len(ch.bot.sent), 1)
+        ch.send.assert_not_awaited()
+        sent = ch.bot.sent[0]
+        markup = sent.get("reply_markup")
+        rows = markup["inline_keyboard"] if isinstance(markup, dict) else markup.inline_keyboard
+        labels = [b["text"] if isinstance(b, dict) else b.text for row in rows for b in row]
+        self.assertIn(ac.DISMISS_LABEL, labels)
+        self.assertNotIn(ac.APPROVE_LABEL, labels)
+
+        peer = _bot("Codex", "CodexBot", {"Antigravity": "AntigravityBot"})
+        peer._local_quarantine["codex"] = {"event": EVENT, "since": 1.0}
+        self.assertTrue(peer._record_release_card(
+            event(f"[Antigravity] {sent['text']}", author_id=PEER_ID,
+                  username="AntigravityBot", is_bot=True, chat_id=GROUP,
+                  message_id=ch.bot.next_id, raw=NS(chat=NS(type="group"))),
+            "antigravity"))
+        self.assertIn(EVENT, peer._quarantine_cards)
+
+    def test_approval_card_and_control_post_survive_html_default_parse_mode(self):
+        from swarmly.telegram import approval_card as ac
+        from tests.test_quarantine import _bot
+
+        ch = _bot("Antigravity", "AntigravityBot", {"Codex": "CodexBot"})
+        ch.bot = self._html_validating_bot()
+        req = ac.Request(
+            repo="eeftychiou/swarmly", head="abcdef1234567890",
+            branch="feat/<tag>&1", files=["docs/<bad>.md"],
+            asked_by="codex<1>", title="Fix <broken> & tag")
+        c = ac.Card(request=req, chat_id=-1001234567890, thread_id=42, posted_at=100.0)
+        run(ch._send_approval_card(c))
+        self.assertIsNotNone(c.message_id)
+        self.assertTrue(run(ch._edit_approval_card(c, ac.render(req), ac.keyboard(req))))
+
+        sent_picker = run(ch.bot.send_message(**ch._control_post(
+            -1001234567890, 42, text="Model for <target>&bot: pick one below.")))
+        self.assertIsNotNone(sent_picker.message_id)
+
+    def test_replacing_own_expired_release_card_retires_pre_inbox_card(self):
+        from swarmly.telegram import approval_card as ac
+        from tests.test_control_center import FakeBot
+        from tests.test_quarantine import _bot
+
+        class _RetiringBot(FakeBot):
+            def __init__(self):
+                super().__init__(shared_pin=True)
+                self.deleted = []
+                self.cleared_markup = []
+
+            async def edit_message_reply_markup(self, **kwargs):
+                self.cleared_markup.append((kwargs.get("chat_id"), kwargs.get("message_id")))
+                return True
+
+            async def delete_message(self, **kwargs):
+                self.deleted.append((kwargs.get("chat_id"), kwargs.get("message_id")))
+                return True
+
+        ch = _bot("Antigravity", "AntigravityBot", {"Codex": "CodexBot"})
+        ch.bot = _RetiringBot()
+        ch._local_quarantine["codex"] = {"event": EVENT, "since": 1.0}
+        t0 = 10_000.0
+        run(ch._maybe_post_release_card(now=t0))
+        self.assertEqual(len(ch.bot.sent), 1)
+        first_mid = ch._quarantine_cards[EVENT]["message_id"]
+
+        # Bind Admin inbox after the first card was posted outside it.
+        ch._admin_inbox_topic = lambda: 777
+        t1 = t0 + ch.RELEASE_CODE_TTL + 10.0
+        run(ch._maybe_post_release_card(now=t1))
+        self.assertEqual(len(ch.bot.sent), 2)
+        second_mid = ch._quarantine_cards[EVENT]["message_id"]
+        self.assertIn((ch.config.identity.home_channel_id, first_mid), ch.bot.deleted)
+        req = ac.release_request(EVENT, ["codex"])
+        self.assertEqual(ch._approval_cards[req.key].message_id, second_mid)
+        self.assertEqual(ch._approval_cards[req.key].thread_id, 777)
+
+        # Failed delete/edit on retire must not block posting the next replacement.
+        ch.bot.delete_message = mock.AsyncMock(side_effect=RuntimeError("boom"))
+        ch.bot.edit_message_text = mock.AsyncMock(side_effect=RuntimeError("boom"))
+        t2 = t1 + ch.RELEASE_CODE_TTL + 10.0
+        run(ch._maybe_post_release_card(now=t2))
+        self.assertEqual(len(ch.bot.sent), 3)
+
+    def test_expired_unquarantine_refusal_points_to_live_card_without_code(self):
+        from tests.test_control_center import FakeBot
+        from tests.test_quarantine import _bot
+        ch = _bot("Antigravity", "AntigravityBot", {"Codex": "CodexBot"})
+        ch.bot = FakeBot(shared_pin=True)
+        ch._admin_inbox_topic = lambda: 777
+        ch._local_quarantine["codex"] = {"event": EVENT, "since": 1.0}
+        run(ch._maybe_post_release_card(now=time.time()))
+        live_code = ch._RELEASE_CARD.match(ch.bot.sent[-1]["text"]).group("code")
+        live_mid = ch._quarantine_cards[EVENT]["message_id"]
+
+        bad_code = "000000" if live_code != "000000" else "111111"
+        reply = run(ch.handle_event(admin(f"/unquarantine@AntigravityBot {bad_code}")))
+        self.assertIn("Admin inbox", reply)
+        self.assertIn(f"/777/{live_mid}", reply)
+        self.assertNotIn(live_code, reply)
+        self.assertNotIn(bad_code, reply)

@@ -85,7 +85,7 @@ class CardTests(unittest.TestCase):
         self.assertEqual(first.message_id, again.message_id)
         text = channel.bot.sent[0]["text"]
         self.assertIn("eeftychiou/swarmly#671", text)
-        self.assertIn("`95de3e0`", text)                    # the short head, for the record
+        self.assertIn("<code>95de3e0</code>", text)           # the short head, for the record
         self.assertNotIn(HEAD, text)                        # never the full sha to read or type
         self.assertIn("swarmly/telegram/roles/qa-tester.md", text)
         self.assertIn("asked by DeepSeek", text)
@@ -557,7 +557,7 @@ class DriftReportTests(unittest.TestCase):
             self.assertEqual(len(channel.bot.sent), 1)      # one card, however often the beat
             text = channel.bot.sent[0]["text"]
             self.assertIn("eeftychiou/swarmly#671", text)
-            self.assertIn("`95de3e0`", text)
+            self.assertIn("<code>95de3e0</code>", text)
             self.assertIn("asked by DeepSeek", text)
 
     def test_a_replayed_report_does_not_revive_a_superseded_card(self):
@@ -633,7 +633,7 @@ class ProactiveCardTests(unittest.TestCase):
             self.assertEqual(len(channel.bot.sent), 1)
             text = channel.bot.sent[0]["text"]
             self.assertIn("eeftychiou/swarmly#671", text)
-            self.assertIn("`95de3e0`", text)
+            self.assertIn("<code>95de3e0</code>", text)
             self.assertIn("docs/ROLES.md", text)
             self.assertEqual(channel.bot.sent[0]["chat_id"], GROUP)
             self.assertEqual(channel.bot.sent[0]["message_thread_id"], 307)
@@ -715,7 +715,7 @@ class ProactiveCardTests(unittest.TestCase):
             self.assertEqual(channel.drift.rows, [])
             self.assertEqual(len(channel.bot.sent), 1)
             self.assertIn("eeftychiou/swarmly#671", channel.bot.sent[0]["text"])
-            self.assertIn("`95de3e0`", channel.bot.sent[0]["text"])
+            self.assertIn("<code>95de3e0</code>", channel.bot.sent[0]["text"])
             self.assertEqual(channel.bot.sent[0]["message_thread_id"], 307)
 
     def test_a_topic_command_for_a_protected_pr_posts_its_card(self):
@@ -850,7 +850,7 @@ class ProactiveCardTests(unittest.TestCase):
             self.assertEqual(len(channel.bot.sent), 1)
             text = channel.bot.sent[0]["text"]
             self.assertIn("eeftychiou/swarmly#671", text)
-            self.assertIn("`95de3e0`", text)
+            self.assertIn("<code>95de3e0</code>", text)
             self.assertIn("agents.md", text)
             card = channel._approval_cards[request(head=HEAD, files=("agents.md",)).key]
             self.assertEqual(card.request.files, ("agents.md",))
