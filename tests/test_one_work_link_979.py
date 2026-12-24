@@ -82,6 +82,26 @@ def _seed(store, tid, title, links=()):
     return topic
 
 
+def _grant_coordinator(channel, alias):
+    projects = list(channel.router.all_projects())
+    configured = getattr(getattr(channel, "config", None), "projects", None)
+    if isinstance(configured, dict):
+        projects.extend(configured.values())
+    for project in projects:
+        if hasattr(project, "members") and isinstance(project.members, dict):
+            project.members[alias] = {"roles": ["coordinator"]}
+    effective = getattr(channel, "_effective_projects", None)
+    if isinstance(effective, dict):
+        for project in effective.values():
+            if hasattr(project, "members") and isinstance(project.members, dict):
+                project.members[alias] = {"roles": ["coordinator"]}
+
+
+def _request_payload(alias, topic, lines, at):
+    return {"id": at, "at": at, "chat": GROUP, "topic": topic, "by": alias,
+            "lines": lines, "handles": [], "refused": []}
+
+
 async def _drain(link):
     tasks = list(getattr(link, "_tasks", ()))
     if tasks:
@@ -220,6 +240,7 @@ class OneWorkLinkTests(unittest.TestCase):
             requester.is_coordinator = lambda **_kw: True
             requester.named_coordinator = lambda: "Reasonix"
             run(requester.state_link.store.start())
+            _grant_coordinator(holder, "Reasonix")
             run(holder.state_link.approve_item(REPO, 12, by="admin:1"))
             run(requester.state_link.store.refresh())
 
@@ -303,6 +324,7 @@ class OneWorkLinkTests(unittest.TestCase):
             requester.is_coordinator = lambda **_kw: True
             requester.named_coordinator = lambda: "Reasonix"
             run(requester.state_link.store.start())
+            _grant_coordinator(holder, "Reasonix")
             _seed(holder.state_link.store, 41, "Alpha", [_work()])
             _seed(holder.state_link.store, 42, "Beta")
             run(holder.state_link.store.refresh())
@@ -321,6 +343,64 @@ class OneWorkLinkTests(unittest.TestCase):
             self.assertEqual(len(cards), 1, "no move card for the refused request")
             self.assertEqual((cards[0].source_thread_id, cards[0].target_thread_id),
                              (41, 42))
+
+    def test_request_from_a_non_coordinator_is_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            group = FakeGroup(StoreClock())
+            holder = self._holder(Path(tmp) / "holder", group, alias="Claudebot")
+            (Path(tmp) / "requester").mkdir()
+            requester = _channel(Path(tmp) / "requester", "Reasonix", group,
+                                 role="developer")
+            run(requester.state_link.store.start())
+            run(holder.state_link.approve_item(REPO, 12, by="admin:1"))
+            _seed(holder.state_link.store, 42, "Beta")
+
+            payload = _request_payload(
+                "reasonix", 42,
+                [{"kind": "link", "ref": "#12", "role": "work", "title": "#12"}],
+                "2026-12-24T00:00:00Z")
+            run(requester.state_link.store.write(K.request("Reasonix", "bad1"),
+                                                 payload))
+            run(holder.state_link.beat())
+            self.assertEqual(_open_work(holder.state_link.store, "/issues/12"), [],
+                             "a non-coordinator's request changed the topic record")
+
+    def test_applied_requests_are_not_replayed_after_ack_pressure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            group = FakeGroup(StoreClock())
+            holder = self._holder(Path(tmp) / "holder", group, alias="Claudebot")
+            (Path(tmp) / "requester").mkdir()
+            requester = _channel(Path(tmp) / "requester", "Reasonix", group)
+            run(requester.state_link.store.start())
+            _grant_coordinator(holder, "Reasonix")
+            run(holder.state_link.approve_item(REPO, 12, by="admin:1"))
+            _seed(holder.state_link.store, 42, "Beta", [
+                _work("L1", "https://github.com/o/r/issues/12", title="#12"),
+            ])
+
+            async def seed_requests():
+                for i in range(501):
+                    phase = "research" if i == 0 else "review"
+                    at = f"2026-12-24T00:{i // 60:02d}:{i % 60:02d}Z"
+                    payload = _request_payload(
+                        "reasonix", 42,
+                        [{"kind": "phase", "ref": "#12", "phase": phase}], at)
+                    await requester.state_link.store.write(
+                        K.request("Reasonix", f"r{i:04d}"), payload)
+            run(seed_requests())
+            run(holder.state_link.beat())
+            data = holder.state_link.store.read(K.topic(42)) or {}
+            self.assertEqual((data.get("links") or [])[0].get("phase"), "review")
+            run(holder.handle_event(event("/phase #12 qa", author_id=ADMIN_ID,
+                                          username="admin", is_bot=False,
+                                          thread_id=42, message_id=21)))
+            self.assertEqual(
+                (holder.state_link.store.read(K.topic(42)) or {})["links"][0]["phase"],
+                "qa")
+            run(holder.state_link.beat())
+            data = holder.state_link.store.read(K.topic(42)) or {}
+            self.assertEqual((data.get("links") or [])[0].get("phase"), "qa",
+                             "an old request was re-applied after its ack was evicted")
 
     def test_duplicate_open_work_links_are_listed_and_admin_picks_the_keeper(self):
         with tempfile.TemporaryDirectory() as tmp:

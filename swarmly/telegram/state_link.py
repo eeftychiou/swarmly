@@ -1104,18 +1104,22 @@ class StateLink:
                 ref = str(row.get("ref") or "").strip()
                 role = str(row.get("role") or "work").strip().lower()
                 title = str(row.get("title") or "").strip()
-                if not ref or role not in LINK_ROLES:
+                bad_ref = not ref or any(ch.isspace() for ch in ref)
+                bad_title = "\n" in title or "\r" in title
+                if bad_ref or role not in LINK_ROLES or bad_title:
                     line = LinkLine(ref, role, title)
                     malformed.append((describe_line(line),
-                                      "malformed LINK" if not ref else
+                                      "malformed LINK" if bad_ref or bad_title else
                                       f"unknown link role {role!r}"))
                     continue
                 lines.append(LinkLine(ref, role, title))
             elif kind == "assign":
-                agent = str(row.get("agent") or "").strip()
+                agent = str(row.get("agent") or "").strip().lstrip("@")
                 ref = str(row.get("ref") or "").strip()
                 role = str(row.get("role") or "").strip().lower()
-                if not agent or not ref or not role:
+                if not re.fullmatch(r"[\w.-]+", agent) or not ref \
+                        or any(ch.isspace() for ch in ref) \
+                        or not re.fullmatch(r"[\w-]+", role):
                     malformed.append((f"ASSIGN: @{agent} {ref} as {role}",
                                       "malformed ASSIGN"))
                     continue
@@ -1123,7 +1127,8 @@ class StateLink:
             elif kind == "phase":
                 ref = str(row.get("ref") or "").strip()
                 phase = str(row.get("phase") or "").strip().lower()
-                if not ref or phase not in PHASES:
+                if not ref or any(ch.isspace() for ch in ref) \
+                        or phase not in PHASES:
                     malformed.append((f"PHASE: {ref} {phase}",
                                       f"unknown phase {phase!r}" if ref else "malformed PHASE"))
                     continue
@@ -1142,12 +1147,14 @@ class StateLink:
         alias = self.channel.config.identity.alias
         rid = secrets.token_hex(6)
         key = K.request(alias, rid)
+        actor = str(by or K.norm(alias)).strip() or K.norm(alias)
         payload = {
             "id": rid,
             "at": now_iso(self.clock),
             "chat": int(chat_id),
             "topic": int(thread_id),
-            "by": K.norm(alias),
+            "requester": K.norm(alias),
+            "by": actor,
             "lines": self._encode_request_lines(lines),
             "handles": [str(handle) for handle in handles or ()],
             "refused": [[str(line), str(reason)] for line, reason in malformed or ()],
@@ -1281,10 +1288,86 @@ class StateLink:
                                             list(handles or ()), by, malformed,
                                             wake=True))
 
+    def _topic_coordinator_aliases(self, chat_id: int, thread_id: Optional[int]) -> Set[str]:
+        """Aliases that may coordinate this chat topic, as this lease holder sees them."""
+        from types import SimpleNamespace
+        out: Set[str] = set()
+
+        def add(who: Any) -> None:
+            if who is None:
+                return
+            text = str(who).strip().lstrip("@")
+            if text:
+                out.add(K.norm(text))
+
+        channel = self.channel
+        topic_coord = getattr(channel, "_topic_coordinator", None)
+        if callable(topic_coord):
+            try:
+                add(topic_coord(SimpleNamespace(chat_id=int(chat_id),
+                                                thread_id=thread_id)))
+            except Exception:                      # noqa: BLE001 - try the next source
+                pass
+        route = getattr(channel, "routing_coordinator", None)
+        if callable(route):
+            try:
+                add(route(int(chat_id), thread_id))
+            except Exception:                      # noqa: BLE001
+                pass
+        store = self.store
+        if store is not None and thread_id is not None:
+            data = store.read(K.topic(int(thread_id))) or {}
+            for alias, binding in (data.get("agents") or {}).items():
+                if isinstance(binding, dict) \
+                        and str(binding.get("role") or "").lower() == "coordinator":
+                    add(alias)
+        router = getattr(channel, "router", None)
+        project = None
+        if router is not None and thread_id is not None:
+            try:
+                project = router.project_for(int(chat_id), int(thread_id),
+                                             include_disabled=True)
+            except Exception:                      # noqa: BLE001
+                project = None
+        if project is not None:
+            home = int(getattr(getattr(channel.config, "identity", None),
+                               "home_channel_id", 0) or 0)
+            members = None
+            try:
+                from swarmly.telegram.projects import project_members, topic_members_for
+                members = topic_members_for(project, int(chat_id), int(thread_id),
+                                            home_chat_id=home or None)
+                if members is None:
+                    members = project_members(project,
+                                              getattr(project, "members", None))
+            except Exception:                      # noqa: BLE001
+                members = None
+            canonical = getattr(channel, "_canonical_member_names", None)
+            if isinstance(members, dict) and callable(canonical):
+                try:
+                    members = canonical(members)
+                except Exception:              # noqa: BLE001
+                    pass
+            for alias, spec in (members or {}).items():
+                roles = (spec.get("roles") if isinstance(spec, dict)
+                         else getattr(spec, "roles", None)) or []
+                if "coordinator" in [str(r).strip().lower() for r in roles]:
+                    add(alias)
+        else:
+            # No project owns this topic: the swarm's named coordinator may act here.
+            named = getattr(channel, "named_coordinator", None)
+            if callable(named):
+                try:
+                    add(named())
+                except Exception:              # noqa: BLE001
+                    pass
+        return out
+
     async def _write_request_acks(self, store: Any, done: Dict[str, Any]) -> bool:
         from swarmly.state.records import now_iso
-        if len(done) > 500:
-            done = {key: done[key] for key in list(done)[-500:]}
+        # Request keys live in the store until their owner removes them, so every applied
+        # key must stay acknowledged: evicting an old ack would make its request apply
+        # again on a later beat (#985 review).
         try:
             result = await store.write(K.REQUEST_ACKS, {
                 "done": dict(done), "at": now_iso(self.clock)})
@@ -1316,20 +1399,30 @@ class StateLink:
             home = int(self.channel.config.identity.home_channel_id or 0)
             for at, key, value in rows:
                 alias, _rid = K.request_of(key) or ("", "")
-                by = K.norm(value.get("by") or alias)
                 try:
                     chat = int(value.get("chat") or 0)
                     topic = int(value.get("topic"))
                 except (TypeError, ValueError):
                     chat, topic = 0, None
-                if by != alias or chat != home or topic is None:
+                if not alias or chat != home or topic is None:
                     logger.warning("registry: ignored invalid request %s", key)
                     done[key] = at
                     await self._write_request_acks(store, done)
                     continue
+                coordinators = self._topic_coordinator_aliases(chat, topic)
+                if alias not in coordinators:
+                    logger.warning("registry: ignored request %s from non-coordinator %s",
+                                   key, alias)
+                    done[key] = at
+                    await self._write_request_acks(store, done)
+                    continue
                 lines, malformed = self._decode_request_lines(value)
+                actor = str(value.get("by") or alias).strip()
+                if not actor or len(actor) > 64 or any(ch.isspace() for ch in actor) \
+                        or (actor.lower().startswith("admin:") and lines):
+                    actor = alias
                 handles = [str(h) for h in value.get("handles") or () if str(h)]
-                ok = await self._apply_topic_lines(chat, topic, lines, handles, by,
+                ok = await self._apply_topic_lines(chat, topic, lines, handles, actor,
                                                    malformed, wake=False)
                 if not ok:
                     continue
