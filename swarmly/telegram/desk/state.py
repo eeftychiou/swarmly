@@ -12,6 +12,7 @@ so the table keys on that. Presence is advisory, as it is for every worker.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import time
@@ -165,10 +166,23 @@ class DeskState:
             pulse = Pulse.from_dict(json.loads(body)) if body else None
         except (ValueError, TypeError):
             pulse = None
+        sender_handle = self.channel._alias_for(event)
+        resolved = ""
+        agent_for = getattr(self.link, "agent_for_handle", None)
+        if sender_handle and callable(agent_for):
+            resolved = str(agent_for(sender_handle) or "").strip()
         if pulse is None:
             # Unreadable, but still a sign of life; the alias is the sender's handle.
-            self.presence.seen(self.channel._alias_for(event), now)
+            self.presence.seen(resolved or sender_handle, now)
             return True
+        if resolved:
+            auth_alias = resolved
+        elif sender_handle and pulse.alias.strip().lower() == sender_handle:
+            auth_alias = pulse.alias.strip()
+        else:
+            auth_alias = sender_handle or pulse.alias
+        if auth_alias:
+            pulse = dataclasses.replace(pulse, alias=auth_alias)
         self.presence.note(pulse, seen_at=now)
         return True
 

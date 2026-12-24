@@ -308,6 +308,24 @@ class DashboardAdminInboxTests(unittest.TestCase):
             ds_snaps = ds.snapshots(now=1000.0)
             self.assertEqual(ds_snaps[0].alias, "Codex")
 
+            # DeskState.on_pulse also forces sender alias from event (not Pulse body alias)
+            from swarmly.telegram.presence import Pulse
+            from tests.test_telegram_channel import event as tg_event
+            ds_real = DeskState(DeskConfig(
+                bot_token="123456:TEST", name="DeskBot",
+                home_channel_id=GROUP, admin_user_id=ADMIN_ID,
+                state_dir=Path(tmp),
+            ))
+            ds_real.clock = lambda: 1000.0
+            spoof_pulse = Pulse(alias="Antigravity", at=1000.0, status=spoofed)
+            ev_codex = tg_event(
+                "STATUS", author_id=777, username="CodexBot", is_bot=True)
+            ds_real.on_pulse(ev_codex, json.dumps(spoof_pulse.to_dict()))
+            real_snaps = ds_real.snapshots(now=1000.0)
+            self.assertEqual(len(real_snaps), 1)
+            self.assertEqual(real_snaps[0].alias, "codexbot")
+            self.assertEqual(len(real_snaps[0].pending_approvals), 1)
+
             # Stale snapshot -> unknown; non-stale frozen/down -> poster_status marked
             stale_snap = Snapshot(
                 alias="Codex", state="idle", at=1.0, every=60.0,

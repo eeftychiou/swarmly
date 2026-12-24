@@ -642,7 +642,8 @@ class StateLink:
                     profile = store.read(key) or {}
                     if self._bare(profile.get("handle")) == bare and profile.get("alias"):
                         return str(profile["alias"])
-        return self.channel.config.peer_alias_for(bare) if bare else None
+        fn = getattr(getattr(self.channel, "config", None), "peer_alias_for", None)
+        return fn(bare) if bare and callable(fn) else None
 
     def _handles_of(self, alias: str) -> Set[str]:
         """The names an agent goes by, for comparing: its alias and its handle."""
