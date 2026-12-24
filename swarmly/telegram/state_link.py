@@ -297,9 +297,12 @@ class StateLink:
                 self.sync_admin_inbox(self.store)
                 self.sync_projects(self.store)
             self.refresh_quarantine()
-            if not self.read_only and self.store.snapshot_message is None:
+            restore = getattr(self.store, "restore_from_cache", None)
+            if (not self.read_only
+                    and getattr(self.store, "snapshot_message", None) is None
+                    and callable(restore)):
                 try:
-                    if await self.store.restore_from_cache():
+                    if await restore():
                         logger.info("state: the newest pin was not a snapshot; published a "
                                     "fresh snapshot")
                 except Exception:                  # noqa: BLE001 - never fail the start
@@ -368,8 +371,7 @@ class StateLink:
                 data = b""
             roster = self._known_roster()
             adopted = bool(data) and store.adopt_snapshot(
-                message_id, data, author,
-                known_members=roster or None)
+                message_id, data, author, known_members=roster)
         if not adopted:
             try:
                 await store.refresh()

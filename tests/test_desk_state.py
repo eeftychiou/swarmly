@@ -159,7 +159,7 @@ class PinShadowRecoveryTests(unittest.TestCase):
         group.stores["Claudebot"] = writer
         return writer
 
-    def test_a_fresh_desk_adopts_the_live_snapshot_when_another_pin_is_newer(self):
+    def test_a_fresh_desk_without_a_roster_refuses_the_file_and_reads_the_pin(self):
         clock = Clock()
         group = FakeGroup(clock)
         writer = self.seed_writer(clock, group)
@@ -174,14 +174,9 @@ class PinShadowRecoveryTests(unittest.TestCase):
             await writer.write(K.ADMIN_INBOX, {"thread_id": 77, "bound_by": 42})
             clock.t += 120
             self.assertTrue(await writer.publish_snapshot())
-            old = writer.snapshot_message
             group.pin_dashboard()                         # hides the snapshot from getChat
-            self.assertTrue(await writer.restore_from_cache())
-            return old
+            return writer.snapshot_message
         old = asyncio.run(seed())
-        fresh = writer.snapshot_message
-        self.assertNotEqual(fresh, old)
-        group.pin_dashboard()                             # a new pin wins the race again
         with TemporaryDirectory() as tmp:
             desk = DeskState(desk_config(tmp), clock=clock, bot=DownloadBot(group),
                              store=TelegramStore("desk", FakeIO(group, "desk"), clock=clock))
@@ -189,6 +184,8 @@ class PinShadowRecoveryTests(unittest.TestCase):
             async def go():
                 await desk.start()
                 self.assertEqual(desk.snapshot()["position"], 0)   # shadowed at startup
+                self.assertTrue(await writer.restore_from_cache())
+                fresh = writer.snapshot_message
                 caption, _data = group.files[fresh]
                 ev = event(caption, author_id=PEER_ID, username="Claudebot", is_bot=True,
                            chat_id=GROUP, message_id=fresh,
@@ -201,8 +198,9 @@ class PinShadowRecoveryTests(unittest.TestCase):
                     if not waiting:
                         break
                     await asyncio.gather(*waiting)
-                return desk.snapshot(), desk.owed(), desk.admin_inbox_topic_id()
-            view, owed, inbox = asyncio.run(go())
+                return desk.snapshot(), desk.owed(), desk.admin_inbox_topic_id(), fresh
+            view, owed, inbox, fresh = asyncio.run(go())
+            self.assertNotEqual(fresh, old)
             self.assertTrue(view["ready"])
             self.assertEqual(view["position"], writer.log.last_pos)
             self.assertEqual(view["hash"], writer.state_hash())

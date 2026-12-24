@@ -353,17 +353,16 @@ class TelegramStore(StateStore):
             known_holder = K.norm(known.holder or "")
             known_term = int(known.term or 0)
             if known_holder or known_term:
-                if sender != known_holder:
-                    if not (lease.term > known_term and self._known_member(
-                            sender, known_members)):
-                        logger.warning("state: live snapshot %s refused: %s cannot take "
-                                       "over term %s from %s (known term %s)",
-                                       message_id, sender, lease.term,
-                                       known_holder or "?", known_term)
-                        return False
-            elif known_members is not None and not self._known_member(sender, known_members):
-                logger.warning("state: live snapshot %s refused: %s is not a known "
-                               "roster member", message_id, sender)
+                if sender != known_holder and not (
+                        lease.term > known_term and self._known_member(sender, known_members)):
+                    logger.warning("state: live snapshot %s refused: %s cannot take over "
+                                   "term %s from %s (known term %s)",
+                                   message_id, sender, lease.term,
+                                   known_holder or "?", known_term)
+                    return False
+            elif not self._known_member(sender, known_members):
+                logger.warning("state: live snapshot %s refused: %s is not a known roster "
+                               "member", message_id, sender)
                 return False
             if self.snapshot_message is not None and int(message_id) < int(self.snapshot_message):
                 logger.info("state: live snapshot %s is older than this bot's snapshot %s",

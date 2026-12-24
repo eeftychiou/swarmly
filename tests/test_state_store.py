@@ -858,7 +858,10 @@ class TelegramStoreTests(unittest.TestCase):
             await b.start()
             self.assertIsNone(b.read("topic/7"))
             self.assertFalse(b.adopt_snapshot(snap, data), "the sender must be verified")
-            self.assertTrue(b.adopt_snapshot(snap, data, author="Claudebot"))
+            self.assertFalse(b.adopt_snapshot(snap, data, author="Claudebot"),
+                             "an empty roster fails closed")
+            self.assertTrue(b.adopt_snapshot(snap, data, author="Claudebot",
+                                             known_members={"Claudebot"}))
             self.assertTrue(b.ready)
             self.assertEqual(b.snapshot_message, snap)
             self.assertEqual(b.read("topic/7"), {"n": 1})
