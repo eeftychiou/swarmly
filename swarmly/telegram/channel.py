@@ -16888,15 +16888,19 @@ class AgentChannel:
             if self._remember_verified(alias, record):
                 changed = True
 
-        records = webui.fold_quarantine_view(
-            shared,
-            sticky=self._sticky_quarantine,
-            local=getattr(self, "_local_quarantine", None) or {},
-            released_fn=self._quarantine_released_event,
-            host_group_fn=self.quarantine_host_group,
-            desk_alias=self._desk_alias(),
-            remember_fn=_remember,
-        )
+        try:
+            records = webui.fold_quarantine_view(
+                shared,
+                sticky=self._sticky_quarantine,
+                local=getattr(self, "_local_quarantine", None) or {},
+                released_fn=self._quarantine_released_event,
+                host_group_fn=self.quarantine_host_group,
+                desk_alias=self._desk_alias(),
+                remember_fn=_remember,
+            )
+        except Exception:                              # noqa: BLE001 - never stop routing
+            logger.warning("quarantine: the shared view could not be folded", exc_info=True)
+            records = {}
         if changed:
             self._save_quarantine()
         return records

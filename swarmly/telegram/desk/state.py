@@ -255,16 +255,27 @@ class DeskState:
             return []
 
     def quarantine_view(self) -> Dict[str, Dict[str, Any]]:
-        """Active quarantine records via the shared ``webui.fold_quarantine_view`` (#951)."""
-        from swarmly.telegram import webui
+        """Active quarantine records via ``webui.fold_quarantine_view`` with full verification (#951)."""
+        from swarmly.telegram import admin_release, webui
         shared = getattr(self.link, "quarantine", None) or {}
         releases = getattr(self.link, "quarantine_releases", None) or {}
+        public_key = str(getattr(getattr(self.channel.config, "security", None),
+                                 "admin_public_key", "") or "").strip()
+        verify_fn = getattr(self.channel, "_quarantine_verified", None)
 
-        def _released(record: Any, _alias: str) -> bool:
+        def _released(record: Any, alias: str) -> bool:
             ev = str((record or {}).get("event") or "").strip()
-            return bool(ev and ev in releases)
+            if not ev:
+                return False
+            rel = releases.get(ev)
+            return bool(isinstance(rel, dict) and admin_release.verify_release(
+                rel, ev, public_key, alias=str(alias or "").strip().lower()))
 
-        return webui.fold_quarantine_view(shared, released_fn=_released)
+        return webui.fold_quarantine_view(
+            shared,
+            released_fn=_released,
+            verify_fn=(verify_fn if callable(verify_fn) else None),
+        )
 
     def admin_inbox_topic_id(self) -> Optional[int]:
         """Bound Admin inbox topic id from the store or config (#951)."""

@@ -157,7 +157,8 @@ class DashboardAdminInboxTests(unittest.TestCase):
                 owed=lambda: [],
                 projects=lambda: [],
                 registry=lambda now, projects=None: {"ready": True, "topics": []},
-                quarantine_view=lambda: webui.fold_quarantine_view(fake_link.quarantine),
+                quarantine_view=lambda: webui.fold_quarantine_view(
+                    fake_link.quarantine, verify_fn=lambda a, r: True),
                 admin_inbox_topic_id=lambda: 50,
             )
             app.state = fake_state
@@ -206,6 +207,42 @@ class DashboardAdminInboxTests(unittest.TestCase):
             self.assertEqual(got_auth["inbox"]["cards"][0]["summary"], "secret")
         finally:
             srv_auth.stop()
+
+    def test_desk_quarantine_view_rejects_unverified_and_unsigned_and_never_raises(self):
+        from swarmly.telegram import admin_release
+        from swarmly.telegram.desk.state import DeskState
+        private, public = admin_release.generate_keypair()
+        with tempfile.TemporaryDirectory() as tmp:
+            ch = self._channel(tmp=tmp)
+            ch.config.security.admin_public_key = public
+            link = types.SimpleNamespace(
+                quarantine={"codex": {"event": "g:99", "since": 10.0, "reason": "honeytoken"}},
+                quarantine_releases={"g:99": {"event": "g:99", "aliases": ["codex"], "signature": "forged"}},
+            )
+            ds = DeskState.__new__(DeskState)
+            ds.channel = ch
+            ds.link = link
+
+            # 1. Unverified quarantine record is excluded
+            ch._quarantine_verified = lambda a, r: False
+            self.assertEqual(ds.quarantine_view(), {})
+
+            # 2. Verified quarantine record + forged/unsigned release stays quarantined
+            ch._quarantine_verified = lambda a, r: True
+            self.assertIn("codex", ds.quarantine_view())
+
+            # 3. Signed release covers codex -> released
+            signed = admin_release.sign_release("g:99", ["codex"], private, at=20.0)
+            link.quarantine_releases["g:99"] = signed
+            self.assertEqual(ds.quarantine_view(), {})
+
+            # 4. Malformed record / raising released_fn in fold_quarantine_view never raises
+            def _boom(rec, alias):
+                raise ValueError("malformed")
+
+            folded = webui.fold_quarantine_view(
+                {"bad": {"event": "x"}}, released_fn=_boom, verify_fn=lambda a, r: True)
+            self.assertEqual(folded, {})
 
     def test_web_assets_render_inbox_readonly_with_textcontent(self):
         self.assertIn('id="inbox"', webui._PAGE)

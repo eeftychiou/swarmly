@@ -1032,36 +1032,54 @@ def fold_quarantine_view(
     sticky: Optional[Mapping[str, Any]] = None,
     local: Optional[Mapping[str, Any]] = None,
     released_fn: Optional[Any] = None,
+    verify_fn: Optional[Any] = None,
     host_group_fn: Optional[Any] = None,
     desk_alias: str = "",
     remember_fn: Optional[Any] = None,
 ) -> Dict[str, Dict[str, Any]]:
-    """Pure quarantine fold shared by the transport and the desk (#951)."""
+    """Pure quarantine fold shared by the transport and the desk (#951). Never raises."""
     records: Dict[str, Dict[str, Any]] = {}
     for alias, record in (shared or {}).items():
         if not isinstance(record, Mapping):
             continue
-        if callable(released_fn) and released_fn(record, alias):
+        try:
+            if callable(released_fn) and released_fn(record, alias):
+                continue
+            if callable(remember_fn):
+                remember_fn(alias, record)
+            key = str(alias).lower()
+            if sticky is not None:
+                kept = sticky.get(key)
+                if kept is not None and not (callable(released_fn) and released_fn(kept, alias)):
+                    records[key] = dict(kept)
+            elif callable(verify_fn) and verify_fn(alias, record):
+                records[key] = dict(record)
+        except Exception:                              # noqa: BLE001 - skip malformed record
             continue
-        if callable(remember_fn):
-            remember_fn(alias, record)
-        key = str(alias).lower()
-        kept = (sticky or {}).get(key)
-        if kept is not None and not (callable(released_fn) and released_fn(kept, alias)):
-            records[key] = dict(kept)
-        elif sticky is None:
-            records[key] = dict(record)
     for alias, record in (sticky or {}).items():
-        if isinstance(record, Mapping) and not (callable(released_fn) and released_fn(record, alias)):
-            records.setdefault(str(alias).lower(), dict(record))
+        if not isinstance(record, Mapping):
+            continue
+        try:
+            if not (callable(released_fn) and released_fn(record, alias)):
+                records.setdefault(str(alias).lower(), dict(record))
+        except Exception:                              # noqa: BLE001
+            continue
     for alias, record in (local or {}).items():
-        if isinstance(record, Mapping) and not (callable(released_fn) and released_fn(record, alias)):
-            records[str(alias).lower()] = dict(record)
+        if not isinstance(record, Mapping):
+            continue
+        try:
+            if not (callable(released_fn) and released_fn(record, alias)):
+                records[str(alias).lower()] = dict(record)
+        except Exception:                              # noqa: BLE001
+            continue
     if callable(host_group_fn):
         for alias, record in list(records.items()):
-            for member in host_group_fn(alias):
-                if member and member != desk_alias:
-                    records.setdefault(member, record)
+            try:
+                for member in host_group_fn(alias):
+                    if member and member != desk_alias:
+                        records.setdefault(member, record)
+            except Exception:                          # noqa: BLE001
+                continue
     return records
 
 
