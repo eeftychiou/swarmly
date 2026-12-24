@@ -494,6 +494,50 @@ class PinShadowRecoveryTests(unittest.TestCase):
             self.assertEqual(after["position"], before["position"])
             self.assertEqual(after["values"].get("topic/7"), {"n": 1})
 
+    def test_a_peer_cannot_forge_the_holder_alias_in_its_profile(self):
+        clock = Clock()
+        group = FakeGroup(clock)
+        writer, _old = self._seed_desk_state(clock, group, {
+            "Claudebot": {"alias": "Claudebot", "handle": "Claude_obot"},
+            # Mallory's own key, but its body claims the holder's alias.
+            "Mallory": {"alias": "Claudebot", "handle": "Mallory_bot"}})
+        with TemporaryDirectory() as tmp:
+            desk = DeskState(desk_config(tmp), clock=clock, bot=DownloadBot(group),
+                             store=TelegramStore("desk", FakeIO(group, "desk"), clock=clock))
+
+            async def go():
+                await desk.start()
+                before = desk.snapshot()
+                self.assertEqual(before["lease"]["holder"], "claudebot")
+                await writer.write("topic/7", {"n": 2})
+                clock.t += 120
+                self.assertTrue(await writer.publish_snapshot())
+                fresh = writer.snapshot_message
+                caption, data = group.files[fresh]
+                forged = json.loads(data.decode("utf-8"))
+                forged["entries"]["topic/7"]["value"] = {"n": 99}
+                forged_id = next(group.ids)
+                group.files[forged_id] = (caption, json.dumps(forged).encode("utf-8"))
+                group.pin_dashboard()
+                reads = []
+                original = desk.link.store.io.pinned
+
+                async def counted():
+                    reads.append(1)
+                    return await original()
+                desk.link.store.io.pinned = counted
+                ev = self._snapshot_event(caption, clock, forged_id,
+                                          username="Mallory_bot", message_id=forged_id)
+                self.assertTrue(desk.on_message(ev))
+                await self._settle(desk)
+                return before, desk.snapshot(), len(reads)
+
+            before, after, pin_reads = asyncio.run(go())
+            self.assertEqual(after["hash"], before["hash"])
+            self.assertEqual(after["position"], before["position"])
+            self.assertEqual(after["values"].get("topic/7"), {"n": 1})
+            self.assertGreater(pin_reads, 0, "the forged snapshot must fall back to the pin")
+
     def test_an_ambiguous_handle_is_refused(self):
         clock = Clock()
         group = FakeGroup(clock)

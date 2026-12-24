@@ -441,8 +441,11 @@ class StateLink:
             if not isinstance(profile, dict):
                 continue
             alias = str(profile.get("alias") or "").strip()
-            if alias and self._bare(profile.get("handle")) == bare:
-                matches.setdefault(K.norm(alias), alias)
+            if not alias or self._bare(profile.get("handle")) != bare:
+                continue
+            if not K.valid(key) or K.owner(key) != K.norm(alias):
+                continue                  # the body cannot claim an alias its key is not owned by
+            matches.setdefault(K.norm(alias), alias)
         return matches
 
     def _known_roster(self) -> Set[str]:
