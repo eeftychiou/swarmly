@@ -201,10 +201,17 @@ class DeskState:
                 if found:
                     return str(found).strip()
             peers = getattr(cfg, "peers", None)
-            if isinstance(peers, dict) and handle:
+            if isinstance(peers, dict):
                 for alias, target in peers.items():
-                    bare = str(target or "").strip().lstrip("@").lower()
-                    if str(alias).strip().lower() == handle or (bare and bare == handle):
+                    raw = str(target or "").strip()
+                    if not raw:
+                        continue
+                    if raw.isdigit():
+                        if user_id is not None and str(user_id) == raw:
+                            return str(alias).strip()
+                        continue
+                    bare = raw.lstrip("@").lower()
+                    if handle and bare == handle:
                         return str(alias).strip()
         return ""
 

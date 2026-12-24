@@ -233,12 +233,59 @@ class DeskLedgerTests(unittest.TestCase):
                 good, bad_alias, bad_cost, bad_nan, bad_inf, bad_unknown]})
             self.assertEqual(accepted, 1)
             self.assertEqual([r.turn_id for r in desk.rows()], ["good"])
-            self.assertEqual(desk.acks(), {"DeepSeek": "good"})
+            # bad rows that still carry an id advance the ack past themselves
+            self.assertEqual(desk.acks(), {"DeepSeek": "bad-key"})
 
             too_many = us.to_spool_row(make_entry(index=1, turn_id="many"))
             got = desk.ingest("DeepSeek", {"cursor": "many", "rows": [too_many] * 11})
             self.assertEqual(got, 0)
             self.assertEqual(len(desk.rows()), 1)
+            self.assertEqual(desk.acks(), {"DeepSeek": "bad-key"})
+
+    def test_dedup_is_per_verified_sender_so_one_peer_cannot_shadow_another(self):
+        with TemporaryDirectory() as tmp:
+            desk = self.ledger(Path(tmp) / "desk-ledger.jsonl")
+            shared = us.to_spool_row(make_entry(alias="DeepSeek", turn_id="shared-id"))
+            self.assertEqual(desk.ingest("Antigravity", {"cursor": "shared-id",
+                                                         "rows": [shared]}), 1)
+            self.assertEqual(desk.ingest("DeepSeek", {"cursor": "shared-id",
+                                                      "rows": [shared]}), 1)
+            self.assertEqual(sorted((r.alias, r.turn_id) for r in desk.rows()),
+                             [("Antigravity", "shared-id"), ("DeepSeek", "shared-id")])
+            self.assertEqual(desk.acks(), {"Antigravity": "shared-id",
+                                           "DeepSeek": "shared-id"})
+            # replaying Antigravity's copy does not stall or shadow DeepSeek
+            self.assertEqual(desk.ingest("Antigravity", {"cursor": "shared-id",
+                                                         "rows": [shared]}), 0)
+            self.assertEqual(desk.acks()["DeepSeek"], "shared-id")
+
+    def test_a_rejected_identified_row_moves_the_ack_forward_and_survives_restart(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "desk-ledger.jsonl"
+            desk = self.ledger(path)
+            bad = {**us.to_spool_row(make_entry(index=0, turn_id="bad-id")),
+                   "m": "x" * 200}
+            good = us.to_spool_row(make_entry(index=1, turn_id="good-id"))
+            self.assertEqual(desk.ingest("DeepSeek", {"cursor": "good-id",
+                                                      "rows": [bad, good]}), 1)
+            self.assertEqual([r.turn_id for r in desk.rows()], ["good-id"])
+            self.assertEqual(desk.acks(), {"DeepSeek": "good-id"})
+            # replaying the old batch never moves the ack backward
+            self.assertEqual(desk.ingest("DeepSeek", {"cursor": "good-id",
+                                                      "rows": [bad, good]}), 0)
+            self.assertEqual(desk.acks(), {"DeepSeek": "good-id"})
+            # a later bad-only batch still advances past its id and persists it
+            later_bad = {**us.to_spool_row(make_entry(index=2, turn_id="bad-2")),
+                         "k": "bogus"}
+            self.assertEqual(desk.ingest("DeepSeek", {"cursor": "bad-2",
+                                                      "rows": [later_bad]}), 0)
+            self.assertEqual(desk.acks(), {"DeepSeek": "bad-2"})
+            again = self.ledger(path)
+            self.assertEqual([r.turn_id for r in again.rows()], ["good-id"])
+            self.assertEqual(again.acks(), {"DeepSeek": "bad-2"})
+            self.assertEqual(again.ingest("DeepSeek", {"cursor": "good-id",
+                                                       "rows": [good]}), 0)
+            self.assertEqual(again.acks(), {"DeepSeek": "bad-2"})
 
 
 class WorkerSpoolTests(unittest.TestCase):
@@ -371,6 +418,23 @@ class DeskStateIntegrationTests(unittest.TestCase):
             self.assertTrue(desk.on_message(ev))
             self.assertEqual([r.turn_id for r in desk.ledger.rows()], ["rid1"])
             self.assertEqual(desk.spool_acks(), {"Reasonix": "rid1"})
+
+    def test_a_configured_peer_is_not_matched_by_its_alias_name(self):
+        with TemporaryDirectory() as tmp:
+            desk = DeskState(desk_config(tmp), clock=Clock())
+            desk.channel.config.peers = {"Codex": "CodexBot"}
+            desk.link.agent_for_handle = lambda handle: None
+            rows = [us.to_spool_row(make_entry(alias="Codex", turn_id="cid1"))]
+            line = worker_line_for(alias="Codex", rows=rows)
+            impostor = event(line, author_id=555, username="codex", is_bot=True,
+                             chat_id=GROUP, message_id=305)
+            self.assertTrue(desk.on_message(impostor))
+            self.assertEqual(desk.ledger.rows(), [])
+            real = event(line, author_id=556, username="CodexBot", is_bot=True,
+                         chat_id=GROUP, message_id=306)
+            self.assertTrue(desk.on_message(real))
+            self.assertEqual([r.turn_id for r in desk.ledger.rows()], ["cid1"])
+            self.assertEqual(desk.spool_acks(), {"Codex": "cid1"})
 
     def test_the_desk_pulse_carries_an_empty_ack_map_when_its_ledger_is_empty(self):
         with TemporaryDirectory() as tmp:
