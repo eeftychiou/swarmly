@@ -155,6 +155,21 @@ class DeskState:
             return self.on_pulse(event, body)
         return False
 
+    def on_edited_message(self, event: Any) -> bool:
+        """Note liveness from an edited ``STATUS intent=PULSE`` line; ignore all else (#964)."""
+        home = self.config.home_channel_id
+        if home is not None and getattr(event, "chat_id", None) != home:
+            return False
+        if not getattr(event, "author_is_bot", False):
+            return False
+        try:
+            envelope, body = parse_message(getattr(event, "text", "") or "")
+        except Exception:                              # noqa: BLE001 - not machine traffic
+            return False
+        if envelope.type == MessageType.STATUS and str(envelope.intent or "").upper() == "PULSE":
+            return self.on_pulse(event, body)
+        return False
+
     def on_pulse(self, event: Any, body: Optional[str] = None) -> bool:
         """Record one ``STATUS intent=PULSE`` line (the body carries the sender's Pulse)."""
         if body is None:

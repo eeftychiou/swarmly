@@ -82,6 +82,7 @@ class DeskApp:
         from aiogram import Dispatcher
         dispatcher = Dispatcher()
         dispatcher.message.register(self.on_message)
+        dispatcher.edited_message.register(self.on_edited_message)
         return dispatcher
 
     # -- lifecycle ---------------------------------------------------------------------
@@ -164,32 +165,103 @@ class DeskApp:
                      ref=f"@{str(self.config.username).lstrip('@')}", rev=""),
             json.dumps(pulse.to_dict(), sort_keys=True, separators=(",", ":")))
 
+    def _pulse_message_path(self) -> Any:
+        state_dir = getattr(self.config, "state_dir", None)
+        return (state_dir / "pulse-message.json") if state_dir is not None else None
+
+    def _pulse_message(self) -> Optional[tuple[int, Optional[int], int]]:
+        """``(chat, topic, message_id)`` of the desk's pulse message, kept across restarts."""
+        if "_pulse_message_ref" not in self.__dict__:
+            ref: Optional[tuple[int, Optional[int], int]] = None
+            path = self._pulse_message_path()
+            try:
+                if path is not None and path.is_file():
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    topic = data.get("topic")
+                    ref = (int(data["chat"]), int(topic) if topic is not None else None,
+                           int(data["message"]))
+            except Exception:                          # noqa: BLE001 - post a new pulse, then
+                logger.warning("desk: unreadable %s; posting a new pulse message", path)
+            self._pulse_message_ref = ref
+        return self._pulse_message_ref
+
+    def _remember_pulse_message(self, ref: Optional[tuple[int, Optional[int], int]]) -> None:
+        self._pulse_message_ref = ref
+        path = self._pulse_message_path()
+        if path is None:
+            return
+        try:
+            if ref is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps({"chat": ref[0], "topic": ref[1], "message": ref[2]}),
+                                encoding="utf-8")
+        except Exception:                              # noqa: BLE001 - kept in memory only
+            logger.warning("desk: cannot save %s", path, exc_info=True)
+
     async def publish_pulse(self, *, now: Optional[float] = None) -> bool:
-        """Post one silent pulse in the home channel's state topic; never fatal."""
+        """Edit the desk's pulse message in place, or post a new one if none is editable."""
         if self.config.home_channel_id is None or self.bot is None:
             return False
         send = getattr(self.bot, "send_message", None)
         if send is None:
             return False
-        kwargs: Dict[str, Any] = {
-            "chat_id": int(self.config.home_channel_id),
-            "text": self.pulse_line(now=now),
-            "disable_notification": True,
-        }
-        topic = self.config.state_topic_id
-        if not topic and self.state is not None:
+        chat = int(self.config.home_channel_id)
+        raw_topic = self.config.state_topic_id
+        if not raw_topic and self.state is not None:
             # The pulse belongs in the swarm's own pulse topic when the desk has learned it;
             # the transport opens it, the desk only reads it.
             with contextlib.suppress(Exception):
-                topic = await self.state.channel._ensure_pulse_topic()
-        if topic:
-            kwargs["message_thread_id"] = int(topic)
+                raw_topic = await self.state.channel._ensure_pulse_topic()
+        topic: Optional[int] = int(raw_topic) if raw_topic else None
+        line = self.pulse_line(now=now)
+        ref = self._pulse_message()
+        stale: Optional[int] = None
+        if ref is not None and (ref[0], ref[1]) != (chat, topic):
+            stale = ref[2] if ref[0] == chat else None
+            ref = None
+        edit = getattr(self.bot, "edit_message_text", None)
+        if ref is not None and edit is not None:
+            try:
+                with self._api_kind("pulse"):
+                    await asyncio.wait_for(
+                        edit(chat_id=chat, message_id=ref[2], text=line,
+                             parse_mode=None, disable_web_page_preview=True),
+                        timeout=PULSE_TIMEOUT_SECONDS)
+                return True
+            except Exception as exc:                   # noqa: BLE001 - replaced below
+                if "not modified" in str(exc).lower():
+                    return True
+                logger.info("desk: pulse message %s cannot be edited (%s); posting anew",
+                            ref[2], exc)
+        kwargs: Dict[str, Any] = {
+            "chat_id": chat,
+            "text": line,
+            "disable_notification": True,
+        }
+        if topic is not None:
+            kwargs["message_thread_id"] = topic
         try:
             with self._api_kind("pulse"):
-                await asyncio.wait_for(send(**kwargs), timeout=PULSE_TIMEOUT_SECONDS)
+                sent = await asyncio.wait_for(send(**kwargs), timeout=PULSE_TIMEOUT_SECONDS)
         except Exception as exc:                   # noqa: BLE001 - a beat must not stop the desk
             logger.warning("desk: the pulse could not be posted: %s", exc)
             return False
+        sent_id = sent if isinstance(sent, int) and not isinstance(sent, bool) \
+            else getattr(sent, "message_id", None)
+        if isinstance(sent_id, int) and not isinstance(sent_id, bool):
+            self._remember_pulse_message((chat, topic, int(sent_id)))
+            old = ref[2] if ref is not None else stale
+            delete = getattr(self.bot, "delete_message", None)
+            if old is not None and delete is not None:
+                try:
+                    with self._api_kind("pulse"):
+                        await asyncio.wait_for(
+                            delete(chat_id=chat, message_id=old),
+                            timeout=PULSE_TIMEOUT_SECONDS)
+                except Exception:                      # noqa: BLE001 - best-effort cleanup
+                    logger.debug("desk: old pulse message %s not deleted", old, exc_info=True)
         return True
 
     async def _pulse_loop(self) -> None:
@@ -403,6 +475,19 @@ class DeskApp:
                         await self.bot.send_message(**kwargs)
                 except Exception as exc:           # noqa: BLE001 - one answer, not the poller
                     logger.warning("desk: could not answer /status: %s", exc)
+
+    async def on_edited_message(self, message: Any) -> None:
+        """Read an edited message for a worker's pulse only; never answer commands (#964)."""
+        chat_id = getattr(getattr(message, "chat", None), "id", None)
+        if self.config.home_channel_id is not None \
+                and chat_id != self.config.home_channel_id:
+            return
+        if self.state is not None:
+            try:
+                self.state.on_edited_message(_event_from(message))
+            except Exception:                      # noqa: BLE001 - one edit, not the desk
+                logger.warning("desk: could not read edited update %s",
+                               getattr(message, "message_id", None), exc_info=True)
 
 
 async def check_telegram(config: DeskConfig, problems: List[str], notes: List[str]) -> str:

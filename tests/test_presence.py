@@ -491,6 +491,30 @@ class TestThePulseOnTelegram(unittest.TestCase):
         self.assertNotIn("Codex", channel.presence().peers)
         self.assertEqual(channel._test_sender.sent, [])
 
+    def test_workers_see_the_desk_alive_from_edits_and_fall_back_after_three_missed_beats(self):
+        from types import SimpleNamespace
+        from swarmly.telegram.desk.app import DeskApp
+        from swarmly.telegram.desk.config import DeskConfig
+        with TemporaryDirectory() as tmp:
+            desk_app = DeskApp(DeskConfig.from_dict({"desk": {
+                "name": "SwarmDeskBot", "bot_token": "1:x",
+                "home_channel_id": -1001234567890, "admin_user_id": 42,
+                "state_dir": tmp}}), serve_page=False)
+            channel = live_channel()
+            channel.config.desk = SimpleNamespace(username="SwarmDeskBot", user_id=999)
+            channel._test_presence_clock["t"] = NOW
+            message = SimpleNamespace(
+                text=desk_app.pulse_line(now=NOW), caption=None, message_id=41,
+                reply_to_message=None,
+                chat=SimpleNamespace(id=channel.config.identity.home_channel_id),
+                from_user=SimpleNamespace(id=999, username="SwarmDeskBot", is_bot=True),
+                is_topic_message=False, message_thread_id=None)
+            run(channel._on_aiogram_edited(message))
+            self.assertTrue(channel.desk_health(now=NOW + 60.0)["up"])
+            self.assertTrue(channel.desk_health(now=NOW + 179.0)["up"])
+            # Three missed 60s beats (>= DESK_SILENT_SECONDS = 180s) trips the fallback.
+            self.assertFalse(channel.desk_health(now=NOW + 180.0)["up"])
+
 
 class TestThePulseCarriesUsage(unittest.TestCase):
     """The pulse says what the bot spent, read from its ledger: the heartbeat costs no tokens."""
