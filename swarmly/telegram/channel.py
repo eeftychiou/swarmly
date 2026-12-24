@@ -15270,6 +15270,19 @@ class AgentChannel:
             self.topics.touch(event.chat_id, event.thread_id)
             if in_home_channel:
                 self.state_link.topic_seen(event.thread_id)  # open again, if it was closed
+        # #967: an admin Telegram message naming a GitHub item approves it for LINK/ASSIGN/
+        # PHASE; a peer bot, own brief, transport wake or GitHub text never does.
+        if (event.text and not event.author_is_bot and not event.self_task
+                and not getattr(event, "from_model", False)
+                and self._is_admin_event(event)):
+            hook = getattr(self.state_link, "note_admin_approvals", None)
+            if callable(hook):
+                try:
+                    await hook(event.text, event.chat_id, event.thread_id,
+                               event.author_id)
+                except Exception:                      # noqa: BLE001 - never fail routing
+                    logger.warning("approvals: could not record an admin approval",
+                                   exc_info=True)
         # Nothing to answer: no text and nothing attached is a service message (a topic opened
         # or renamed, a pin). It has taught the name above and is never a turn. Live, 25 Oct:
         # with registry routing the coordinator takes every person's message in a work topic,

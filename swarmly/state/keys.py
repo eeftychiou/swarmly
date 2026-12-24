@@ -20,6 +20,7 @@ key                        only writer
 ``agent/<a>/<anything>``   agent ``<a>``'s own transport
 ``probe/<a>/<anything>``   agent ``<a>`` (shadow-mode heartbeats, store tests)
 ``release/<event>``        any bot recording the admin's signed quarantine release (#676)
+``approval/<repo>#<n>``     any bot recording the admin's approval of a GitHub item (#967)
 =========================  =====================================================
 """
 
@@ -31,6 +32,7 @@ from typing import Optional, Tuple
 LEASE = "lease"
 OWED = "owed"
 GOVERNANCE_APPROVALS = "governance/approvals"
+APPROVAL_PREFIX = "approval/"
 ADMIN_INBOX = "admin_inbox"
 
 _TOPIC = re.compile(r"^topic/(-?\d+)$")
@@ -43,6 +45,7 @@ _PRICE = re.compile(r"^prices/([A-Za-z0-9_./-]+)@(\d{4}-\d{2}-\d{2})$")
 _LEASE_KEY = re.compile(r"^lease/([A-Za-z0-9_.-]+)$")
 _QUARANTINE = re.compile(r"^quarantine/([A-Za-z0-9_.-]+)$")
 _QUARANTINE_RELEASE = re.compile(r"^release/([A-Za-z0-9_.:-]+)$")
+_APPROVAL = re.compile(r"^approval/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)$")
 
 #: What ``owner`` returns for a key the lease holder writes.
 HOLDER = "@lease-holder"
@@ -72,6 +75,17 @@ def agent(alias: str, part: str) -> str:
 
 def probe(alias: str, part: str) -> str:
     return f"probe/{norm(alias)}/{part}"
+
+
+def approval(repo: str, number: int) -> str:
+    """One GitHub item's admin approval record (#967): ``approval/owner/repo#N``."""
+    return f"{APPROVAL_PREFIX}{str(repo or '').strip().lower()}#{int(number)}"
+
+
+def approval_of(key: str) -> Optional[Tuple[str, int]]:
+    """``(repo, number)`` for an ``approval/<owner>/<repo>#<n>`` key, else None."""
+    found = _APPROVAL.match(str(key or ""))
+    return (found.group(1).lower(), int(found.group(2))) if found else None
 
 
 def project(key: str) -> str:
@@ -144,7 +158,7 @@ def owner(key: str) -> str:
     if key in (LEASE, GOVERNANCE_APPROVALS) or _PROJECT.match(key) \
             or _ACCOUNT.match(key) or _PRICE.match(key) \
             or _LEASE_KEY.match(key) or _QUARANTINE.match(key) \
-            or _QUARANTINE_RELEASE.match(key):
+            or _QUARANTINE_RELEASE.match(key) or _APPROVAL.match(key):
         return ANYONE
     if key in (OWED, ADMIN_INBOX) or _TOPIC.match(key):
         return HOLDER

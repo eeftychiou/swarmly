@@ -13,6 +13,7 @@ import re
 from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
 from swarmly.state import keys as K
+from swarmly.state.approvals import is_approved, parse_github_item
 from swarmly.state.links import AssignLine, LinkLine, PhaseLine, parse_ref
 from swarmly.state.records import (PHASES, Assignment, Binding, Change, Link, RecordError,
                                    Topic, now_iso)
@@ -98,6 +99,33 @@ class RegistryOps:
     def _stamp(self) -> str:
         return now_iso(self.clock)
 
+    def _require_approval(self, repo: str, number: int, *, label: str = "") -> None:
+        """Refuse an unapproved GitHub item (#967): LINK work/tracking, ASSIGN, PHASE."""
+        if is_approved(self.store, repo, number):
+            return
+        name = f"{str(repo).strip().lower()}#{int(number)}"
+        if label and label not in (name, f"#{int(number)}", f"{repo}#{int(number)}"):
+            name += f" ({label})"
+        raise ValueError(
+            f"{name} is not approved by the admin; only the admin's approval card or a "
+            f"Telegram message naming it approves an item")
+
+    def _require_parsed_approval(self, parsed: Any) -> None:
+        if parsed.provider != "github":
+            return
+        item = parse_github_item(parsed.ref)
+        if item is None:
+            return
+        self._require_approval(item[0], item[1], label=parsed.title or "")
+
+    def _require_link_approval(self, link: Link) -> None:
+        if link.provider != "github":
+            return
+        item = parse_github_item(link.ref)
+        if item is None:
+            return
+        self._require_approval(item[0], item[1], label=link.title or "")
+
     def _link(self, topic: Topic, line: LinkLine, by: str) -> str:
         parsed = parse_ref(line.ref, repo=self.repo_for(topic))
         if parsed is None:
@@ -105,6 +133,8 @@ class RegistryOps:
                 raise ValueError(f"{line.ref} names no repository here: write "
                                  f"owner/name{line.ref.strip()} or the full URL")
             raise ValueError(f"{line.ref} is not a reference this swarm knows")
+        if line.role in ("work", "tracking"):
+            self._require_parsed_approval(parsed)
         existing = self.find(topic, line.ref)
         if (existing is None or existing.role != "work") and line.role == "work" \
                 and self.duplicate_owner is not None:
@@ -151,6 +181,7 @@ class RegistryOps:
         if line.role == "coordinator":
             raise ValueError("the coordinator role follows the lease; it is not assigned")
         link = self._work(topic, line.ref)
+        self._require_link_approval(link)
         agent = line.agent.lstrip("@")
         stamp = self._stamp()
         before = [a.agent for a in link.assignees]
@@ -170,6 +201,7 @@ class RegistryOps:
             raise ValueError(f"unknown phase {phase!r}; expected one of: "
                              f"{', '.join(PHASES)}")
         link = self._work(topic, ref)
+        self._require_link_approval(link)
         if link.phase == phase:
             return f"{link.id} already {phase}"
         stamp = self._stamp()
