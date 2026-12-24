@@ -6457,7 +6457,54 @@ class AgentChannel:
             drift_score=drift_score, drift_hard=drift_hard,
             drift_resets_today=drift_resets_today, drift_standing=drift_standing,
             drift_kind=drift_kind, drift_age=drift_age,
-            can_sign_release=self._can_publish_signed_release())
+            can_sign_release=self._can_publish_signed_release(),
+            pending_approvals=self.pending_approvals_summary())
+
+    def pending_approvals_summary(self) -> List[Dict[str, Any]]:
+        """Whitelisted summary of live Admin inbox / approval cards for this bot (#951)."""
+        import hashlib
+        from swarmly.github.monitor_text import safe_title
+        alias = str(getattr(self.config.identity, "alias", "") or "").strip()
+        out: List[Dict[str, Any]] = []
+        for key, card in (getattr(self, "_approval_cards", None) or {}).items():
+            if getattr(card, "stale", False):
+                continue
+            req = getattr(card, "request", None)
+            if req is None:
+                continue
+            mid = getattr(card, "message_id", None)
+            token = hashlib.sha256(f"{alias}:{key}:{mid}".encode("utf-8")).hexdigest()[:12]
+            num = getattr(req, "number", 0)
+            repo = str(getattr(req, "repo", "") or "")
+            binding = f"{repo}#{num}" if repo and num else (repo or str(getattr(req, "branch", "") or ""))
+            out.append({
+                "card_token": token,
+                "kind": str(getattr(req, "kind", "approval") or "approval"),
+                "binding": safe_title(binding),
+                "short_head": str(getattr(req, "head", "") or "")[:7],
+                "status": "confirming" if (getattr(card, "extra", None) or {}).get("confirm_armed") else "open",
+                "posted_at": float(getattr(card, "posted_at", 0.0) or 0.0),
+                "message_id": int(mid) if isinstance(mid, int) and not isinstance(mid, bool) else None,
+                "summary": safe_title(str(getattr(req, "subject", "") or getattr(req, "title", "") or getattr(req, "kind", ""))),
+            })
+        for cid, tcard in (getattr(self, "_topic_cards", None) or {}).items():
+            if not getattr(tcard, "is_open", False):
+                continue
+            if getattr(tcard, "kind", "") == cards_mod.OWED:
+                continue
+            mid = getattr(tcard, "message_id", None)
+            token = hashlib.sha256(f"{alias}:tc:{cid}:{mid}".encode("utf-8")).hexdigest()[:12]
+            out.append({
+                "card_token": token,
+                "kind": str(getattr(tcard, "kind", "") or "topic"),
+                "binding": safe_title(str(getattr(tcard, "project", "") or getattr(tcard, "repo", "") or "")),
+                "short_head": "",
+                "status": str(getattr(tcard, "move_stage", "") or "open"),
+                "posted_at": float(getattr(tcard, "created_at", 0.0) or 0.0),
+                "message_id": int(mid) if isinstance(mid, int) and not isinstance(mid, bool) else None,
+                "summary": safe_title(str(getattr(tcard, "title", "") or getattr(tcard, "text", "") or getattr(tcard, "kind", ""))),
+            })
+        return out
 
     def _silent_seconds(self, key: Any, elapsed: float) -> float:
         """How long the CLI behind a running turn has been silent (#161).
@@ -6983,7 +7030,30 @@ class AgentChannel:
         note = self.project_coverage_note(now=moment)
         if note:
             text += f"\n{note}"
+        pulse_inbox = self._pulse_inbox_line(now=moment)
+        if pulse_inbox:
+            text += f"\n{pulse_inbox}"
         return text
+
+    def _pulse_inbox_line(self, *, now: Optional[float] = None) -> str:
+        """Counts-only pulse line (#951): no titles, subjects, chat ids, or event ids."""
+        try:
+            snaps = self.control_snapshots(now)
+            n_cards = sum(len(getattr(s, "pending_approvals", None) or ()) for s in snaps)
+        except Exception:                          # noqa: BLE001
+            n_cards = 0
+        try:
+            n_quar = len(self._quarantine_view())
+        except Exception:                          # noqa: BLE001
+            n_quar = 0
+        try:
+            owed = list(self.owed_store().open_rows(now=now))
+            n_admin = sum(1 for r in owed if str(getattr(r, "debtor", "") or "").lower() == "admin")
+        except Exception:                          # noqa: BLE001
+            n_admin = 0
+        if not (n_cards or n_quar or n_admin):
+            return ""
+        return f"Inbox: {n_cards} pending, {n_quar} quarantined, {n_admin} admin owed"
 
     def project_coverage_note(self, *, now: Optional[float] = None) -> str:
         """The pulse's §6.2 lines: auto-paused projects, and the roles this bot acts in.
@@ -7146,8 +7216,15 @@ class AgentChannel:
         except Exception:                          # noqa: BLE001 - a page without topics
             logger.warning("web dashboard: the registry is not readable", exc_info=True)
             registry = {"ready": False, "topics": []}
+        snaps = self.control_snapshots(moment)
+        q_view = self._quarantine_view()
+        inbox = webui.inbox_view(
+            now=moment, snapshots=snaps, quarantine=q_view, owed=owed,
+            home_chat_id=self.config.identity.home_channel_id,
+            inbox_topic_id=self._admin_inbox_topic(),
+        )
         return webui.watch_state(
-            now=moment, snapshots=self.control_snapshots(moment),
+            now=moment, snapshots=snaps,
             usage=self.control_usage(), roles=self.control_roles(),
             coordinator=str(self.current_coordinator(now=moment) or ""), lease=lease,
             round_state=self.control_round(), owed=owed, registry=registry,
@@ -7157,7 +7234,8 @@ class AgentChannel:
             # surface -- so a worker never advertises controls, fallback or lease holder.
             controls=None,
             desk=self.desk_view(now=moment),
-            projects=projects)
+            projects=projects,
+            inbox=inbox)
 
     # -- the page's controls (control centre 4/4, #345) --------------------------------
     def web_controls(self) -> Dict[str, Any]:
@@ -16796,35 +16874,29 @@ class AgentChannel:
         """The active quarantine records: verified shared ones, the sticky ones (#570), and
         this bot's DM-local ones. A malformed record is ignored, never raised: any bot may
         write a ``quarantine/*`` value (#570 blocker)."""
-        records: Dict[str, Dict[str, Any]] = {}
+        from swarmly.telegram import webui
         changed = False
         try:
             link = getattr(self, "state_link", None)
             shared = getattr(link, "quarantine", None) or {}
-            for alias, record in shared.items():
-                if self._quarantine_released_event(record, alias):
-                    continue
-                changed = self._remember_verified(alias, record) or changed
-                kept = self._sticky_quarantine.get(str(alias).lower())
-                if kept is not None and not self._quarantine_released_event(kept, alias):
-                    records[str(alias).lower()] = kept
         except Exception:                              # noqa: BLE001 - never stop routing
             logger.warning("quarantine: the shared view could not be read", exc_info=True)
-        # A verified record stays until 1.4's release path, even if the store's copy is gone
-        # (a delete) or was replaced by someone else's write (#570 review, item 2).
-        for alias, record in self._sticky_quarantine.items():
-            if not self._quarantine_released_event(record, alias):
-                records.setdefault(alias, record)
-        records.update({alias: record for alias, record
-                        in (getattr(self, "_local_quarantine", None) or {}).items()
-                        if not self._quarantine_released_event(record, alias)})
-        # 1.5: one evidence-bearing record covers every alias on that host, derived here
-        # rather than written again. The desk is never quarantined by a record.
-        desk_alias = self._desk_alias()
-        for alias, record in list(records.items()):
-            for member in self.quarantine_host_group(alias):
-                if member and member != desk_alias:
-                    records.setdefault(member, record)
+            shared = {}
+
+        def _remember(alias: str, record: Dict[str, Any]) -> None:
+            nonlocal changed
+            if self._remember_verified(alias, record):
+                changed = True
+
+        records = webui.fold_quarantine_view(
+            shared,
+            sticky=self._sticky_quarantine,
+            local=getattr(self, "_local_quarantine", None) or {},
+            released_fn=self._quarantine_released_event,
+            host_group_fn=self.quarantine_host_group,
+            desk_alias=self._desk_alias(),
+            remember_fn=_remember,
+        )
         if changed:
             self._save_quarantine()
         return records

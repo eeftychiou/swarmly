@@ -254,6 +254,35 @@ class DeskState:
             logger.warning("desk: the owed table is not readable", exc_info=True)
             return []
 
+    def quarantine_view(self) -> Dict[str, Dict[str, Any]]:
+        """Active quarantine records via the shared ``webui.fold_quarantine_view`` (#951)."""
+        from swarmly.telegram import webui
+        shared = getattr(self.link, "quarantine", None) or {}
+        releases = getattr(self.link, "quarantine_releases", None) or {}
+
+        def _released(record: Any, _alias: str) -> bool:
+            ev = str((record or {}).get("event") or "").strip()
+            return bool(ev and ev in releases)
+
+        return webui.fold_quarantine_view(shared, released_fn=_released)
+
+    def admin_inbox_topic_id(self) -> Optional[int]:
+        """Bound Admin inbox topic id from the store or config (#951)."""
+        from swarmly.state import keys as K
+        store = getattr(self.link, "store", None)
+        if store is not None and getattr(store, "ready", False):
+            raw = store.read(K.ADMIN_INBOX)
+            if isinstance(raw, dict):
+                try:
+                    tid = int(raw.get("thread_id") or 0)
+                    if tid > 0:
+                        return tid
+                except (TypeError, ValueError):
+                    pass
+        cfg_tid = int(getattr(getattr(self.channel.config, "limits", None),
+                              "admin_inbox_topic_id", 0) or 0)
+        return cfg_tid if cfg_tid > 0 else None
+
     def projects(self) -> List[Dict[str, Any]]:
         """The effective projects from the desk's read-only store (#596).
 

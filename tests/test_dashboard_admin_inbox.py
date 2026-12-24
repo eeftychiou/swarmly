@@ -1,0 +1,218 @@
+"""Tests for #951: Dashboard v2 Admin inbox panel + counts-only pulse line."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import time
+import types
+import unittest
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+from swarmly.telegram import approval_card as ac
+from swarmly.telegram import topic_cards as tc
+from swarmly.telegram import webui
+from swarmly.telegram.desk.app import DeskApp
+from swarmly.telegram.desk.config import DeskConfig
+from swarmly.telegram.owed import Row
+from swarmly.telegram.snapshot import Snapshot
+from tests.test_control_center import FakeBot
+from tests.test_telegram_channel import ADMIN_ID, GROUP, make_channel, make_config
+
+
+class DashboardAdminInboxTests(unittest.TestCase):
+    def _channel(self, *, tmp: str = "", limits: dict | None = None):
+        extra = {"state": {"dir": tmp}} if tmp else {}
+        cfg = make_config(limits=limits or {}, **extra)
+        if tmp:
+            cfg.source_path = Path(tmp) / "config.yaml"
+        ch = make_channel(cfg)
+        ch.bot = FakeBot(shared_pin=True)
+        return ch
+
+    def test_snapshot_whitelists_pending_approvals_and_missing_reads_unknown(self):
+        snap_old = Snapshot.from_dict({"alias": "Codex", "state": "idle"})
+        self.assertIsNone(snap_old.pending_approvals)
+
+        snap_dirty = Snapshot.from_dict({
+            "alias": "Antigravity",
+            "state": "idle",
+            "pending_approvals": [{
+                "card_token": "tok123",
+                "kind": "approval",
+                "binding": "o/r#1",
+                "short_head": "abcdef1",
+                "status": "open",
+                "posted_at": 1000.0,
+                "message_id": 77,
+                "summary": "QA: fix",
+                "card_url": "https://evil.example/phish",
+                "chat_id": -100999,
+                "event": "-100999:55",
+                "poster_alias": "SpoofedBot",
+            }],
+        })
+        d = snap_dirty.to_dict()
+        row = d["pending_approvals"][0]
+        self.assertNotIn("card_url", row)
+        self.assertNotIn("chat_id", row)
+        self.assertNotIn("event", row)
+        self.assertNotIn("poster_alias", row)
+        self.assertIn("Q\u200bA", row["summary"])
+
+        view = webui.inbox_view(
+            now=1000.0,
+            snapshots=[snap_old, snap_dirty],
+            home_chat_id=GROUP,
+            inbox_topic_id=50,
+        )
+        self.assertEqual(view["bot_statuses"]["Codex"], "unknown")
+        self.assertEqual(view["bot_statuses"]["Antigravity"], 1)
+        self.assertEqual(view["cards"][0]["bot"], "Antigravity")
+        self.assertEqual(
+            view["cards"][0]["link"],
+            f"https://t.me/c/{str(GROUP)[4:]}/50/77",
+        )
+
+    def test_channel_pending_summary_quarantine_fold_web_state_and_pulse_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ch = self._channel(tmp=tmp, limits={"admin_inbox_topic_id": 50})
+            req = ac.Request(
+                repo="eeftychiou/swarmly", head="a" * 40, branch="b",
+                subject="Secret Subject", number=951, title="Secret Title",
+                files=("swarmly/telegram/channel.py",), asked_by="Antigravity",
+            )
+            ch._approval_cards[req.key] = ac.Card(
+                request=req, chat_id=GROUP, thread_id=50, message_id=88, posted_at=100.0)
+            ch._topic_cards["c1"] = tc.Card(
+                id="c1", kind=tc.CHOICE, chat_id=GROUP, thread_id=50, message_id=89,
+                title="Choice Secret Title", project="swarmly", created_at=101.0)
+            ch._local_quarantine["codex"] = {
+                "event": "-1001234567890:42", "since": 90.0, "reason": "honeytoken"}
+            ch.owed_store().save_all([
+                Row(kind="admin", item="#946", debtor="admin",
+                    owes="sign-off", topic="tg-307"),
+            ])
+
+            summary = ch.pending_approvals_summary()
+            self.assertEqual(len(summary), 2)
+            for item in summary:
+                self.assertNotIn("card_url", item)
+                self.assertNotIn("chat_id", item)
+                self.assertNotIn("event", item)
+
+            ws = ch.web_state(now=200.0)
+            inbox = ws["inbox"]
+            self.assertIsNotNone(inbox)
+            self.assertEqual(len(inbox["cards"]), 2)
+            self.assertEqual(len(inbox["quarantined"]), 1)
+            q_row = inbox["quarantined"][0]
+            self.assertEqual(set(q_row.keys()), {"aliases", "since", "event_token", "reason"})
+            self.assertNotIn("-1001234567890:42", json.dumps(q_row))
+            self.assertEqual(len(inbox["admin_owed"]), 1)
+
+            pulse = ch.control_text(now=200.0)
+            self.assertIn("Inbox: 2 pending, 1 quarantined, 1 admin owed", pulse)
+            self.assertNotIn("Secret Subject", pulse)
+            self.assertNotIn("Choice Secret Title", pulse)
+            self.assertNotIn("-1001234567890:42", pulse)
+
+    def test_desk_state_and_desk_app_produce_inbox(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = DeskConfig(
+                bot_token="123456:TEST",
+                name="DeskBot",
+                home_channel_id=GROUP,
+                admin_user_id=ADMIN_ID,
+                state_dir=Path(tmp),
+            )
+            app = DeskApp(cfg)
+            snap = Snapshot(
+                alias="Hermes", state="idle", at=time.time(),
+                pending_approvals=[{
+                    "card_token": "abc", "kind": "move", "binding": "swarmly",
+                    "short_head": "", "status": "confirm", "posted_at": 50.0,
+                    "message_id": 123, "summary": "Move #946",
+                }],
+            )
+            fake_store = types.SimpleNamespace(
+                ready=True,
+                read=lambda k: {"thread_id": 50} if k == "admin_inbox" else None,
+            )
+            fake_link = types.SimpleNamespace(
+                backend="telegram", mode="store", store=fake_store,
+                quarantine={"codex": {"event": "g:99", "since": 10.0, "reason": "honeytoken"}},
+                quarantine_releases={},
+                owed_from_store=lambda: [],
+            )
+            fake_state = types.SimpleNamespace(
+                link=fake_link,
+                channel=types.SimpleNamespace(config=types.SimpleNamespace(limits=None)),
+                store_ready=lambda: True,
+                snapshots=lambda now: [snap],
+                usage=lambda: {},
+                roles=lambda: {"Hermes": "coordinator"},
+                lease=lambda: None,
+                owed=lambda: [],
+                projects=lambda: [],
+                registry=lambda now, projects=None: {"ready": True, "topics": []},
+                quarantine_view=lambda: webui.fold_quarantine_view(fake_link.quarantine),
+                admin_inbox_topic_id=lambda: 50,
+            )
+            app.state = fake_state
+            ws = app.web_state()
+            self.assertIn("inbox", ws)
+            self.assertEqual(len(ws["inbox"]["cards"]), 1)
+            self.assertEqual(
+                ws["inbox"]["cards"][0]["link"],
+                f"https://t.me/c/{str(GROUP)[4:]}/50/123",
+            )
+            self.assertEqual(len(ws["inbox"]["quarantined"]), 1)
+
+    def test_loopback_without_authorize_omits_inbox_while_admin_read_keeps_it(self):
+        state_payload = webui.watch_state(
+            now=100.0,
+            inbox={"cards": [{"summary": "secret"}], "bot_statuses": {},
+                   "quarantined": [], "admin_owed": []},
+        )
+        # 1. Plain loopback (authorize=None) omits inbox
+        srv_plain = webui.DashboardServer(
+            lambda filters=None: state_payload,
+            host="127.0.0.1", port=0, authorize=None,
+        )
+        srv_plain.start()
+        try:
+            with urlopen(f"http://127.0.0.1:{srv_plain.port}/state.json") as resp:
+                got = json.loads(resp.read().decode("utf-8"))
+            self.assertFalse(got["admin"])
+            self.assertNotIn("inbox", got)
+        finally:
+            srv_plain.stop()
+
+        # 2. Admin-authorized loopback (authorize returns Principal) keeps inbox
+        srv_auth = webui.DashboardServer(
+            lambda filters=None: state_payload,
+            host="127.0.0.1", port=0,
+            authorize=lambda **kw: (types.SimpleNamespace(kind="admin"), "ok"),
+        )
+        srv_auth.start()
+        try:
+            req = Request(f"http://127.0.0.1:{srv_auth.port}/state.json")
+            with urlopen(req) as resp:
+                got_auth = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(got_auth["admin"])
+            self.assertIn("inbox", got_auth)
+            self.assertEqual(got_auth["inbox"]["cards"][0]["summary"], "secret")
+        finally:
+            srv_auth.stop()
+
+    def test_web_assets_render_inbox_readonly_with_textcontent(self):
+        self.assertIn('id="inbox"', webui._PAGE)
+        self.assertIn('id="inbox-rows"', webui._PAGE)
+        self.assertIn("function inboxBoard(inbox)", webui.APP_JS)
+        self.assertNotIn("innerHTML", webui.APP_JS)
+
+
+if __name__ == "__main__":
+    unittest.main()

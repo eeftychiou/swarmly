@@ -1027,6 +1027,139 @@ def _enrich_drift(drift: Dict[str, Any], *, snapshots: Sequence[Snapshot] = (),
     return drift
 
 
+def fold_quarantine_view(
+    shared: Optional[Mapping[str, Any]], *,
+    sticky: Optional[Mapping[str, Any]] = None,
+    local: Optional[Mapping[str, Any]] = None,
+    released_fn: Optional[Any] = None,
+    host_group_fn: Optional[Any] = None,
+    desk_alias: str = "",
+    remember_fn: Optional[Any] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Pure quarantine fold shared by the transport and the desk (#951)."""
+    records: Dict[str, Dict[str, Any]] = {}
+    for alias, record in (shared or {}).items():
+        if not isinstance(record, Mapping):
+            continue
+        if callable(released_fn) and released_fn(record, alias):
+            continue
+        if callable(remember_fn):
+            remember_fn(alias, record)
+        key = str(alias).lower()
+        kept = (sticky or {}).get(key)
+        if kept is not None and not (callable(released_fn) and released_fn(kept, alias)):
+            records[key] = dict(kept)
+        elif sticky is None:
+            records[key] = dict(record)
+    for alias, record in (sticky or {}).items():
+        if isinstance(record, Mapping) and not (callable(released_fn) and released_fn(record, alias)):
+            records.setdefault(str(alias).lower(), dict(record))
+    for alias, record in (local or {}).items():
+        if isinstance(record, Mapping) and not (callable(released_fn) and released_fn(record, alias)):
+            records[str(alias).lower()] = dict(record)
+    if callable(host_group_fn):
+        for alias, record in list(records.items()):
+            for member in host_group_fn(alias):
+                if member and member != desk_alias:
+                    records.setdefault(member, record)
+    return records
+
+
+def _telegram_message_link(home_chat_id: Any, inbox_topic_id: Any, message_id: Any) -> str:
+    """Build ``https://t.me/c/<group>/<inbox>/<message_id>`` from trusted ids only (I4)."""
+    try:
+        cid = int(home_chat_id or 0)
+        tid = int(inbox_topic_id or 0)
+        mid = int(message_id or 0)
+    except (TypeError, ValueError):
+        return ""
+    if not cid or tid <= 0 or mid <= 0:
+        return ""
+    raw = str(cid)
+    slug = raw[4:] if raw.startswith("-100") else str(abs(cid))
+    if not slug.isdigit():
+        return ""
+    return f"https://t.me/c/{slug}/{tid}/{mid}"
+
+
+def inbox_view(
+    *, now: float,
+    snapshots: Sequence[Snapshot] = (),
+    quarantine: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    owed: Sequence[Any] = (),
+    home_chat_id: Any = None,
+    inbox_topic_id: Any = None,
+) -> Dict[str, Any]:
+    """Read-only Admin inbox view for ``/state.json`` (#951, §2, I4/I5/T5-T7)."""
+    import hashlib
+    from swarmly.github.monitor_text import safe_title
+    cards: List[Dict[str, Any]] = []
+    bot_statuses: Dict[str, Any] = {}
+    for snap in snapshots:
+        alias = str(getattr(snap, "alias", "") or "").strip()
+        if not alias:
+            continue
+        pending = getattr(snap, "pending_approvals", None)
+        if pending is None:
+            bot_statuses[alias] = "unknown"
+            continue
+        bot_statuses[alias] = len(pending)
+        for row in pending:
+            if not isinstance(row, Mapping):
+                continue
+            mid = row.get("message_id")
+            link = _telegram_message_link(home_chat_id, inbox_topic_id, mid)
+            cards.append({
+                "bot": alias,  # I5: attributed to snapshot's own alias, never self-declared
+                "card_token": str(row.get("card_token") or ""),
+                "kind": str(row.get("kind") or ""),
+                "binding": safe_title(str(row.get("binding") or "")),
+                "short_head": str(row.get("short_head") or ""),
+                "status": str(row.get("status") or "open"),
+                "posted_at": _num(row.get("posted_at")),
+                "message_id": (int(mid) if isinstance(mid, int) and not isinstance(mid, bool)
+                               else None),
+                "summary": safe_title(str(row.get("summary") or "")),
+                "link": link,
+            })
+    cards.sort(key=lambda c: (-float(c.get("posted_at") or 0.0), c["bot"], c["card_token"]))
+
+    by_event: Dict[str, Dict[str, Any]] = {}
+    for alias, rec in (quarantine or {}).items():
+        if not isinstance(rec, Mapping):
+            continue
+        ev = str(rec.get("event") or alias).strip()
+        bucket = by_event.setdefault(ev, {
+            "aliases": set(),
+            "since": _num(rec.get("since")),
+            "event_token": hashlib.sha256(ev.encode("utf-8")).hexdigest()[:12],
+            "reason": safe_title(str(rec.get("reason") or "honeytoken")),
+        })
+        bucket["aliases"].add(str(alias).strip().lower())
+        if _num(rec.get("since")) and (not bucket["since"] or _num(rec.get("since")) < bucket["since"]):
+            bucket["since"] = _num(rec.get("since"))
+    quarantined = [
+        {
+            "aliases": sorted(v["aliases"]),
+            "since": v["since"],
+            "event_token": v["event_token"],
+            "reason": v["reason"],
+        }
+        for v in sorted(by_event.values(), key=lambda x: (x["since"], x["event_token"]))
+    ]
+
+    admin_owed = [
+        row for row in owed_rows(owed, now=now)
+        if str(row.get("debtor") or "").strip().lower() == "admin"
+    ]
+    return {
+        "cards": cards,
+        "bot_statuses": bot_statuses,
+        "quarantined": quarantined,
+        "admin_owed": admin_owed,
+    }
+
+
 def watch_state(*, now: float, snapshots: Sequence[Snapshot] = (),
                 usage: Optional[Mapping[str, Mapping[str, Any]]] = None,
                 roles: Optional[Mapping[str, str]] = None, coordinator: str = "",
@@ -1036,7 +1169,8 @@ def watch_state(*, now: float, snapshots: Sequence[Snapshot] = (),
                 store: Optional[Mapping[str, Any]] = None,
                 controls: Optional[Mapping[str, Any]] = None,
                 desk: Optional[Mapping[str, Any]] = None,
-                projects: Optional[Sequence[Mapping[str, Any]]] = None
+                projects: Optional[Sequence[Mapping[str, Any]]] = None,
+                inbox: Optional[Mapping[str, Any]] = None
                 ) -> Dict[str, Any]:
     """The JSON the page polls: the same records the pinned card is built from, in full.
 
@@ -1106,6 +1240,7 @@ def watch_state(*, now: float, snapshots: Sequence[Snapshot] = (),
                      settings_view(cards=cards,
                                    topics=(None if registry is None
                                            else (registry.get("topics") or ())))),
+        "inbox": (dict(inbox) if inbox is not None else None),
     }
 
 
@@ -1115,7 +1250,8 @@ def desk_state(*, now: float, snapshots: Sequence[Snapshot] = (),
                owed: Sequence[Any] = (), registry: Optional[Mapping[str, Any]] = None,
                store: Optional[Mapping[str, Any]] = None,
                controls: Optional[Mapping[str, Any]] = None,
-               projects: Optional[Sequence[Mapping[str, Any]]] = None) -> Dict[str, Any]:
+               projects: Optional[Sequence[Mapping[str, Any]]] = None,
+               inbox: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     """The desk's page JSON (2.4): the same board, with no round or drift.
 
     Every input comes from the desk's read-only view (2.3): the peers' pulse snapshots, the
@@ -1126,7 +1262,7 @@ def desk_state(*, now: float, snapshots: Sequence[Snapshot] = (),
     return watch_state(now=now, snapshots=snapshots, usage=usage, roles=roles,
                        coordinator=str(getattr(lease, "holder", "") or ""),
                        lease=lease, owed=owed, registry=registry, store=store,
-                       controls=controls, projects=projects)
+                       controls=controls, projects=projects, inbox=inbox)
 
 
 def _round_items(round_state: Optional[Any]) -> List[Dict[str, Any]]:
@@ -1663,8 +1799,10 @@ class DashboardServer:
                         # presence of some initData in its URL -- a member's login is valid
                         # and still not the admin's (review, #345). The desk's local token
                         # (§9) is the admin on this host, so it answers the same question.
-                        payload["admin"] = local is not None or self._admin_ok(
-                            "a state read")
+                        is_admin = local is not None or self._admin_ok("a state read")
+                        payload["admin"] = is_admin
+                        if not is_admin:
+                            payload.pop("inbox", None)
                     except Exception:                       # noqa: BLE001 - never on the wire
                         self._send(503, b'{"error":"unavailable"}', "application/json")
                         return
