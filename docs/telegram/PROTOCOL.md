@@ -795,11 +795,13 @@ Every transport publishes a heartbeat every `limits.heartbeat_minutes` (default 
 swarm's own **"📡 Swarm pulse"** topic. The coordinator opens that topic when the swarm has none
 (it needs Topics on and the right to manage them); the other bots pulse in General until they
 see a message in it, then move there, and `/cleanup` never offers it.
-`limits.heartbeat_topic_id` names another topic instead, or `-1` for General. Either way **each beat deletes the bot's previous pulse**
-(`limits.heartbeat_style: repost`), so the topic always holds one current line per bot. With
-`heartbeat_style: edit` the bot edits one status message in place instead, and peers receive the
-edit as an `edited_message` update; only a pulse counts in an edited message, and an edit never
-reaches the model. A status message that can no longer be edited is posted again.
+`limits.heartbeat_topic_id` names another topic instead, or `-1` for General. By default
+(`limits.heartbeat_style: edit`) the bot edits one status message in place, and peers receive
+the edit as an `edited_message` update; only a pulse counts in an edited message, and an edit
+never reaches the model. A status message that can no longer be edited is posted again. With
+`heartbeat_style: repost` each beat instead posts a new silent line and deletes the bot's
+previous pulse, so peers receive an ordinary message and the topic still holds one current line
+per bot.
 
 A heartbeat does not belong on GitHub: at five bots it was about 150 pushes an hour plus the
 fetches to read them, so the bus carries only what must last (messages, round state, the lease).

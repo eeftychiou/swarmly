@@ -411,9 +411,9 @@ class FakeEditingBot:
 class TestThePulseOnTelegram(unittest.TestCase):
     """A heartbeat does not belong on GitHub: by default each bot edits one status message."""
 
-    def channel(self, bot, style="edit"):
+    def channel(self, bot, style=None):
         from types import SimpleNamespace
-        channel = live_channel(heartbeat_style=style)
+        channel = live_channel() if style is None else live_channel(heartbeat_style=style)
         channel.bot = bot
         recorder = channel._sender
         ids = iter(range(500, 600))
@@ -456,7 +456,21 @@ class TestThePulseOnTelegram(unittest.TestCase):
         run(channel._heartbeat_tick())
         self.assertEqual(bot.edits[-1][1], 501)
 
-    def test_by_default_each_beat_is_a_new_line_and_the_last_one_goes(self):
+    def test_the_default_edits_one_status_message_in_place(self):
+        """#678 slice: a worker edits its pulse in place unless repost is configured."""
+        bot = FakeEditingBot()
+        channel = self.channel(bot)                      # no heartbeat_style: the config default
+        self.assertEqual(channel.config.limits.heartbeat_style, "edit")
+        self.assertIn("pulse posted", run(channel._heartbeat_tick()))
+        channel._test_presence_clock["t"] = NOW + 120
+        self.assertIn("pulse edited", run(channel._heartbeat_tick()))
+        channel._test_presence_clock["t"] = NOW + 240
+        self.assertIn("pulse edited", run(channel._heartbeat_tick()))
+        self.assertEqual(len(channel._test_sender.sent), 1)
+        self.assertEqual([edit[1] for edit in bot.edits], [500, 500])
+        self.assertIn("STATUS to=* intent=PULSE", bot.edits[-1][2])
+
+    def test_repost_in_config_still_posts_each_beat_as_a_new_line(self):
         bot = FakeEditingBot()
         channel = self.channel(bot, style="repost")
         for step in range(3):
