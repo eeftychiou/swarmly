@@ -87,6 +87,7 @@ ACTION_TIERS: Dict[str, Tier] = {
     "item.nudge": Tier.TUNE,
     "topic.new": Tier.TUNE,
     "project.monitor": Tier.TUNE,
+    "project.home_coordination": Tier.TUNE,
     # tier 2 -- resume/restart
     "bot.resume": Tier.RESTART,
     "bot.restart": Tier.RESTART,

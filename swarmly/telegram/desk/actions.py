@@ -305,7 +305,7 @@ class DeskActions:
             payload = self._stamped({
                 "repo": repo, "topics": [], "state": "active", "enabled": True,
                 "members": {}, "worktrees": False, "reply_chars": None,
-                "monitoring": True, "home_topic": None})
+                "monitoring": True, "home_coordination": False, "home_topic": None})
             return True, payload, f"Project '{key}' added (repo={repo}, state=active)."
 
         # §5.4 parity with ``/project new``: check duplicates and readability first, then
@@ -537,14 +537,16 @@ class DeskActions:
             if problem:
                 return self._answer(problem, refused=press_mod.ACTION_REFUSED,
                                     action=action, target=target)
-        if action == "project.monitor":
+        if action in ("project.monitor", "project.home_coordination"):
             if not target or target.strip().lower() == "self":
                 return self._answer("that control needs a project; pick one from its card",
                                     refused=press_mod.TARGET, action=action, target=target)
             if value not in ("on", "off"):
-                return self._answer("Usage: /monitor@<bot> <project> on|off",
-                                    refused=press_mod.ACTION_REFUSED, action=action,
-                                    target=target)
+                usage = ("Usage: /monitor@<bot> <project> on|off"
+                         if action == "project.monitor"
+                         else "Usage: /project home-coordination <key> on|off")
+                return self._answer(usage, refused=press_mod.ACTION_REFUSED,
+                                    action=action, target=target)
             keys = {str(row.get("key") or "") for row in
                     (self.state.projects() if self.state is not None else [])}
             if target not in keys:

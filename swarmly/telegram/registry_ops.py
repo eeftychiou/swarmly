@@ -265,4 +265,13 @@ class RegistryOps:
         result = await self.store.write(K.topic(thread), data)
         if not result.applied:
             logger.info("registry: topic/%s not written: %s", thread, result.reason)
-        return bool(result.applied)
+            return False
+        # #980: an open work link satisfies an approved item's waiting-for-topic mark.
+        from swarmly.state import approvals as approvals_mod
+        for link in topic.links:
+            if link.role != "work" or (link.status or "open") != "open":
+                continue
+            item = parse_github_item(link.ref)
+            if item is not None:
+                await approvals_mod.clear_waiting(self.store, item[0], item[1])
+        return True

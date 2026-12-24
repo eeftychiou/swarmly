@@ -83,7 +83,8 @@ project has no agents until assigned: give it exactly one coordinator with
 - Keywords: list projects, show projects, projects, project list, existing projects
 - Commands: `/project list`
 `/project list@bot` (or `/project list` in the admin's private chat with a bot) lists every
-project with its repository, state, topics, members, folder, monitoring and home topic.
+project with its repository, state, topics, members, folder, monitoring, home-coordination
+setting and home topic.
 No project exists in `config.yaml`: the old `projects:` section is retired and refused by
 `swarmly-telegram check`.
 
@@ -181,13 +182,25 @@ project (turning it on asks for confirmation); the Projects panel switch writes 
 CONTROL line. Monitoring off stops repo CI wakes, rulebook PR checks, the notifications
 backstop and tracking-close wakes; per-PR CI watches still work. The first poll records a
 baseline and wakes nobody; new items wake the coordinator once in the project's home topic,
-or post one General card with Open topic/Dismiss when no home topic is set. The live cap
+or post one General card with Open topic/Dismiss when no home topic is set (with home
+coordination on, the approval card's Approve opens a topic instead; see that section). The live cap
 `limits.monitor_turns_per_hour` defaults to 4 (`0` turns monitoring wakes off);
 `/monitor_turns@bot <n>` sets it, and excess events batch into one digest for the next
 allowed turn. The same cap value also holds comment-driven turns, counted separately from
 monitoring turns: excess comments queue and drain in digests of up to 20, and `0` pauses
 them too while keeping the comments queued. A project with no members is not polled until
 its first member is assigned.
+
+## Open a topic when approving an issue
+- Keywords: approve opens topic, home coordination, choose topic, approval card, waiting
+- Commands: `/project home-coordination <key> on|off`
+Home coordination is off by default. `/project home-coordination webapp on` (or the dashboard's
+**Home coordination** switch) turns it on for one project. Approval cards then offer
+**Approve**, **Choose topic** and **Dismiss**: Approve marks the issue waiting and code opens a
+new topic built from the issue, Choose topic lets the admin pick an existing project topic or
+open a new one, and an issue already open work asks whether to use that topic or open a new
+one. The hourly limit of five new topics still applies; an issue over it waits. Turning it on
+asks for a second tap.
 
 ## Change runtime settings and use the dashboard
 - Keywords: model, reasoning, effort, parallel, runtime settings, settings, default, dashboard, settings form

@@ -164,6 +164,10 @@ CONTROLS: Tuple[Control, ...] = (
     Control("project.monitor", "Monitoring", page_only=True, typed="on|off", confirm=True,
             one_tap_values=("off",),
             note="turns GitHub monitoring on or off for this project"),
+    # #980: project setting; when on, an admin Approve opens a topic for the item.
+    Control("project.home_coordination", "Home coordination", page_only=True,
+            typed="on|off", confirm=True, one_tap_values=("off",),
+            note="lets the admin's Approve open a topic for the issue"),
     # #674: the approval card's own button. Its target is the card key, and the press records
     # the same governance entry `/approve` writes for the commit the card binds.
     Control("approval", "approve this commit", confirm=True, card_only=True,

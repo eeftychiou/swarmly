@@ -1376,6 +1376,8 @@ class ProjectSettings:
     worktrees: bool = False
     #: #827 / #531: GitHub monitoring for this project's repository (on by default).
     monitoring: bool = True
+    #: #978 / #980: home coordination (an admin Approve opens a topic); off by default.
+    home_coordination: bool = False
     #: The project's home topic (thread id in the home group), or None.
     home_topic: Optional[int] = None
     #: Issue #31: this project's topics get this reply budget instead of ``limits.reply_chars``.
@@ -1949,6 +1951,12 @@ class AgentConfig:
                 )
                 worktrees = bool(worktrees_explicit) if worktrees_explicit is not None else False
                 enabled = _parse_bool(f"projects.{pkey}.enabled", pval.get("enabled", True))
+                home_coordination = (
+                    _parse_bool(f"projects.{pkey}.home_coordination",
+                                pval["home_coordination"])
+                    if "home_coordination" in pval and pval["home_coordination"] is not None
+                    else False
+                )
                 state = str(pval.get("state") or "").strip().lower()
                 if state and state not in PROJECT_STATES:
                     raise ConfigError(
@@ -1996,6 +2004,7 @@ class AgentConfig:
                     reply_chars=reply_chars,
                     enabled=bool(enabled),
                     state=state,
+                    home_coordination=bool(home_coordination),
                     members=_project_members(pkey, pval.get("members")),
                     setup=_project_setup(pkey, pval.get("setup")),
                     _worktrees_explicit=worktrees_explicit,

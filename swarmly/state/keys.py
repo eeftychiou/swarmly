@@ -22,6 +22,7 @@ key                        only writer
 ``release/<event>``        any bot recording the admin's signed quarantine release (#676)
 ``approval/<repo>#<n>``     any bot recording the admin's approval of a GitHub item (#967)
 ``approval-legacy``         any bot recording the pre-upgrade link snapshot (#971)
+``waiting/<repo>#<n>``      any bot recording an approved item waiting for a topic (#980)
 ``request/<alias>/<id>``    that agent's own transport (a request the lease holder applies)
 ``request-acks``            the lease holder of the current term (requests already applied)
 =========================  =====================================================
@@ -37,6 +38,7 @@ OWED = "owed"
 GOVERNANCE_APPROVALS = "governance/approvals"
 APPROVAL_PREFIX = "approval/"
 APPROVAL_LEGACY = "approval-legacy"
+WAITING_PREFIX = "waiting/"
 ADMIN_INBOX = "admin_inbox"
 REQUEST_PREFIX = "request/"
 REQUEST_ACKS = "request-acks"
@@ -52,6 +54,7 @@ _LEASE_KEY = re.compile(r"^lease/([A-Za-z0-9_.-]+)$")
 _QUARANTINE = re.compile(r"^quarantine/([A-Za-z0-9_.-]+)$")
 _QUARANTINE_RELEASE = re.compile(r"^release/([A-Za-z0-9_.:-]+)$")
 _APPROVAL = re.compile(r"^approval/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)$")
+_WAITING = re.compile(r"^waiting/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)$")
 _REQUEST = re.compile(r"^request/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
 
 #: What ``owner`` returns for a key the lease holder writes.
@@ -92,6 +95,17 @@ def approval(repo: str, number: int) -> str:
 def approval_of(key: str) -> Optional[Tuple[str, int]]:
     """``(repo, number)`` for an ``approval/<owner>/<repo>#<n>`` key, else None."""
     found = _APPROVAL.match(str(key or ""))
+    return (found.group(1).lower(), int(found.group(2))) if found else None
+
+
+def waiting(repo: str, number: int) -> str:
+    """An approved item waiting for a topic (#980): ``waiting/owner/repo#N``."""
+    return f"{WAITING_PREFIX}{str(repo or '').strip().lower()}#{int(number)}"
+
+
+def waiting_of(key: str) -> Optional[Tuple[str, int]]:
+    """``(repo, number)`` for a ``waiting/<repo>#<n>`` key, else None."""
+    found = _WAITING.match(str(key or ""))
     return (found.group(1).lower(), int(found.group(2))) if found else None
 
 
@@ -176,7 +190,8 @@ def owner(key: str) -> str:
     if key in (LEASE, GOVERNANCE_APPROVALS, APPROVAL_LEGACY) or _PROJECT.match(key) \
             or _ACCOUNT.match(key) or _PRICE.match(key) \
             or _LEASE_KEY.match(key) or _QUARANTINE.match(key) \
-            or _QUARANTINE_RELEASE.match(key) or _APPROVAL.match(key):
+            or _QUARANTINE_RELEASE.match(key) or _APPROVAL.match(key) \
+            or _WAITING.match(key):
         return ANYONE
     if key in (OWED, ADMIN_INBOX, REQUEST_ACKS) or _TOPIC.match(key):
         return HOLDER

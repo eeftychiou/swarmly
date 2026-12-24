@@ -98,7 +98,7 @@ C:\Users\<user>\swarm\claude\        this bot's cwd
 - An empty member list means nobody (fixes P3). In a project topic with no members, a person’s message gets one transport line, at most once per topic per hour: “presshub has no agents. Add one with `/project assign presshub <bot> <role>`.”
 - Assign, unassign and order for one project run one at a time under a per-project lock, and the role checks run inside the CAS against the latest record (fixes P4).
 
-**Settings a project carries**, which its topics inherit: `repo`, `folder`, `members` and roles, `worktrees` (default true), `setup` (devenv), `reply_chars`, `state` (active, paused, archived), `monitoring` (off or on, from #531), `home_topic` (optional, below), and the project coordinator lease (dashboard-v2 §6.3).
+**Settings a project carries**, which its topics inherit: `repo`, `folder`, `members` and roles, `worktrees` (default true), `setup` (devenv), `reply_chars`, `state` (active, paused, archived), `monitoring` (off or on, from #531), `home_coordination` (off by default, #978/#980), `home_topic` (optional, below), and the project coordinator lease (dashboard-v2 §6.3).
 
 ### Topics
 
@@ -124,6 +124,8 @@ C:\Users\<user>\swarm\claude\        this bot's cwd
 - Coordinator: the project lease holder. The turn prompt is framed with the project and its brief, as today.
 
 **Home topic.** A project may name one of its topics as `home_topic` (`/project home <name>` inside the topic). It receives the project’s GitHub monitoring approval cards and information-only notices, and is the default target for reports about the project. It is optional; nothing opens one automatically.
+
+**Approve opens a topic (slice 2, #980).** `home_coordination` is a project setting, off by default (`/project home-coordination <key> on|off` and the dashboard **Home coordination** switch write the same `CONTROL` line). When it is on, the admin’s Approve also opens a topic: an approval card has **Approve**, **Choose topic** and **Dismiss** per item. Approve records the approval, marks the issue waiting for a topic in the shared store, and code opens a new topic with a brief built from the issue (nothing copied from the home conversation) until the home coordinator exists in slice 5; the hourly five-new-topics limit still applies and an issue over it waits. Choose topic approves the issue and lets the admin pick an existing project topic or open a new one. If the issue is already open work in a topic, a card asks whether to use that topic or open a new one; a new one takes the link by the existing atomic move. Approval is checked again when the topic opens, the mark clears once the issue has an open work link, double taps or two cards for the same issue give one topic and one link, and issues approved before the upgrade are not queued.
 
 ## Behaviour
 
@@ -165,8 +167,8 @@ The swarm coordinator is the swarm lease holder (dashboard-v2 §6.3). It already
 
 - `monitoring` is a field on the project record in the store, not a `config.yaml` entry. Default on for new and existing projects; the rules below keep that from flooding the swarm.
 - When off, `GitHubWatcher.poll_once` skips the repo entirely: CI wake, rulebook check, notification backstop and tracking-close wake. Per-PR CI watches an agent registered itself stay.
-- When on, a new issue or new PR (outside the swarm) posts **one approval card per poll** in the project’s `home_topic` (General when there is none), listing every new item. Each item carries its own **Approve** and **Dismiss** buttons; acting on one leaves the others waiting. This applies to every author, the admin’s GitHub account included. No model turn, link or assignment runs before the tap.
-- **Approve** records the admin’s approval for that item in the shared state store and wakes the coordinator once for that approved item only. **Dismiss** records a denial and wakes nobody. Both are admin-only, a second tap is a no-op, and the card with its per-item states is persisted so it survives a restart. A swarm account’s item for approved work inherits that approval through a body `Part of` / `Closes` reference (decided by the configured GitHub login, never a body signature); with no approved parent it needs the card too.
+- When on, a new issue or new PR (outside the swarm) posts **one approval card per poll** in the project’s `home_topic` (General when there is none), listing every new item. Each item carries its own **Approve** and **Dismiss** buttons (and **Choose topic** when `home_coordination` is on, see below); acting on one leaves the others waiting. This applies to every author, the admin’s GitHub account included. No model turn, link or assignment runs before the tap.
+- **Approve** records the admin’s approval for that item in the shared state store and wakes the coordinator once for that approved item only (with `home_coordination` on it also opens a topic, as above). **Dismiss** records a denial and wakes nobody. Both are admin-only, a second tap is a no-op, and the card with its per-item states is persisted so it survives a restart. A swarm account’s item for approved work inherits that approval through a body `Part of` / `Closes` reference (decided by the configured GitHub login, never a body signature); with no approved parent it needs the card too.
 - **Only a clear request approves.** Direct requests ("work on #500", "approve #500", a full URL, or a list after "please fix the following issues:") approve, with or without `#`; questions, negations ("don't work on #500", "not #500 yet"), plain mentions, quoted/blockquote and forwarded messages do not, and in "work on #500, not #501" only #500 is approved. The transport confirms in one line which items it approved. The admin can unapprove an item with a message or `/unapprove #N` (distinct from `/approve revoke` for protected paths): the denial persists across restart and handover, inheritance never overrides it, and LINK (work/tracking), ASSIGN and PHASE are refused even for already-linked open work. Tracking links that existed before the upgrade (on an issue still open) count as approved for their swarm-opened children; later links never create an approval.
 - **Comments and notifications start no turn.** A comment, mention, subscription, assignment or review request on a linked item posts an **information only** notice in that topic; on an unlinked item it posts in the project’s home topic (General when there is none) without a turn.
 - `/monitor@bot <project> on|off` and a dashboard switch write the same `CONTROL` line. Turning it on asks for confirmation.
@@ -186,7 +188,7 @@ The brief lists only the project’s own topics and links, skipping closed and a
 
 ### Dashboard (#593, #596, AGENTS.md §6)
 
-- **Projects panel:** “New project” (name, optional repo), a member and role editor, state (active, paused, archived), monitoring switch, home topic.
+- **Projects panel:** “New project” (name, optional repo), a member and role editor, state (active, paused, archived), monitoring switch, home-coordination switch, home topic.
 - **Topics panel:** grouped by project, as #596 built. The “Other / unassigned” group is renamed **Orphan topics**. Each topic card shows its kind, project and agents, marking roles that differ from the project.
 - **Archive** stays reversible, as agreed on #593: a topic’s `archived` flag is separate from `open`/`closed`, and nothing is ever hard-deleted.
 - Each command that changes a setting gets its dashboard twin in the same slice.

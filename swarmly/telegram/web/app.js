@@ -222,6 +222,9 @@ function projectGroup(project, pageState) {
   if (project.monitoring !== undefined) {
     parts.push("monitoring " + (project.monitoring ? "on" : "off"));
   }
+  if (project.home_coordination !== undefined) {
+    parts.push("coordination " + (project.home_coordination ? "on" : "off"));
+  }
   if (project.home_topic) parts.push("home " + project.home_topic);
   head.append(el("span", "sub", parts.join(" · ")));
   box.append(head);
