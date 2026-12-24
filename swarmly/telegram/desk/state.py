@@ -16,10 +16,12 @@ import dataclasses
 import json
 import logging
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
 from swarmly.telegram.config import StateSettings
+from swarmly.telegram.desk.ledger import DeskLedger
 from swarmly.telegram.presence import Presence, Pulse
 from swarmly.telegram.pulsebus import notes_from
 from swarmly.telegram.state_link import StateLink
@@ -108,6 +110,13 @@ class DeskState:
         now = self.clock()
         self.presence = Presence(now, down_after=DOWN_AFTER_SECONDS, grace=GRACE_SECONDS)
         self._telegram_pulses: Dict[str, Any] = {}
+        state_dir = getattr(config, "state_dir", None)
+        try:
+            self.ledger: Optional[DeskLedger] = DeskLedger(
+                Path(str(state_dir)) / "desk-ledger.jsonl" if state_dir is not None else None)
+        except Exception:                              # noqa: BLE001 - a desk still serves
+            logger.warning("desk: the ledger could not be opened", exc_info=True)
+            self.ledger = None
 
     # -- lifecycle ---------------------------------------------------------------------
     async def start(self) -> None:
@@ -170,6 +179,39 @@ class DeskState:
             return self.on_pulse(event, body)
         return False
 
+    def _verified_sender_alias(self, event: Any, resolved: str = "") -> str:
+        """The sender's swarm alias for ledger attribution, or "" when unverified (#701).
+
+        Only a profile alias resolved by ``agent_for_handle`` or a configured peer counts;
+        ``pulse.alias`` and the row body are never an attribution.
+        """
+        if resolved:
+            return str(resolved).strip()
+        handle = str(getattr(event, "author_username", "") or "").strip().lstrip("@").lower()
+        user_id = getattr(event, "author_id", None)
+        for cfg in (getattr(self.channel, "config", None), getattr(self, "config", None)):
+            if cfg is None:
+                continue
+            resolve = getattr(cfg, "peer_alias_for", None)
+            if callable(resolve) and (handle or user_id is not None):
+                try:
+                    found = resolve(getattr(event, "author_username", None), user_id)
+                except Exception:                      # noqa: BLE001 - an unusable mapping
+                    found = None
+                if found:
+                    return str(found).strip()
+            peers = getattr(cfg, "peers", None)
+            if isinstance(peers, dict) and handle:
+                for alias, target in peers.items():
+                    bare = str(target or "").strip().lstrip("@").lower()
+                    if str(alias).strip().lower() == handle or (bare and bare == handle):
+                        return str(alias).strip()
+        return ""
+
+    def spool_acks(self) -> Dict[str, str]:
+        """Per-alias spool cursor map the desk publishes in its pulse (#701)."""
+        return self.ledger.acks() if self.ledger is not None else {}
+
     def on_pulse(self, event: Any, body: Optional[str] = None) -> bool:
         """Record one ``STATUS intent=PULSE`` line (the body carries the sender's Pulse)."""
         if body is None:
@@ -191,6 +233,15 @@ class DeskState:
             # Unreadable, but still a sign of life; the alias is the sender's handle.
             self.presence.seen(resolved or sender_handle, now)
             return True
+        verified = self._verified_sender_alias(event, resolved)
+        if verified and self.ledger is not None and isinstance(pulse.status, dict):
+            spool = pulse.status.get("spool")
+            if isinstance(spool, dict):
+                try:
+                    self.ledger.ingest(verified, spool)
+                except Exception:                  # noqa: BLE001 - one pulse, not the desk
+                    logger.warning("desk: could not ingest spool rows from %s", verified,
+                                   exc_info=True)
         if resolved:
             auth_alias = resolved
         elif sender_handle and pulse.alias.strip().lower() == sender_handle:
