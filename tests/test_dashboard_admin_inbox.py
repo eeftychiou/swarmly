@@ -584,6 +584,21 @@ class DashboardAdminInboxTests(unittest.TestCase):
                 quarantined=snap_c.quarantined)))
             self.assertNotIn("codex", ds.quarantine_view())
 
+            # 15. Transport _remember_quarantine_history strips _-keys so web_state/inbox_view
+            # show only the real reporter (never a forged _vouchers / _writer from sticky)
+            peer_d._remember_quarantine_history([(
+                "claudebot",
+                {"since": clock[0], "reason": "honeytoken", "self": True,
+                 "event": "self:1", "_vouchers": ["fake"], "_writer": "fake"},
+                "claudebot",
+            )])
+            self.assertNotIn("_vouchers", peer_d._sticky_quarantine["claudebot"])
+            self.assertEqual(peer_d._sticky_quarantine["claudebot"]["_writer"], "claudebot")
+            peer_d.state_link = None
+            t_inbox = peer_d.web_state(now=clock[0])["inbox"]
+            self.assertEqual(len(t_inbox["quarantined"]), 1)
+            self.assertEqual(t_inbox["quarantined"][0]["reporters"], ["claudebot"])
+
 
 if __name__ == "__main__":
     unittest.main()

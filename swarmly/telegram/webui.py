@@ -1098,6 +1098,13 @@ def verify_quarantine_record(
     return False
 
 
+def clean_quarantine_record(value: Mapping[str, Any], writer: Any) -> Dict[str, Any]:
+    """Strip internal _-prefixed keys from a stored record and attach the trusted _writer."""
+    clean = {k: v for k, v in value.items() if not str(k).startswith("_")}
+    clean["_writer"] = str(writer or "").strip().lower()
+    return clean
+
+
 def quarantine_vouch_digest(
     alias: Any,
     event: Any,

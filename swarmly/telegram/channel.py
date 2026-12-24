@@ -16251,8 +16251,9 @@ class AgentChannel:
             return False
         if not verified:
             return False
+        from swarmly.telegram import webui
         key = str(alias).lower()
-        record = {**dict(record), "_writer": self._writer_of(record)}
+        record = webui.clean_quarantine_record(record, self._writer_of(record))
         kept = self._sticky_quarantine.get(key)
         if kept is not None and self._writer_of(kept) != self._writer_of(record):
             return False                # only the writer that verified it may update it
@@ -16263,6 +16264,7 @@ class AgentChannel:
 
     def _remember_quarantine_history(self, history: Any) -> None:
         """Make a record sticky from the log, not only when a view happens to see it (#570)."""
+        from swarmly.telegram import webui
         changed = False
         for item in history or ():
             try:
@@ -16271,7 +16273,7 @@ class AgentChannel:
                 continue
             if not isinstance(value, dict):
                 continue
-            record = {**value, "_writer": str(writer or "")}
+            record = webui.clean_quarantine_record(value, writer)
             changed = self._remember_verified(alias, record) or changed
         if changed:
             self._save_quarantine()
