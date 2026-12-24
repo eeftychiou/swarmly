@@ -23076,31 +23076,34 @@ class AgentChannel:
             return 0
         from swarmly.state import approvals as approvals_mod
         opened = 0
-        for repo, number, record in approvals_mod.waiting_items(store):
-            ref = str(record.get("ref") or self._issue_ref(
-                repo, number, str(record.get("kind") or "issue")))
-            existing = self.state_link.open_work_topic(ref)
-            if existing is not None:
-                await approvals_mod.clear_waiting(store, repo, number)
-                continue
-            if bool(record.get("manual")):
-                continue
-            if not approvals_mod.is_approved(store, repo, number):
-                await approvals_mod.clear_waiting(store, repo, number)
-                continue
-            project = self._waiting_project(record)
-            if project is None or not getattr(project, "enabled", True) \
-                    or not project_home_coordination(project):
-                continue
-            kind = str(record.get("kind") or "issue")
-            title = str(record.get("title") or f"#{number}")
-            ok, _msg, _tid, _name = await self._open_issue_topic(
-                project, repo, number, title, ref, kind=kind, existing_work=None,
-                by=str(record.get("by") or "admin"), source_chat=None,
-                source_thread=None)
-            if ok:
-                opened += 1
-        return opened
+        # Serialize with card presses: a beat must not open a second (orphan) topic
+        # while an Approve press is creating the first one (#988 review).
+        async with self._topic_card_lock:
+            for repo, number, record in approvals_mod.waiting_items(store):
+                ref = str(record.get("ref") or self._issue_ref(
+                    repo, number, str(record.get("kind") or "issue")))
+                existing = self.state_link.open_work_topic(ref)
+                if existing is not None:
+                    await approvals_mod.clear_waiting(store, repo, number)
+                    continue
+                if bool(record.get("manual")):
+                    continue
+                if not approvals_mod.is_approved(store, repo, number):
+                    await approvals_mod.clear_waiting(store, repo, number)
+                    continue
+                project = self._waiting_project(record)
+                if project is None or not getattr(project, "enabled", True) \
+                        or not project_home_coordination(project):
+                    continue
+                kind = str(record.get("kind") or "issue")
+                title = str(record.get("title") or f"#{number}")
+                ok, _msg, _tid, _name = await self._open_issue_topic(
+                    project, repo, number, title, ref, kind=kind, existing_work=None,
+                    by=str(record.get("by") or "admin"), source_chat=None,
+                    source_thread=None)
+                if ok:
+                    opened += 1
+            return opened
 
     @staticmethod
     def _approval_card_items(card: cards_mod.Card) -> List[Dict[str, Any]]:

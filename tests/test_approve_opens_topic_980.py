@@ -415,6 +415,55 @@ class ApproveOpensTopicTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(channel.bot.created, [],
                              "a linked waiting issue opened another topic")
 
+    async def test_waiting_key_and_record_normalise_repo_case(self):
+        from swarmly.state import approvals as approvals_mod
+        self.assertEqual(K.waiting("Owner/Repo", 7), "waiting/owner/repo#7")
+        self.assertEqual(K.waiting_of("waiting/Owner/Repo#7"), ("owner/repo", 7))
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, _watcher, _client, _adapter, _group = await make_env(tmp)
+            store = channel.state_link.store
+            await approvals_mod.mark_waiting(store, "Owner/Repo", 700, title="Case")
+            self.assertTrue(approvals_mod.is_waiting(store, "owner/repo", 700))
+            await approvals_mod.clear_waiting(store, "OWNER/REPO", 700)
+            self.assertFalse(approvals_mod.is_waiting(store, "Owner/Repo", 700))
+
+    async def test_beat_recovery_waits_for_an_approve_open_in_progress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, _watcher, _client, _adapter, _group = await make_env(tmp)
+            project = _enable(channel)
+            started = asyncio.Event()
+            release = asyncio.Event()
+            second_called = asyncio.Event()
+            original = channel.bot.create_forum_topic
+            calls = 0
+
+            async def racing_create(chat_id, name):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    started.set()
+                    await release.wait()
+                else:
+                    second_called.set()
+                return await original(chat_id, name)
+
+            channel.bot.create_forum_topic = racing_create
+            await _post_card(channel, project, 620, "Concurrent beat")
+            cb, _ = callback(flatten(channel.bot.sent[-1]["reply_markup"])[0][1])
+            approve = asyncio.create_task(channel._on_aiogram_callback(cb))
+            await asyncio.wait_for(started.wait(), 2)
+            beat = asyncio.create_task(channel.state_link.beat())
+            try:
+                await asyncio.wait_for(second_called.wait(), 0.3)
+            except asyncio.TimeoutError:
+                pass
+            release.set()
+            await asyncio.wait_for(asyncio.gather(approve, beat), 5)
+            await asyncio.sleep(0)
+            self.assertEqual(len(channel.bot.created), 1,
+                             "a concurrent beat opened an extra (orphan) topic")
+            self.assertEqual(len(_open_work(channel, 620)), 1)
+
     async def test_project_setting_is_off_by_default_and_toggle_is_stored(self):
         with tempfile.TemporaryDirectory() as tmp:
             channel, _watcher, _client, _adapter, _group = await make_env(tmp)

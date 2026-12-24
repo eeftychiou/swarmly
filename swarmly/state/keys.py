@@ -100,13 +100,13 @@ def approval_of(key: str) -> Optional[Tuple[str, int]]:
 
 def waiting(repo: str, number: int) -> str:
     """An approved item waiting for a topic (#980): ``waiting/owner/repo#N``."""
-    return f"{WAITING_PREFIX}{str(repo or '').strip()}#{int(number)}"
+    return f"{WAITING_PREFIX}{str(repo or '').strip().lower()}#{int(number)}"
 
 
 def waiting_of(key: str) -> Optional[Tuple[str, int]]:
     """``(repo, number)`` for a ``waiting/<repo>#<n>`` key, else None."""
     found = _WAITING.match(str(key or ""))
-    return (found.group(1), int(found.group(2))) if found else None
+    return (found.group(1).lower(), int(found.group(2))) if found else None
 
 
 def request(alias: str, request_id: str) -> str:
