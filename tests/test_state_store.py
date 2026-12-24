@@ -857,12 +857,33 @@ class TelegramStoreTests(unittest.TestCase):
             b = self.store("DeepSeek")
             await b.start()
             self.assertIsNone(b.read("topic/7"))
-            self.assertTrue(b.adopt_snapshot(snap, data))
+            self.assertFalse(b.adopt_snapshot(snap, data), "the sender must be verified")
+            self.assertTrue(b.adopt_snapshot(snap, data, author="Claudebot"))
             self.assertTrue(b.ready)
             self.assertEqual(b.snapshot_message, snap)
             self.assertEqual(b.read("topic/7"), {"n": 1})
-            self.assertFalse(b.adopt_snapshot(snap - 1, data), "an older message changes nothing")
-            self.assertFalse(b.adopt_snapshot(next(self.group.ids), b"not json"))
+            self.assertFalse(b.adopt_snapshot(snap - 1, data, author="Claudebot"),
+                             "an older message changes nothing")
+            self.assertFalse(b.adopt_snapshot(next(self.group.ids), b"not json",
+                                              author="Claudebot"))
+            # The author must equal the snapshot's holder, and a takeover from another bot
+            # needs that bot to be a known roster member.
+            self.assertFalse(b.adopt_snapshot(next(self.group.ids), data, author="Mallory"))
+            forged = json.loads(data.decode("utf-8"))
+            forged["holder"] = "Mallory"
+            forged["term"] = 99
+            lease = forged["entries"][K.LEASE]["value"]
+            lease["holder"] = "Mallory"
+            lease["term"] = 99
+            forged_bytes = json.dumps(forged).encode("utf-8")
+            self.assertFalse(b.adopt_snapshot(next(self.group.ids), forged_bytes,
+                                              author="Mallory",
+                                              known_members={"Claudebot"}))
+            self.assertEqual(b.lease().holder, "claudebot")
+            self.assertTrue(b.adopt_snapshot(next(self.group.ids), forged_bytes,
+                                             author="Mallory",
+                                             known_members={"Claudebot", "Mallory"}))
+            self.assertEqual(b.lease().holder, "Mallory")
             self.assertEqual(b.read("topic/7"), {"n": 1})
         run(go())
 

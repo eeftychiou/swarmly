@@ -37,6 +37,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
+from swarmly.state import keys as K
 from swarmly.state.log import Op, StateLog
 from swarmly.state.store import StateStore, StoreError
 from swarmly.telegram.wire import Envelope, MessageType, format_message, parse_message
@@ -319,17 +320,51 @@ class TelegramStore(StateStore):
                        "snapshot); publishing this bot's state")
         return await self.publish_snapshot(force=True)
 
-    def adopt_snapshot(self, message_id: int, data: bytes) -> bool:
+    def adopt_snapshot(self, message_id: int, data: bytes, author: str = "",
+                       known_members: Any = None) -> bool:
         """Adopt a live ``SNAPSHOT`` message's file directly, without reading the pin (#962).
 
         Telegram's ``getChat`` exposes only the newest pinned message (by sending date), so a
         dashboard or topic pin hides the snapshot from a cacheless reader. The snapshot line
-        itself arrives as a message with the file attached; taking that file is enough.
+        itself arrives as a message with the file attached; taking that file is enough, but
+        only when its sender is the lease holder it names (and, for a takeover while this
+        reader knows a lease, a known roster member). Anything else falls back to the pin.
         """
         try:
             payload = json.loads(data.decode("utf-8"))
             if not isinstance(payload, dict):
                 raise ValueError("the snapshot is not a JSON object")
+            sender = K.norm(author)
+            if not sender:
+                logger.warning("state: live snapshot %s refused: no verified sender",
+                               message_id)
+                return False
+            candidate = StateLog.from_snapshot(payload)
+            lease = candidate.lease()
+            holder = K.norm(lease.holder or "")
+            if (not holder or int(lease.term or 0) < 1 or holder != sender
+                    or K.norm(payload.get("holder") or "") != holder
+                    or int(payload.get("term") or 0) != lease.term):
+                logger.warning("state: live snapshot %s refused: sender %s does not match "
+                               "its lease holder %s (term %s)", message_id, sender,
+                               holder or "?", lease.term)
+                return False
+            known = self.lease()
+            known_holder = K.norm(known.holder or "")
+            known_term = int(known.term or 0)
+            if known_holder or known_term:
+                if sender != known_holder:
+                    if not (lease.term > known_term and self._known_member(
+                            sender, known_members)):
+                        logger.warning("state: live snapshot %s refused: %s cannot take "
+                                       "over term %s from %s (known term %s)",
+                                       message_id, sender, lease.term,
+                                       known_holder or "?", known_term)
+                        return False
+            elif known_members is not None and not self._known_member(sender, known_members):
+                logger.warning("state: live snapshot %s refused: %s is not a known "
+                               "roster member", message_id, sender)
+                return False
             if self.snapshot_message is not None and int(message_id) < int(self.snapshot_message):
                 logger.info("state: live snapshot %s is older than this bot's snapshot %s",
                             message_id, self.snapshot_message)
@@ -350,3 +385,18 @@ class TelegramStore(StateStore):
         self.ready = True
         self._write_cache()
         return True
+
+    @staticmethod
+    def _known_member(alias: str, known_members: Any) -> bool:
+        """Whether *alias* is in the known roster (a set/list or a predicate)."""
+        if known_members is None:
+            return False
+        if callable(known_members):
+            try:
+                return bool(known_members(K.norm(alias)))
+            except Exception:                      # noqa: BLE001 - fail closed
+                return False
+        try:
+            return K.norm(alias) in {K.norm(name) for name in known_members}
+        except TypeError:                          # not iterable: fail closed
+            return False

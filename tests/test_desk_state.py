@@ -211,6 +211,61 @@ class PinShadowRecoveryTests(unittest.TestCase):
             self.assertEqual([r.item for r in owed], ["#962"])
             self.assertEqual(inbox, 77)
 
+    def test_a_forged_live_snapshot_from_a_non_holder_is_refused_and_the_pin_wins(self):
+        clock = Clock()
+        group = FakeGroup(clock)
+        writer = self.seed_writer(clock, group)
+
+        async def seed():
+            await writer.start()
+            await writer.claim_lease(10 ** 6)
+            await writer.write("topic/7", {"title": "pinned-true"})
+            clock.t += 120
+            self.assertTrue(await writer.publish_snapshot())
+            return writer.snapshot_message
+        true_pin = asyncio.run(seed())
+        caption, data = group.files[true_pin]
+        forged = json.loads(data.decode("utf-8"))
+        forged["holder"] = "Mallory"
+        forged["term"] = 99
+        lease = forged["entries"][K.LEASE]["value"]
+        lease["holder"] = "Mallory"
+        lease["term"] = 99
+        forged_id = next(group.ids)
+        group.files[forged_id] = (caption, json.dumps(forged).encode("utf-8"))
+        with TemporaryDirectory() as tmp:
+            store = TelegramStore("desk", FakeIO(group, "desk"), clock=clock)
+            desk = DeskState(desk_config(tmp), clock=clock, bot=DownloadBot(group), store=store)
+
+            async def go():
+                await desk.start()                       # reads the true pin: Claudebot, term 1
+                before = desk.snapshot()
+                reads = []
+                original = store.io.pinned
+
+                async def counted():
+                    reads.append(1)
+                    return await original()
+                store.io.pinned = counted
+                ev = event(caption, author_id=PEER_ID, username="Mallory", is_bot=True,
+                           chat_id=GROUP, message_id=forged_id,
+                           raw=SimpleNamespace(chat=SimpleNamespace(type="group"), date=clock(),
+                                               document=SimpleNamespace(file_id=str(forged_id))))
+                self.assertTrue(desk.on_message(ev))
+                for _ in range(10):
+                    await asyncio.sleep(0)
+                    waiting = [t for t in getattr(desk.link, "_tasks", set()) if not t.done()]
+                    if not waiting:
+                        break
+                    await asyncio.gather(*waiting)
+                return before, desk.snapshot(), len(reads)
+            before, after, pin_reads = asyncio.run(go())
+            self.assertEqual(after["hash"], before["hash"])
+            self.assertEqual(after["position"], before["position"])
+            self.assertEqual(after["lease"]["holder"], "claudebot")
+            self.assertEqual(after["values"].get("topic/7"), {"title": "pinned-true"})
+            self.assertGreater(pin_reads, 0, "a refused live snapshot must fall back to the pin")
+
     def test_a_fresh_desk_heals_from_the_repaired_pin_without_a_file_in_the_line(self):
         clock = Clock()
         group = FakeGroup(clock)

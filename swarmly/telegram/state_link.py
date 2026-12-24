@@ -333,19 +333,20 @@ class StateLink:
                 buffer = await bot.download(document.file_id, destination=io.BytesIO())
                 return buffer.getvalue()
         intent = str(getattr(envelope, "intent", "") or "").upper()
+        author = self.channel._alias_for(event)
         took = self.store.ingest(message_id=int(event.message_id or 0), date=_date(raw),
-                                 author=self.channel._alias_for(event),
-                                 text=event.text or "", read_file=read)
+                                 author=author, text=event.text or "", read_file=read)
         self.refresh_quarantine()
         if took:
             self.sync_projects(self.store)
             if intent == "SNAPSHOT":
                 # #962: take the snapshot file this line carries, or re-read the repaired
                 # pin; a cacheless reader heals even while another pin hides it.
-                self._spawn(self._take_snapshot(event, read))
+                self._spawn(self._take_snapshot(event, read, author))
         return took
 
-    async def _take_snapshot(self, event: "ChannelEvent", read: Any) -> None:
+    async def _take_snapshot(self, event: "ChannelEvent", read: Any,
+                             author: str = "") -> None:
         """Apply a live SNAPSHOT line: its own file first, else the pin it announces."""
         store = self.store
         if store is None:
@@ -365,7 +366,10 @@ class StateLink:
                 logger.warning("state: could not read the SNAPSHOT message %s",
                                message_id, exc_info=True)
                 data = b""
-            adopted = bool(data) and store.adopt_snapshot(message_id, data)
+            roster = self._known_roster()
+            adopted = bool(data) and store.adopt_snapshot(
+                message_id, data, author,
+                known_members=roster or None)
         if not adopted:
             try:
                 await store.refresh()
@@ -381,6 +385,43 @@ class StateLink:
         if adopted:
             logger.info("state: adopted snapshot message %s (position %s)",
                         message_id, store.log.last_pos)
+
+    def _known_roster(self) -> Set[str]:
+        """Agent aliases this reader already knows as swarm members (#962 review).
+
+        Passed to ``adopt_snapshot`` to gate a snapshot from another bot: a higher-term
+        takeover needs a known member, and a reader with no lease known also needs one.
+        """
+        names: Set[str] = set()
+        cfg = getattr(self.channel, "config", None)
+        for attr in ("peers", "peer_roles"):
+            table = getattr(cfg, attr, None)
+            if isinstance(table, dict):
+                names |= {K.norm(alias) for alias in table}
+        membership = getattr(self.channel, "membership", None)
+        team = getattr(membership, "team", None)
+        if callable(team):
+            try:
+                names |= {K.norm(alias) for alias in (team() or {})}
+            except Exception:                      # noqa: BLE001 - roster is best effort
+                logger.debug("state: could not read the membership team", exc_info=True)
+        roster = getattr(self.channel, "roster", None)
+        joined = getattr(roster, "joined", None)
+        if isinstance(joined, dict):
+            names |= {K.norm(alias) for alias in joined}
+        store = self.store
+        if store is not None:
+            for prefix in ("agent/", "probe/"):
+                for key in store.keys(prefix):
+                    parts = key.split("/")
+                    if len(parts) > 1:
+                        names.add(K.norm(parts[1]))
+            for key in store.keys("topic/"):
+                parts = key.split("/")
+                if len(parts) >= 4 and parts[2] == "agent":
+                    names.add(K.norm(parts[3]))
+        names.discard("")
+        return names
 
     async def on_pin_event(self, text: str = "") -> bool:
         """A pin service message: if it hid the snapshot, the lease holder repairs it (#962).
