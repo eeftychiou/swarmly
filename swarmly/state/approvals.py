@@ -189,6 +189,7 @@ async def record_approval(store: Any, repo: str, number: int, *, by: str = "",
         return False
     key = K.approval(repo_s, num)
     try:
+        await store.refresh()
         existing = store.read(key)
     except Exception:                              # noqa: BLE001 - fail closed
         return False
@@ -225,6 +226,55 @@ async def record_approval(store: Any, repo: str, number: int, *, by: str = "",
     except Exception:                              # noqa: BLE001 - unreadable fails closed
         return False
     return _record_decision(existing) is True
+
+
+async def record_denial(store: Any, repo: str, number: int, *, by: str = "",
+                        source: str = "card", at: str = "") -> bool:
+    """Record the admin's Dismiss for ``repo#number``: explicit denial wins over fallback."""
+    if store is None or not getattr(store, "ready", False):
+        return False
+    repo_s = str(repo or "").strip()
+    try:
+        num = int(number)
+    except (TypeError, ValueError):
+        return False
+    if not repo_s or "/" not in repo_s or num <= 0:
+        return False
+    key = K.approval(repo_s, num)
+    try:
+        await store.refresh()
+        existing = store.read(key)
+    except Exception:                              # noqa: BLE001 - fail closed
+        return False
+    if _record_decision(existing) is False \
+            and isinstance(existing, dict) and existing.get("source") == str(source or ""):
+        return True
+    record = {
+        "approved": False,
+        "repo": repo_s.lower(),
+        "number": num,
+        "by": str(by or ""),
+        "source": str(source or ""),
+    }
+    if at:
+        record["at"] = str(at)
+    try:
+        result = await store.write(key, record)
+    except Exception:                              # noqa: BLE001 - denial write never fatal
+        logger.warning("approvals: could not record denial for %s#%s", repo_s, num,
+                       exc_info=True)
+        return False
+    if result.applied:
+        return True
+    try:
+        await store.refresh()
+    except Exception:                              # noqa: BLE001
+        pass
+    try:
+        existing = store.read(key)
+    except Exception:                              # noqa: BLE001
+        return False
+    return _record_decision(existing) is False
 
 
 def parent_refs(body: Any) -> List[int]:

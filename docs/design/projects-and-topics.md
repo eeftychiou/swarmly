@@ -123,7 +123,7 @@ C:\Users\<user>\swarm\claude\        this bot's cwd
 - Adding agents later: `/project assign` reaches every topic whose own roster still matches the project's roster; a topic whose roster was customized keeps it, and the reply names that topic with the `/topic assign <bot> <role>` command to use there (#839). `/topic assign <bot> <role>` adds it to this topic, and to the project if it is not yet a member, but to no other topic. `/topic unassign <bot>` removes it from this topic only. `/project unassign` removes the bot from the project and from every topic of that project in one write. Every add, through either command, goes through the project role rules (one coordinator, no coordinator plus developer) inside the record's CAS. Agents not on the list ignore the topic (dashboard-v2 §6.4); the non-member notice names `/topic assign` for a topic with its own roster and `/project assign` for one following the project.
 - Coordinator: the project lease holder. The turn prompt is framed with the project and its brief, as today.
 
-**Home topic.** A project may name one of its topics as `home_topic` (`/project home <name>` inside the topic). It receives the project’s GitHub monitoring wakes and is the default target for reports about the project. It is optional; nothing opens one automatically.
+**Home topic.** A project may name one of its topics as `home_topic` (`/project home <name>` inside the topic). It receives the project’s GitHub monitoring approval cards and information-only notices, and is the default target for reports about the project. It is optional; nothing opens one automatically.
 
 ## Behaviour
 
@@ -165,15 +165,16 @@ The swarm coordinator is the swarm lease holder (dashboard-v2 §6.3). It already
 
 - `monitoring` is a field on the project record in the store, not a `config.yaml` entry. Default on for new and existing projects; the rules below keep that from flooding the swarm.
 - When off, `GitHubWatcher.poll_once` skips the repo entirely: CI wake, rulebook check, notification backstop and tracking-close wake. Per-PR CI watches an agent registered itself stay.
-- When on, a new issue wakes the project coordinator once, in the project’s `home_topic`. With no home topic, the transport posts one card in General per poll, listing every new item: “2 new issues in presshub: #N, #M. \[Open topic\] \[Dismiss\]”. No topic opens by itself.
+- When on, a new issue or new PR (outside the swarm) posts **one approval card per poll** in the project’s `home_topic` (General when there is none), listing every new item with **Approve** and **Dismiss**. This applies to every author, the admin’s GitHub account included. No model turn, link or assignment runs before the tap.
+- **Approve** records the admin’s approval for the card’s items in the shared state store and wakes the coordinator once for those approved items only. **Dismiss** records a denial and wakes nobody. Both are admin-only, a second tap is a no-op, and the card is persisted so it survives a restart. A swarm account’s item for approved work inherits that approval through a body `Part of` / `Closes` reference (decided by the configured GitHub login, never a body signature); with no approved parent it needs the card too.
+- **Comments and notifications start no turn.** A comment, mention, subscription, assignment or review request on a linked item posts an **information only** notice in that topic; on an unlinked item it posts in the project’s home topic (General when there is none) without a turn.
 - `/monitor@bot <project> on|off` and a dashboard switch write the same `CONTROL` line. Turning it on asks for confirmation.
 
-**No flood, by construction.** Whenever monitoring is switched on, the same three rules apply:
+**No flood, by construction.** Whenever monitoring is switched on, the same rules apply:
 
 1. **Baseline.** The first poll after switching on records every open issue, open PR and finished CI run as seen, and wakes nobody. Only events after that moment count.
-2. **Backlog is the admin’s call.** If the baseline holds open items, the transport posts one card: “presshub has 42 open issues and 3 open PRs. \[Triage backlog\] \[Ignore\]”. Triage backlog wakes the coordinator once, with the whole list, for one triage turn.
-3. **One turn per poll, with a cap.** New events in one poll are batched into a single wake listing all of them, not one turn per event. Each project also has an hourly cap on monitoring turns (`limits.monitor_turns_per_hour`, default 4). Events over the cap wait for the next allowed turn as one digest, and are never dropped.
-
+2. **Backlog is the admin’s call.** If the baseline holds open items, the transport posts one card: “presshub has 42 open issues and 3 open PRs. \[Triage backlog\] \[Ignore\]”. Triage backlog runs one explicit triage turn that may summarise and propose; it never `LINK`s or `ASSIGN`s an item before the admin approves it.
+3. **One card per poll, no turns, no cap needed.** New events in one poll are batched into one approval card, not one turn per event. Events queued under `limits.monitor_turns_per_hour` before this flow come out as cards on the next poll, not an “assign” wake; the setting remains accepted for compatibility but no longer gates cards or notices.
 4. **No members, no polling.** A project with `members: {}` is not polled, since it has no coordinator to wake. The baseline is taken when its first member is assigned.
 
 With these rules a new project can default to monitoring on.
@@ -257,8 +258,8 @@ Items marked Decided were settled by the admin on 17 Dec. Items still marked Pro
 1. **#811: merge as a stopgap, or close it?** Decided (admin, 17 Dec): merge it as a stopgap until slice 1; merged on 17 Dec. Its project picker is reused by the suggestion card.
 2. **Existing projects.** Decided (admin, 17 Dec): no migration. The swarm starts from a clean slate and projects are created again.
 3. **`workspace.root`.** #812 keeps it as an optional second root that overrides `cwd`. It is not needed: the Docker sandbox (`sandbox.backend: docker`, off by default today, on by default under this design) already mounts `cwd`, so projects under it work there too. Decided (admin, 17 Dec): remove `workspace.root`, so `cwd` is the only root, and have `check` refuse a config that still sets it.
-4. **Home topic for monitoring (#531).** Decided (admin, 17 Dec): wakes go to the project’s `home_topic`, and with none, to a card in General. Topics still get wakes for items linked to them.
-5. **Default monitoring.** Proposed: on for all projects, made safe by the baseline, the backlog card and the hourly cap.
+4. **Home topic for monitoring (#531).** Decided (admin, 17 Dec): monitoring cards and approved-item wakes go to the project’s `home_topic`, and with none, the card goes to General. Topics still get the information-only notices for items linked to them.
+5. **Default monitoring.** Proposed: on for all projects, made safe by the baseline, the backlog card, the admin approval cards and the no-turn notices.
 6. **Orphan coordinator.** Proposed: the swarm lease holder coordinates orphan topics. Alternative: no coordinator, every agent answers on its own alias only.
 7. **Scratch lifetime.** Proposed: `limits.scratch_days` 14.
 8. **Where this goes on GitHub.** Decided: a PR adding `docs/design/projects-and-topics.md`, plus a tracking issue listing the eight slices that links #531, #593 and #663 and supersedes #744’s remaining scope.

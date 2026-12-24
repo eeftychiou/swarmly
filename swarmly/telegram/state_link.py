@@ -791,6 +791,22 @@ class StateLink:
                            exc_info=True)
             return False
 
+    async def deny_item(self, repo: str, number: int, *, by: str = "",
+                        source: str = "card") -> bool:
+        """Record the admin's Dismiss for one GitHub item (#967)."""
+        from swarmly.state import approvals as approvals_mod
+        from swarmly.state.records import now_iso
+        store = self.store
+        if store is None or not getattr(store, "ready", False):
+            return False
+        try:
+            return await approvals_mod.record_denial(
+                store, repo, number, by=by, source=source, at=now_iso(self.clock))
+        except Exception:                          # noqa: BLE001 - denial write never fatal
+            logger.warning("registry: could not record denial for %s#%s", repo, number,
+                           exc_info=True)
+            return False
+
     async def note_admin_approvals(self, text: str, chat_id: int,
                                    thread_id: Optional[int],
                                    author_id: Optional[int] = None, *,

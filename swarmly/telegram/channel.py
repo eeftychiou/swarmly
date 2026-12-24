@@ -21073,6 +21073,13 @@ class AgentChannel:
             body = text or (f"{pkey} has {issue_count} open issues and {pr_count} open PRs.")
             brief = (f"GitHub monitoring backlog for {pkey} ({repo_text}):\n\n"
                      + fenced_titles(clean_items))
+        elif kind == cards_mod.APPROVAL:
+            title = f"New items in {pkey}"
+            body = text or cards_mod.render_approval(
+                cards_mod.Card(id="", kind=cards_mod.APPROVAL, chat_id=chat,
+                               project=pkey, items=clean_items, repo=repo_text))
+            brief = (f"New GitHub items awaiting approval in {pkey} ({repo_text}):\n\n"
+                     + fenced_titles(clean_items))
         else:
             title = f"New items in {pkey}"
             body = text or cards_mod.render_monitor(
@@ -21116,8 +21123,9 @@ class AgentChannel:
         text = (f"GitHub monitoring backlog for {card.project} ({card.repo}): "
                 f"{card.issue_count} open issues and {card.pr_count} open PRs.\n"
                 + fenced_titles(clean_items) + "\n"
-                "Triage the backlog and assign work to the swarm as needed; do not open "
-                "a topic on your own.")
+                "Summarise the backlog and propose which items should be approved; do not "
+                "LINK or ASSIGN until the admin approves an item, and do not open a topic "
+                "on your own.")
         incoming = IncomingMessage(
             text=f"{text}\n\n{guide_mod.guide_line()}", author_alias="GitHub",
             context_id=context_for(home, thread, home),
@@ -22104,6 +22112,8 @@ class AgentChannel:
             return cards_mod.render_general(card)
         if card.kind == cards_mod.MONITOR:
             return cards_mod.render_monitor(card)
+        if card.kind == cards_mod.APPROVAL:
+            return cards_mod.render_approval(card)
         if card.kind == cards_mod.BACKLOG:
             return cards_mod.render_backlog(card)
         if card.kind == cards_mod.CHOICE:
@@ -22146,9 +22156,12 @@ class AgentChannel:
         if message_id is not None:
             card.message_id = int(message_id)
             return card.message_id
+        tail = ("(The buttons could not be delivered; the admin can still approve items by "
+                "naming them in a message.)" if card.kind == cards_mod.APPROVAL
+                else "(The buttons could not be delivered; the admin can still ask for a "
+                     "topic with the command.)")
         return await self.send(
-            text + "\n\n(The buttons could not be delivered; the admin can still ask for a "
-                   "topic with the command.)",
+            text + "\n\n" + tail,
             chat_id=card.chat_id, thread_id=card.thread_id, notice=True)
 
     async def _edit_topic_card(self, card: cards_mod.Card, text: str) -> None:
@@ -22342,7 +22355,7 @@ class AgentChannel:
             is_admin = False
         if not is_admin:
             self.stats.ignored += 1
-            return "Only the admin can open topics."
+            return "Only the admin can answer this card."
         action, card_id, choice = parsed
         if (self._frozen or self._freeze_ref in SECURITY_FREEZE_REFS
                 or self._is_quarantined(self.config.identity.alias)):
@@ -22387,6 +22400,33 @@ class AgentChannel:
                     if refusal:
                         return refusal
                     return await self._card_open(card, project, user_id)
+                return "That action is not for this card."
+            if card.kind == cards_mod.APPROVAL:
+                if action == "approve":
+                    approved = await self._record_approval_decisions(
+                        card, user_id, approved=True)
+                    if card.items and not approved:
+                        return "Could not record the approval; try again in a moment."
+                    card.state = cards_mod.HANDLED
+                    self._save_topic_cards()
+                    await self._edit_topic_card(
+                        card, self._topic_card_text(card)
+                        + "\n\n✅ Approved by the admin.")
+                    await self._wake_approved_items(card, approved)
+                    logger.info("approval card %s approved by %s: %s",
+                                card.id, user_id,
+                                ", ".join(str(i.get("number")) for i in approved))
+                    return "Approved."
+                if action == "dismiss":
+                    await self._record_approval_decisions(
+                        card, user_id, approved=False)
+                    card.state = cards_mod.DISMISSED
+                    self._save_topic_cards()
+                    await self._edit_topic_card(
+                        card, self._topic_card_text(card)
+                        + "\n\n✖️ Dismissed by the admin.")
+                    logger.info("approval card %s dismissed by %s", card.id, user_id)
+                    return "Dismissed."
                 return "That action is not for this card."
             if action == "dismiss":
                 if card.kind == cards_mod.GENERAL:
@@ -22456,6 +22496,94 @@ class AgentChannel:
                     return "Pick a project or an orphan topic on the card."
                 return await self._open_general_card(card, choice, user_id)
             return "That card is not valid."
+
+    @staticmethod
+    def _approval_card_items(card: cards_mod.Card) -> List[Dict[str, Any]]:
+        """Structured ``{repo, number, kind, label}`` rows from an approval card."""
+        import re as _re
+        out: List[Dict[str, Any]] = []
+        repo = str(card.repo or "").strip()
+        if not repo:
+            return out
+        for raw in card.items or ():
+            label = str(raw or "").strip()
+            found = _re.match(r"^#(\d+)\b", label)
+            if found is None:
+                continue
+            kind = "pr" if label.lower().rstrip().endswith("(pr)") else "issue"
+            out.append({"repo": repo, "number": int(found.group(1)),
+                        "kind": kind, "label": label})
+        return out
+
+    async def _record_approval_decisions(self, card: cards_mod.Card, user_id: Any,
+                                         *, approved: bool) -> List[Dict[str, Any]]:
+        """Write the admin's tap into the shared approval store (#967)."""
+        items = self._approval_card_items(card)
+        by = f"admin:{user_id}" if user_id is not None else "admin"
+        store = getattr(self.state_link, "store", None)
+        has_store = bool(store is not None and getattr(store, "ready", False))
+        done: List[Dict[str, Any]] = []
+        for item in items:
+            if approved:
+                fn = getattr(self.state_link, "approve_item", None)
+                if not has_store:
+                    done.append(item)      # state store absent: the card still acts
+                    continue
+                ok = await fn(item["repo"], item["number"], by=by, source="card") \
+                    if callable(fn) else False
+                if ok:
+                    done.append(item)
+            else:
+                if not has_store:
+                    continue
+                fn = getattr(self.state_link, "deny_item", None)
+                if callable(fn):
+                    await fn(item["repo"], item["number"], by=by, source="card")
+        return done
+
+    async def _wake_approved_items(self, card: cards_mod.Card,
+                                   items: List[Dict[str, Any]]) -> Any:
+        """Wake the coordinator once for the items the admin just approved (#971)."""
+        if not items:
+            return None
+        project = self.effective_projects().get(card.project)
+        repo = str(card.repo or (getattr(project, "repo", "") if project else "") or "")
+        labels = [safe_title(item["label"]) for item in items]
+        text = (f"GitHub items approved by the admin for {card.project} ({repo}):\n"
+                + fenced_titles(labels) + "\n"
+                "Triage these approved items and assign them to the swarm as needed; "
+                "do not open a topic on your own.")
+        home = int(self.config.identity.home_channel_id or 0)
+        target = (project_fallback_topic(project, self.config.identity.home_channel_id)
+                  if project is not None else None)
+        chat_id, thread_id = target if target is not None else (
+            int(card.chat_id or home), card.thread_id)
+        try:
+            from swarmly.telegram.topics import context_for
+            adapter = self._adapter_for(chat_id, thread_id)
+            incoming = IncomingMessage(
+                text=f"{text}\n\n{guide_mod.guide_line()}",
+                author_alias="GitHub",
+                context_id=context_for(chat_id, thread_id, home),
+                project=(project.key if project is not None else card.project),
+                project_repo=repo)
+            admitted = getattr(self, "admitted", None)
+            if callable(admitted):
+                async with admitted(chat_id, thread_id):
+                    reply = await adapter.respond(incoming)
+            else:
+                reply = await adapter.respond(incoming)
+            if reply and getattr(reply, "text", None):
+                await self.send(reply.text, chat_id=chat_id, thread_id=thread_id,
+                                token=True)
+                if self.state_link.enabled:
+                    self.state_link.note_reply(
+                        chat_id, thread_id, reply.text,
+                        self._peer_handles_named(reply.text))
+            return reply
+        except Exception:                        # noqa: BLE001 - a card press never crashes
+            logger.warning("approval card %s: wake failed", card.id, exc_info=True)
+            return None
 
     def _card_event(self, card: cards_mod.Card) -> ChannelEvent:
         """The source message's event, rebuilt for a card's Open tap."""

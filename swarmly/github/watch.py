@@ -1754,12 +1754,6 @@ class GitHubWatcher:
                 logger.debug("github comment %s on %s#%s is the swarm's own; skipped",
                              cid, repo, number)
                 continue
-            failure_key = f"comment:{cid}"
-            if self.state.backing_off(failure_key):
-                logger.debug("comment %s on %s#%s is backing off after a failed turn",
-                             cid, repo, number)
-                outcome.turns_skipped += 1
-                break
             place = await self._event_place(project, repo, number)
             chat_id, thread_id = place
             blocked = self._refused_topic(chat_id, thread_id)
@@ -1777,64 +1771,17 @@ class GitHubWatcher:
                     f"{author or 'a contributor'}:\n{fenced_excerpt(body)}")
             if url:
                 text += f"\n{url}"
-            # #943: comment-driven turns have their own hourly bucket; over it, the
-            # comment waits in the persisted digest batch and is never marked processed.
-            if not self._comment_slot_open(pkey):
-                event = {
-                    "key": pending_key,
-                    "fingerprint": fingerprint,
-                    "text": text,
-                    "chat_id": int(chat_id),
-                    "thread_id": thread_id,
-                    "kind": "comment",
-                    "repo": repo,
-                    "cid": cid,
-                    "stamp": stamp,
-                }
-                self._defer_comment(pkey, event)
-                outcome.comment_deferred += 1
-                logger.info("comment %s on %s#%s deferred: %s at its hourly comment cap",
-                            cid, repo, number, pkey)
-                continue
-            try:
-                reply = await self._run_turn(project, chat_id, thread_id, text)
-            except Exception as exc:                       # noqa: BLE001 - one comment never kills a poll
-                outcome.errors.append(f"comment {cid} on {repo}#{number}: {exc}")
-                logger.exception("failed to deliver comment %s on %s#%s: %s",
-                                 cid, repo, number, exc)
-                reply = None
-            failed = (not getattr(reply, "ok", True)) if reply is not None else True
-            if not failed:
-                self.state.clear_failure(failure_key)
-                self.state.mark_comment(cid, stamp)
-                self.state.mark_comment_key(fingerprint, stamp)
-                advance(stamp)
-                self._record_comment_turn(pkey)
-                outcome.turns_queued += 1
-                outcome.delivered_topics.append(place)
-                logger.info("comment %s on %s#%s queued in %s/%s", cid, repo, number,
-                            chat_id, thread_id)
-                continue
-            reason = str(getattr(reply, "error", "") or "the turn did not complete") \
-                if reply is not None else "the turn raised"
-            attempts = self.state.record_failure(
-                failure_key, poll_minutes=self.config.github.poll_minutes)
-            if attempts >= MAX_TURN_ATTEMPTS:
-                self.state.mark_comment(cid, stamp)
-                self.state.mark_comment_key(fingerprint, stamp)
-                advance(stamp)
+            ok = await self._post_info_only(chat_id, thread_id, text)
+            if not ok:
                 outcome.errors.append(
-                    f"comment {cid} on {repo}#{number}: gave up after {attempts} failed "
-                    f"turns: {reason}")
-                logger.error("gave up on comment %s on %s#%s after %s failed turns: %s",
-                             cid, repo, number, attempts, reason)
-                continue
-            outcome.errors.append(
-                f"comment {cid} on {repo}#{number}: turn failed ({reason}); retry "
-                f"{attempts}/{MAX_TURN_ATTEMPTS}")
-            logger.warning("comment %s on %s#%s: turn failed (%s); retry %s/%s",
-                           cid, repo, number, reason, attempts, MAX_TURN_ATTEMPTS)
-            break
+                    f"comment {cid} on {repo}#{number}: could not post information notice")
+                break
+            self.state.mark_comment(cid, stamp)
+            self.state.mark_comment_key(fingerprint, stamp)
+            advance(stamp)
+            outcome.delivered_topics.append(place)
+            logger.info("comment %s on %s#%s posted as information only in %s/%s",
+                        cid, repo, number, chat_id, thread_id)
         if new_cursor and new_cursor != self.state.comment_cursors.get(repo):
             self.state.comment_cursors[repo] = new_cursor
 
@@ -1999,67 +1946,37 @@ class GitHubWatcher:
 
     async def _drain_comment_pending(self, project: Any,
                                      outcome: GitHubPollOutcome) -> None:
-        """Deliver queued comments as one digest per target topic when a slot is free (#943).
+        """Deliver queued comment events as information-only notices (#943 / #967).
 
-        A batch is acknowledged only after its digest turn succeeds; a failed digest stays
-        queued and is retried on a later poll.
+        Nothing waits on a model-turn cap any more: comments never start a turn, so each
+        pending event is posted once to its target topic and acknowledged.
         """
         pkey = str(project.key)
-        while True:
-            pending = [event for event in (self.state.comment_pending.get(pkey) or [])
-                       if isinstance(event, dict)]
-            if not pending:
-                return
-            cap = self._comment_cap()
-            if len(self._comment_turns_for(pkey)) >= cap:
-                logger.info("comments: %s at its hourly cap (%d); %d comment(s) wait as a "
-                            "digest", pkey, cap, len(pending))
-                return
-            place = (int(pending[0].get("chat_id") or 0), pending[0].get("thread_id"))
-            group: List[Dict[str, Any]] = []
-            rest: List[Dict[str, Any]] = []
-            for event in pending:
-                same_place = ((int(event.get("chat_id") or 0), event.get("thread_id"))
-                              == place)
-                if same_place and len(group) < COMMENT_DIGEST_MAX:
-                    group.append(event)
-                else:
-                    rest.append(event)
-            pieces = [str(event.get("text") or "") for event in group
-                      if str(event.get("text") or "")]
-            repo = str(getattr(project, "repo", "") or "")
-            text = (f"GitHub comment digest for {project.key} ({repo}): "
-                    f"{len(group)} comment event(s) held by the hourly cap.\n\n"
-                    + "\n\n".join(pieces))
-            if rest:
-                text += (f"\n\n{len(rest)} more wait for the next free comment-turn "
-                         "slot.")
-            try:
-                reply = await self._run_turn(project, place[0], place[1], text)
-            except Exception as exc:                   # noqa: BLE001 - one digest never kills a poll
-                outcome.errors.append(f"comment digest for {pkey}: {exc}")
-                logger.exception("failed to deliver comment digest for %s: %s", pkey, exc)
-                return
-            failed = (not getattr(reply, "ok", True)) if reply is not None else True
-            if failed:
-                reason = str(getattr(reply, "error", "") or "the turn did not complete") \
-                    if reply is not None else "the turn raised"
-                outcome.errors.append(
-                    f"comment digest for {pkey}: turn failed ({reason}); kept for retry")
-                logger.warning("comment digest for %s failed (%s); kept for retry",
-                               pkey, reason)
-                return
-            self._record_comment_turn(pkey)
-            if rest:
-                self.state.comment_pending[pkey] = rest
-            else:
-                self.state.comment_pending.pop(pkey, None)
-            for event in group:
+        pending = [event for event in (self.state.comment_pending.get(pkey) or [])
+                   if isinstance(event, dict)]
+        if not pending:
+            return
+        remaining: List[Dict[str, Any]] = []
+        for event in pending:
+            place = (int(event.get("chat_id") or 0), event.get("thread_id"))
+            text = str(event.get("text") or "")
+            if not text:
                 await self._ack_comment_event(event, outcome)
-            outcome.turns_queued += 1
+                continue
+            ok = await self._post_info_only(place[0], place[1], text)
+            if not ok:
+                remaining.append(event)
+                outcome.errors.append(
+                    f"comment digest for {pkey}: could not post information notice")
+                continue
+            await self._ack_comment_event(event, outcome)
             outcome.delivered_topics.append(place)
-            logger.info("comment digest for %s: %d comment(s) queued in %s/%s",
-                        pkey, len(group), place[0], place[1])
+            logger.info("comment digest for %s: posted one information-only notice in %s/%s",
+                        pkey, place[0], place[1])
+        if remaining:
+            self.state.comment_pending[pkey] = remaining
+        else:
+            self.state.comment_pending.pop(pkey, None)
 
     async def _list_open(self, repo: str, names: Tuple[str, ...]) -> Optional[List[Dict[str, Any]]]:
         for name in names:
@@ -2097,13 +2014,8 @@ class GitHubWatcher:
         logins = self._swarm_logins()
         if not logins:
             return False
-        label = str(getattr(self.config.github, "tracking_label", "") or "").strip().lower()
-        if label:
-            labels = issue.get("labels") or []
-            for item in labels:
-                name = (item.get("name") if isinstance(item, dict) else str(item or ""))
-                if str(name or "").strip().lower() == label:
-                    return True
+        if self._has_tracking_label(issue):
+            return True
         author_raw = issue.get("author")
         author = (author_raw.get("login") if isinstance(author_raw, dict)
                   else str(author_raw or ""))
@@ -2254,6 +2166,50 @@ class GitHubWatcher:
         event = f"#{number} {title} ({kind_word})".replace("  ", " ").strip()
         return token, label, event
 
+    def _approval_card_text(self, project: Any, events: List[str]) -> str:
+        repo = str(getattr(project, "repo", "") or "")
+        return (f"{len(events)} new GitHub item(s) in {project.key} ({repo}) need the "
+                f"admin's approval:\n{fenced_titles(events)}\n"
+                "Nothing is linked or assigned until the admin taps Approve.")
+
+    def _has_tracking_label(self, issue: Dict[str, Any]) -> bool:
+        label = str(getattr(self.config.github, "tracking_label", "") or "").strip().lower()
+        if not label:
+            return False
+        for item in issue.get("labels") or []:
+            name = (item.get("name") if isinstance(item, dict) else str(item or ""))
+            if str(name or "").strip().lower() == label:
+                return True
+        return False
+
+    def _item_approved(self, repo: str, number: int) -> bool:
+        from swarmly.state import approvals as approvals_mod
+        channel = self.channel
+        store = getattr(getattr(channel, "state_link", None), "store", None) \
+            if channel is not None else None
+        if store is None or not getattr(store, "ready", False):
+            return False
+        try:
+            return bool(approvals_mod.is_approved(store, repo, int(number)))
+        except Exception:                          # noqa: BLE001 - a lookup never kills a poll
+            return False
+
+    async def _post_info_only(self, chat_id: int, thread_id: Optional[int],
+                              text: str) -> bool:
+        """Post a GitHub comment/notification as information only -- no model turn."""
+        if self.channel is None:
+            return True      # standalone poll: nowhere to post, but the event is handled
+        send = getattr(self.channel, "send", None)
+        if not callable(send):
+            return False
+        body = "ℹ️ Information only (no turn) — " + str(text or "")
+        try:
+            await send(body, chat_id=chat_id, thread_id=thread_id, notice=True)
+            return True
+        except Exception:                          # noqa: BLE001 - a notice never fails a poll
+            logger.warning("github: could not post an information-only notice", exc_info=True)
+            return False
+
     def _monitor_text(self, project: Any, events: List[str], *, digest: bool) -> str:
         repo = str(project.repo or "")
         lead = (f"GitHub monitoring digest for {project.key} ({repo})" if digest
@@ -2308,8 +2264,9 @@ class GitHubWatcher:
         send = getattr(self.channel, "send", None)
         if not callable(send):
             return False
-        labels = ("[Open topic] [Dismiss]" if kind == "monitor"
-                  else "[Triage backlog] [Ignore]")
+        labels = ("[Approve] [Dismiss]" if kind == "approval"
+                  else ("[Open topic] [Dismiss]" if kind == "monitor"
+                        else "[Triage backlog] [Ignore]"))
         try:
             await send(f"{text}\n{labels}", chat_id=chat, thread_id=thread_id, notice=True)
             outcome.monitor_cards += 1
@@ -2392,50 +2349,62 @@ class GitHubWatcher:
         new_tokens = [token for token in all_tokens if token not in seen]
         if new_tokens:
             self.state.monitor_seen[pkey] = sorted(seen | current)
-        new_events: List[str] = []
+        repo = str(getattr(project, "repo", "") or "")
+        card_events: List[str] = []
         for detail, raw in issue_details:
             token, card_item, event = detail
-            if token in new_tokens and not self._own_issue(project, raw):
-                new_events.append(event)
+            if token not in new_tokens:
+                continue
+            try:
+                number = int(raw.get("number"))
+            except (TypeError, ValueError):
+                continue
+            if self._linked_topic(repo, number) is not None:
+                continue
+            if self._has_tracking_label(raw):
+                continue
+            if self._item_approved(repo, number):
+                continue
+            card_events.append(event)
+        from swarmly.state import approvals as approvals_mod
         for detail, raw in pr_details:
             token, card_item, event = detail
-            if token in new_tokens and not await self._route_new_pr(project, raw):
-                new_events.append(event)
+            if token not in new_tokens:
+                continue
+            try:
+                number = int(raw.get("number"))
+            except (TypeError, ValueError):
+                continue
+            if await self._linked_or_reopened_topic(repo, number) is not None:
+                continue
+            if self._is_swarm_pr_author(raw):
+                # #894/#886: reopen a closed linked parent first, so a body Part of/Closes
+                # reference can inherit the approved parent's approval before the card.
+                for parent in approvals_mod.parent_refs(raw.get("body") or ""):
+                    await self._linked_or_reopened_topic(repo, parent)
+                await self._record_inherited_approval(project, raw)
+                if self._item_approved(repo, number):
+                    await self._route_new_pr(project, raw)
+                    continue
+            elif self._item_approved(repo, number):
+                continue
+            card_events.append(event)
         pending = list(self.state.monitor_pending.get(pkey) or [])
-        if not new_events and not pending:
+        if not card_events and not pending:
             return
-        events = pending + [e for e in new_events if e not in pending]
+        events = pending + [e for e in card_events if e not in pending]
         home = self._home_place(project)
-        if home is None:
-            # No home topic: one General card per poll, listing every new item; no wake.
-            text = self._new_items_text(project, events)
-            await self._post_monitor_card(
-                project, "monitor", items=events, text=text,
-                chat_id=int(self.config.identity.home_channel_id or 0), thread_id=None,
-                outcome=outcome)
-            self.state.monitor_pending.pop(pkey, None)
-            return
-        now = self._now()
-        turns = [float(t) for t in self.state.monitor_turns.get(pkey, [])
-                 if now - float(t) < 3600.0]
-        cap = self._monitor_cap()
-        if len(turns) >= cap:
-            self.state.monitor_turns[pkey] = turns
+        chat = home[0] if home else int(self.config.identity.home_channel_id or 0)
+        thread = home[1] if home else None
+        if not chat:
             self.state.monitor_pending[pkey] = events
-            outcome.monitor_deferred += len(new_events)
-            logger.info("monitoring: %s at its hourly cap (%d); %d event(s) wait as a digest",
-                        pkey, cap, len(events))
             return
-        digest = bool(pending)
-        text = self._monitor_text(project, events, digest=digest)
-        ok = await self._run_monitor_wake(project, router, home[0], home[1], text, outcome)
-        turns.append(now)
-        self.state.monitor_turns[pkey] = turns[-50:]
+        text = self._approval_card_text(project, events)
+        ok = await self._post_monitor_card(
+            project, "approval", items=events, text=text,
+            chat_id=chat, thread_id=thread, outcome=outcome)
         if ok:
             self.state.monitor_pending.pop(pkey, None)
-            outcome.turns_queued += 1
-            outcome.monitor_wakes += 1
-            outcome.delivered_topics.append(home)
         else:
             self.state.monitor_pending[pkey] = events
 
@@ -2621,68 +2590,28 @@ class GitHubWatcher:
                 if link:
                     turn_text += f"\n{link}"
 
-                # The topic explicitly linked to this repo and number gets the turn, else the
-                # project's home topic, else General: live, round 5.5, a CI failure on #230
-                # was answered in General while the PR's work ran in its round topic.
+                # The topic explicitly linked to this repo and number gets the notice, else
+                # the project's home topic, else General (#866/#875/#886). Comments and
+                # notifications are information only and never start a model turn (#967).
                 turn_chat, turn_thread = place
                 try:
-                    ctx_ok = await self._run_turn_precheck(turn_chat, turn_thread, notif, outcome)
+                    ctx_ok = await self._run_turn_precheck(turn_chat, turn_thread,
+                                                           notif, outcome)
                     if not ctx_ok:
                         continue
-                    # #943: a comment-driven notification shares the project's comment-turn
-                    # bucket; over the cap it waits in the persisted digest batch unread.
-                    if comment_driven and not self._comment_slot_open(pkey):
-                        event = {
-                            "key": f"notification:{notif.id}:{notif.updated_at}",
-                            "fingerprint": fingerprint,
-                            "text": turn_text,
-                            "chat_id": int(turn_chat),
-                            "thread_id": turn_thread,
-                            "kind": "notification",
-                            "repo": repo,
-                            "notif_id": notif.id,
-                            "notif_updated": notif.updated_at,
-                        }
-                        self._defer_comment(pkey, event)
-                        outcome.comment_deferred += 1
-                        logger.info("notification %s deferred: %s at its hourly comment cap",
-                                    notif.id, pkey)
+                    ok = await self._post_info_only(turn_chat, turn_thread, turn_text)
+                    if not ok:
+                        outcome.errors.append(
+                            f"notification {notif.id}: could not post information notice")
                         continue
-                    reply = await self._run_turn(project, turn_chat, turn_thread, turn_text)
-                    if not getattr(reply, "ok", True):
-                        # The runtime failed the turn (2.12): the notification stays unread so
-                        # the next poll retries it -- not marked read, not marked processed --
-                        # and it backs off instead of retrying every poll. After
-                        # MAX_TURN_ATTEMPTS it is given up loudly.
-                        failed = str(getattr(reply, "error", "") or "the turn did not complete")
-                        attempts = self.state.record_failure(
-                            notif.id, poll_minutes=self.config.github.poll_minutes)
-                        if attempts >= MAX_TURN_ATTEMPTS:
-                            self.state.mark_processed(notif.id, notif.updated_at)
-                            if self.config.github.mark_read:
-                                await self._gh(self.client.mark_notification_read, notif.id)
-                            outcome.errors.append(
-                                f"notification {notif.id}: gave up after {attempts} failed "
-                                f"turns: {failed}")
-                            logger.error("gave up on notification %s after %s failed turns: %s",
-                                         notif.id, attempts, failed)
-                        else:
-                            outcome.errors.append(
-                                f"notification {notif.id}: turn failed ({failed}); left unread, "
-                                f"retry {attempts}/{MAX_TURN_ATTEMPTS}")
-                            logger.warning("notification %s: turn failed (%s); retry %s/%s",
-                                           notif.id, failed, attempts, MAX_TURN_ATTEMPTS)
-                        continue
-
                     self.state.mark_processed(notif.id, notif.updated_at)
                     if fingerprint:
                         self.state.mark_comment_key(fingerprint, notif.updated_at)
-                    if comment_driven:
-                        self._record_comment_turn(pkey)
                     if self.config.github.mark_read:
                         await self._gh(self.client.mark_notification_read, notif.id)
-                    outcome.turns_queued += 1
                     outcome.delivered_topics.append((turn_chat, turn_thread))
+                    logger.info("notification %s posted as information only in %s/%s",
+                                notif.id, turn_chat, turn_thread)
                 except Exception as exc:
                     outcome.errors.append(f"notification {notif.id}: {exc}")
                     logger.exception("failed to process notification %s: %s", notif.id, exc)
