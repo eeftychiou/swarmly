@@ -6482,7 +6482,33 @@ class AgentChannel:
             drift_resets_today=drift_resets_today, drift_standing=drift_standing,
             drift_kind=drift_kind, drift_age=drift_age,
             can_sign_release=self._can_publish_signed_release(),
-            pending_approvals=self.pending_approvals_summary())
+            pending_approvals=self.pending_approvals_summary(),
+            quarantined=self._quarantine_vouches())
+
+    def _quarantine_vouches(self) -> Tuple[str, ...]:
+        """Digests of quarantines this bot verified directly from own inbound evidence (#958)."""
+        from swarmly.telegram import webui
+        me = str(self.config.identity.alias or "").strip().lower()
+        digests: Set[str] = set()
+        for key, own in list((getattr(self, "_inbound_evidence", None) or {}).items()):
+            if not (isinstance(key, tuple) and len(key) == 2 and isinstance(own, dict)):
+                continue
+            chat_id, message_id = key
+            target_alias = str(own.get("sender") or "").strip().lower()
+            sender_id = own.get("sender_id")
+            evidence = own.get("evidence")
+            if not target_alias or target_alias == me or not evidence:
+                continue
+            event_id = f"{chat_id}:{message_id}"
+            card = (getattr(self, "_quarantine_cards", None) or {}).get(event_id)
+            if isinstance(card, dict) and card.get("used"):
+                continue
+            if self._quarantine_released_event({"event": event_id}, target_alias):
+                continue
+            digests.add(webui.quarantine_vouch_digest(
+                target_alias, event_id, chat_id, message_id, sender_id,
+                evidence, reason="honeytoken"))
+        return tuple(sorted(digests)[:snapshot_mod.MAX_QUARANTINE_VOUCHES])
 
     def pending_approvals_summary(self) -> List[Dict[str, Any]]:
         """Whitelisted summary of live Admin inbox / approval cards for this bot (#951)."""

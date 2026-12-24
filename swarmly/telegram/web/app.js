@@ -949,6 +949,7 @@ function inboxBoard(inbox) {
   quar.forEach((q) => {
     const text = "Quarantined: " + (q.aliases || []).join(", ")
       + " · " + (q.reason || "honeytoken")
+      + (q.reporters && q.reporters.length ? " · reported by " + q.reporters.join(", ") : "")
       + (q.event_token ? " · " + q.event_token : "");
     box.append(el("div", "row", text));
   });

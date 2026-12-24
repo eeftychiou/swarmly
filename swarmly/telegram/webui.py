@@ -1098,6 +1098,28 @@ def verify_quarantine_record(
     return False
 
 
+def quarantine_vouch_digest(
+    alias: Any,
+    event: Any,
+    chat_id: Any,
+    message_id: Any,
+    sender_id: Any,
+    evidence: Any,
+    reason: Any = "honeytoken",
+) -> str:
+    """Canonical SHA-256 digest binding a quarantine vouch to all displayed/checked fields (#958)."""
+    payload = json.dumps({
+        "alias": str(alias or "").strip().lower(),
+        "event": str(event or "").strip(),
+        "chat_id": str(chat_id),
+        "message_id": str(message_id),
+        "sender_id": str(sender_id),
+        "evidence": sorted({str(item) for item in (evidence or ()) if isinstance(item, str)}),
+        "reason": str(reason or "honeytoken").strip(),
+    }, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def fold_quarantine_view(
     shared: Optional[Mapping[str, Any]], *,
     sticky: Optional[Mapping[str, Any]] = None,
@@ -1232,8 +1254,16 @@ def inbox_view(
             "since": _num(rec.get("since")),
             "event_token": hashlib.sha256(ev.encode("utf-8")).hexdigest()[:12],
             "reason": safe_title(str(rec.get("reason") or "honeytoken")),
+            "reporters": set(),
         })
         bucket["aliases"].add(str(alias).strip().lower())
+        writer = str(rec.get("_writer") or "").strip().lower()
+        if writer:
+            bucket["reporters"].add(writer)
+        for v in (rec.get("_vouchers") or ()):
+            name = str(v or "").strip().lower()
+            if name:
+                bucket["reporters"].add(name)
         if _num(rec.get("since")) and (not bucket["since"] or _num(rec.get("since")) < bucket["since"]):
             bucket["since"] = _num(rec.get("since"))
     quarantined = [
@@ -1242,6 +1272,7 @@ def inbox_view(
             "since": v["since"],
             "event_token": v["event_token"],
             "reason": v["reason"],
+            "reporters": sorted(v["reporters"]),
         }
         for v in sorted(by_event.values(), key=lambda x: (x["since"], x["event_token"]))
     ]

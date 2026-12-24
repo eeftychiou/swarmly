@@ -107,6 +107,7 @@ class DeskState:
             self.link.store = store
         now = self.clock()
         self.presence = Presence(now, down_after=DOWN_AFTER_SECONDS, grace=GRACE_SECONDS)
+        self._telegram_pulses: Dict[str, Any] = {}
 
     # -- lifecycle ---------------------------------------------------------------------
     async def start(self) -> None:
@@ -183,6 +184,17 @@ class DeskState:
             auth_alias = sender_handle or pulse.alias
         if auth_alias:
             pulse = dataclasses.replace(pulse, alias=auth_alias)
+        if resolved and isinstance(pulse.status, dict):
+            from swarmly.telegram.snapshot import Snapshot
+            try:
+                snap = Snapshot.from_dict(pulse.status)
+            except ValueError:
+                snap = None
+            if (snap is not None and float(pulse.at or 0.0) <= now + 60.0
+                    and float(snap.at or 0.0) <= now + 60.0):
+                if not hasattr(self, "_telegram_pulses"):
+                    self._telegram_pulses = {}
+                self._telegram_pulses[resolved.lower()] = (float(now), snap)
         self.presence.note(pulse, seen_at=now)
         return True
 
@@ -280,12 +292,40 @@ class DeskState:
         ).strip()
         desk_alias = str(getattr(self.config, "name", "") or "").strip().lower()
         channel_verify = getattr(self.channel, "_quarantine_verified", None)
+        now = float(self.clock())
+        digest_vouchers: Dict[str, set[str]] = {}
+        for voucher, entry in list(getattr(self, "_telegram_pulses", {}).items()):
+            receipt_at, snap = entry
+            ttl = max(DOWN_AFTER_SECONDS, float(getattr(snap, "every", 0.0) or 0.0) * 3.0)
+            if now - float(receipt_at) > ttl:
+                continue
+            if float(getattr(snap, "at", 0.0) or 0.0) > now + 60.0:
+                continue
+            for digest in (getattr(snap, "quarantined", ()) or ()):
+                digest_vouchers.setdefault(digest, set()).add(voucher)
+        matched_vouchers: Dict[str, List[str]] = {}
 
         def _verify(alias: str, record: Any) -> bool:
             if callable(channel_verify):
                 return bool(channel_verify(alias, record))
-            return webui.verify_quarantine_record(
-                alias, record, desk_alias=desk_alias, allow_peer_inbound=False)
+            if webui.verify_quarantine_record(
+                    alias, record, desk_alias=desk_alias, allow_peer_inbound=False):
+                return True
+            if not webui.verify_quarantine_record(
+                    alias, record, desk_alias=desk_alias, allow_peer_inbound=True):
+                return False
+            alias_l = str(alias or "").strip().lower()
+            writer = str((record or {}).get("_writer") or "").strip().lower()
+            digest = webui.quarantine_vouch_digest(
+                alias_l, record.get("event"), record.get("chat_id"),
+                record.get("message_id"), record.get("sender_id"),
+                record.get("evidence"), reason=record.get("reason") or "honeytoken")
+            vouchers = {v for v in digest_vouchers.get(digest, ())
+                        if v != alias_l and v != writer}
+            if not vouchers:
+                return False
+            matched_vouchers[alias_l] = sorted(vouchers)
+            return True
 
         def _released(record: Any, alias: str) -> bool:
             ev = str((record or {}).get("event") or "").strip()
@@ -295,11 +335,16 @@ class DeskState:
             return bool(isinstance(rel, dict) and admin_release.verify_release(
                 rel, ev, public_key, alias=str(alias or "").strip().lower()))
 
-        return webui.fold_quarantine_view(
+        folded = webui.fold_quarantine_view(
             shared,
             released_fn=_released,
             verify_fn=_verify,
         )
+        for alias_k, rec in folded.items():
+            v = matched_vouchers.get(str(alias_k).strip().lower())
+            if v:
+                rec["_vouchers"] = v
+        return folded
 
     def admin_inbox_topic_id(self) -> Optional[int]:
         """Bound Admin inbox topic id from the store or config (#951)."""
