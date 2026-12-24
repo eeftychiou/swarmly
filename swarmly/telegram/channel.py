@@ -40,6 +40,7 @@ import threading
 import types
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
 import time
+import uuid
 import dataclasses
 from collections import deque
 from dataclasses import dataclass, field
@@ -1316,6 +1317,8 @@ class AgentChannel:
         self._ack_announced: Dict[str, int] = {}
         self._ack_attempted: Dict[str, int] = {}
         self._ack_task: Optional[asyncio.Task] = None
+        #: The last desk pulse's authenticated spool ack map (#701): alias (lower) -> turn id.
+        self._desk_spool_acks: Dict[str, str] = {}
         #: Issue #64: the timer that deletes this transport's own expired notices in General.
         self._ephemeral_task: Optional[asyncio.Task] = None
         #: Issue #81: the timer that fires this bot's own WAKE timers, with no model turn.
@@ -6153,6 +6156,8 @@ class AgentChannel:
                 pulse = None
             if pulse is not None:
                 self._freeze_from_pulse(alias, pulse)
+                if desk and self._is_desk_event(event):
+                    self._remember_desk_acks(pulse.status)
             if pulse is None:
                 # A pulse we cannot parse is still a sign of life; only its detail is lost.
                 logger.warning("presence: unreadable pulse from %s; counting it as liveness",
@@ -6246,6 +6251,60 @@ class AgentChannel:
         self._save_presence()
         return done
 
+    def _pulse_wire(self, pulse: Pulse) -> str:
+        """The exact ``STATUS intent=PULSE`` Telegram line for *pulse* (for the #701 cap)."""
+        return format_message(
+            Envelope(type=MessageType.STATUS, to="*", intent="PULSE",
+                     ref=self._alias_ref(), rev=self._running_revision),
+            json.dumps(pulse.to_dict(), sort_keys=True, separators=(",", ":")))
+
+    def _remember_desk_acks(self, status: Any) -> None:
+        """Keep a desk's authenticated ``spool_acks`` map; ignore a malformed one (#701)."""
+        if not isinstance(status, dict) or "spool_acks" not in status:
+            return
+        raw = status.get("spool_acks")
+        if not isinstance(raw, dict):
+            logger.warning("presence: ignoring a malformed desk spool_acks map")
+            return
+        clean: Dict[str, str] = {}
+        for alias, cursor in raw.items():
+            if (not isinstance(alias, str) or not alias.strip() or len(alias) > 128
+                    or not isinstance(cursor, str) or not cursor.strip()
+                    or len(cursor) > usage_mod.SPOOL_ID_CHARS):
+                logger.warning("presence: ignoring a malformed desk spool_acks entry")
+                return
+            clean[alias.strip().lower()] = cursor
+        self._desk_spool_acks = clean
+
+    def _attach_spool(self, pulse: Pulse, status: Dict[str, Any]) -> None:
+        """Put unacked spool rows in *status* within the whole-line #701 budget."""
+        if not self.desk_alias():
+            return
+        try:
+            ledger = self.usage_ledger()
+        except Exception:                              # noqa: BLE001 - a pulse must go out
+            logger.debug("heartbeat: no usage ledger for the spool", exc_info=True)
+            return
+        if ledger is None:
+            return
+        try:
+            ack = self._desk_spool_acks.get(
+                str(self.config.identity.alias or "").strip().lstrip("@").lower(), "")
+            unacked = ledger.unacked(ack)
+        except Exception:                              # noqa: BLE001 - malformed local ledger
+            logger.warning("heartbeat: could not read the spool for the pulse", exc_info=True)
+            return
+        spool: Dict[str, Any] = {"cursor": ledger.cursor(), "rows": []}
+        status["spool"] = spool                             # cursor is always sent
+        if not unacked:
+            return                                     # no rows while everything is acked
+        for _spool_id, entry in unacked[:usage_mod.SPOOL_BATCH]:
+            row = usage_mod.to_spool_row(entry)
+            spool["rows"].append(row)
+            if utf16_length(self._pulse_wire(pulse)) > usage_mod.SPOOL_MAX_PULSE_CHARS:
+                spool["rows"].pop()
+                break
+
     def own_pulse(self, now: float) -> Pulse:
         """This bot's heartbeat for *now*: what it is running, and since when.
 
@@ -6282,12 +6341,14 @@ class AgentChannel:
             status["usage"] = usage
         held = ({"at": float(self._hold.get("at") or 0.0),
                  "reason": str(self._hold.get("reason") or "")} if self._hold else None)
-        return Pulse(alias=self.config.identity.alias, at=now, rev=self._running_revision,
-                     role=self._role_name() if self.config.identity.role else "", term=term,
-                     busy_since=now - max(durations) if durations else None,
-                     # A bot finishing its last turn before a pause takes no new work either.
-                     frozen=bool(self._frozen or self._pause_pending), status=status, held=held,
-                     released_at=None if self._hold else (self._hold_released_at or None))
+        pulse = Pulse(alias=self.config.identity.alias, at=now, rev=self._running_revision,
+                      role=self._role_name() if self.config.identity.role else "", term=term,
+                      busy_since=now - max(durations) if durations else None,
+                      # A bot finishing its last turn before a pause takes no new work either.
+                      frozen=bool(self._frozen or self._pause_pending), status=status, held=held,
+                      released_at=None if self._hold else (self._hold_released_at or None))
+        self._attach_spool(pulse, status)
+        return pulse
 
     def _pulse_usage(self, now: float, *, advance: bool = True) -> Dict[str, Any]:
         """What this bot spent, from its own turn ledger: since the last beat and today (UTC).
@@ -6690,12 +6751,14 @@ class AgentChannel:
                 alias=self.config.identity.alias, started=started, ended=ended,
                 topic=topic, reply=reply)
             detail = context if isinstance(context, dict) else self._turn_context(event)
+            turn_id = str(detail.get("turn_id") or "").strip() or uuid.uuid4().hex
             entry = dataclasses.replace(
                 entry, model=entry.model or str(self.config.adapter.model or ""),
                 project=str(detail.get("project") or ""),
                 role=str(detail.get("role") or ""),
                 adapter=str(detail.get("adapter") or ""),
-                account=str(detail.get("account") or ""))
+                account=str(detail.get("account") or ""),
+                turn_id=turn_id)
             entry = self._estimate_entry_cost(entry)
             return self.usage_ledger().append(entry)
         except Exception:                                  # noqa: BLE001 - accounting is a bonus
@@ -9505,10 +9568,7 @@ class AgentChannel:
             self._save_presence()
             said = f"pulse ref rev={pulse.rev or '?'} busy_since={pulse.busy_since} peers={counted}"
         else:
-            line = format_message(Envelope(type=MessageType.STATUS, to="*", intent="PULSE",
-                                           ref=self._alias_ref(), rev=self._running_revision),
-                                  json.dumps(pulse.to_dict(), sort_keys=True,
-                                             separators=(",", ":")))
+            line = self._pulse_wire(pulse)
             how = await self._publish_pulse_line(line)
             said = f"pulse {how} rev={pulse.rev or '?'} busy_since={pulse.busy_since}"
         await self.check_peer_liveness(now=moment)
@@ -18253,6 +18313,8 @@ class AgentChannel:
         wall_started = time.time()
         # §7.2: the billing context is fixed when the turn starts, before the model runs.
         context = self._turn_context(event)
+        # #701: the desk's de-duplication key, made once at turn start for every outcome.
+        context["turn_id"] = uuid.uuid4().hex
         was_coordinator = self.is_routing_coordinator(event.chat_id, event.thread_id)
         if (event.thread_id is not None
                 and self.router.project_for(event.chat_id, event.thread_id) is not None):

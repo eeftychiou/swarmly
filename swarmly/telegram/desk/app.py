@@ -155,6 +155,19 @@ class DeskApp:
         status = Snapshot(alias=alias, state="idle", at=moment, every=PULSE_SECONDS,
                           rev="", topic="general").to_dict()
         status["desk"] = True
+        getter = getattr(self.state, "spool_acks", None) if self.state is not None else None
+        if callable(getter):
+            try:
+                acks = getter()
+            except Exception:                      # noqa: BLE001 - a pulse must go out
+                logger.warning("desk: could not read the spool acks", exc_info=True)
+                acks = None
+            if isinstance(acks, dict):
+                status["spool_acks"] = {str(name): str(cursor)
+                                        for name, cursor in acks.items()
+                                        if isinstance(name, str) and name.strip()
+                                        and isinstance(cursor, str) and cursor.strip()
+                                        and len(name) <= 128 and len(cursor) <= 64}
         return Pulse(alias=alias, at=moment, role="desk", status=status)
 
     def pulse_line(self, *, now: Optional[float] = None) -> str:

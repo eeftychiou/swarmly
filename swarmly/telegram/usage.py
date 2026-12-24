@@ -23,7 +23,9 @@ to post in the group and to hand to a dashboard (#117).
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import os
 import time
 from dataclasses import dataclass, field
@@ -34,6 +36,14 @@ from swarmly.telegram import prices as prices_mod
 
 #: Rows kept on disk. A busy round is tens of rows; this is a fortnight of a very busy bot.
 MAX_ROWS = 2000
+
+#: Spool wire (#701): at most this many compact rows per pulse, in a whole Telegram pulse
+#: line of at most this many UTF-16 code units (the cap leaves room below Telegram's 4096).
+SPOOL_BATCH = 10
+SPOOL_MAX_PULSE_CHARS = 3800
+#: Wire field length caps (#701 security): the id may be a uuid or the legacy digest.
+SPOOL_ID_CHARS = 64
+SPOOL_TEXT_CHARS = 128
 
 #: Outcomes a row can have. ``ok`` is a completed turn; the rest explain themselves.
 OK = "ok"
@@ -354,6 +364,17 @@ class Ledger:
     def since(self, moment: float) -> List[Entry]:
         return [row for row in self.entries if row.started >= moment]
 
+    # -- the desk spool cursor (#701) --------------------------------------------------
+    def spool_rows(self) -> List[Tuple[str, Entry]]:
+        return [(entry_spool_id(entry), entry) for entry in self.entries]
+
+    def cursor(self) -> Optional[str]:
+        rows = self.spool_rows()
+        return rows[-1][0] if rows else None
+
+    def unacked(self, ack: str = "") -> List[Tuple[str, Entry]]:
+        return spool_after(self.entries, ack)
+
     def totals(self, moment: float = 0.0) -> Dict[str, Any]:
         """Tokens and cost over the rows since *moment*, with unknowns still unknown.
 
@@ -417,6 +438,167 @@ class Ledger:
                          f"{time.strftime('%Y-%m-%d %H:%MZ', time.gmtime(self.entries[0].started))}"
                          f" ({self.dropped} older rows dropped)")
         return "\n".join(lines)
+
+
+# -- spool wire (#701) ---------------------------------------------------------------
+#: Short wire keys -> Entry fields. The long Entry.to_dict keys are accepted too so a
+#: sender/tester can send a full row; the encoder always emits the compact short keys.
+_SPOOL_KEYS: Tuple[Tuple[str, str], ...] = (
+    ("id", "turn_id"), ("s", "started"), ("e", "ended"), ("o", "outcome"),
+    ("t", "topic"), ("m", "model"), ("p", "project"), ("r", "role"), ("a", "adapter"),
+    ("c", "account"), ("n", "tokens_in"), ("f", "tokens_fresh_in"),
+    ("cr", "tokens_cache_read"), ("cw", "tokens_cache_write"), ("no", "tokens_out"),
+    ("nr", "tokens_reasoning"), ("u", "cost_usd"), ("k", "cost_kind"),
+    ("ce", "cost_est_usd"), ("ap", "cost_est_approx"), ("pi", "price_id"),
+    ("ql", "quota_left"), ("qr", "quota_resets_at"),
+)
+_SPOOL_SHORT = dict(_SPOOL_KEYS)
+_SPOOL_FULL = {field: field for _, field in _SPOOL_KEYS}
+_SPOOL_ALLOWED = set(_SPOOL_SHORT) | set(_SPOOL_FULL) | {"alias"}
+_SPOOL_COUNT_FIELDS = frozenset(("tokens_in", "tokens_fresh_in", "tokens_cache_read",
+                                 "tokens_cache_write", "tokens_out", "tokens_reasoning"))
+
+
+def _norm_alias(value: Any) -> str:
+    return str(value or "").strip().lstrip("@").lower()
+
+
+def entry_spool_id(entry: Entry) -> str:
+    """The stable spool id of a row: its turn_id, or a deterministic id for old rows."""
+    turn_id = str(entry.turn_id or "").strip()
+    if turn_id:
+        return turn_id
+    canonical = json.dumps(entry.to_dict(), sort_keys=True, separators=(",", ":"))
+    return "lg_" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:20]
+
+
+def spool_cursor(entries: Iterable[Entry]) -> Optional[str]:
+    """The id of the last row in append order, or None for an empty spool."""
+    last: Optional[str] = None
+    for entry in entries:
+        last = entry_spool_id(entry)
+    return last
+
+
+def spool_after(entries: Iterable[Entry], ack: str = "") -> List[Tuple[str, Entry]]:
+    """Rows after *ack* in append order; an unknown/rotated ack returns all retained rows."""
+    rows = [(entry_spool_id(entry), entry) for entry in entries]
+    acked = str(ack or "").strip()
+    if acked:
+        for index, (spool_id, _entry) in enumerate(rows):
+            if spool_id == acked:
+                return rows[index + 1:]
+        return rows
+    return rows
+
+
+def to_spool_row(entry: Entry) -> Dict[str, Any]:
+    """Encode an Entry for the pulse wire: short keys, defaults/nulls omitted, zeros kept."""
+    wire: Dict[str, Any] = {"id": entry_spool_id(entry), "s": float(entry.started)}
+    if entry.ended:
+        wire["e"] = float(entry.ended)
+    if entry.outcome and entry.outcome != OK:
+        wire["o"] = entry.outcome
+    if entry.topic and entry.topic != "general":
+        wire["t"] = entry.topic
+    for short, field_name in _SPOOL_KEYS:
+        if short in ("id", "s", "e", "o", "t"):
+            continue
+        value = getattr(entry, field_name)
+        if field_name == "cost_est_approx":
+            if value is True:
+                wire[short] = True
+            continue
+        if value is None or value == "":
+            continue
+        wire[short] = value
+    return wire
+
+
+def _spool_text(raw: Dict[str, Any], field_name: str, default: str = "") -> str:
+    value = raw.get(field_name, default)
+    if value is None:
+        value = default
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string")
+    if len(value) > SPOOL_TEXT_CHARS:
+        raise ValueError(f"{field_name} is longer than {SPOOL_TEXT_CHARS} chars")
+    return value
+
+
+def _spool_number(raw: Dict[str, Any], field_name: str, *, required: bool = False,
+                  integer: bool = False) -> Optional[float]:
+    if field_name not in raw or raw.get(field_name) is None:
+        if required:
+            raise ValueError(f"{field_name} is required")
+        return None
+    value = raw.get(field_name)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} must be a number")
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        raise ValueError(f"{field_name} must be finite and non-negative")
+    if integer:
+        if not number.is_integer():
+            raise ValueError(f"{field_name} must be an integer")
+        return int(number)
+    return number
+
+
+def from_spool_row(data: Any, *, alias: str) -> Entry:
+    """Decode and validate one spool wire row (#701).
+
+    The desk credits the row to the verified sender *alias*, never the body. Raises
+    ValueError on an unknown key, an over-long string, a non-finite/negative number, a
+    missing id, or an embedded alias that conflicts with the sender.
+    """
+    if not isinstance(data, dict):
+        raise ValueError("a spool row must be an object")
+    sender = _norm_alias(alias)
+    if not sender:
+        raise ValueError("a spool row needs a verified sender alias")
+    fields: Dict[str, Any] = {}
+    for key, value in data.items():
+        if key not in _SPOOL_ALLOWED:
+            raise ValueError(f"unknown spool field {key!r}")
+        field_name = _SPOOL_SHORT.get(key, _SPOOL_FULL.get(key, key))
+        if field_name in fields and fields[field_name] != value:
+            raise ValueError(f"conflicting values for {field_name}")
+        fields[field_name] = value
+    embedded = fields.pop("alias", None)
+    if embedded is not None:
+        if not isinstance(embedded, str) or len(embedded) > SPOOL_TEXT_CHARS:
+            raise ValueError("alias must be a short string")
+        if _norm_alias(embedded) != sender:
+            raise ValueError("the row alias conflicts with the verified sender")
+    turn_id = fields.get("turn_id")
+    if not isinstance(turn_id, str) or not turn_id.strip():
+        raise ValueError("turn_id is required")
+    if len(turn_id) > SPOOL_ID_CHARS:
+        raise ValueError(f"turn_id is longer than {SPOOL_ID_CHARS} chars")
+    values: Dict[str, Any] = {
+        "alias": str(alias).strip(),
+        "started": _spool_number(fields, "started", required=True),
+        "ended": _spool_number(fields, "ended") or 0.0,
+        "topic": _spool_text(fields, "topic") or "general",
+        "outcome": _spool_text(fields, "outcome") or OK,
+        "turn_id": turn_id.strip(),
+    }
+    for field_name in ("model", "project", "role", "adapter", "account", "price_id"):
+        values[field_name] = _spool_text(fields, field_name)
+    cost_kind = _spool_text(fields, "cost_kind")
+    values["cost_kind"] = _cost_kind(cost_kind)
+    if cost_kind and values["cost_kind"] is None:
+        raise ValueError("cost_kind is not a known kind")
+    for field_name in _SPOOL_COUNT_FIELDS:
+        values[field_name] = _spool_number(fields, field_name, integer=True)
+    for field_name in ("cost_usd", "cost_est_usd", "quota_left", "quota_resets_at"):
+        values[field_name] = _spool_number(fields, field_name)
+    approx = fields.get("cost_est_approx", False)
+    if not isinstance(approx, bool):
+        raise ValueError("cost_est_approx must be a boolean")
+    values["cost_est_approx"] = approx
+    return Entry(**values)
 
 
 def _number(value: Any) -> Optional[float]:
