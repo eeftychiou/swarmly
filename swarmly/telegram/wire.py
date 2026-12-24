@@ -204,7 +204,8 @@ def utf16_length(text: str) -> int:
 
 
 def addressed(text: str, username: str, alias: Optional[str] = None,
-              aliases: Iterable[str] = ()) -> Tuple[str, List[Dict[str, Any]]]:
+              aliases: Iterable[str] = (), *,
+              address_text: Optional[str] = None) -> Tuple[str, List[Dict[str, Any]]]:
     """Return ``(text, entities)`` for a message meant to reach *username*'s bot.
 
     Telegram resolves neither aliases nor plain-text usernames: a mention only exists as an
@@ -220,9 +221,12 @@ def addressed(text: str, username: str, alias: Optional[str] = None,
     if not text:
         return text, []
     body = text
+    probe = text if address_text is None else str(address_text)
     # An entity can only cover characters that exist: the handle must be in the text before a
-    # mention can be built over it, so an alias-addressed message gets it appended.
-    if handle.lower() not in body.lower() and _addresses_alias(body, alias, aliases):
+    # mention can be built over it, so an alias-addressed message gets it appended.  Alias
+    # addressing is decided on the original text (before Markdown strips code fences), so an
+    # alias line inside a GitHub code fence is data, not an addressee.
+    if handle.lower() not in body.lower() and _addresses_alias(probe, alias, aliases):
         body = f"{body.rstrip()} {handle}"
     return body, mention_entities(body, username)
 
@@ -241,6 +245,10 @@ def _addresses_alias(text: str, alias: Optional[str], aliases: Iterable[str] = (
     """
     if not alias:
         return False
+    # Text inside fenced/inline code is data, never an addressee: a GitHub comment can
+    # quote "Codex: ..." inside its untrusted code fence and must not address the peer.
+    text = re.sub(r"```.*?```", lambda m: "\n" * m.group(0).count("\n"), text, flags=re.S)
+    text = re.sub(r"`[^`\n]*`", "", text)
     if re.search(rf"(?i)@{re.escape(alias)}\b", text):
         return True
     # A field line whose whole value is the alias is structured, not prose: a JOIN's

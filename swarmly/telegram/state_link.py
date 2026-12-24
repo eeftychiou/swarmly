@@ -291,6 +291,7 @@ class StateLink:
             await self.store.start()
             self.error = ""
             if not self.read_only:
+                await self.ensure_legacy_approvals()
                 # These two put the store's record into this bot's local files/router; a
                 # reader (the desk) has neither and must not write either (#588 review).
                 self.sync_approvals(self.store)
@@ -593,6 +594,7 @@ class StateLink:
         try:
             await store.refresh()
             self.refresh_quarantine()
+            await self.ensure_legacy_approvals()
             if self.sync_approvals(store):
                 done.append("approvals")
             if self.sync_admin_inbox(store):
@@ -773,6 +775,15 @@ class StateLink:
                 return next(iter(linked.values()))
         return ""
 
+    async def ensure_legacy_approvals(self) -> bool:
+        """Snapshot pre-upgrade work/tracking links once (#971 point 3)."""
+        from swarmly.state import approvals as approvals_mod
+        try:
+            return await approvals_mod.ensure_legacy_approvals(self.store)
+        except Exception:                          # noqa: BLE001 - never fatal
+            logger.warning("registry: could not snapshot legacy approvals", exc_info=True)
+            return False
+
     async def approve_item(self, repo: str, number: int, *, by: str = "",
                            source: str = "admin-message",
                            inherited_from: str = "") -> bool:
@@ -791,12 +802,29 @@ class StateLink:
                            exc_info=True)
             return False
 
+    async def deny_item(self, repo: str, number: int, *, by: str = "",
+                        source: str = "card") -> bool:
+        """Record the admin's Dismiss for one GitHub item (#967)."""
+        from swarmly.state import approvals as approvals_mod
+        from swarmly.state.records import now_iso
+        store = self.store
+        if store is None or not getattr(store, "ready", False):
+            return False
+        try:
+            return await approvals_mod.record_denial(
+                store, repo, number, by=by, source=source, at=now_iso(self.clock))
+        except Exception:                          # noqa: BLE001 - denial write never fatal
+            logger.warning("registry: could not record denial for %s#%s", repo, number,
+                           exc_info=True)
+            return False
+
     async def note_admin_approvals(self, text: str, chat_id: int,
                                    thread_id: Optional[int],
                                    author_id: Optional[int] = None, *,
                                    source: str = "admin-message",
-                                   default_repo: Optional[str] = None) -> list:
-        """Approve the GitHub items an admin Telegram message names (#967)."""
+                                   default_repo: Optional[str] = None,
+                                   clear_only: bool = True) -> list:
+        """Approve the GitHub items an admin Telegram message clearly requests (#967/#971)."""
         from swarmly.state import approvals as approvals_mod
         store = self.store
         if store is None or not getattr(store, "ready", False) or not (text or "").strip():
@@ -804,7 +832,9 @@ class StateLink:
         repo = (self._approval_default_repo(thread_id)
                 if default_repo is None else str(default_repo or ""))
         try:
-            refs = approvals_mod.parse_item_refs(
+            parser = (approvals_mod.parse_item_refs if clear_only
+                      else approvals_mod.extract_item_refs)
+            refs = parser(
                 text, default_repo=repo,
                 topic_ids=self._approval_topic_ids(chat_id, thread_id))
         except Exception:                          # noqa: BLE001
@@ -816,6 +846,32 @@ class StateLink:
             if await self.approve_item(repo, number, by=by, source=source):
                 approved.append((repo, number))
         return approved
+
+    async def note_admin_unapprovals(self, text: str, chat_id: int,
+                                     thread_id: Optional[int],
+                                     author_id: Optional[int] = None, *,
+                                     source: str = "admin-message",
+                                     default_repo: Optional[str] = None) -> list:
+        """Record the admin's unapproval for the items a Telegram message names (#971)."""
+        from swarmly.state import approvals as approvals_mod
+        store = self.store
+        if store is None or not getattr(store, "ready", False) or not (text or "").strip():
+            return []
+        repo = (self._approval_default_repo(thread_id)
+                if default_repo is None else str(default_repo or ""))
+        try:
+            refs = approvals_mod.parse_unapproval_refs(
+                text, default_repo=repo,
+                topic_ids=self._approval_topic_ids(chat_id, thread_id))
+        except Exception:                          # noqa: BLE001
+            logger.warning("registry: could not parse admin unapproval refs", exc_info=True)
+            return []
+        by = f"admin:{author_id}" if author_id is not None else "admin"
+        denied = []
+        for repo, number in refs:
+            if await self.deny_item(repo, number, by=by, source=source):
+                denied.append((repo, number))
+        return denied
 
     def note_reply(self, chat_id: int, thread_id: Optional[int], text: str,
                    named: Optional[list] = None) -> None:
@@ -919,6 +975,7 @@ class StateLink:
                 async with self.topic_lock:
                     ops = self._ops(thread_id, check_duplicate=True)
                     await store.refresh()
+                    await self.ensure_legacy_approvals()
                     topic = ops.topic(thread_id, name)
                     start = len(topic.history)
                     done = ops.apply(topic, lines, by)
@@ -1893,10 +1950,11 @@ class StateLink:
                 async with self.topic_lock:
                     ops = self._ops(thread_id)
                     await store.refresh()
+                    await self.ensure_legacy_approvals()
                     topic = ops.topic(thread_id, name)
                     await self.note_admin_approvals(
                         " ".join(refs), chat_id, thread_id, author_id,
-                        default_repo=ops.repo_for(topic) or "")
+                        default_repo=ops.repo_for(topic) or "", clear_only=False)
                     done = ops.apply(topic, lines, by)
                     refusals = self._line_refusals(lines, done)
                     stamp = now_iso(self.clock)
@@ -2092,12 +2150,13 @@ class StateLink:
 
     async def _registry_change(self, event: Any, command: str, args: list, store: Any) -> str:
         await store.refresh()
+        await self.ensure_legacy_approvals()
         ops = self._ops(event.thread_id)
         topic = ops.topic(event.thread_id,
                           self.channel.topics.name(event.chat_id, event.thread_id) or "")
         await self.note_admin_approvals(
             event.text or "", event.chat_id, event.thread_id, event.author_id,
-            default_repo=ops.repo_for(topic) or "")
+            default_repo=ops.repo_for(topic) or "", clear_only=False)
         by = f"admin:{event.author_id}" if event.author_id is not None else "admin"
         from swarmly.state.links import PhaseLine, parse_lines_with_refusals
         from swarmly.state.records import RecordError

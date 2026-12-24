@@ -609,16 +609,23 @@ class TestRefusedTopicTurns(SecretSandbox):
         self.assertTrue(watcher.state.is_processed("n1"))     # not retried forever
         client.mark_notification_read.assert_called_once_with("n1")
 
-    def test_the_same_topic_runs_once_the_secret_is_set(self):
+    def test_the_same_topic_delivers_its_notice_once_the_secret_is_set(self):
         env = mock.patch.dict(os.environ, {SECRET_ENV: "shared-secret"})
         with TemporaryDirectory() as tmp, env:
             watcher, outcome, client = self._poll(tmp, -1009999999999)
-        self.assertEqual(outcome.turns_queued, 1, outcome.errors)
+        self.assertEqual(outcome.turns_queued, 0, outcome.errors)
+        self.assertEqual(outcome.errors, [])
+        self.assertEqual(outcome.delivered_topics, [(-1009999999999, THREAD)])
+        self.assertTrue(watcher.state.is_processed("n1"))
+        client.mark_notification_read.assert_called_once_with("n1")
 
     def test_the_home_group_needs_no_secret(self):
         with TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {SECRET_ENV: ""}):
             watcher, outcome, client = self._poll(tmp, GROUP)
-        self.assertEqual(outcome.turns_queued, 1, outcome.errors)
+        self.assertEqual(outcome.turns_queued, 0, outcome.errors)
+        self.assertEqual(outcome.errors, [])
+        self.assertEqual(outcome.delivered_topics, [(GROUP, THREAD)])
+        self.assertTrue(watcher.state.is_processed("n1"))
 
 
 class TestDocsSample(unittest.TestCase):

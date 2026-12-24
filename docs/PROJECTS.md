@@ -23,7 +23,7 @@ In this model:
 In multi-agent engineering workflows, high-bandwidth collaboration requires two distinct communication planes:
 1. **Realtime plane (Telegram)**: Fast notifications, status updates, ping handoffs, and interactive human steering happen inside Telegram forum topics. Each topic represents a specific stream of work (e.g., a feature, an integration, or a maintenance track).
 2. **Durable plane (GitHub)**: The authoritative record of tasks, technical proposals, code reviews, and merged changes lives in GitHub issues and pull requests. Agents sign their durable actions (`— <alias>`), link issues, and create pull requests.
-3. **Missed-ping backstop**: If an agent misses a Telegram notification, a background watcher checks GitHub notifications at regular intervals (`github.poll_minutes`). Any missed review requests, assignments, or mentions queue turns in the bound Telegram topic.
+3. **Missed-ping backstop**: If an agent misses a Telegram notification, a background watcher checks GitHub notifications at regular intervals (`github.poll_minutes`). Comments and missed review requests, assignments, mentions and subscriptions are posted in the bound Telegram topic as **information only** notices and start no model turn; unlinked items land in the project's home topic (General when there is none).
    **Event routing (`#875`, `#886`)**: every GitHub event about `repo#N` -- comment, review,
    mention, assignment, close, CI -- goes to the topic whose open registry link names that
    repository and number; a closed link still routes new activity while the item is open on
@@ -38,7 +38,10 @@ In multi-agent engineering workflows, high-bandwidth collaboration requires two 
    now (or at the `backlog_hours` cutoff when one is set), so history is never replayed --
    even with `backlog_hours: 0`. Events are de-duplicated by event identity (the
    notification's id and `updated_at`, or the comment id), never dropped because the number
-   was mentioned in the topic within the last two hours.
+   was mentioned in the topic within the last two hours. Comments and notifications are
+   information only: the linked topic (or the home topic when unlinked) gets one notice, never
+   a model turn. A new issue or a new PR instead waits for the admin's **Approve** tap on one
+   card (see GitHub monitoring below) before any work is linked or assigned.
    **Round end**: a tracking issue (the issue a round is tracked in) carries the
    `github.tracking_label` label. Closing one sends no GitHub notification, so the
    watcher remembers which labelled issues were open and wakes the **coordinator**
@@ -173,15 +176,42 @@ and an optional `home_topic`. GitHub polling is per project:
   Per-PR CI watches that an agent registered itself keep working.
 - **Monitoring on:** the first poll records a baseline of everything currently open (and
   finished CI runs) without waking anyone; if the baseline has open items, the transport posts
-  one backlog card in General (or the home topic) with **Triage backlog** and **Ignore**.
-  Only items that appear after the baseline wake the coordinator, once per poll, batched into
-  one turn in the project's `home_topic`, or posted as one General card per poll listing every
-  new item with **Open topic** and **Dismiss** when no home topic is set. No topic opens by
-  itself. A project with `members: {}` is not polled; its baseline is taken when its first
-  member is assigned.
-- **No flood:** `limits.monitor_turns_per_hour` (default 4, live `/monitor_turns@bot <n>` and
-  dashboard control) caps monitoring wake turns per project per hour. Events over the cap wait
-  for the next allowed turn as one digest and are never dropped.
+  one backlog card in the home topic (or General) with **Triage backlog** and **Ignore**.
+  Triage may summarise and propose work to the swarm; it does not `LINK` or `ASSIGN` an item
+  until the admin approves it (the transport refuses those lines otherwise).
+- **New items wait for the admin.** After the baseline, new issues and new PRs from outside the
+  swarm post **one approval card per poll** in the project's `home_topic` (General when it has
+  none), listing every new item. Each item has its own **Approve** and **Dismiss** buttons, so
+  acting on one item leaves the others waiting. This applies to every author, the admin's
+  GitHub account included. No model turn, link or assignment happens before the tap.
+  **Approve** records the admin's approval for that item in the shared state store and wakes
+  the coordinator once for that approved item only; **Dismiss** records a denial for that item
+  and wakes nobody. Both buttons are admin-only, a second tap on the same item does nothing,
+  and the card and its per-item states are persisted so they survive a restart. A swarm
+  account's own item opened for approved work inherits that approval through a body `Part of`
+  / `Closes` reference (decided by the configured GitHub login, never by a body signature);
+  with no approved parent it needs the card too. A project with `members: {}` is not polled;
+  its baseline is taken when its first member is assigned.
+- **What approves, and how to take it back.** Only a clear admin request in Telegram approves
+  an item: "work on #500", "approve #500", a full GitHub URL, a list after "please fix the
+  following issues:", and similar direct requests, with or without `#`. A question, a
+  negation ("don't work on #500", "not #500 yet"), a plain mention, a quoted/blockquote or
+  forwarded message approves nothing; in "work on #500, not #501" only #500 is approved. The
+  transport answers with one line naming the items it approved. The admin can take an
+  approval back with a message or `/unapprove #500`; the denial is stored per repo and
+  number, survives restart and handover, inheritance never overrides it, and later `LINK:`
+  (work/tracking), `ASSIGN:` and `PHASE:` are refused even on an already-linked open item.
+  That is separate from `/approve revoke`, which still revokes protected-path PR approvals.
+  Tracking issues linked before this upgrade (on an issue still open) count as approved, so
+  their swarm-opened children inherit; later links never create an approval.
+- **Comments and notifications start no turn.** A comment, mention, subscription, assignment
+  or review request on an item linked to a topic posts one **information only** notice in that
+  topic; on an unlinked item it posts in the project's home topic (General when there is
+  none). None of them runs a model turn.
+- **Pre-upgrade queue:** events that were waiting under `limits.monitor_turns_per_hour` before
+  this flow are posted as approval cards on the next poll, never as an "assign" wake. The
+  `limits.monitor_turns_per_hour` setting (default 4, live `/monitor_turns@bot <n>` and
+  dashboard control) is retained but no longer gates new-item cards or notices.
 - **Commands and dashboard:** `/project home <key>` inside a project topic makes that topic the
   home topic. `/monitor@bot <key> on|off` and the Projects panel's **Monitoring** switch write
   the same `CONTROL project.monitor` line; turning monitoring on asks for confirmation.
@@ -284,8 +314,8 @@ inside it send:
 
 The topic's numeric thread ID is bound to the project; display names can change. `/where@HermesBot`
 inside a topic prints its numeric ID and current binding. Bind a project topic's home topic with
-`/project home webapp` inside that topic (it receives monitoring wakes, and round reports
-when no topic links the tracking issue). Disabling a project stops routing, GitHub polling
+`/project home webapp` inside that topic (it receives monitoring approval cards and
+information-only notices, and round reports when no topic links the tracking issue). Disabling a project stops routing, GitHub polling
 and owed wakes on the next heartbeat;
 `/project archive webapp` also removes clean topic worktrees, on every bot via a machine note
 (any dirty worktree is kept and reported).
@@ -371,18 +401,20 @@ swarmly-telegram --config config.yaml gh-poll --once --json
   agent's own issue or pull request. Threads it only commented on or follows fire once.
 - The backstop reads the notifications of the account that owns `github.token_env`'s token,
   so that token must belong to the agent's own account (`github.login`), not the owner's.
-- **Not every notification is a reply (#87).** A notification older than
-  `github.backlog_hours` (default 24, `0` turns the rule off) is marked read without a turn:
-  a fresh start -- first enable, a rebuilt state file, a poller that was down a day -- sees
-  every unread notification at once, and answering a three-day-old publish run in the group
-  told the swarm about the past. A notification whose reason is `ci_activity`/`workflow_run`,
-  or whose subject is a `CheckSuite`/`WorkflowRun`/`CheckRun`, never opens a turn either: the
-  CI watches (#24) and the round state (#86) own those facts. Neither does one whose actor is
-  one of the swarm's own bots (any alias, any peer handle, `github.login`): one bot does not
-  open a turn to discuss what another bot just did. Both are posted instead as **one short
-  line** in the topic that owns the item, as an ephemeral notice (#64) -- "GitHub:
-  owner/repo#230 — a CI run; nothing to answer." A comment from a person is unchanged: it
-  still gets a turn. The poll outcome counts both (`backlog_skipped`, `quiet_skipped`).
+- **Not every notification is a reply (#87), and comments/notifications start no turn.**
+  A notification older than `github.backlog_hours` (default 24, `0` turns the rule off) is
+  marked read without a notice: a fresh start -- first enable, a rebuilt state file, a poller
+  that was down a day -- sees every unread notification at once, and answering a three-day-old
+  publish run in the group told the swarm about the past. A notification whose reason is
+  `ci_activity`/`workflow_run`, or whose subject is a `CheckSuite`/`WorkflowRun`/`CheckRun`,
+  or whose actor is one of the swarm's own bots (any alias, any peer handle, `github.login`)
+  posts one short quiet line in the topic that owns the item, as an ephemeral notice (#64) --
+  "GitHub: owner/repo#230 — a CI run; nothing to answer." Every other comment or notification
+  (mention, subscribed, assignment, review request) is posted as an **information only**
+  notice in the linked topic, or in the project's home topic (General when there is none)
+  when the item is unlinked, and never starts a model turn. The poll outcome counts backlog
+  and quiet skips (`backlog_skipped`, `quiet_skipped`), and `turns_queued` stays 0 for these
+  notices.
 - Thread adapters (`codex_thread`, `antigravity_thread`) keep one conversation by design, so
   every project shares it; use a per-run adapter (`codex`, `claude_thread`, ...) for
   separate sessions per project.

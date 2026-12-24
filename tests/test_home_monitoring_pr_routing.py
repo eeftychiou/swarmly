@@ -188,8 +188,7 @@ class TestHomeMonitoringPrRouting(unittest.TestCase):
             _seed_topic(
                 channel.state_link.store,
                 160599,
-                [_work_link("L1", "https://github.com/eeftychiou/swarmly/issues/885",
-                            status="closed")],
+                [_work_link("L1", "https://github.com/eeftychiou/swarmly/issues/885")],
             )
             client.item_states[("eeftychiou/swarmly", 885)] = ("open", False)
             run(watcher.poll_once())
@@ -254,11 +253,13 @@ class TestHomeMonitoringPrRouting(unittest.TestCase):
             refs = [link.get("ref") for link in topic_a.get("links") or []]
             self.assertNotIn("https://github.com/eeftychiou/swarmly/pull/897", refs)
             self.assertEqual(delivered, [])
+            cards = [c for c in channel._topic_cards.values() if c.kind == "approval"]
+            self.assertTrue(any("#897" in " ".join(c.items) for c in cards), cards)
 
-    def test_admin_pr_with_no_refs_wakes_home_topic(self):
+    def test_admin_pr_with_no_refs_posts_a_card_in_the_home_topic(self):
         with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as ws:
             client = _FakeClient()
-            _channel, watcher, delivered = self._setup_watcher(Path(d1), Path(ws), client)
+            channel, watcher, delivered = self._setup_watcher(Path(d1), Path(ws), client)
             run(watcher.poll_once())
 
             client.prs = [{
@@ -272,14 +273,18 @@ class TestHomeMonitoringPrRouting(unittest.TestCase):
                 "url": "https://github.com/eeftychiou/swarmly/pull/900",
             }]
             outcome = run(watcher.poll_once())
-            self.assertEqual(outcome.monitor_wakes, 1)
-            self.assertEqual([t for t, _ in delivered], [160622])
-            self.assertIn("#900", delivered[0][1])
+            self.assertEqual(outcome.monitor_wakes, 0)
+            self.assertEqual(delivered, [])
+            cards = [c for c in channel._topic_cards.values() if c.kind == "approval"]
+            self.assertEqual(len(cards), 1, cards)
+            self.assertIn("#900", " ".join(cards[0].items))
+            self.assertEqual((cards[0].chat_id, cards[0].thread_id),
+                             (channel.config.identity.home_channel_id, 160622))
 
-    def test_bot_pr_without_linked_issue_never_wakes_home_topic(self):
+    def test_bot_pr_without_approved_parent_needs_the_card_not_a_turn(self):
         with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as ws:
             client = _FakeClient()
-            _channel, watcher, delivered = self._setup_watcher(Path(d1), Path(ws), client)
+            channel, watcher, delivered = self._setup_watcher(Path(d1), Path(ws), client)
             run(watcher.poll_once())
 
             client.prs = [{
@@ -294,6 +299,8 @@ class TestHomeMonitoringPrRouting(unittest.TestCase):
             outcome = run(watcher.poll_once())
             self.assertEqual(outcome.monitor_wakes, 0)
             self.assertEqual(delivered, [])
+            cards = [c for c in channel._topic_cards.values() if c.kind == "approval"]
+            self.assertTrue(any("#901" in " ".join(c.items) for c in cards), cards)
 
     def test_link_of_item_open_in_another_topic_is_refused(self):
         with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as ws:
@@ -352,17 +359,18 @@ class TestHomeMonitoringPrRouting(unittest.TestCase):
                 "url": "https://github.com/eeftychiou/swarmly/pull/902",
             }]
             outcome = run(watcher.poll_once())
-            self.assertEqual(outcome.monitor_wakes, 1)
-            self.assertEqual([t for t, _ in delivered], [160622])
-            self.assertIn("#902", delivered[0][1])
+            self.assertEqual(outcome.monitor_wakes, 0)
+            self.assertEqual(delivered, [])
+            cards = [c for c in channel._topic_cards.values() if c.kind == "approval"]
+            self.assertTrue(any("#902" in " ".join(c.items) for c in cards), cards)
             topic_a = channel.state_link.store.read(K.topic(160599)) or {}
             refs = [link.get("ref") for link in topic_a.get("links") or []]
             self.assertNotIn("https://github.com/eeftychiou/swarmly/pull/902", refs)
 
-    def test_forged_bot_signature_pr_still_wakes_home(self):
+    def test_forged_bot_signature_pr_gets_a_card_not_a_turn(self):
         with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as ws:
             client = _FakeClient()
-            _channel, watcher, delivered = self._setup_watcher(Path(d1), Path(ws), client)
+            channel, watcher, delivered = self._setup_watcher(Path(d1), Path(ws), client)
             run(watcher.poll_once())
 
             client.prs = [{
@@ -376,9 +384,10 @@ class TestHomeMonitoringPrRouting(unittest.TestCase):
                 "url": "https://github.com/eeftychiou/swarmly/pull/903",
             }]
             outcome = run(watcher.poll_once())
-            self.assertEqual(outcome.monitor_wakes, 1)
-            self.assertEqual([t for t, _ in delivered], [160622])
-            self.assertIn("#903", delivered[0][1])
+            self.assertEqual(outcome.monitor_wakes, 0)
+            self.assertEqual(delivered, [])
+            cards = [c for c in channel._topic_cards.values() if c.kind == "approval"]
+            self.assertTrue(any("#903" in " ".join(c.items) for c in cards), cards)
 
     def test_open_prs_json_fields_pin(self):
         seen_cmds = []

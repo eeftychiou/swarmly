@@ -56,18 +56,258 @@ def parse_github_item(ref: Any) -> Optional[Tuple[str, int]]:
     return None
 
 
+_QUOTED_DOUBLE = re.compile(r'"[^"\n]*"|“[^”\n]*”')
+_FENCE_BLOCK = re.compile(r"```.*?(?:```|\Z)", re.S)
+_REQUEST_VERB = re.compile(
+    r"(?i)\b(?:work\s+on|approve[sd]?|fix(?:es|ed)?|handle|take(?:\s+on)?|start|"
+    r"implement|investigate|look\s+into|go\s+ahead\s+with|proceed\s+with|pick\s+up|"
+    r"tackle|do|assign|claim|own|review)\b")
+_BARE_ACTION = re.compile(
+    r"(?i)\b(?:work\s+on|approve[sd]?|fix|handle|take(?:\s+on)?|start|implement|"
+    r"investigate|look\s+into|go\s+ahead\s+with|proceed\s+with|pick\s+up|tackle|do|"
+    r"assign|claim|own|review)\s+#?(\d{1,7})\b")
+_NEGATION = re.compile(
+    r"(?i)(?:\b(?:not|no|never|skip|skipping|leave|leaving|hold\s+off(?:\s+on)?|avoid|"
+    r"without|except|excluding|cancel|revoke|unapprove[sd]?|unapproved|reject(?:ed)?|"
+    r"dismiss(?:ed)?|ignore|don't|do\s+not|won't|can't|cannot|shouldn't|wouldn't|isn't|"
+    r"aren't|wasn't|weren't|hasn't|haven't|hadn't|didn't|doesn't|nope)\b|\w+n't\b)")
+_UNREQUEST = re.compile(
+    r"(?i)\b(?:unapprove|un-approve|dismiss|reject(?:ed)?|"
+    r"(?:revoke|remove|cancel|withdraw)\s+(?:the\s+)?approval(?:\s+(?:for|of))?)\b")
+_BARE_UNAPPROVE = re.compile(
+    r"(?i)\b(?:unapprove|un-approve|dismiss|reject(?:ed)?|"
+    r"(?:revoke|remove|cancel|withdraw)\s+(?:the\s+)?approval(?:\s+(?:for|of))?)"
+    r"\s+#?(\d{1,7})\b")
+_QUESTION_START = re.compile(
+    r"(?i)^(?:what|how|why|where|who|when|which|whose|is|are|was|were|do|does|did|"
+    r"can|could|should|would|will|shall|may|might|has|have|had)\b")
+_LIST_HINT = re.compile(r"(?i)\b(?:following|the\s+following|these|below)\b")
+_BULLET_LINE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+")
+_ADDRESS_PREFIX = re.compile(r"^(?:\s*(?:\[[^\]\n]{1,40}\]|@\w+))[:,]?\s*")
+_REQUEST_OPENER = re.compile(
+    r"(?i)^\s*(?:(?:please\s+)?(?:can\s+you|could\s+you|would\s+you)\s+(?:please\s+)?|"
+    r"(?:please\s+)?(?:i\s+want\s+you\s+to|i'd\s+like\s+you\s+to|i\s+need\s+you\s+to|"
+    r"let's|lets|go\s+ahead\s+and)\s+|please\s+|you\s+should\s+|just\s+)?"
+    r"(?:work\s+on|approve|fix|handle|take(?:\s+on)?|start|implement|investigate|"
+    r"look\s+into|go\s+ahead\s+with|proceed\s+with|pick\s+up|tackle|do|assign|claim|own|"
+    r"review)\b")
+
+
+def _strip_addresses(text: str) -> str:
+    probe = str(text or "")
+    while True:
+        found = _ADDRESS_PREFIX.match(probe)
+        if found is None or found.end() == 0:
+            break
+        probe = probe[found.end():]
+    return probe
+
+
+def _has_request_opener(text: str) -> Optional[re.Match]:
+    """A request verb anchored at the start of a clause (after an address/please)."""
+    return _REQUEST_OPENER.match(_strip_addresses(text))
+
+
+def _has_unapproval_opener(text: str) -> Optional[re.Match]:
+    """An unapproval verb anchored at the start of a clause (/unapprove or please unapprove)."""
+    probe = _strip_addresses(text).lstrip()
+    if probe.startswith("/"):
+        probe = probe[1:].lstrip()
+    probe = re.sub(r"(?i)^please\s+", "", probe)
+    return _UNREQUEST.match(probe)
+
+
+def _only_refs_remainders(clause: str, refs: Sequence[Tuple[int, int, Any, Any]],
+                          offset: int) -> bool:
+    """Whether a continuation clause holds only refs and list glue (no prose)."""
+    pieces = []
+    last = 0
+    for start, end, _repo, _num in sorted(refs, key=lambda row: row[0]):
+        rel_s, rel_e = start - offset, end - offset
+        if rel_s < last:
+            continue
+        pieces.append(clause[last:rel_s])
+        last = max(last, rel_e)
+    pieces.append(clause[last:])
+    rest = " ".join(pieces)
+    rest = re.sub(r"(?i)\b(?:and|or|also|plus|too|then|item|items|issue|issues)\b", " ", rest)
+    rest = re.sub(r"[\s,;:.!?()\-–—\[\]]+", "", rest)
+    return rest == ""
+
+
+def _unquoted(text: Any) -> str:
+    """Remove fenced code blocks, blockquote lines and double-quoted spans."""
+    body = _FENCE_BLOCK.sub(lambda m: "\n" * m.group(0).count("\n"), str(text or ""))
+    lines = []
+    for line in body.splitlines():
+        if re.match(r"^\s*>", line):
+            lines.append("")
+        else:
+            lines.append(line)
+    body = "\n".join(lines)
+    return _QUOTED_DOUBLE.sub(lambda m: " " * len(m.group(0)), body)
+
+
+def _sentences(line: str) -> List[str]:
+    """Sentence-sized chunks, without splitting URLs on their dots."""
+    parts = re.split(r"(?<=[?!])|(?<=\.)\s+", line)
+    return [part.strip() for part in parts if part.strip()]
+
+
+def _is_question(sentence: str) -> bool:
+    text = str(sentence or "").strip()
+    if not text:
+        return False
+    if text.endswith("?"):
+        return True
+    stripped = _strip_addresses(text)
+    if _QUESTION_START.match(stripped):
+        # Only a polite request ("can/could/would you work on ...") is not a question; a
+        # "Do we/they ..." question stays a question and approves nothing.
+        polite = bool(re.match(r"(?i)^(?:please\s+)?(?:can|could|would)\s+you\b",
+                               stripped))
+        if not (polite and _has_request_opener(text) is not None):
+            return True
+    return False
+
+
+def _ref_candidates(body: str, default_repo: str = "") -> List[Tuple[int, int, str, int]]:
+    """Every item reference in *body* with (start, end, repo, number)."""
+    out: List[Tuple[int, int, str, int]] = []
+    for match in _ITEM_URL.finditer(body):
+        out.append((match.start(), match.end(), match.group(1), int(match.group(2))))
+    for match in _REPO_REF.finditer(body):
+        out.append((match.start(), match.end(), match.group(1), int(match.group(2))))
+    repo_default = str(default_repo or "").strip()
+    if repo_default:
+        for match in _HASH_REF.finditer(body):
+            out.append((match.start(), match.end(), repo_default, int(match.group(1))))
+        for match in _NAMED_REF.finditer(body):
+            out.append((match.start(), match.end(), repo_default, int(match.group(1))))
+        for match in _BARE_ACTION.finditer(body):
+            out.append((match.start(1), match.end(1), repo_default,
+                        int(match.group(1))))
+    return out
+
+
+def _extract_refs(body: str, default_repo: str = "",
+                  topic_ids: Iterable[Any] = (),
+                  extra: Optional[List[Tuple[int, int, str, int]]] = None
+                  ) -> List[Tuple[str, int]]:
+    skip = set()
+    for value in topic_ids or ():
+        try:
+            skip.add(int(value))
+        except (TypeError, ValueError):
+            continue
+    for tid in re.findall(r"\btg-(\d{1,7})\b", body):
+        skip.add(int(tid))
+    found = _ref_candidates(body, default_repo) + list(extra or [])
+    found.sort(key=lambda row: row[0])
+    out: List[Tuple[str, int]] = []
+    seen = set()
+    for _start, _end, raw_repo, num in found:
+        repo_s = str(raw_repo or "").strip().strip("/")
+        if not repo_s or "/" not in repo_s or num <= 0 or num in skip:
+            continue
+        key = (repo_s.lower(), num)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((repo_s, num))
+    return out
+
+
+def extract_item_refs(text: str, default_repo: str = "",
+                      topic_ids: Iterable[Any] = ()) -> List[Tuple[str, int]]:
+    """Every item reference in *text* without approval-intent filtering (admin commands)."""
+    return _extract_refs(text, default_repo, topic_ids)
+
+
+def _clauses(sentence: str) -> List[Tuple[int, int, str, str]]:
+    """``(start, end, text, sep)`` clause spans split on commas/semicolons/but/and."""
+    spans: List[Tuple[int, int, str, str]] = []
+    prev = 0
+    sep = ""
+    for match in re.finditer(r"[,;]|\bbut\b|\band\b", sentence):
+        spans.append((prev, match.start(), sentence[prev:match.start()], sep))
+        sep = match.group(0).lower()
+        prev = match.end()
+    spans.append((prev, len(sentence), sentence[prev:], sep))
+    return spans
+
+
+def _approved_in_sentence(sentence: str, default_repo: str, *,
+                          list_mode: bool = False,
+                          extra: Optional[List[Tuple[int, int, str, int]]] = None
+                          ) -> List[Tuple[str, int]]:
+    if _is_question(sentence):
+        return []
+    refs = sorted(_ref_candidates(sentence, default_repo) + list(extra or []),
+                  key=lambda row: row[0])
+    if not refs:
+        return []
+    clauses = _clauses(sentence)
+    first_text = clauses[0][2] if clauses else sentence
+    first_strip = _strip_addresses(first_text)
+    imperative_context = bool(
+        _has_request_opener(first_text) is not None
+        or _has_unapproval_opener(first_text) is not None
+        or re.match(r"(?i)^(?:please\s+)?(?:don't|do\s+not)\b", first_strip))
+    out: List[Tuple[str, int]] = []
+    active: Optional[bool] = None
+    for cstart, cend, ctext, sep in clauses:
+        crefs = [row for row in refs if cstart <= row[0] < cend]
+        opener = _has_request_opener(ctext)
+        if sep == "and" and not imperative_context and not list_mode:
+            opener = None
+        has_neg = bool(_NEGATION.search(_UNREQUEST.sub("", ctext)))
+        has_unrequest = bool(_UNREQUEST.search(ctext))
+        approx_verb = bool(re.search(
+            r"(?i)\b\w*(?:work|fix|approve|handle|take|start|implement|investigate|"
+            r"review|assign|claim|own)\w*\b", ctext))
+        if opener is not None:
+            clause_active = True
+            after = ctext[opener.end():]
+            if has_unrequest or _NEGATION.search(_UNREQUEST.sub("", after)):
+                active = False
+            else:
+                active = True
+        elif has_unrequest or has_neg or approx_verb:
+            clause_active = False
+            active = False
+        elif list_mode:
+            clause_active = True
+            active = True
+        else:
+            clause_active = active is True
+            if clause_active and crefs and not _only_refs_remainders(ctext, crefs, cstart):
+                clause_active = False
+                active = False
+        if not crefs or not clause_active:
+            continue
+        for start, _end, raw_repo, num in crefs:
+            local = ctext[:start - cstart]
+            if _NEGATION.search(_UNREQUEST.sub("", local)) \
+                    or _UNREQUEST.search(local):
+                continue
+            out.append((str(raw_repo or "").strip(), int(num)))
+    return out
+
+
 def parse_item_refs(text: str, default_repo: str = "",
                     topic_ids: Iterable[Any] = ()) -> List[Tuple[str, int]]:
-    """GitHub items an admin Telegram message names, as ``(repo, number)`` pairs.
+    """GitHub items an admin Telegram message clearly requests to work on/approve (#971).
 
-    Explicit GitHub issue/PR URLs and ``owner/repo#N`` refs carry their own repo; a bare
-    ``#N``, ``PR N``/``issue N`` or ``work on N``/``approve N`` resolves through
-    *default_repo* (the message's project or topic repo).  Known topic ids and ``tg-N``
-    tokens are excluded so a forum thread id never approves an issue number.
+    Only a direct, non-negated, non-question request counts.  Quotes, blockquotes and
+    forwarded text are ignored; unclear wording approves nothing.  A list introduced by
+    "the following issues:" approves the listed items; "work on #500, not #501" approves
+    only #500, and a negation carries across comma-separated continuation items.
     """
-    body = str(text or "")
+    body = _unquoted(text)
     if not body.strip():
         return []
+    repo_default = str(default_repo or "").strip()
     skip = set()
     for value in topic_ids or ():
         try:
@@ -78,29 +318,130 @@ def parse_item_refs(text: str, default_repo: str = "",
         skip.add(int(tid))
     out: List[Tuple[str, int]] = []
     seen = set()
-    found: List[Tuple[int, str, Any]] = []
-    for match in _ITEM_URL.finditer(body):
-        found.append((match.start(), match.group(1), match.group(2)))
-    for match in _REPO_REF.finditer(body):
-        found.append((match.start(), match.group(1), match.group(2)))
+
+    def add(pairs: Iterable[Tuple[str, int]]) -> None:
+        for repo, num in pairs:
+            repo_s = str(repo or "").strip().strip("/")
+            if not repo_s or "/" not in repo_s or int(num) <= 0 or int(num) in skip:
+                continue
+            key = (repo_s.lower(), int(num))
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append((repo_s, int(num)))
+
+    list_mode = False
+    for raw_line in body.splitlines():
+        line = raw_line.strip()
+        if not line:
+            list_mode = False
+            continue
+        bullet = bool(_BULLET_LINE.match(raw_line))
+        if list_mode and not bullet:
+            list_mode = False
+        line_pairs: List[Tuple[str, int]] = []
+        for sentence in _sentences(line):
+            extra: List[Tuple[int, int, str, int]] = []
+            if list_mode and bullet and repo_default:
+                found = re.match(r"^(?:[-*•]|\d+[.)])?\s*#?(\d{1,7})\b", sentence)
+                if found and not _NEGATION.search(sentence[:found.start(1)]):
+                    extra.append((found.start(1), found.end(1), repo_default,
+                                  int(found.group(1))))
+            pairs = _approved_in_sentence(
+                sentence, repo_default, list_mode=bool(list_mode and bullet),
+                extra=extra)
+            add(pairs)
+            line_pairs.extend(pairs)
+        opened = _has_request_opener(line.lstrip("-*•0123456789.) ")) is not None
+        if opened and _LIST_HINT.search(line):
+            list_mode = True
+        elif list_mode and not bullet:
+            list_mode = False
+    return out
+
+
+def _HAS_REF_LINE(line: str) -> bool:
+    return bool(_ITEM_URL.search(line) or _REPO_REF.search(line)
+                or _HASH_REF.search(line) or _NAMED_REF.search(line))
+
+
+def _unapproval_in_sentence(sentence: str, default_repo: str, *,
+                            extra: Optional[List[Tuple[int, int, str, int]]] = None
+                            ) -> List[Tuple[str, int]]:
+    if _is_question(sentence) or not _UNREQUEST.search(sentence):
+        return []
+    refs = sorted(_ref_candidates(sentence, default_repo) + list(extra or []),
+                  key=lambda row: row[0])
+    clauses = _clauses(sentence)
+    first_text = clauses[0][2] if clauses else sentence
+    imperative_context = bool(
+        _has_unapproval_opener(first_text) is not None
+        or _has_request_opener(first_text) is not None
+        or re.match(r"(?i)^(?:please\s+)?(?:don't|do\s+not)\b",
+                    _strip_addresses(first_text)))
+    out: List[Tuple[str, int]] = []
+    active = False
+    for cstart, cend, ctext, sep in clauses:
+        crefs = [row for row in refs if cstart <= row[0] < cend]
+        opener = _has_unapproval_opener(ctext)
+        if sep == "and" and not imperative_context:
+            opener = None
+        if opener is not None:
+            active = True
+        elif _REQUEST_VERB.search(ctext):
+            active = False
+        elif _NEGATION.search(_UNREQUEST.sub("", ctext)):
+            active = False
+        elif _UNREQUEST.search(ctext):
+            active = False
+        if not crefs or not active:
+            continue
+        if opener is None and not _only_refs_remainders(ctext, crefs, cstart):
+            active = False
+            continue
+        for start, _end, raw_repo, num in crefs:
+            local = ctext[:start - cstart]
+            if _NEGATION.search(_UNREQUEST.sub("", local)):
+                continue
+            out.append((str(raw_repo or "").strip(), int(num)))
+    return out
+
+
+def parse_unapproval_refs(text: str, default_repo: str = "",
+                          topic_ids: Iterable[Any] = ()) -> List[Tuple[str, int]]:
+    """Items an admin Telegram message clearly asks to unapprove (#971)."""
+    body = _unquoted(text)
+    if not body.strip():
+        return []
     repo_default = str(default_repo or "").strip()
-    if repo_default:
-        for pattern in (_HASH_REF, _NAMED_REF, _ACTION_REF):
-            for match in pattern.finditer(body):
-                found.append((match.start(), repo_default, match.group(1)))
-    for _at, raw_repo, raw_number in sorted(found, key=lambda row: row[0]):
-        repo_s = str(raw_repo or "").strip().strip("/")
+    skip = set()
+    for value in topic_ids or ():
         try:
-            num = int(raw_number)
+            skip.add(int(value))
         except (TypeError, ValueError):
             continue
-        if not repo_s or "/" not in repo_s or num <= 0 or num in skip:
-            continue
-        key = (repo_s.lower(), num)
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append((repo_s, num))
+    for tid in re.findall(r"\btg-(\d{1,7})\b", body):
+        skip.add(int(tid))
+    out: List[Tuple[str, int]] = []
+    seen = set()
+    for raw_line in body.splitlines():
+        for sentence in _sentences(raw_line):
+            extra: List[Tuple[int, int, str, int]] = []
+            if repo_default:
+                for found in _BARE_UNAPPROVE.finditer(sentence):
+                    extra.append((found.start(1), found.end(1), repo_default,
+                                  int(found.group(1))))
+            for raw_repo, num in _unapproval_in_sentence(
+                    sentence, repo_default, extra=extra):
+                repo_s = str(raw_repo or "").strip().strip("/")
+                if not repo_s or "/" not in repo_s or int(num) <= 0 \
+                        or int(num) in skip:
+                    continue
+                key = (repo_s.lower(), int(num))
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append((repo_s, int(num)))
     return out
 
 
@@ -127,16 +468,16 @@ def approval_record(store: Any, repo: str, number: int) -> Optional[Any]:
         return False
 
 
-def _legacy_open_work(store: Any, repo: str, number: int) -> bool:
-    """Whether ``repo#number`` was already linked as open work before approvals (#970)."""
+def _legacy_link_items(store: Any) -> Optional[List[str]]:
+    """The open work / tracking links present in the topic records, or None if unreadable."""
     if store is None or not getattr(store, "ready", False):
-        return False
-    want_repo = str(repo or "").strip().lower()
-    want_num = int(number)
+        return None
     try:
         keys = store.keys("topic/")
     except Exception:                              # noqa: BLE001 - fail closed
-        return False
+        return None
+    items: List[str] = []
+    seen = set()
     for key in keys:
         place = K.topic_of(key)
         if place is None or place[1] is not None:
@@ -144,20 +485,93 @@ def _legacy_open_work(store: Any, repo: str, number: int) -> bool:
         try:
             data = store.read(key)
         except Exception:                          # noqa: BLE001 - fail closed
-            return False
+            return None
         if not isinstance(data, dict):
-            return False
+            return None
         for link in data.get("links") or ():
             if not isinstance(link, dict):
-                return False
-            if str(link.get("role") or "").lower() != "work":
-                continue
-            if str(link.get("status") or "").lower() != "open":
+                return None
+            role = str(link.get("role") or "").lower()
+            if role == "work":
+                if str(link.get("status") or "").lower() != "open":
+                    continue
+            elif role == "tracking":
+                latest = None
+                for change in data.get("history") or ():
+                    if isinstance(change, dict) and change.get("field") == "phase" \
+                            and str(change.get("link") or "") == str(link.get("id") or ""):
+                        latest = change
+                if latest is not None and str(latest.get("to") or "") == "done" \
+                        and str(latest.get("by") or "").strip().lower() not in ("", "github"):
+                    continue
+            else:
                 continue
             item = parse_github_item(link.get("ref"))
-            if item and item[0].lower() == want_repo and item[1] == want_num:
-                return True
-    return False
+            if not item:
+                continue
+            ref = f"{item[0].lower()}#{int(item[1])}"
+            if ref not in seen:
+                seen.add(ref)
+                items.append(ref)
+    return items
+
+
+async def ensure_legacy_approvals(store: Any) -> bool:
+    """Snapshot pre-upgrade open work / tracking links once (#970/#971).
+
+    Tracking issues linked before approvals count as approved for their swarm-opened
+    children, but links created later must never create an approval.  The snapshot is
+    taken once per shared store, so it survives restarts and coordinator handover.
+    """
+    if store is None or not getattr(store, "ready", False):
+        return False
+    try:
+        await store.refresh()
+    except Exception:                              # noqa: BLE001 - fail closed
+        return False
+    try:
+        existing = store.read(K.APPROVAL_LEGACY)
+    except Exception:                              # noqa: BLE001 - fail closed
+        return False
+    if existing is not None:
+        return True
+    items = _legacy_link_items(store)
+    if items is None:
+        return False
+    try:
+        result = await store.write(K.APPROVAL_LEGACY, {"items": items})
+    except Exception:                              # noqa: BLE001 - fail closed
+        return False
+    if result.applied:
+        return True
+    try:
+        await store.refresh()
+        return store.read(K.APPROVAL_LEGACY) is not None
+    except Exception:                              # noqa: BLE001
+        return False
+
+
+def _legacy_open_work(store: Any, repo: str, number: int) -> bool:
+    """Whether ``repo#number`` was already linked as open work/tracking before approvals."""
+    if store is None or not getattr(store, "ready", False):
+        return False
+    want_repo = str(repo or "").strip().lower()
+    want_num = int(number)
+    want = f"{want_repo}#{want_num}"
+    try:
+        marker = store.read(K.APPROVAL_LEGACY)
+    except Exception:                              # noqa: BLE001 - fail closed
+        return False
+    if marker is not None:
+        if not isinstance(marker, dict) or not isinstance(marker.get("items"), list):
+            return False
+        return any(str(item).strip().lower() == want for item in marker["items"])
+    # Before the first snapshot (old tests / pre-upgrade reads): existing open work and
+    # tracking links count; once the snapshot exists only its items do (#971 point 3).
+    items = _legacy_link_items(store)
+    if items is None:
+        return False
+    return want in items
 
 
 def is_approved(store: Any, repo: str, number: int) -> bool:
@@ -189,6 +603,7 @@ async def record_approval(store: Any, repo: str, number: int, *, by: str = "",
         return False
     key = K.approval(repo_s, num)
     try:
+        await store.refresh()
         existing = store.read(key)
     except Exception:                              # noqa: BLE001 - fail closed
         return False
@@ -225,6 +640,55 @@ async def record_approval(store: Any, repo: str, number: int, *, by: str = "",
     except Exception:                              # noqa: BLE001 - unreadable fails closed
         return False
     return _record_decision(existing) is True
+
+
+async def record_denial(store: Any, repo: str, number: int, *, by: str = "",
+                        source: str = "card", at: str = "") -> bool:
+    """Record the admin's Dismiss for ``repo#number``: explicit denial wins over fallback."""
+    if store is None or not getattr(store, "ready", False):
+        return False
+    repo_s = str(repo or "").strip()
+    try:
+        num = int(number)
+    except (TypeError, ValueError):
+        return False
+    if not repo_s or "/" not in repo_s or num <= 0:
+        return False
+    key = K.approval(repo_s, num)
+    try:
+        await store.refresh()
+        existing = store.read(key)
+    except Exception:                              # noqa: BLE001 - fail closed
+        return False
+    if _record_decision(existing) is False \
+            and isinstance(existing, dict) and existing.get("source") == str(source or ""):
+        return True
+    record = {
+        "approved": False,
+        "repo": repo_s.lower(),
+        "number": num,
+        "by": str(by or ""),
+        "source": str(source or ""),
+    }
+    if at:
+        record["at"] = str(at)
+    try:
+        result = await store.write(key, record)
+    except Exception:                              # noqa: BLE001 - denial write never fatal
+        logger.warning("approvals: could not record denial for %s#%s", repo_s, num,
+                       exc_info=True)
+        return False
+    if result.applied:
+        return True
+    try:
+        await store.refresh()
+    except Exception:                              # noqa: BLE001
+        pass
+    try:
+        existing = store.read(key)
+    except Exception:                              # noqa: BLE001
+        return False
+    return _record_decision(existing) is False
 
 
 def parent_refs(body: Any) -> List[int]:

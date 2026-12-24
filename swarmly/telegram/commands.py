@@ -74,7 +74,8 @@ MENU_COMMANDS: Tuple[Tuple[str, str], ...] = (
 
 #: Commands answered by the transport/membership that are intentionally omitted from the `/` menu.
 HIDDEN_COMMANDS = frozenset({
-    "diag", "effort", "bus", "where", "storetest", "link", "unlink", "phase", "wakes", "rotate",
+    "diag", "effort", "bus", "where", "storetest", "link", "unlink", "phase", "wakes",
+    "rotate", "unapprove",
 })
 EXTRA_KNOWN_COMMANDS = frozenset({"monitor", "monitor_turns_per_hour", "unquarantine"})
 KNOWN_COMMANDS = (frozenset({name for name, _ in MENU_COMMANDS}) | HIDDEN_COMMANDS

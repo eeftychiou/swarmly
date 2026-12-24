@@ -182,11 +182,13 @@ class MonitoringWatcherTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(adapter.received, [])
             self.assertEqual(len(channel.cards), 1)
             self.assertEqual(channel.cards[0]["kind"], "backlog")
-            # Only items after that baseline wake.
+            # Only items after that baseline are carded; no turn runs before the tap.
             client.issues.append({"number": 13, "title": "New issue"})
             await watcher.poll_once()
-            self.assertEqual(len(adapter.received), 1)
-            self.assertIn("13", adapter.received[0].text)
+            self.assertEqual(adapter.received, [])
+            self.assertEqual(len(channel.cards), 2)
+            self.assertEqual(channel.cards[-1]["kind"], "approval")
+            self.assertIn("13", channel.cards[-1]["text"])
 
     async def test_the_baseline_wakes_nobody_and_shows_the_backlog_card(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -203,21 +205,24 @@ class MonitoringWatcherTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((card["issue_count"], card["pr_count"]), (1, 1))
             self.assertIn("app has 1 open issues and 1 open PRs", card["text"])
 
-    async def test_a_new_issue_wakes_once_in_the_home_topic(self):
+    async def test_a_new_issue_cards_once_in_the_home_topic_with_no_turn(self):
         with tempfile.TemporaryDirectory() as tmp:
             watcher, proj, channel, client, adapter = await self.make_watcher(
                 tmp, home_topic=TOPIC)
             await watcher.poll_once()                 # baseline (empty)
             client.issues.append({"number": 13, "title": "Login is broken"})
             outcome = await watcher.poll_once()
-            self.assertEqual(len(adapter.received), 1)
-            self.assertIn("13", adapter.received[0].text)
-            self.assertIn("Login is broken", adapter.received[0].text)
-            self.assertEqual(adapter.received[0].context_id, f"tg-{TOPIC}")
-            self.assertEqual(outcome.turns_queued, 1)
-            # The same issue on a later poll does not wake again.
+            self.assertEqual(adapter.received, [])
+            self.assertEqual(len(channel.cards), 1)
+            card = channel.cards[0]
+            self.assertEqual(card["kind"], "approval")
+            self.assertEqual((card["chat_id"], card["thread_id"]), (GROUP, TOPIC))
+            self.assertIn("13", card["text"])
+            self.assertIn("Login is broken", card["text"])
+            self.assertEqual(outcome.turns_queued, 0)
+            # The same issue on a later poll does not card again.
             await watcher.poll_once()
-            self.assertEqual(len(adapter.received), 1)
+            self.assertEqual(len(channel.cards), 1)
 
     async def test_without_a_home_topic_a_new_item_is_a_general_card_not_a_turn(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -229,11 +234,11 @@ class MonitoringWatcherTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(adapter.received, [])
             self.assertEqual(len(channel.cards), 1)
             card = channel.cards[0]
-            self.assertEqual(card["kind"], "monitor")
-            self.assertIn("1 new issue in app: #13", card["text"])
+            self.assertEqual(card["kind"], "approval")
+            self.assertIn("#13", card["text"])
             self.assertEqual(card["thread_id"], None)
 
-    async def test_the_cap_batches_extra_events_into_one_digest(self):
+    async def test_new_events_are_carded_under_the_cap_without_turns(self):
         with tempfile.TemporaryDirectory() as tmp:
             clock = [1000.0]
             watcher, proj, channel, client, adapter = await self.make_watcher(
@@ -241,23 +246,19 @@ class MonitoringWatcherTests(unittest.IsolatedAsyncioTestCase):
             await watcher.poll_once()                 # baseline (empty)
             client.issues.append({"number": 13, "title": "First"})
             await watcher.poll_once()
-            self.assertEqual(len(adapter.received), 1)
-            self.assertIn("13", adapter.received[-1].text)
-            # Over the hour's cap: two more events wait, and are not woken separately.
+            self.assertEqual(adapter.received, [])
+            self.assertEqual(len(channel.cards), 1)
+            self.assertEqual(channel.cards[-1]["kind"], "approval")
             client.issues.append({"number": 14, "title": "Second"})
             await watcher.poll_once()
-            self.assertEqual(len(adapter.received), 1)
+            self.assertEqual(adapter.received, [])
+            self.assertEqual(len(channel.cards), 2)
+            self.assertIn("14", channel.cards[-1]["text"])
             client.issues.append({"number": 15, "title": "Third"})
             await watcher.poll_once()
-            self.assertEqual(len(adapter.received), 1)
-            # Next allowed turn: both waiting events arrive as one digest, not two turns.
-            clock[0] += 3601.0
-            await watcher.poll_once()
-            self.assertEqual(len(adapter.received), 2)
-            digest = adapter.received[-1].text
-            self.assertIn("digest", digest.lower())
-            self.assertIn("14", digest)
-            self.assertIn("15", digest)
+            self.assertEqual(adapter.received, [])
+            self.assertEqual(len(channel.cards), 3)
+            self.assertIn("15", channel.cards[-1]["text"])
 
 
 class MonitoringCommandTests(unittest.TestCase):
@@ -458,8 +459,10 @@ class MonitoringInjectionTests(unittest.TestCase):
                 client.issues.append({"number": 13, "title": EVIL_TITLE})
                 await watcher.poll_once()
             run(go())
-            self.assertEqual(len(adapter.received), 1)
-            self.assert_safe(self, adapter.received[0].text)
+            self.assertEqual(adapter.received, [])
+            card = channel.cards[-1]
+            self.assertEqual(card["kind"], "approval")
+            self.assert_safe(self, card["text"])
 
     def test_general_card_and_opened_topic_are_fenced_and_not_admin_authored(self):
         from tests.test_topic_cards import CardBot, callback, flatten

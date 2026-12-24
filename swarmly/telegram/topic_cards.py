@@ -25,6 +25,8 @@ GENERAL = "general"
 #: #827 / #531: a General card listing new monitored items, and the baseline backlog card.
 MONITOR = "monitor"
 BACKLOG = "backlog"
+#: #967 / #971: new GitHub items await the admin's Approve or Dismiss.
+APPROVAL = "approval"
 #: #948: a NEW_TOPIC whose title names an item already linked in another topic.
 CHOICE = "choice"
 #: #950: the coordinator's Admin owed summary card in Admin inbox.
@@ -40,6 +42,7 @@ DISMISSED = "dismissed"
 HANDLED = "handled"
 
 OPEN_LABEL = "Open"
+APPROVE_LABEL = "Approve"
 DISMISS_LABEL = "Dismiss"
 ORPHAN_LABEL = "Orphan topic"
 OPEN_TOPIC_LABEL = "Open topic"
@@ -111,6 +114,8 @@ class Card:
     move_choices: List[str] = field(default_factory=list)
     expected_phase: str = ""
     turn_running: bool = False
+    #: #971: per-item decision state on an approval card (item index -> approved/dismissed).
+    item_states: Dict[str, str] = field(default_factory=dict)
 
     @property
     def is_open(self) -> bool:
@@ -124,7 +129,7 @@ def new_id() -> str:
 
 def callback_data(action: str, card_id: str, choice: str = "") -> str:
     """The callback data for one card button, always inside Telegram's 64-byte budget."""
-    if action in ("pick", "mv_item", "mv_tgt"):
+    if action in ("pick", "mv_item", "mv_tgt", "approve", "dismiss") and choice != "":
         return f"{PREFIX}{action}:{card_id}:{choice}"
     return f"{PREFIX}{action}:{card_id}"
 
@@ -136,9 +141,12 @@ def parse_callback(data: str) -> Optional[Tuple[str, str, str]]:
         return None
     parts = text[len(PREFIX):].split(":")
     if len(parts) == 2 and parts[0] in (
-            "open", "dismiss", "continue", "stay", "refresh", "mv_go", "mv_ref") and parts[1]:
+            "open", "dismiss", "approve", "continue", "stay", "refresh", "mv_go",
+            "mv_ref") and parts[1]:
         return parts[0], parts[1], ""
-    if len(parts) == 3 and parts[0] in ("pick", "mv_item", "mv_tgt") and parts[1] and parts[2]:
+    if len(parts) == 3 and parts[0] in (
+            "pick", "mv_item", "mv_tgt", "approve", "dismiss") \
+            and parts[1] and parts[2]:
         return parts[0], parts[1], parts[2]
     if len(parts) == 2 and parts[0] in ("triage", "ignore") and parts[1]:
         return parts[0], parts[1], ""
@@ -219,6 +227,15 @@ def render_monitor(card: Card) -> str:
     return text or f"New GitHub items in {card.project}: " + ", ".join(card.items)
 
 
+def render_approval(card: Card) -> str:
+    """The #967 approval card body: new GitHub items waiting for the admin."""
+    text = (card.text or "").strip()
+    if text:
+        return text
+    return (f"{len(card.items)} new GitHub item(s) in {card.project} need approval: "
+            + ", ".join(card.items))
+
+
 def render_backlog(card: Card) -> str:
     """The backlog card text (#827): the two open counts and what the admin may do."""
     text = (card.text or "").strip()
@@ -256,6 +273,19 @@ def keyboard(card: Card) -> List[List[Dict[str, Any]]]:
             {"text": TRIAGE_LABEL, "callback_data": callback_data("triage", card.id)},
             {"text": IGNORE_LABEL, "callback_data": callback_data("ignore", card.id)},
         ]]
+    if card.kind == APPROVAL:
+        rows: List[List[Dict[str, Any]]] = []
+        for index, _item in enumerate(card.items):
+            state = str((card.item_states or {}).get(str(index)) or "")
+            if state in ("approved", "dismissed"):
+                continue
+            rows.append([
+                {"text": APPROVE_LABEL,
+                 "callback_data": callback_data("approve", card.id, str(index))},
+                {"text": DISMISS_LABEL,
+                 "callback_data": callback_data("dismiss", card.id, str(index))},
+            ])
+        return rows
     if card.kind == MONITOR:
         return [[
             {"text": OPEN_TOPIC_LABEL, "callback_data": callback_data("open", card.id)},
@@ -338,6 +368,7 @@ def card_to_dict(card: Card) -> Dict[str, Any]:
         "move_choices": list(card.move_choices),
         "expected_phase": card.expected_phase,
         "turn_running": card.turn_running,
+        "item_states": dict(card.item_states or {}),
     }
 
 
@@ -348,12 +379,16 @@ def card_from_dict(row: Any) -> Optional[Card]:
         card_id = str(row.get("id") or "").strip()
         kind = str(row.get("kind") or "").strip()
         if not card_id or kind not in (
-                SUGGESTION, GENERAL, MONITOR, BACKLOG, CHOICE, OWED, MOVE, MOVE_PICK):
+                SUGGESTION, GENERAL, MONITOR, BACKLOG, APPROVAL, CHOICE, OWED, MOVE,
+                MOVE_PICK):
             return None
         chat_id = int(row.get("chat_id") or 0)
         if not chat_id:
             return None
         projects = row.get("projects")
+        raw_item_states = row.get("item_states")
+        item_states = ({str(k): str(v) for k, v in raw_item_states.items()}
+                       if isinstance(raw_item_states, dict) else {})
         return Card(
             id=card_id,
             kind=kind,
@@ -397,6 +432,7 @@ def card_from_dict(row: Any) -> Optional[Card]:
             move_choices=[str(c) for c in (row.get("move_choices") or ()) if str(c)],
             expected_phase=str(row.get("expected_phase") or ""),
             turn_running=bool(row.get("turn_running")),
+            item_states=item_states,
         )
     except (TypeError, ValueError):
         return None
