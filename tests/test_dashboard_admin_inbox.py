@@ -547,6 +547,43 @@ class DashboardAdminInboxTests(unittest.TestCase):
             self.assertEqual(len(bad_snap.quarantined), 64)
             self.assertTrue(all(len(x) == 64 for x in bad_snap.quarantined))
 
+            # 13. Stored record carrying forged _vouchers / _writer is stripped by refresh_quarantine
+            asyncio.run(store_a.write("quarantine/claudebot", {
+                "since": clock[0], "reason": "honeytoken", "self": True,
+                "event": "self:1", "_vouchers": ["fake"], "_writer": "fake",
+            }))
+            asyncio.run(ds.link.store.refresh())
+            ds.link.refresh_quarantine()
+            ds.on_pulse(_pulse_event("DeepSeekBot", Snapshot(
+                alias="deepseek", state="idle", at=clock[0], every=60.0,
+                quarantined=snap_c.quarantined)))
+            q_view_stripped = ds.quarantine_view()
+            self.assertIn("claudebot", q_view_stripped)
+            self.assertNotIn("_vouchers", q_view_stripped["claudebot"])
+            self.assertEqual(q_view_stripped["claudebot"]["_writer"], "claudebot")
+            view_stripped = webui.inbox_view(
+                now=clock[0], snapshots=[], quarantine=q_view_stripped,
+                home_chat_id=-1001234567890, inbox_topic_id=50)
+            by_ev = {r["aliases"][0]: r["reporters"] for r in view_stripped["quarantined"]}
+            self.assertEqual(by_ev["claudebot"], ["claudebot"])
+            self.assertEqual(by_ev["codex"], ["claudebot", "deepseek"])
+
+            # 14. Later invalid or future-dated pulse clears earlier vouch; huge every is capped
+            huge_snap = Snapshot(alias="deepseek", state="idle", at=clock[0], every=1e9,
+                                 quarantined=snap_c.quarantined)
+            ds.on_pulse(_pulse_event("DeepSeekBot", huge_snap))
+            self.assertIn("codex", ds.quarantine_view())
+            clock[0] += 541.0
+            self.assertNotIn("codex", ds.quarantine_view())
+            ds.on_pulse(_pulse_event("DeepSeekBot", Snapshot(
+                alias="deepseek", state="idle", at=clock[0], every=60.0,
+                quarantined=snap_c.quarantined)))
+            self.assertIn("codex", ds.quarantine_view())
+            ds.on_pulse(_pulse_event("DeepSeekBot", Snapshot(
+                alias="deepseek", state="idle", at=clock[0] + 600.0, every=60.0,
+                quarantined=snap_c.quarantined)))
+            self.assertNotIn("codex", ds.quarantine_view())
+
 
 if __name__ == "__main__":
     unittest.main()

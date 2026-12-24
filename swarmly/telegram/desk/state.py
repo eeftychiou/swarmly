@@ -184,17 +184,22 @@ class DeskState:
             auth_alias = sender_handle or pulse.alias
         if auth_alias:
             pulse = dataclasses.replace(pulse, alias=auth_alias)
-        if resolved and isinstance(pulse.status, dict):
-            from swarmly.telegram.snapshot import Snapshot
-            try:
-                snap = Snapshot.from_dict(pulse.status)
-            except ValueError:
-                snap = None
+        if resolved:
+            key = resolved.lower()
+            if not hasattr(self, "_telegram_pulses"):
+                self._telegram_pulses = {}
+            snap = None
+            if isinstance(pulse.status, dict):
+                from swarmly.telegram.snapshot import Snapshot
+                try:
+                    snap = Snapshot.from_dict(pulse.status)
+                except ValueError:
+                    snap = None
             if (snap is not None and float(pulse.at or 0.0) <= now + 60.0
                     and float(snap.at or 0.0) <= now + 60.0):
-                if not hasattr(self, "_telegram_pulses"):
-                    self._telegram_pulses = {}
-                self._telegram_pulses[resolved.lower()] = (float(now), snap)
+                self._telegram_pulses[key] = (float(now), snap)
+            else:
+                self._telegram_pulses.pop(key, None)
         self.presence.note(pulse, seen_at=now)
         return True
 
@@ -296,7 +301,8 @@ class DeskState:
         digest_vouchers: Dict[str, set[str]] = {}
         for voucher, entry in list(getattr(self, "_telegram_pulses", {}).items()):
             receipt_at, snap = entry
-            ttl = max(DOWN_AFTER_SECONDS, float(getattr(snap, "every", 0.0) or 0.0) * 3.0)
+            ttl = min(max(DOWN_AFTER_SECONDS, float(getattr(snap, "every", 0.0) or 0.0) * 3.0),
+                      3.0 * DOWN_AFTER_SECONDS)
             if now - float(receipt_at) > ttl:
                 continue
             if float(getattr(snap, "at", 0.0) or 0.0) > now + 60.0:
@@ -344,6 +350,8 @@ class DeskState:
             v = matched_vouchers.get(str(alias_k).strip().lower())
             if v:
                 rec["_vouchers"] = v
+            else:
+                rec.pop("_vouchers", None)
         return folded
 
     def admin_inbox_topic_id(self) -> Optional[int]:

@@ -347,8 +347,9 @@ class StateLink:
                 entry = store.log.get(key)
                 value = entry.value if entry is not None else None
                 if alias and isinstance(value, dict):
-                    records[alias.lower()] = {**dict(value),
-                                              "_writer": str(entry.writer or "").lower()}
+                    clean = {k: v for k, v in value.items() if not str(k).startswith("_")}
+                    clean["_writer"] = str(entry.writer or "").lower()
+                    records[alias.lower()] = clean
             self.quarantine = records
             releases: Dict[str, Dict[str, Any]] = {}
             for key in store.keys("release/"):
