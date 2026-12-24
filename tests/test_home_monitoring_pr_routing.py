@@ -193,6 +193,10 @@ class TestHomeMonitoringPrRouting(unittest.TestCase):
             )
             client.item_states[("eeftychiou/swarmly", 885)] = ("open", False)
             run(watcher.poll_once())
+            # #896 is on the branch fallback, which is only routing: it needs its own
+            # approval (or a Part of/Closes parent ref) to auto-link.
+            run(channel.state_link.approve_item(
+                "eeftychiou/swarmly", 896, by="admin:1"))
 
             client.prs = [
                 {
@@ -221,6 +225,35 @@ class TestHomeMonitoringPrRouting(unittest.TestCase):
             refs = [link.get("ref") for link in topic_a.get("links") or []]
             self.assertIn("https://github.com/eeftychiou/swarmly/pull/895", refs)
             self.assertIn("https://github.com/eeftychiou/swarmly/pull/896", refs)
+
+    def test_branch_fallback_with_empty_body_does_not_inherit_approval(self):
+        with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as ws:
+            client = _FakeClient()
+            channel, watcher, delivered = self._setup_watcher(Path(d1), Path(ws), client)
+            _seed_topic(
+                channel.state_link.store,
+                160599,
+                [_work_link("L1", "https://github.com/eeftychiou/swarmly/issues/885")],
+            )
+            run(watcher.poll_once())
+
+            client.prs = [{
+                "number": 897,
+                "title": "branch fallback only",
+                "body": "",
+                "headRefName": "deepseek/885-evil",
+                "headRefOid": "bbb2223",
+                "author": {"login": "efty-swarm-bot"},
+                "url": "https://github.com/eeftychiou/swarmly/pull/897",
+            }]
+            run(watcher.poll_once())
+            from swarmly.state import approvals as approvals_mod
+            self.assertFalse(approvals_mod.is_approved(
+                channel.state_link.store, "eeftychiou/swarmly", 897))
+            topic_a = channel.state_link.store.read(K.topic(160599)) or {}
+            refs = [link.get("ref") for link in topic_a.get("links") or []]
+            self.assertNotIn("https://github.com/eeftychiou/swarmly/pull/897", refs)
+            self.assertEqual(delivered, [])
 
     def test_admin_pr_with_no_refs_wakes_home_topic(self):
         with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as ws:

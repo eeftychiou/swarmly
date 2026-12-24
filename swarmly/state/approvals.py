@@ -104,15 +104,27 @@ def parse_item_refs(text: str, default_repo: str = "",
     return out
 
 
-def approval_record(store: Any, repo: str, number: int) -> Optional[dict]:
-    """The stored approval record for ``repo#number``, or None when none was written."""
+def _record_decision(record: Any) -> Optional[bool]:
+    """True/False for a well-formed approval record; None when none was written.
+
+    A malformed record (``{}``, a bare ``False``, another type) is a denial, not an
+    approval (#967 security review): only an explicit ``approved: True`` marker approves.
+    """
+    if record is None:
+        return None
+    if isinstance(record, dict) and isinstance(record.get("approved"), bool):
+        return bool(record["approved"])
+    return False
+
+
+def approval_record(store: Any, repo: str, number: int) -> Optional[Any]:
+    """The stored approval value for ``repo#number``, or None when none was written."""
     if store is None or not getattr(store, "ready", False):
         return None
     try:
-        value = store.read(K.approval(repo, number))
-    except Exception:                              # noqa: BLE001 - a lookup is not a gate
-        return None
-    return value if isinstance(value, dict) else None
+        return store.read(K.approval(repo, number))
+    except Exception:                              # noqa: BLE001 - unreadable fails closed
+        return False
 
 
 def _legacy_open_work(store: Any, repo: str, number: int) -> bool:
@@ -123,7 +135,7 @@ def _legacy_open_work(store: Any, repo: str, number: int) -> bool:
     want_num = int(number)
     try:
         keys = store.keys("topic/")
-    except Exception:                              # noqa: BLE001
+    except Exception:                              # noqa: BLE001 - fail closed
         return False
     for key in keys:
         place = K.topic_of(key)
@@ -131,13 +143,13 @@ def _legacy_open_work(store: Any, repo: str, number: int) -> bool:
             continue
         try:
             data = store.read(key)
-        except Exception:                          # noqa: BLE001
-            continue
+        except Exception:                          # noqa: BLE001 - fail closed
+            return False
         if not isinstance(data, dict):
-            continue
+            return False
         for link in data.get("links") or ():
             if not isinstance(link, dict):
-                continue
+                return False
             if str(link.get("role") or "").lower() != "work":
                 continue
             if str(link.get("status") or "").lower() != "open":
@@ -152,13 +164,13 @@ def is_approved(store: Any, repo: str, number: int) -> bool:
     """Whether the admin approved ``repo#number`` (or it was open linked work at upgrade)."""
     if store is None or not getattr(store, "ready", False):
         return False
-    if approval_record(store, repo, number) is not None:
+    try:
         record = store.read(K.approval(repo, number))
-        if isinstance(record, bool):
-            return record
-        if isinstance(record, dict) and "approved" in record:
-            return bool(record.get("approved"))
-        return True
+    except Exception:                              # noqa: BLE001 - unreadable fails closed
+        return False
+    decision = _record_decision(record)
+    if decision is not None:
+        return decision
     return _legacy_open_work(store, repo, number)
 
 
@@ -176,11 +188,14 @@ async def record_approval(store: Any, repo: str, number: int, *, by: str = "",
     if not repo_s or "/" not in repo_s or num <= 0:
         return False
     key = K.approval(repo_s, num)
-    existing = store.read(key)
-    if isinstance(existing, dict) and bool(existing.get("approved", True)):
+    try:
+        existing = store.read(key)
+    except Exception:                              # noqa: BLE001 - fail closed
+        return False
+    decision = _record_decision(existing)
+    if decision is True:
         return True
-    if isinstance(existing, dict) and existing.get("approved") is False \
-            and source == "inherited":
+    if decision is False and source == "inherited":
         return False
     record = {
         "approved": True,
@@ -205,8 +220,11 @@ async def record_approval(store: Any, repo: str, number: int, *, by: str = "",
         await store.refresh()
     except Exception:                              # noqa: BLE001
         pass
-    existing = store.read(key)
-    return bool(isinstance(existing, dict) and bool(existing.get("approved", True)))
+    try:
+        existing = store.read(key)
+    except Exception:                              # noqa: BLE001 - unreadable fails closed
+        return False
+    return _record_decision(existing) is True
 
 
 def parent_refs(body: Any) -> List[int]:
@@ -245,8 +263,11 @@ def inherits_approval(store: Any, repo: str, number: int, *, body: Any,
     if not login or login not in known:
         return None
     numbers = list(parents) if parents is not None else parent_refs(body)
-    mine = approval_record(store, repo, number)
-    if isinstance(mine, dict) and mine.get("approved") is False:
+    try:
+        mine = store.read(K.approval(repo, number))
+    except Exception:                              # noqa: BLE001 - unreadable fails closed
+        return None
+    if _record_decision(mine) is False:
         return None
     for parent in numbers:
         if parent == int(number):

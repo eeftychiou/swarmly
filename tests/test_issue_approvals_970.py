@@ -253,6 +253,45 @@ class ApprovalEnforcementTests(unittest.TestCase):
         self.assertFalse(any(l.title == "#13" for l in topic.links),
                          "a new unapproved #13 was linked")
 
+    def test_tracking_close_does_not_rehome_unapproved_items_as_approved_work(self):
+        link = self._link()
+        self._record(link)
+        stamp = now_iso(link.clock)
+        topic = Topic(
+            topic_id=TOPIC, chat_id=-100, title="round", status="open",
+            opened_by="admin", opened_at=stamp, last_activity=stamp,
+            links=[Link(
+                id="L1", provider="github", kind="issue",
+                ref=f"https://github.com/{REPO}/issues/34", role="tracking",
+                title="#34", added_by="admin", added_at=stamp,
+                updated_by="admin", updated_at=stamp,
+            )],
+        )
+        from swarmly.state import approvals as approvals_mod
+
+        async def go():
+            await link.store.write(K.topic(TOPIC), topic.to_dict())
+            await link.store.refresh()
+            await link.approve_item(REPO, 43, by="admin:1")
+            closed = await link.record_close_decision(
+                TOPIC, REPO, 34, items=[42, 43], by="transport", closed_at=stamp)
+            link.note_reply(
+                -100, TOPIC,
+                "ASSIGN: @DeepSeek #42 as developer\nPHASE: #42 development")
+            await self._drain(link)
+            return closed
+
+        closed = asyncio.run(go())
+        self.assertTrue(closed)
+        record = Topic.from_dict(link.store.read(K.topic(TOPIC)))
+        work_refs = [item.ref for item in record.links if item.role == "work"]
+        self.assertIn("https://github.com/o/r/issues/43", work_refs)
+        self.assertNotIn("https://github.com/o/r/issues/42", work_refs)
+        self.assertFalse(approvals_mod.is_approved(link.store, REPO, 42))
+        notice = "\n".join(text for text, _ in link.channel.sent)
+        self.assertIn("#42", notice)
+        self.assertIn("refused", notice.lower())
+
     def test_approval_survives_restart_and_coordinator_handover(self):
         with tempfile.TemporaryDirectory() as tmp:
             clock = StoreClock()
@@ -338,6 +377,16 @@ class OwnIssueSignatureTests(unittest.TestCase):
                 "author": {"login": "test-bot"},
             }
             self.assertTrue(watcher._own_issue(project, own))
+            # A Telegram alias/handle is not a configured GitHub login.
+            alias_login = {
+                "number": 972, "title": "Alias login", "body": "Part of #1",
+                "author": {"login": "Hermes"},
+            }
+            self.assertFalse(watcher._own_issue(project, alias_login))
+            self.assertFalse(watcher._is_swarm_pr_author(
+                {"number": 973, "body": "", "author": {"login": "Hermes"}}))
+            self.assertTrue(watcher._is_swarm_pr_author(
+                {"number": 974, "body": "", "author": {"login": "test-bot"}}))
 
 
 class InheritanceTests(unittest.IsolatedAsyncioTestCase):
@@ -411,11 +460,24 @@ class InheritanceTests(unittest.IsolatedAsyncioTestCase):
                  "body": "Part of #13\n\n\u2014 Claudebot",
                  "author": {"login": "efty-swarm-bot"},
                  "url": f"https://github.com/{REPO}/issues/21"},
+                {"number": 22, "title": "alias login is not a swarm login",
+                 "body": "Part of #12",
+                 "author": {"login": "Claudebot"},
+                 "url": f"https://github.com/{REPO}/issues/22"},
             ]
+            await watcher.poll_once()
+            client.prs = [{
+                "number": 30, "title": "branch fallback only", "body": "",
+                "headRefName": "deepseek/12-evil", "headRefOid": "aaa1111",
+                "author": {"login": "efty-swarm-bot"},
+                "url": f"https://github.com/{REPO}/pull/30",
+            }]
             await watcher.poll_once()
 
             channel.state_link.note_reply(
-                GROUP, TOPIC, "LINK: o/r#20 as work\nLINK: o/r#21 as work")
+                GROUP, TOPIC,
+                "LINK: o/r#20 as work\nLINK: o/r#21 as work\n"
+                "LINK: o/r#22 as work\nLINK: o/r#30 as work")
             tasks = list(getattr(channel.state_link, "_tasks", ()))
             if tasks:
                 await asyncio.gather(*tasks)
@@ -423,8 +485,16 @@ class InheritanceTests(unittest.IsolatedAsyncioTestCase):
             refs = [link.get("ref") for link in data.get("links") or []]
             self.assertTrue(any(ref and ref.endswith("/issues/20") for ref in refs),
                             f"approved child #20 did not inherit: {refs}")
-            self.assertFalse(any(ref and ref.endswith("/issues/21") for ref in refs),
-                             f"unapproved child #21 was linked: {refs}")
+            for number in (21, 22, 30):
+                self.assertFalse(
+                    any(ref and ref.endswith(f"/{number}") and
+                        ("/issues/" + str(number) in ref or "/pull/" + str(number) in ref)
+                        for ref in refs),
+                    f"# {number} was linked without approval: {refs}")
+            from swarmly.state import approvals as approvals_mod
+            for number in (21, 22, 30):
+                self.assertFalse(
+                    approvals_mod.is_approved(channel.state_link.store, REPO, number))
             self.assertTrue(any("not approved" in str(t).lower() for t in sent), sent)
 
 
@@ -438,6 +508,36 @@ class ApprovalParsingTests(unittest.TestCase):
         self.assertEqual(K.owner(key), K.ANYONE)
         self.assertTrue(K.valid(key))
         self.assertFalse(K.valid("approval/no-repo#1"))
+
+    def test_malformed_or_denied_records_do_not_approve(self):
+        from swarmly.state import approvals as approvals_mod
+        clock = StoreClock()
+        store = MemoryStore("Claudebot", MemoryLog(clock=clock), clock=clock)
+        stamp = now_iso(clock)
+        open_work = Topic(
+            topic_id=TOPIC, chat_id=-100, title="old", status="open",
+            opened_by="admin", opened_at=stamp, last_activity=stamp,
+            links=[Link(
+                id="L1", provider="github", kind="issue",
+                ref=f"https://github.com/{REPO}/issues/12", role="work",
+                title="#12", status="open", phase="development", phase_at=stamp,
+                added_by="legacy", added_at=stamp, updated_by="legacy",
+                updated_at=stamp,
+            )],
+        )
+
+        async def go():
+            await store.start()
+            await store.claim_lease(10 ** 6)
+            await store.write(K.topic(TOPIC), open_work.to_dict())
+            await store.write(K.approval(REPO, 12), {})
+            await store.write(K.approval(REPO, 13), False)
+            await store.write(K.approval(REPO, 14), True)
+            await store.refresh()
+            return tuple(approvals_mod.is_approved(store, REPO, number)
+                         for number in (12, 13, 14))
+
+        self.assertEqual(asyncio.run(go()), (False, False, False))
 
     def test_admin_message_refs_are_parsed_and_topic_ids_are_not_issues(self):
         from swarmly.state import approvals as approvals_mod

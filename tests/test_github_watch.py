@@ -955,10 +955,14 @@ class TestTrackingCloseRoutesByRegistry(unittest.IsolatedAsyncioTestCase):
         client.open_prs.return_value = []
         return client
 
-    def state_link(self, topics):
+    def state_link(self, topics, approved=()):
         from swarmly.state import keys as K
         from swarmly.telegram.state_link import StateLink
         records = {K.topic(tid): data for tid, data in topics.items()}
+        for repo, number in approved:
+            records[K.approval(repo, number)] = {
+                "approved": True, "repo": repo.lower(), "number": int(number),
+            }
 
         class DictStore:
             ready = True
@@ -1208,7 +1212,8 @@ class TestTrackingCloseRoutesByRegistry(unittest.IsolatedAsyncioTestCase):
         body = "- [x] #65\n- [ ] #68\n"
         with TemporaryDirectory() as tmp:
             ch = self.channel()
-            link = self.state_link({55: self.topic()})
+            link = self.state_link({55: self.topic()},
+                                   approved=[("example-org/webapp", 68)])
             ch.state_link = link
             client = self.client("OPEN", "CLOSED")
             client.issues_with_label.side_effect = [
@@ -1241,7 +1246,7 @@ class TestTrackingCloseRoutesByRegistry(unittest.IsolatedAsyncioTestCase):
             link = self.state_link({
                 55: self.topic(),
                 66: self.topic(number=68, role="work"),
-            })
+            }, approved=[("example-org/webapp", 68)])
             ch.state_link = link
             client = self.client("OPEN", "CLOSED")
             client.issues_with_label.side_effect = [
@@ -1266,7 +1271,8 @@ class TestTrackingCloseRoutesByRegistry(unittest.IsolatedAsyncioTestCase):
         body = "- [ ] #68 — moved to #69 (own issue)\n"
         with TemporaryDirectory() as tmp:
             ch = self.channel()
-            link = self.state_link({55: self.topic()})
+            link = self.state_link({55: self.topic()},
+                                   approved=[("example-org/webapp", 69)])
             ch.state_link = link
             client = self.client("OPEN", "CLOSED")
             client.issues_with_label.side_effect = [
@@ -1362,10 +1368,14 @@ class TestEventRoutingAndComments(unittest.IsolatedAsyncioTestCase):
         client.issue_comments.return_value = list(comments or [])
         return client
 
-    def state_link(self, topics):
+    def state_link(self, topics, approved=()):
         from swarmly.state import keys as K
         from swarmly.telegram.state_link import StateLink
         records = {K.topic(tid): data for tid, data in topics.items()}
+        for repo, number in approved:
+            records[K.approval(repo, number)] = {
+                "approved": True, "repo": repo.lower(), "number": int(number),
+            }
 
         class DictStore:
             ready = True

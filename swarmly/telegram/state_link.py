@@ -1410,7 +1410,13 @@ class StateLink:
 
     def _rehome_items(self, topic: Any, repo: str, items: Any, *,
                       by: str, stamp: str) -> bool:
-        """Add each numbered item as its own work link in *topic* (#910 item 3)."""
+        """Add each approved numbered item as its own work link in *topic* (#910 item 3).
+
+        Rehoming must not manufacture open work links for unapproved issues (#967): a link
+        added here would otherwise pass the legacy open-work approval fallback.  An
+        unapproved item is skipped until the admin approves it.
+        """
+        from swarmly.state.approvals import is_approved
         from swarmly.state.records import Link
         added = False
         for raw in items or ():
@@ -1418,6 +1424,10 @@ class StateLink:
             if not text or not text.split()[0].isdigit():
                 continue
             item = int(text.split()[0])
+            if not is_approved(self.store, repo, item):
+                logger.info("registry: not rehoming unapproved %s#%s in topic %s",
+                            repo, item, topic.topic_id)
+                continue
             ref = f"https://github.com/{repo.lower()}/issues/{item}"
             if any(str(link.ref or "").lower() == ref.lower() for link in topic.links):
                 continue
