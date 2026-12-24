@@ -15324,6 +15324,17 @@ class AgentChannel:
                             f"✖️ Unapproved: {names}", chat_id=event.chat_id,
                             thread_id=event.thread_id, notice=True, silent=True,
                             address_peers=False)
+                # #979: an admin's clear request in a topic for work already open
+                # elsewhere moves that work here, with one-line notices in both topics.
+                mover = getattr(self.state_link, "move_admin_requested_items", None)
+                if approved and callable(mover) and event.thread_id is not None \
+                        and self._work_topic((int(event.chat_id), int(event.thread_id))):
+                    try:
+                        await mover(approved, event.chat_id, event.thread_id,
+                                    event.author_id)
+                    except Exception:                  # noqa: BLE001 - never fail routing
+                        logger.warning("registry: could not move admin-requested items",
+                                       exc_info=True)
             if is_unapprove_cmd or is_unapprove_msg:
                 # /unapprove (and a plain "unapprove ...") is a transport action; it never
                 # falls through to a model turn, even with no ref or in General.
@@ -21634,7 +21645,15 @@ class AgentChannel:
                 if isinstance(line, LinkLine) and line.role == "work"
                 for ref in issue_refs(line.ref)]
         if refs:
-            self.state_link.note_pin(event.chat_id, event.thread_id, refs, event.author_id)
+            parsed = parse_command(event.text or "")
+            target = parsed[1] if parsed else None
+            me = str(self.config.identity.name or "").lstrip("@").lower()
+            handles_here = target is None or target.lstrip("@").lower() == me
+            # With the store on, /link is applied by registry_command; avoid a second,
+            # racing write from note_pin on the same bot (#979).
+            if not self.state_link.enabled or not handles_here:
+                self.state_link.note_pin(event.chat_id, event.thread_id, refs,
+                                         event.author_id)
         return refs
 
     def _topic_elsewhere(self, event: ChannelEvent, body: str) -> Optional[Tuple[int, int]]:
@@ -22175,6 +22194,8 @@ class AgentChannel:
     def _topic_card_text(self, card: cards_mod.Card) -> str:
         if card.kind == cards_mod.OWED:
             return card.text or self._admin_owed_card_text()
+        if card.kind == cards_mod.DUPLICATES:
+            return cards_mod.render_duplicates(card)
         if card.kind == cards_mod.GENERAL:
             return cards_mod.render_general(card)
         if card.kind == cards_mod.MONITOR:
@@ -22530,6 +22551,10 @@ class AgentChannel:
                         card, self._topic_card_text(card) + "\n\n✖️ Dismissed by the admin.")
                 logger.info("topic card %s dismissed by %s", card.id, user_id)
                 return "Dismissed."
+            if card.kind == cards_mod.DUPLICATES:
+                if action != "dup":
+                    return "That action is not for this card."
+                return await self._resolve_duplicate_card(card, choice, user_id)
             if card.kind == cards_mod.SUGGESTION:
                 if action != "open":
                     return "That action is not for this card."
@@ -22893,6 +22918,85 @@ class AgentChannel:
         await self._send_topic_card(card, self._topic_card_text(card))
         self._save_topic_cards()
         return card
+
+    async def _post_duplicate_links_card(self) -> Optional[cards_mod.Card]:
+        """List issues with more than one open work link on one card (#979)."""
+        store = getattr(self.state_link, "store", None)
+        if store is None or not getattr(store, "ready", False) \
+                or not store.holds_lease():
+            return None
+        dupes = self.state_link.duplicate_work_links()
+        existing = next((c for c in self._topic_cards.values()
+                         if c.kind == cards_mod.DUPLICATES and c.is_open), None)
+        if not dupes:
+            if existing is not None:
+                existing.state = cards_mod.HANDLED
+                self._save_topic_cards()
+                await self._edit_topic_card(
+                    existing,
+                    cards_mod.render_duplicates(existing)
+                    + "\n\n✅ No duplicate open work links remain.")
+            return None
+        clean = []
+        for row in dupes:
+            row = {k: v for k, v in row.items() if k != "_seen"}
+            row["resolved"] = None
+            clean.append(row)
+        if existing is not None:
+            if [dict(r) for r in existing.dupes or ()] == clean:
+                return existing
+            existing.dupes = clean
+            self._save_topic_cards()
+            await self._edit_topic_card(existing, self._topic_card_text(existing))
+            return existing
+        inbox_tid = self._admin_inbox_topic()
+        heartbeat = getattr(getattr(self.config, "limits", None), "heartbeat_topic_id", 0)
+        thread_id = (int(inbox_tid) if inbox_tid
+                     else (int(heartbeat) if heartbeat else None))
+        card = cards_mod.Card(
+            id=cards_mod.new_id(), kind=cards_mod.DUPLICATES,
+            chat_id=int(self.config.identity.home_channel_id or 0),
+            thread_id=thread_id,
+            title="Duplicate open work links",
+            items=[str(row.get("label") or row.get("ref") or "") for row in clean],
+            dupes=clean,
+            created_at=time.time(),
+        )
+        while card.id in self._topic_cards:
+            card.id = cards_mod.new_id()
+        self._topic_cards[card.id] = card
+        self._save_topic_cards()
+        await self._send_topic_card(card, self._topic_card_text(card))
+        self._save_topic_cards()
+        return card
+
+    async def _resolve_duplicate_card(self, card: cards_mod.Card, choice: str,
+                                      user_id: Any) -> str:
+        try:
+            issue_index, topic_index = (int(part) for part in choice.split("-", 1))
+        except (TypeError, ValueError):
+            return "That choice is not on this card."
+        rows = card.dupes or []
+        if issue_index < 0 or issue_index >= len(rows):
+            return "That item is no longer on this card."
+        row = rows[issue_index]
+        topics = row.get("topics") or []
+        if topic_index < 0 or topic_index >= len(topics):
+            return "That topic is no longer on this card."
+        if row.get("resolved") is not None:
+            return "That item was already handled."
+        keep_tid = int(topics[topic_index]["id"])
+        by = f"admin:{user_id}" if user_id is not None else "admin"
+        ok, msg = await self.state_link.resolve_duplicate_work_link(
+            keep_tid, str(row.get("ref") or ""), by=by)
+        if not ok:
+            return msg
+        row["resolved"] = keep_tid
+        if all(r.get("resolved") is not None for r in rows):
+            card.state = cards_mod.HANDLED
+        self._save_topic_cards()
+        await self._edit_topic_card(card, self._topic_card_text(card))
+        return msg
 
     async def _maybe_offer_move_card(
         self, chat_id: int, thread_id: int, author_id: Optional[int] = None,

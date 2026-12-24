@@ -224,10 +224,17 @@ class LinkFlowTests(unittest.TestCase):
         topic = Topic.from_dict(link.store.read("topic/55"))
         self.assertEqual((topic.links[0].title, topic.links[0].phase), ("#12", "research"))
 
-    def test_a_bot_without_the_lease_records_nothing(self):
+    def test_a_bot_without_the_lease_writes_a_request(self):
+        """#979: a coordinator without the lease leaves a request for the lease holder."""
         link = self.link(holder=False)
-        link.note_reply(-100, 55, "LINK: #12")
-        self.assertFalse(getattr(link, "_tasks", None))
+
+        async def go():
+            link.note_reply(-100, 55, "LINK: #12")
+            await asyncio.gather(*list(getattr(link, "_tasks", ())))
+
+        asyncio.run(go())
+        self.assertTrue(any(key.startswith("request/") for key in link.store.keys()),
+                        "a coordinator without the lease wrote no request")
 
     @staticmethod
     def _record(link):
@@ -638,9 +645,19 @@ class RoutingAndGitHubTests(unittest.TestCase):
         # closed_topic_for_refs only after checking GitHub says the item is open.
         self.assertIsNone(link.topic_for_refs(["#7"]), "closed links are not open links")
         self.assertEqual(link.closed_topic_for_refs(["#7"]), (-100, 77))
-        asyncio.run(link.registry_command(SimpleNamespace(
-            text="/link #12 as work", author_id=1, author_is_bot=False, chat_id=-100,
-            thread_id=33)))
+        # #979: /link moves an open item instead of making a second work link, so a
+        # pre-upgrade duplicate is seeded directly to keep the open/closed lookup covered.
+        from swarmly.state.records import Link
+        stamp = "2026-12-18T10:00:00Z"
+        legacy = Topic(
+            topic_id=33, chat_id=-100, title="closed copy", status="open",
+            opened_by="admin", opened_at=stamp, last_activity=stamp,
+            links=[Link(id="L1", provider="github", kind="issue",
+                        ref="https://github.com/o/r/issues/12", role="work",
+                        title="#12", status="open", phase="development",
+                        phase_at=stamp, added_by="admin", added_at=stamp,
+                        updated_by="admin", updated_at=stamp)]).to_dict()
+        asyncio.run(link.store.write("topic/33", legacy))
         asyncio.run(link.registry_command(SimpleNamespace(
             text="/phase #12 done", author_id=1, author_is_bot=False, chat_id=-100,
             thread_id=33)))
@@ -927,10 +944,19 @@ class ReviewFixesTests(unittest.TestCase):
     def test_an_item_linked_in_two_topics_is_asked_about_once_for_both(self):
         from unittest import mock
         from swarmly.github.client import GitHubClient
+        from swarmly.state.records import Link
         link = self.link()
-        asyncio.run(link.registry_command(SimpleNamespace(
-            text="/link #12 as work", author_id=1, author_is_bot=False, chat_id=-100,
-            thread_id=99)))
+        # A pre-upgrade duplicate: #979 now moves instead of adding another work link.
+        stamp = "2026-12-18T10:00:00Z"
+        legacy = Topic(
+            topic_id=99, chat_id=-100, title="legacy copy", status="open",
+            opened_by="admin", opened_at=stamp, last_activity=stamp,
+            links=[Link(id="L1", provider="github", kind="issue",
+                        ref="https://github.com/o/r/issues/12", role="work",
+                        title="#12", status="open", phase="development",
+                        phase_at=stamp, added_by="admin", added_at=stamp,
+                        updated_by="admin", updated_at=stamp)]).to_dict()
+        asyncio.run(link.store.write("topic/99", legacy))
         link.GITHUB_MAX_ITEMS = 1
         asked = []
 

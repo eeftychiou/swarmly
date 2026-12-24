@@ -130,6 +130,8 @@ class Link(Record):
     updated_by: str = ""
     updated_at: str = ""
     title: str = ""
+    #: The GitHub issue a PR link belongs to (full issue URL); empty for legacy links.
+    issue: str = ""
     status: Optional[str] = None
     phase: Optional[str] = None
     phase_at: Optional[str] = None

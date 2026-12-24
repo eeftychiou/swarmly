@@ -115,6 +115,7 @@ A link with `role: work` is a **work item**: a piece of work the swarm assigns a
 | `kind` | enum `issue`, `pr`, `doc`, `folder`, `file`, `task` | yes | transport | What the reference points to. |
 | `ref` | string | yes | transport | How to reach it: a full URL (GitHub, GitLab, Drive), a path (`local`), or a short id (`topic`, e.g. `T-10134-1`). Replaces the GitHub-only `url`. |
 | `title` | string | no | transport | Human label, needed when `ref` is not self-explanatory. |
+| `issue` | string | for a PR link | transport | The GitHub issue URL a PR closes or is part of (`Closes`/`Part of`). A move carries only the PRs whose issue moves. |
 | `role` | enum `tracking`, `work`, `reference` | yes | transport | How the item relates to the topic: `tracking` the round or umbrella item; `work` an item worked here; `reference` input material (spec, dataset, prior PR). It does **not** say how far the work has got: that is `phase`. |
 | `status` | enum `open`, `closed`, `abandoned` | for `work` | lease holder | Whether the item is still live. `closed` comes from the provider (merged, issue closed) or the coordinator; `abandoned` only from the coordinator or the admin. |
 | `phase` | enum `research`, `design`, `development`, `review`, `qa`, `done`, `blocked` | for `work` | lease holder | Where the work on this item stands. |
@@ -267,10 +268,12 @@ The registry lives in shared state that every bot's transport reads. Four rules 
 | `agent/<alias>/stats` | agent stats and drift | **that agent's own transport** |
 | `agent/<alias>/profile` | the agent profile, published from its `config.yaml` | **that agent's own transport**; the admin's `/model@bot`, `/reasoning@bot` outside a topic go through it |
 | `owed` | the owed / WAIT table | the lease holder |
+| `request/<alias>/<id>` | a lease-holder request (lines, topic, author) | **that agent's own transport** |
+| `request-acks` | request keys the lease holder already applied | the lease holder |
 
 Readers join these keys into the records of §1a: an assignment's `last_activity`, for example, is read from the agent's own key, not written into the lease holder's.
 
-A bot that needs a lease-holder field changed (for example a developer whose PR should be linked) sends a request line; the lease holder applies it. Since keys are disjoint by owner, a merge is a union: there is no conflict to resolve.
+A bot that needs a lease-holder field changed (for example a coordinator without the swarm's lease writing `LINK:`/`ASSIGN:`/`PHASE:`) writes a request under `request/<alias>/<id>`; the lease holder verifies from shared records that the requester coordinates that topic, checks and applies it, and records the receipt in `request-acks`. The requester deletes a request key once it is acknowledged, and the lease holder prunes `request-acks` to keys still in the store, so storage stays bounded and no old request replays. Since keys are disjoint by owner, a merge is a union: there is no conflict to resolve.
 
 **2. Every write is a compare-and-set, stamped with the lease term.**
 

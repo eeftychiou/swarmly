@@ -53,7 +53,9 @@ phases and sessions; filters include `type=issue|pr|other|none`, `state=open|clo
 - Commands: `/link`, `/unlink`, `/phase`
 Inside a topic, admin-only: `/link @bot` links a bot, `/link <ref> [as work|tracking|reference]`
 links an issue, PR or path, `/unlink @bot` unlinks a bot, and `/phase <ref|L1> <phase>` moves
-a work item (`research`, `design`, `development`, `review`, `qa`, `done`, `blocked`).
+a work item (`research`, `design`, `development`, `review`, `qa`, `done`, `blocked`). If the
+item is already open work in another topic, `/link` or `/topic #N` moves it here with one
+notice in each topic instead of making a second open work link.
 
 ## Prices and billing accounts
 - Keywords: price, prices, account, accounts, billing, cost rates, plan fee
@@ -138,9 +140,11 @@ is an alias of `/project bind <key>`. Inside a project topic, `/topic assign` ad
 that topic's roster and project with those roles, and `/topic unassign` removes it from that
 topic only. `/topic #N` pins issues or PRs to the topic. Inside a work topic with open work
 items, bare `/topic` or `/topics@bot` also offers a button card to move an item (with its phase,
-assignees, PRs, and owed rows) atomically to another topic by title; when a bot's `LINK: #N
+assignees, its PRs, and owed rows) atomically to another topic by title; when a bot's `LINK: #N
 as work` is refused because another topic holds it, a **Move here** / **Link as reference**
 / **Leave it there** card is posted (in Admin inbox when bound, else the requesting topic).
+If an older record still holds two open work links for one issue, the lease holder lists them
+on one card and the admin picks the topic that keeps each.
 
 ## Show and change roles; coordinator and succession
 - Keywords: role, roles, coordinator, member order, succession, assign role, acting coordinator

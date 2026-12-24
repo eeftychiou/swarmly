@@ -263,6 +263,8 @@ class StateLink:
         #: registry pass and a recorded LINK line or /link would otherwise both build on one
         #: read and the later write would drop the other's change (review, phase 5).
         self.topic_lock = asyncio.Lock()
+        #: One lease holder pass applies a non-holder coordinator's requests at a time (#979).
+        self._request_lock = asyncio.Lock()
 
     @property
     def enabled(self) -> bool:
@@ -660,6 +662,12 @@ class StateLink:
                 done.append("admin_inbox")
             if self.sync_projects(store):
                 done.append("projects")
+            try:
+                cleaned = await self.cleanup_own_requests()
+                if cleaned:
+                    done.append(f"requests cleaned: {cleaned}")
+            except Exception as exc:               # noqa: BLE001 - shadow: never fatal
+                logger.warning("state: request cleanup failed: %s", exc, exc_info=True)
             holder_beat = False
             if self.lease_mode == "store" and store.holds_lease():
                 holder_beat = True                      # check_lease renews the lease itself
@@ -673,6 +681,21 @@ class StateLink:
                 elif await store.restore_from_cache():
                     self._last_snapshot = moment
                     done.append("snapshot restored")
+                try:
+                    applied = await self.process_requests()
+                    if applied:
+                        done.append(f"requests: {applied}")
+                except Exception as exc:               # noqa: BLE001 - shadow: never fatal
+                    logger.warning("state: request pass failed: %s", exc, exc_info=True)
+                duplicate_card = getattr(self.channel, "_post_duplicate_links_card", None)
+                if callable(duplicate_card):
+                    try:
+                        offered = await duplicate_card()
+                        if offered is not None:
+                            done.append("duplicate links card")
+                    except Exception as exc:           # noqa: BLE001
+                        logger.warning("state: duplicate-link check failed: %s", exc,
+                                       exc_info=True)
             if moment - self._last_beat >= self.beat_seconds:
                 # The registry at the state cadence, not every heartbeat; its own failures
                 # never stop the probe beat or /state's agreement check (review).
@@ -754,10 +777,11 @@ class StateLink:
 
     # -- links and work items (phase 5) -------------------------------------------------------
     def _ops(self, thread_id: Optional[int] = None, *,
-             check_duplicate: bool = False) -> Any:
+             check_duplicate: bool = True) -> Any:
         from swarmly.telegram.registry_ops import RegistryOps
-        dup = (lambda ref: self._open_work_topic(ref, exclude_thread_id=thread_id)) \
-            if check_duplicate else None
+        # Every path that adds work goes through the same duplicate check (#979);
+        # check_duplicate stays accepted for callers that used to opt in.
+        dup = lambda ref: self._open_work_topic(ref, exclude_thread_id=thread_id)
         return RegistryOps(
             self.store,
             home=int(self.channel.config.identity.home_channel_id or 0),
@@ -998,6 +1022,246 @@ class StateLink:
             out.add(self._bare(profile.get("handle")))
         return out
 
+    def _may_coordinate_topic(self, chat_id: int, thread_id: Optional[int]) -> bool:
+        """Whether this bot is a coordinator for this topic (even without the store lease)."""
+        me = K.norm(self.channel.config.identity.alias)
+        for name in ("is_coordinator", "is_named_coordinator"):
+            fn = getattr(self.channel, name, None)
+            if callable(fn):
+                try:
+                    if fn():
+                        return True
+                except Exception:                  # noqa: BLE001 - conservative
+                    pass
+        route = getattr(self.channel, "routing_coordinator", None)
+        if callable(route):
+            try:
+                who = route(chat_id, thread_id)
+                if who and K.norm(who) == me:
+                    return True
+            except Exception:                      # noqa: BLE001
+                pass
+        named = getattr(self.channel, "named_coordinator", None)
+        if callable(named):
+            try:
+                who = named()
+                if who and K.norm(who) == me:
+                    return True
+            except Exception:                      # noqa: BLE001
+                pass
+        store = self.store
+        if store is not None and thread_id is not None:
+            data = store.read(K.topic(int(thread_id))) or {}
+            for alias, binding in (data.get("agents") or {}).items():
+                if K.norm(alias) != me or not isinstance(binding, dict):
+                    continue
+                if str(binding.get("role") or "").lower() == "coordinator":
+                    return True
+        router = getattr(self.channel, "router", None)
+        if router is not None and thread_id is not None:
+            try:
+                project = router.project_for(chat_id, int(thread_id), include_disabled=True)
+            except Exception:                      # noqa: BLE001
+                project = None
+            members = getattr(project, "members", None) if project is not None else None
+            if isinstance(members, dict):
+                for alias, spec in members.items():
+                    if K.norm(alias) != me:
+                        continue
+                    roles = (spec.get("roles") if isinstance(spec, dict)
+                             else getattr(spec, "roles", None)) or []
+                    if "coordinator" in [str(r).strip().lower() for r in roles]:
+                        return True
+        return False
+
+    @staticmethod
+    def _encode_request_lines(lines: list) -> List[Dict[str, Any]]:
+        from swarmly.state.links import AssignLine, LinkLine, PhaseLine
+        rows: List[Dict[str, Any]] = []
+        for line in lines:
+            if isinstance(line, LinkLine):
+                rows.append({"kind": "link", "ref": str(line.ref),
+                             "role": str(line.role), "title": str(line.title or "")})
+            elif isinstance(line, AssignLine):
+                rows.append({"kind": "assign", "agent": str(line.agent),
+                             "ref": str(line.ref), "role": str(line.role)})
+            elif isinstance(line, PhaseLine):
+                rows.append({"kind": "phase", "ref": str(line.ref),
+                             "phase": str(line.phase)})
+        return rows
+
+    @staticmethod
+    def _decode_request_lines(payload: Dict[str, Any]) -> Tuple[list, List[Tuple[str, str]]]:
+        from swarmly.state.links import AssignLine, LinkLine, PhaseLine
+        from swarmly.state.links import describe_line
+        from swarmly.state.records import LINK_ROLES, PHASES
+        lines: list = []
+        malformed: List[Tuple[str, str]] = []
+        raw_refused = payload.get("refused")
+        if isinstance(raw_refused, list):
+            for row in raw_refused:
+                if isinstance(row, (list, tuple)) and len(row) == 2:
+                    malformed.append((str(row[0]), str(row[1])))
+        for row in payload.get("lines") or []:
+            if not isinstance(row, dict):
+                continue
+            kind = str(row.get("kind") or "")
+            if kind == "link":
+                ref = str(row.get("ref") or "").strip()
+                role = str(row.get("role") or "work").strip().lower()
+                title = str(row.get("title") or "").strip()
+                bad_ref = not ref or any(ch.isspace() for ch in ref)
+                bad_title = "\n" in title or "\r" in title
+                if bad_ref or role not in LINK_ROLES or bad_title:
+                    line = LinkLine(ref, role, title)
+                    malformed.append((describe_line(line),
+                                      "malformed LINK" if bad_ref or bad_title else
+                                      f"unknown link role {role!r}"))
+                    continue
+                lines.append(LinkLine(ref, role, title))
+            elif kind == "assign":
+                agent = str(row.get("agent") or "").strip().lstrip("@")
+                ref = str(row.get("ref") or "").strip()
+                role = str(row.get("role") or "").strip().lower()
+                if not re.fullmatch(r"[\w.-]+", agent) or not ref \
+                        or any(ch.isspace() for ch in ref) \
+                        or not re.fullmatch(r"[\w-]+", role):
+                    malformed.append((f"ASSIGN: @{agent} {ref} as {role}",
+                                      "malformed ASSIGN"))
+                    continue
+                lines.append(AssignLine(agent, ref, role))
+            elif kind == "phase":
+                ref = str(row.get("ref") or "").strip()
+                phase = str(row.get("phase") or "").strip().lower()
+                if not ref or any(ch.isspace() for ch in ref) \
+                        or phase not in PHASES:
+                    malformed.append((f"PHASE: {ref} {phase}",
+                                      f"unknown phase {phase!r}" if ref else "malformed PHASE"))
+                    continue
+                lines.append(PhaseLine(ref, phase))
+        return lines, malformed
+
+    async def _write_request(self, chat_id: int, thread_id: int, lines: list,
+                             handles: list, by: str,
+                             malformed: List[Tuple[str, str]]) -> None:
+        """Write a coordinator's request under our own key for the lease holder to apply."""
+        import secrets
+        store = self.store
+        if store is None or not store.ready:
+            return
+        from swarmly.state.records import now_iso
+        alias = self.channel.config.identity.alias
+        rid = secrets.token_hex(6)
+        key = K.request(alias, rid)
+        actor = str(by or K.norm(alias)).strip() or K.norm(alias)
+        payload = {
+            "id": rid,
+            "at": now_iso(self.clock),
+            "chat": int(chat_id),
+            "topic": int(thread_id),
+            "requester": K.norm(alias),
+            "by": actor,
+            "lines": self._encode_request_lines(lines),
+            "handles": [str(handle) for handle in handles or ()],
+            "refused": [[str(line), str(reason)] for line, reason in malformed or ()],
+        }
+        try:
+            await store.refresh()
+            # Opportunistically drop any of our older requests the holder already acked.
+            await self.cleanup_own_requests()
+            result = await store.write(key, payload)
+            if not result.applied:
+                logger.warning("registry: request %s was not accepted: %s",
+                               key, getattr(result, "reason", ""))
+        except Exception:                          # noqa: BLE001 - shadow: never fatal
+            logger.warning("registry: could not write request %s", key, exc_info=True)
+
+    async def _apply_topic_lines(self, chat_id: int, thread_id: Optional[int],
+                                 lines: list, handles: list, by: str,
+                                 malformed: Optional[List[Tuple[str, str]]] = None, *,
+                                 wake: bool = True) -> bool:
+        """Apply LINK/ASSIGN/PHASE lines to one topic record and report refusals/cards."""
+        store = self.store
+        if store is None or not store.ready or thread_id is None:
+            return False
+        name = self.channel.topics.name(chat_id, thread_id) or ""
+        done_items: List[str] = []
+        refusals: List[Tuple[str, str]] = list(malformed or [])
+        move_cards: List[Tuple[int, str, str]] = []
+        ok = True
+        try:
+            async with self.topic_lock:
+                ops = self._ops(thread_id)
+                await store.refresh()
+                await self.ensure_legacy_approvals()
+                topic = ops.topic(thread_id, name)
+                start = len(topic.history)
+                done = ops.apply(topic, lines, by)
+                raw_refusals = self._line_refusals(lines, done)
+                for line, said in zip(lines, done):
+                    if (isinstance(said, str) and said.startswith("refused:")
+                            and getattr(line, "role", None) == "work"
+                            and getattr(line, "ref", None)):
+                        m_owner = re.search(r"is tracked in topic (-?\d+)\b", said)
+                        owner_tid = (int(m_owner.group(1)) if m_owner
+                                     else self._open_work_topic(
+                                         line.ref, exclude_thread_id=thread_id))
+                        if owner_tid is not None:
+                            move_cards.append((
+                                int(owner_tid), str(line.ref),
+                                str(getattr(line, "title", "") or "")))
+                if move_cards:
+                    from swarmly.github.monitor_text import safe_title
+                    by_tid = {tid: (self._topic_title(chat_id, tid) or "another topic")
+                              for tid, _, _ in move_cards}
+                    for idx, (r_line, r_why) in enumerate(raw_refusals):
+                        for tid, title_s in by_tid.items():
+                            marker = f"is tracked in topic {tid}"
+                            if marker in r_why:
+                                r_why = r_why.replace(
+                                    marker, f"is open work in «{safe_title(title_s)}»")
+                        raw_refusals[idx] = (r_line, r_why)
+                refusals += raw_refusals
+                agents: List[str] = []
+                if handles:
+                    have: Set[str] = set()
+                    for alias in topic.agents:
+                        have |= self._handles_of(alias)
+                    for handle in handles:
+                        alias = self.agent_for_handle(handle)
+                        if alias and K.norm(alias) not in have \
+                                and self._bare(handle) not in have \
+                                and alias not in agents:
+                            agents.append(alias)
+                done += [ops.link_agent(topic, alias, by) for alias in agents]
+                if lines or agents:
+                    saved = await ops.save(thread_id, topic)
+                    if not saved:
+                        ok = False
+                        logger.info("registry: topic %s was not saved", thread_id)
+                    else:
+                        done_items = self._done_items(topic, start)
+                        logger.info("registry: topic %s: %s",
+                                    thread_id, "; ".join(done))
+                        await self._carry_done_to_tracking(
+                            thread_id, self._done_links(topic, start), by)
+                elif malformed:
+                    logger.warning("registry: topic %s reported malformed line(s)",
+                                   thread_id)
+        except Exception:                          # noqa: BLE001 - shadow: never fatal
+            logger.warning("registry: the reply's lines were not recorded", exc_info=True)
+            return False
+        await self._report_refusals(chat_id, thread_id, refusals, wake=wake)
+        post_move = getattr(self.channel, "_post_move_refusal_card", None)
+        if callable(post_move):
+            for owner_tid, ref_s, title_s in move_cards:
+                try:
+                    await post_move(chat_id, int(thread_id), owner_tid, ref_s, title_s)
+                except Exception:                  # noqa: BLE001
+                    logger.debug("registry: could not post move refusal card", exc_info=True)
+        self._settle_owed_items(done_items)
+        return ok
+
     def _record_in_topic(self, chat_id: int, thread_id: Optional[int], lines: list,
                          handles: list, by: str,
                          refused: Optional[List[Tuple[str, str]]] = None) -> None:
@@ -1008,83 +1272,207 @@ class StateLink:
             return
         if int(chat_id) != int(self.channel.config.identity.home_channel_id or 0):
             return
-        if not store.holds_lease():
-            return
-        agents: List[str] = []
-        if handles:
+        if handles and not lines and not malformed:
             data = store.read(K.topic(thread_id))
             have: Set[str] = set()
             for alias in (data or {}).get("agents") or {}:
                 have |= self._handles_of(alias)
+            fresh = False
             for handle in handles:
                 alias = self.agent_for_handle(handle)
-                if alias and K.norm(alias) not in have and self._bare(handle) not in have \
-                        and alias not in agents:
-                    agents.append(alias)
-            if not agents and not lines and not malformed:
+                if alias and K.norm(alias) not in have \
+                        and self._bare(handle) not in have:
+                    fresh = True
+                    break
+            if not fresh:
                 return                                 # all linked already: no write
-        name = self.channel.topics.name(chat_id, thread_id) or ""
-
-        async def record() -> None:
-            done_items: List[str] = []
-            refusals: List[Tuple[str, str]] = list(malformed)
-            move_cards: List[Tuple[int, str, str]] = []
-            try:
-                async with self.topic_lock:
-                    ops = self._ops(thread_id, check_duplicate=True)
-                    await store.refresh()
-                    await self.ensure_legacy_approvals()
-                    topic = ops.topic(thread_id, name)
-                    start = len(topic.history)
-                    done = ops.apply(topic, lines, by)
-                    raw_refusals = self._line_refusals(lines, done)
-                    for line, said in zip(lines, done):
-                        if (isinstance(said, str) and said.startswith("refused:")
-                                and getattr(line, "role", None) == "work"
-                                and getattr(line, "ref", None)):
-                            m_owner = re.search(r"is tracked in topic (-?\d+)\b", said)
-                            owner_tid = (int(m_owner.group(1)) if m_owner
-                                         else self._open_work_topic(
-                                             line.ref, exclude_thread_id=thread_id))
-                            if owner_tid is not None:
-                                move_cards.append((
-                                    int(owner_tid), str(line.ref),
-                                    str(getattr(line, "title", "") or "")))
-                    if move_cards:
-                        from swarmly.github.monitor_text import safe_title
-                        by_tid = {tid: (self._topic_title(chat_id, tid) or "another topic")
-                                  for tid, _, _ in move_cards}
-                        for idx, (r_line, r_why) in enumerate(raw_refusals):
-                            for tid, title_s in by_tid.items():
-                                marker = f"is tracked in topic {tid}"
-                                if marker in r_why:
-                                    r_why = r_why.replace(
-                                        marker, f"is open work in «{safe_title(title_s)}»")
-                            raw_refusals[idx] = (r_line, r_why)
-                    refusals += raw_refusals
-                    done += [ops.link_agent(topic, alias, by) for alias in agents]
-                    saved = await ops.save(thread_id, topic)
-                    if saved:
-                        done_items = self._done_items(topic, start)
-                        logger.info("registry: topic %s: %s", thread_id, "; ".join(done))
-                        await self._carry_done_to_tracking(
-                            thread_id, self._done_links(topic, start), by)
-            except Exception:                          # noqa: BLE001 - shadow: never fatal
-                logger.warning("registry: the reply's lines were not recorded", exc_info=True)
+        if not store.holds_lease():
+            if not self._may_coordinate_topic(chat_id, thread_id):
                 return
-            await self._report_refusals(chat_id, thread_id, refusals)
-            post_move = getattr(self.channel, "_post_move_refusal_card", None)
-            if callable(post_move):
-                for owner_tid, ref_s, title_s in move_cards:
-                    try:
-                        await post_move(chat_id, int(thread_id), owner_tid, ref_s, title_s)
-                    except Exception:                  # noqa: BLE001
-                        logger.debug("registry: could not post move refusal card", exc_info=True)
-            self._settle_owed_items(done_items)
-        task = asyncio.get_running_loop().create_task(record())
-        self._tasks = getattr(self, "_tasks", set())
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+            self._spawn(self._write_request(chat_id, int(thread_id), lines,
+                                            list(handles or ()), by, malformed))
+            return
+        self._spawn(self._apply_topic_lines(chat_id, int(thread_id), lines,
+                                            list(handles or ()), by, malformed,
+                                            wake=True))
+
+    def _topic_coordinator_aliases(self, chat_id: int, thread_id: Optional[int]) -> Set[str]:
+        """Aliases that may coordinate this chat topic, as this lease holder sees them."""
+        from types import SimpleNamespace
+        out: Set[str] = set()
+
+        def add(who: Any) -> None:
+            if who is None:
+                return
+            text = str(who).strip().lstrip("@")
+            if text:
+                out.add(K.norm(text))
+
+        channel = self.channel
+        topic_coord = getattr(channel, "_topic_coordinator", None)
+        if callable(topic_coord):
+            try:
+                add(topic_coord(SimpleNamespace(chat_id=int(chat_id),
+                                                thread_id=thread_id)))
+            except Exception:                      # noqa: BLE001 - try the next source
+                pass
+        route = getattr(channel, "routing_coordinator", None)
+        if callable(route):
+            try:
+                add(route(int(chat_id), thread_id))
+            except Exception:                      # noqa: BLE001
+                pass
+        store = self.store
+        if store is not None and thread_id is not None:
+            data = store.read(K.topic(int(thread_id))) or {}
+            for alias, binding in (data.get("agents") or {}).items():
+                if isinstance(binding, dict) \
+                        and str(binding.get("role") or "").lower() == "coordinator":
+                    add(alias)
+        router = getattr(channel, "router", None)
+        project = None
+        if router is not None and thread_id is not None:
+            try:
+                project = router.project_for(int(chat_id), int(thread_id),
+                                             include_disabled=True)
+            except Exception:                      # noqa: BLE001
+                project = None
+        if project is not None:
+            home = int(getattr(getattr(channel.config, "identity", None),
+                               "home_channel_id", 0) or 0)
+            members = None
+            try:
+                from swarmly.telegram.projects import project_members, topic_members_for
+                members = topic_members_for(project, int(chat_id), int(thread_id),
+                                            home_chat_id=home or None)
+                if members is None:
+                    members = project_members(project,
+                                              getattr(project, "members", None))
+            except Exception:                      # noqa: BLE001
+                members = None
+            canonical = getattr(channel, "_canonical_member_names", None)
+            if isinstance(members, dict) and callable(canonical):
+                try:
+                    members = canonical(members)
+                except Exception:              # noqa: BLE001
+                    pass
+            for alias, spec in (members or {}).items():
+                roles = (spec.get("roles") if isinstance(spec, dict)
+                         else getattr(spec, "roles", None)) or []
+                if "coordinator" in [str(r).strip().lower() for r in roles]:
+                    add(alias)
+        else:
+            # No project owns this topic: the swarm's named coordinator may act here.
+            named = getattr(channel, "named_coordinator", None)
+            if callable(named):
+                try:
+                    add(named())
+                except Exception:              # noqa: BLE001
+                    pass
+        return out
+
+    async def cleanup_own_requests(self) -> int:
+        """Delete this bot's own request keys once the lease holder has acknowledged them."""
+        store = self.store
+        if store is None or not getattr(store, "ready", False) or self.read_only:
+            return 0
+        alias = K.norm(self.channel.config.identity.alias)
+        prefix = f"{K.REQUEST_PREFIX}{alias}/"
+        own = [key for key in store.keys(prefix) if K.request_of(key) is not None]
+        if not own:
+            return 0
+        raw_ack = store.read(K.REQUEST_ACKS)
+        done = raw_ack.get("done") if isinstance(raw_ack, dict) else None
+        if not isinstance(done, dict):
+            return 0
+        deleted = 0
+        for key in own:
+            if key not in done:
+                continue
+            try:
+                result = await store.write(key, None)
+            except Exception:                      # noqa: BLE001 - retried next beat
+                logger.warning("registry: could not delete acknowledged request %s",
+                               key, exc_info=True)
+                continue
+            if getattr(result, "applied", result):
+                deleted += 1
+        return deleted
+
+    async def _write_request_acks(self, store: Any, done: Dict[str, Any]) -> bool:
+        from swarmly.state.records import now_iso
+        # Every applied key stays acknowledged until its owner deletes the request key;
+        # process_requests then prunes the ack map to keys still present, so the store stays
+        # bounded without ever evicting a live request (#985 review).
+        try:
+            result = await store.write(K.REQUEST_ACKS, {
+                "done": dict(done), "at": now_iso(self.clock)})
+            return bool(getattr(result, "applied", result))
+        except Exception:                          # noqa: BLE001 - retried next beat
+            logger.warning("registry: could not record applied requests", exc_info=True)
+            return False
+
+    async def process_requests(self) -> int:
+        """The lease holder applies coordinator requests written by bots without the lease."""
+        store = self.store
+        if store is None or not getattr(store, "ready", False) or not store.holds_lease():
+            return 0
+        applied = 0
+        async with self._request_lock:
+            await store.refresh()
+            raw_ack = store.read(K.REQUEST_ACKS)
+            done = ({str(k): v for k, v in (raw_ack.get("done") or {}).items()}
+                    if isinstance(raw_ack, dict) else {})
+            existing = {key for key in store.keys(K.REQUEST_PREFIX)
+                        if K.request_of(key) is not None}
+            # Requests deleted by their owner need no acknowledgement any more; keeping
+            # the ack map bounded keeps request-acks inside one STATE line (#985 review).
+            pruned = {key: at for key, at in done.items() if key in existing}
+            if pruned != done:
+                done = pruned
+                await self._write_request_acks(store, done)
+            rows: List[Tuple[str, str, Dict[str, Any]]] = []
+            for key in sorted(existing):
+                if key in done:
+                    continue
+                value = store.read(key)
+                if isinstance(value, dict):
+                    rows.append((str(value.get("at") or ""), key, value))
+            rows.sort(key=lambda row: (row[0], row[1]))
+            home = int(self.channel.config.identity.home_channel_id or 0)
+            for at, key, value in rows:
+                alias, _rid = K.request_of(key) or ("", "")
+                try:
+                    chat = int(value.get("chat") or 0)
+                    topic = int(value.get("topic"))
+                except (TypeError, ValueError):
+                    chat, topic = 0, None
+                if not alias or chat != home or topic is None:
+                    logger.warning("registry: ignored invalid request %s", key)
+                    done[key] = at
+                    await self._write_request_acks(store, done)
+                    continue
+                coordinators = self._topic_coordinator_aliases(chat, topic)
+                if alias not in coordinators:
+                    logger.warning("registry: ignored request %s from non-coordinator %s",
+                                   key, alias)
+                    done[key] = at
+                    await self._write_request_acks(store, done)
+                    continue
+                lines, malformed = self._decode_request_lines(value)
+                actor = str(value.get("by") or alias).strip()
+                if not actor or len(actor) > 64 or any(ch.isspace() for ch in actor) \
+                        or (actor.lower().startswith("admin:") and lines):
+                    actor = alias
+                handles = [str(h) for h in value.get("handles") or () if str(h)]
+                ok = await self._apply_topic_lines(chat, topic, lines, handles, actor,
+                                                   malformed, wake=False)
+                if not ok:
+                    continue
+                done[key] = at
+                if await self._write_request_acks(store, done):
+                    applied += 1
+        return applied
 
     #: One refusal notice per topic and refused line(s), and one sender wake per topic, in
     #: this many clock seconds: a sender that repeats the same bad line is logged every time
@@ -1681,9 +2069,31 @@ class StateLink:
                     return int(tid)
         return None
 
+    @staticmethod
+    def _issue_url(issue: Any, repo: str) -> str:
+        """The canonical issue URL for a PR's ``Closes``/``Part of`` parent (#979)."""
+        if issue is None or issue == "":
+            return ""
+        if isinstance(issue, bool):
+            return ""
+        text = str(issue).strip()
+        if text.isdigit() or (text.startswith("#") and text[1:].isdigit()):
+            number = int(text.lstrip("#"))
+            return f"https://github.com/{repo}/issues/{number}" if number > 0 else ""
+        from swarmly.state.approvals import parse_github_item
+        item = parse_github_item(text)
+        if item is not None:
+            return f"https://github.com/{item[0]}/issues/{int(item[1])}"
+        return ""
+
     async def link_pr(self, thread_id: int, repo: str, number: int, *,
-                      title: str = "", url: str = "", by: str = "github") -> bool:
-        """Link a newly opened PR as open ``work`` in *thread_id* without a token turn (#894)."""
+                      title: str = "", url: str = "", issue: Any = "",
+                      by: str = "github") -> bool:
+        """Link a newly opened PR as open ``work`` in *thread_id* without a token turn (#894).
+
+        *issue* is the issue the PR belongs to (its number, ``#N`` or URL), recorded on the
+        link so a move carries that issue's PRs and no other issue's (#979).
+        """
         store = self.store
         if store is None or not getattr(store, "ready", False) or thread_id is None \
                 or not store.holds_lease():
@@ -1706,14 +2116,24 @@ class StateLink:
                 return False
             for existing in topic.links:
                 if self._github_item_key(existing.ref) == target_key:
+                    parent_issue = self._issue_url(issue, repo_s)
+                    if parent_issue and not getattr(existing, "issue", ""):
+                        existing.issue = parent_issue
+                        existing.updated_by, existing.updated_at = by, now_iso(self.clock)
+                        result = await store.write(
+                            K.topic(int(thread_id)),
+                            Topic.from_dict(topic.to_dict()).to_dict())
+                        return bool(result.applied)
                     return False
             if self._open_work_topic(ref, exclude_thread_id=int(thread_id)) is not None:
                 return False
             stamp = now_iso(self.clock)
             label = str(title or "").strip() or f"#{int(number)}"
+            parent_issue = self._issue_url(issue, repo_s)
             link = Link(
                 id=topic.next_link_id(), provider="github", kind="pr", ref=ref,
-                role="work", title=label, status="open", phase="review", phase_at=stamp,
+                role="work", title=label, issue=parent_issue, status="open",
+                phase="review", phase_at=stamp,
                 added_by=by, added_at=stamp, updated_by=by, updated_at=stamp,
             )
             link.validate()
@@ -1796,6 +2216,138 @@ class StateLink:
             out.append((int(tid), title))
         return out
 
+    def duplicate_work_links(self) -> List[Dict[str, Any]]:
+        """Open GitHub items that have an open work link in more than one topic (#979)."""
+        store = self.store
+        if store is None:
+            return []
+        home = int(self.channel.config.identity.home_channel_id or 0)
+        gone = self._gone | self._closed
+        groups: Dict[Any, Dict[str, Any]] = {}
+        for tid, data in self._topic_records():
+            if data.get("status") == "closed" or int(tid) in gone:
+                continue
+            for link in data.get("links") or []:
+                if not isinstance(link, dict) or link.get("role") != "work" \
+                        or (link.get("status") or "open") != "open":
+                    continue
+                ref = str(link.get("ref") or "").strip()
+                if not ref:
+                    continue
+                key = self._github_item_key(ref) or ("ref", ref)
+                entry = groups.setdefault(key, {
+                    "key": list(key) if isinstance(key, tuple) else key,
+                    "ref": ref, "label": str(link.get("title") or ref), "topics": [],
+                    "_seen": set(),
+                })
+                if int(tid) in entry["_seen"]:
+                    continue
+                entry["_seen"].add(int(tid))
+                title = (self._topic_title(home, int(tid))
+                         if home else "") or str(data.get("title") or f"Topic {tid}")
+                entry["topics"].append({"id": int(tid), "title": title})
+        out = []
+        for entry in groups.values():
+            if len(entry["topics"]) < 2:
+                continue
+            entry.pop("_seen", None)
+            out.append(entry)
+        out.sort(key=lambda row: (str(row["label"]), str(row["ref"])))
+        return out
+
+    async def resolve_duplicate_work_link(self, keep_thread_id: int, ref: str, *,
+                                          by: str = "admin") -> Tuple[bool, str]:
+        """Keep *ref* as open work in *keep_thread_id*; other open links become references."""
+        store = self.store
+        if store is None or not getattr(store, "ready", False) or not store.holds_lease():
+            return False, "Store is not ready or this bot does not hold the lease."
+        from swarmly.state.records import Change, RecordError, Topic, now_iso
+        target_key = self._github_item_key(ref)
+        target_norm = str(ref or "").strip()
+
+        def _matches(link_ref: str) -> bool:
+            if target_key is not None:
+                return self._github_item_key(link_ref) == target_key
+            return str(link_ref or "").strip() == target_norm
+
+        async with self.topic_lock:
+            await store.refresh()
+            gone = self._gone | self._closed
+            keep_raw = store.read(K.topic(int(keep_thread_id)))
+            if not isinstance(keep_raw, dict) or keep_raw.get("status") == "closed" \
+                    or int(keep_thread_id) in gone:
+                return False, "Facts changed: the chosen topic is closed or gone."
+            try:
+                keep_topic = Topic.from_dict(keep_raw)
+            except RecordError as exc:
+                return False, f"Invalid topic record: {exc}"
+            keep_link = next(
+                (l for l in keep_topic.links
+                 if l.role == "work" and (l.status or "open") == "open"
+                 and _matches(l.ref)), None)
+            if keep_link is None:
+                return False, "Facts changed: item is no longer open work in the chosen topic."
+            stamp = now_iso(self.clock)
+            writes: List[Tuple[str, Dict[str, Any]]] = []
+            originals: List[Tuple[str, Dict[str, Any]]] = []
+            others = 0
+            for tid, data in self._topic_records():
+                if int(tid) == int(keep_thread_id) or data.get("status") == "closed" \
+                        or int(tid) in gone:
+                    continue
+                try:
+                    topic = Topic.from_dict(data)
+                except RecordError:
+                    continue
+                changed = False
+                for link in topic.links:
+                    if link.role != "work" or (link.status or "open") != "open" \
+                            or not _matches(link.ref):
+                        continue
+                    topic.history.append(Change(
+                        at=stamp, field="status", old="work", to="reference", by=by,
+                        link=link.id))
+                    link.role = "reference"
+                    link.status = None
+                    link.phase = None
+                    link.phase_at = None
+                    link.assignees = []
+                    link.updated_by, link.updated_at = by, stamp
+                    changed = True
+                    others += 1
+                if changed:
+                    originals.append((K.topic(int(tid)), data))
+                    writes.append((K.topic(int(tid)),
+                                   Topic.from_dict(topic.to_dict()).to_dict()))
+            if writes:
+                write_many = getattr(store, "write_many", None)
+                try:
+                    if callable(write_many):
+                        results = await write_many(writes)
+                        if len(results) != len(writes) or not all(
+                                getattr(r, "applied", False) for r in results):
+                            for (okey, oval), result in zip(originals, results):
+                                if getattr(result, "applied", False):
+                                    await store.write(okey, oval)
+                            return False, "Save failed; no duplicate link was changed."
+                    else:
+                        done: List[Tuple[str, Dict[str, Any]]] = []
+                        for (wkey, wval), (okey, oval) in zip(writes, originals):
+                            result = await store.write(wkey, wval)
+                            if not getattr(result, "applied", True):
+                                for dkey, dval in done:
+                                    await store.write(dkey, dval)
+                                return False, "Save failed; no duplicate link was changed."
+                            done.append((okey, oval))
+                except Exception as exc:           # noqa: BLE001
+                    return False, f"Save failed ({exc}); no duplicate link was changed."
+            home = int(self.channel.config.identity.home_channel_id or 0)
+            title = self._topic_title(home, int(keep_thread_id)) \
+                or keep_topic.title or f"Topic {keep_thread_id}"
+            label = keep_link.title or keep_link.ref
+            extra = f" ({others} other link(s) now reference)" if others else ""
+            return True, f"Kept {label} in «{title}»{extra}."
+
     async def link_as_reference(self, thread_id: int, ref: str, *,
                                 title: str = "", by: str = "admin") -> Tuple[bool, str]:
         """Link *ref* as ``reference`` in *thread_id* (#949)."""
@@ -1818,9 +2370,12 @@ class StateLink:
 
     async def move_work_item(
         self, source_thread_id: int, target_thread_id: int, ref: str, *,
-        by: str = "admin", expected_phase: str = "",
+        by: str = "admin", expected_phase: str = "", _locked: bool = False,
     ) -> Tuple[bool, str, Dict[str, Any]]:
-        """Atomically move *ref* (and its PRs/owed rows) from *source* to *target* (#949)."""
+        """Atomically move *ref* (and its PRs/owed rows) from *source* to *target* (#949).
+
+        *_locked* is for callers already holding ``topic_lock`` (the admin's typed link).
+        """
         store = self.store
         if store is None or not getattr(store, "ready", False) or not store.holds_lease():
             return False, "Store is not ready or this bot does not hold the lease.", {}
@@ -1844,7 +2399,7 @@ class StateLink:
                 return self._github_item_key(link_ref) == target_key
             return str(link_ref or "").strip() == target_norm
 
-        async with self.topic_lock:
+        async with (contextlib.nullcontext() if _locked else self.topic_lock):
             await store.refresh()
             gone = self._gone | self._closed
             if int(target_thread_id) in gone:
@@ -1880,20 +2435,32 @@ class StateLink:
                         f"Facts changed: item phase is now {src_link.phase} (was {expected_phase}).",
                         {})
 
-            # Identify linked PRs in source_topic belonging to this item.
+            # Identify linked PRs in source_topic belonging to this item. A PR that
+            # records its issue moves only with that issue; legacy PR links fall back to
+            # the old sole-issue/title rule (#979).
             open_non_pr = [l for l in src_topic.links
                            if l.role == "work" and (l.status or "open") == "open"
                            and l.kind != "pr"]
             item_num_tag = f"#{target_key[1]}" if target_key else ""
             to_move = [src_link]
-            for pr_link in src_topic.links:
-                if pr_link is src_link or pr_link.kind != "pr":
-                    continue
-                if pr_link.role != "work" or (pr_link.status or "open") != "open":
-                    continue
-                if len(open_non_pr) == 1 or (
-                        item_num_tag and item_num_tag in (pr_link.title or "")):
-                    to_move.append(pr_link)
+            if src_link.kind != "pr":
+                for pr_link in src_topic.links:
+                    if pr_link is src_link or pr_link.kind != "pr":
+                        continue
+                    if pr_link.role != "work" or (pr_link.status or "open") != "open":
+                        continue
+                    parent = str(getattr(pr_link, "issue", "") or "").strip()
+                    if parent:
+                        parent_key = self._github_item_key(parent)
+                        if target_key is not None and parent_key is not None:
+                            if parent_key == target_key:
+                                to_move.append(pr_link)
+                        elif parent == str(src_link.ref or "").strip():
+                            to_move.append(pr_link)
+                        continue                        # a different issue's PR stays put
+                    if len(open_non_pr) == 1 or (
+                            item_num_tag and item_num_tag in (pr_link.title or "")):
+                        to_move.append(pr_link)
 
             moved_refs: List[str] = []
             moved_phase = str(src_link.phase or "development")
@@ -1920,12 +2487,15 @@ class StateLink:
                     existing_tgt.assignees = copied_assignees
                     if item.title:
                         existing_tgt.title = item.title
+                    if getattr(item, "issue", ""):
+                        existing_tgt.issue = item.issue
                     existing_tgt.updated_by = by
                     existing_tgt.updated_at = stamp
                 else:
                     new_link = Link(
                         id=tgt_topic.next_link_id(), provider=item.provider, kind=item.kind,
-                        ref=item.ref, role="work", title=item.title, status="open",
+                        ref=item.ref, role="work", title=item.title,
+                        issue=getattr(item, "issue", ""), status="open",
                         phase=item.phase or "development", phase_at=item.phase_at or stamp,
                         assignees=copied_assignees, added_by=by, added_at=stamp,
                         updated_by=by, updated_at=stamp,
@@ -1986,24 +2556,87 @@ class StateLink:
                 "owed_warning": owed_warning,
             }
 
+    async def move_admin_requested_items(self, refs: list, chat_id: int,
+                                         thread_id: Optional[int],
+                                         author_id: Optional[int]) -> List[str]:
+        """Move open work to the topic where the admin's clear request was typed (#979)."""
+        store = self.store
+        if store is None or not getattr(store, "ready", False) \
+                or not store.holds_lease() or thread_id is None:
+            return []
+        by = f"admin:{author_id}" if author_id is not None else "admin"
+        moved: List[str] = []
+        for repo, number in refs or ():
+            ref = f"https://github.com/{repo}/issues/{int(number)}"
+            owner = self._open_work_topic(ref, exclude_thread_id=int(thread_id))
+            if owner is None:
+                continue
+            ok, _msg, info = await self.move_work_item(
+                int(owner), int(thread_id), ref, by=by)
+            if not ok:
+                continue
+            label = str((info or {}).get("title") or f"#{int(number)}")
+            await self._post_move_notices(chat_id, int(owner), int(thread_id), label,
+                                          source=True, target=True)
+            moved.append(label)
+        return moved
+
+    def _move_notice_texts(self, chat_id: int, source_tid: int, target_tid: int,
+                           label: str) -> Tuple[str, str]:
+        from swarmly.github.monitor_text import safe_title
+        item = safe_title(str(label or "item").strip())
+        src_title = safe_title(self._topic_title(chat_id, int(source_tid))
+                               or "the previous topic")
+        tgt_title = safe_title(self._topic_title(chat_id, int(target_tid))
+                               or "the target topic")
+        return (f"↪ Moved {item} to «{tgt_title}» (left as reference here).",
+                f"📥 Moved {item} here from «{src_title}».")
+
+    async def _post_move_notices(self, chat_id: int, source_tid: int, target_tid: int,
+                                 label: str, *, source: bool = True,
+                                 target: bool = True) -> Tuple[str, str]:
+        src_text, tgt_text = self._move_notice_texts(
+            chat_id, source_tid, target_tid, label)
+        send = getattr(self.channel, "send", None)
+        if callable(send):
+            if source:
+                try:
+                    await send(src_text, chat_id=int(chat_id), thread_id=int(source_tid),
+                               notice=True, address_peers=False)
+                except Exception:                  # noqa: BLE001 - notice is best effort
+                    logger.warning("registry: could not post the source move notice",
+                                   exc_info=True)
+            if target:
+                try:
+                    await send(tgt_text, chat_id=int(chat_id), thread_id=int(target_tid),
+                               notice=True, address_peers=False)
+                except Exception:                  # noqa: BLE001
+                    logger.warning("registry: could not post the target move notice",
+                                   exc_info=True)
+        return src_text, tgt_text
+
     def note_pin(self, chat_id: int, thread_id: Optional[int], refs: list,
                  author_id: Optional[int]) -> None:
         """The admin's ``/topic #N`` (the lease holder): an explicit work link to each item in
-        this topic, set by the admin, so registry routing sends its notices here too."""
+        this topic, set by the admin, so registry routing sends its notices here too.
+
+        If the item is open work in another topic, the same atomic move as the move card
+        runs instead (#979).
+        """
         store = self.store
         if store is None or not store.ready or thread_id is None or not refs \
                 or not store.holds_lease():
             return
         if int(chat_id) != int(self.channel.config.identity.home_channel_id or 0):
             return
-        from swarmly.state.links import parse_lines
-        lines = parse_lines("\n".join(f"LINK: {ref} as work" for ref in refs))
+        from swarmly.state.links import parse_lines, parse_ref
         by = f"admin:{author_id}" if author_id is not None else "admin"
         name = self.channel.topics.name(chat_id, thread_id) or ""
 
         async def record() -> None:
             from swarmly.state.records import now_iso
             refusals: List[Tuple[str, str]] = []
+            moved: List[Tuple[int, str, Dict[str, Any]]] = []
             try:
                 async with self.topic_lock:
                     ops = self._ops(thread_id)
@@ -2013,20 +2646,49 @@ class StateLink:
                     await self.note_admin_approvals(
                         " ".join(refs), chat_id, thread_id, author_id,
                         default_repo=ops.repo_for(topic) or "", clear_only=False)
-                    done = ops.apply(topic, lines, by)
-                    refusals = self._line_refusals(lines, done)
-                    stamp = now_iso(self.clock)
+                    remaining: List[str] = []
+                    repo = ops.repo_for(topic) or self.registry._repo(thread_id)
                     for ref in refs:
-                        link = ops.find(topic, ref)
-                        if link is not None:            # the admin's own link: it wins routing
-                            link.added_by, link.added_at = by, stamp
-                            link.updated_by, link.updated_at = by, stamp
-                    saved = await ops.save(thread_id, topic)
-                if saved:
-                    logger.info("registry: /topic in %s: %s", thread_id, "; ".join(done))
+                        parsed = parse_ref(ref, repo=repo)
+                        owner = (self._open_work_topic(parsed.ref, exclude_thread_id=thread_id)
+                                 if parsed is not None else None)
+                        if owner is not None:
+                            ok, _msg, info = await self.move_work_item(
+                                int(owner), int(thread_id), parsed.ref, by=by, _locked=True)
+                            if ok:
+                                moved.append((int(owner), parsed.ref, info))
+                                continue
+                        remaining.append(ref)
+                    if remaining:
+                        if moved:
+                            topic = ops.topic(thread_id, name)   # moved writes changed it
+                        lines = parse_lines(
+                            "\n".join(f"LINK: {ref} as work" for ref in remaining))
+                        start = len(topic.history)
+                        done = ops.apply(topic, lines, by)
+                        refusals = self._line_refusals(lines, done)
+                        stamp = now_iso(self.clock)
+                        for ref in remaining:
+                            link = ops.find(topic, ref)
+                            if link is not None:            # the admin's link wins routing
+                                link.added_by, link.added_at = by, stamp
+                                link.updated_by, link.updated_at = by, stamp
+                        saved = await ops.save(thread_id, topic)
+                        if saved:
+                            logger.info("registry: /topic in %s: %s",
+                                        thread_id, "; ".join(done))
+                            await self._carry_done_to_tracking(
+                                thread_id, self._done_links(topic, start), by)
+                    elif moved:
+                        logger.info("registry: /topic in %s moved %s",
+                                    thread_id, ", ".join(m[1] for m in moved))
             except Exception:                          # noqa: BLE001 - shadow: never fatal
                 logger.warning("registry: /topic was not recorded", exc_info=True)
                 return
+            for owner, ref, info in moved:
+                label = str((info or {}).get("title") or ref)
+                await self._post_move_notices(int(chat_id), owner, int(thread_id),
+                                              label, source=True, target=True)
             await self._report_refusals(chat_id, thread_id, refusals, wake=False)
         self._spawn(record())
 
@@ -2216,7 +2878,8 @@ class StateLink:
             event.text or "", event.chat_id, event.thread_id, event.author_id,
             default_repo=ops.repo_for(topic) or "", clear_only=False)
         by = f"admin:{event.author_id}" if event.author_id is not None else "admin"
-        from swarmly.state.links import PhaseLine, parse_lines_with_refusals
+        from swarmly.state.links import (LinkLine, PhaseLine, parse_lines_with_refusals,
+                                         parse_ref)
         from swarmly.state.records import RecordError
         start = len(topic.history)
         try:
@@ -2228,7 +2891,39 @@ class StateLink:
                     if refused:
                         return "Not changed: " + "; ".join(f"{line} — {reason}"
                                                            for line, reason in refused)
-                    said = "; ".join(ops.apply(topic, lines, by)) or "nothing to link"
+                    ready = []
+                    moved_links: List[Tuple[int, str, Dict[str, Any]]] = []
+                    repo = ops.repo_for(topic) or self.registry._repo(event.thread_id)
+                    for line in lines:
+                        if isinstance(line, LinkLine) and line.role == "work":
+                            parsed = parse_ref(line.ref, repo=repo)
+                            owner = (self._open_work_topic(
+                                parsed.ref, exclude_thread_id=event.thread_id)
+                                if parsed is not None else None)
+                            if owner is not None:
+                                ok, msg, info = await self.move_work_item(
+                                    int(owner), int(event.thread_id), parsed.ref,
+                                    by=by, _locked=True)
+                                if not ok:
+                                    return f"Not changed: {msg}"
+                                moved_links.append((int(owner), parsed.ref, info))
+                                continue
+                        ready.append(line)
+                    if moved_links and not ready:
+                        target_texts = []
+                        for owner, ref, info in moved_links:
+                            label = str((info or {}).get("title") or ref)
+                            _src, tgt = await self._post_move_notices(
+                                event.chat_id, owner, int(event.thread_id), label,
+                                source=True, target=False)
+                            target_texts.append(tgt)
+                        return "\n".join(target_texts)
+                    if moved_links:
+                        topic = ops.topic(
+                            event.thread_id,
+                            self.channel.topics.name(event.chat_id, event.thread_id) or "")
+                        start = len(topic.history)
+                    said = "; ".join(ops.apply(topic, ready, by)) or "nothing to link"
             elif command == "unlink" and args:
                 said = ops.unlink_agent(topic, args[0].lstrip("@"), by)
             elif command == "phase" and len(args) == 2:

@@ -102,18 +102,22 @@ applies outside explicit windows. Both commands are admin-only and answered by t
 | Command | Admin | What it does |
 |---|---|---|
 | `/link @bot` | yes | Links a bot to this topic (with a binding from its profile). |
-| `/link <ref> [as work\|tracking\|reference] [— title]` | yes | Links an issue, PR, document or path to this topic. A work item starts in phase `development`. `<ref>`: `#12`, a GitHub/GitLab/Drive URL, a local path, or `T-<topic>-<n>`. An issue or PR linked as work (the default) also lives in this topic from now on, as with `/topic`, even where the state store is off. |
+| `/link <ref> [as work\|tracking\|reference] [— title]` | yes | Links an issue, PR, document or path to this topic. A work item starts in phase `development`. `<ref>`: `#12`, a GitHub/GitLab/Drive URL, a local path, or `T-<topic>-<n>`. An issue or PR linked as work (the default) also lives in this topic from now on, as with `/topic`, even where the state store is off. If the item is already open work in another topic, the request **moves** it here atomically (phase, assignees, its PRs and owed rows; the old topic keeps a `reference` link) with a one-line notice in both topics instead of adding a second open work link. |
 | `/unlink @bot` | yes | Unlinks a bot (the coordinator is never unlinked). |
 | `/phase <ref\|L1> <phase>` | yes | Moves a work item: `research`, `design`, `development`, `review`, `qa`, `done`, `blocked`. GitHub also moves linked items by itself (open PR → review, merged → done). |
 | `/topic new <title> [project]` | yes | Opens a new topic, admin only, from anywhere: an orphan without a project, or bound to the named active project (its key, repository or short repository name). It uses the same open path as the Open button on a card: the new topic gets the project's worktree and dev environment and a first message naming the project, folder and agents, and no model turn; counts against the hourly cap of 5. A multi-word title works as written; quote it when its last word could read as a project (`/topic new "Fix the CI"`). The last argument names the project when it matches one (key, repository or short repository name) or looks like a repository (`o/r`). Unknown or inactive projects, a missing title and non-admins are refused with the reason and change nothing. |
-| `/topic #N …` | yes | The same as `/link #N` for each item: these issues/PRs live in this topic, and replies about them are posted here. Inside a work topic with open work items, bare `/topic` or `/topics@bot` also posts an interactive move card (pick item → pick target topic by title → **Confirm move**), and a refused `LINK: #N as work` posts a **Move here** / **Link as reference** / **Leave it there** card (routed to Admin inbox when bound) that atomically moves the item, its phase, assignees, PRs, and owed rows while leaving a `reference` link in the old topic. |
+| `/topic #N …` | yes | The same as `/link #N` for each item: these issues/PRs live in this topic, and replies about them are posted here. When an item is already open work in another topic, `/topic #N` moves it here atomically with a one-line notice in both topics. Inside a work topic with open work items, bare `/topic` or `/topics@bot` also posts an interactive move card (pick item → pick target topic by title → **Confirm move**), and a refused bot `LINK: #N as work` posts a **Move here** / **Link as reference** / **Leave it there** card (routed to Admin inbox when bound) that atomically moves the item, its phase, assignees, its PRs, and owed rows while leaving a `reference` link in the old topic. If an existing record already holds two open work links for one item, the lease holder lists them on one card and the admin picks the topic that keeps each; other topics become references. |
 | `/topic link <key>` | yes | Inside an orphan topic: an alias of `/project bind <key>`; creates the topic's project worktree and dev environment before the next turn. |
 | `/topic assign <bot> <role>[,…]` | yes | Inside a project topic: adds the bot to this topic's agent roster with those roles (and to the project if it is not yet a member, but to no other topic). The role rules (one coordinator, no coordinator + developer) are checked inside the project record's CAS. |
 | `/topic unassign <bot>` | yes | Inside a project topic: removes the bot from this topic's agent roster only; the project still lists it. |
 
 These work inside a topic, and only `/topic` is in the `/` menu. The coordinator records the
 same things with lines in its replies: `LINK: …`, `ASSIGN: @bot <ref|L1> as <role>`,
-`PHASE: <ref|L1> <phase>`.
+`PHASE: <ref|L1> <phase>`. A coordinator that does not hold the state store's lease writes
+those lines as a request under that bot's own store key; the lease holder checks and applies
+them on its beat, reporting refusals in the topic. A work item has at most one open work link;
+a second developer is refused while one is already assigned, and a PR link records the issue
+it closes or is part of so a move carries only that issue's PRs.
 
 ## Membership and tools
 
