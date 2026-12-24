@@ -515,6 +515,23 @@ class AdminApprovalMessageTests(unittest.IsolatedAsyncioTestCase):
             for number in (511, 512):
                 self.assertTrue(approvals_mod.is_approved(store, REPO, number))
 
+    async def test_do_questions_approve_nothing(self):
+        from swarmly.state import approvals as approvals_mod
+        for text, number in (("Do you work on #610", 610),
+                             ("Do they work on #611", 611),
+                             ("Do we need to fix #612", 612)):
+            self.assertEqual(approvals_mod.parse_item_refs(
+                text, default_repo=REPO), [], text)
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, _watcher, _client, _adapter, _group = await make_env(tmp)
+            store = channel.state_link.store
+            for mid, (text, number) in enumerate(
+                    (("Do you work on #610", 610),
+                     ("Do they work on #611", 611),
+                     ("Do we need to fix #612", 612)), 1):
+                await self._admin(channel, text, mid=mid)
+                self.assertFalse(approvals_mod.is_approved(store, REPO, number), text)
+
     async def test_admin_can_unapprove_items_and_the_denial_persists_and_blocks(self):
         with tempfile.TemporaryDirectory() as tmp:
             channel, watcher, _client, adapter, _group = await make_env(tmp)
@@ -572,6 +589,30 @@ class AdminApprovalMessageTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(approvals_mod.is_approved(store, REPO, 520))
             await self._admin(channel, "/unapprove #521", mid=8)
             self.assertFalse(approvals_mod.is_approved(store, REPO, 521))
+
+    async def test_unapprove_does_not_leak_across_and_or_over_approve_clauses(self):
+        from swarmly.state import approvals as approvals_mod
+        self.assertEqual(approvals_mod.parse_unapproval_refs(
+            "approve #507 and unapprove #508", default_repo=REPO), [(REPO, 508)])
+        self.assertEqual(approvals_mod.parse_unapproval_refs(
+            "unapprove #505 and approve #506", default_repo=REPO), [(REPO, 505)])
+        self.assertEqual(approvals_mod.parse_unapproval_refs(
+            "unapprove #513 and work on #514", default_repo=REPO), [(REPO, 513)])
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, _watcher, _client, _adapter, _group = await make_env(tmp)
+            store = channel.state_link.store
+            await self._admin(channel, "approve #507 and #508", mid=1)
+            await self._admin(channel, "approve #507 and unapprove #508", mid=2)
+            self.assertTrue(approvals_mod.is_approved(store, REPO, 507))
+            self.assertFalse(approvals_mod.is_approved(store, REPO, 508))
+            await self._admin(channel, "approve #505 and #506", mid=3)
+            await self._admin(channel, "unapprove #505 and approve #506", mid=4)
+            self.assertFalse(approvals_mod.is_approved(store, REPO, 505))
+            self.assertTrue(approvals_mod.is_approved(store, REPO, 506))
+            await self._admin(channel, "work on #513 and #514", mid=5)
+            await self._admin(channel, "unapprove #513 and work on #514", mid=6)
+            self.assertFalse(approvals_mod.is_approved(store, REPO, 513))
+            self.assertTrue(approvals_mod.is_approved(store, REPO, 514))
 
     async def test_unapprove_command_is_known_and_never_falls_through_when_empty(self):
         from swarmly.telegram import commands as commands_mod

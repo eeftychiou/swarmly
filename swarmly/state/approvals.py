@@ -61,7 +61,7 @@ _FENCE_BLOCK = re.compile(r"```.*?(?:```|\Z)", re.S)
 _REQUEST_VERB = re.compile(
     r"(?i)\b(?:work\s+on|approve[sd]?|fix(?:es|ed)?|handle|take(?:\s+on)?|start|"
     r"implement|investigate|look\s+into|go\s+ahead\s+with|proceed\s+with|pick\s+up|"
-    r"tackle|do|assign|claim|own|review)\b")
+    r"tackle|assign|claim|own|review)\b")
 _BARE_ACTION = re.compile(
     r"(?i)\b(?:work\s+on|approve[sd]?|fix|handle|take(?:\s+on)?|start|implement|"
     r"investigate|look\s+into|go\s+ahead\s+with|proceed\s+with|pick\s+up|tackle|do|"
@@ -89,19 +89,32 @@ _REQUEST_OPENER = re.compile(
     r"(?:please\s+)?(?:i\s+want\s+you\s+to|i'd\s+like\s+you\s+to|i\s+need\s+you\s+to|"
     r"let's|lets|go\s+ahead\s+and)\s+|please\s+|you\s+should\s+|just\s+)?"
     r"(?:work\s+on|approve|fix|handle|take(?:\s+on)?|start|implement|investigate|"
-    r"look\s+into|go\s+ahead\s+with|proceed\s+with|pick\s+up|tackle|do|assign|claim|own|"
+    r"look\s+into|go\s+ahead\s+with|proceed\s+with|pick\s+up|tackle|assign|claim|own|"
     r"review)\b")
 
 
-def _has_request_opener(text: str) -> Optional[re.Match]:
-    """A request verb anchored at the start of a clause (after an address/please)."""
+def _strip_addresses(text: str) -> str:
     probe = str(text or "")
     while True:
         found = _ADDRESS_PREFIX.match(probe)
         if found is None or found.end() == 0:
             break
         probe = probe[found.end():]
-    return _REQUEST_OPENER.match(probe)
+    return probe
+
+
+def _has_request_opener(text: str) -> Optional[re.Match]:
+    """A request verb anchored at the start of a clause (after an address/please)."""
+    return _REQUEST_OPENER.match(_strip_addresses(text))
+
+
+def _has_unapproval_opener(text: str) -> Optional[re.Match]:
+    """An unapproval verb anchored at the start of a clause (/unapprove or please unapprove)."""
+    probe = _strip_addresses(text).lstrip()
+    if probe.startswith("/"):
+        probe = probe[1:].lstrip()
+    probe = re.sub(r"(?i)^please\s+", "", probe)
+    return _UNREQUEST.match(probe)
 
 
 def _only_refs_remainders(clause: str, refs: Sequence[Tuple[int, int, Any, Any]],
@@ -148,9 +161,12 @@ def _is_question(sentence: str) -> bool:
     if text.endswith("?"):
         return True
     if _QUESTION_START.match(text):
-        # A polite request opener ("can you work on #500", "do work on #500") is a request,
-        # not a question; only a question mark or an unanchored interrogative is a question.
-        if _has_request_opener(text) is None:
+        # Only a polite request ("can/could/would you work on ...") is not a question; a
+        # "Do we/they ..." question stays a question and approves nothing.
+        stripped = _strip_addresses(text)
+        polite = bool(re.match(r"(?i)^(?:please\s+)?(?:can|could|would)\s+you\b",
+                               stripped))
+        if not (polite and _has_request_opener(text) is not None):
             return True
     return False
 
@@ -208,14 +224,16 @@ def extract_item_refs(text: str, default_repo: str = "",
     return _extract_refs(text, default_repo, topic_ids)
 
 
-def _clauses(sentence: str) -> List[Tuple[int, int, str]]:
-    """``(start, end, text)`` clause spans split on commas, semicolons and "but"."""
-    spans: List[Tuple[int, int, str]] = []
+def _clauses(sentence: str) -> List[Tuple[int, int, str, str]]:
+    """``(start, end, text, sep)`` clause spans split on commas/semicolons/but/and."""
+    spans: List[Tuple[int, int, str, str]] = []
     prev = 0
-    for match in re.finditer(r"[,;]|\bbut\b", sentence):
-        spans.append((prev, match.start(), sentence[prev:match.start()]))
+    sep = ""
+    for match in re.finditer(r"[,;]|\bbut\b|\band\b", sentence):
+        spans.append((prev, match.start(), sentence[prev:match.start()], sep))
+        sep = match.group(0).lower()
         prev = match.end()
-    spans.append((prev, len(sentence), sentence[prev:]))
+    spans.append((prev, len(sentence), sentence[prev:], sep))
     return spans
 
 
@@ -229,27 +247,33 @@ def _approved_in_sentence(sentence: str, default_repo: str, *,
                   key=lambda row: row[0])
     if not refs:
         return []
+    clauses = _clauses(sentence)
+    first_text = clauses[0][2] if clauses else sentence
+    first_strip = _strip_addresses(first_text)
+    imperative_context = bool(
+        _has_request_opener(first_text) is not None
+        or _has_unapproval_opener(first_text) is not None
+        or re.match(r"(?i)^(?:please\s+)?(?:don't|do\s+not)\b", first_strip))
     out: List[Tuple[str, int]] = []
     active: Optional[bool] = None
-    for cstart, cend, ctext in _clauses(sentence):
+    for cstart, cend, ctext, sep in clauses:
         crefs = [row for row in refs if cstart <= row[0] < cend]
         opener = _has_request_opener(ctext)
+        if sep == "and" and not imperative_context and not list_mode:
+            opener = None
         has_neg = bool(_NEGATION.search(_UNREQUEST.sub("", ctext)))
         has_unrequest = bool(_UNREQUEST.search(ctext))
-        # An anchored request opens approval for this clause; a verb in a relative,
-        # subordinate, conditional or third-person clause does not.
+        approx_verb = bool(re.search(
+            r"(?i)\b\w*(?:work|fix|approve|handle|take|start|implement|investigate|"
+            r"review|assign|claim|own)\w*\b", ctext))
         if opener is not None:
             clause_active = True
             after = ctext[opener.end():]
             if has_unrequest or _NEGATION.search(_UNREQUEST.sub("", after)):
-                active = False       # a negation after the verb blocks continuations
+                active = False
             else:
                 active = True
-            # even with a later negation, refs before it in this clause may pass
-        elif has_unrequest or has_neg or re.search(r"(?i)\b\w*(?:work|fix|approve|handle|"
-                                                    r"take|start|implement|investigate|"
-                                                    r"review|assign|claim|own)\w*\b",
-                                                    ctext):
+        elif has_unrequest or has_neg or approx_verb:
             clause_active = False
             active = False
         elif list_mode:
@@ -260,9 +284,6 @@ def _approved_in_sentence(sentence: str, default_repo: str, *,
             if clause_active and crefs and not _only_refs_remainders(ctext, crefs, cstart):
                 clause_active = False
                 active = False
-            elif clause_active and not crefs:
-                # glue-only or prose-only clause: let a ref-bearing continuation decide
-                pass
         if not crefs or not clause_active:
             continue
         for start, _end, raw_repo, num in crefs:
@@ -353,17 +374,16 @@ def _unapproval_in_sentence(sentence: str, default_repo: str, *,
                   key=lambda row: row[0])
     out: List[Tuple[str, int]] = []
     active = False
-    for cstart, cend, ctext in _clauses(sentence):
+    for cstart, cend, ctext, _sep in _clauses(sentence):
         crefs = [row for row in refs if cstart <= row[0] < cend]
-        unmatched = list(_UNREQUEST.finditer(ctext))
-        clean = any(not _NEGATION.search(ctext[:m.start()]) for m in unmatched)
-        if clean:
+        opener = _has_unapproval_opener(ctext)
+        if opener is not None:
             active = True
-        elif unmatched:
-            active = False
         elif _REQUEST_VERB.search(ctext):
             active = False
         elif _NEGATION.search(_UNREQUEST.sub("", ctext)):
+            active = False
+        elif _UNREQUEST.search(ctext):
             active = False
         if not crefs or not active:
             continue
