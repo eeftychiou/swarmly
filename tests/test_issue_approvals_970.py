@@ -295,6 +295,29 @@ class ApprovalEnforcementTests(unittest.TestCase):
             self.assertTrue(any("not approved" in str(t).lower() for t in sent), sent)
 
 
+    def test_approvals_from_two_bots_converge_under_the_store_cas(self):
+        from swarmly.state import approvals as approvals_mod
+        clock = StoreClock()
+        shared = MemoryLog(clock=clock)
+        a = MemoryStore("Claudebot", shared, clock=clock)
+        b = MemoryStore("DeepSeek", shared, clock=clock)
+
+        async def go():
+            await a.start()
+            await b.start()
+            results = await asyncio.gather(
+                approvals_mod.record_approval(a, "o/r", 970, by="admin:1"),
+                approvals_mod.record_approval(b, "o/r", 970, by="admin:1"))
+            await a.refresh()
+            await b.refresh()
+            return (list(results), approvals_mod.is_approved(a, "o/r", 970),
+                    approvals_mod.is_approved(b, "o/r", 970))
+
+        results, a_ok, b_ok = asyncio.run(go())
+        self.assertEqual(results, [True, True])
+        self.assertTrue(a_ok and b_ok)
+
+
 class OwnIssueSignatureTests(unittest.TestCase):
     def test_alias_signed_body_opened_by_another_account_is_not_own(self):
         with tempfile.TemporaryDirectory() as tmp:
