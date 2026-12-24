@@ -108,7 +108,8 @@ class DashboardAdminInboxTests(unittest.TestCase):
             self.assertEqual(len(inbox["cards"]), 2)
             self.assertEqual(len(inbox["quarantined"]), 1)
             q_row = inbox["quarantined"][0]
-            self.assertEqual(set(q_row.keys()), {"aliases", "since", "event_token", "reason"})
+            self.assertEqual(set(q_row.keys()),
+                         {"aliases", "since", "event_token", "reason", "reporters"})
             self.assertNotIn("-1001234567890:42", json.dumps(q_row))
             self.assertEqual(len(inbox["admin_owed"]), 1)
 
@@ -372,6 +373,231 @@ class DashboardAdminInboxTests(unittest.TestCase):
         self.assertIn('id="inbox-rows"', webui._PAGE)
         self.assertIn("function inboxBoard(inbox)", webui.APP_JS)
         self.assertNotIn("innerHTML", webui.APP_JS)
+
+    def test_desk_peer_quarantine_vouches_and_security_invariants(self):
+        import asyncio
+        import tempfile
+        from types import SimpleNamespace
+        from swarmly.state.store import MemoryLog, MemoryStore
+        from swarmly.telegram import admin_release, webui
+        from swarmly.telegram.desk.config import DeskConfig
+        from swarmly.telegram.desk.state import DeskState
+        from swarmly.telegram.presence import Pulse
+        from swarmly.telegram.snapshot import Snapshot
+        from swarmly.telegram.wire import Envelope, MessageType, format_message
+        from tests.test_quarantine import _bot
+
+        clock = [1000.0]
+        shared_log = MemoryLog(clock=lambda: clock[0])
+        private, public = admin_release.generate_keypair()
+
+        def _make_desk(tmp_dir: str, with_key: bool = False):
+            dcfg = DeskConfig(
+                bot_token="123456:TEST",
+                name="DeskBot",
+                home_channel_id=-1001234567890,
+                admin_user_id=ADMIN_ID,
+                state_dir=Path(tmp_dir),
+                admin_public_key=(public if with_key else ""),
+                source_path=Path(tmp_dir) / "desk.yaml",
+            )
+            store = MemoryStore("desk", shared_log, clock=lambda: clock[0])
+            asyncio.run(store.start())
+            ds = DeskState(dcfg, clock=lambda: clock[0], store=store)
+            ds.link.agent_for_handle = lambda h: {
+                "claudebot": "claudebot",
+                "deepseekbot": "deepseek",
+                "codexbot": "codex",
+                "antigravitybot": "antigravity",
+            }.get(str(h or "").strip().lstrip("@").lower(), "")
+            return ds
+
+        def _pulse_event(handle: str, snap: Snapshot, *, body_alias: str = ""):
+            p = Pulse(
+                alias=(body_alias or snap.alias),
+                at=snap.at,
+                role="developer",
+                status=snap.to_dict(),
+            )
+            text = format_message(
+                Envelope(type=MessageType.STATUS, to="*", intent="PULSE"),
+                json.dumps(p.to_dict()),
+            )
+            return SimpleNamespace(
+                chat_id=-1001234567890, thread_id=50,
+                author_is_bot=True, author_username=handle, author_id=100,
+                text=text,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Transport peer C (deepseek) sees target (codex) trip a honeytoken in group
+            peer_c = _bot("DeepSeek", "DeepSeekBot",
+                          {"Claudebot": "Claudebot", "Codex": "CodexBot", "Antigravity": "AntigravityBot"})
+            peer_c._inbound_evidence[(-1001234567890, 900)] = {
+                "sender_id": 222, "sender": "codex", "evidence": ["tok-1"], "at": clock[0],
+            }
+            # Peer D (antigravity) has NO inbound evidence (must not transitively vouch)
+            peer_d = _bot("Antigravity", "AntigravityBot",
+                          {"Claudebot": "Claudebot", "Codex": "CodexBot", "DeepSeek": "DeepSeekBot"})
+
+            # Reporter A (claudebot) writes quarantine/codex to the store
+            store_a = MemoryStore("claudebot", shared_log, clock=lambda: clock[0])
+            asyncio.run(store_a.start())
+            genuine_rec = {
+                "since": clock[0], "reason": "honeytoken", "seen_by": "claudebot",
+                "evidence": ["tok-1"], "message_id": 900, "chat_id": -1001234567890,
+                "thread_id": 10, "sender_id": 222, "target_id": 222,
+                "event": "-1001234567890:900",
+            }
+            asyncio.run(store_a.write("quarantine/codex", genuine_rec))
+
+            # Peer D's folded view might even have A's record, but D must NOT vouch without own evidence
+            peer_d.state_link = SimpleNamespace(
+                quarantine={"codex": {**genuine_rec, "_writer": "claudebot"}},
+                quarantine_releases={},
+            )
+            snap_d = peer_d.status_snapshot(now=clock[0])
+            self.assertEqual(snap_d.quarantined, ())
+
+            ds = _make_desk(tmp, with_key=False)
+            ds.link.refresh_quarantine()
+
+            # 1. Forged/unvouched A record with no vouch stays hidden
+            self.assertNotIn("codex", ds.quarantine_view())
+
+            # 2. Vouch only from A (reporter) or only from target (codex) stays hidden
+            snap_c = peer_c.status_snapshot(now=clock[0])
+            self.assertEqual(len(snap_c.quarantined), 1)
+            snap_a = Snapshot(alias="claudebot", state="idle", at=clock[0], every=60.0,
+                              quarantined=snap_c.quarantined)
+            snap_target = Snapshot(alias="codex", state="idle", at=clock[0], every=60.0,
+                                   quarantined=snap_c.quarantined)
+            ds.on_pulse(_pulse_event("Claudebot", snap_a))
+            ds.on_pulse(_pulse_event("CodexBot", snap_target))
+            self.assertNotIn("codex", ds.quarantine_view())
+
+            # 3. Bus pulse ref cannot vouch
+            ds.note_pulses({"deepseek": Pulse(
+                alias="deepseek", at=clock[0], role="developer", status=snap_c.to_dict())})
+            self.assertNotIn("codex", ds.quarantine_view())
+
+            # 4. Unmapped handle cannot vouch even if Pulse.alias claims deepseek
+            ds.on_pulse(_pulse_event("UnknownBot", snap_c, body_alias="deepseek"))
+            self.assertNotIn("codex", ds.quarantine_view())
+
+            # 5. Future-dated snapshot cannot vouch
+            future_snap = Snapshot(alias="deepseek", state="idle", at=clock[0] + 600.0,
+                                   every=60.0, quarantined=snap_c.quarantined)
+            ds.on_pulse(_pulse_event("DeepSeekBot", future_snap))
+            self.assertNotIn("codex", ds.quarantine_view())
+
+            # 6. Genuine independent peer C pulse verifies and attributes reporter + voucher
+            ds.on_pulse(_pulse_event("DeepSeekBot", snap_c))
+            q_view = ds.quarantine_view()
+            self.assertIn("codex", q_view)
+            view = webui.inbox_view(now=clock[0], snapshots=[], quarantine=q_view,
+                                    home_chat_id=-1001234567890, inbox_topic_id=50)
+            self.assertEqual(len(view["quarantined"]), 1)
+            self.assertEqual(view["quarantined"][0]["reporters"], ["claudebot", "deepseek"])
+
+            # 7. Digest mismatch (tampered reason/evidence/event) stays hidden
+            asyncio.run(store_a.write("quarantine/codex", {**genuine_rec, "reason": "tampered"}))
+            asyncio.run(ds.link.store.refresh())
+            ds.link.refresh_quarantine()
+            self.assertNotIn("codex", ds.quarantine_view())
+            asyncio.run(store_a.write("quarantine/codex", genuine_rec))
+            asyncio.run(ds.link.store.refresh())
+            ds.link.refresh_quarantine()
+            self.assertIn("codex", ds.quarantine_view())
+
+            # 8. Host-group sibling not independently verified cannot vouch
+            peer_c.config.security.quarantine_host = True
+            peer_c._quarantine_host_peers = lambda: {"codex", "antigravity"}
+            snap_c2 = peer_c.status_snapshot(now=clock[0])
+            self.assertEqual(snap_c2.quarantined, snap_c.quarantined)
+
+            # 9. Newer snapshot without the digest retracts (unsigned-swarm release)
+            snap_c_empty = Snapshot(alias="deepseek", state="idle", at=clock[0] + 5.0,
+                                    every=60.0, quarantined=())
+            ds.on_pulse(_pulse_event("DeepSeekBot", snap_c_empty))
+            self.assertNotIn("codex", ds.quarantine_view())
+
+            # 10. Vouch past TTL (measured from desk receipt time) counts for nothing
+            ds.on_pulse(_pulse_event("DeepSeekBot", snap_c))
+            self.assertIn("codex", ds.quarantine_view())
+            clock[0] += max(180.0, float(snap_c.every or 0.0) * 3.0) + 1.0
+            self.assertNotIn("codex", ds.quarantine_view())
+
+            # 11. Signed release always wins over a fresh vouch
+            ds_signed = _make_desk(tmp, with_key=True)
+            ds_signed.link.refresh_quarantine()
+            snap_c_fresh = Snapshot(alias="deepseek", state="idle", at=clock[0],
+                                    every=60.0, quarantined=snap_c.quarantined)
+            ds_signed.on_pulse(_pulse_event("DeepSeekBot", snap_c_fresh))
+            self.assertIn("codex", ds_signed.quarantine_view())
+            rel = admin_release.sign_release("-1001234567890:900", ["codex"], private)
+            ds_signed.link.quarantine_releases["-1001234567890:900"] = rel
+            self.assertNotIn("codex", ds_signed.quarantine_view())
+
+            # 12. Snapshot.from_dict drops malformed and caps oversized quarantined entries
+            bad_snap = Snapshot.from_dict({
+                "alias": "DeepSeek", "state": "idle", "at": clock[0],
+                "quarantined": ["not-hex", "ABCDEF" * 10, 123] + [f"{i:064x}" for i in range(80)],
+            })
+            self.assertEqual(len(bad_snap.quarantined), 64)
+            self.assertTrue(all(len(x) == 64 for x in bad_snap.quarantined))
+
+            # 13. Stored record carrying forged _vouchers / _writer is stripped by refresh_quarantine
+            asyncio.run(store_a.write("quarantine/claudebot", {
+                "since": clock[0], "reason": "honeytoken", "self": True,
+                "event": "self:1", "_vouchers": ["fake"], "_writer": "fake",
+            }))
+            asyncio.run(ds.link.store.refresh())
+            ds.link.refresh_quarantine()
+            ds.on_pulse(_pulse_event("DeepSeekBot", Snapshot(
+                alias="deepseek", state="idle", at=clock[0], every=60.0,
+                quarantined=snap_c.quarantined)))
+            q_view_stripped = ds.quarantine_view()
+            self.assertIn("claudebot", q_view_stripped)
+            self.assertNotIn("_vouchers", q_view_stripped["claudebot"])
+            self.assertEqual(q_view_stripped["claudebot"]["_writer"], "claudebot")
+            view_stripped = webui.inbox_view(
+                now=clock[0], snapshots=[], quarantine=q_view_stripped,
+                home_chat_id=-1001234567890, inbox_topic_id=50)
+            by_ev = {r["aliases"][0]: r["reporters"] for r in view_stripped["quarantined"]}
+            self.assertEqual(by_ev["claudebot"], ["claudebot"])
+            self.assertEqual(by_ev["codex"], ["claudebot", "deepseek"])
+
+            # 14. Later invalid or future-dated pulse clears earlier vouch; huge every is capped
+            huge_snap = Snapshot(alias="deepseek", state="idle", at=clock[0], every=1e9,
+                                 quarantined=snap_c.quarantined)
+            ds.on_pulse(_pulse_event("DeepSeekBot", huge_snap))
+            self.assertIn("codex", ds.quarantine_view())
+            clock[0] += 541.0
+            self.assertNotIn("codex", ds.quarantine_view())
+            ds.on_pulse(_pulse_event("DeepSeekBot", Snapshot(
+                alias="deepseek", state="idle", at=clock[0], every=60.0,
+                quarantined=snap_c.quarantined)))
+            self.assertIn("codex", ds.quarantine_view())
+            ds.on_pulse(_pulse_event("DeepSeekBot", Snapshot(
+                alias="deepseek", state="idle", at=clock[0] + 600.0, every=60.0,
+                quarantined=snap_c.quarantined)))
+            self.assertNotIn("codex", ds.quarantine_view())
+
+            # 15. Transport _remember_quarantine_history strips _-keys so web_state/inbox_view
+            # show only the real reporter (never a forged _vouchers / _writer from sticky)
+            peer_d._remember_quarantine_history([(
+                "claudebot",
+                {"since": clock[0], "reason": "honeytoken", "self": True,
+                 "event": "self:1", "_vouchers": ["fake"], "_writer": "fake"},
+                "claudebot",
+            )])
+            self.assertNotIn("_vouchers", peer_d._sticky_quarantine["claudebot"])
+            self.assertEqual(peer_d._sticky_quarantine["claudebot"]["_writer"], "claudebot")
+            peer_d.state_link = None
+            t_inbox = peer_d.web_state(now=clock[0])["inbox"]
+            self.assertEqual(len(t_inbox["quarantined"]), 1)
+            self.assertEqual(t_inbox["quarantined"][0]["reporters"], ["claudebot"])
 
 
 if __name__ == "__main__":

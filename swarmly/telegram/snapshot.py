@@ -23,11 +23,26 @@ show "no news" instead of pretending the last picture is current.
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 #: Running a turn, or waiting for one.
+
+MAX_QUARANTINE_VOUCHES = 64
+_QUARANTINE_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _clean_quarantined(raw: Any) -> Tuple[str, ...]:
+    """Keep valid 64-char lowercase hex digests, sorted and capped (#958)."""
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    seen = {
+        item for item in raw
+        if isinstance(item, str) and _QUARANTINE_DIGEST_RE.match(item)
+    }
+    return tuple(sorted(seen)[:MAX_QUARANTINE_VOUCHES])
 
 _PENDING_FIELDS = ("card_token", "kind", "binding", "short_head",
                    "status", "posted_at", "message_id", "summary")
@@ -144,6 +159,8 @@ class Snapshot:
     can_sign_release: bool = False
     #: Whitelisted summary of pending Admin inbox / approval cards (#951). None = unknown.
     pending_approvals: Optional[List[Dict[str, Any]]] = None
+    #: Sorted, capped SHA-256 digests of quarantines this bot verified from own evidence (#958).
+    quarantined: Tuple[str, ...] = ()
 
     # -- serialisation ---------------------------------------------------------------
     def to_dict(self) -> Dict[str, Any]:
@@ -177,6 +194,7 @@ class Snapshot:
             "can_sign_release": bool(self.can_sign_release),
             "pending_approvals": (_clean_pending_approvals(self.pending_approvals)
                                   if self.pending_approvals is not None else None),
+            "quarantined": list(_clean_quarantined(self.quarantined)),
         }
 
     @classmethod
@@ -249,6 +267,7 @@ class Snapshot:
             can_sign_release=bool(data.get("can_sign_release")),
             pending_approvals=(_clean_pending_approvals(data.get("pending_approvals"))
                                if data.get("pending_approvals") is not None else None),
+            quarantined=_clean_quarantined(data.get("quarantined")),
         )
 
     # -- reading it ------------------------------------------------------------------

@@ -338,7 +338,7 @@ class StateLink:
         if store is None:
             return
         try:
-            from swarmly.telegram import admin_release
+            from swarmly.telegram import admin_release, webui
             public_key = str(getattr(getattr(self.channel.config, "security", None),
                                      "admin_public_key", "") or "").strip()
             records: Dict[str, Dict[str, Any]] = {}
@@ -347,8 +347,7 @@ class StateLink:
                 entry = store.log.get(key)
                 value = entry.value if entry is not None else None
                 if alias and isinstance(value, dict):
-                    records[alias.lower()] = {**dict(value),
-                                              "_writer": str(entry.writer or "").lower()}
+                    records[alias.lower()] = webui.clean_quarantine_record(value, entry.writer)
             self.quarantine = records
             releases: Dict[str, Dict[str, Any]] = {}
             for key in store.keys("release/"):
