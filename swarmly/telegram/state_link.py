@@ -675,12 +675,15 @@ class StateLink:
                     ("_deliver_home_messages", "home messages"),
                     ("_check_handover_deadlines", "handover deadlines"),
                     ("_prune_handover_notes", "handover notes"),
-                    ("_cleanup_delivered_messages", "message cleanup")):
+                    ("_cleanup_delivered_messages", "message cleanup"),
+                    ("_route_requests_tick", "route requests"),
+                    ("_sync_home_cards", "home cards")):
                 hook = getattr(self.channel, hook_name, None)
                 if not callable(hook):
                     continue
                 try:
-                    if hook_name in ("_deliver_home_messages", "_check_handover_deadlines"):
+                    if hook_name in ("_deliver_home_messages", "_check_handover_deadlines",
+                                     "_route_requests_tick", "_sync_home_cards"):
                         got = await hook(now=moment)
                     else:
                         got = await hook()
@@ -739,6 +742,15 @@ class StateLink:
                             done.append(f"waiting topics: {opened}")
                     except Exception as exc:           # noqa: BLE001
                         logger.warning("state: waiting-topic recovery failed: %s", exc,
+                                       exc_info=True)
+                route_tick = getattr(self.channel, "_route_requests_tick", None)
+                if callable(route_tick):
+                    try:
+                        asked = await route_tick(now=moment)
+                        if asked:
+                            done.append(f"route requests: {asked}")
+                    except Exception as exc:           # noqa: BLE001
+                        logger.warning("state: route request tick failed: %s", exc,
                                        exc_info=True)
                 standins = getattr(self.channel, "_sync_topic_standins", None)
                 if callable(standins):
@@ -835,12 +847,17 @@ class StateLink:
         # Every path that adds work goes through the same duplicate check (#979);
         # check_duplicate stays accepted for callers that used to opt in.
         dup = lambda ref: self._open_work_topic(ref, exclude_thread_id=thread_id)
+        home_chat = int(self.channel.config.identity.home_channel_id or 0)
+        checker = getattr(self.channel, "_is_home_topic", None)
+        is_home = (lambda tid: bool(checker(home_chat, int(tid)))
+                   if callable(checker) else None)
         return RegistryOps(
             self.store,
-            home=int(self.channel.config.identity.home_channel_id or 0),
+            home=home_chat,
             repo=self.registry._repo(thread_id),
             clock=self.clock,
             duplicate_owner=dup,
+            is_home_topic=is_home,
         )
 
     # -- admin approval of GitHub items (#967 / #970) -----------------------------------
@@ -1766,9 +1783,16 @@ class StateLink:
             linked |= self._handles_of(alias)
         holder_handle = self._bare((store.read(K.agent(holder, "profile")) or {}).get("handle"))
         identity = self.channel.config.identity
+        is_home = False
+        checker = getattr(self.channel, "_is_home_topic", None)
+        if callable(checker):
+            try:
+                is_home = bool(checker(int(chat_id), thread_id))
+            except Exception:                      # noqa: BLE001 - unknown is not home
+                is_home = False
         return Facts(me=K.norm(identity.alias), coordinator=K.norm(holder),
                      linked=frozenset(linked), coordinator_handle=holder_handle or None,
-                     me_handle=self._bare(identity.name) or None)
+                     me_handle=self._bare(identity.name) or None, home=is_home)
 
     @staticmethod
     def _unlinked_since_last_turn(data: dict) -> Set[str]:
@@ -2355,6 +2379,13 @@ class StateLink:
                 continue
             if callable(pulse_fn) and home and pulse_fn(home, int(tid)):
                 continue
+            home_check = getattr(self.channel, "_is_home_topic", None)
+            if callable(home_check):
+                try:
+                    if home_check(home, int(tid)):
+                        continue
+                except Exception:                  # noqa: BLE001 - unknown is not home
+                    pass
             if src_proj is not None and router is not None:
                 tgt_proj = router.project_for(home, int(tid), include_disabled=True)
                 if tgt_proj is not None and tgt_proj.key != src_proj.key:
@@ -2565,6 +2596,14 @@ class StateLink:
         if int(source_thread_id) == int(target_thread_id):
             return False, "Source and target topic are the same.", {}
         home = int(self.channel.config.identity.home_channel_id or 0)
+        checker = getattr(self.channel, "_is_home_topic", None)
+        if callable(checker):
+            try:
+                if checker(home, int(target_thread_id)):
+                    return (False, "Target topic is the home topic; work cannot be moved "
+                                   "there.", {})
+            except Exception:                      # noqa: BLE001 - unknown is not home
+                pass
         router = getattr(self.channel, "router", None)
         if router is not None and home:
             src_proj = router.project_for(home, int(source_thread_id), include_disabled=True)
@@ -2822,17 +2861,31 @@ class StateLink:
             refusals: List[Tuple[str, str]] = []
             moved: List[Tuple[int, str, Dict[str, Any]]] = []
             try:
+                pending = list(refs)
+                home_check = getattr(self.channel, "_is_home_topic", None)
+                if callable(home_check):
+                    try:
+                        in_home = bool(home_check(int(chat_id), int(thread_id)))
+                    except Exception:              # noqa: BLE001
+                        in_home = False
+                    if in_home:
+                        refusals = [
+                            (f"LINK: {ref} as work",
+                             "work cannot be linked in the home topic; route the issue "
+                             "to a work topic")
+                            for ref in pending]
+                        pending = []
                 async with self.topic_lock:
                     ops = self._ops(thread_id)
                     await store.refresh()
                     await self.ensure_legacy_approvals()
                     topic = ops.topic(thread_id, name)
                     await self.note_admin_approvals(
-                        " ".join(refs), chat_id, thread_id, author_id,
+                        " ".join(pending), chat_id, thread_id, author_id,
                         default_repo=ops.repo_for(topic) or "", clear_only=False)
                     remaining: List[str] = []
                     repo = ops.repo_for(topic) or self.registry._repo(thread_id)
-                    for ref in refs:
+                    for ref in pending:
                         parsed = parse_ref(ref, repo=repo)
                         owner = (self._open_work_topic(parsed.ref, exclude_thread_id=thread_id)
                                  if parsed is not None else None)
@@ -3083,6 +3136,18 @@ class StateLink:
                     if refused:
                         return "Not changed: " + "; ".join(f"{line} — {reason}"
                                                            for line, reason in refused)
+                    home_check = getattr(self.channel, "_is_home_topic", None)
+                    if callable(home_check) and any(
+                            isinstance(line, LinkLine) and line.role == "work"
+                            for line in lines):
+                        try:
+                            in_home = bool(home_check(event.chat_id,
+                                                      int(event.thread_id)))
+                        except Exception:          # noqa: BLE001
+                            in_home = False
+                        if in_home:
+                            return ("Not changed: work cannot be linked in the home "
+                                    "topic; route the issue to a work topic instead.")
                     ready = []
                     moved_links: List[Tuple[int, str, Dict[str, Any]]] = []
                     repo = ops.repo_for(topic) or self.registry._repo(event.thread_id)

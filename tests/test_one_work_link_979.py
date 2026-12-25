@@ -318,6 +318,9 @@ class OneWorkLinkTests(unittest.TestCase):
             self.assertEqual(prs["896"].get("issue"),
                              "https://github.com/eeftychiou/swarmly/issues/886")
 
+            # #983 refuses moving work into a project's home topic; this test is about the
+            # moved issue's PRs, so treat 160622 as an ordinary work topic here.
+            channel.config.projects["swarmly"].home_topic = None
             ok, msg, _ = run(channel.state_link.move_work_item(
                 160599, 160622,
                 "https://github.com/eeftychiou/swarmly/issues/885", by="admin"))

@@ -32,12 +32,23 @@ DEFAULT_PHASE = "development"
 class RegistryOps:
     def __init__(self, store: "StateStore", *, home: int, repo: Optional[str],
                  clock: Any,
-                 duplicate_owner: Optional[Callable[[str], Optional[int]]] = None) -> None:
+                 duplicate_owner: Optional[Callable[[str], Optional[int]]] = None,
+                 is_home_topic: Optional[Callable[[int], bool]] = None) -> None:
         self.store = store
         self.home = int(home)
         self.repo = repo
         self.clock = clock
         self.duplicate_owner = duplicate_owner
+        self._is_home_topic = is_home_topic
+
+    def is_home(self, thread_id: int) -> bool:
+        """Whether *thread_id* is its project's home topic (#983): no work happens there."""
+        if self._is_home_topic is None:
+            return False
+        try:
+            return bool(self._is_home_topic(int(thread_id)))
+        except Exception:                              # noqa: BLE001 - unknown is not home
+            return False
 
     # -- reading ---------------------------------------------------------------------------
     def topic(self, thread: int, title: str = "") -> Topic:
@@ -127,6 +138,9 @@ class RegistryOps:
         self._require_approval(item[0], item[1], label=link.title or "")
 
     def _link(self, topic: Topic, line: LinkLine, by: str) -> str:
+        if line.role == "work" and self.is_home(topic.topic_id):
+            raise ValueError(
+                "work cannot be linked in the home topic; route the issue to a work topic")
         parsed = parse_ref(line.ref, repo=self.repo_for(topic))
         if parsed is None:
             if line.ref.lstrip().startswith("#"):
@@ -180,6 +194,9 @@ class RegistryOps:
     def _assign(self, topic: Topic, line: AssignLine, by: str) -> str:
         if line.role == "coordinator":
             raise ValueError("the coordinator role follows the lease; it is not assigned")
+        if self.is_home(topic.topic_id):
+            raise ValueError(
+                "assignments are refused in the home topic; route the issue to a work topic")
         link = self._work(topic, line.ref)
         self._require_link_approval(link)
         agent = line.agent.lstrip("@")

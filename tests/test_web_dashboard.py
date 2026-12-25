@@ -730,6 +730,7 @@ class TestCheckWarnsOnADuplicatePort(unittest.TestCase):
         home = tempfile.mkdtemp(prefix="swarm-web-port-")
         self.addCleanup(shutil.rmtree, home, True)
         config = make_config(web=dict({"enabled": True, "port": 8787}, **web),
+                             limits={"max_parallel_turns": 2},
                              state={"dir": home}, bus={"enabled": False})
         # `check` reads a config that came from a file, and `_state_file` needs to know where;
         # this is the one thing the fixture has to add.

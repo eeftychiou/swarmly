@@ -2494,6 +2494,11 @@ class AgentConfig:
         warning = cwd_checkout_warning(self)
         if warning:
             notes.append(warning)
+        if self.limits.max_parallel_turns <= 1:
+            notes.append(
+                "limits.max_parallel_turns is 1: with home coordination on, the home "
+                "coordinator cannot answer while a topic is working; set it to at least 2 "
+                "on every bot that can coordinate")
         return notes
 
     def is_admin(self, user_id: Optional[int]) -> bool:

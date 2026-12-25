@@ -335,7 +335,8 @@ class TestHomeMonitoringPrRouting(unittest.TestCase):
             topic_b = channel.state_link.store.read(K.topic(160622)) or {}
             self.assertEqual(topic_b.get("links") or [], [])
             sent_b = [t for tid, t in channel._recorded_sends if tid == 160622]
-            self.assertTrue(any("is open work in «topic-160599»" in t for t in sent_b), sent_b)
+            # #983: work links and assignments are refused in the home topic itself.
+            self.assertTrue(any("home topic" in t for t in sent_b), sent_b)
 
     def test_outsider_pr_with_closes_is_neither_linked_nor_suppressed(self):
         with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as ws:

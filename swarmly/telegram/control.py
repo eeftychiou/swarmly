@@ -168,7 +168,7 @@ CONTROLS: Tuple[Control, ...] = (
     # #980: project setting; when on, an admin Approve opens a topic for the item.
     Control("project.home_coordination", "Home coordination", page_only=True,
             typed="on|off", confirm=True, one_tap_values=("off",),
-            note="lets the admin's Approve open a topic for the issue"),
+            note="lets the home coordinator route approved issues and code open or reuse topics"),
     # #991: admin timed schedules; the desk Schedules panel and `/schedule` write the same
     # CONTROL line. Pause/offline and daily schedules ask for a second tap (policy-level,
     # because it depends on the value), so the table's own `confirm` stays false.

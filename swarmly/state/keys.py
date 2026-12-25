@@ -34,6 +34,13 @@ key                        only writer
 ``report/<repo>#<n>``       any bot recording a topic's report (#982)
 ``request/<alias>/<id>``    that agent's own transport (a request the lease holder applies)
 ``request-acks``            the lease holder of the current term (requests already applied)
+``route/<repo>#<n>``        the lease holder of the current term (a pending ROUTE request, #983)
+``route-answer/<repo>#<n>`` any bot recording the home coordinator's ROUTE answer (#983)
+``route-ask/<alias>/<id>``  that agent's own transport (it asked home for this route, #983)
+``filed/<repo>#<n>``        any bot recording a FILED origin after the GitHub author check (#983)
+``home-card/<id>``          any bot recording a home approval card's owner and decisions (#983)
+``home-card-superseded/<alias>/<id>`` that agent's own transport (a card it superseded, #983)
+``home-card-issued/<alias>/<id>`` that agent's own transport (a card it issued as successor, #983)
 =========================  =====================================================
 """
 
@@ -59,6 +66,13 @@ HANDOVER_PREFIX = "handover/"
 HANDOVER_REQUEST_PREFIX = "handover-request/"
 LOOP_PREFIX = "loop/"
 REPORT_PREFIX = "report/"
+ROUTE_PREFIX = "route/"
+ROUTE_ANSWER_PREFIX = "route-answer/"
+ROUTE_ASK_PREFIX = "route-ask/"
+FILED_PREFIX = "filed/"
+HOME_CARD_PREFIX = "home-card/"
+HOME_CARD_SUPERSEDED_PREFIX = "home-card-superseded/"
+HOME_CARD_ISSUED_PREFIX = "home-card-issued/"
 
 _TOPIC = re.compile(r"^topic/(-?\d+)$")
 _TOPIC_COORDINATOR = re.compile(r"^topic/(-?\d+)/coordinator\Z")
@@ -83,6 +97,15 @@ _HANDOVER = re.compile(r"^handover/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\Z")
 _HANDOVER_REQUEST = re.compile(r"^handover-request/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\Z")
 _LOOP = re.compile(r"^loop/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\Z")
 _REPORT = re.compile(r"^report/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\Z")
+_ROUTE = re.compile(r"^route/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\Z")
+_ROUTE_ANSWER = re.compile(r"^route-answer/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\Z")
+_ROUTE_ASK = re.compile(r"^route-ask/([A-Za-z0-9_.-]+)/([A-Za-z0-9_-]{1,64})\Z")
+_FILED = re.compile(r"^filed/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\Z")
+_HOME_CARD = re.compile(r"^home-card/([A-Za-z0-9_-]{1,64})\Z")
+_HOME_CARD_SUPERSEDED = re.compile(
+    r"^home-card-superseded/([A-Za-z0-9_.-]+)/([A-Za-z0-9_-]{1,64})\Z")
+_HOME_CARD_ISSUED = re.compile(
+    r"^home-card-issued/([A-Za-z0-9_.-]+)/([A-Za-z0-9_-]{1,64})\Z")
 
 #: What ``owner`` returns for a key the lease holder writes.
 HOLDER = "@lease-holder"
@@ -257,6 +280,75 @@ def issue_report_of(key: str) -> Optional[Tuple[str, int]]:
     return (found.group(1).lower(), int(found.group(2))) if found else None
 
 
+
+def route(repo: str, number: int) -> str:
+    """A pending ROUTE request for an issue (#983), written by the lease holder."""
+    return f"{ROUTE_PREFIX}{str(repo or '').strip().lower()}#{int(number)}"
+
+
+def route_of(key: str) -> Optional[Tuple[str, int]]:
+    found = _ROUTE.match(str(key or ""))
+    return (found.group(1).lower(), int(found.group(2))) if found else None
+
+
+def route_answer(repo: str, number: int) -> str:
+    """The home coordinator's recorded ROUTE answer for an issue (#983)."""
+    return f"{ROUTE_ANSWER_PREFIX}{str(repo or '').strip().lower()}#{int(number)}"
+
+
+def route_answer_of(key: str) -> Optional[Tuple[str, int]]:
+    found = _ROUTE_ANSWER.match(str(key or ""))
+    return (found.group(1).lower(), int(found.group(2))) if found else None
+
+
+def route_ask(alias: str, request_id: str) -> str:
+    """A bot's own record that it asked home about one ROUTE request (#983)."""
+    return f"{ROUTE_ASK_PREFIX}{norm(alias)}/{str(request_id or '').strip()}"
+
+
+def route_ask_of(key: str) -> Optional[Tuple[str, str]]:
+    found = _ROUTE_ASK.match(str(key or ""))
+    return (found.group(1).lower(), found.group(2)) if found else None
+
+
+def filed(repo: str, number: int) -> str:
+    """The topic an issue was filed from (#983), after the GitHub author check."""
+    return f"{FILED_PREFIX}{str(repo or '').strip().lower()}#{int(number)}"
+
+
+def filed_of(key: str) -> Optional[Tuple[str, int]]:
+    found = _FILED.match(str(key or ""))
+    return (found.group(1).lower(), int(found.group(2))) if found else None
+
+
+def home_card(card_id: str) -> str:
+    """The shared record of a home approval card (#983)."""
+    return f"{HOME_CARD_PREFIX}{str(card_id or '').strip()}"
+
+
+def home_card_of(key: str) -> Optional[str]:
+    found = _HOME_CARD.match(str(key or ""))
+    return found.group(1) if found else None
+
+
+def home_card_superseded(alias: str, card_id: str) -> str:
+    """A bot's own record that it superseded a home approval card (#983)."""
+    return f"{HOME_CARD_SUPERSEDED_PREFIX}{norm(alias)}/{str(card_id or '').strip()}"
+
+
+def home_card_superseded_of(key: str) -> Optional[Tuple[str, str]]:
+    found = _HOME_CARD_SUPERSEDED.match(str(key or ""))
+    return (found.group(1).lower(), found.group(2)) if found else None
+
+def home_card_issued(alias: str, card_id: str) -> str:
+    """A bot's own proof that it issued a successor home approval card (#983)."""
+    return f"{HOME_CARD_ISSUED_PREFIX}{norm(alias)}/{str(card_id or '').strip()}"
+
+
+def home_card_issued_of(key: str) -> Optional[Tuple[str, str]]:
+    found = _HOME_CARD_ISSUED.match(str(key or ""))
+    return (found.group(1).lower(), found.group(2)) if found else None
+
 def transport_event(event_id: str) -> str:
     """A transport/GitHub event queued for a topic's coordinator (#981), holder-only."""
     return f"{TRANSPORT_PREFIX}{str(event_id or '').strip()}"
@@ -326,13 +418,16 @@ def owner(key: str) -> str:
             or _QUARANTINE_RELEASE.match(key) or _APPROVAL.match(key) \
             or _WAITING.match(key) or _TOPIC_COORDINATOR.match(key) \
             or _HANDOVER.match(key) or _HANDOVER_REQUEST.match(key) \
-            or _LOOP.match(key) or _REPORT.match(key):
+            or _LOOP.match(key) or _REPORT.match(key) \
+            or _ROUTE_ANSWER.match(key) or _FILED.match(key) \
+            or _HOME_CARD.match(key):
         return ANYONE
     if key in (OWED, ADMIN_INBOX, REQUEST_ACKS) or _TOPIC.match(key) \
             or _SCHEDULE.match(key) or _TOPIC_STANDIN.match(key) \
-            or _TRANSPORT.match(key):
+            or _TRANSPORT.match(key) or _ROUTE.match(key):
         return HOLDER
-    for pattern, group in ((_REQUEST, 1), (_TOPIC_AGENT, 2), (_MESSAGE, 1),
+    for pattern, group in ((_REQUEST, 1), (_ROUTE_ASK, 1), (_HOME_CARD_SUPERSEDED, 1),
+                           (_HOME_CARD_ISSUED, 1), (_TOPIC_AGENT, 2), (_MESSAGE, 1),
                            (_RECEIPT, 1), (_AGENT, 1), (_PROBE, 1)):
         found = pattern.match(key)
         if found:

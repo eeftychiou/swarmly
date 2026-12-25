@@ -268,6 +268,8 @@ class AgentInTopic(Record):
     last_rotation: Optional[Rotation] = None
     #: link id -> the agent's last turn on that work item
     last_activity: Dict[str, str] = field(default_factory=dict)
+    #: input tokens of this agent's last turn in this topic's session (#983); None unknown.
+    input_tokens: Optional[int] = None
 
     NESTED: ClassVar[Dict[str, Any]] = {"last_rotation": (Rotation, "one")}
 
