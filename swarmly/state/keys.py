@@ -26,6 +26,12 @@ key                        only writer
 ``approval/<repo>#<n>``     any bot recording the admin's approval of a GitHub item (#967)
 ``approval-legacy``         any bot recording the pre-upgrade link snapshot (#971)
 ``waiting/<repo>#<n>``      any bot recording an approved item waiting for a topic (#980)
+``message/<alias>/<id>``    that agent's own transport (a home/topic message, #982)
+``receipt/<alias>/<id>``    that agent's own transport (delivery receipt, #982)
+``handover/<repo>#<n>``     any bot recording a handover note (#982)
+``handover-request/<repo>#<n>`` any bot recording a pending handover request (#982)
+``loop/<repo>#<n>``         any bot recording home/topic exchange progress (#982)
+``report/<repo>#<n>``       any bot recording a topic's report (#982)
 ``request/<alias>/<id>``    that agent's own transport (a request the lease holder applies)
 ``request-acks``            the lease holder of the current term (requests already applied)
 =========================  =====================================================
@@ -47,6 +53,12 @@ REQUEST_PREFIX = "request/"
 REQUEST_ACKS = "request-acks"
 SCHEDULE_PREFIX = "schedule/"
 TRANSPORT_PREFIX = "transport/"
+MESSAGE_PREFIX = "message/"
+RECEIPT_PREFIX = "receipt/"
+HANDOVER_PREFIX = "handover/"
+HANDOVER_REQUEST_PREFIX = "handover-request/"
+LOOP_PREFIX = "loop/"
+REPORT_PREFIX = "report/"
 
 _TOPIC = re.compile(r"^topic/(-?\d+)$")
 _TOPIC_COORDINATOR = re.compile(r"^topic/(-?\d+)/coordinator\Z")
@@ -65,6 +77,12 @@ _WAITING = re.compile(r"^waiting/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)$")
 _REQUEST = re.compile(r"^request/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
 _SCHEDULE = re.compile(r"^schedule/([A-Za-z0-9_.-]{1,64})\Z")
 _TRANSPORT = re.compile(r"^transport/([A-Za-z0-9_.-]{1,64})\Z")
+_MESSAGE = re.compile(r"^message/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]{1,64})\Z")
+_RECEIPT = re.compile(r"^receipt/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]{1,64})\Z")
+_HANDOVER = re.compile(r"^handover/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\Z")
+_HANDOVER_REQUEST = re.compile(r"^handover-request/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\Z")
+_LOOP = re.compile(r"^loop/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\Z")
+_REPORT = re.compile(r"^report/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\Z")
 
 #: What ``owner`` returns for a key the lease holder writes.
 HOLDER = "@lease-holder"
@@ -177,6 +195,68 @@ def price_of(key: str) -> Optional[Tuple[str, str]]:
     return (found.group(1), found.group(2)) if found else None
 
 
+def message(sender: str, message_id: str) -> str:
+    """A home/topic message, owned by its sender (#982)."""
+    return f"{MESSAGE_PREFIX}{norm(sender)}/{str(message_id or '').strip()}"
+
+
+def message_of(key: str) -> Optional[Tuple[str, str]]:
+    """``(sender, message_id)`` for ``message/<alias>/<id>``, else None."""
+    found = _MESSAGE.match(str(key or ""))
+    return (found.group(1).lower(), found.group(2)) if found else None
+
+
+def receipt(receiver: str, message_id: str) -> str:
+    """A delivery receipt, owned by the receiver that ran the turn (#982)."""
+    return f"{RECEIPT_PREFIX}{norm(receiver)}/{str(message_id or '').strip()}"
+
+
+def receipt_of(key: str) -> Optional[Tuple[str, str]]:
+    """``(receiver, message_id)`` for ``receipt/<alias>/<id>``, else None."""
+    found = _RECEIPT.match(str(key or ""))
+    return (found.group(1).lower(), found.group(2)) if found else None
+
+
+def handover(repo: str, number: int) -> str:
+    """A stored handover note for a GitHub issue (#982)."""
+    return f"{HANDOVER_PREFIX}{str(repo or '').strip().lower()}#{int(number)}"
+
+
+def handover_of(key: str) -> Optional[Tuple[str, int]]:
+    found = _HANDOVER.match(str(key or ""))
+    return (found.group(1).lower(), int(found.group(2))) if found else None
+
+
+def handover_request(repo: str, number: int) -> str:
+    """A pending handover request for an issue, with its deadline (#982)."""
+    return f"{HANDOVER_REQUEST_PREFIX}{str(repo or '').strip().lower()}#{int(number)}"
+
+
+def handover_request_of(key: str) -> Optional[Tuple[str, int]]:
+    found = _HANDOVER_REQUEST.match(str(key or ""))
+    return (found.group(1).lower(), int(found.group(2))) if found else None
+
+
+def issue_loop(repo: str, number: int) -> str:
+    """The exchange counter and progress fingerprint for an issue (#982)."""
+    return f"{LOOP_PREFIX}{str(repo or '').strip().lower()}#{int(number)}"
+
+
+def issue_loop_of(key: str) -> Optional[Tuple[str, int]]:
+    found = _LOOP.match(str(key or ""))
+    return (found.group(1).lower(), int(found.group(2))) if found else None
+
+
+def issue_report(repo: str, number: int) -> str:
+    """The latest topic report for an issue (#982)."""
+    return f"{REPORT_PREFIX}{str(repo or '').strip().lower()}#{int(number)}"
+
+
+def issue_report_of(key: str) -> Optional[Tuple[str, int]]:
+    found = _REPORT.match(str(key or ""))
+    return (found.group(1).lower(), int(found.group(2))) if found else None
+
+
 def transport_event(event_id: str) -> str:
     """A transport/GitHub event queued for a topic's coordinator (#981), holder-only."""
     return f"{TRANSPORT_PREFIX}{str(event_id or '').strip()}"
@@ -244,13 +324,16 @@ def owner(key: str) -> str:
             or _ACCOUNT.match(key) or _PRICE.match(key) \
             or _LEASE_KEY.match(key) or _QUARANTINE.match(key) \
             or _QUARANTINE_RELEASE.match(key) or _APPROVAL.match(key) \
-            or _WAITING.match(key) or _TOPIC_COORDINATOR.match(key):
+            or _WAITING.match(key) or _TOPIC_COORDINATOR.match(key) \
+            or _HANDOVER.match(key) or _HANDOVER_REQUEST.match(key) \
+            or _LOOP.match(key) or _REPORT.match(key):
         return ANYONE
     if key in (OWED, ADMIN_INBOX, REQUEST_ACKS) or _TOPIC.match(key) \
             or _SCHEDULE.match(key) or _TOPIC_STANDIN.match(key) \
             or _TRANSPORT.match(key):
         return HOLDER
-    for pattern, group in ((_REQUEST, 1), (_TOPIC_AGENT, 2), (_AGENT, 1), (_PROBE, 1)):
+    for pattern, group in ((_REQUEST, 1), (_TOPIC_AGENT, 2), (_MESSAGE, 1),
+                           (_RECEIPT, 1), (_AGENT, 1), (_PROBE, 1)):
         found = pattern.match(key)
         if found:
             return norm(found.group(group))

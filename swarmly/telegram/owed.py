@@ -68,7 +68,7 @@ VERSION = 1
 #: ``fix``: a fix-first verdict or a QA fail means a new head is owed. ``merge``: everything
 #: landed and the coordinator owes the merge. ``progress``: an unticked round item with an
 #: owner. ``admin``: a question the admin owes an answer to (a reminder, never an action).
-KINDS = ("handoff", "ci", "verdict", "fix", "merge", "progress", "admin", "self")
+KINDS = ("handoff", "handover", "ci", "verdict", "fix", "merge", "progress", "admin", "self")
 
 #: Debtors that are not bots.
 CI = "CI"
@@ -138,7 +138,7 @@ _CLOSING_REF = re.compile(
 
 #: The kinds of row a merged PR settles on the item it closes (#622): the work it owed, the
 #: hand-offs about it and its CI. A verdict or a merge debt is bound to a head, not the issue.
-MERGE_CLOSES_KINDS = ("progress", "handoff", "ci")
+MERGE_CLOSES_KINDS = ("progress", "handoff", "handover", "ci")
 
 
 _REVERT_REF = re.compile(r"\breverts\s+(?:([\w.-]+/[\w.-]+))?#(\d+)\b", re.I)
@@ -474,6 +474,28 @@ def handoff_rows(*, asked: Iterable[str], asker: str = "", item: str = "", topic
     return rows
 
 
+def handover_rows(*, asked: Iterable[str], asker: str = "", item: str = "", topic: str = "",
+                  place: str = "", opened_by: str = "", at: Optional[float] = None,
+                  deadline: float = 0.0) -> List[Row]:
+    """A topic coordinator owes home a handover note for an issue (#982).
+
+    Kept in the owed table so the existing reminder ladder applies until the note is stored
+    (or the requesting topic is gone).
+    """
+    moment = time.time() if at is None else float(at)
+    who = _alias(asker)
+    rows: List[Row] = []
+    for peer in asked:
+        alias = _alias(peer)
+        if not alias:
+            continue
+        rows.append(Row(kind="handover", item=item, debtor=alias, owes="a handover note",
+                        waiting_on=who, opened_by=opened_by or f"HANDOVER {item or 'a topic'}",
+                        topic=topic, key_extra=place or topic, deadline=deadline,
+                        created_at=moment, updated_at=moment))
+    return rows
+
+
 def head_rows(*, item: str, head: str, roles: Mapping[str, str],
               opened_by: str = "", at: Optional[float] = None,
               deadline: float = 0.0) -> List[Row]:
@@ -727,7 +749,8 @@ def closes(row: Row, fact: Fact) -> Optional[str]:
             return "the admin answered"
         return None
     if fact.kind == "close":
-        if same_item and row.kind in ("progress", "verdict", "handoff", "merge", "ci", "fix"):
+        if same_item and row.kind in ("progress", "verdict", "handoff", "handover", "merge",
+                                      "ci", "fix"):
             return f"{item} closed"
         return None
     here = (item or "").lower()

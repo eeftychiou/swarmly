@@ -142,6 +142,26 @@ C:\Users\<user>\swarm\claude\        this bot's cwd
 | A `NEW_TOPIC:` title naming a linked item (`_topic_for_brief`) | Posts a three-button choice card in the source topic (`Continue in "<topic>"`, `Open new topic`, `Stay here`); nothing posts or opens until the admin taps (#948). Only the `NEW_TOPIC:` title's item matches, not items merely mentioned in the brief. |
 | A new topic’s brief carries the source plan (`_plan_copy`, #498) | Kept only for a card opened in the same project (#811’s rule). Otherwise the brief starts with a one-line pointer back. |
 
+**Home↔topic messages and handover notes (slice 4, #982).** The home coordinator and a work
+topic's coordinator exchange four durable things in the shared state store: `INSTRUCT: #N
+<text>`, `HANDOVER: #N`, `REPORT: #N done|blocked|question [text]`, and a delivery receipt.
+Each message names its issue, is stored under its sender's key until delivered, is posted in
+the receiving topic for people to read, and wakes the receiving topic's coordinator for exactly
+one turn — whether another bot or the same bot runs that topic. A receipt confirms that turn
+ran; a receiver that restarts between the message and its turn gets the message once, and a
+failed delivery is retried once before the admin is told. An INSTRUCT naming an unapproved
+issue is refused. Only one instruction is open per issue; after three exchanges with no change
+to the issue's phase, assignee or linked PRs, code stops the exchange and asks the admin. A
+`REPORT done` updates the record without waking home; `blocked` and `question` wake it. A
+`HANDOVER` opens an owed row for the topic coordinator so the existing reminder ladder applies.
+A handover note has fixed headings (Goal, Done, Left to do, Decisions and why, Branch and open
+PRs, Risks), is at most 1,500 characters, puts the recorded facts on top so they win over the
+note, is kept in the shared store with a copy posted in the receiving home topic, and is removed
+when the issue closes. If the coordinator is frozen or does not answer within 10 minutes, code
+builds the note from the store, the issue and its PRs. The admin can send `/instruct`,
+`/handover` or `/report` or a plain directive line; a coordinator writes the same lines in its
+reply, and the admin's own message is attached word for word when that is the source.
+
 **No bot opens a topic, the coordinator included (admin, 16 Dec).** Every past mix-up came from a bot deciding a new topic’s scope. On the card, the transport fills in the project (the source topic’s, picked by #811’s `_new_topic_project` logic), the agents (copied from the project) and the brief. The admin’s tap is the only decision. `REPORT_BACK` is unchanged.
 
 ### Cross-topic messages (#663)
@@ -217,6 +237,9 @@ The brief lists only the project’s own topics and links, skipping closed and a
 | `/topic unassign <bot>` | admin | Remove an agent from this topic only. |
 | `/monitor@bot <project> on\|off` | admin | GitHub monitoring for a project. |
 | `/where` | anyone | Kind, project, repo, folder, worktree, agents, roles, coordinator. |
+| `/instruct <ref> <text>` | admin | Home→topic INSTRUCT, refused on an unapproved issue. |
+| `/handover <ref>` | admin | Home→topic HANDOVER request, tracked as an owed row. |
+| `/report <ref> done\|blocked\|question [text]` | admin | Topic→home report; done updates only, blocked/question wakes home. |
 
 ### Settings retired or changed
 

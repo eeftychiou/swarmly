@@ -671,6 +671,23 @@ class StateLink:
                 except Exception as exc:           # noqa: BLE001 - event queue not fatal
                     logger.warning("state: transport event delivery failed: %s", exc,
                                    exc_info=True)
+            for hook_name, label in (
+                    ("_deliver_home_messages", "home messages"),
+                    ("_check_handover_deadlines", "handover deadlines"),
+                    ("_prune_handover_notes", "handover notes"),
+                    ("_cleanup_delivered_messages", "message cleanup")):
+                hook = getattr(self.channel, hook_name, None)
+                if not callable(hook):
+                    continue
+                try:
+                    if hook_name in ("_deliver_home_messages", "_check_handover_deadlines"):
+                        got = await hook(now=moment)
+                    else:
+                        got = await hook()
+                    if got:
+                        done.append(f"{label}: {got}")
+                except Exception as exc:           # noqa: BLE001 - never kill a beat
+                    logger.warning("state: %s failed: %s", label, exc, exc_info=True)
             try:
                 cleaned = await self.cleanup_own_requests()
                 if cleaned:
@@ -1350,6 +1367,8 @@ class StateLink:
                 except Exception:                  # noqa: BLE001
                     logger.debug("registry: could not post move refusal card", exc_info=True)
         self._settle_owed_items(done_items)
+        if done_items:
+            await self._prune_handover_notes()
         return ok
 
     def _record_in_topic(self, chat_id: int, thread_id: Optional[int], lines: list,
@@ -1682,6 +1701,16 @@ class StateLink:
             if item and item not in found:
                 found.append(item)
         return found
+
+    async def _prune_handover_notes(self) -> None:
+        """Remove stored handover notes whose issue just closed or reached done (#982)."""
+        prune = getattr(self.channel, "_prune_handover_notes", None)
+        if not callable(prune):
+            return
+        try:
+            await prune()
+        except Exception:                          # noqa: BLE001 - the registry write stands
+            logger.warning("handover: pruning after phase done failed", exc_info=True)
 
     def _settle_owed_items(self, items: List[str]) -> None:
         """Close the owed rows of the items whose phase just became done (#603).
@@ -2989,6 +3018,14 @@ class StateLink:
                                                Topic.from_dict(topic.to_dict()).to_dict())
                     if result.applied:
                         moved += changed
+        if moved:
+            prune = getattr(self.channel, "_prune_handover_notes", None)
+            if callable(prune):
+                try:
+                    await prune()
+                except Exception:                  # noqa: BLE001 - shadow: never fatal
+                    logger.warning("handover: pruning after GitHub close failed",
+                                   exc_info=True)
         return moved
 
     REGISTRY_COMMANDS = ("link", "unlink", "phase")
@@ -3095,7 +3132,10 @@ class StateLink:
         except (RecordError, ValueError) as exc:
             return f"Not changed: {exc}"
         if saved:
-            self._settle_owed_items(self._done_items(topic, start))
+            done_items = self._done_items(topic, start)
+            self._settle_owed_items(done_items)
+            if done_items:
+                await self._prune_handover_notes()
             await self._carry_done_to_tracking(event.thread_id,
                                                self._done_links(topic, start), by)
             return f"Recorded: {said}"
