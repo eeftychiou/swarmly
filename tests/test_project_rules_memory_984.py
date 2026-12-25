@@ -691,6 +691,62 @@ class ProjectMemoryTests(RulesMemoryCase):
 
         run(go())
 
+    def test_cache_load_replays_setup_writer_creation_without_lease(self):
+        members = {
+            "Hermes": {"roles": ["coordinator"]},
+            "Solo": {"roles": ["coordinator"]},
+        }
+        cache = Path(self._tmp.name) / "state-solo.json"
+        before = self.make_channel("Solo", members=members, role="coordinator")
+        before.state_link.store.cache = cache
+        record = {
+            "repo": REPO, "topics": [HOME], "state": "active", "enabled": True,
+            "members": {"Hermes": {"roles": ["coordinator"]}},
+            "rules": "Created without a lease before cache restart",
+        }
+
+        async def go():
+            await before.state_link.store.start()
+            written = await before.state_link.store.write(K.project("app"), record)
+            self.assertTrue(written.applied, written)
+            cached = json.loads(cache.read_text(encoding="utf-8"))
+            self.assertIn(K.project("app"), [o.get("k") for o in cached.get("ops") or []])
+            restarted = self.make_channel("Solo", members=members, role="coordinator")
+            restarted.state_link.store.cache = cache
+            await restarted.state_link.store.start()
+            rec = restarted.state_link.store.read(K.project("app")) or {}
+            self.assertEqual(rec.get("rules"), "Created without a lease before cache restart")
+            self.assertEqual(restarted.state_link.store.log.rejected, {})
+
+        run(go())
+
+    def test_cache_load_replays_desk_writer_creation_without_lease(self):
+        cache = Path(self._tmp.name) / "state-desk-replay.json"
+        before = self.make_channel("DeskBot", role="developer")
+        before.state_link.store.cache = cache
+        before.state_link.store.log.desk_writers.add(K.norm("DeskBot"))
+        record = {
+            "repo": REPO, "topics": [HOME], "state": "active", "enabled": True,
+            "members": {"Hermes": {"roles": ["coordinator"]}},
+            "rules": "Desk created without a lease before cache restart",
+        }
+
+        async def go():
+            await before.state_link.store.start()
+            written = await before.state_link.store.write(K.project("dash"), record)
+            self.assertTrue(written.applied, written)
+            cached = json.loads(cache.read_text(encoding="utf-8"))
+            self.assertIn(K.project("dash"), [o.get("k") for o in cached.get("ops") or []])
+            restarted = self.make_channel("DeskBot", role="developer")
+            restarted.state_link.store.cache = cache
+            restarted.state_link.store.log.desk_writers.add(K.norm("DeskBot"))
+            await restarted.state_link.store.start()
+            rec = restarted.state_link.store.read(K.project("dash")) or {}
+            self.assertEqual(rec.get("rules"),
+                             "Desk created without a lease before cache restart")
+
+        run(go())
+
     def test_oversized_memory_on_record_is_ignored_and_falls_back_to_version(self):
         home, adapter = self.make_home()
 
