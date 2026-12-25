@@ -1900,9 +1900,11 @@ peer's reply **in that discussion** closes it, and a reply anywhere else does no
 end of the work it was about: when every work item the topic registry links to that topic has
 merged or closed **after** the hand-off, the hand-off closes as moot (one made after that is new
 work and stays). A `PHASE: #N done` — the coordinator's line, or the admin's `/phase` — closes
-that item's `progress` and hand-off rows at once, without waiting for the discussion's other
-items. And the admin's `/owed close` in a discussion is the decision the stall ladder's last
-rung asks for, scoped so it cannot wipe live work: bare it closes only the discussion's own
+every row naming that item at once (progress, review/QA verdicts, merge, hand-off, CI, fix),
+even when `#N` is a PR that is not a linked work item, without waiting for the discussion's
+other items. A PR named by an owed row settles its rows when it merges or closes, linked or
+only named, and a merged PR settles the issues its closing keywords close. And the admin's
+`/owed close` in a discussion is the decision the stall ladder's last rung asks for, scoped so it cannot wipe live work: bare it closes only the discussion's own
 rows (never an item's), `/owed close #N` closes that item's rows, and `/owed close --all` the
 whole discussion; a named debtor (or `@alias`) narrows any of them, and each reply says what it
 closed. A sweep on

@@ -75,15 +75,16 @@ class TestClosingRefs(unittest.TestCase):
 
 class TestAMergedPrSettlesTheItemItCloses(unittest.TestCase):
 
-    def test_merge_settles_progress_handoff_and_ci_of_the_closed_issue(self):
-        # A stacked PR merged into its base: GitHub leaves #610 open, the work is in.
+    def test_merge_settles_every_row_of_the_closed_issue(self):
+        # A stacked PR merged into its base: GitHub leaves #610 open, the work is in. Every
+        # row naming #610 settles, the verdict included (#1012).
         rows = [merge("#618"), progress("#610"), handoff("#610"), ci("#610"), verdict("#610")]
         channel, store = with_bodies(rows, {"#618": "merged", "#610": "open"},
                                      {"#618": "Adds pause/resume.\n\nCloses #610"})
         run(channel.owed_settle_from_github(now=NOW))
-        self.assertEqual(open_ids(store), [verdict("#610").id])
+        self.assertEqual(open_ids(store), [])
         closed = {row.id: row for row in store.load() if not row.is_open}
-        for row in (progress("#610"), handoff("#610"), ci("#610")):
+        for row in (progress("#610"), handoff("#610"), ci("#610"), verdict("#610")):
             self.assertIn("merged in #618", closed[row.id].closed_by)
 
     def test_a_pr_closed_without_merging_settles_nothing_on_the_issue(self):

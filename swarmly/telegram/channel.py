@@ -411,8 +411,9 @@ def _owed_github_key(repo: Any, label: Any) -> Optional[Tuple[str, str]]:
 
 
 #: Kinds whose ``item`` is a ``#N`` GitHub can answer for. ``handoff`` is in it since #428: a
-#: hand-off names the item it is about, and that item landing answers it.
-_OWED_ITEM_KINDS = ("ci", "verdict", "fix", "merge", "progress", "handoff")
+#: hand-off names the item it is about, and that item landing answers it. ``handover`` is in
+#: it too (#1012): a handover note is owed until the item lands.
+_OWED_ITEM_KINDS = ("ci", "verdict", "fix", "merge", "progress", "handoff", "handover")
 #: How often one owed item is asked about on GitHub, and how many items one beat asks about:
 #: an item still open is asked again later, and a backlog of stale rows clears over a few beats.
 OWED_GITHUB_RECHECK_SECONDS = 900.0
@@ -12092,7 +12093,10 @@ class AgentChannel:
         if not label:
             return []
         store = self.owed_store()
-        closed = settle(store.load(), Fact(kind="item_done", item=label), now=now)
+        # #1012: include rows the #801 read filter hides (their ref reads merged/closed/done):
+        # this is the call that persists their close.
+        closed = settle(store.load(include_gone=True), Fact(kind="item_done", item=label),
+                        now=now)
         if closed:
             store.save_all(closed)
         return [f"{row.debtor} owed {row.owes} ({row.closed_by})" for row in closed]
@@ -12605,7 +12609,9 @@ class AgentChannel:
             if not found or link.get("provider") != "github":
                 continue
             every.add(found.group(1))
-            if number and found.group(2) == number:
+            issue = _GH_ITEM_URL.match(str(link.get("issue") or ""))
+            if number and (found.group(2) == number
+                           or (issue and issue.group(2) == number)):
                 naming.add(found.group(1))
         return naming or every
 
@@ -12616,12 +12622,84 @@ class AgentChannel:
                  if getattr(settings, "repo", None)}
         return repos.pop() if len(repos) == 1 else ""
 
+    def _owed_link_repos(self, label: str) -> Set[str]:
+        """The repos whose topic links name *label* (``#N``), lower case (#1012).
+
+        A PR named by a row can be linked as a work item in any topic, and a row with no topic
+        of its own still needs its repo. Only a unique repo is returned: two repos naming the
+        same number is not a sure answer.
+        """
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        if store is None or not getattr(store, "ready", False):
+            return set()
+        wanted = str(label or "").strip().lstrip("#")
+        if not wanted.isdigit():
+            return set()
+        found: Set[str] = set()
+        try:
+            keys = list(store.keys("topic/"))
+        except Exception:                          # noqa: BLE001 - unknown repo, no guess
+            return set()
+        for key in keys:
+            try:
+                record = store.read(key) or {}
+            except Exception:                      # noqa: BLE001 - one bad record, skip it
+                continue
+            if not isinstance(record, dict):
+                continue
+            for link in record.get("links") or []:
+                if not isinstance(link, dict) or link.get("provider") != "github":
+                    continue
+                found_url = _GH_ITEM_URL.match(str(link.get("ref") or ""))
+                issue_url = _GH_ITEM_URL.match(str(link.get("issue") or ""))
+                if found_url and (found_url.group(2) == wanted
+                                  or (issue_url and issue_url.group(2) == wanted)):
+                    found.add(found_url.group(1).lower())
+        return found
+
+    def _owed_link_pr_for(self, repo: str, label: str) -> str:
+        """The PR a topic's work link says carries the issue *label* in *repo*, or "" (#1012)."""
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        if store is None or not getattr(store, "ready", False):
+            return ""
+        wanted = str(label or "").strip().lstrip("#")
+        if not wanted.isdigit():
+            return ""
+        repo_low = str(repo or "").strip().lower()
+        found: Set[str] = set()
+        try:
+            keys = list(store.keys("topic/"))
+        except Exception:                          # noqa: BLE001 - unknown keeps the issue
+            return ""
+        for key in keys:
+            try:
+                record = store.read(key) or {}
+            except Exception:                      # noqa: BLE001 - one bad record, skip it
+                continue
+            if not isinstance(record, dict):
+                continue
+            for link in record.get("links") or []:
+                if not isinstance(link, dict) or link.get("provider") != "github":
+                    continue
+                issue = _GH_ITEM_URL.match(str(link.get("issue") or ""))
+                ref = _GH_ITEM_URL.match(str(link.get("ref") or ""))
+                if not issue or not ref or issue.group(2) != wanted:
+                    continue
+                if issue.group(1).lower() != ref.group(1).lower():
+                    continue
+                if repo_low and ref.group(1).lower() != repo_low:
+                    continue
+                if "/pull/" in str(link.get("ref") or ""):
+                    found.add(f"#{int(ref.group(2))}")
+        return next(iter(found)) if len(found) == 1 else ""
+
     def _owed_row_repo(self, row: Any) -> str:
         """The repo an owed row's ``#N`` is in, or "" when that cannot be told for sure.
 
         A retired WAKE line's row names its own (``--repo``, in ``opened_by``); else the row's
-        topic decides when its project names a repo; then the rounds that list the item, when
-        they agree; then the one repo configured. A guess is never made: a row read in the
+        topic decides when its project names a repo; then the rounds that list the item (or
+        name it as the PR carrying an issue), when they agree; then a topic's link that names
+        the item; then the one repo configured. A guess is never made: a row read in the
         wrong repo would be closed by another repo's PR, for good. Lower case: GitHub's is.
         """
         named = _OWED_WAKE_REPO.search(str(row.opened_by or "")) \
@@ -12642,10 +12720,22 @@ class AgentChannel:
                 if len(linked) == 1:
                     return linked.pop().lower()
         label = "#" + str(row.item).lstrip("#")
-        listed = {repo for repo, item in self._owed_round_prs if item == label}
+        listed = {repo for (repo, item), carrier in self._owed_round_prs.items()
+                  if item == label or carrier == label}
         if len(listed) == 1:
-            return listed.pop()
-        return "" if listed else self._owed_only_repo()
+            return next(iter(listed))
+        if listed:
+            return ""                              # two rounds disagree: a guess is no answer
+        if not row.topic:
+            # A row with no topic (the round sweep's own rows) can still name a PR a topic
+            # links as work. A row whose topic this bot cannot place keeps its unknown repo:
+            # the place, not another topic's link, decides where it lives (#801).
+            linked = self._owed_link_repos(label)
+            if len(linked) == 1:
+                return next(iter(linked))
+            if linked:
+                return ""
+        return self._owed_only_repo()
 
     def _owed_ref_state(self, row: Any) -> Optional[str]:
         """Whether *row*'s ref is already closed or merged, from local facts only (#801).
@@ -13256,7 +13346,9 @@ class AgentChannel:
                         unresolved.append(row)
                     continue
                 label = "#" + row.item.lstrip("#")
-                key = (repo, self._owed_round_prs.get((repo, label), label))
+                carrier = self._owed_round_prs.get((repo, label)) \
+                    or self._owed_link_pr_for(repo, label) or label
+                key = (repo, carrier)
                 if row.flag == "unreachable" and key not in self._owed_merged_keys() \
                         and key not in self._owed_closed_keys():
                     continue
@@ -13381,9 +13473,12 @@ class AgentChannel:
                 fact = Fact(kind="merge", item=row.item)
             elif key in stopped and key[1] == "#" + row.item.lstrip("#") and not renewed:
                 fact = Fact(kind="close", item=row.item)
-            elif row.kind in MERGE_CLOSES_KINDS \
-                    and (key[0], "#" + row.item.lstrip("#")) in closed_by_merge:
+            elif (key[0], "#" + row.item.lstrip("#")) in closed_by_merge:
+                # #1012: every row naming the closed issue settles, not only progress/hand-off.
                 pr = closed_by_merge[(key[0], "#" + row.item.lstrip("#"))]
+                reason = closes(row, Fact(kind="merge", item=row.item))
+                if reason is None:
+                    continue
                 row.state, row.updated_at = "closed", moment
                 row.closed_by = f"merged in {pr} (closes #{row.item.lstrip('#')}) on GitHub"
                 closed.append(row)

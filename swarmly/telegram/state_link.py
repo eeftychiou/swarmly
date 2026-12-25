@@ -1367,6 +1367,7 @@ class StateLink:
             return False
         name = self.channel.topics.name(chat_id, thread_id) or ""
         done_items: List[str] = []
+        refused_done_items: List[str] = []
         refusals: List[Tuple[str, str]] = list(malformed or [])
         move_cards: List[Tuple[int, str, str]] = []
         ok = True
@@ -1378,6 +1379,7 @@ class StateLink:
                 topic = ops.topic(thread_id, name)
                 start = len(topic.history)
                 done = ops.apply(topic, lines, by)
+                refused_done_items = self._refused_phase_done_items(topic, lines, done)
                 raw_refusals = self._line_refusals(lines, done)
                 for line, said in zip(lines, done):
                     if (isinstance(said, str) and said.startswith("refused:")
@@ -1440,8 +1442,11 @@ class StateLink:
                     await post_move(chat_id, int(thread_id), owner_tid, ref_s, title_s)
                 except Exception:                  # noqa: BLE001
                     logger.debug("registry: could not post move refusal card", exc_info=True)
-        self._settle_owed_items(done_items)
-        if done_items:
+        settled_items = done_items + [item for item in refused_done_items
+                                      if item not in done_items]
+        if ok:
+            self._settle_owed_items(settled_items)
+        if ok and (done_items or refused_done_items):
             await self._prune_handover_notes()
         return ok
 
@@ -1787,7 +1792,7 @@ class StateLink:
             logger.warning("handover: pruning after phase done failed", exc_info=True)
 
     def _settle_owed_items(self, items: List[str]) -> None:
-        """Close the owed rows of the items whose phase just became done (#603).
+        """Close the owed rows of the items whose phase became done (#603, #1012).
 
         The registry write has landed; a settlement that fails is logged and never undoes it.
         A channel without the owed table (a shadow/test double) simply settles nothing.
@@ -1795,7 +1800,11 @@ class StateLink:
         settle = getattr(self.channel, "owed_settle_item_done", None)
         if not callable(settle):
             return
+        seen: Set[str] = set()
         for item in items:
+            if not item or item in seen:
+                continue
+            seen.add(item)
             try:
                 closed = settle(item)
             except Exception:                      # noqa: BLE001 - the registry write stands
@@ -1803,6 +1812,52 @@ class StateLink:
                 continue
             if closed:
                 logger.info("owed: PHASE done on %s closed %d row(s)", item, len(closed))
+
+    @staticmethod
+    def _linkage_refusal(said: Any) -> bool:
+        """Whether a PHASE refusal is only that its ref is not a linked work item (#1012).
+
+        Matched against the registry ops' exact refusal shapes, never a substring: a link
+        title is untrusted text and could contain those words inside an approval refusal.
+        """
+        text = str(said or "").strip().lower()
+        if not text.startswith("refused:"):
+            return False
+        reason = text[len("refused:"):].strip()
+        return bool(
+            re.fullmatch(r"\S+ is not linked to this topic \(link: it first\)", reason)
+            or re.fullmatch(
+                r"l\d+ is a (?:reference|tracking) link, not a work item", reason))
+
+    def _refused_phase_done_items(self, topic: Any, lines: list,
+                                  done: list) -> List[str]:
+        """Items named by ``PHASE: <ref> done`` lines refused only for not being linked (#1012).
+
+        A PR named by owed rows is often not a linked work item, so the registry refuses the
+        coordinator's line; the line is still a fact that ends those rows, and they settle
+        without the registry recording a link the admin never made.
+        """
+        from swarmly.telegram.owed import item_of
+        from swarmly.state.links import PhaseLine
+        found: List[str] = []
+        for line, said in zip(lines, done):
+            if not isinstance(line, PhaseLine) \
+                    or str(getattr(line, "phase", "") or "").lower() != "done":
+                continue
+            if not self._linkage_refusal(said):
+                continue
+            label = item_of(getattr(line, "ref", ""))
+            if not label and topic is not None:
+                token = str(getattr(line, "ref", "") or "").strip()
+                link = None
+                if token.upper().startswith("L") and hasattr(topic, "link"):
+                    link = topic.link(token.upper())
+                if link is not None:
+                    label = item_of(getattr(link, "title", "")) \
+                        or item_of(getattr(link, "ref", ""))
+            if label and label not in found:
+                found.append(label)
+        return found
 
     def route_facts(self, chat_id: int, thread_id: Optional[int]) -> Optional[Any]:
         """The registry's facts for routing a message in this topic, or None when routing
@@ -3248,6 +3303,15 @@ class StateLink:
         except ValueError as exc:
             return f"Not changed: {exc}"
         if said.startswith("refused"):
+            if command == "phase" and len(args) == 2:
+                from swarmly.state.links import PhaseLine
+                refused_done = self._refused_phase_done_items(
+                    topic, [PhaseLine(args[0], args[1].lower())], [said])
+                self._settle_owed_items(refused_done)
+                if refused_done:
+                    await self._prune_handover_notes()
+                    return (f"Not changed: {said} (settled owed rows for "
+                            f"{', '.join(refused_done)})")
             return f"Not changed: {said}"
         try:
             saved = await ops.save(event.thread_id, topic)
