@@ -22077,6 +22077,46 @@ class AgentChannel:
             return False
         return True
 
+    def _active_shared_home_coordinator(self, project: Any, home_chat: int,
+                                        home_thread: Any) -> str:
+        """The one coordinator active for the home topic from shared records (#983).
+
+        While a lease-holder ``topic/<id>/standin`` record names the assigned coordinator,
+        only that recorded ``stand_in`` is active; otherwise the assigned/roster coordinator
+        is. This is independent of the local bot's presence table.
+        """
+        from swarmly.state import keys as K
+        assigned = ""
+        resolver = getattr(self, "_topic_roster_coordinator", None)
+        if callable(resolver):
+            try:
+                assigned = str(resolver(project, int(home_chat), int(home_thread)) or "").strip()
+            except Exception:                          # noqa: BLE001
+                assigned = ""
+        if not assigned:
+            resolver = getattr(self, "project_coordinator", None)
+            if callable(resolver):
+                try:
+                    assigned = str(resolver(project) or "").strip()
+                except Exception:                      # noqa: BLE001
+                    assigned = ""
+        assigned_norm = K.norm(assigned)
+        try:
+            record = self._topic_standin_record(int(home_thread))
+        except Exception:                              # noqa: BLE001
+            record = None
+        if isinstance(record, dict):
+            coord = K.norm(record.get("coordinator") or "")
+            stand_in = str(record.get("stand_in") or record.get("alias") or "").strip()
+            if stand_in and (not coord or not assigned_norm or coord == assigned_norm):
+                return K.norm(stand_in)
+        if assigned_norm:
+            return assigned_norm
+        try:
+            return K.norm(self.routing_coordinator(int(home_chat), int(home_thread)) or "")
+        except Exception:                              # noqa: BLE001
+            return ""
+
     def _card_superseded_marker(self, card: cards_mod.Card, project: Any,
                                 home_chat: int, home_thread: Any) -> bool:
         """Whether a real successor recorded that *card* was superseded (#983).
@@ -22097,6 +22137,8 @@ class AgentChannel:
         except Exception:                              # noqa: BLE001
             return False
         aliases = self._home_coordinator_aliases(project, int(home_chat), int(home_thread))
+        active = self._active_shared_home_coordinator(project, int(home_chat),
+                                                      int(home_thread))
         old_owner = K.norm(card.owner or "")
         want_repo = K.norm(getattr(project, "repo", "") or "")
         want_project = str(getattr(project, "key", "") or "")
@@ -22106,6 +22148,8 @@ class AgentChannel:
                 continue
             writer = parsed[0]
             if not writer or writer == old_owner or writer not in aliases:
+                continue
+            if not active or writer != active:
                 continue
             if self._message_entry_writer(store, key) != writer:
                 continue

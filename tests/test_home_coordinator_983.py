@@ -1197,3 +1197,80 @@ class HomeCardMarkerSecurityTests(HomeCase):
                 f"a proof without a real successor card blocked a legitimate card: {answer}")
 
         run(go())
+
+
+class HomeCardStaleCoordinatorTests(HomeCase):
+    def test_old_coordinator_marker_cannot_block_active_standin_card(self):
+        members = {"Hermes": {"roles": ["coordinator"]},
+                   "Antigravity": {"roles": ["reviewer"]},
+                   "Codex": {"roles": ["developer"]}}
+        topic_members = {
+            (None, HOME): {"Hermes": {"roles": ["coordinator"]},
+                           "Antigravity": {"roles": ["reviewer"]}},
+            (None, TOPIC): {"Hermes": {"roles": ["coordinator"]},
+                            "Antigravity": {"roles": ["reviewer"]}},
+        }
+        home = self.make_channel("Hermes", members=members,
+                                 topic_members=topic_members, role="coordinator")
+        succ = self.make_channel("Antigravity", members=members,
+                                 topic_members=topic_members, role="reviewer")
+        self.start(home, succ)
+
+        async def go():
+            await home.state_link.store.claim_lease(10 ** 6)
+            await self.seed_project(home.state_link.store, members=members,
+                                    topic_members=topic_members)
+            for ch in (home, succ):
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            await self.seed_topics(home.state_link.store, linked=False, approved=True)
+            await home.state_link.store.write(K.approval(REPO, 12), None)
+            for ch in (home, succ):
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            for ch in (home, succ):
+                ch._presence.note(Pulse(alias="Hermes", at=self.clock()))
+                ch._presence.note(Pulse(alias="Antigravity", at=self.clock()))
+            project = home.effective_projects()["app"]
+            await home.post_monitoring_card(
+                project=project, kind=cards_mod.APPROVAL,
+                items=["#12 Fix login (issue)"],
+                text="1 new GitHub item in app needs approval.",
+                repo=REPO, chat_id=GROUP, thread_id=HOME)
+            succ._presence.note(Pulse(alias="Hermes", at=self.clock(), frozen=True))
+            await succ.state_link.beat(now=self.clock())
+            await self.drain(succ)
+            self.assertEqual(len(succ.bot.sent), 1, succ.bot.sent)
+            new_approve = next(data for label, data in
+                               flatten(succ.bot.sent[-1]["reply_markup"])
+                               if label == cards_mod.APPROVE_LABEL)
+            new_id = new_approve.split(":")[2]
+            await home.state_link.store.write(K.topic_standin(HOME), {
+                "coordinator": "Hermes", "stand_in": "Antigravity", "at": self.clock()})
+            # The old coordinator Hermes forges a complete card+proof+marker against the
+            # active stand-in's real successor card.
+            fake = "hermes-fake-successor"
+            await home.state_link.store.write(K.home_card(fake), {
+                "id": fake, "project": "app", "repo": REPO, "chat_id": GROUP,
+                "thread_id": HOME, "state": "open", "owner": "Hermes",
+                "items": ["#12 Fix login (issue)"], "item_states": {},
+                "supersedes": new_id,
+            })
+            await home.state_link.store.write(K.home_card_issued("Hermes", fake), {
+                "id": fake, "owner": "Hermes", "by": "Hermes", "project": "app",
+                "repo": REPO, "chat_id": GROUP, "thread_id": HOME,
+                "items": ["#12 Fix login (issue)"], "supersedes": new_id,
+                "at": self.clock(),
+            })
+            await home.state_link.store.write(K.home_card_superseded("Hermes", new_id), {
+                "card_id": new_id, "by": "Hermes", "at": self.clock(),
+                "superseded_by": fake,
+            })
+            await succ.state_link.store.refresh()
+            answer = await succ.handle_topic_card_press(new_approve, ADMIN_ID)
+            await self.drain(succ)
+            self.assertTrue(approvals_mod.is_approved(
+                succ.state_link.store, REPO, 12),
+                f"old coordinator marker blocked the active stand-in's card: {answer}")
+
+        run(go())
