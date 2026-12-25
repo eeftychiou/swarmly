@@ -25139,8 +25139,8 @@ class AgentChannel:
         me_norm = K.norm(me)
         acks_key = K.agent(me, "transport-acks")
         raw_acks = store.read(acks_key)
-        done = [str(item) for item in ((raw_acks or {}).get("ids") or ())
-                if str(item)] if isinstance(raw_acks, dict) else []
+        raw_done = [str(item) for item in ((raw_acks or {}).get("ids") or ())
+                    if str(item)] if isinstance(raw_acks, dict) else []
         rows: List[Tuple[str, str, str, Dict[str, Any]]] = []
         keys_fn = getattr(store, "keys", None)
         if not callable(keys_fn):
@@ -25153,6 +25153,18 @@ class AgentChannel:
             if isinstance(raw, dict):
                 rows.append((str(raw.get("at") or ""), event_id, key, dict(raw)))
         rows.sort(key=lambda row: (row[0], row[1]))
+        # Ack ids are only pruned once their transport/<id> key is gone. Capping the list
+        # while records still exist would let an old event replay after >200 queued events.
+        live_ids = {event_id for _at, event_id, _key, _raw in rows}
+        done = list(dict.fromkeys(item for item in raw_done if item in live_ids))
+        moment = self._clock() if now is None else float(now)
+        if done != raw_done:
+            try:
+                await store.write(acks_key, {"ids": done,
+                                             "at": now_iso(lambda: moment)})
+            except Exception:                      # noqa: BLE001 - prune retried next beat
+                logger.warning("transport event: could not prune %s acks", me,
+                               exc_info=True)
         if store.holds_lease():
             # Prune events every target has acknowledged, so the holder-owned record stays
             # bounded and a target's own ack key prevents any replay before this cleanup.
@@ -25170,7 +25182,6 @@ class AgentChannel:
                     logger.warning("transport event: could not prune %s", key,
                                    exc_info=True)
         delivered = 0
-        moment = self._clock() if now is None else float(now)
         for _at, event_id, _key, raw in rows:
             if K.norm(raw.get("target") or "") != me_norm:
                 continue
@@ -25183,23 +25194,28 @@ class AgentChannel:
             except (TypeError, ValueError):
                 continue
             text = str(raw.get("text") or "")
-            done.append(event_id)
-            done = done[-200:]
             try:
-                await store.write(acks_key, {"ids": done,
-                                             "at": now_iso(lambda: moment)})
-            except Exception:                      # noqa: BLE001 - still try once
-                logger.warning("transport event: could not write %s acks", me,
-                               exc_info=True)
-            try:
-                await self.run_transport_turn(
+                reply = await self.run_transport_turn(
                     text, chat_id, thread_id,
                     project=str(raw.get("project") or "") or None,
                     project_repo=str(raw.get("project_repo") or "") or None)
-                delivered += 1
-            except Exception:                      # noqa: BLE001 - one event, one beat
+                if not getattr(reply, "ok", True):
+                    logger.warning("transport event: delivery for %s did not complete; "
+                                   "leaving it for the next beat", event_id)
+                    continue
+            except Exception:                      # noqa: BLE001 - retry next beat
                 logger.warning("transport event: delivery for %s failed", event_id,
                                exc_info=True)
+                continue
+            # Ack after a successful turn, and prune only ids whose transport key is gone.
+            done.append(event_id)
+            try:
+                await store.write(acks_key, {"ids": done,
+                                             "at": now_iso(lambda: moment)})
+            except Exception:                      # noqa: BLE001 - dedup re-written next beat
+                logger.warning("transport event: could not write %s acks", me,
+                               exc_info=True)
+            delivered += 1
         return delivered
 
     async def run_transport_turn(self, text: str, chat_id: int,

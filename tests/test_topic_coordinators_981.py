@@ -582,6 +582,41 @@ class TestStandIn(Slice3Case):
         run(go())
 
 
+    def test_more_than_200_queued_events_deliver_once(self):
+        holder = self.channel("Claudebot", role="reviewer")
+        target = self.channel("Hermes", role="coordinator")
+        self.start(holder, target)
+        async def go():
+            await holder.state_link.store.claim_lease(10 ** 6)
+            for i in range(205):
+                await holder.state_link.store.write(K.transport_event(f"e{i:04d}"), {
+                    "target": "Hermes", "chat_id": GROUP, "thread_id": TOPIC,
+                    "text": f"event-{i}", "project": PROJECT, "project_repo": REPO,
+                    "by": "Claudebot", "at": f"{i:06d}",
+                })
+            calls = []
+
+            async def record(text, chat_id, thread_id, **kw):
+                calls.append(text)
+
+            target.run_transport_turn = record
+            await target.state_link.beat(now=self.clock())
+            self.assertEqual(calls, [f"event-{i}" for i in range(205)])
+            # Before holder cleanup the 205 live event keys all stay acked: event 0 must not
+            # replay even though it is older than the last 200.
+            await target.state_link.beat(now=self.clock() + 1)
+            self.assertEqual(len(calls), 205)
+            acks = target.state_link.store.read(K.agent("Hermes", "transport-acks")) or {}
+            self.assertEqual(len(acks.get("ids") or []), 205)
+            await holder.state_link.beat(now=self.clock() + 2)
+            await target.state_link.beat(now=self.clock() + 3)
+            self.assertEqual(len(calls), 205)
+            keys = [key for key in target.state_link.store.keys("transport/")
+                    if K.transport_event_of(key)]
+            self.assertEqual(keys, [])
+        run(go())
+
+
 class TestTopicSessionIsolation(unittest.TestCase):
     def test_topics_never_share_a_session_with_home_or_each_other(self):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as ws:
