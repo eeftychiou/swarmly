@@ -22077,12 +22077,34 @@ class AgentChannel:
             return False
         return True
 
+    def _marker_writer_coordinator_capable(self, project: Any, writer: str,
+                                           home_chat: int, home_thread: Any) -> bool:
+        """Whether *writer* can be a home-coordinator successor for marker purposes."""
+        from swarmly.state import keys as K
+        if writer in self._home_coordinator_aliases(project, home_chat, home_thread):
+            return True
+        members = self._topic_members(project, int(home_chat), int(home_thread)) or {}
+        for alias, spec in members.items():
+            if K.norm(alias) != writer:
+                continue
+            roles = (spec.get("roles") if isinstance(spec, dict)
+                     else getattr(spec, "roles", None)) or []
+            if isinstance(roles, str):
+                roles = [roles]
+            names = [str(role).strip().lower() for role in roles if str(role).strip()]
+            if names and all(role_rules.compatible("coordinator", role) for role in names):
+                return True
+        return False
+
     def _card_superseded_marker(self, card: cards_mod.Card, project: Any,
                                 home_chat: int, home_thread: Any) -> bool:
-        """Whether another project bot recorded that *card* was superseded (#983).
+        """Whether a real successor recorded that *card* was superseded (#983).
 
-        The marker lives under the successor's own alias-owned key, so the old owner cannot
-        overwrite or delete it even if it rewrites its own ``home-card`` record back to open.
+        A marker counts only when it was written by a coordinator-capable project bot other
+        than the old owner, names the next card, and is backed by that writer's own
+        alias-owned ``home-card-issued`` proof for the successor card (its fields match the
+        trusted project/home topic and it supersedes this card). Both keys are owned by the
+        successor's alias, so the old owner cannot write, overwrite or delete them.
         """
         from swarmly.state import keys as K
         store = self._message_store()
@@ -22094,21 +22116,62 @@ class AgentChannel:
             return False
         aliases = self._project_bot_aliases(project, int(card.chat_id), int(home_thread))
         old_owner = K.norm(card.owner or "")
+        want_repo = K.norm(getattr(project, "repo", "") or "")
+        want_project = str(getattr(project, "key", "") or "")
         for key in keys:
             parsed = K.home_card_superseded_of(key)
             if parsed is None or parsed[1] != card.id:
                 continue
             writer = parsed[0]
-            if writer == old_owner or writer not in aliases:
+            if not writer or writer == old_owner or writer not in aliases:
                 continue
-            if self._message_entry_writer(store, key) not in ("", writer):
+            if self._message_entry_writer(store, key) != writer:
+                continue
+            if not self._marker_writer_coordinator_capable(
+                    project, writer, int(home_chat), int(home_thread)):
                 continue
             try:
                 payload = store.read(key)
             except Exception:                          # noqa: BLE001
                 payload = None
-            if isinstance(payload, dict) and str(payload.get("card_id") or "") \
-                    and str(payload.get("card_id")) != card.id:
+            if not isinstance(payload, dict):
+                continue
+            if str(payload.get("card_id") or "") != card.id:
+                continue
+            if K.norm(payload.get("by") or "") != writer:
+                continue
+            new_id = str(payload.get("superseded_by") or "").strip()
+            if not new_id:
+                continue
+            proof_key = K.home_card_issued(writer, new_id)
+            try:
+                proof = store.read(proof_key)
+            except Exception:                          # noqa: BLE001
+                proof = None
+            if not isinstance(proof, dict):
+                continue
+            if self._message_entry_writer(store, proof_key) != writer:
+                continue
+            if K.norm(proof.get("owner") or "") != writer:
+                continue
+            if str(proof.get("id") or "") != new_id:
+                continue
+            if str(proof.get("supersedes") or "") != card.id:
+                continue
+            if str(proof.get("project") or "") != want_project:
+                continue
+            if not want_repo or K.norm(proof.get("repo") or "") != want_repo:
+                continue
+            try:
+                if int(proof.get("thread_id")) != int(home_thread):
+                    continue
+                if int(proof.get("chat_id")) != int(card.chat_id):
+                    continue
+            except (TypeError, ValueError):
+                continue
+            proof_items = [str(x) for x in proof.get("items") or [] if str(x).strip()]
+            if not proof_items or any(not re.match(r"^#\d+\b", label.strip())
+                                      for label in proof_items):
                 continue
             return True
         return False
@@ -22302,16 +22365,28 @@ class AgentChannel:
             new_id = ""
             for new_key in after:
                 new_id = K.home_card_of(new_key) or new_id
+            if new_id:
+                try:
+                    await store.write(K.home_card_issued(me, new_id), {
+                        "id": new_id, "owner": me, "by": me,
+                        "project": str(getattr(project, "key", "") or ""),
+                        "repo": repo, "chat_id": int(home_chat),
+                        "thread_id": int(home_thread), "items": list(undecided),
+                        "supersedes": cid, "at": moment,
+                    })
+                except Exception:                      # noqa: BLE001
+                    logger.warning("home cards: could not store successor proof for %s",
+                                   new_id, exc_info=True)
+            try:
+                await store.write(marker_key, dict(marker, superseded_by=new_id))
+            except Exception:                          # noqa: BLE001
+                pass
             old = dict(rec)
             old["state"] = "superseded"
             old["superseded_by"] = new_id
             old["updated_at"] = moment
             try:
                 await store.write(key, old)
-            except Exception:                          # noqa: BLE001
-                pass
-            try:
-                await store.write(marker_key, dict(marker, superseded_by=new_id))
             except Exception:                          # noqa: BLE001
                 pass
             if new_id:

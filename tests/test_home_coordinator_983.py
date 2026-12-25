@@ -996,3 +996,65 @@ class HomeCardOwnerRewriteTests(HomeCase):
                                              "superseded")), answer)
 
         run(go())
+
+
+class HomeCardMarkerSecurityTests(HomeCase):
+    def test_developer_and_outsider_markers_cannot_block_a_legitimate_card(self):
+        members = {"Hermes": {"roles": ["coordinator"]},
+                   "Mallory": {"roles": ["developer"]},
+                   "Codex": {"roles": ["developer"]}}
+        topic_members = {
+            (None, HOME): {"Hermes": {"roles": ["coordinator"]},
+                           "Mallory": {"roles": ["developer"]}},
+            (None, TOPIC): {"Hermes": {"roles": ["coordinator"]},
+                            "Mallory": {"roles": ["developer"]}},
+        }
+        home = self.make_channel("Hermes", members=members,
+                                 topic_members=topic_members, role="coordinator")
+        mallory = self.make_channel("Mallory", members=members,
+                                    topic_members=topic_members, role="developer")
+        eve = self.make_channel("Eve", role="developer")
+        self.start(home, mallory, eve)
+
+        async def go():
+            await home.state_link.store.claim_lease(10 ** 6)
+            await self.seed_project(home.state_link.store, members=members,
+                                    topic_members=topic_members)
+            for ch in (home, mallory, eve):
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            await self.seed_topics(home.state_link.store, linked=False, approved=True)
+            await home.state_link.store.write(K.approval(REPO, 12), None)
+            for ch in (home, mallory, eve):
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            for ch in (home, mallory, eve):
+                ch._presence.note(Pulse(alias="Hermes", at=self.clock()))
+                ch._presence.note(Pulse(alias="Mallory", at=self.clock()))
+            project = home.effective_projects()["app"]
+            await home.post_monitoring_card(
+                project=project, kind=cards_mod.APPROVAL,
+                items=["#12 Fix login (issue)"],
+                text="1 new GitHub item in app needs approval.",
+                repo=REPO, chat_id=GROUP, thread_id=HOME)
+            approve = next(data for label, data in
+                           flatten(home.bot.sent[-1]["reply_markup"])
+                           if label == cards_mod.APPROVE_LABEL)
+            card_id = approve.split(":")[2]
+            # A developer member and an outsider each write markers for the live card.
+            await mallory.state_link.store.write(K.home_card_superseded("Mallory", card_id), {
+                "card_id": card_id, "by": "Mallory", "at": self.clock(),
+                "superseded_by": "",
+            })
+            await eve.state_link.store.write(K.home_card_superseded("Eve", card_id), {
+                "card_id": card_id, "by": "Eve", "at": self.clock(),
+                "superseded_by": "fake",
+            })
+            await home.state_link.store.refresh()
+            answer = await home.handle_topic_card_press(approve, ADMIN_ID)
+            await self.drain(home)
+            self.assertTrue(approvals_mod.is_approved(
+                home.state_link.store, REPO, 12),
+                f"a non-coordinator marker blocked a legitimate card: {answer}")
+
+        run(go())
