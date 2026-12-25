@@ -662,6 +662,15 @@ class StateLink:
                 done.append("admin_inbox")
             if self.sync_projects(store):
                 done.append("projects")
+            events = getattr(self.channel, "_deliver_transport_events", None)
+            if callable(events):
+                try:
+                    got = await events(now=moment)
+                    if got:
+                        done.append(f"transport events: {got}")
+                except Exception as exc:           # noqa: BLE001 - event queue not fatal
+                    logger.warning("state: transport event delivery failed: %s", exc,
+                                   exc_info=True)
             try:
                 cleaned = await self.cleanup_own_requests()
                 if cleaned:
@@ -1093,19 +1102,14 @@ class StateLink:
                 except Exception:                  # noqa: BLE001
                     project = None
             if project is not None:
-                helper = getattr(channel, "_topic_own_roster", None)
-                try:
-                    own = helper(project, int(chat_id), thread_id) if callable(helper) \
-                        else None
-                    if not callable(helper):
-                        home = int(getattr(getattr(channel.config, "identity", None),
-                                           "home_channel_id", 0) or 0)
-                        from swarmly.telegram.projects import topic_members_for
-                        own = topic_members_for(project, int(chat_id), thread_id,
-                                                home_chat_id=home or None)
-                except Exception:                  # noqa: BLE001
-                    own = None
-                if own is not None and callable(route):
+                resolver = getattr(channel, "_topic_roster_coordinator", None)
+                assigned = ""
+                if callable(resolver):
+                    try:
+                        assigned = resolver(project, int(chat_id), thread_id) or ""
+                    except Exception:          # noqa: BLE001
+                        assigned = ""
+                if assigned and callable(route):
                     try:
                         who = route(int(chat_id), thread_id)
                     except Exception:              # noqa: BLE001
@@ -1409,19 +1413,14 @@ class StateLink:
             except Exception:                      # noqa: BLE001
                 project = None
         if project is not None and thread_id is not None:
-            helper = getattr(channel, "_topic_own_roster", None)
-            try:
-                if callable(helper):
-                    own = helper(project, int(chat_id), thread_id)
-                else:
-                    home = int(getattr(getattr(channel.config, "identity", None),
-                                       "home_channel_id", 0) or 0)
-                    from swarmly.telegram.projects import topic_members_for
-                    own = topic_members_for(project, int(chat_id), thread_id,
-                                            home_chat_id=home or None)
-            except Exception:                      # noqa: BLE001
-                own = None
-            if own is not None:
+            resolver = getattr(channel, "_topic_roster_coordinator", None)
+            assigned = ""
+            if callable(resolver):
+                try:
+                    assigned = resolver(project, int(chat_id), thread_id) or ""
+                except Exception:                  # noqa: BLE001
+                    assigned = ""
+            if assigned:
                 try:
                     add(channel.routing_coordinator(int(chat_id), thread_id))
                 except Exception:                  # noqa: BLE001

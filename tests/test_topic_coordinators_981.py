@@ -208,6 +208,43 @@ class TestTopicNewCoordinator(Slice3Case):
 
         run(go())
 
+    def test_topic_titles_with_for_with_as_are_not_coordinator_keywords(self):
+        from swarmly.telegram.topic_open import parse_topic_new_with_coordinator
+        cases = [
+            ("Fix for login", ("Fix for login", None, None)),
+            ("Fix for login app", ("Fix for login", "app", None)),
+            ("Work with auth app", ("Work with auth", "app", None)),
+            ("Save as draft", ("Save as draft", None, None)),
+            ("Fix for login app coordinator Hermes",
+             ("Fix for login", "app", "Hermes")),
+            ("Work with auth app @Hermes", ("Work with auth", "app", "Hermes")),
+        ]
+        for raw, expected in cases:
+            self.assertEqual(
+                parse_topic_new_with_coordinator(raw, ["app"], ["hermes", "claudebot"]),
+                expected, raw)
+        hermes = self.channel("Hermes")
+        self.start(hermes)
+        async def go():
+            await self.claim_swarm(hermes)
+            reply, outcome = await hermes._topic_new_open(
+                f"Fix for login {PROJECT}", admin("", thread_id=None),
+                announce=False, run_task=False)
+            self.assertIn("Opened topic", reply, reply)
+            self.assertIn("Fix for login", outcome["name"])
+            self.assertEqual(self.topic_roster(hermes, int(outcome["thread_id"]))
+                             ["Claudebot"], {"roles": ["coordinator"]})
+        run(go())
+
+    def test_topic_member_availability_resolves_canonical_alias_casing(self):
+        holder = self.channel("Claudebot", role="reviewer")
+        self.start(holder)
+        self.presence(holder, up=("Claudebot",))
+        holder._presence.note(Pulse(alias="Hermes", at=self.clock(), frozen=True))
+        self.assertFalse(holder._topic_member_up("hermes"))
+        self.assertFalse(holder._topic_member_up("HERMES"))
+        self.assertTrue(holder._topic_member_up("claudebot"))
+
     def test_topic_new_orphan_can_choose_coordinator(self):
         hermes = self.channel("Hermes")
         self.start(hermes)
@@ -394,6 +431,45 @@ class TestStandIn(Slice3Case):
             self.assertEqual(hermes.routing_coordinator(GROUP, TOPIC), "Hermes")
         run(go())
 
+    def test_unassigned_standin_loses_routing_before_the_next_beat(self):
+        holder = self.channel("Claudebot", role="developer",
+                              members={"Hermes": {"roles": ["coordinator"]},
+                                       "Codex": {"roles": ["reviewer"]},
+                                       "Claudebot": {"roles": ["developer"]}})
+        codex = self.channel("Codex", role="reviewer",
+                             members={"Hermes": {"roles": ["coordinator"]},
+                                      "Codex": {"roles": ["reviewer"]},
+                                      "Claudebot": {"roles": ["developer"]}})
+        self.start(holder, codex)
+        for channel in (holder, codex):
+            self.presence(channel, up=("Claudebot", "Codex"), down=("Hermes",))
+        async def go():
+            await holder.state_link.store.claim_lease(10 ** 6)
+            # A copied roster: Hermes coordinator, Codex reviewer, Claudebot developer.
+            self.assertTrue(await holder._handle_topic_members(
+                admin("/topic assign Codex reviewer", thread_id=TOPIC)))
+            await codex.state_link.store.refresh()
+            await holder.state_link.beat(now=self.clock())
+            record = holder.state_link.store.read(K.topic_standin(TOPIC))
+            self.assertEqual((record or {}).get("stand_in"), "Codex")
+            self.assertEqual(holder.routing_coordinator(GROUP, TOPIC), "Codex")
+            self.assertEqual(codex.routing_coordinator(GROUP, TOPIC), "Codex")
+            # Admin revokes Codex from the topic; before any beat/holder cleanup, Codex
+            # must not keep routing or coordinator request authority.
+            self.assertTrue(await holder._handle_topic_members(
+                admin("/topic unassign Codex", thread_id=TOPIC)))
+            await codex.state_link.store.refresh()
+            self.assertNotIn("Codex", self.topic_roster(holder, TOPIC))
+            self.assertNotEqual(holder.routing_coordinator(GROUP, TOPIC), "Codex")
+            self.assertNotEqual(codex.routing_coordinator(GROUP, TOPIC), "Codex")
+            self.assertNotIn("codex",
+                             holder.state_link._topic_coordinator_aliases(GROUP, TOPIC))
+            await holder.state_link.beat(now=self.clock() + 1)
+            updated = holder.state_link.store.read(K.topic_standin(TOPIC))
+            self.assertNotEqual((updated or {}).get("stand_in"), "Codex")
+            self.assertNotEqual(holder.routing_coordinator(GROUP, TOPIC), "Codex")
+        run(go())
+
     def test_assigned_coordinator_already_up_clears_a_stale_standin(self):
         holder = self.channel("Claudebot", role="coordinator")
         self.start(holder)
@@ -410,7 +486,7 @@ class TestStandIn(Slice3Case):
         run(go())
 
 
-    def test_github_transport_turn_runs_only_on_topic_coordinator(self):
+    def test_github_transport_turn_on_non_coordinator_queues_for_coordinator_once(self):
         from tests.test_transport_enforcement import Recording
         hermes = self.channel("Hermes")
         codex = self.channel("Codex")
@@ -427,17 +503,82 @@ class TestStandIn(Slice3Case):
         for channel in (hermes, codex):
             self.presence(channel, up=("Claudebot", "Hermes", "Codex"))
         async def go():
-            await hermes.state_link.store.claim_lease(10 ** 6)
+            # Codex (developer) holds the swarm lease and polls; Hermes is topic coordinator.
+            await codex.state_link.store.claim_lease(10 ** 6)
             await hermes._handle_topic_role(
                 admin("/role@HermesBot coordinator", thread_id=TOPIC))
             await codex.state_link.store.refresh()
-            await codex.run_transport_turn("GitHub CI passed on #12", GROUP, TOPIC)
+            result = await codex.run_transport_turn(
+                "GitHub CI passed on #12", GROUP, TOPIC)
             await asyncio.sleep(0)
+            self.assertTrue(result.ok, result)
             self.assertEqual(c_adapter.prompts, [],
                              "a non-coordinator ran a topic's GitHub event")
-            await hermes.run_transport_turn("GitHub CI passed on #12", GROUP, TOPIC)
+            # Only the topic coordinator's beat consumes and runs the queued event, once.
+            await hermes.state_link.beat(now=self.clock())
             await asyncio.sleep(0)
             self.assertEqual(len(h_adapter.prompts), 1)
+            self.assertIn("GitHub CI passed on #12", h_adapter.prompts[0])
+            await hermes.state_link.beat(now=self.clock() + 1)
+            await asyncio.sleep(0)
+            self.assertEqual(len(h_adapter.prompts), 1,
+                             "the queued transport event replayed")
+            # The holder's next beat prunes the acknowledged event record.
+            await codex.state_link.beat(now=self.clock() + 2)
+            keys = [key for key in codex.state_link.store.keys("transport/")
+                    if K.transport_event_of(key)]
+            self.assertEqual(keys, [])
+        run(go())
+
+    def test_direct_transport_turn_still_runs_on_topic_coordinator(self):
+        from tests.test_transport_enforcement import Recording
+        hermes = self.channel("Hermes")
+        adapter = Recording("hermes turn")
+        hermes._adapter_for = lambda chat, thread: adapter
+        hermes.adapter = adapter
+        hermes._workdir_for = lambda chat, thread, create=True: Path(self._ws.name)
+        hermes._with_dev_env = lambda incoming, path, event=None: _same(incoming)
+        self.start(hermes)
+        self.presence(hermes, up=("Claudebot", "Hermes", "Codex"))
+        async def go():
+            await hermes.state_link.store.claim_lease(10 ** 6)
+            self.assertTrue(await hermes._handle_topic_role(
+                admin("/role@HermesBot coordinator", thread_id=TOPIC)))
+            result = await hermes.run_transport_turn(
+                "GitHub CI passed on #12", GROUP, TOPIC)
+            await asyncio.sleep(0)
+            self.assertTrue(result.ok, result)
+            self.assertEqual(len(adapter.prompts), 1)
+        run(go())
+
+    def test_legacy_project_topic_gates_transport_turn_by_project_coordinator(self):
+        from tests.test_transport_enforcement import Recording
+        members = {"Claudebot": {"roles": ["coordinator"]},
+                   "Hermes": {"roles": ["developer"]}}
+        hermes = self.channel("Hermes", members=members)
+        claudebot = self.channel("Claudebot", members=members)
+        h_adapter = Recording("hermes turn")
+        c_adapter = Recording("claudebot turn")
+        for channel, adapter in ((hermes, h_adapter), (claudebot, c_adapter)):
+            channel._adapter_for = lambda chat, thread, a=adapter: a
+            channel.adapter = adapter
+            channel._workdir_for = lambda chat, thread, create=True: Path(self._ws.name)
+            channel._with_dev_env = lambda incoming, path, event=None: _same(incoming)
+        self.start(hermes, claudebot)
+        for channel in (hermes, claudebot):
+            self.presence(channel, up=("Claudebot", "Hermes"))
+        async def go():
+            await hermes.state_link.store.claim_lease(10 ** 6)
+            # This config topic has no copied topic_members entry: it still routes to the
+            # project's roster coordinator, so the lease-holder developer takes no turn.
+            self.assertIsNone(self.topic_roster(hermes, TOPIC))
+            await hermes.run_transport_turn("GitHub CI passed on #12", GROUP, TOPIC)
+            await asyncio.sleep(0)
+            self.assertEqual(h_adapter.prompts, [])
+            await claudebot.state_link.beat(now=self.clock())
+            await asyncio.sleep(0)
+            self.assertEqual(len(c_adapter.prompts), 1)
+            self.assertIn("GitHub CI passed on #12", c_adapter.prompts[0])
         run(go())
 
 

@@ -10521,11 +10521,13 @@ class AgentChannel:
             if name in blocked:
                 return False
             table = self.presence()
-            peer = table.peers.get(str(alias).strip()) or table.peers.get(name)
+            spellings = [str(alias).strip(), str(canonical or "").strip(), name]
+            peer = next((table.peers.get(one) for one in spellings
+                         if one and table.peers.get(one) is not None), None)
             if peer is not None and (peer.frozen or peer.held):
                 return False
-            return not table.is_down(str(alias).strip(), moment) \
-                and not table.is_down(name, moment)
+            return not any(one and table.is_down(one, moment)
+                           for one in dict.fromkeys(spellings))
         except Exception:                          # noqa: BLE001 - unknown is not unavailable
             return True
 
@@ -10599,13 +10601,18 @@ class AgentChannel:
             return ""
         if self._topic_member_up(assigned, now=now):
             return assigned
+        members = self._topic_roster_members(project, chat_id, thread_id)
+        by_norm = {str(name).strip().lower(): str(name).strip() for name in members}
         record = self._topic_standin_record(thread_id)
         if record is not None and str(record.get("coordinator") or "").strip().lower() \
                 == assigned.strip().lower():
             stand_in = str(record.get("stand_in") or record.get("alias") or "").strip()
-            if stand_in and stand_in.lower() != assigned.lower() \
-                    and self._topic_member_up(stand_in, now=now):
-                return stand_in
+            current = by_norm.get(stand_in.lower()) if stand_in else None
+            # A revoked/removed member is not a stand-in even before the holder's next
+            # beat replaces the stale record.
+            if current and current.lower() != assigned.lower() \
+                    and self._topic_member_up(current, now=now):
+                return current
         candidate = self._topic_standin_candidate(project, chat_id, thread_id, assigned,
                                                    now=now)
         if candidate:
@@ -10620,13 +10627,13 @@ class AgentChannel:
                 state = None
             if state is not None and state.live(self._lease_clock()):
                 holder = str(getattr(state, "holder", "") or "").strip()
-                members = self._topic_roster_members(project, chat_id, thread_id)
-                match = next((name for name in members
-                              if name.lower() == holder.lower()), None)
+                match = by_norm.get(holder.lower()) if holder else None
                 if match is not None:
                     spec = members.get(match) or {}
                     roles = [str(r).strip().lower() for r in (spec.get("roles") or [])]
-                    if all(role_rules.compatible("coordinator", role) for role in roles):
+                    if self._topic_member_up(match, now=now) \
+                            and all(role_rules.compatible("coordinator", role)
+                                    for role in roles):
                         return match
         return ""
 
@@ -25081,6 +25088,110 @@ class AgentChannel:
         self._self_tasks.add(asyncio.create_task(self.handle_event(task)))
         self._self_tasks = {t for t in self._self_tasks if not t.done()}
 
+    async def _queue_transport_event(self, target: str, text: str,
+                                     chat_id: int, thread_id: int, *,
+                                     project: Optional[str] = None,
+                                     project_repo: Optional[str] = None) -> bool:
+        """Queue a GitHub/transport event for the topic coordinator's next beat (#981)."""
+        link = getattr(self, "state_link", None)
+        store = getattr(link, "store", None)
+        if not getattr(link, "enabled", False) or store is None \
+                or not getattr(store, "ready", False):
+            return False
+        from swarmly.state import keys as K
+        from swarmly.state.records import now_iso
+        event_id = uuid.uuid4().hex[:16]
+        record = {
+            "target": str(target or "").strip(),
+            "chat_id": int(chat_id),
+            "thread_id": int(thread_id) if thread_id is not None else None,
+            "text": str(text or ""),
+            "project": str(project or ""),
+            "project_repo": str(project_repo or ""),
+            "by": str(self.config.identity.alias or ""),
+            "at": now_iso(lambda: self._clock()),
+        }
+        try:
+            result = await store.write(K.transport_event(event_id), record)
+        except Exception:                          # noqa: BLE001 - report the failure
+            logger.warning("transport event: could not queue for %s", target,
+                           exc_info=True)
+            return False
+        return bool(getattr(result, "applied", result))
+
+    async def _deliver_transport_events(self, *, now: Optional[float] = None) -> int:
+        """Consume transport events queued for this bot and the lease holder prunes acks."""
+        link = getattr(self, "state_link", None)
+        store = getattr(link, "store", None)
+        if not getattr(link, "enabled", False) or store is None \
+                or not getattr(store, "ready", False):
+            return 0
+        from swarmly.state import keys as K
+        from swarmly.state.records import now_iso
+        me = str(self.config.identity.alias or "").strip()
+        me_norm = K.norm(me)
+        acks_key = K.agent(me, "transport-acks")
+        raw_acks = store.read(acks_key)
+        done = [str(item) for item in ((raw_acks or {}).get("ids") or ())
+                if str(item)] if isinstance(raw_acks, dict) else []
+        rows: List[Tuple[str, str, str, Dict[str, Any]]] = []
+        for key in store.keys(K.TRANSPORT_PREFIX):
+            event_id = K.transport_event_of(key)
+            if not event_id:
+                continue
+            raw = store.read(key)
+            if isinstance(raw, dict):
+                rows.append((str(raw.get("at") or ""), event_id, key, dict(raw)))
+        rows.sort(key=lambda row: (row[0], row[1]))
+        if store.holds_lease():
+            # Prune events every target has acknowledged, so the holder-owned record stays
+            # bounded and a target's own ack key prevents any replay before this cleanup.
+            for _at, event_id, key, raw in rows:
+                target = K.norm(raw.get("target") or "")
+                if not target:
+                    continue
+                target_acks = store.read(K.agent(target, "transport-acks"))
+                ids = set(str(x) for x in ((target_acks or {}).get("ids") or ()))
+                if event_id not in ids:
+                    continue
+                try:
+                    await store.write(key, None)
+                except Exception:                  # noqa: BLE001 - pruned on a later beat
+                    logger.warning("transport event: could not prune %s", key,
+                                   exc_info=True)
+        delivered = 0
+        moment = self._clock() if now is None else float(now)
+        for _at, event_id, _key, raw in rows:
+            if K.norm(raw.get("target") or "") != me_norm:
+                continue
+            if event_id in done:
+                continue
+            try:
+                chat_id = int(raw.get("chat_id"))
+                thread = raw.get("thread_id")
+                thread_id = int(thread) if thread is not None else None
+            except (TypeError, ValueError):
+                continue
+            text = str(raw.get("text") or "")
+            done.append(event_id)
+            done = done[-200:]
+            try:
+                await store.write(acks_key, {"ids": done,
+                                             "at": now_iso(lambda: moment)})
+            except Exception:                      # noqa: BLE001 - still try once
+                logger.warning("transport event: could not write %s acks", me,
+                               exc_info=True)
+            try:
+                await self.run_transport_turn(
+                    text, chat_id, thread_id,
+                    project=str(raw.get("project") or "") or None,
+                    project_repo=str(raw.get("project_repo") or "") or None)
+                delivered += 1
+            except Exception:                      # noqa: BLE001 - one event, one beat
+                logger.warning("transport event: delivery for %s failed", event_id,
+                               exc_info=True)
+        return delivered
+
     async def run_transport_turn(self, text: str, chat_id: int,
                                  thread_id: Optional[int], *,
                                  project: Optional[str] = None,
@@ -25106,15 +25217,22 @@ class AgentChannel:
         if thread_id is not None:
             project = self._project_owning_topic(chat_id, thread_id)
             if project is not None:
-                own = self._topic_own_roster(project, int(chat_id), int(thread_id))
                 target = self.routing_coordinator(chat_id, thread_id)
                 me = str(self.config.identity.alias or "").strip().lower()
-                if own is not None and target and target.strip().lower() != me:
-                    # #981: a topic with its own roster runs its GitHub/transport events
-                    # only on that roster's coordinator (or its recorded stand-in).
-                    logger.info("transport turn for topic %s belongs to %s, not %s",
-                                thread_id, target, self.config.identity.alias)
-                    return types.SimpleNamespace(ok=True, text="", error="")
+                if target and target.strip().lower() != me:
+                    # #981: a project topic runs its GitHub/transport events only on its
+                    # coordinator (or recorded stand-in). Queue it for that bot's beat.
+                    queued = await self._queue_transport_event(
+                        target, text, chat_id, thread_id, project=project,
+                        project_repo=project_repo)
+                    if queued:
+                        logger.info("transport turn for topic %s queued for %s",
+                                    thread_id, target)
+                        return types.SimpleNamespace(
+                            ok=True, text=f"queued for {target}", error="")
+                    return types.SimpleNamespace(
+                        ok=False, text="",
+                        error=f"could not queue the event for coordinator {target}")
         task = ChannelEvent(text=text, chat_id=chat_id, thread_id=thread_id,
                             topic_name=self.topics.name(chat_id, thread_id), self_task=True,
                             author_username=f"{self.config.identity.alias} (own brief)",

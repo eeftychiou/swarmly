@@ -89,11 +89,29 @@ def _grant_coordinator(channel, alias):
         projects.extend(configured.values())
     for project in projects:
         if hasattr(project, "members") and isinstance(project.members, dict):
+            # A project has one coordinator: promote *alias* and demote any other, matching
+            # the role rules (#981 routing follows that sole coordinator).
+            for other, spec in list(project.members.items()):
+                if other.lower() == alias.lower() or not isinstance(spec, dict):
+                    continue
+                roles = list(spec.get("roles") or [])
+                if "coordinator" in [str(r).lower() for r in roles]:
+                    project.members[other] = {"roles": [
+                        "developer" if str(r).lower() == "coordinator" else r
+                        for r in roles if str(r).lower() != "coordinator"] or ["developer"]}
             project.members[alias] = {"roles": ["coordinator"]}
     effective = getattr(channel, "_effective_projects", None)
     if isinstance(effective, dict):
         for project in effective.values():
             if hasattr(project, "members") and isinstance(project.members, dict):
+                for other, spec in list(project.members.items()):
+                    if other.lower() == alias.lower() or not isinstance(spec, dict):
+                        continue
+                    roles = list(spec.get("roles") or [])
+                    if "coordinator" in [str(r).lower() for r in roles]:
+                        project.members[other] = {"roles": [
+                            "developer" if str(r).lower() == "coordinator" else r
+                            for r in roles if str(r).lower() != "coordinator"] or ["developer"]}
                 project.members[alias] = {"roles": ["coordinator"]}
 
 

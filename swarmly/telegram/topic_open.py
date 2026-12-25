@@ -90,7 +90,8 @@ def parse_topic_new_with_coordinator(
 
     The optional coordinator is ``coordinator @bot`` / ``coord @bot``, a
     ``coordinator=@bot`` token, a bare ``@bot`` anywhere, or a known bot name in last
-    position after the project (``/topic new Title app @Codex``). Without one the topic
+    position after the project (``/topic new Title app @Codex``). Ordinary title words such
+    as ``for``, ``with`` and ``as`` are never coordinator keywords. Without one the topic
     inherits the project's coordinator at bind time. ``parse_topic_new`` keeps its two-value
     contract for older callers.
     """
@@ -105,13 +106,13 @@ def parse_topic_new_with_coordinator(
     while index < len(tokens):
         token = tokens[index]
         low = token.lower()
-        if coordinator is None and low in ("coordinator", "coord", "with", "as", "for") \
+        if coordinator is None and low in ("coordinator", "coord") \
                 and index + 1 < len(tokens):
             coordinator = tokens[index + 1].strip().lstrip("@") or None
             index += 2
             continue
         if coordinator is None:
-            for prefix in ("coordinator=", "coord=", "with=", "as=", "for="):
+            for prefix in ("coordinator=", "coord="):
                 if low.startswith(prefix):
                     coordinator = token[len(prefix):].strip().lstrip("@") or None
                     break
@@ -120,10 +121,10 @@ def parse_topic_new_with_coordinator(
                     coordinator = token.strip().lstrip("@") or None
                 else:
                     rest.append(token)
-            if coordinator is not None and low not in ("coordinator=", "coord=", "with=", "as=", "for="):
+            if coordinator is not None and low not in ("coordinator=", "coord="):
                 index += 1
                 continue
-            if low.startswith(("coordinator=", "coord=", "with=", "as=", "for=")):
+            if low.startswith(("coordinator=", "coord=")):
                 index += 1
                 continue
         else:

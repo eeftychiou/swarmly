@@ -208,7 +208,10 @@ class PollTurnMembershipTests(unittest.TestCase):
         self.assertEqual(len(channel._test_notices), 1)     # same hour, same topic
 
     def test_a_members_poll_notification_still_runs(self):
-        channel, adapter = self.channel(members=MINE)
+        channel, adapter = self.channel(members={
+            "Claudebot": {"roles": ["developer"]},
+            "Hermes": {"roles": ["coordinator"]},
+        })
         result = run(channel.run_transport_turn("CI on #146 is green", GROUP, TOPIC))
         self.assertEqual(len(adapter.prompts), 1)
         self.assertTrue(result.ok)
