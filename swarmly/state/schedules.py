@@ -110,8 +110,10 @@ async def save_schedule(store: Any, spec: ScheduleLike) -> bool:
     record = _spec(spec)
     if not _ready(store):
         return False
+    key = K.schedule(record.id)
     try:
-        result = await store.write(K.schedule(record.id), record.to_dict())
+        await store.refresh()
+        result = await store.write(key, record.to_dict(), base=store.version(key))
     except Exception:                                  # noqa: BLE001 - refused, not fatal
         logger.warning("schedules: could not save %s", record.id, exc_info=True)
         return False

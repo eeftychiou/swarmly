@@ -996,6 +996,29 @@ def registry_panel(*, now: float, store: Any = None,
     return panel
 
 
+def schedules_view(schedules: Optional[Sequence[Any]] = None) -> Optional[List[Dict[str, Any]]]:
+    """The read-only schedule list for the page; never the creator identity (#990)."""
+    if schedules is None:
+        return None
+    rows: List[Dict[str, Any]] = []
+    for raw in schedules:
+        data = as_dict(raw)
+        rows.append({
+            "id": str(data.get("id") or ""),
+            "action": str(data.get("action") or ""),
+            "target": str(data.get("target") or ""),
+            "fire_at": data.get("fire_at"),
+            "at": data.get("at"),
+            "until": data.get("until"),
+            "max_runs": data.get("max_runs"),
+            "on_miss": str(data.get("on_miss") or ""),
+            "last_run": data.get("last_run"),
+            "last_status": data.get("last_status"),
+            "runs": int(data.get("runs") or 0),
+        })
+    return rows
+
+
 def filters_view(filters: Any = None) -> Dict[str, Any]:
     """The filters as the page reads them: what is selected, what it may select (#438).
 
@@ -1307,7 +1330,8 @@ def watch_state(*, now: float, snapshots: Sequence[Snapshot] = (),
                 controls: Optional[Mapping[str, Any]] = None,
                 desk: Optional[Mapping[str, Any]] = None,
                 projects: Optional[Sequence[Mapping[str, Any]]] = None,
-                inbox: Optional[Mapping[str, Any]] = None
+                inbox: Optional[Mapping[str, Any]] = None,
+                schedules: Optional[Sequence[Any]] = None
                 ) -> Dict[str, Any]:
     """The JSON the page polls: the same records the pinned card is built from, in full.
 
@@ -1378,6 +1402,7 @@ def watch_state(*, now: float, snapshots: Sequence[Snapshot] = (),
                                    topics=(None if registry is None
                                            else (registry.get("topics") or ())))),
         "inbox": (dict(inbox) if inbox is not None else None),
+        "schedules": schedules_view(schedules),
     }
 
 
@@ -1388,7 +1413,8 @@ def desk_state(*, now: float, snapshots: Sequence[Snapshot] = (),
                store: Optional[Mapping[str, Any]] = None,
                controls: Optional[Mapping[str, Any]] = None,
                projects: Optional[Sequence[Mapping[str, Any]]] = None,
-               inbox: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+               inbox: Optional[Mapping[str, Any]] = None,
+               schedules: Optional[Sequence[Any]] = None) -> Dict[str, Any]:
     """The desk's page JSON (2.4): the same board, with no round or drift.
 
     Every input comes from the desk's read-only view (2.3): the peers' pulse snapshots, the
@@ -1399,7 +1425,8 @@ def desk_state(*, now: float, snapshots: Sequence[Snapshot] = (),
     return watch_state(now=now, snapshots=snapshots, usage=usage, roles=roles,
                        coordinator=str(getattr(lease, "holder", "") or ""),
                        lease=lease, owed=owed, registry=registry, store=store,
-                       controls=controls, projects=projects, inbox=inbox)
+                       controls=controls, projects=projects, inbox=inbox,
+                       schedules=schedules)
 
 
 def _round_items(round_state: Optional[Any]) -> List[Dict[str, Any]]:

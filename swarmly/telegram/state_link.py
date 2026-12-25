@@ -687,6 +687,15 @@ class StateLink:
                         done.append(f"requests: {applied}")
                 except Exception as exc:               # noqa: BLE001 - shadow: never fatal
                     logger.warning("state: request pass failed: %s", exc, exc_info=True)
+                # #990: the lease holder runs any admin schedule due now, once, on record.
+                tick = getattr(self.channel, "_schedules_tick", None)
+                if callable(tick):
+                    try:
+                        fired = await tick(now=moment)
+                        if fired:
+                            done.append(f"schedules: {', '.join(fired)}")
+                    except Exception as exc:           # noqa: BLE001 - never fatal
+                        logger.warning("state: schedule tick failed: %s", exc, exc_info=True)
                 duplicate_card = getattr(self.channel, "_post_duplicate_links_card", None)
                 if callable(duplicate_card):
                     try:

@@ -31,7 +31,7 @@ CHANGE_FIELDS = ("role", "model", "effort", "status", "phase", "assignees")
 ROTATION_REASONS = ("drift", "turns", "age", "admin")
 SCHEDULE_ACTIONS = ("bot.pause", "bot.resume", "bot.offline")
 SCHEDULE_ON_MISS = ("skip_notify",)
-SCHEDULE_STATUS = ("ok", "missed", "skipped", "refused", "failed")
+SCHEDULE_STATUS = ("claimed", "ok", "missed", "skipped", "refused", "failed")
 
 
 class RecordError(ValueError):
@@ -351,6 +351,9 @@ class ScheduleSpec(Record):
     on_miss: str = "skip_notify"
     last_run: Optional[str] = None
     last_status: Optional[str] = None
+    runs: int = 0
+    #: The admin's Ed25519 authorization over the immutable fields (#990); required to fire.
+    authorization: Optional[Dict[str, Any]] = None
 
     def __post_init__(self) -> None:
         self.validate()
@@ -381,6 +384,10 @@ class ScheduleSpec(Record):
         if self.last_run is not None:
             _schedule_time("last_run", self.last_run)
         _schedule_enum("last_status", self.last_status, SCHEDULE_STATUS, optional=True)
+        if isinstance(self.runs, bool) or not isinstance(self.runs, int) or self.runs < 0:
+            raise ScheduleError("runs must be a non-negative integer")
+        if self.authorization is not None and not isinstance(self.authorization, dict):
+            raise ScheduleError("authorization must be a signed object")
 
     @classmethod
     def from_dict(cls, data: Any) -> "ScheduleSpec":

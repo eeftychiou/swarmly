@@ -319,6 +319,18 @@ class DeskState:
         store = self.link.store
         return bool(store is not None and getattr(store, "ready", False))
 
+    def schedules(self) -> Optional[List[Any]]:
+        """The shared admin schedules, read-only; None when the store is not ready."""
+        store = self.link.store
+        if store is None or not getattr(store, "ready", False):
+            return None
+        from swarmly.state import schedules as schedules_mod
+        try:
+            return list(schedules_mod.list_schedules(store))
+        except Exception:                          # noqa: BLE001 - a page/status view
+            logger.warning("desk: could not read the schedules", exc_info=True)
+            return None
+
     def snapshots(self, now: Optional[float] = None) -> List[Any]:
         """Every peer's pulse snapshot, as the page's bot cards read them."""
         from swarmly.telegram.snapshot import Snapshot

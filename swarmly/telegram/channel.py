@@ -92,6 +92,7 @@ from swarmly.telegram import control as control_mod
 from swarmly.telegram.control_center import ControlCenter
 from swarmly.telegram.control_press import PressPolicy
 from swarmly.telegram import control_press as press_mod
+from swarmly.telegram import schedule_runner as schedule_mod
 from swarmly.telegram import snapshot as snapshot_mod
 
 from swarmly.telegram import prices as prices_mod
@@ -2849,6 +2850,7 @@ class AgentChannel:
         if self.replies is not None:
             result += f" replies={self.replies.summary()}"
         result += f" {self.api_line()}"
+        result += f" schedules={schedule_mod.status_text(self.schedules())}"
         if self.config.adapter.model_switchable:
             result += f" model={self._model_for(event) or 'cli-default'}"
             result += f" effort={self._effort_for(event) or 'cli-default'}"
@@ -7162,6 +7164,9 @@ class AgentChannel:
         pulse_inbox = self._pulse_inbox_line(now=moment)
         if pulse_inbox:
             text += f"\n{pulse_inbox}"
+        schedules = self.schedules()
+        if schedules:
+            text += f"\nSchedules: {schedule_mod.status_text(schedules)}"
         return text
 
     def _pulse_inbox_line(self, *, now: Optional[float] = None) -> str:
@@ -7313,6 +7318,18 @@ class AgentChannel:
         """``web`` from the config, or ``None``: no section means no page, and no port opened."""
         return getattr(self.config, "web", None)
 
+    def schedules(self) -> Optional[List[Any]]:
+        """The shared schedules, read-only; None when the state store is not ready."""
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        if store is None or not getattr(store, "ready", False):
+            return None
+        from swarmly.state import schedules as schedules_mod
+        try:
+            return list(schedules_mod.list_schedules(store))
+        except Exception:                          # noqa: BLE001 - a page/status view
+            logger.warning("schedules: could not be read", exc_info=True)
+            return None
+
     def web_state(self, now: Optional[float] = None,
                   filters: Optional[Any] = None) -> Dict[str, Any]:
         """The page's JSON: the same records the pinned card is built from, nothing more.
@@ -7369,7 +7386,8 @@ class AgentChannel:
             controls=None,
             desk=self.desk_view(now=moment),
             projects=projects,
-            inbox=inbox)
+            inbox=inbox,
+            schedules=self.schedules())
 
     # -- the page's controls (control centre 4/4, #345) --------------------------------
     def web_controls(self) -> Dict[str, Any]:
@@ -7742,9 +7760,15 @@ class AgentChannel:
         # stays the recorded holder's own: a lease hand-over is the holder giving its power
         # away (and it yields after writing the note), not a press it relays for the admin.
         # A quarantined holder is isolated (§4.3), so its note is refused like any other.
+        scheduled = (author_id is not None and not synthetic
+                     and not self._is_quarantined(who)
+                     and schedule_mod.scheduled_note_allowed(
+                         self.config,
+                         getattr(getattr(self, "state_link", None), "store", None),
+                         note, sender=who))
         allowed = authority.may_command(principal, note.action) or (
             handover and not synthetic and note.action == "swarm.lease"
-            and not self._is_quarantined(who))
+            and not self._is_quarantined(who)) or scheduled
         if not allowed:
             tier = authority.tier_of(note.action)
             logger.warning("control note for %s refused: %s (%s) may not %s (tier %s)",
@@ -9543,6 +9567,11 @@ class AgentChannel:
             logger.warning("control centre: refresh failed", exc_info=True)
             return None
 
+    async def _schedules_tick(self, *, now: Optional[float] = None) -> List[str]:
+        """Run due admin schedules once; only the state store's lease holder fires (#990)."""
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        moment = self.presence_clock() if now is None else float(now)
+        return await schedule_mod.run_due(self, store, now=moment)
 
     async def _heartbeat_tick(self, *, now: Optional[float] = None) -> str:
         """Publish one pulse, then judge the peers. Returns what it said, for a test.

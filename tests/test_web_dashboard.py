@@ -1110,8 +1110,8 @@ class TestThePinnedCardsButton(unittest.TestCase):
 class TestTheLookAndLayout(unittest.TestCase):
     """#343: one shell (header, navigation, sections) and a design system behind it."""
 
-    SECTIONS = ("swarm", "inbox", "round", "topics", "usage", "settings", "drift", "state",
-                "memory", "controls")
+    SECTIONS = ("swarm", "inbox", "round", "schedules", "topics", "usage", "settings",
+                "drift", "state", "memory", "controls")
 
     def page(self) -> str:
         return page_source()

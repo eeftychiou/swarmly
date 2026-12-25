@@ -111,6 +111,18 @@ class DeskApp:
         watch = getattr(self, "api_watch", None)
         return watch.status_line(now=now) if watch is not None else "api: no calls yet"
 
+    def schedules(self) -> Optional[List[Any]]:
+        """The shared admin schedules, read-only (for /status and the page; #990)."""
+        state = self.state
+        getter = getattr(state, "schedules", None) if state is not None else None
+        if not callable(getter):
+            return None
+        try:
+            return getter()
+        except Exception:                          # noqa: BLE001 - a view, never fatal
+            logger.warning("desk: could not read the schedules", exc_info=True)
+            return None
+
     def _api_kind(self, kind: str):
         try:
             from swarmly.telegram import api_watch
@@ -353,7 +365,7 @@ class DeskApp:
         state = self.state
         now = time.time()
         if state is None:
-            return {"bots": [], "owed": [], "projects": [],
+            return {"bots": [], "owed": [], "projects": [], "schedules": None,
                     "registry": {"ready": False, "topics": []}}
         projects = state.projects()
         snaps = state.snapshots(now)
@@ -370,7 +382,7 @@ class DeskApp:
             store=webui.state_view(backend=state.link.backend, mode=state.link.mode,
                                    enabled=True, ready=state.store_ready()),
             controls=(self.actions.controls(now=now) if self.actions is not None else None),
-            inbox=inbox)
+            inbox=inbox, schedules=self.schedules())
 
     async def _connect(self) -> None:
         """Verify the token and the configured name *before* changing anything on Telegram.
@@ -476,9 +488,12 @@ class DeskApp:
             if target and target.lstrip("@").lower() == str(
                     self.config.username).lstrip("@").lower():
                 alias = str(self.config.name or "").strip().lstrip("@") or "desk"
+                from swarmly.telegram import schedule_runner
+                result = (f"{self.api_line()} "
+                          f"schedules={schedule_runner.status_text(self.schedules())}")
                 kwargs: Dict[str, Any] = {
                     "chat_id": chat_id,
-                    "text": status_reply(alias, task="desk", result=self.api_line())}
+                    "text": status_reply(alias, task="desk", result=result)}
                 if getattr(message, "message_id", None) is not None:
                     kwargs["reply_to_message_id"] = message.message_id
                 if getattr(message, "message_thread_id", None) is not None:

@@ -78,6 +78,10 @@ class Note:
     #: The value the press picked, when it picked one: a model, an effort level (#373). It is
     #: what makes a note that names a peer *a setting* rather than a request to report one.
     value: str = ""
+    #: ``via=schedule`` marks a note the lease holder fired for an admin schedule (#990).
+    via: str = ""
+    schedule: str = ""
+    run: str = ""
 
 
 def parse_note(text: str) -> Optional[Note]:
@@ -99,7 +103,8 @@ def parse_note(text: str) -> Optional[Note]:
     if "by" not in fields or "target" not in fields:
         return None
     return Note(action=words[1], target=fields["target"], by=fields["by"],
-                value=fields.get("value", ""))
+                value=fields.get("value", ""), via=fields.get("via", ""),
+                schedule=fields.get("schedule", ""), run=fields.get("run", ""))
 
 
 #: Telegram's limit on one button's callback data, in bytes. A picker carries a value in that
