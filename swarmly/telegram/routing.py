@@ -38,6 +38,8 @@ class Facts:
     members: Optional[FrozenSet[str]] = None
     #: The project key the topic is bound to, for the non-member notice ("" when none).
     project: str = ""
+    #: #983: this place is a project's home topic: only its coordinator takes turns.
+    home: bool = False
 
     def is_me(self, name: Optional[str]) -> bool:
         return name is not None and name in (self.me, self.me_handle)
@@ -97,6 +99,14 @@ def decide(facts: Facts, message: Message) -> Route:
     if message.author is not None and message.author in facts.quarantined:
         # A quarantined bot's traffic is dropped before routing, whatever it says (#559).
         return Route(False, "quarantined")
+    if facts.home:
+        # #983: home is run only by its home coordinator; other bots take no turns there.
+        if not facts.i_coordinate:
+            return Route(False, "registry: the home topic runs only its coordinator")
+        if message.author_is_bot and not (message.names_me or message.replies_to_me
+                                          or message.handed_to_me):
+            return Route(False, "registry: an unaddressed peer message in home")
+        return Route(True, "registry: the home coordinator takes home")
     addressed = message.names_me or message.replies_to_me or message.handed_to_me
     named_me = (message.names_me if message.names_me_explicitly is None
                 else message.names_me_explicitly)

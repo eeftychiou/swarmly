@@ -1,0 +1,751 @@
+"""Acceptance tests for #983 (slice 5 of #978): the home coordinator.
+
+The topic table, ROUTE, the FILED hint, no work in home, home session restarts and the
+cards a successor posts when the home coordinator freezes. Tests drive the public transport
+paths (messages, card presses, the state-store beat) and assert on observable state/prompts.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+import unittest
+from types import SimpleNamespace
+
+from swarmly.state import approvals as approvals_mod
+from swarmly.state import keys as K
+from swarmly.state.records import Topic
+from swarmly.telegram.adapters import EchoAdapter
+from swarmly.telegram.adapters.base import AdapterReply
+from swarmly.telegram.config import GitHubSettings
+from swarmly.telegram.owed import Row
+from swarmly.telegram.presence import Pulse
+from swarmly.telegram import topic_cards as cards_mod
+from tests.aio import run
+from tests.test_home_topic_messages_982 import MessageCase
+from tests.test_telegram_channel import ADMIN_ID, GROUP, event
+from tests.test_topic_cards import flatten
+
+HOME = 80
+TOPIC = 81
+REPO = "org/app"
+ISSUE = 12
+ISSUE_URL = f"https://github.com/{REPO}/issues/{ISSUE}"
+
+
+class TokenScripted(EchoAdapter):
+    """A scripted runtime that reports input tokens on its turns."""
+
+    def __init__(self, *replies, tokens=80000, alias="Hermes"):
+        super().__init__(alias)
+        self.replies = list(replies)
+        self.seen = []
+        self.tokens = tokens
+
+    async def respond(self, message):
+        self.seen.append(message)
+        text = self.replies.pop(0) if self.replies else "NO_REPLY"
+        return AdapterReply(text=text, meta={"input_tokens": self.tokens})
+
+
+class SessionRuntime(EchoAdapter):
+    """A session-resuming runtime: one session per topic generation, records prompts."""
+
+    KEEPS_TOPIC_SESSION = True
+
+    def __init__(self, alias="Hermes", tokens=None):
+        super().__init__(alias)
+        self.gen = 0
+        self.prompts = []
+        self.fresh = []
+        self.forgets = []
+        self.tokens = tokens
+        self.replies = []
+
+    def topic_mode(self, context):
+        return "session"
+
+    def session_for(self, target):
+        ctx = target if isinstance(target, str) else getattr(target, "context_id", None)
+        return f"s-{self.gen}-{ctx}"
+
+    def forget_session(self, context_id):
+        self.forgets.append(context_id)
+        self.gen += 1
+        return True
+
+    async def respond(self, message):
+        self.prompts.append(message.text or "")
+        self.fresh.append(message.fresh_text or "")
+        text = self.replies.pop(0) if self.replies else "NO_REPLY"
+        meta = {}
+        if self.tokens is not None:
+            meta["input_tokens"] = self.tokens
+        return AdapterReply(text=text, meta=meta)
+
+
+class FakeGitHub:
+    def __init__(self, issues=None):
+        self.issues = dict(issues or {})
+
+    def issue_view(self, repo, number):
+        return self.issues.get(number)
+
+
+class HomeCase(MessageCase):
+    async def seed_project(self, store, *, members=None, topic_members=None,
+                           rules=None):
+        from swarmly.telegram.projects import ProjectSettings, project_to_record
+        members = members or {"Hermes": {"roles": ["coordinator"]},
+                              "Codex": {"roles": ["developer"]}}
+        project = ProjectSettings(
+            key="app", repo=REPO, cwd=self._ws.name,
+            topics=[(None, HOME), (None, TOPIC)], members=members)
+        project.home_topic = HOME
+        project.home_coordination = True
+        default_roster = {
+            (None, HOME): {"Hermes": {"roles": ["coordinator"]},
+                           "Codex": {"roles": ["developer"]}},
+            (None, TOPIC): {"Hermes": {"roles": ["coordinator"]},
+                            "Codex": {"roles": ["developer"]}},
+        }
+        project.topic_members = topic_members or default_roster
+        record = project_to_record(
+            project, updated_by="admin", updated_at="2026-12-25T00:00:00Z",
+            home_chat_id=GROUP)
+        if rules:
+            record["rules"] = rules
+        await store.write(K.project("app"), record)
+
+    async def mark_waiting(self, store, number=ISSUE, *, kind="issue",
+                           title="Fix login", ref=None):
+        await approvals_mod.mark_waiting(
+            store, REPO, number, ref=ref or f"https://github.com/{REPO}/issues/{number}",
+            kind=kind, title=title, project="app", by="admin:1", at="2026-12-25T00:00:00Z")
+        await approvals_mod.record_approval(store, REPO, number, by="admin:1",
+                                           source="card")
+
+    def work_links(self, channel, number=ISSUE):
+        out = []
+        store = channel.state_link.store
+        for key in store.keys("topic/"):
+            place = K.topic_of(key)
+            if place is None or place[1] is not None:
+                continue
+            data = store.read(key) or {}
+            for link in data.get("links") or []:
+                if link.get("role") == "work" and (link.get("status") or "open") == "open" \
+                        and str(link.get("ref") or "").endswith(f"/issues/{number}"):
+                    out.append(place[0])
+        return out
+
+
+class TopicTableTests(HomeCase):
+    def test_topic_table_has_a_line_per_open_topic_and_tokens_are_recorded(self):
+        adapter = TokenScripted(tokens=80000)
+        home = self.make_channel("Hermes", adapter=adapter)
+        self.start(home)
+
+        async def go():
+            await home.state_link.store.claim_lease(10 ** 6)
+            await self.seed_project(home.state_link.store)
+            await home.state_link.store.refresh()
+            await self.seed_topics(home.state_link.store, phase="review",
+                                   assignee="Codex")
+            store = home.state_link.store
+            # 12 minutes of activity, and an owed QA row for the topic.
+            rec = store.read(K.topic(TOPIC))
+            rec["last_activity"] = time.strftime(
+                "%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.clock() - 12 * 60))
+            await store.write(K.topic(TOPIC), rec)
+            row = Row(kind="progress", item=f"#{ISSUE}", debtor="Antigravity",
+                      owes="a QA verdict", topic=f"tg-{TOPIC}")
+            await store.write(K.agent("Antigravity", "owed"),
+                              {"rows": [row.to_dict()]})
+            await store.refresh()
+            home._rebuild_router()
+
+            # A turn in the work topic records that bot's last-turn input tokens.
+            await home.handle_event(self.admin(
+                "check the work", thread_id=TOPIC, message_id=10))
+            await self.drain(home)
+            self.assertEqual(len(adapter.seen), 1, adapter.seen)
+            # Home reads a fresh table built from the store on the next turn.
+            await home.handle_event(self.admin("what is left?", thread_id=HOME,
+                                               message_id=11))
+            await self.drain(home)
+            prompt = adapter.seen[-1].text
+            self.assertIn("«Login fixes»", prompt)
+            self.assertIn(f"#{ISSUE} review (Codex)", prompt)
+            self.assertIn("Antigravity", prompt)
+            self.assertIn("QA", prompt)
+            self.assertIn("12 min ago", prompt)
+            self.assertIn(f"session 40% full", prompt)
+            self.assertIn(f"topic {TOPIC}", prompt)
+
+        run(go())
+
+
+class RouteTests(HomeCase):
+    def test_home_route_to_existing_topic_links_the_issue_and_clears_waiting(self):
+        adapter = TokenScripted(
+            f"ROUTE: #{ISSUE} to {TOPIC} | back to the reported topic")
+        home = self.make_channel("Hermes", adapter=adapter)
+        self.start(home)
+
+        async def go():
+            await home.state_link.store.claim_lease(10 ** 6)
+            await self.seed_project(home.state_link.store)
+            await home.state_link.store.refresh()
+            await self.seed_topics(home.state_link.store, linked=False, approved=True)
+            await self.mark_waiting(home.state_link.store)
+            await home.state_link.store.refresh()
+            home._rebuild_router()
+            await home.state_link.beat(now=self.clock())
+            await self.drain(home)
+            self.assertEqual(home.bot.created, [],
+                             "a ROUTE to an existing topic opened a new topic")
+            self.assertEqual(self.work_links(home), [TOPIC])
+            self.assertFalse(approvals_mod.is_waiting(
+                home.state_link.store, REPO, ISSUE))
+            self.assertTrue(adapter.seen, "home was never asked for a ROUTE line")
+            self.assertIn("ROUTE", adapter.seen[-1].text)
+            self.assertIn("Topic table", adapter.seen[-1].text)
+            self.assertTrue(any("#12" in text and "Login fixes" in text
+                                and "back to the reported topic" in text
+                                for text in self.sent_texts(home)),
+                            self.sent_texts(home))
+
+        run(go())
+
+    def test_home_route_new_opens_exactly_one_topic_with_the_chosen_title(self):
+        adapter = TokenScripted(
+            f"ROUTE: #{ISSUE} new — Billing login | needs its own design")
+        home = self.make_channel("Hermes", adapter=adapter)
+        self.start(home)
+
+        async def go():
+            await home.state_link.store.claim_lease(10 ** 6)
+            await self.seed_project(home.state_link.store)
+            await home.state_link.store.refresh()
+            await self.seed_topics(home.state_link.store, linked=False, approved=True)
+            await self.mark_waiting(home.state_link.store)
+            await home.state_link.store.refresh()
+            home._rebuild_router()
+            await home.state_link.beat(now=self.clock())
+            await self.drain(home)
+            self.assertEqual(len(home.bot.created), 1, home.bot.created)
+            self.assertIn("Billing login", home.bot.created[0][1])
+            links = self.work_links(home)
+            self.assertEqual(len(links), 1)
+            self.assertNotIn(links[0], (HOME, TOPIC))
+            self.assertFalse(approvals_mod.is_waiting(
+                home.state_link.store, REPO, ISSUE))
+
+        run(go())
+
+    def test_route_to_home_is_refused_and_leaves_issue_waiting(self):
+        adapter = TokenScripted(f"ROUTE: #{ISSUE} to {HOME} | put it in home")
+        home = self.make_channel("Hermes", adapter=adapter)
+        self.start(home)
+
+        async def go():
+            await home.state_link.store.claim_lease(10 ** 6)
+            await self.seed_project(home.state_link.store)
+            await home.state_link.store.refresh()
+            await self.seed_topics(home.state_link.store, linked=False, approved=True)
+            await self.mark_waiting(home.state_link.store)
+            await home.state_link.store.refresh()
+            home._rebuild_router()
+            await home.state_link.beat(now=self.clock())
+            await self.drain(home)
+            self.assertEqual(home.bot.created, [])
+            self.assertEqual(self.work_links(home), [])
+            self.assertTrue(approvals_mod.is_waiting(
+                home.state_link.store, REPO, ISSUE))
+
+        run(go())
+
+    def test_route_to_closed_topic_goes_back_to_waiting_and_asks_home_again(self):
+        home = self.make_channel("Hermes", adapter=TokenScripted(
+            f"ROUTE: #{ISSUE} to {TOPIC} | back to the reported topic"))
+        holder = self.make_channel("Codex", role="developer", adapter=TokenScripted())
+        self.start(home, holder)
+
+        async def go():
+            await holder.state_link.store.claim_lease(10 ** 6)
+            members = {"Hermes": {"roles": ["coordinator"]},
+                       "Codex": {"roles": ["developer"]}}
+            await self.seed_project(holder.state_link.store, members=members)
+            await holder.state_link.store.refresh()
+            await self.seed_topics(holder.state_link.store, linked=False, approved=True)
+            await self.mark_waiting(holder.state_link.store)
+            for ch in (holder, home):
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            await holder.state_link.beat(now=self.clock())
+            await self.drain(holder)
+            # Home (not the lease holder) answers the route request.
+            await home.state_link.beat(now=self.clock() + 1)
+            await self.drain(home)
+            # The chosen topic closes before the holder acts on the answer.
+            rec = holder.state_link.store.read(K.topic(TOPIC))
+            rec["status"] = "closed"
+            await holder.state_link.store.write(K.topic(TOPIC), rec)
+            await holder.state_link.store.refresh()
+            await holder.state_link.beat(now=self.clock() + 2)
+            await self.drain(holder)
+            self.assertEqual(self.work_links(holder), [],
+                             "a closed target received the issue")
+            self.assertTrue(approvals_mod.is_waiting(
+                holder.state_link.store, REPO, ISSUE),
+                "the issue did not go back to waiting")
+            # Home is asked again; its new answer opens a new topic.
+            home._adapter.replies = [
+                f"ROUTE: #{ISSUE} new — Login fix | the origin topic closed"]
+            await home.state_link.beat(now=self.clock() + 3)
+            await self.drain(home)
+            await holder.state_link.beat(now=self.clock() + 4)
+            await self.drain(holder)
+            self.assertEqual(len(holder.bot.created), 1, holder.bot.created)
+            self.assertEqual(len(self.work_links(holder)), 1)
+            self.assertFalse(approvals_mod.is_waiting(
+                holder.state_link.store, REPO, ISSUE))
+
+        run(go())
+
+    def test_unapproved_issue_is_refused_at_the_routing_moment(self):
+        home = self.make_channel("Hermes", adapter=TokenScripted(
+            f"ROUTE: #{ISSUE} to {TOPIC} | back"))
+        holder = self.make_channel("Codex", role="developer", adapter=TokenScripted())
+        self.start(home, holder)
+
+        async def go():
+            await holder.state_link.store.claim_lease(10 ** 6)
+            await self.seed_project(holder.state_link.store)
+            await holder.state_link.store.refresh()
+            await self.seed_topics(holder.state_link.store, linked=False, approved=True)
+            await self.mark_waiting(holder.state_link.store)
+            for ch in (holder, home):
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            await holder.state_link.beat(now=self.clock())
+            await self.drain(holder)
+            await home.state_link.beat(now=self.clock() + 1)
+            await self.drain(home)
+            await approvals_mod.record_denial(holder.state_link.store, REPO, ISSUE,
+                                             by="admin:1", source="card")
+            await holder.state_link.store.refresh()
+            await holder.state_link.beat(now=self.clock() + 2)
+            await self.drain(holder)
+            self.assertEqual(self.work_links(holder), [])
+            self.assertFalse(approvals_mod.is_waiting(
+                holder.state_link.store, REPO, ISSUE))
+
+        run(go())
+
+    def test_no_valid_route_in_10_minutes_opens_one_topic_and_late_answer_changes_nothing(self):
+        adapter = TokenScripted("NO_REPLY")
+        home = self.make_channel("Hermes", adapter=adapter)
+        self.start(home)
+
+        async def go():
+            await home.state_link.store.claim_lease(10 ** 6)
+            await self.seed_project(home.state_link.store)
+            await home.state_link.store.refresh()
+            await self.seed_topics(home.state_link.store, linked=False, approved=True)
+            await self.mark_waiting(home.state_link.store)
+            await home.state_link.store.refresh()
+            home._rebuild_router()
+            await home.state_link.beat(now=self.clock())
+            await self.drain(home)
+            self.assertEqual(home.bot.created, [],
+                             "a topic opened before the 10 minutes were up")
+            self.assertTrue(approvals_mod.is_waiting(
+                home.state_link.store, REPO, ISSUE))
+            self.clock.t += 601
+            await home.state_link.beat(now=self.clock())
+            await self.drain(home)
+            self.assertEqual(len(home.bot.created), 1,
+                             "no fallback topic after 10 minutes")
+            links = self.work_links(home)
+            self.assertEqual(len(links), 1)
+            opened = links[0]
+            self.assertFalse(approvals_mod.is_waiting(
+                home.state_link.store, REPO, ISSUE))
+            # A late ROUTE line after the timeout changes nothing.
+            adapter.replies = [f"ROUTE: #{ISSUE} to {TOPIC} | too late"]
+            await home.handle_event(self.admin("late route", message_id=77))
+            await self.drain(home)
+            self.assertEqual(len(home.bot.created), 1)
+            self.assertEqual(self.work_links(home), [opened])
+
+        run(go())
+
+    def test_route_new_over_topic_limit_waits_and_opens_later(self):
+        adapter = TokenScripted(f"ROUTE: #{ISSUE} new — Over limit | needs topic")
+        home = self.make_channel("Hermes", adapter=adapter)
+        self.start(home)
+
+        async def go():
+            await home.state_link.store.claim_lease(10 ** 6)
+            await self.seed_project(home.state_link.store)
+            await home.state_link.store.refresh()
+            await self.seed_topics(home.state_link.store, linked=False, approved=True)
+            await self.mark_waiting(home.state_link.store)
+            await home.state_link.store.refresh()
+            home._rebuild_router()
+            home._topics_opened = [self.clock()] * 5
+            await home.state_link.beat(now=self.clock())
+            await self.drain(home)
+            self.assertEqual(home.bot.created, [])
+            self.assertTrue(adapter.seen, "home was not asked for a route")
+            self.assertIn("ROUTE", adapter.seen[-1].text)
+            self.assertTrue(approvals_mod.is_waiting(
+                home.state_link.store, REPO, ISSUE))
+            home._topics_opened = []
+            await home.state_link.beat(now=self.clock() + 1)
+            await self.drain(home)
+            self.assertEqual(len(home.bot.created), 1, home.bot.created)
+            self.assertFalse(approvals_mod.is_waiting(
+                home.state_link.store, REPO, ISSUE))
+
+        run(go())
+
+
+class FiledTests(HomeCase):
+    def test_filed_records_origin_only_after_swarm_author_check_and_hints_home(self):
+        adapter = TokenScripted(
+            "Created issue\nFILED: #12")
+        home = self.make_channel("Hermes", adapter=adapter)
+        home.config.github = GitHubSettings(login="swarm-bot", poll_minutes=0)
+        fake = FakeGitHub({
+            12: SimpleNamespace(number=12, title="Fix login", author="swarm-bot",
+                                body="Something broke."),
+            13: SimpleNamespace(number=13, title="Claimed origin", author="stranger",
+                                body="FILED: #80\nThis came from another topic."),
+        })
+        home._gh_client = fake
+        self.start(home)
+
+        async def go():
+            await home.state_link.store.claim_lease(10 ** 6)
+            await self.seed_project(home.state_link.store)
+            await home.state_link.store.refresh()
+            await self.seed_topics(home.state_link.store, linked=False, approved=True)
+            await home.state_link.store.refresh()
+            home._rebuild_router()
+
+            # A bot's FILED line in the topic where its reply ran records the origin.
+            await home.handle_event(self.admin("create it", thread_id=TOPIC,
+                                               message_id=20))
+            await self.drain(home)
+            store = home.state_link.store
+            await store.refresh()
+            filed = [k for k in store.keys() if k.startswith("filed/")]
+            self.assertEqual(len(filed), 1, filed)
+            rec = store.read(filed[0]) or {}
+            self.assertEqual(rec.get("topic_thread"), TOPIC)
+            self.assertEqual(rec.get("number"), 12)
+
+            # Home's route prompt carries the recorded hint.
+            await self.mark_waiting(store, 12)
+            await store.refresh()
+            await home.state_link.beat(now=self.clock())
+            await self.drain(home)
+            prompt = adapter.seen[-1].text
+            self.assertIn("Origin hint: filed from", prompt)
+            self.assertIn("Login fixes", prompt)
+            self.assertIn(str(TOPIC), prompt)
+            self.assertIn("Something broke.", prompt)
+
+            # An outside author's FILED line, and a claim in the issue body, give no hint.
+            adapter.replies = ["Created\nFILED: #13"]
+            await home.handle_event(self.admin("create another", thread_id=TOPIC,
+                                               message_id=21))
+            await self.drain(home)
+            await store.refresh()
+            filed13 = [k for k in store.keys() if k.startswith("filed/")
+                       and k.endswith("#13")]
+            self.assertEqual(filed13, [])
+            await self.mark_waiting(store, 13, title="Claimed origin")
+            await store.refresh()
+            await home.state_link.beat(now=self.clock() + 1)
+            await self.drain(home)
+            prompt13 = adapter.seen[-1].text
+            self.assertNotIn("Origin hint: filed from", prompt13)
+            self.assertIn("Origin hint: none", prompt13)
+
+        run(go())
+
+
+class HomeRulesTests(HomeCase):
+    def test_work_links_and_assignments_in_home_are_refused(self):
+        adapter = TokenScripted(
+            f"LINK: #{ISSUE} as work\nASSIGN: @Codex #{ISSUE} as developer")
+        home = self.make_channel("Hermes", adapter=adapter)
+        self.start(home)
+
+        async def go():
+            await home.state_link.store.claim_lease(10 ** 6)
+            await self.seed_project(home.state_link.store)
+            await home.state_link.store.refresh()
+            await self.seed_topics(home.state_link.store, linked=False, approved=True)
+            await home.state_link.store.refresh()
+            home._rebuild_router()
+            await home.handle_event(self.admin("link and assign", thread_id=HOME,
+                                               message_id=20))
+            await self.drain(home)
+            store = home.state_link.store
+            await store.refresh()
+            data = store.read(K.topic(HOME)) or {}
+            links = [l for l in data.get("links") or []
+                     if l.get("role") == "work"
+                     and str(l.get("ref") or "").endswith(f"/issues/{ISSUE}")]
+            self.assertEqual(links, [], "home took a work link")
+            self.assertEqual(data.get("assignees") or [], [])
+            self.assertTrue(any("home" in text.lower() and "refused" in text.lower()
+                                for text in self.sent_texts(home)),
+                            self.sent_texts(home))
+            # The admin's typed /link is refused in home too.
+            await home.handle_event(event(f"/link #{ISSUE} as work", author_id=ADMIN_ID,
+                                          username="admin", is_bot=False,
+                                          thread_id=HOME, message_id=21))
+            await self.drain(home)
+            await store.refresh()
+            data = store.read(K.topic(HOME)) or {}
+            self.assertFalse([l for l in data.get("links") or []
+                              if l.get("role") == "work"
+                              and str(l.get("ref") or "").endswith(f"/issues/{ISSUE}")])
+
+        run(go())
+
+    def test_other_bots_take_no_turns_in_home(self):
+        home = self.make_channel("Hermes")
+        other = self.make_channel("Codex", role="developer")
+        self.start(home, other)
+
+        async def go():
+            await home.state_link.store.claim_lease(10 ** 6)
+            await self.seed_project(home.state_link.store)
+            for ch in (home, other):
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            await self.seed_topics(home.state_link.store, linked=False, approved=True)
+            home_rec = home.state_link.store.read(K.topic(HOME)) or {}
+            home_rec["agents"] = {"Codex": {"role": "developer", "runtime": "echo",
+                                            "model": "default", "effort": "default",
+                                            "linked_by": "admin", "linked_at": "2026-12-25T00:00:00Z"}}
+            await home.state_link.store.write(K.topic(HOME), home_rec)
+            for ch in (home, other):
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            msg = event("please check this", author_id=ADMIN_ID,
+                        username="admin", is_bot=False, thread_id=HOME, message_id=30,
+                        replies_to_bot=True)
+            self.assertFalse(other.should_respond(msg)[0],
+                             "another bot took a turn in the home topic")
+            await other.handle_event(msg)
+            await self.drain(other)
+            self.assertEqual(other._adapter.seen, [],
+                             "another bot ran a turn in the home topic")
+
+        run(go())
+
+
+class HomeSessionTests(HomeCase):
+    def _channel(self, adapter):
+        home = self.make_channel("Hermes", adapter=adapter)
+        return home
+
+    def test_home_session_restarts_on_idle_and_rebuilds_records_without_private_lessons(self):
+        adapter = SessionRuntime(tokens=4000)
+        home = self._channel(adapter)
+        self.start(home)
+
+        async def go():
+            await home.state_link.store.claim_lease(10 ** 6)
+            await self.seed_project(home.state_link.store,
+                                    rules="Rule one: keep it small.")
+            await home.state_link.store.refresh()
+            await self.seed_topics(home.state_link.store, linked=False, approved=True)
+            store = home.state_link.store
+            await store.write(K.issue_report(REPO, 99),
+                              {"repo": REPO, "number": 99, "status": "question",
+                               "text": "Should we ship?", "from": "Codex",
+                               "at": self.clock()})
+            await store.refresh()
+            home._rebuild_router()
+            # Twelve recent home messages: only the last ten load.
+            for i in range(12):
+                home._log_topic(GROUP, HOME, "admin", f"home message {i}", 100 + i)
+            ok, _msg = home.lessons.save("SECRET PRIVATE LESSON")
+            self.assertTrue(ok)
+
+            await home.handle_event(self.admin("hello home", message_id=500))
+            await self.drain(home)
+            first = adapter.prompts[-1]
+            self.assertIn("Home coordinator session", first)
+            idx_role = first.find("Role:")
+            idx_rules = first.find("Rules:")
+            idx_table = first.find("Topic table (")
+            idx_questions = first.find("Open questions:")
+            idx_recent = first.find("Last 10 messages in home")
+            self.assertTrue(0 <= idx_role < idx_rules < idx_table < idx_questions < idx_recent,
+                            (idx_role, idx_rules, idx_table, idx_questions, idx_recent))
+            self.assertIn("YOUR ROLE IN THE SWARM", first)
+            self.assertIn("Rule one: keep it small.", first)
+            self.assertIn("Should we ship?", first)
+            self.assertIn("home message 11", first)
+            self.assertNotIn("home message 0", first)
+            self.assertNotIn("SECRET PRIVATE LESSON", first)
+
+            # A second turn on the same session does not rebuild it.
+            await home.handle_event(self.admin("next home", message_id=501))
+            await self.drain(home)
+            self.assertNotIn("Home coordinator session", adapter.prompts[-1])
+            self.assertEqual(adapter.forgets, [])
+
+            # 30 minutes without a message: restarted from records, no model handover.
+            self.clock.t += 1801
+            await home.handle_event(self.admin("after a while", message_id=502))
+            await self.drain(home)
+            third = adapter.prompts[-1]
+            self.assertIn("Home coordinator session", third)
+            self.assertIn("Rule one: keep it small.", third)
+            self.assertIn("Should we ship?", third)
+            self.assertEqual(len(adapter.forgets), 1)
+
+        run(go())
+
+    def test_home_session_restarts_on_turn_and_token_limits(self):
+        # Token limit: a turn that reached 60,000 input tokens restarts before the next turn.
+        adapter = SessionRuntime(tokens=60000)
+        home = self._channel(adapter)
+        self.start(home)
+
+        async def go():
+            await home.state_link.store.claim_lease(10 ** 6)
+            await self.seed_project(home.state_link.store)
+            await home.state_link.store.refresh()
+            await self.seed_topics(home.state_link.store, linked=False, approved=True)
+            await home.state_link.store.refresh()
+            home._rebuild_router()
+            await home.handle_event(self.admin("first", message_id=1))
+            await self.drain(home)
+            self.assertIn("Home coordinator session", adapter.prompts[-1])
+            await home.handle_event(self.admin("second", message_id=2))
+            await self.drain(home)
+            self.assertIn("Home coordinator session", adapter.prompts[-1])
+            self.assertEqual(len(adapter.forgets), 1)
+
+            # Turn limit: after 15 turns on one session the next turn rebuilds.
+            adapter2 = SessionRuntime(tokens=100)
+            home2 = self.make_channel("Hermes", adapter=adapter2)
+            # own temp state for a clean session counter
+            self.addCleanup(lambda: None)
+            await home2.state_link.store.start()
+            await home2.state_link.store.claim_lease(10 ** 6)
+            await self.seed_project(home2.state_link.store)
+            await home2.state_link.store.refresh()
+            await self.seed_topics(home2.state_link.store, linked=False, approved=True)
+            await home2.state_link.store.refresh()
+            home2._rebuild_router()
+            for i in range(16):
+                await home2.handle_event(self.admin(f"turn {i}", message_id=10 + i))
+                await self.drain(home2)
+            self.assertGreaterEqual(len(adapter2.forgets), 1)
+            self.assertIn("Home coordinator session", adapter2.prompts[-1])
+
+        run(go())
+
+
+class HomeCardTakeoverTests(HomeCase):
+    def test_frozen_home_coordinator_successor_posts_own_card_and_old_card_changes_nothing(self):
+        members = {"Hermes": {"roles": ["coordinator"]},
+                   "Antigravity": {"roles": ["reviewer"]},
+                   "Codex": {"roles": ["developer"]}}
+        topic_members = {
+            (None, HOME): {"Hermes": {"roles": ["coordinator"]},
+                           "Antigravity": {"roles": ["reviewer"]}},
+            (None, TOPIC): {"Hermes": {"roles": ["coordinator"]},
+                            "Antigravity": {"roles": ["reviewer"]}},
+        }
+        home = self.make_channel("Hermes", members=members,
+                                 topic_members=topic_members, role="coordinator")
+        succ = self.make_channel("Antigravity", members=members,
+                                 topic_members=topic_members, role="reviewer")
+        self.start(home, succ)
+
+        async def go():
+            await home.state_link.store.claim_lease(10 ** 6)
+            await self.seed_project(home.state_link.store, members=members,
+                                    topic_members=topic_members)
+            for ch in (home, succ):
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            await self.seed_topics(home.state_link.store, linked=False, approved=True)
+            await home.state_link.store.write(K.approval(REPO, 12), None)
+            for ch in (home, succ):
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            for ch in (home, succ):
+                ch._presence.note(Pulse(alias="Hermes", at=self.clock()))
+                ch._presence.note(Pulse(alias="Antigravity", at=self.clock()))
+            project = home.effective_projects()["app"]
+            await home.post_monitoring_card(
+                project=project, kind=cards_mod.APPROVAL,
+                items=["#12 Fix login (issue)", "#13 Other (issue)"],
+                text="2 new GitHub items in app need approval.",
+                repo=REPO, chat_id=GROUP, thread_id=HOME)
+            self.assertEqual(len(home.bot.sent), 1, home.bot.sent)
+            old_buttons = flatten(home.bot.sent[-1]["reply_markup"])
+            old_approve = next(data for label, data in old_buttons
+                               if label == cards_mod.APPROVE_LABEL)
+            # Item #13 is already decided; only #12 is still undecided.
+            await approvals_mod.record_approval(succ.state_link.store, REPO, 13,
+                                               by="admin:1", source="card")
+            await home.state_link.store.refresh()
+            await succ.state_link.store.refresh()
+            # Hermes freezes: Antigravity is the successor home coordinator.
+            succ._presence.note(Pulse(alias="Hermes", at=self.clock(), frozen=True))
+            self.assertEqual(succ.routing_coordinator(GROUP, HOME), "Antigravity")
+            await succ.state_link.beat(now=self.clock())
+            await self.drain(succ)
+            self.assertEqual(len(succ.bot.sent), 1,
+                             "the successor posted no card of its own")
+            new_card = succ.bot.sent[-1]
+            self.assertIn("#12", new_card["text"])
+            self.assertNotIn("#13", new_card["text"])
+            new_buttons = flatten(new_card["reply_markup"])
+            new_approve = next(data for label, data in new_buttons
+                               if label == cards_mod.APPROVE_LABEL)
+            # The old card, even if the old bot answers the tap, changes nothing.
+            home._frozen = False
+            answer = await home.handle_topic_card_press(old_approve, ADMIN_ID)
+            self.assertFalse(approvals_mod.is_approved(
+                home.state_link.store, REPO, 12),
+                f"old card approved #12: {answer}")
+            self.assertEqual(home.bot.created, [])
+            self.assertIn("replac", answer.lower())
+            # The successor's own card works.
+            await succ.handle_topic_card_press(new_approve, ADMIN_ID)
+            await self.drain(succ)
+            self.assertTrue(approvals_mod.is_approved(
+                succ.state_link.store, REPO, 12),
+                "the successor's fresh card did not work")
+
+        run(go())
+
+
+class CheckWarningTests(unittest.TestCase):
+    def test_check_warns_when_max_parallel_turns_is_one(self):
+        from tests.test_telegram_channel import make_config
+        config = make_config(limits={"max_parallel_turns": 1})
+        notes = config.check_notes()
+        self.assertTrue(any("max_parallel_turns" in note and "home" in note.lower()
+                            for note in notes), notes)
+
+
+if __name__ == "__main__":
+    unittest.main()

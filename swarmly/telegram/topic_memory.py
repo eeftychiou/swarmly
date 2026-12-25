@@ -169,6 +169,16 @@ class TopicMemory:
     #: What a hand-over shows of the last round, and the cap on the whole block.
     ROUND_PROGRESS, ROUND_RECENT, ROUND_CHARS = 6, 3, 1200
 
+    def recent(self, chat_id: int, thread_id: Optional[int], *,
+               limit: int = 10, exclude_id: Optional[int] = None) -> List[Entry]:
+        """The last *limit* messages of this discussion, oldest first (#983)."""
+        topic = self._topics.get((int(chat_id), thread_id))
+        if not topic:
+            return []
+        entries = [e for e in topic["log"]
+                   if exclude_id is None or e[0] != exclude_id]
+        return entries[-max(0, int(limit)):]
+
     def round_state(self, chat_id: int, thread_id: Optional[int], *,
                     limit: int = ROUND_CHARS) -> str:
         """The last round in this discussion, as a short block for a hand-over (§6.3, 5.5).

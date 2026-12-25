@@ -95,6 +95,8 @@ class RegistryShadow:
         #: context id -> turns run since the last write that recorded them. The total lives
         #: in the store (so a restart keeps it); this is only what is not written yet.
         self.turns: Dict[str, int] = {}
+        #: context id / topic -> input tokens of the last turn (#983).
+        self.last_tokens: Dict[str, int] = {}
 
     # -- small readers ---------------------------------------------------------------------
     @property
@@ -221,15 +223,19 @@ class RegistryShadow:
             # Nothing to say yet: no turn here, and (for a derived id) no session either --
             # claude_thread has an id for every topic, used or not (review).
             return None
+        key = context or str(thread)
         if record.session_id is not None and session is not None \
                 and session != record.session_id:
             record.rotations += 1                       # a new session replaced the old one
             record.started_at = now_iso(self.clock)
             record.turns = 0                            # this beat's turns ran on the new one
+            record.input_tokens = self.last_tokens.get(key)
         elif record.session_id is None and session is not None:
             record.started_at = record.started_at or now_iso(self.clock)
         record.session_id = session if session is not None else record.session_id
         record.turns += pending
+        if key in self.last_tokens:
+            record.input_tokens = self.last_tokens[key]
         return record.to_dict()
 
     def _topic(self, store: "StateStore", thread: int, name: Optional[str],
@@ -291,12 +297,15 @@ class RegistryShadow:
         """
         topic.links = [link for link in topic.links if link.added_by != "legacy"]
 
-    def turn_done(self, context: Optional[str], thread: Optional[int]) -> None:
-        """A turn ended in a topic: count it (written at the next beat)."""
+    def turn_done(self, context: Optional[str], thread: Optional[int],
+                  tokens: Optional[int] = None) -> None:
+        """A turn ended in a topic: count it and keep its input tokens (#983)."""
         if thread is None:
             return
         key = context or str(thread)
         self.turns[key] = self.turns.get(key, 0) + 1
+        if isinstance(tokens, int) and not isinstance(tokens, bool) and tokens >= 0:
+            self.last_tokens[key] = int(tokens)
 
     # -- /topics ---------------------------------------------------------------------------
     @staticmethod

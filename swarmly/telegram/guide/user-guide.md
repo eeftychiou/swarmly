@@ -189,7 +189,8 @@ CONTROL line. Monitoring off stops repo CI wakes, rulebook PR checks, the notifi
 backstop and tracking-close wakes; per-PR CI watches still work. The first poll records a
 baseline and wakes nobody; new items wake the coordinator once in the project's home topic,
 or post one General card with Open topic/Dismiss when no home topic is set (with home
-coordination on, the approval card's Approve opens a topic instead; see that section). The live cap
+coordination on, the approval card's Approve routes via home or opens a topic; see that
+section). The live cap
 `limits.monitor_turns_per_hour` defaults to 4 (`0` turns monitoring wakes off);
 `/monitor_turns@bot <n>` sets it, and excess events batch into one digest for the next
 allowed turn. The same cap value also holds comment-driven turns, counted separately from
@@ -202,11 +203,35 @@ its first member is assigned.
 - Commands: `/project home-coordination <key> on|off`
 Home coordination is off by default. `/project home-coordination webapp on` (or the dashboard's
 **Home coordination** switch) turns it on for one project. Approval cards then offer
-**Approve**, **Choose topic** and **Dismiss**: Approve marks the issue waiting and code opens a
-new topic built from the issue, Choose topic lets the admin pick an existing project topic or
-open a new one, and an issue already open work asks whether to use that topic or open a new
-one. The hourly limit of five new topics still applies; an issue over it waits. Turning it on
-asks for a second tap.
+**Approve**, **Choose topic** and **Dismiss**: Approve marks the issue waiting; when the
+project has a home topic and home coordinator, home answers with a ROUTE line and code checks
+and carries it out, while without a home topic code opens a new topic built from the issue.
+Choose topic lets the admin pick an existing project topic or open a new one, and an issue
+already open work asks whether to use that topic or open a new one. The hourly limit of five
+new topics still applies; an issue over it waits. Turning it on asks for a second tap.
+
+## Coordinate a project from its home topic
+- Keywords: home coordinator, topic table, route, filed, home topic, session restart, successor cards
+- Commands: `/project home <key>`, `/project home-coordination <key> on|off`
+Home's coordinator oversees the project and does no work there: only it takes turns in the
+home topic, and work links and assignments there are refused. On each read code builds a topic
+table from the store with one line per open topic (items, phase and assignee, waits, activity,
+and the coordinator session size from each bot's last-turn input tokens). For a waiting
+approved issue home replies `ROUTE: #N new — <title> | <why>` or
+`ROUTE: #N to <topic id> | <why>`; code checks at that moment that the issue is approved, the
+target is an open topic of the same project and not home, and the five-new-topics hourly limit
+applies. With no valid ROUTE in 10 minutes code opens one new topic itself, and a late answer
+changes nothing; if the chosen topic closes first the issue goes back to waiting and home is
+asked again. Home normally sends an issue filed from a topic back there unless it is
+complicated or that topic is closed, blocked or too full. A bot that creates an issue adds
+`FILED: #N` to its reply; code records the origin topic only after checking a swarm GitHub
+account created the issue, and home gets it as a hint only — a claim in the issue text gives
+no hint. Home's session restarts after 30 minutes without a message, 15 turns or 60,000 input
+tokens, never mid-turn, rebuilt from records in order (role, admin rules, project memory,
+topic table, open questions, last 10 home messages) with no model-written summary and without
+the bot's private lessons. When the home coordinator freezes, its successor posts its own
+cards for undecided items and the old cards change nothing. `check` warns when
+`limits.max_parallel_turns` is 1.
 
 ## Send messages between home and topics
 - Keywords: instruct, handover, report, message, receipt, delivery receipt, handover note, home topic, topic coordinator

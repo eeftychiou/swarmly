@@ -27,6 +27,9 @@ TOPIC = 42
 def _enable(channel):
     project = channel.effective_projects()["app"]
     project.home_coordination = True
+    # Slice 5 (#983) hands routing to the home coordinator when a project has a home topic;
+    # these slice-2 tests cover the no-home-topic fallback where code opens the topic itself.
+    project.home_topic = None
     return project
 
 
