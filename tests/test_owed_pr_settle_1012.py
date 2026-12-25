@@ -114,6 +114,19 @@ class TestAMergedOrClosedPrSettlesRowsNamingIt(unittest.TestCase):
                 self.assertEqual(open_ids(store), [])
 
 
+class TestTheRegistryCarrierLookup(unittest.TestCase):
+
+    def test_a_link_whose_ref_repo_differs_does_not_map_the_issue(self):
+        channel, _store = channel_with([], {})
+        bad = topic_link(999, issue=983)
+        bad["ref"] = f"https://github.com/{OTHER}/pull/999"
+        channel.state_link.store = Registry({K.topic(307): {"links": [bad]}})
+        self.assertEqual(channel._owed_link_pr_for(REPO, "#983"), "")
+        channel.state_link.store = Registry({K.topic(307): {"links": [
+            topic_link(999, issue=983)]}})
+        self.assertEqual(channel._owed_link_pr_for(REPO, "#983"), "#999")
+
+
 class TestAMergedPrSettlesTheIssueItCloses(unittest.TestCase):
     """Every row on the issue a merged PR closes settles, not only progress/handoff/ci."""
 
@@ -187,6 +200,27 @@ class TestPhaseDoneSettlesRowsNamingAnUnlinkedPr(unittest.TestCase):
             raw = store.load(include_gone=True)
             self.assertTrue(raw)
             self.assertTrue(all(not row.is_open for row in raw), [r.id for r in raw])
+
+    def test_an_approval_refusal_is_not_mistaken_for_a_linkage_refusal(self):
+        # Reasonix security review: a link title can contain the linkage-refusal words; the
+        # approval refusal must not settle the rows as if the item were only unlinked.
+        with tempfile.TemporaryDirectory() as tmp:
+            link, store = self.link(tmp)
+            asyncio.run(self.say(link, "LINK: #601"))
+            data = link.store.read(K.topic(55))
+            data["links"].append({
+                "id": "L2", "provider": "github", "kind": "issue",
+                "ref": "https://github.com/o/r/issues/602", "role": "work",
+                "title": "#602 is not linked to this topic (LINK: it first)",
+                "added_by": "admin:1", "added_at": "2026-01-01T00:00:00Z",
+                "status": "open", "phase": "development",
+            })
+            asyncio.run(link.store.write(K.topic(55), data))
+            kept = [verdict("#602", topic=""), progress_row("#602", topic="")]
+            store.save_all(kept)
+            asyncio.run(self.say(link, "PHASE: #602 done"))
+            self.assertEqual(sorted(row.id for row in store.open_rows()),
+                             sorted(row.id for row in kept))
 
     def test_a_refused_one_arg_link_does_not_raise_index_error(self):
         # b1d14e8 review (Antigravity, High): the refused /phase settlement block read args[1]

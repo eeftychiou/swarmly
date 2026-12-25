@@ -1815,13 +1815,18 @@ class StateLink:
 
     @staticmethod
     def _linkage_refusal(said: Any) -> bool:
-        """Whether a PHASE refusal is only that its ref is not a linked work item (#1012)."""
+        """Whether a PHASE refusal is only that its ref is not a linked work item (#1012).
+
+        Matched against the registry ops' exact refusal shapes, never a substring: a link
+        title is untrusted text and could contain those words inside an approval refusal.
+        """
         text = str(said or "").strip().lower()
         if not text.startswith("refused:"):
             return False
         reason = text[len("refused:"):].strip()
-        return ("is not linked to this topic" in reason
-                or "link, not a work item" in reason)
+        return bool(
+            re.fullmatch(r"\S+ is not linked to this topic \(link: it first\)", reason)
+            or re.fullmatch(r"l\d+ is (?:reference|tracking) link, not a work item", reason))
 
     def _refused_phase_done_items(self, topic: Any, lines: list,
                                   done: list) -> List[str]:
