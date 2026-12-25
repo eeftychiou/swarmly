@@ -923,8 +923,10 @@ admin a question. It reports the refusal on the drift inbox with structured deta
 `branch`, the exact offending head, the files, the subject, who pushed); the transport's beat
 posts **one card** in the reporting bot's topic. The same card also posts as soon as an open
 PR touching a protected path is seen with its head known (a GitHub poll, or a bot naming or
-linking the PR in a topic), so a coordinator that correctly waits for approval does not need a
-refused merge first (#774). The card carries:
+linking the PR in a topic — a `github.com/.../pull/N` URL, an `owner/repo#N` ref such as the
+coordinator's `LINK:` line uses, or a bare `#N` in a project-bound topic, #1001), so a
+coordinator that correctly waits for approval does not need a refused merge first (#774). The
+card carries:
 
 - the card reads without a commit id: repo#PR and PR title, author, the protected files, who
   asked, and the head **short** (7) for the record only;

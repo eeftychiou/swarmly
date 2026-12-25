@@ -809,6 +809,72 @@ class ProactiveCardTests(unittest.TestCase):
             self.assertEqual(len(reads), 2)
             self.assertEqual(channel.bot.edits, [])
 
+    @staticmethod
+    def _view_998():
+        return ProactiveCardTests.view(
+            head="69959a3a6e347b8cf426fe65e7de0fd18e784d2b",
+            title="Require design compliance and edge-case checks in reviewer prompts",
+            files=("docs/telegram/PROTOCOL.md",
+                   "swarmly/telegram/guide/user-guide.md",
+                   "swarmly/telegram/roles/qa-tester.md",
+                   "swarmly/telegram/roles/reviewer.md",
+                   "swarmly/telegram/roles/security-reviewer.md",
+                   "tests/test_roles.py"))
+
+    def test_a_coordinator_link_line_for_pr_998_posts_one_card_and_lists_it(self):
+        """#1001: the coordinator links #998 as owner/repo#N, not only a /pull/ URL."""
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            channel._admin_inbox_thread_id = 999
+            view = self._view_998()
+            channel._gh_client = SimpleNamespace(pr_view=lambda repo, number: view)
+            text = ("LINK: eeftychiou/swarmly#998 as work — Require design compliance "
+                    "and edge-case checks in reviewer prompts")
+
+            async def announce():
+                await channel.send(text, chat_id=GROUP, thread_id=309)
+                pending = [t for t in list(channel._self_tasks) if not t.done()]
+                if pending:
+                    await asyncio.gather(*pending)
+
+            with mock.patch("swarmly.github.watch.register_ci_watch") as watch:
+                run(announce())
+            cards = [sent for sent in channel.bot.sent
+                     if sent.get("text", "").startswith("🔐 Approval needed")]
+            self.assertEqual(len(cards), 1, channel.bot.sent)
+            self.assertEqual(cards[0]["chat_id"], GROUP)
+            self.assertEqual(cards[0]["message_thread_id"], 999)
+            self.assertIn("eeftychiou/swarmly#998", cards[0]["text"])
+            self.assertIn("<code>69959a3</code>", cards[0]["text"])
+            self.assertIn("swarmly/telegram/roles/reviewer.md", cards[0]["text"])
+            pointers = [sent for sent in channel.bot.sent
+                        if "Approval card posted in Admin inbox" in sent.get("text", "")]
+            self.assertEqual(len(pointers), 1, channel.bot.sent)
+            self.assertEqual(pointers[0]["message_thread_id"], 309)
+            self.assertEqual(watch.call_count, 1)
+
+            # A later turn naming the same PR does not repeat the card, and the poll
+            # hook for the same open head finds the existing card.
+            with mock.patch("swarmly.github.watch.register_ci_watch"):
+                run(announce())
+            run(channel._approval_check_pr("eeftychiou/swarmly", 998, view=view))
+            self.assertEqual(
+                len([sent for sent in channel.bot.sent
+                     if sent.get("text", "").startswith("🔐 Approval needed")]), 1)
+            reply = run(channel._handle_approve(event(
+                "/approve list", author_id=ADMIN_ID, username="admin", is_bot=False,
+                message_id=12)))
+            self.assertIn("Cards waiting (1):", reply)
+            self.assertIn("eeftychiou/swarmly#998 head 69959a3", reply)
+            self.assertIn("live card", reply)
+
+    def test_pr_refs_reads_an_owner_repo_hash_reference(self):
+        from swarmly.telegram.channel import pr_refs
+        text = ("LINK: eeftychiou/swarmly#998 as work — Require design compliance "
+                "and edge-case checks in reviewer prompts")
+        self.assertEqual(pr_refs(text, default_repo="eeftychiou/swarmly"),
+                         [("eeftychiou/swarmly", 998)])
+
     def test_a_non_protected_or_already_approved_pr_gets_no_proactive_card(self):
         from swarmly.github.client import PR as PRView
         with TemporaryDirectory() as tmp:

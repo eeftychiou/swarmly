@@ -28793,12 +28793,24 @@ class AgentChannel:
                         continue
         return ids
 
+    def _project_for_refs(self, chat_id: int, thread_id: Optional[int]) -> Optional[Any]:
+        """The project a topic belongs to, including a store binding the router has not seen."""
+        project = self.router.project_for(chat_id, thread_id)
+        if project is None:
+            owning = getattr(self, "_project_owning_topic", None)
+            if callable(owning):
+                try:
+                    project = owning(int(chat_id), thread_id)
+                except Exception:                  # noqa: BLE001 - a ref scan, not a turn
+                    project = None
+        return project
+
     def _spawn_approval_refs(self, text: str, chat_id: int,
                              thread_id: Optional[int]) -> None:
         """Check PR refs named by a command for approval cards; no CI watch side effect."""
         if not text or not self.config.github or self.config.github.poll_minutes <= 0:
             return
-        project = self.router.project_for(chat_id, thread_id)
+        project = self._project_for_refs(chat_id, thread_id)
         for repo, number in pr_refs(
                 text, project.repo if project is not None else "",
                 topic_ids=self._known_topic_ids(chat_id, thread_id)):
@@ -28807,14 +28819,15 @@ class AgentChannel:
     def _watch_ci(self, text: str, chat_id: int, thread_id: Optional[int]) -> None:
         """Watch the checks of a pull request this agent talks about (issue #24).
 
-        A reply that names a PR — a ``github.com/<owner>/<repo>/pull/<n>`` link, or a ``#<n>``
-        ref in a topic bound to a project — means the agent is waiting on that PR's CI. The
-        GitHub poll then asks for the PR's checks and wakes the agent with one turn when they
-        finish; the watch is recorded on disk, so a restart neither forgets it nor repeats it.
+        A reply that names a PR — a ``github.com/<owner>/<repo>/pull/<n>`` link, an
+        ``owner/repo#<n>`` ref, or a ``#<n>`` ref in a topic bound to a project — means the
+        agent is waiting on that PR's CI. The GitHub poll then asks for the PR's checks and
+        wakes the agent with one turn when they finish; the watch is recorded on disk, so a
+        restart neither forgets it nor repeats it.
         """
         if not text or not self.config.github or self.config.github.poll_minutes <= 0:
             return
-        project = self.router.project_for(chat_id, thread_id)
+        project = self._project_for_refs(chat_id, thread_id)
         for repo, number in pr_refs(
                 text, project.repo if project is not None else "",
                 topic_ids=self._known_topic_ids(chat_id, thread_id)):
@@ -30500,15 +30513,20 @@ class _PendingSplit:
 #: A pull request link, whose own repository is what the watch uses: a bot may report on a PR
 #: in a project this topic is not bound to.
 _PR_URL = re.compile(r"(?i)https?://(?:www\.)?github\.com/([\w.-]+/[\w.-]+)/pull/(\d{1,7})\b")
+#: A short repository reference as the coordinator writes it in a ``LINK:`` line or prose:
+#: ``owner/repo#998``. It carries its own repository, like a link, so it needs no topic binding.
+_REPO_HASH_REF = re.compile(
+    r"(?<![\w/.-])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d{1,7})\b")
 
 
 def pr_refs(text: str, default_repo: str = "", topic_ids=()) -> List[Tuple[str, int]]:
     """The pull requests *text* names, as ``(repo, number)`` (issue #24).
 
-    A link carries its own repository; a bare ``#12`` or ``/pull/12`` ref is a PR of
-    *default_repo*, the topic's project. Order is kept and duplicates dropped, so one message
-    naming the same PR twice is one watch. Known *topic_ids* and ``tg-<id>`` tokens are
-    excluded so topic thread ids are never watched as PRs (#885).
+    A link or an ``owner/repo#998`` ref carries its own repository; a bare ``#12`` or
+    ``/pull/12`` ref is a PR of *default_repo*, the topic's project. Order is kept and
+    duplicates dropped, so one message naming the same PR twice is one watch. Known
+    *topic_ids* and ``tg-<id>`` tokens are excluded so topic thread ids are never watched as
+    PRs (#885).
     """
     text = text or ""
     skip: Set[int] = set()
@@ -30520,6 +30538,7 @@ def pr_refs(text: str, default_repo: str = "", topic_ids=()) -> List[Tuple[str, 
     for tid in re.findall(r"\btg-(\d{1,7})\b", text):
         skip.add(int(tid))
     found: List[Tuple[str, int]] = [(repo, int(number)) for repo, number in _PR_URL.findall(text)]
+    found.extend((repo, int(number)) for repo, number in _REPO_HASH_REF.findall(text))
     if default_repo:
         bare = _PR_URL.sub(" ", text)
         for number in re.findall(r"(?:(?<![\w/])#|/pull/)(\d{1,7})\b", bare):
