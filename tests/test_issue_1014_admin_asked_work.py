@@ -262,6 +262,7 @@ class AdminRequestApprovalTests(unittest.IsolatedAsyncioTestCase):
             await channel.handle_event(
                 _admin("Please work on the export worker", mid=1))
             await drain(channel)
+            self.assertEqual(len(adapter.prompts), 1)
             self.assertEqual(_refs(channel), [])
             for repo, number in ((REPO, 530), (REPO, 531), ("other/repo", 532)):
                 self.assertFalse(
@@ -278,6 +279,7 @@ class AdminRequestApprovalTests(unittest.IsolatedAsyncioTestCase):
             await channel.handle_event(
                 _admin("What do you think about the export worker?", mid=1))
             await drain(channel)
+            self.assertEqual(len(adapter.prompts), 1)
             self.assertEqual(_refs(channel), [])
             self.assertFalse(
                 approvals_mod.is_approved(channel.state_link.store, REPO, 541))
@@ -293,6 +295,7 @@ class AdminRequestApprovalTests(unittest.IsolatedAsyncioTestCase):
             await channel.handle_event(
                 _admin("> Please work on the export worker\n\nWhat next?", mid=1))
             await drain(channel)
+            self.assertEqual(len(adapter.prompts), 1)
             self.assertEqual(_refs(channel), [])
             self.assertFalse(
                 approvals_mod.is_approved(channel.state_link.store, REPO, 551))
@@ -307,9 +310,24 @@ class AdminRequestApprovalTests(unittest.IsolatedAsyncioTestCase):
             await channel.handle_event(
                 _admin("Let's discuss the export worker", mid=1))
             await drain(channel)
+            self.assertEqual(len(adapter.prompts), 1)
             self.assertEqual(_refs(channel), [])
             self.assertFalse(
                 approvals_mod.is_approved(channel.state_link.store, REPO, 552))
+
+    async def test_a_status_line_from_the_admin_approves_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            channel, client, _group, _sent = await make_env(tmp)
+            adapter = TurnAdapter(
+                "LINK: #555 as work",
+                on_respond=_create_issue_reply(client, numbers=[555]))
+            channel._adapter_for = lambda chat, thread: adapter
+            await channel.handle_event(_admin("Design done", mid=1))
+            await drain(channel)
+            self.assertEqual(len(adapter.prompts), 1)
+            self.assertEqual(_refs(channel), [])
+            self.assertFalse(
+                approvals_mod.is_approved(channel.state_link.store, REPO, 555))
 
     async def test_a_pull_request_is_not_approved_by_rule_1(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -325,6 +343,7 @@ class AdminRequestApprovalTests(unittest.IsolatedAsyncioTestCase):
             await channel.handle_event(
                 _admin("Please work on the export worker", mid=1))
             await drain(channel)
+            self.assertEqual(len(adapter.prompts), 1)
             self.assertEqual(_refs(channel), [])
             self.assertFalse(
                 approvals_mod.is_approved(channel.state_link.store, REPO, 580))
@@ -341,6 +360,7 @@ class AdminRequestApprovalTests(unittest.IsolatedAsyncioTestCase):
             await channel.handle_event(
                 _admin("Please work on the export worker", mid=1))
             await drain(channel)
+            self.assertEqual(len(adapter.prompts), 1)
             self.assertEqual(_refs(channel), [])
             self.assertTrue(approvals_mod.is_denied(channel.state_link.store,
                                                     REPO, 570))
@@ -522,6 +542,20 @@ class AdminRequestClassifierTests(unittest.TestCase):
             "Please work on the export worker, not the old one",
             "Please work on the export worker and don't touch billing",
             "Please fix the export worker",
+            "Please fix the failed job",
+            "Please review the updated PR",
+            "Please add a feed endpoint",
+            "Can you fix the failed test?",
+            "Please fix what is broken",
+            "Fix the failed job",
+            "Review the options",
+            "Plan the migration",
+            "Implement the export worker",
+            "work on #500",
+            "work on 501",
+            "work on X",
+            "Please fix the following issues:",
+            "@Claude_obot yes, go ahead",
             "Please do it",
             "Do it",
         ):
@@ -549,6 +583,39 @@ class AdminRequestClassifierTests(unittest.TestCase):
             "Work on the export worker started yesterday",
             "Plan approved",
             "Fix has been deployed",
+            "Design done",
+            "Fix pending",
+            "Work on X done",
+            "Build green",
+            "Review complete",
+            "Fix in progress",
+            "Work on X, Y, and Z is in progress",
+            "Plan for X and Y looks good",
+            "Work on X, design is unclear",
+            "Work on X and design is unclear",
+            "Plan that looks good",
+            "Design that is unclear",
+            "Work on X is next",
+            "Work on X will happen",
+            "Please work on the export worker. Actually don't.",
+            "Please work on the export worker, never mind.",
+            "Open issue: auth timeout",
+            "Open the issue: auth timeout",
+            "Design notes: auth timeout",
+            "Design notes",
+            "Plan revised",
+            "Build succeeded",
+            "Work on X revised yesterday",
+            "Review pending PRs",
+            "Build passing",
+            "Review underway",
+            "Plan for X and Y",
+            "Design notes for parser",
+            "Open question about auth",
+            "Review open PRs",
+            "Plan open PRs",
+            "Fix bug",
+            "Create tracking issue",
             "Please fix",
             "Please work on",
         ):

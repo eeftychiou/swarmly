@@ -114,15 +114,15 @@ _WORK_REQUEST_PREFIX = (
     r"(?:please\s+)?(?:i\s+want\s+you\s+to|i'd\s+like\s+you\s+to|i\s+need\s+you\s+to|"
     r"let's|lets|go\s+ahead\s+and)\s+|please\s+|you\s+should\s+|just\s+)?"
 )
-_WORK_REQUEST_OPENER = re.compile(rf"(?i)^\s*{_WORK_REQUEST_PREFIX}(?:{_WORK_ACTIONS})\b")
+_WORK_REQUEST_OPENER = re.compile(
+    rf"(?i)^\s*(?P<prefix>{_WORK_REQUEST_PREFIX})(?P<action>{_WORK_ACTIONS})\b")
 _GO_AHEAD_ONLY = re.compile(
-    r"(?i)^\s*(?:(?:yes|yeah|yep|ok|okay|sure)[\s,!.-]+)?(?:please\s+)?"
-    r"(?:go\s+ahead|proceed|do\s+it)[\s,!.-]*(?:please)?\s*[.!]*\s*$")
-#: A declarative sentence can start with the same word as a work verb ("Plan looks good",
-#: "Fix is in progress", "Design is unclear", "Work on X was discussed earlier").  A copula,
-#: auxiliary, finite present verb or past tense after the action phrase means it is a
-#: statement about work, not an imperative request (#1014 security review).
-_AFTER_ACTION_DECLARATIVE = re.compile(
+    r"(?i)^(?:yes|yeah|yep|ok|okay|sure)?[,!.\s-]*(?:please\s+)?"
+    r"(?:go\s+ahead|proceed|do\s+it)(?:[\s,.]*please)?[\s,.!-]*$")
+#: Words that only follow a copula/auxiliary or say what state work is in; after the action
+#: phrase they turn the sentence into a statement ("Work on X is in progress", "Design
+#: done", "Fix pending", "Build green", "Review complete") rather than an imperative (#1014).
+_DECLARATIVE_MARKERS = re.compile(
     r"(?i)\b(?:is|are|was|were|am|be|been|being|"
     r"seems?|looks?|sounds?|feels?|appears?|remains?|becomes?|became|"
     r"has|have|had|does|did|will|would|shall|should|can|could|may|might|must|"
@@ -130,9 +130,98 @@ _AFTER_ACTION_DECLARATIVE = re.compile(
     r"got|gets?|went|came|ran|made|took|gave|saw|said|found|kept|sent|held|built|"
     r"wrote|began|brought|thought|told|happened|knew|grew|drew|chose|spoke|broke|"
     r"fell|felt|lost|met|paid|rose|sat|stood|taught|threw|won|"
-    r"[A-Za-z]{2,}ed)\b")
-#: Words after the action that are only politeness/filler, not an object (#1014).
+    r"ships?|lands?|blocks?|waits?|depends?|happens?|arrives?|launches?|"
+    r"expects?|requires?)\b")
+_STATUS_WORDS = frozenset({
+    "done", "pending", "green", "red", "yellow", "amber", "complete", "completed",
+    "approved", "merged", "started", "finished", "failed", "passed", "passing",
+    "failing", "ready", "unclear", "clear", "good", "bad", "ok", "okay", "fine",
+    "final", "blocked", "open", "closed", "underway", "progress", "waiting",
+    "working", "running", "stale", "broken", "fixed", "shipped", "deployed",
+    "drafted", "reviewed", "tested", "updated", "overdue",
+})
+_STATUS_PHRASE = re.compile(
+    r"(?i)\b(?:in\s+(?:progress|review|development|testing|qa|flight|production)|"
+    r"under\s*way)\b")
+_TIME_AFTER_STATUS = frozenset({
+    "yesterday", "today", "tomorrow", "tonight", "earlier", "already", "recently",
+    "before", "ago", "later", "now", "just", "last", "next",
+})
+_PREDICATE_PREPOSITIONS = frozenset({
+    "by", "with", "for", "in", "on", "at", "to", "into", "since", "until",
+})
+_RELATIVE_RE = re.compile(
+    r"(?i)\b(?:what|which|who|whom|whose|that|where|when|why|how)\b")
+_FUSED_RELATIVE = frozenset({"what", "who", "whom", "whose"})
 _ACTION_FILLER = frozenset({"please", "kindly", "now", "asap", "soon"})
+_PRONOUN_OBJECTS = frozenset({
+    "it", "this", "that", "these", "those", "them", "me", "us", "him", "her",
+    "what", "who", "whom", "whose",
+})
+#: A bare single-word action ("Design ...", "Plan ...") without a request prefix is only
+#: an imperative when its object is introduced like one (determiner, pronoun, ref, proper
+#: noun); otherwise it is commonly a heading or noun phrase ("Design notes", "Plan for X").
+_OBJECT_STARTERS = frozenset({
+    "the", "a", "an", "this", "that", "these", "those", "it", "them", "me", "us", "him",
+    "her", "all", "each", "every", "some", "any", "no", "our", "your", "my", "its",
+    "their", "both", "one", "two", "three", "new", "next", "current", "existing",
+    "following", "below", "what", "who", "whom", "whose",
+})
+_COLON_NOT_URL = re.compile(r":(?!//)")
+#: A later retraction makes the message unclear, so it approves nothing (#1014).
+_RETRACTION = re.compile(
+    r"(?i)\b(?:never\s*mind|on\s+second\s+thought|forget\s+it|"
+    r"actually\s+(?:don'?t|do\s+not|not)|not\s+yet|hold\s+off)\b")
+_TOKEN_RE = re.compile(r"[A-Za-z0-9#/._@'-]+")
+
+
+def _request_tokens(text: str) -> List[str]:
+    out: List[str] = []
+    for raw in _TOKEN_RE.findall(text or ""):
+        token = raw.strip(".,;:!?()[]{}\"'").lower()
+        if token:
+            out.append(token)
+    return out
+
+
+def _chunk_is_statement(chunk: str, *, has_prefix: bool) -> bool:
+    """Whether a comma/conjunction chunk of a request is really a declarative statement."""
+    tokens = [token for token in _request_tokens(chunk)
+              if token not in _ACTION_FILLER]
+    if not tokens:
+        return False
+    relative = _RELATIVE_RE.search(chunk)
+    if relative is not None:
+        marker = relative.group(0).lower()
+        before = [token for token in _request_tokens(chunk[:relative.start()])
+                  if token not in _ACTION_FILLER]
+        after = [token for token in _request_tokens(chunk[relative.end():])
+                 if token not in _ACTION_FILLER and token not in _TIME_AFTER_STATUS]
+        if not before and marker not in _FUSED_RELATIVE and after:
+            return True                        # "Design that is unclear"
+        return False                           # a relative clause attached to the object
+    if _STATUS_PHRASE.search(chunk) or _DECLARATIVE_MARKERS.search(chunk):
+        return True
+    if tokens[0] in _STATUS_WORDS and (not has_prefix or len(tokens) == 1):
+        return True
+    for index, token in enumerate(tokens):
+        predicate = token in _STATUS_WORDS or bool(re.fullmatch(r"[a-z]{2,}ed", token))
+        if not predicate:
+            continue
+        following = tokens[index + 1] if index + 1 < len(tokens) else ""
+        if not following or following in _TIME_AFTER_STATUS \
+                or following in _PREDICATE_PREPOSITIONS or following.endswith("ly"):
+            return True
+    return False
+
+
+def _contains_statement(remainder: str, *, has_prefix: bool) -> bool:
+    """Whether any clause after the action phrase reads as a statement, not an object."""
+    chunks = re.split(r"[,;]|\band\b|\bbut\b|\bor\b", remainder or "")
+    for chunk in chunks:
+        if _chunk_is_statement(chunk, has_prefix=has_prefix):
+            return True
+    return False
 
 
 def _strip_addresses(text: str) -> str:
@@ -403,50 +492,70 @@ def parse_item_refs(text: str, default_repo: str = "",
 
 
 def is_work_request(text: Any) -> bool:
-    """Whether an admin Telegram message clearly asks for work (#1014).
+    """Whether an admin Telegram message is clearly an imperative work request (#1014).
 
-    Only a direct, positive, non-question request counts; blockquotes, fenced code and
-    quoted spans are ignored.  A question, a discussion, a statement *about* work or a
-    negation approves nothing, so the transport falls back to the approval card.
+    Deny by default: only a direct, positive, non-question imperative with an object counts.
+    Questions, discussions, declarative statements and status lines ("Design done", "Fix
+    pending", "Work on X is in progress"), headings, negations, blockquotes, fenced code and
+    quoted spans approve nothing, so the transport falls back to the approval card.
     """
     body = _unquoted(text)
-    if not body.strip():
+    if not body.strip() or _RETRACTION.search(body):
         return False
     for raw_line in body.splitlines():
         line = raw_line.strip()
         if not line:
             continue
-        if _GO_AHEAD_ONLY.match(line):
+        addressed = _strip_addresses(line)
+        if _GO_AHEAD_ONLY.match(addressed) or _GO_AHEAD_ONLY.match(line):
             return True
-        for sentence in _sentences(line):
+        for sentence in _sentences(addressed):
             stripped = _strip_addresses(sentence)
             opener = _WORK_REQUEST_OPENER.match(stripped)
             if _is_question(sentence):
-                # A polite request ("Can you file the issues?") with a work verb is not a
-                # question; every other question sentence is skipped.
+                # A polite request ("Can you fix the failed test?") with a work verb is not
+                # a question; every other question sentence is skipped.
                 polite = bool(re.match(
                     r"(?i)^(?:please\s+)?(?:can|could|would)\s+you\b", stripped))
                 if not (polite and opener is not None):
                     continue
             if opener is None:
                 continue
+            has_prefix = bool((opener.group("prefix") or "").strip())
             remainder = stripped[opener.end():]
-            cut = re.search(r"[,;]|\bbut\b|\band\b", remainder)
-            clause = remainder[:cut.start()] if cut else remainder
-            probe = _UNREQUEST.sub("", clause)
+            first_clause = re.split(r"[,;]|\bbut\b|\band\b", remainder)[0]
+            probe = _UNREQUEST.sub("", first_clause)
             # A negation in the clause carrying the request ("Please do not work on ...")
             # withdraws it; a negation about another item in a later clause ("..., not Y")
             # does not turn a clear request into a question.
             if _UNREQUEST.search(sentence) or _NEGATION.search(probe):
                 continue
-            # Only an imperative with an object: a bare verb ("Please fix"), or a statement
-            # continuing after the action word ("Fix is in progress", "Plan looks good",
-            # "Work on X was discussed"), approves nothing.
-            words = re.findall(r"[A-Za-z0-9#/._@-]+", clause)
-            if not [word for word in words
-                    if word.lower() not in _ACTION_FILLER]:
+            # A colon heading ("Open issue: auth timeout") is not a request unless it
+            # introduces a list ("Please fix the following issues:").
+            if _COLON_NOT_URL.search(remainder) and not _LIST_HINT.search(sentence):
                 continue
-            if _AFTER_ACTION_DECLARATIVE.search(clause):
+            raw_object = [raw.strip(".,;:!?()[]{}\"'")
+                          for raw in _TOKEN_RE.findall(remainder)
+                          if raw.strip(".,;:!?()[]{}\"'").lower() not in _ACTION_FILLER]
+            raw_object = [token for token in raw_object if token]
+            object_tokens = [token.lower() for token in raw_object]
+            if not object_tokens:
+                continue                       # a bare verb ("Please fix") is unclear
+            action_text = str(opener.group("action") or "").strip().lower()
+            if not has_prefix and " " not in action_text:
+                first_object = object_tokens[0]
+                first_raw = raw_object[0]
+                if first_object not in _OBJECT_STARTERS \
+                        and not re.search(r"[#0-9/@.\\-]", first_raw) \
+                        and not any(ch.isupper() for ch in first_raw):
+                    continue                   # heading/noun phrase ("Design notes", "Plan for X")
+            if not has_prefix and len(object_tokens) == 1:
+                only = object_tokens[0]
+                only_raw = raw_object[0]
+                if only not in _PRONOUN_OBJECTS and not re.search(r"[#0-9/@.\\-]", only_raw) \
+                        and not any(ch.isupper() for ch in only_raw):
+                    continue                   # a heading-like lone common noun ("Design notes")
+            if _contains_statement(remainder, has_prefix=has_prefix):
                 continue
             return True
     return False

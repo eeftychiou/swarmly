@@ -219,9 +219,9 @@ and an optional `home_topic`. GitHub polling is per project:
   id). Only an issue (not a PR) is approved, and only the item-approval gate is satisfied:
   designs, protected-path changes and merges keep their own gates. A peer-triggered turn, a
   transport wake, an own brief, a GitHub comment, a quoted or forwarded message, a question,
-  a discussion or a declarative statement about work ("Plan looks good", "Fix is in
-  progress", "Work on X was discussed") approves nothing: only an imperative request with an
-  object counts. An existing issue or one opened by any other account or in another repo
+  a discussion or a declarative statement/status line about work ("Plan looks good", "Design
+  done", "Fix pending", "Work on X is in progress") approves nothing: only an imperative
+  request with an object counts, and anything unclear goes to the card. An existing issue or one opened by any other account or in another repo
   still needs the card or a named Telegram request. An explicit Dismiss or `/unapprove`
   always wins, and if GitHub cannot be read the item stays refused.
 - **Inheritance is checked at link time (#1014).** On `LINK:` (work/tracking), `ASSIGN:` or

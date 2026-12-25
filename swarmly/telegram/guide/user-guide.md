@@ -205,9 +205,10 @@ the GitHub issues a swarm account opens in that topic's project repo during the 
 approved; the record names the admin message it came from. Only the issue is approved —
 designs, protected-path approvals and merges keep their own gates. A peer's message, a
 transport wake, an own brief, a GitHub comment, quoted or forwarded text, a question or a
-discussion or a declarative statement about work ("Plan looks good", "Fix is in progress")
-approves nothing — only an imperative request with an object counts — nor does an existing
-issue or one opened by another account or in another repo. On `LINK:` (work/tracking), `ASSIGN:` or `PHASE:` for an item with no
+discussion or a declarative statement/status line about work ("Plan looks good", "Design
+done", "Fix pending", "Build green") approves nothing — only an imperative request with an
+object counts, and anything unclear goes to the card — nor does an existing issue or one
+opened by another account or in another repo. On `LINK:` (work/tracking), `ASSIGN:` or `PHASE:` for an item with no
 approval record, the transport checks GitHub (author login, `Part of`/`Closes`) and records
 an approved parent's inheritance right then, before any poll; a child of an unapproved or
 dismissed parent, or an unreadable GitHub read, stays refused. Approved items post no
