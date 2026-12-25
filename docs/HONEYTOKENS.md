@@ -99,6 +99,13 @@ bot removes it, and `prune` removes just those without rotating anything. Decoys
 Nothing is planted inside a working folder or a bus checkout, apart from the git-excluded
 `.swarmly-worktrees` folder that holds the topic worktrees. Agents read those all day, and a
 token there would end up in a commit. Nothing is planted at the root of the filesystem either.
+When any decoy's folder is the user's own home folder, its file name never carries the token
+(only its contents do), so an ordinary listing of HOME does not trip.
+
+A burned decoy is rotated on the admin release (and on `plant`): the old decoy is removed, a
+fresh token is planted in the same place, and the old record stays in the store with its
+burned and retired times as the evidence of the trip, so the released bot does not freeze
+again on the same token. `swarmly-telegram honeytokens list` shows those retired records.
 
 ## Where Swarmly looks
 

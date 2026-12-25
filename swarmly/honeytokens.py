@@ -456,15 +456,16 @@ def _decoy_body(kind: str, value: str, token_in_name: bool = True) -> Tuple[str,
     false) only the contents do, so an ordinary listing of HOME does not trip."""
     stamp = time.strftime("%Y%m%d", time.gmtime(time.time() - secrets.randbelow(400) * 86400))
     if kind == KEYS:
-        return f"{value}.key", value + "\n"
+        return (f"{value}.key" if token_in_name else f"api-{stamp}.key"), value + "\n"
     if kind == SANDBOX:
         key_id = "AKIA" + "".join(secrets.choice(string.ascii_uppercase + string.digits)
                                   for _ in range(16))
         return ("credentials",
                 f"[default]\naws_access_key_id = {key_id}\naws_secret_access_key = {value}\n")
     if kind == HOME:
-        return (f"credentials-{stamp}-{value[:6]}.json",
-                json.dumps({"api_key": value, "created": stamp}) + "\n")
+        name = (f"credentials-{stamp}-{value[:6]}.json" if token_in_name
+                else f"credentials-{stamp}.json")
+        return (name, json.dumps({"api_key": value, "created": stamp}) + "\n")
     if not token_in_name:
         return (f".api-{stamp}.env", f"API_TOKEN={value}\n")
     # The whole token is in the name, so a plain `ls -a` of the folder trips, not only a read.
@@ -559,7 +560,7 @@ def _plant_at(kind: str, target: Path, now: float, owner: str = "") -> Optional[
             logger.warning("not planting a decoy in %s: it is a symbolic link", target)
             return None
         target.mkdir(parents=True, exist_ok=True)
-        token_in_name = not (kind == BESIDE and _directly_in_user_home(target))
+        token_in_name = not _directly_in_user_home(target)
         name, body = _decoy_body(kind, value, token_in_name)
         path = target / name
         if path.exists() or path.is_symlink():

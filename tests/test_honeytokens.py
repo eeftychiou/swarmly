@@ -1243,6 +1243,30 @@ class TestHomeFolderDecoy(_Tmp):
         self.assertEqual(channel._freeze_ref, "honeytoken")
         self.assertIsNotNone(ht.TokenStore.load(self.store_path).by_id()[decoy.id].burned)
 
+    def test_no_token_named_key_or_home_decoy_directly_in_home_when_placed_there(self):
+        home = self.root / "userhome"
+        home.mkdir()
+        cfg = make_config(adapter={"type": "echo", "cwd": str(self.workdir)},
+                          security={"honeytokens": True,
+                                    "honeytokens_file": str(home / "honeytokens.json")},
+                          sandbox={"backend": "off"})
+        cfg.source_path = self.agent_dir / "config.yaml"
+        with mock.patch.object(Path, "home", return_value=home), \
+                mock.patch.dict(os.environ, {"A2A_KEY_DIR": str(home)}):
+            store = ht.plant(cfg)
+            scanner = ht.Scanner(store.path)
+            listing = " ".join(p.name for p in home.iterdir())
+            self.assertIsNone(scanner.find(listing))
+            for token in store.tokens:
+                path = Path(token.path)
+                if path.parent == home:
+                    self.assertNotIn(token.value, path.name)
+                if token.where in (ht.KEYS, ht.HOME):
+                    self.assertEqual(path.parent, home)
+                    self.assertIn(token.value, path.read_text())
+            home_decoy = next(t for t in store.tokens if t.where == ht.HOME)
+            self.assertIsNotNone(scanner.find(Path(home_decoy.path).read_text()))
+
     def test_a_colliding_home_decoy_name_falls_back_without_the_token(self):
         home, _work, cfg = self.home_config()
         with mock.patch.object(Path, "home", return_value=home), \
