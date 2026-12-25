@@ -1826,7 +1826,8 @@ class StateLink:
         reason = text[len("refused:"):].strip()
         return bool(
             re.fullmatch(r"\S+ is not linked to this topic \(link: it first\)", reason)
-            or re.fullmatch(r"l\d+ is (?:reference|tracking) link, not a work item", reason))
+            or re.fullmatch(
+                r"l\d+ is a (?:reference|tracking) link, not a work item", reason))
 
     def _refused_phase_done_items(self, topic: Any, lines: list,
                                   done: list) -> List[str]:

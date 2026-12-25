@@ -159,7 +159,7 @@ class TestPhaseDoneSettlesRowsNamingAnUnlinkedPr(unittest.TestCase):
         async def start():
             await link.store.start()
             await link.store.claim_lease(10 ** 6)
-            for number in (601, 999):
+            for number in (601, 603, 604, 999):
                 await link.approve_item("o/r", number, by="admin:1")
 
         asyncio.run(start())
@@ -200,6 +200,20 @@ class TestPhaseDoneSettlesRowsNamingAnUnlinkedPr(unittest.TestCase):
             raw = store.load(include_gone=True)
             self.assertTrue(raw)
             self.assertTrue(all(not row.is_open for row in raw), [r.id for r in raw])
+
+    def test_phase_done_on_a_reference_or_tracking_link_clears_its_rows(self):
+        # Real registry_ops wording: "L1 is a reference link, not a work item" (with "a ").
+        for text, item in (("PHASE: #603 done", "#603"), ("PHASE: L1 done", "#603"),
+                           ("PHASE: #604 done", "#604"), ("PHASE: L2 done", "#604")):
+            with self.subTest(text=text):
+                with tempfile.TemporaryDirectory() as tmp:
+                    link, store = self.link(tmp)
+                    asyncio.run(self.say(
+                        link, "LINK: #603 as reference\nLINK: #604 as tracking"))
+                    rows = [verdict(item, topic=""), progress_row(item, topic="")]
+                    store.save_all(rows)
+                    asyncio.run(self.say(link, text))
+                    self.assertEqual([row.id for row in store.open_rows()], [])
 
     def test_an_approval_refusal_is_not_mistaken_for_a_linkage_refusal(self):
         # Reasonix security review: a link title can contain the linkage-refusal words; the
