@@ -1135,3 +1135,65 @@ class HomeCardMarkerSecurityTests(HomeCase):
                 f"a marker without issued-card proof blocked a legitimate card: {answer}")
 
         run(go())
+
+    def test_authorized_standin_marker_with_proof_but_no_successor_card_cannot_block(self):
+        members = {"Hermes": {"roles": ["coordinator"]},
+                   "Rita": {"roles": ["reviewer"]}}
+        topic_members = {
+            (None, HOME): {"Hermes": {"roles": ["coordinator"]},
+                           "Rita": {"roles": ["reviewer"]}},
+            (None, TOPIC): {"Hermes": {"roles": ["coordinator"]},
+                            "Rita": {"roles": ["reviewer"]}},
+        }
+        home = self.make_channel("Hermes", members=members,
+                                 topic_members=topic_members, role="coordinator")
+        rita = self.make_channel("Rita", members=members,
+                                 topic_members=topic_members, role="reviewer")
+        self.start(home, rita)
+
+        async def go():
+            await home.state_link.store.claim_lease(10 ** 6)
+            await self.seed_project(home.state_link.store, members=members,
+                                    topic_members=topic_members)
+            for ch in (home, rita):
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            await self.seed_topics(home.state_link.store, linked=False, approved=True)
+            await home.state_link.store.write(K.approval(REPO, 12), None)
+            for ch in (home, rita):
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            for ch in (home, rita):
+                ch._presence.note(Pulse(alias="Hermes", at=self.clock()))
+                ch._presence.note(Pulse(alias="Rita", at=self.clock()))
+            await home.state_link.store.write(K.topic_standin(HOME), {
+                "coordinator": "Hermes", "stand_in": "Rita", "at": self.clock()})
+            project = home.effective_projects()["app"]
+            await home.post_monitoring_card(
+                project=project, kind=cards_mod.APPROVAL,
+                items=["#12 Fix login (issue)"],
+                text="1 new GitHub item in app needs approval.",
+                repo=REPO, chat_id=GROUP, thread_id=HOME)
+            approve = next(data for label, data in
+                           flatten(home.bot.sent[-1]["reply_markup"])
+                           if label == cards_mod.APPROVE_LABEL)
+            card_id = approve.split(":")[2]
+            fake = "no-real-card"
+            await rita.state_link.store.write(K.home_card_issued("Rita", fake), {
+                "id": fake, "owner": "Rita", "by": "Rita", "project": "app",
+                "repo": REPO, "chat_id": GROUP, "thread_id": HOME,
+                "items": ["#12 Fix login (issue)"], "supersedes": card_id,
+                "at": self.clock(),
+            })
+            await rita.state_link.store.write(K.home_card_superseded("Rita", card_id), {
+                "card_id": card_id, "by": "Rita", "at": self.clock(),
+                "superseded_by": fake,
+            })
+            await home.state_link.store.refresh()
+            answer = await home.handle_topic_card_press(approve, ADMIN_ID)
+            await self.drain(home)
+            self.assertTrue(approvals_mod.is_approved(
+                home.state_link.store, REPO, 12),
+                f"a proof without a real successor card blocked a legitimate card: {answer}")
+
+        run(go())

@@ -22152,24 +22152,41 @@ class AgentChannel:
             if not proof_items or any(not re.match(r"^#\d+\b", label.strip())
                                       for label in proof_items):
                 continue
-            # The issued proof is alias-owned (the old owner cannot delete/tamper it);
-            # also check the shared successor card record when it is present and ours.
+            # The proof must match a real shared successor card record owned and
+            # written by the same coordinator alias.
             new_key = K.home_card(new_id)
             try:
                 new_rec = store.read(new_key)
             except Exception:                          # noqa: BLE001
                 new_rec = None
-            if isinstance(new_rec, dict):
-                same_owner = K.norm(new_rec.get("owner") or "") == writer
-                same_writer = self._message_entry_writer(store, new_key) == writer
-                same_supersedes = str(new_rec.get("supersedes") or "") == card.id
-                if same_owner and same_writer and not same_supersedes:
+            if not isinstance(new_rec, dict):
+                continue
+            if self._message_entry_writer(store, new_key) != writer:
+                continue
+            if K.norm(new_rec.get("owner") or "") != writer:
+                continue
+            if str(new_rec.get("id") or "") != new_id:
+                continue
+            if str(new_rec.get("supersedes") or "") != card.id:
+                continue
+            if not self._valid_home_card_record(
+                    store, new_key, new_rec, project, int(home_chat),
+                    int(home_thread)):
+                continue
+            if str(proof.get("project") or "") != str(new_rec.get("project") or ""):
+                continue
+            if K.norm(proof.get("repo") or "") != K.norm(new_rec.get("repo") or ""):
+                continue
+            try:
+                if int(proof.get("chat_id")) != int(new_rec.get("chat_id")):
                     continue
-                if same_owner and same_writer and same_supersedes:
-                    if not self._valid_home_card_record(
-                            store, new_key, new_rec, project, int(home_chat),
-                            int(home_thread)):
-                        continue
+                if int(proof.get("thread_id")) != int(new_rec.get("thread_id")):
+                    continue
+            except (TypeError, ValueError):
+                continue
+            if [str(x) for x in proof.get("items") or []] \
+                    != [str(x) for x in new_rec.get("items") or []]:
+                continue
             return True
         return False
 
@@ -22363,18 +22380,6 @@ class AgentChannel:
             for new_key in after:
                 new_id = K.home_card_of(new_key) or new_id
             if new_id:
-                try:
-                    await store.write(K.home_card_issued(me, new_id), {
-                        "id": new_id, "owner": me, "by": me,
-                        "project": str(getattr(project, "key", "") or ""),
-                        "repo": repo, "chat_id": int(home_chat),
-                        "thread_id": int(home_thread), "items": list(undecided),
-                        "supersedes": cid, "at": moment,
-                    })
-                except Exception:                      # noqa: BLE001
-                    logger.warning("home cards: could not store successor proof for %s",
-                                   new_id, exc_info=True)
-            if new_id:
                 new_rec = store.read(K.home_card(new_id))
                 if isinstance(new_rec, dict):
                     new_rec = dict(new_rec)
@@ -22383,6 +22388,23 @@ class AgentChannel:
                         await store.write(K.home_card(new_id), new_rec)
                     except Exception:                  # noqa: BLE001
                         pass
+                    try:
+                        await store.write(K.home_card_issued(me, new_id), {
+                            "id": new_id,
+                            "owner": str(new_rec.get("owner") or me),
+                            "by": me,
+                            "project": str(new_rec.get("project") or ""),
+                            "repo": str(new_rec.get("repo") or repo),
+                            "chat_id": int(new_rec.get("chat_id") or home_chat),
+                            "thread_id": int(new_rec.get("thread_id")
+                                             if new_rec.get("thread_id") is not None
+                                             else home_thread),
+                            "items": list(new_rec.get("items") or undecided),
+                            "supersedes": cid, "at": moment,
+                        })
+                    except Exception:                  # noqa: BLE001
+                        logger.warning("home cards: could not store successor proof for %s",
+                                       new_id, exc_info=True)
             try:
                 await store.write(marker_key, dict(marker, superseded_by=new_id))
             except Exception:                          # noqa: BLE001
