@@ -352,6 +352,8 @@ class ScheduleSpec(Record):
     last_run: Optional[str] = None
     last_status: Optional[str] = None
     runs: int = 0
+    #: The admin's Ed25519 authorization over the immutable fields (#990); required to fire.
+    authorization: Optional[Dict[str, Any]] = None
 
     def __post_init__(self) -> None:
         self.validate()
@@ -384,6 +386,8 @@ class ScheduleSpec(Record):
         _schedule_enum("last_status", self.last_status, SCHEDULE_STATUS, optional=True)
         if isinstance(self.runs, bool) or not isinstance(self.runs, int) or self.runs < 0:
             raise ScheduleError("runs must be a non-negative integer")
+        if self.authorization is not None and not isinstance(self.authorization, dict):
+            raise ScheduleError("authorization must be a signed object")
 
     @classmethod
     def from_dict(cls, data: Any) -> "ScheduleSpec":

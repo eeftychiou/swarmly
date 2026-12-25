@@ -3,14 +3,16 @@
 One beat of the ``StoreLease`` holder scans the ``schedule/<id>`` records (#989) and, for
 each due slot:
 
+* requires an admin-signed authorization over the immutable fields (``schedule_auth``),
+  the creator still matching this bot's admin, the target alias still resolving, and this
+  bot still holding the lease (unsigned/forged records are refused);
 * claims it in the store before acting (``last_run`` = the slot, ``last_status`` =
   ``claimed``); the key is lease-holder-owned and term-fenced, so a handover or restart
   cannot fire the same slot twice;
-* re-checks the creator is still this swarm's admin, the target alias still resolves, and
-  this bot still holds the lease;
 * records the run as one ``CONTROL`` note (``control_press.PressPolicy.log_line`` with
   ``via=schedule``) and applies it locally for ``*`` or itself; peer bots apply the note
-  only after re-checking the lease holder, the schedule record and the admin creator;
+  only after re-checking the lease holder, the signed schedule record, the admin creator
+  and that the run slot is current (no stale replay);
 * missed slots (more than :data:`GRACE_SECONDS` late) are skipped and the admin is told in
   the control topic; a daily schedule then moves to its next day.
 
@@ -28,11 +30,14 @@ from typing import Any, List, Optional
 from swarmly.state import keys as K
 from swarmly.state import schedules as S
 from swarmly.state.records import SCHEDULE_ACTIONS, ScheduleSpec
+from swarmly.telegram import schedule_auth
 
 logger = logging.getLogger("swarmly.telegram.schedule_runner")
 
 #: How late a due slot may still run before it is skipped and the admin told (#990).
 GRACE_SECONDS = 300.0
+#: How far a peer's clock may differ from the run slot before refusing the note.
+CLOCK_SKEW_SECONDS = 60.0
 #: The ``via=`` marker of a CONTROL note the lease holder fired for a schedule.
 VIA = "schedule"
 _DAY = 86400.0
@@ -137,8 +142,26 @@ def plan_for(spec: ScheduleSpec, *, created_at: Optional[float] = None,
     return Plan("missed", latest, format_utc(latest))
 
 
+def slot_matches(spec: ScheduleSpec, slot: float) -> bool:
+    """Whether *slot* is an occurrence the signed schedule actually authorizes."""
+    if spec.fire_at is not None:
+        fire = _parse_utc(spec.fire_at)
+        return fire is not None and format_utc(slot) == format_utc(fire)
+    if spec.at is None:
+        return False
+    try:
+        hour, minute = (int(part) for part in str(spec.at).split(":", 1))
+        when = datetime.fromtimestamp(float(slot), tz=timezone.utc)
+    except (TypeError, ValueError, OSError, OverflowError):
+        return False
+    if (when.hour, when.minute, when.second, when.microsecond) != (hour, minute, 0, 0):
+        return False
+    until = _parse_utc(spec.until, date_end=True) if spec.until is not None else None
+    return until is None or float(slot) <= until
+
+
 def admin_creator_ok(created_by: Any, admin_id: Any) -> bool:
-    """Whether *created_by* names *admin_id* (canonical ``admin:<id>``; ``admin`` accepted)."""
+    """Whether *created_by* names *admin_id* (the numeric id or ``admin:<id>``)."""
     if admin_id is None:
         return False
     try:
@@ -148,7 +171,7 @@ def admin_creator_ok(created_by: Any, admin_id: Any) -> bool:
     if not admin:
         return False
     text = str(created_by or "").strip().lower()
-    return text in ("admin", admin, f"admin:{admin}")
+    return text in (admin, f"admin:{admin}")
 
 
 def resolve_target(config: Any, target: Any) -> Optional[str]:
@@ -254,6 +277,17 @@ def scheduled_note_allowed(config: Any, store: Any, note: Any, *, sender: str) -
         return False
     if spec.last_run != run or spec.last_status not in ("claimed", "ok"):
         return False
+    slot = _parse_utc(run)
+    if slot is None or not slot_matches(spec, slot):
+        return False
+    try:
+        now = float(store.server_now())
+    except Exception:                              # noqa: BLE001 - no clock, no proof
+        return False
+    if now < slot - CLOCK_SKEW_SECONDS or now - slot > GRACE_SECONDS:
+        return False
+    if not schedule_auth.verify_schedule(spec, schedule_auth.public_key_for(config)):
+        return False
     admin_id = getattr(getattr(config, "identity", None), "admin_user_id", None)
     return admin_creator_ok(spec.created_by, admin_id)
 
@@ -291,14 +325,28 @@ async def _run_one(channel: Any, store: Any, spec: ScheduleSpec, *, now: float) 
             created_at = float(entry.at)
     except Exception:                              # noqa: BLE001 - no creation time
         created_at = None
+    config = getattr(channel, "config", None)
+    admin_id = getattr(getattr(config, "identity", None), "admin_user_id", None)
+    public_key = schedule_auth.public_key_for(config)
+    authorized = schedule_auth.verify_schedule(spec, public_key)
+    creator_ok = admin_creator_ok(spec.created_by, admin_id)
+    if not authorized or not creator_ok:
+        if not _holds_lease(store):
+            return ""
+        removed = await S.remove_schedule(store, spec.id)
+        if not removed:
+            return ""
+        why = ("it has no valid admin authorization" if not authorized
+               else f"its creator ({spec.created_by}) is no longer the admin")
+        await notify_admin(channel, f"⚠️ Schedule {spec.id} ({spec.action} "
+                                    f"target={spec.target}) was refused and removed: {why}.")
+        return f"{spec.id}: refused"
+
     plan = plan_for(spec, created_at=created_at, now=now)
     if plan.outcome == "idle":
         return ""
     if plan.outcome == "finished":
         return f"{spec.id}: finished" if await S.finish_schedule(store, spec.id) else ""
-
-    config = getattr(channel, "config", None)
-    admin_id = getattr(getattr(config, "identity", None), "admin_user_id", None)
 
     if plan.outcome == "missed":
         if not _holds_lease(store):
@@ -323,11 +371,7 @@ async def _run_one(channel: Any, store: Any, spec: ScheduleSpec, *, now: float) 
     if not _holds_lease(store):
         return ""
     target = resolve_target(config, spec.target)
-    problem = ""
-    if not admin_creator_ok(spec.created_by, admin_id):
-        problem = f"its creator ({spec.created_by}) is no longer the admin"
-    elif not target:
-        problem = f"its target ({spec.target}) is no longer a known bot"
+    problem = f"its target ({spec.target}) is no longer a known bot" if not target else ""
     if problem:
         refused = replace(spec, last_run=plan.slot_iso, last_status="refused")
         if not await S.save_schedule(store, refused):
@@ -349,7 +393,8 @@ async def _run_one(channel: Any, store: Any, spec: ScheduleSpec, *, now: float) 
         logger.warning("schedules: lease lost after claim for %s; not acting", spec.id)
         return ""
     target = resolve_target(config, spec.target)
-    if not target or not admin_creator_ok(spec.created_by, admin_id):
+    if not target or not admin_creator_ok(spec.created_by, admin_id) \
+            or not schedule_auth.verify_schedule(spec, public_key):
         final = replace(claim, last_status="refused")
         if await S.save_schedule(store, final):
             await notify_admin(channel, f"⚠️ Schedule {spec.id} ({spec.action} "
