@@ -25470,10 +25470,25 @@ class AgentChannel:
             logger.warning("handover: could not close the owed row for %s#%s",
                            repo, number, exc_info=True)
 
+    @staticmethod
+    def _is_valid_handover_record(existing: Any, existing_writer: str,
+                                  allowed: Set[str]) -> bool:
+        if not isinstance(existing, dict):
+            return False
+        note = existing.get("note")
+        if not isinstance(note, str) or not note.strip() or len(note) > hm.HANDOVER_CAP:
+            return False
+        if not all(f"{heading}:" in note for heading in hm.HANDOVER_HEADINGS):
+            return False
+        if existing_writer and allowed and existing_writer not in allowed:
+            return False
+        return True
+
     async def _save_handover_note(self, store: Any, repo: str, number: int, note: str, *,
                                   raw: str, generated: bool, home_chat: Any,
                                   home_thread: Any, topic_chat: Any, topic_thread: Any,
-                                  title: str = "") -> bool:
+                                  title: str = "",
+                                  overwrite_base: Optional[int] = None) -> bool:
         from swarmly.state import keys as K
         key = K.handover(repo, number)
         record = {
@@ -25491,7 +25506,8 @@ class AgentChannel:
         applied = False
         try:
             if generated:
-                result = await store.write(key, record, base=0)
+                base = 0 if overwrite_base is None else int(overwrite_base)
+                result = await store.write(key, record, base=base)
             else:
                 result = await store.write(key, record)
             applied = bool(getattr(result, "applied", result))
@@ -25535,6 +25551,8 @@ class AgentChannel:
         source_chat = int(event.chat_id) if event is not None else int(
             self.config.identity.home_channel_id or 0)
         source_thread = event.thread_id if event is not None else None
+        source_project = (self._project_owning_topic(source_chat, source_thread)
+                          if source_thread is not None else None)
         work = self._work_topic_for_issue(store, repo, number)
         work_project = self._project_owning_topic(work[0], work[1]) if work else None
         project = work_project or self._project_for_issue_work(repo, number)
@@ -25543,6 +25561,15 @@ class AgentChannel:
                                                 reply=reply, work_loc=work_loc)
         if not allowed:
             return False, why
+        if admin and kind in (hm.INSTRUCT, hm.HANDOVER) and source_thread is not None:
+            home_check = self._home_location(project) if project is not None else None
+            if (source_project is not None and project is not None
+                    and source_project.key != project.key) or (
+                    home_check is not None
+                    and (source_chat, int(source_thread)) != (int(home_check[0]), int(home_check[1]))):
+                where = (f"project '{project.key}'s home topic"
+                         if project is not None else "its project's home topic")
+                return False, f"Refused: #{number} belongs to {where}; run /{kind.lower()} there or in General."
         if kind == hm.INSTRUCT and not approvals_mod.is_approved(store, repo, number):
             return False, f"Refused: #{number} is not approved by the admin."
         sender = str(self.config.identity.alias or "").strip()
@@ -25653,6 +25680,15 @@ class AgentChannel:
             route = str(self.routing_coordinator(event.chat_id, event.thread_id) or "").strip()
             if route:
                 return K.norm(route) == K.norm(self.config.identity.alias)
+        store = self._message_store()
+        holder_fn = getattr(store, "holder", None) if store is not None else None
+        if callable(holder_fn):
+            try:
+                holder = str(holder_fn() or "").strip()
+            except Exception:                      # noqa: BLE001
+                holder = ""
+            if holder:
+                return K.norm(holder) == K.norm(self.config.identity.alias)
         answers = getattr(self, "_answers_for_swarm", None)
         if callable(answers) and answers():
             return True
@@ -25804,7 +25840,7 @@ class AgentChannel:
             else:
                 expected_loc = home_loc
                 expected_target = K.norm(home_coord) if home_coord else ""
-                expected_senders = {K.norm(work_coord)} if work_coord else set()
+                expected_senders = {K.norm(x) for x in (work_coord, home_coord, holder) if x}
             if expected_loc is None or (chat_id, thread_id) != expected_loc \
                     or not expected_target or expected_target != me_norm \
                     or sender_key not in expected_senders:
@@ -25816,6 +25852,11 @@ class AgentChannel:
                 })
                 if kind == hm.INSTRUCT:
                     await self._clear_loop_open_instruction(store, repo, number)
+                if raw.get("source_chat") is not None:
+                    await self._send_message_notice(
+                        f"⚠️ Refused {kind} #{number}: sender or target does not match "
+                        "the issue's current coordinator.",
+                        None, chat_id=raw.get("source_chat"), thread_id=raw.get("source_thread"))
                 continue
             if kind == hm.INSTRUCT and not approvals_mod.is_approved(store, repo, number):
                 await write_fn(receipt_key, {
@@ -26033,14 +26074,17 @@ class AgentChannel:
             existing_key = K.handover(repo, number)
             existing = read_fn(existing_key)
             existing_writer = self._message_entry_writer(store, existing_key)
-            if isinstance(existing, dict) and existing.get("note") \
-                    and (not existing_writer or not allowed or existing_writer in allowed):
+            if self._is_valid_handover_record(existing, existing_writer, allowed):
                 try:
                     await write_fn(key, None)
                 except Exception:                  # noqa: BLE001
                     pass
                 await self._close_handover_row(repo, number, "handover note stored")
                 continue
+            overwrite_base = 0
+            if existing is not None:
+                ver_fn = getattr(store, "version", None)
+                overwrite_base = int(ver_fn(existing_key)) if callable(ver_fn) else 0
             if work_loc is None or home_loc is None:
                 continue
             project = (self._project_owning_topic(work_loc[0], work_loc[1])
@@ -26061,7 +26105,8 @@ class AgentChannel:
                 store, repo, number, note, raw="", generated=True,
                 home_chat=home_loc[0], home_thread=home_loc[1],
                 topic_chat=work_loc[0], topic_thread=work_loc[1],
-                title=str(request.get("title") or ""))
+                title=str(request.get("title") or ""),
+                overwrite_base=overwrite_base)
             if saved:
                 built += 1
         return built

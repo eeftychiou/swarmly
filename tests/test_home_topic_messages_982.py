@@ -942,6 +942,99 @@ class HandoverTests(MessageCase):
                 reply=True)
             self.assertFalse(ok_rep)
             self.assertIn("work topic", why_rep.lower())
+            # Admin cross-project /instruct in app's home is clearly refused, not silently dropped.
+            cross = await hermes.handle_event(self.admin("/instruct org/other#7 do B work",
+                                                         thread_id=HOME))
+            self.assertIn("belongs to", str(cross))
+            self.assertEqual([k for k in hermes.state_link.store.keys(K.MESSAGE_PREFIX)], [])
+        run(go())
+
+    def test_bare_command_in_general_runs_on_lease_holder_only(self):
+        home = self.make_channel("Hermes")
+        topic = self.make_channel("Codex")
+        self.start(home, topic)
+        async def go():
+            await home.state_link.store.claim_lease(10 ** 6)
+            await self.seed_project(home.state_link.store)
+            await self.seed_topics(home.state_link.store)
+            await topic.state_link.store.refresh()
+            for ch in (home, topic):
+                ch._rebuild_router()
+            cmd = self.admin("/report #12 done shipped", thread_id=None, message_id=95)
+            r1 = await home.handle_event(cmd)
+            r2 = await topic.handle_event(cmd)
+            self.assertIsNotNone(r1)
+            self.assertIsNone(r2)
+            await home.state_link.store.refresh()
+            loop = home.state_link.store.read(K.issue_loop(REPO, ISSUE)) or {}
+            self.assertEqual(loop.get("count"), 1, f"General broadcast counted twice: {loop}")
+            msgs = [k for k in home.state_link.store.keys(K.MESSAGE_PREFIX)]
+            self.assertEqual(len(msgs), 1)
+        run(go())
+
+    def test_admin_report_from_home_and_general_delivers(self):
+        home = self.make_channel("Hermes")
+        topic = self.make_channel("Codex")
+        self.start(home, topic)
+        async def go():
+            await home.state_link.store.claim_lease(10 ** 6)
+            await self.seed_project(home.state_link.store)
+            await self.seed_topics(home.state_link.store)
+            for ch in (home, topic):
+                ch._rebuild_router()
+            r_home = await home.handle_event(
+                self.admin("/report #12 blocked needs home", thread_id=HOME, message_id=96))
+            self.assertIn("REPORT #12 queued", str(r_home))
+            await home.state_link.beat(now=self.clock())
+            await asyncio.sleep(0)
+            rep = home.state_link.store.read(K.issue_report(REPO, ISSUE)) or {}
+            self.assertEqual(rep.get("status"), "blocked")
+            self.assertEqual(len(home._adapter.seen), 1)
+            r_gen = await home.handle_event(
+                self.admin("/report #12 done finished", thread_id=None, message_id=97))
+            self.assertIn("REPORT #12 queued", str(r_gen))
+            await home.state_link.beat(now=self.clock() + 1)
+            await asyncio.sleep(0)
+            rep2 = home.state_link.store.read(K.issue_report(REPO, ISSUE)) or {}
+            self.assertEqual(rep2.get("status"), "done")
+        run(go())
+
+    def test_prewritten_tampered_handover_note_is_overwritten_by_fallback(self):
+        home = self.make_channel("Hermes", peers={
+            "Hermes": "HermesBot", "Codex": "CodexBot", "Mallory": "MalloryBot"})
+        topic = self.make_channel("Codex", peers={
+            "Hermes": "HermesBot", "Codex": "CodexBot", "Mallory": "MalloryBot"})
+        mallory = self.make_channel("Mallory", role="developer", peers={
+            "Hermes": "HermesBot", "Codex": "CodexBot", "Mallory": "MalloryBot"})
+        self.start(home, topic, mallory)
+        async def go():
+            await home.state_link.store.claim_lease(10 ** 6)
+            await self.seed_project(home.state_link.store)
+            await self.seed_topics(home.state_link.store)
+            await mallory.state_link.store.refresh()
+            for ch in (home, topic, mallory):
+                ch._rebuild_router()
+            await home.handle_event(self.admin("/handover #12"))
+            await asyncio.sleep(0)
+            # 1) Outsider writes a garbage handover note before the fallback runs.
+            await mallory.state_link.store.write(K.handover(REPO, ISSUE), {"note": "garbage"})
+            self.clock.t += _hm().HANDOVER_TIMEOUT_SECONDS + 1
+            await home.state_link.store.refresh()
+            await home.state_link.beat(now=self.clock())
+            await asyncio.sleep(0)
+            note = home.state_link.store.read(K.handover(REPO, ISSUE)) or {}
+            self.assertTrue(note.get("generated"), f"outsider note blocked fallback: {note}")
+            for h in _hm().HANDOVER_HEADINGS:
+                self.assertIn(f"{h}:", note.get("note", ""))
+            # 2) Authorized writer writes a malformed/garbage note without headings.
+            await home.handle_event(self.admin("/handover #12", message_id=98))
+            await asyncio.sleep(0)
+            await home.state_link.store.write(K.handover(REPO, ISSUE), {"note": "no headings"})
+            self.clock.t += _hm().HANDOVER_TIMEOUT_SECONDS + 1
+            await home.state_link.beat(now=self.clock())
+            await asyncio.sleep(0)
+            note2 = home.state_link.store.read(K.handover(REPO, ISSUE)) or {}
+            self.assertTrue(note2.get("generated"), f"garbage note hijacked fallback: {note2}")
         run(go())
 
 
