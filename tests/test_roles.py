@@ -146,9 +146,9 @@ class TestSharedRoleRules(unittest.TestCase):
             "coordinator": 5893,          # current 5593 (#686 living plan)
             "architect": 2243,            # current 1943
             "developer": 2784,
-            "reviewer": 2873,
-            "security-reviewer": 2337,    # current 2037
-            "qa-tester": 1927,
+            "reviewer": 4277,             # current 3977 (#996 design/edge-case review)
+            "security-reviewer": 2704,    # current 2404 (#996 design/edge cases)
+            "qa-tester": 2804,            # current 2504 (#996 design/edge cases)
             "researcher": 1473,
         }
         for name, cap in budget.items():
@@ -263,7 +263,7 @@ class TestRoleOutputContracts(unittest.TestCase):
         after = text.split("**Output contract:**", 1)[1]
         for span in after.split("`")[1::2]:
             if "<sha>" in span:
-                return span.replace("<sha>", head[:7]) + f"\n— {alias}"
+                return span.strip().replace("<sha>", head[:7]) + f"\n— {alias}"
         raise AssertionError(f"{role_name}: no <sha> contract template found")
 
     @staticmethod
@@ -352,6 +352,64 @@ class TestRoleOutputContracts(unittest.TestCase):
             {"body": review_comment.replace("Verdict: merge", "Verdict: fix-first")},
             {"body": qa_comment},
         ]}))
+
+
+class TestTheReviewerChecksDesignAndEdgeCases(unittest.TestCase):
+    """#996: every review checks the approved design, lists the edge cases tested, and
+    formats the verdict comment with Design:/Edge cases: before the Verdict line."""
+
+    def test_the_reviewer_prompt_requires_design_compliance(self):
+        text = flat("reviewer")
+        self.assertIn("design compliance", text.lower())
+        self.assertIn("approved design", text)
+        self.assertIn("acceptance criteria", text)
+        self.assertIn("proposal comment", text)
+        self.assertIn("admin's decision on the tracking issue", text)
+        self.assertIn("deviation", text)
+        self.assertIn("unless the admin approved it", text)
+
+    def test_the_reviewer_prompt_requires_the_edge_cases_checked(self):
+        text = flat("reviewer")
+        for case in ("empty/None", "boundaries", "concurrency/races",
+                     "restarts/replay", "permission and authority", "malformed input",
+                     "error paths", "back-compat with existing configs"):
+            with self.subTest(case=case):
+                self.assertIn(case, text)
+        self.assertIn("how each was tested", text)
+
+    def test_the_reviewer_prompt_requires_tests_in_venv_and_green_ci(self):
+        text = flat("reviewer")
+        self.assertIn("new behaviour has tests", text)
+        self.assertIn(".venv", text)
+        self.assertIn("green CI at the head", text)
+
+    def test_the_verdict_comment_template_has_design_edge_cases_and_verdict_lines(self):
+        text = load_role("reviewer").instructions
+        block = text.split("**Output contract:**", 1)[1].split("Boundaries:", 1)[0]
+        self.assertIn("Design:", block)
+        self.assertIn("Edge cases:", block)
+        self.assertIn("does not count", block)
+        head = "abcdef1234567"
+        template = TestRoleOutputContracts._contract_template("reviewer", head, "Reasonix")
+        lines = [line.strip() for line in template.splitlines()]
+        self.assertTrue(any(line.startswith("Head abcdef1") for line in lines), template)
+        self.assertTrue(any(line.startswith("Design:") for line in lines), template)
+        self.assertTrue(any(line.startswith("Edge cases:") for line in lines), template)
+        self.assertIn("Verdict: merge", lines)
+
+    def test_a_delta_review_names_the_base_head_and_checks_the_touched_design_items(self):
+        text = flat("reviewer")
+        self.assertIn("name the base head and the delta", text)
+        self.assertIn("re-check the design items the delta touches", text)
+
+    def test_qa_and_security_prompts_cover_design_and_edge_cases_too(self):
+        qa = flat("qa-tester")
+        self.assertIn("design compliance", qa.lower())
+        self.assertIn("acceptance criteria", qa)
+        self.assertIn("edge cases", qa.lower())
+        sec = flat("security-reviewer")
+        self.assertIn("design", sec.lower())
+        self.assertIn("edge cases", sec.lower())
 
 
 class TestChannelSurfaces(unittest.TestCase):

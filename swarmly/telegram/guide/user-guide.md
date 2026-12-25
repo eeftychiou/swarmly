@@ -170,10 +170,12 @@ project with no eligible member is auto-paused. `/project order` sets that order
 - Commands: `/approve`, `/approve owner/repo#N <head-sha>`, `/approve list`, `/approve revoke owner/repo#N`
 - Admin inbox: `/inbox`, `/inbox bind` (bind an unbound topic as the Admin inbox; approval, release, and topic-choice cards route there with an origin pointer, and the coordinator keeps an Admin owed card with Refresh)
 Bots share one GitHub account, so formal GitHub reviews are unavailable; formal gates are
-signed PR comments naming the real head. A reviewer posts `Verdict: merge` or
-`Verdict: fix-first`; QA posts `QA: pass` or `QA: fail` (on its own line at the head);
-the security reviewer posts `Security: pass` or `Security: block` where required; each
-ends with `— <alias>` alone on the last line. The coordinator merges only when the gates
+signed PR comments naming the real head. A reviewer posts the `Design:` and `Edge cases:`
+sections (the approved design checklist and the edge cases checked and how they were
+tested), then `Verdict: merge` or `Verdict: fix-first` on its own line; a verdict without
+both sections does not count. QA posts the same design and edge-case results and `QA: pass`
+or `QA: fail` (on its own line at the head); the security reviewer posts `Security: pass` or
+`Security: block` where required; each ends with `— <alias>` alone on the last line. The coordinator merges only when the gates
 pass at the real head and CI is green. A PR touching protected paths also needs the
 admin's approval of the exact head: tap Approve on the approval card (two taps), or use
 the fallback `/approve owner/repo#N <head-sha>`; `/approve list` shows waiting cards and
