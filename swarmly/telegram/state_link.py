@@ -285,12 +285,12 @@ class StateLink:
     def configure_project_provenance(self) -> None:
         """Give the store's project fold the trusted setup writers from local config (#984).
 
-        Project members whose roles may hold coordinator (never a developer-only member)
-        are trusted to run the setup/role commands that create or edit a project record.
-        A forged record from an outsider or a developer still fails the fold.
+        Only members whose configured role list includes ``coordinator`` are trusted for
+        the first (bootstrap) record write; reviewers, developers and every other role are
+        not, and the trusted set never overrides the live record's shared coordinators or
+        stand-in on a replacement.
         """
         from swarmly.state import keys as K
-        from swarmly.telegram import role_rules
         store = getattr(self, "store", None)
         log = getattr(store, "log", None)
         if log is None or not hasattr(log, "project_setup_writers"):
@@ -306,9 +306,7 @@ class StateLink:
                     roles = [roles]
                 role_list = [str(role).strip().lower() for role in roles or []
                              if str(role).strip()]
-                if any(role == "developer" for role in role_list):
-                    continue
-                if all(role_rules.compatible("coordinator", role) for role in role_list):
+                if "coordinator" in role_list:
                     allowed.add(K.norm(str(alias).lstrip("@")))
             if allowed:
                 setup[str(key)] = allowed

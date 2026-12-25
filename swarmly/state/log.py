@@ -303,11 +303,11 @@ class StateLog:
         home = previous.get("home_topic")
         topic_members = previous.get("topic_members")
         out: Set[str] = set()
-        if not isinstance(topic_members, dict):
+        if not isinstance(topic_members, dict) or home is None or not str(home).strip():
             return out
         for place, roster in topic_members.items():
             leaf = str(place).rsplit("/", 1)[-1]
-            if home is not None and str(home).strip() and leaf != str(home).strip():
+            if leaf != str(home).strip():
                 continue
             out |= self._record_coordinators(roster)
         return out
@@ -358,28 +358,9 @@ class StateLog:
             allowed.add(K.norm(entry.writer))
         if lease_holder:
             allowed.add(lease_holder)
-        allowed |= setup
         if op.writer in allowed:
             return None
-        # A still-coordinator-less record (legacy/empty project) may be edited by another
-        # bot only on non-policy fields: a forged roster/rules/memory write still fails.
-        policy = ("members", "rules", "memory", "memory_versions", "home_topic",
-                  "home_coordination", "monitoring")
-        if not coordinators and isinstance(op.value, dict) and all(
-                op.value.get(field) == previous.get(field) for field in policy):
-            old_tm = previous.get("topic_members")
-            new_tm = op.value.get("topic_members")
-            if not self._topic_roster_coordinator_roles(new_tm) and \
-                    not self._topic_roster_coordinator_roles(old_tm):
-                return None
         return f"{op.writer} may not change {op.key} (not its coordinator)"
-
-    @classmethod
-    def _topic_roster_coordinator_roles(cls, topic_members: Any) -> bool:
-        if not isinstance(topic_members, dict):
-            return False
-        return any(cls._record_coordinators(roster)
-                   for roster in topic_members.values())
 
     @staticmethod
     def _lease_refusal(op: Op, lease: Lease) -> Optional[str]:

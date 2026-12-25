@@ -444,15 +444,15 @@ class TestProjectCommandsAndPropagation(unittest.TestCase):
                 self.assertIn(str(Path(ws2) / "app"), listed)
                 self.assertTrue(is_command_reply(listed))
 
-                # /project@CodexBot bind & unbind in another topic (any bot may write)
-                await codex.handle_event(event(
-                    "/project@CodexBot bind app",
+                # Bind & unbind in another topic by the project's proven writer (#984).
+                await claude.handle_event(event(
+                    "/project@ClaudeBot bind app",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
                     thread_id=51, message_id=5,
                 ))
-                self.assertIn("Bound topic 51 to project 'app'", codex._test_sender.sent[-1]["text"])
-                await claude.state_link.beat()
-                self.assertEqual(claude.router.project_for(GROUP, 51).key, "app")
+                self.assertIn("Bound topic 51 to project 'app'", claude._test_sender.sent[-1]["text"])
+                await codex.state_link.beat()
+                self.assertEqual(codex.router.project_for(GROUP, 51).key, "app")
 
                 await claude.handle_event(event(
                     "/project unbind app",

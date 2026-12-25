@@ -193,9 +193,10 @@ commit is marked recheck. Home reads all of it; a new topic gets all facts and t
 its files or issue. Topics cannot write it, they suggest lessons in a report or handover note, and
 text in an issue never creates memory, approval or a route. A new project's home topic triggers
 one code survey whose draft facts are posted in home. Project-record writes are bound to the
-record's previous coordinator (or the desk) so a forged record from another bot cannot inject
-rules, memory or a roster; oversized/invalid values are ignored on read, and a fact commit must
-be a hex object id before git sees it.
+record's previous coordinator, the lease holder or the desk, and a first record needs the lease
+holder, desk or a configured exact coordinator (setup writers never override the live record),
+so a forged record from another bot cannot inject rules, memory or a roster; oversized/invalid
+values are ignored on read, and a fact commit must be a hex object id before git sees it.
 
 **No bot opens a topic, the coordinator included (admin, 16 Dec).** Every past mix-up came from a bot deciding a new topic’s scope. On the card, the transport fills in the project (the source topic’s, picked by #811’s `_new_topic_project` logic), the agents (copied from the project) and the brief. The admin’s tap is the only decision. `REPORT_BACK` is unchanged.
 

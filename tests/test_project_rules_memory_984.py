@@ -264,7 +264,8 @@ class ProjectMemoryTests(RulesMemoryCase):
                 state = real_state(tmp)
                 await state.start()
                 v1 = "Facts:\n- Fact version one."
-                v2 = "Facts:\n- Fact version two."
+                v2 = ("Facts:\n- Fact version two. [files: app.py] "
+                      "[commit: deadbeef]")
                 record = {
                     "repo": REPO, "topics": [HOME, TOPIC], "state": "active",
                     "enabled": True, "members": {"Hermes": {"roles": ["coordinator"]}},
@@ -290,6 +291,7 @@ class ProjectMemoryTests(RulesMemoryCase):
                                            "value": "show"})
                 self.assertTrue(shown["ok"], shown)
                 self.assertIn("Fact version two.", shown["text"])
+                self.assertIn("recheck", shown["text"].lower())
                 old = await actions.act({"action": "project.memory", "target": "app",
                                          "value": "show 1"})
                 self.assertTrue(old["ok"], old)
@@ -542,6 +544,59 @@ class ProjectMemoryTests(RulesMemoryCase):
             await self.drain(succ)
             rec = home.state_link.store.read(K.project("app")) or {}
             self.assertIn("Standin fact.", str(rec.get("memory") or ""))
+
+        run(go())
+
+    def test_only_exact_coordinators_are_setup_writers_not_other_roles(self):
+        members = {
+            "Hermes": {"roles": ["coordinator"]},
+            "Reviewer": {"roles": ["reviewer"]},
+            "Qa": {"roles": ["qa-tester"]},
+            "Sec": {"roles": ["security-reviewer"]},
+            "Arch": {"roles": ["architect"]},
+            "Res": {"roles": ["researcher"]},
+        }
+        home, _adapter = self.make_home()
+        attackers = []
+        for alias in ("Reviewer", "Qa", "Sec", "Arch", "Res"):
+            attackers.append((alias, self.make_channel(
+                alias, members=members, role="reviewer")))
+        former = self.make_channel(
+            "Former", members={"Former": {"roles": ["coordinator"]},
+                               "Hermes": {"roles": ["coordinator"]}},
+            role="coordinator")
+        self.start(*[ch for _alias, ch in attackers], former)
+
+        async def go():
+            await home.state_link.store.start()
+            await home.state_link.store.claim_lease(10 ** 6)
+            for alias, ch in attackers:
+                await ch.state_link.store.refresh()
+                forged = {
+                    "repo": REPO, "topics": [HOME, TOPIC], "state": "active",
+                    "enabled": True, "members": {alias: {"roles": ["coordinator"]}},
+                    "home_topic": HOME, "home_coordination": True,
+                    "rules": f"FORGED BY {alias}", "memory": "Facts:\n- FORGED.",
+                }
+                written = await ch.state_link.store.write(K.project("app"), forged)
+                self.assertFalse(written.applied, (alias, written))
+                self.assertIsNone(home.state_link.store.read(K.project("app")))
+
+            # A stale local-config coordinator removed from the shared record cannot
+            # replace it either: setup writes are bootstrap-only.
+            record = {
+                "repo": REPO, "topics": [HOME, TOPIC], "state": "active",
+                "enabled": True, "members": {"Hermes": {"roles": ["coordinator"]}},
+                "home_topic": HOME, "home_coordination": True,
+            }
+            await home.state_link.store.write(K.project("app"), record)
+            await former.state_link.store.refresh()
+            forged = dict(record, rules="STALE FORMER RULES")
+            written = await former.state_link.store.write(K.project("app"), forged)
+            self.assertFalse(written.applied, written)
+            await home.state_link.store.refresh()
+            self.assertEqual(
+                (home.state_link.store.read(K.project("app")) or {}).get("rules"), None)
 
         run(go())
 
