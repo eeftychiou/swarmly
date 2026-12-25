@@ -25230,7 +25230,8 @@ class AgentChannel:
         return chat, int(home)
 
     def _message_authorized(self, event: Any, kind: str, project: Any, *,
-                            admin: bool, reply: bool) -> Tuple[bool, str]:
+                            admin: bool, reply: bool,
+                            work_loc: Optional[Tuple[int, int]] = None) -> Tuple[bool, str]:
         if admin:
             return True, ""
         if not reply or event is None:
@@ -25242,14 +25243,18 @@ class AgentChannel:
         me = str(self.config.identity.alias or "").strip()
         if not route or route.lower() != me.lower():
             return False, f"Only the topic's coordinator can send {kind}."
+        source_pair = (int(event.chat_id), int(source_thread))
         if kind in (hm.INSTRUCT, hm.HANDOVER):
             if project is None:
                 return False, f"{kind} needs a project with a home topic."
             home_loc = self._home_location(project)
             if home_loc is None:
                 return False, (f"{kind} needs a home topic: set one with /project home <key>.")
-            if int(source_thread) != int(home_loc[1]):
-                return False, f"{kind} must come from the project's home topic."
+            if source_pair != (int(home_loc[0]), int(home_loc[1])):
+                return False, f"{kind} must come from the issue project's home topic."
+        elif kind == hm.REPORT:
+            if work_loc is None or source_pair != (int(work_loc[0]), int(work_loc[1])):
+                return False, "REPORT must come from the issue's own work topic."
         return True, ""
 
     @staticmethod
@@ -25530,13 +25535,12 @@ class AgentChannel:
         source_chat = int(event.chat_id) if event is not None else int(
             self.config.identity.home_channel_id or 0)
         source_thread = event.thread_id if event is not None else None
-        source_project = (self._project_owning_topic(source_chat, source_thread)
-                          if source_thread is not None else None)
         work = self._work_topic_for_issue(store, repo, number)
         work_project = self._project_owning_topic(work[0], work[1]) if work else None
-        project = source_project or work_project or self._project_for_issue_work(repo, number)
+        project = work_project or self._project_for_issue_work(repo, number)
+        work_loc = (int(work[0]), int(work[1])) if work is not None else None
         allowed, why = self._message_authorized(event, kind, project, admin=admin,
-                                                reply=reply)
+                                                reply=reply, work_loc=work_loc)
         if not allowed:
             return False, why
         if kind == hm.INSTRUCT and not approvals_mod.is_approved(store, repo, number):
@@ -25557,7 +25561,7 @@ class AgentChannel:
             target_title = self.topics.name(target_chat, target_thread) or str(project.key)
         target_alias = str(self.routing_coordinator(target_chat, target_thread) or "").strip()
         if not target_alias:
-            target_alias = sender
+            return False, "No coordinator is assigned for the target topic."
         if kind in (hm.INSTRUCT, hm.REPORT):
             loop_ok, why = await self._record_loop_exchange(store, repo, number, kind, event)
             if not loop_ok:
@@ -25737,6 +25741,12 @@ class AgentChannel:
         write_fn = getattr(store, "write", None)
         if not all(callable(fn) for fn in (keys_fn, read_fn, write_fn)):
             return 0
+        refresh = getattr(store, "refresh", None)
+        if callable(refresh):
+            try:
+                await refresh()
+            except Exception:                      # noqa: BLE001 - best effort
+                pass
         me = str(self.config.identity.alias or "").strip()
         me_norm = K.norm(me)
         moment = self._clock() if now is None else float(now)
@@ -25989,6 +25999,12 @@ class AgentChannel:
         write_fn = getattr(store, "write", None)
         if not all(callable(fn) for fn in (keys_fn, read_fn, write_fn)):
             return 0
+        refresh = getattr(store, "refresh", None)
+        if callable(refresh):
+            try:
+                await refresh()
+            except Exception:                      # noqa: BLE001 - best effort
+                pass
         moment = self._message_clock() if now is None else float(now)
         built = 0
         try:
@@ -26060,6 +26076,12 @@ class AgentChannel:
         write_fn = getattr(store, "write", None)
         if not all(callable(fn) for fn in (keys_fn, read_fn, write_fn)):
             return 0
+        refresh = getattr(store, "refresh", None)
+        if callable(refresh):
+            try:
+                await refresh()
+            except Exception:                      # noqa: BLE001 - best effort
+                pass
         removed = 0
         try:
             keys = list(keys_fn(K.HANDOVER_PREFIX))

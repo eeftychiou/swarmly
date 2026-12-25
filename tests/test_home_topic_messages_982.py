@@ -890,6 +890,60 @@ class HandoverTests(MessageCase):
             self.assertEqual(note.get("home_thread"), HOME)
         run(go())
 
+    def test_cross_project_instruct_and_unrelated_topic_report_are_refused(self):
+        hermes = self.make_channel("Hermes")
+        codex = self.make_channel("Codex")
+        self.start(hermes, codex)
+        async def go():
+            await hermes.state_link.store.claim_lease(10 ** 6)
+            await self.seed_project(hermes.state_link.store)
+            await self.seed_topics(hermes.state_link.store)
+            # Second project ("other") with home 90 and work topic 91.
+            other_proj = ProjectSettings(
+                key="other", repo="org/other", cwd=self._ws.name,
+                topics=[(None, 90), (None, 91)],
+                members={"Hermes": {"roles": ["coordinator"]},
+                         "Codex": {"roles": ["developer"]}})
+            other_proj.home_topic = 90
+            other_proj.topic_members = {
+                (None, 90): {"Hermes": {"roles": ["coordinator"]}},
+                (None, 91): {"Codex": {"roles": ["coordinator"]}},
+            }
+            await hermes.state_link.store.write(K.project("other"), project_to_record(
+                other_proj, updated_by="admin", updated_at="2026-12-25T00:00:00Z",
+                home_chat_id=GROUP))
+            stamp = "2026-12-25T00:00:00Z"
+            await hermes.state_link.store.write(K.topic(91), Topic(
+                topic_id=91, chat_id=GROUP, title="other work", status="open",
+                opened_by="admin", opened_at=stamp, last_activity=stamp,
+                links=[Link(
+                    id="L1", provider="github", kind="issue",
+                    ref="https://github.com/org/other/issues/7", role="work",
+                    title="#7", status="open", phase="development", phase_at=stamp,
+                    assignees=[], added_by="admin:1", added_at=stamp,
+                    updated_by="admin:1", updated_at=stamp,
+                )],
+            ).to_dict())
+            await hermes.state_link.approve_item("org/other", 7, by="admin:1")
+            await codex.state_link.store.refresh()
+            hermes._rebuild_router()
+            codex._rebuild_router()
+            # app's home coordinator (in thread 80) cannot INSTRUCT org/other#7.
+            ok, why = await hermes._send_home_message(
+                "INSTRUCT", "org/other#7", "do B work",
+                event=event("INSTRUCT: org/other#7 do B work", thread_id=HOME),
+                reply=True)
+            self.assertFalse(ok)
+            self.assertIn("home topic", why.lower())
+            # other's work coordinator (in thread 91) cannot REPORT on org/app#12.
+            ok_rep, why_rep = await codex._send_home_message(
+                "REPORT", f"{REPO}#{ISSUE}", "done", status="done",
+                event=event("REPORT: org/app#12 done", thread_id=91),
+                reply=True)
+            self.assertFalse(ok_rep)
+            self.assertIn("work topic", why_rep.lower())
+        run(go())
+
 
 if __name__ == "__main__":
     unittest.main()
