@@ -727,6 +727,7 @@ class StateLink:
                     logger.warning("state: transport event delivery failed: %s", exc,
                                    exc_info=True)
             for hook_name, label in (
+                    ("_deliver_approval_wakes", "approval wakes"),
                     ("_deliver_home_messages", "home messages"),
                     ("_check_handover_deadlines", "handover deadlines"),
                     ("_prune_handover_notes", "handover notes"),
@@ -737,7 +738,8 @@ class StateLink:
                 if not callable(hook):
                     continue
                 try:
-                    if hook_name in ("_deliver_home_messages", "_check_handover_deadlines",
+                    if hook_name in ("_deliver_approval_wakes", "_deliver_home_messages",
+                                     "_check_handover_deadlines",
                                      "_route_requests_tick", "_sync_home_cards"):
                         got = await hook(now=moment)
                     else:

@@ -938,6 +938,16 @@ card carries:
   the governance entry `/approve` writes, for the full head the card binds, and post an
   audit line naming the presser, time and full head. A typed confirm before the first tap
   is refused;
+- **the merge turn is woken once.** A PR-bound card's approval starts the topic
+  coordinator's merge-gate turn exactly once, the same turn a typed `/approve` starts. The
+  turn runs in the PR's own work topic; with the Admin inbox bound it runs in the topic
+  named by the card's origin link, never in the inbox (where no model turns run). A bot
+  that is not the topic's coordinator writes a wake request in its own keyspace; the
+  coordinator claims the turn once in its own keyspace on its next beat, re-validating the
+  recorded approval, its home-channel PR work topic and project binding before running, so
+  a peer can neither suppress nor replay the wake. A double tap, or `/approve` typed after
+  the card for the same head, starts no second turn; a release card or a card for a commit
+  without a PR starts no merge turn;
 - the card carries **one decision pair** on its first row: `✅ Approve` and `✖️ Dismiss`;
   `🔗 View PR on GitHub` is a secondary URL link on its own row below them, only there to
   open the PR for inspection -- it records nothing, and a local-only push has prose and the
@@ -960,7 +970,8 @@ card carries:
   head and age (marking a stale or dismissed one).
 
 `/approve` stays typed for scripting and keeps writing the same store; it is the fallback,
-never the request.
+never the request. A repeated `/approve` for an already-recorded head (including a head a
+card tap recorded) starts no second merge turn.
 
 ### The QA checklist (W3, #630)
 
