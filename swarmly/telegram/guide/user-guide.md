@@ -208,6 +208,22 @@ open a new one, and an issue already open work asks whether to use that topic or
 one. The hourly limit of five new topics still applies; an issue over it waits. Turning it on
 asks for a second tap.
 
+## Send messages between home and topics
+- Keywords: instruct, handover, report, message, receipt, delivery receipt, handover note, home topic, topic coordinator
+- Commands: `/instruct <issue-ref> <text>`, `/handover <issue-ref>`, `/report <issue-ref> done|blocked|question [text]`
+Admin-only commands (or coordinator reply lines `INSTRUCT:`, `HANDOVER:`, `REPORT:`) send a
+durable message in the shared state store from a project's home coordinator to a work topic's
+coordinator, or back. Every message names an issue and is posted in the receiving topic; it
+starts one turn for that topic's coordinator (the same bot or another), and a delivery receipt
+records whether the turn ran. A failed delivery is retried once, then the admin is told. An
+instruction on an unapproved issue is refused, and only one instruction is open on an issue at
+a time. After three exchanges with no change to the issue's phase, assignee or PR, code stops
+and asks the admin. `HANDOVER` asks for a handover note with fixed headings (Goal, Done, Left to
+do, Decisions and why, Branch and open PRs, Risks), at most 1,500 characters, stored in the
+shared store and copied in the home topic; it is an owed row until done, removed when the issue
+closes, and code builds it from the store, issue and PRs if the coordinator is frozen or does
+not answer in 10 minutes.
+
 ## Change runtime settings and use the dashboard
 - Keywords: model, reasoning, effort, parallel, runtime settings, settings, default, dashboard, settings form
 - Commands: `/model`, `/reasoning`, `/parallel`, `/model@bot <name>`, `/reasoning@bot <level>`, `/parallel@bot <n>`

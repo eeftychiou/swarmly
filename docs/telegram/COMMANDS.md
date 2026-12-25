@@ -120,6 +120,32 @@ them on its beat, reporting refusals in the topic. A work item has at most one o
 a second developer is refused while one is already assigned, and a PR link records the issue
 it closes or is part of so a move carries only that issue's PRs.
 
+## Home and topic messages (#982)
+
+The project's home coordinator and a work topic's coordinator exchange durable messages in the
+shared state store (`state.backend: telegram`). Each message is stored under its sender's key
+until delivered, posted in the receiving topic for people to read, and starts one turn there
+(same-bot or another bot). A delivery receipt records whether the turn ran; a failed turn is
+retried once and then the admin is told. A message names its issue (`#12`, `owner/repo#12` or
+the issue URL) and an INSTRUCT on an unapproved issue is refused. Three exchanges on an issue
+with no change to its phase, assignee or PR stop the conversation and ask the admin. A HANDOVER
+is tracked as an owed row; its note has the fixed headings Goal, Done, Left to do, Decisions and
+why, Branch and open PRs, Risks, is at most 1,500 characters, is stored in the shared store with
+a copy posted in the home topic, and is removed when the issue closes. If the topic coordinator
+is frozen or does not answer within 10 minutes, code builds the note from the store, the issue
+and its PRs.
+
+| Command | Admin | What it does |
+|---|---|---|
+| `/instruct <issue-ref> <text>` | yes | Sends INSTRUCT to the issue's work topic coordinator: one open instruction at a time, refused if the issue is not approved. The admin's message is attached word for word when the source is the admin. |
+| `/handover <issue-ref>` | yes | Asks the issue's work topic coordinator for a handover note (also valid as `HANDOVER: #N` in the home coordinator's reply); tracked as an owed row until the note is stored. |
+| `/report <issue-ref> done\|blocked\|question [text]` | yes | Sends REPORT to the project's home coordinator; `done` updates the record without waking home, while `blocked` and `question` wake it. |
+
+The coordinator can also write `INSTRUCT: <ref> <text>`, `HANDOVER: <ref>` and
+`REPORT: <ref> done|blocked|question [text]` as lines of its own reply. A plain admin message
+with those lines is accepted as the source too. Unknown or malformed lines, a missing issue
+reference, and an unapproved INSTRUCT are refused with the reason and change nothing.
+
 ## Membership and tools
 
 | Command | Admin | What it does |

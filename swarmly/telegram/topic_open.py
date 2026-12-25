@@ -20,6 +20,12 @@ import re
 import shlex
 from typing import List, Optional, Tuple
 
+from swarmly.telegram.home_messages import (  # #982: message lines and handover notes
+    HANDOVER_CAP, HANDOVER_HEADINGS, HANDOVER_TIMEOUT_SECONDS, INSTRUCT, HANDOVER, REPORT,
+    MessageDirective, fallback_handover_note, format_handover_note, handover_facts,
+    parse_message_lines, parse_message_lines_with_refusals, progress_fingerprint,
+)
+
 NEW_TOPIC = "NEW_TOPIC:"
 REPORT_BACK = "REPORT_BACK:"
 POST_TO_TOPIC = "POST_TO_TOPIC:"
