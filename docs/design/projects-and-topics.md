@@ -105,7 +105,7 @@ C:\Users\<user>\swarm\claude\        this bot's cwd
 **Opening.** Only on purpose:
 
 - The admin opens a topic in Telegram’s UI. It starts as an orphan.
-- `/topic new <title> [project]`, admin only, from anywhere. With a project, the topic is created and bound, and its first message names the project, folder and agents.
+- `/topic new <title> [project] [coordinator @bot]`, admin only, from anywhere. With a project, the topic is created and bound, and its first message names the project, folder, agents and coordinator. An optional coordinator chooses one of the project's members; without it the topic inherits the project's coordinator.
 - `/project bind <name>` (or its alias `/topic link <name>`) inside an orphan topic makes it a project topic, creating its worktree and starting its dev environment before the next turn; `/project unbind <name>` makes it an orphan again. Rebinding never copies files; the old folder waits for cleanup.
 
 **Orphan topic.**
@@ -121,11 +121,13 @@ C:\Users\<user>\swarm\claude\        this bot's cwd
 - Dev environment: set up in the worktree before the first turn (#804, #806).
 - Agents and roles: copied from the project when the topic is created or bound, into the topic’s own record. From then on the topic’s list counts. `/role@bot <role>` inside the topic changes only that topic.
 - Adding agents later: `/project assign` reaches every topic whose own roster still matches the project's roster; a topic whose roster was customized keeps it, and the reply names that topic with the `/topic assign <bot> <role>` command to use there (#839). `/topic assign <bot> <role>` adds it to this topic, and to the project if it is not yet a member, but to no other topic. `/topic unassign <bot>` removes it from this topic only. `/project unassign` removes the bot from the project and from every topic of that project in one write. Every add, through either command, goes through the project role rules (one coordinator, no coordinator plus developer) inside the record's CAS. Agents not on the list ignore the topic (dashboard-v2 §6.4); the non-member notice names `/topic assign` for a topic with its own roster and `/project assign` for one following the project.
-- Coordinator: the project lease holder. The turn prompt is framed with the project and its brief, as today.
+- Coordinator: the coordinator named in this topic's own roster (chosen at `/topic new`, inherited from the project, or changed with `/role @bot coordinator`). Messages, GitHub events, assignments and the merge step route to that coordinator, even when another bot holds the project lease. While it is down the swarm lease holder records exactly one stand-in in `topic/<id>/standin`; the role returns when the assigned coordinator is up again. Each topic keeps its own session, also when the same bot runs home or another topic.
 
 **Home topic.** A project may name one of its topics as `home_topic` (`/project home <name>` inside the topic). It receives the project’s GitHub monitoring approval cards and information-only notices, and is the default target for reports about the project. It is optional; nothing opens one automatically.
 
 **Approve opens a topic (slice 2, #980).** `home_coordination` is a project setting, off by default (`/project home-coordination <key> on|off` and the dashboard **Home coordination** switch write the same `CONTROL` line). When it is on, the admin’s Approve also opens a topic: an approval card has **Approve**, **Choose topic** and **Dismiss** per item. Approve records the approval, marks the issue waiting for a topic in the shared store, and code opens a new topic with a brief built from the issue (nothing copied from the home conversation) until the home coordinator exists in slice 5; the hourly five-new-topics limit still applies and an issue over it waits. Choose topic approves the issue and lets the admin pick an existing project topic or open a new one. If the issue is already open work in a topic, a card asks whether to use that topic or open a new one; a new one takes the link by the existing atomic move. Approval is checked again when the topic opens, the mark clears once the issue has an open work link, double taps or two cards for the same issue give one topic and one link, and issues approved before the upgrade are not queued.
+
+**Topic coordinators (slice 3, #981).** `/topic new` and the dashboard's New topic field accept an optional coordinator (`coordinator @bot`, `coordinator=@bot`, or a bare `@bot`), validated against the project's members. Without a choice, and for topics opened by Approve, the topic copies the project's roster and so inherits the project's coordinator. `/role @bot coordinator` in a topic changes that topic's coordinator only. Routing — messages, GitHub events, assignments and the approval/merge wake — follows the topic's roster coordinator, not the project or swarm lease holder. When that coordinator is down, only the swarm lease holder writes one `topic/<id>/standin` record naming an available topic member; when the assigned coordinator returns, the holder clears it and routing returns. Every topic has its own adapter and session directory, including two topics of a project with `worktrees: false` and the home topic when one bot runs both.
 
 ## Behaviour
 
@@ -210,7 +212,7 @@ The brief lists only the project’s own topics and links, skipping closed and a
 | `/project home <name>` | admin | Inside a project topic: make it the home topic. |
 | `/project pause`, `resume`, `archive`, `remove` | admin | As today. |
 | `/project list` | anyone | Projects with repo, folder, members, topics, state, monitoring. |
-| `/topic new <title> [project]` | admin | Open a topic, optionally bound. Counts against the hourly cap. |
+| `/topic new <title> [project] [coordinator @bot]` | admin | Open a topic, optionally bound and with a chosen coordinator. Counts against the hourly cap. |
 | `/topic assign <bot> <role>[,...]` | admin | Add an agent to this project topic, and to the project if new. |
 | `/topic unassign <bot>` | admin | Remove an agent from this topic only. |
 | `/monitor@bot <project> on\|off` | admin | GitHub monitoring for a project. |

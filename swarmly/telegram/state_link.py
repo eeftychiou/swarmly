@@ -714,6 +714,15 @@ class StateLink:
                     except Exception as exc:           # noqa: BLE001
                         logger.warning("state: waiting-topic recovery failed: %s", exc,
                                        exc_info=True)
+                standins = getattr(self.channel, "_sync_topic_standins", None)
+                if callable(standins):
+                    try:
+                        changed = await standins(now=moment)
+                        if changed:
+                            done.append(f"topic stand-ins: {changed}")
+                    except Exception as exc:           # noqa: BLE001
+                        logger.warning("state: topic stand-in sync failed: %s", exc,
+                                       exc_info=True)
             if moment - self._last_beat >= self.beat_seconds:
                 # The registry at the state cadence, not every heartbeat; its own failures
                 # never stop the probe beat or /state's agreement check (review).
@@ -1071,6 +1080,37 @@ class StateLink:
     def _may_coordinate_topic(self, chat_id: int, thread_id: Optional[int]) -> bool:
         """Whether this bot is a coordinator for this topic (even without the store lease)."""
         me = K.norm(self.channel.config.identity.alias)
+        channel = self.channel
+        route = getattr(channel, "routing_coordinator", None)
+        # #981: a topic with its own roster is run by that roster's coordinator (or the
+        # recorded stand-in) only, not by the project's other coordinator or the swarm lead.
+        if thread_id is not None:
+            owning = getattr(channel, "_project_owning_topic", None)
+            project = None
+            if callable(owning):
+                try:
+                    project = owning(int(chat_id), thread_id)
+                except Exception:                  # noqa: BLE001
+                    project = None
+            if project is not None:
+                helper = getattr(channel, "_topic_own_roster", None)
+                try:
+                    own = helper(project, int(chat_id), thread_id) if callable(helper) \
+                        else None
+                    if not callable(helper):
+                        home = int(getattr(getattr(channel.config, "identity", None),
+                                           "home_channel_id", 0) or 0)
+                        from swarmly.telegram.projects import topic_members_for
+                        own = topic_members_for(project, int(chat_id), thread_id,
+                                                home_chat_id=home or None)
+                except Exception:                  # noqa: BLE001
+                    own = None
+                if own is not None and callable(route):
+                    try:
+                        who = route(int(chat_id), thread_id)
+                    except Exception:              # noqa: BLE001
+                        who = ""
+                    return bool(who and K.norm(who) == me)
         for name in ("is_coordinator", "is_named_coordinator"):
             fn = getattr(self.channel, name, None)
             if callable(fn):
@@ -1355,6 +1395,38 @@ class StateLink:
                 out.add(K.norm(text))
 
         channel = self.channel
+        # #981: a project topic with its own copied roster admits only its roster
+        # coordinator/stand-in; legacy project topics without a copied roster keep the
+        # broader coordinator aliases below.
+        router = getattr(channel, "router", None)
+        project = None
+        if router is not None and thread_id is not None:
+            owning = getattr(channel, "_project_owning_topic", None)
+            try:
+                project = (owning(int(chat_id), thread_id) if callable(owning)
+                           else router.project_for(int(chat_id), int(thread_id),
+                                                  include_disabled=True))
+            except Exception:                      # noqa: BLE001
+                project = None
+        if project is not None and thread_id is not None:
+            helper = getattr(channel, "_topic_own_roster", None)
+            try:
+                if callable(helper):
+                    own = helper(project, int(chat_id), thread_id)
+                else:
+                    home = int(getattr(getattr(channel.config, "identity", None),
+                                       "home_channel_id", 0) or 0)
+                    from swarmly.telegram.projects import topic_members_for
+                    own = topic_members_for(project, int(chat_id), thread_id,
+                                            home_chat_id=home or None)
+            except Exception:                      # noqa: BLE001
+                own = None
+            if own is not None:
+                try:
+                    add(channel.routing_coordinator(int(chat_id), thread_id))
+                except Exception:                  # noqa: BLE001
+                    pass
+                return out
         topic_coord = getattr(channel, "_topic_coordinator", None)
         if callable(topic_coord):
             try:

@@ -468,9 +468,11 @@ class DeskActions:
 
     def _topic_new_problem(self, value: str) -> str:
         """Why a ``topic.new`` form value cannot be sent, or ``""``; nothing is recorded."""
-        from swarmly.telegram.topic_open import TOPIC_NEW_USAGE, parse_topic_new
+        from swarmly.telegram.topic_open import (TOPIC_NEW_USAGE,
+                                                 parse_topic_new_with_coordinator)
         rows = self.state.projects() if self.state is not None else []
         names: set = set()
+        bots: set = set()
         for row in rows:
             names.add(str(row.get("key") or "").strip().lower())
             repo = str(row.get("repo") or "").strip().lower()
@@ -478,10 +480,25 @@ class DeskActions:
                 names.add(repo)
                 if "/" in repo:
                     names.add(repo.split("/", 1)[1])
+            members = row.get("members") or {}
+            if isinstance(members, Mapping):
+                for alias in members:
+                    bots.add(str(alias).strip().lstrip("@").lower())
+        try:
+            for snapshot in self._snapshots():
+                bots.add(str(snapshot or "").strip().lstrip("@").lower())
+        except Exception:                          # noqa: BLE001 - no pulse list available
+            pass
         names.discard("")
-        title, project_token = parse_topic_new(value, names)
+        bots.discard("")
+        title, project_token, coordinator_token = parse_topic_new_with_coordinator(
+            value, names, bots)
         if not title.strip():
             return TOPIC_NEW_USAGE
+        if coordinator_token and not project_token:
+            if bots and str(coordinator_token).strip().lstrip("@").lower() not in bots:
+                return f"'{coordinator_token}' is not a known bot."
+            return ""
         if not project_token:
             return ""
         wanted = project_token.strip().lstrip("@").lower()
@@ -504,6 +521,17 @@ class DeskActions:
         if not row.get("enabled", True):
             state = str(row.get("state") or "paused")
             return f"Project '{row.get('key')}' is {state}, not active."
+        if coordinator_token:
+            raw = str(coordinator_token).strip().lstrip("@")
+            members = row.get("members") or {}
+            aliases = []
+            if isinstance(members, Mapping):
+                for alias in members:
+                    aliases.append(str(alias).strip().lstrip("@"))
+            if not any(alias.lower() == raw.lower() for alias in aliases):
+                return (f"'{coordinator_token}' is not an agent of project "
+                        f"'{row.get('key')}'. Add them with /project assign "
+                        f"{row.get('key')} {raw} coordinator first.")
         return ""
 
     def _lease_holder(self) -> str:

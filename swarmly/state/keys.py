@@ -15,6 +15,7 @@ key                        only writer
 ``accounts/<id>``          any bot that executes an admin ``/account`` command
 ``prices/<id>@<from>``     any bot that executes an admin ``/price`` command
 ``topic/<id>``             the lease holder of the current term
+``topic/<id>/standin``     the lease holder of the current term (#981)
 ``owed``                   the lease holder of the current term
 ``topic/<id>/agent/<a>``   agent ``<a>``'s own transport
 ``agent/<a>/<anything>``   agent ``<a>``'s own transport
@@ -46,6 +47,8 @@ REQUEST_ACKS = "request-acks"
 SCHEDULE_PREFIX = "schedule/"
 
 _TOPIC = re.compile(r"^topic/(-?\d+)$")
+_TOPIC_COORDINATOR = re.compile(r"^topic/(-?\d+)/coordinator$")
+_TOPIC_STANDIN = re.compile(r"^topic/(-?\d+)/standin$")
 _TOPIC_AGENT = re.compile(r"^topic/(-?\d+)/agent/([A-Za-z0-9_.-]+)$")
 _AGENT = re.compile(r"^agent/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
 _PROBE = re.compile(r"^probe/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
@@ -80,6 +83,28 @@ def topic(topic_id: int) -> str:
 
 def topic_agent(topic_id: int, alias: str) -> str:
     return f"topic/{int(topic_id)}/agent/{norm(alias)}"
+
+
+def topic_coordinator(topic_id: int) -> str:
+    """An explicit coordinator for an orphan topic (#981), admin-written."""
+    return f"topic/{int(topic_id)}/coordinator"
+
+
+def coordinator_of(key: str) -> Optional[int]:
+    """The topic id for ``topic/<id>/coordinator``, else None."""
+    found = _TOPIC_COORDINATOR.match(str(key or ""))
+    return int(found.group(1)) if found else None
+
+
+def topic_standin(topic_id: int) -> str:
+    """The recorded coordinator stand-in for one topic (#981), holder-only."""
+    return f"topic/{int(topic_id)}/standin"
+
+
+def standin_of(key: str) -> Optional[int]:
+    """The topic id for ``topic/<id>/standin``, else None."""
+    found = _TOPIC_STANDIN.match(str(key or ""))
+    return int(found.group(1)) if found else None
 
 
 def agent(alias: str, part: str) -> str:
@@ -205,10 +230,10 @@ def owner(key: str) -> str:
             or _ACCOUNT.match(key) or _PRICE.match(key) \
             or _LEASE_KEY.match(key) or _QUARANTINE.match(key) \
             or _QUARANTINE_RELEASE.match(key) or _APPROVAL.match(key) \
-            or _WAITING.match(key):
+            or _WAITING.match(key) or _TOPIC_COORDINATOR.match(key):
         return ANYONE
     if key in (OWED, ADMIN_INBOX, REQUEST_ACKS) or _TOPIC.match(key) \
-            or _SCHEDULE.match(key):
+            or _SCHEDULE.match(key) or _TOPIC_STANDIN.match(key):
         return HOLDER
     for pattern, group in ((_REQUEST, 1), (_TOPIC_AGENT, 2), (_AGENT, 1), (_PROBE, 1)):
         found = pattern.match(key)
