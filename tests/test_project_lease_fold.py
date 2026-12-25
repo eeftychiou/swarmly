@@ -40,6 +40,7 @@ def claim(pos, writer, *, term=1, base=0, at=None, project=PROJECT, holder=None,
 class ProjectLeaseFoldTests(unittest.TestCase):
     def log(self, *ops):
         log = StateLog()
+        log.project_setup_writers[PROJECT] = {"claudebot"}
         log.add_all(list(ops))
         return log
 

@@ -490,6 +490,7 @@ class TestStandIn(Slice3Case):
         from tests.test_transport_enforcement import Recording
         hermes = self.channel("Hermes")
         codex = self.channel("Codex")
+        claudebot = self.channel("Claudebot", role="coordinator")
         h_adapter = Recording("hermes turn")
         c_adapter = Recording("codex turn")
         hermes._adapter_for = lambda chat, thread: h_adapter
@@ -499,15 +500,17 @@ class TestStandIn(Slice3Case):
         for channel in (hermes, codex):
             channel._workdir_for = lambda chat, thread, create=True: Path(self._ws.name)
             channel._with_dev_env = lambda incoming, path, event=None: _same(incoming)
-        self.start(hermes, codex)
-        for channel in (hermes, codex):
+        self.start(hermes, codex, claudebot)
+        for channel in (hermes, codex, claudebot):
             self.presence(channel, up=("Claudebot", "Hermes", "Codex"))
         async def go():
-            # Codex (developer) holds the swarm lease and polls; Hermes is topic coordinator.
+            # Codex (developer) holds the swarm lease and polls; the configured project
+            # coordinator handles the admin role command, making Hermes topic coordinator.
             await codex.state_link.store.claim_lease(10 ** 6)
-            await hermes._handle_topic_role(
+            await claudebot._handle_topic_role(
                 admin("/role@HermesBot coordinator", thread_id=TOPIC))
             await codex.state_link.store.refresh()
+            await hermes.state_link.store.refresh()
             result = await codex.run_transport_turn(
                 "GitHub CI passed on #12", GROUP, TOPIC)
             await asyncio.sleep(0)

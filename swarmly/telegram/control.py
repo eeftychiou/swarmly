@@ -169,6 +169,13 @@ CONTROLS: Tuple[Control, ...] = (
     Control("project.home_coordination", "Home coordination", page_only=True,
             typed="on|off", confirm=True, one_tap_values=("off",),
             note="lets the home coordinator route approved issues and code open or reuse topics"),
+    # #984: the admin's rules (up to 2,000 characters), loaded word for word in home.
+    Control("project.rules", "Rules", page_only=True, typed="<text> | clear",
+            note="sets the admin's rules for this project, loaded word for word in home"),
+    # #984: the shared project memory and its last five versions.
+    Control("project.memory", "Project memory", page_only=True,
+            typed="show [version] | restore <version>",
+            note="shows the shared project memory or restores one of its saved versions"),
     # #991: admin timed schedules; the desk Schedules panel and `/schedule` write the same
     # CONTROL line. Pause/offline and daily schedules ask for a second tap (policy-level,
     # because it depends on the value), so the table's own `confirm` stays false.
@@ -411,10 +418,11 @@ MENU_COVERAGE: Tuple[Coverage, ...] = (
         "also asks for Dismiss; its View PR link only opens the PR for inspection. The card "
         "is posted in the bot's topic, not on this page, so the controls are card-only; "
         "/approve stays typed for scripting and when no button can be delivered.")),
-    Coverage("project", why=(
+    Coverage("project", actions=("project.rules", "project.memory"), why=(
         "/project new/bind/unbind act on the Telegram topic they are typed in (a dashboard "
         "page never carries raw topic thread ids), and new/remove/import manage swarm-wide "
-        "project records in the state store.")),
+        "project records in the state store; rules and project memory are the Rules and "
+        "Project memory controls on each project card.")),
     Coverage("price", why=(
         "the price book is edited from chat in slice 6.4; its rows, windows and source check "
         "reach the page with the Turns & costs panel in Phase 7 (#545).")),

@@ -275,6 +275,7 @@ class MonitoringCommandTests(unittest.TestCase):
             group=group, peers={}, workspace={"root": str(ws)})
         channel.is_coordinator = lambda **_kw: True
         run(channel.state_link.store.start())
+        run(channel.state_link.store.claim_lease(10 ** 6))
         return channel, tmp.name
 
     @staticmethod

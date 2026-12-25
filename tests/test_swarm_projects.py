@@ -86,6 +86,7 @@ def _make_store_channel(
         channel.state_link.store = TelegramStore(alias, FakeIO(group, alias), clock=clock)
         channel.state_link.store.CONFIRM_SECONDS = 0.0
         group.stores[alias] = channel.state_link.store
+        channel.state_link.configure_project_provenance()
     if fake_add_clone:
         # #744: /project new creates and clones the project folder. Tests that do not
         # exercise the clone itself answer it locally instead of running git over the net.
@@ -121,7 +122,8 @@ class TestProjectStoreKeyAndConfig(unittest.TestCase):
             async def go():
                 await claude.state_link.store.start()
                 await codex.state_link.store.start()
-                # Any bot may write project/<key> even without holding the lease.
+                # The live lease holder may write project/<key>; provenance is enforced (#984).
+                await codex.state_link.store.claim_lease(10 ** 6)
                 res = await codex.state_link.store.write(
                     K.project("webapp"),
                     {"repo": "org/webapp", "topics": [12], "enabled": True},
@@ -282,6 +284,7 @@ class TestProjectMergeAndCloneOnFirstUse(unittest.TestCase):
 
             async def go():
                 await ch.state_link.store.start()
+                await ch.state_link.store.claim_lease(10 ** 6)
                 with mock.patch("swarmly.telegram.projects.subprocess.run", side_effect=fake_run):
                     # #744: /project new itself creates and clones the project folder.
                     await ch.handle_event(event(
@@ -380,6 +383,7 @@ class TestProjectCommandsAndPropagation(unittest.TestCase):
 
             async def go():
                 await claude.state_link.store.start()
+                await claude.state_link.store.claim_lease(10 ** 6)
                 await codex.state_link.store.start()
 
                 # Non-admin refused
@@ -440,15 +444,15 @@ class TestProjectCommandsAndPropagation(unittest.TestCase):
                 self.assertIn(str(Path(ws2) / "app"), listed)
                 self.assertTrue(is_command_reply(listed))
 
-                # /project@CodexBot bind & unbind in another topic (any bot may write)
-                await codex.handle_event(event(
-                    "/project@CodexBot bind app",
+                # Bind & unbind in another topic by the project's proven writer (#984).
+                await claude.handle_event(event(
+                    "/project@ClaudeBot bind app",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
                     thread_id=51, message_id=5,
                 ))
-                self.assertIn("Bound topic 51 to project 'app'", codex._test_sender.sent[-1]["text"])
-                await claude.state_link.beat()
-                self.assertEqual(claude.router.project_for(GROUP, 51).key, "app")
+                self.assertIn("Bound topic 51 to project 'app'", claude._test_sender.sent[-1]["text"])
+                await codex.state_link.beat()
+                self.assertEqual(codex.router.project_for(GROUP, 51).key, "app")
 
                 await claude.handle_event(event(
                     "/project unbind app",
@@ -521,6 +525,7 @@ class TestProjectCommandsAndPropagation(unittest.TestCase):
 
             async def go():
                 await claude.state_link.store.start()
+                await claude.state_link.store.claim_lease(10 ** 6)
                 await claude.handle_event(event(
                     "/project import",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
@@ -572,6 +577,7 @@ class TestDisabledProjectEffects(unittest.TestCase):
 
             async def go():
                 await ch.state_link.store.start()
+                await ch.state_link.store.claim_lease(10 ** 6)
                 await ch.handle_event(event(
                     "/project new showcase org/showcase",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
@@ -644,6 +650,7 @@ class TestDisabledProjectEffects(unittest.TestCase):
 
             async def go():
                 await ch.state_link.store.start()
+                await ch.state_link.store.claim_lease(10 ** 6)
                 await ch.handle_event(event(
                     "/project new showcase org/showcase",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
@@ -709,6 +716,7 @@ class TestDisabledProjectEffects(unittest.TestCase):
 
             async def go():
                 await ch.state_link.store.start()
+                await ch.state_link.store.claim_lease(10 ** 6)
                 # 4.2: a swarm with a GitHub account probes the repo on add; this test's
                 # repos are fixtures, so the probe is answered without the network.
                 with mock.patch("swarmly.telegram.channel.repo_readable", return_value=None):
@@ -783,6 +791,7 @@ class TestDisabledProjectEffects(unittest.TestCase):
 
             async def go():
                 await claude.state_link.store.start()
+                await claude.state_link.store.claim_lease(10 ** 6)
                 await codex.state_link.store.start()
                 await claude.handle_event(event(
                     "/project new showcase org/showcase",
@@ -901,6 +910,7 @@ class TestProjectFolderWithoutUrl(unittest.TestCase):
 
                     async def go():
                         await channel.state_link.store.start()
+                        await channel.state_link.store.claim_lease(10 ** 6)
                         await channel.handle_event(event(
                             "/project new ace", author_id=ADMIN_ID, username="alice",
                             is_bot=False, message_id=1))
@@ -939,6 +949,7 @@ class TestProjectFolderWithoutUrl(unittest.TestCase):
 
             async def go():
                 await channel.state_link.store.start()
+                await channel.state_link.store.claim_lease(10 ** 6)
                 await channel.handle_event(event(
                     "/project new ace", author_id=ADMIN_ID, username="alice",
                     is_bot=False, message_id=1))

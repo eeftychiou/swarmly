@@ -53,6 +53,7 @@ class TestAddCreatesProjectFolder(unittest.TestCase):
 
             async def go():
                 await channel.state_link.store.start()
+                await channel.state_link.store.claim_lease(10 ** 6)
                 await channel.handle_event(event(
                     "/project new presshub eeftychiou/presshub",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
@@ -95,6 +96,7 @@ class TestAddCreatesProjectFolder(unittest.TestCase):
 
             async def go():
                 await claude.state_link.store.start()
+                await claude.state_link.store.claim_lease(10 ** 6)
                 await codex.state_link.store.start()
                 await claude.handle_event(event(
                     "/project new app org/app",
@@ -135,6 +137,7 @@ class TestAddCreatesProjectFolder(unittest.TestCase):
 
             async def go():
                 await channel.state_link.store.start()
+                await channel.state_link.store.claim_lease(10 ** 6)
                 await channel.handle_event(event(
                     "/project new presshub owner/presshub",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
@@ -185,6 +188,7 @@ class TestCloneFailureFallback(unittest.TestCase):
 
             async def go():
                 await channel.state_link.store.start()
+                await channel.state_link.store.claim_lease(10 ** 6)
                 await channel.handle_event(event(
                     "/project new app org/app",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
@@ -239,6 +243,7 @@ class TestNoWorkspaceRoot(unittest.TestCase):
 
             async def go():
                 await channel.state_link.store.start()
+                await channel.state_link.store.claim_lease(10 ** 6)
                 await channel.handle_event(event(
                     "/project new presshub owner/presshub",
                     author_id=ADMIN_ID, username="admin", is_bot=False,

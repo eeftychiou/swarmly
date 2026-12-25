@@ -418,11 +418,15 @@ def open_questions(channel: Any, project: Any) -> List[str]:
 def render_home_briefing(*, role_text: str, rules: str, memory: str, table: str,
                          questions: Sequence[str], recent: Sequence[str]) -> str:
     """The block a new home session loads, in the design's order (#978)."""
+    rules_text = str(rules) if str(rules) else "(none recorded)"
+    memory_text = str(memory) if str(memory) else "(none)"
     parts: List[str] = [
         "[Home coordinator session — rebuilt from records]",
         "Role:\n" + (role_text.strip() or "(none)"),
-        "Rules:\n" + (str(rules or "").strip() or "(none recorded)"),
-        "Project memory:\n" + (str(memory or "").strip() or "(none)"),
+        "Rules:\n" + rules_text,
+        "Project memory:\n" + memory_text
+        + "\n(To update it, end your reply with a PROJECT_MEMORY: block: Facts: and dated "
+        "Lessons: lines, then END PROJECT_MEMORY.)",
         table.strip() or "Topic table (from the store, rebuilt each read):\nno open topics.",
         "Open questions:\n" + ("\n".join(f"- {q}" for q in questions)
                                if questions else "- none"),

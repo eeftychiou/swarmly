@@ -182,6 +182,22 @@ the home coordinator freezes, its successor posts its own cards for undecided it
 cards change nothing. `home_coordination` stays off by default; `check` warns when
 `limits.max_parallel_turns` is 1.
 
+**Rules and shared project memory (slice 6, #984).** The admin's rules are a field of up to
+2,000 characters on the project record, changed only by the admin with `/project rules` or the
+dashboard's Rules control and loaded word for word into a new home session. The shared project
+memory is a 6 KB (6,144 bytes) text of facts and dated lessons in the state store, written only
+by the project's active home coordinator in a home turn with a `PROJECT_MEMORY:` block; a change
+over the limit or malformed is refused and the old memory stays. The last five versions are kept
+and `/project memory <name>` shows or restores one; a fact whose named files changed after its
+commit is marked recheck. Home reads all of it; a new topic gets all facts and the lessons naming
+its files or issue. Topics cannot write it, they suggest lessons in a report or handover note, and
+text in an issue never creates memory, approval or a route. A new project's home topic triggers
+one code survey whose draft facts are posted in home. Project-record writes are bound to the
+record's previous coordinator, the lease holder or the desk, and a first record needs the lease
+holder, desk or a configured exact coordinator (setup writers never override the live record),
+so a forged record from another bot cannot inject rules, memory or a roster; oversized/invalid
+values are ignored on read, and a fact commit must be a hex object id before git sees it.
+
 **No bot opens a topic, the coordinator included (admin, 16 Dec).** Every past mix-up came from a bot deciding a new topic’s scope. On the card, the transport fills in the project (the source topic’s, picked by #811’s `_new_topic_project` logic), the agents (copied from the project) and the brief. The admin’s tap is the only decision. `REPORT_BACK` is unchanged.
 
 ### Cross-topic messages (#663)

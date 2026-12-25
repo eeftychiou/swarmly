@@ -751,6 +751,7 @@ def project_to_record(
         "monitoring": project_monitoring(project),
         "home_coordination": project_home_coordination(project),
         "home_topic": project_home_topic(project),
+        "rules": project_rules(project),
         "updated_by": str(updated_by or "").strip(),
         "updated_at": str(updated_at or "").strip(),
     }
@@ -790,6 +791,18 @@ def project_home_coordination(record: Any, default: bool = False) -> bool:
     if word in ("on", "true", "yes", "1", "enabled"):
         return True
     return default
+
+
+def project_rules(record: Any) -> str:
+    """The admin's rules for the project (#984); "" by default, up to 2,000 characters.
+
+    A value over the cap is ignored on read as well as refused on write (#984 security).
+    """
+    from swarmly.telegram.project_memory import RULES_MAX_CHARS
+    raw = record.get("rules") if isinstance(record, Mapping) else getattr(record, "rules", "")
+    if not isinstance(raw, str) or len(raw) > RULES_MAX_CHARS:
+        return ""
+    return raw
 
 
 def project_home_topic(record: Any) -> Optional[int]:
@@ -1034,6 +1047,7 @@ def effective_project_views(
             "monitoring": project_monitoring(project),
             "home_coordination": project_home_coordination(project),
             "home_topic": project_home_topic(project),
+            "rules": project_rules(project),
             "topics": [(cid, int(tid)) for cid, tid in project.topics],
         })
     out.sort(key=lambda row: (_PROJECT_STATE_ORDER.get(str(row["state"]), 9), row["key"]))
@@ -1133,6 +1147,8 @@ def merge_projects(
                                    else project_home_coordination(local)),
                 home_topic=(project_home_topic(rec) if "home_topic" in rec
                             else project_home_topic(local)),
+                rules=(project_rules(rec) if "rules" in rec
+                       else project_rules(local)),
                 _worktrees_explicit=wt_explicit,
             )
 
@@ -1158,6 +1174,7 @@ def merge_projects(
             monitoring=project_monitoring(local),
             home_coordination=project_home_coordination(local),
             home_topic=project_home_topic(local),
+            rules=project_rules(local),
             _worktrees_explicit=local._worktrees_explicit,
         )
     return merged
