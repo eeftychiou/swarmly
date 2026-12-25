@@ -247,13 +247,38 @@ class RegistryShadow:
         topic.title = str(name or topic.title)
         topic.last_activity = stamp
         holder = self.channel.config.identity.alias
+        coordinator = holder
+        resolver = getattr(self.channel, "_topic_roster_coordinator", None)
+        routing = getattr(self.channel, "routing_coordinator", None)
+        if callable(resolver):
+            try:
+                owning = getattr(self.channel, "_project_owning_topic", None)
+                if callable(owning):
+                    project = owning(self._home(), thread)
+                else:
+                    project = self.channel.router.project_for(
+                        self._home(), thread, include_disabled=True)
+                found = resolver(project, self._home(), thread) if project is not None else ""
+                if found:
+                    coordinator = str(found)
+            except Exception:                      # noqa: BLE001 - keep the holder fallback
+                coordinator = holder
+        # While the topic coordinator is down, the registry names the recorded stand-in
+        # (#981) if there is one; otherwise the roster coordinator.
+        if callable(routing):
+            try:
+                active = str(routing(self._home(), thread) or "").strip()
+                if active:
+                    coordinator = active
+            except Exception:                      # noqa: BLE001
+                pass
         binding = self.binding(context, "coordinator")
-        old = topic.agents.get(holder)
+        old = topic.agents.get(coordinator)
         if old is not None:
             binding.linked_at = old.linked_at           # linking is an event, not a beat
         topic.agents = {alias: b for alias, b in topic.agents.items()
-                        if b.role != "coordinator" or alias == holder}
-        topic.agents[holder] = binding
+                        if b.role != "coordinator" or alias == coordinator}
+        topic.agents[coordinator] = binding
         self._drop_guessed_links(topic)
         return topic.to_dict()
 

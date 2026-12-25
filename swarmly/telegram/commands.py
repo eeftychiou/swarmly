@@ -225,8 +225,9 @@ def diag_reply(alias: str, bot: str, node: str, transport: str,
 
 def where_reply(alias: str, chat_id: int, thread_id: Optional[int],
                 project: Optional[str] = None, repo: Optional[str] = None,
-                workdir: Optional[str] = None) -> str:
-    """Report the chat, topic id, and bound project workspace."""
+                workdir: Optional[str] = None,
+                coordinator: Optional[str] = None) -> str:
+    """Report the chat, topic id, bound project workspace and coordinator."""
     topic_str = str(thread_id) if thread_id is not None else "general"
     if project:
         parts = [
@@ -236,10 +237,14 @@ def where_reply(alias: str, chat_id: int, thread_id: Optional[int],
             f"repo={_clean(repo)}",
             f"workdir={_clean(workdir)}",
         ]
+        if coordinator:
+            parts.append(f"coordinator={_clean(coordinator)}")
         return f"WHERE {_clean(alias)} {' '.join(parts)}"
     line = f"WHERE {_clean(alias)} chat={chat_id} topic={topic_str} not bound: Telegram only"
     # #486: a topic with no project still works in a folder of its own above N=1, and that
     # folder is the thing a peer needs to know.
     if workdir:
         line += f" workdir={_clean(workdir)}"
+    if coordinator:
+        line += f" coordinator={_clean(coordinator)}"
     return line

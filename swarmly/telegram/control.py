@@ -157,8 +157,9 @@ CONTROLS: Tuple[Control, ...] = (
     Control("item.nudge", "Nudge", note="costs the owner a turn"),
     # #820: opens a topic from the dashboard's Topics panel (a title with an optional project
     # is typed there). It counts against the hourly cap and asks a second tap like a change.
-    Control("topic.new", "New topic", page_only=True, typed="title [project]",
-            note="opens a forum topic (bound to the named project, or an orphan)"),
+    Control("topic.new", "New topic", page_only=True,
+            typed="title [project] [coordinator @bot]",
+            note="opens a forum topic (bound to the named project, or an orphan), optionally with a chosen coordinator"),
     # #827 / #531: per-project GitHub monitoring. Value is ``on`` or ``off``; turning it on
     # widens what the swarm watches, so the press asks for a second tap.
     Control("project.monitor", "Monitoring", page_only=True, typed="on|off", confirm=True,

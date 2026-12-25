@@ -148,7 +148,9 @@ from swarmly.telegram.topic_open import (MAX_POSTS_PER_HOUR, MAX_TOPICS_PER_HOUR
                                          asks_for_topic, defuse_mentions,
                                          hands_over, issue_refs, parse_new_topic,
                                          parse_post_to_topic, parse_report_back,
-                                         parse_topic_new, strip_report_marker,
+                                         parse_topic_new,
+                                         parse_topic_new_with_coordinator,
+                                         strip_report_marker,
                                          title_from, topic_link, topic_name)
 from swarmly.telegram.lessons import Lessons, describe as describe_memory
 from swarmly.telegram.topic_memory import TopicMemory
@@ -1776,6 +1778,15 @@ class AgentChannel:
             adapter.use_child_registry(_state_file(self.config, "children", suffix=suffix))
         return adapter
 
+    def _adapter_cache_key(self, chat_id: int, thread_id: Optional[int],
+                           workdir: Optional[Path] = None) -> Any:
+        """The adapter cache key: per discussion, never just the shared workdir (#981)."""
+        folder = workdir if workdir is not None else self._workdir_for(
+            chat_id, thread_id, create=False)
+        if thread_id is None:
+            return str(folder)
+        return (str(folder), int(chat_id), int(thread_id))
+
     def _adapter_for(self, chat_id: int, thread_id: Optional[int]) -> AgentAdapter:
         if thread_id is None:
             return self.adapter
@@ -1783,19 +1794,15 @@ class AgentChannel:
         workdir = self._workdir_for(chat_id, thread_id)
         if project is None and workdir == self._shared_cwd():
             return self.adapter              # no copy to be had: the shared folder's adapter
-        cache_key = str(workdir)
+        cache_key = self._adapter_cache_key(chat_id, thread_id, workdir)
         if cache_key not in self._project_adapters:
-            # #486: one session and one child registry per topic. The suffix names the chat
-            # whenever it is not the home one (home keeps its old names, so no state file
-            # moves), exactly as the folder does -- two chats' topic 12 are two discussions
-            # and must not write over one another's session id.
+            # #486 / #981: one session and one child registry per discussion, even when one
+            # bot runs home and another topic or worktrees are off in the same project folder.
             chat_part = "" if self._in_home_chat(chat_id) else f"{int(chat_id)}-"
             if project is None:
                 suffix: str = f"topic-{chat_part}{thread_id}"
-            elif project.worktrees or self._parallel_turns > 1:
-                suffix = f"{project.key}-t{chat_part}{thread_id}"
             else:
-                suffix = project.key
+                suffix = f"{project.key}-t{chat_part}{thread_id}"
             self._project_adapters[cache_key] = self._topic_adapter(workdir, suffix)
         return self._project_adapters[cache_key]
 
@@ -2206,8 +2213,9 @@ class AgentChannel:
         # the addressed message belongs in the active conversation.
         command = parse_command(event.text)
         if command is not None or self.router.disabled_project_for(event.chat_id, event.thread_id) is not None:
-            known_dir = str(self._workdir_for(event.chat_id, event.thread_id, create=False))
-            adapter = self._project_adapters.get(known_dir, self.adapter)
+            known_dir = self._workdir_for(event.chat_id, event.thread_id, create=False)
+            cache_key = self._adapter_cache_key(event.chat_id, event.thread_id, known_dir)
+            adapter = self._project_adapters.get(cache_key, self.adapter)
         else:
             adapter = self._adapter_for(event.chat_id, event.thread_id)
         explicit_username_delivery = (
@@ -2389,11 +2397,10 @@ class AgentChannel:
         """Whether this topic has its own copied roster (even empty), not the fallback."""
         if thread_id is None:
             return False
-        project = self.router.project_for(chat_id, thread_id, include_disabled=True)
+        project = self._project_owning_topic(chat_id, thread_id)
         if project is None:
             return False
-        return topic_members_for(project, chat_id, thread_id,
-                                 self.config.identity.home_channel_id) is not None
+        return self._topic_own_roster(project, chat_id, thread_id) is not None
 
     def _in_members(self, members: Dict[str, Dict[str, List[str]]]) -> bool:
         """Whether this bot is in a member roster (empty means nobody, #824/P3)."""
@@ -2904,6 +2911,12 @@ class AgentChannel:
         # the orphan topic's scratch folder (#813 slice 6).
         workdir = (str(self._workdir_for(chat_id, thread_id, create=False))
                    if thread_id is not None else None)
+        coordinator = ""
+        if thread_id is not None:
+            try:
+                coordinator = self.routing_coordinator(chat_id, thread_id)
+            except Exception:                      # noqa: BLE001 - diagnostics only
+                coordinator = ""
         return where_reply(
             alias=alias,
             chat_id=chat_id,
@@ -2911,6 +2924,7 @@ class AgentChannel:
             project=project.key if project else None,
             repo=project.repo if project else None,
             workdir=workdir,
+            coordinator=coordinator,
         )
 
     def _diag_line(self, event: Optional[ChannelEvent]) -> str:
@@ -2934,7 +2948,7 @@ class AgentChannel:
         if event is not None and event.thread_id is not None:
             # The adapter a turn made for this topic, never a new one: /status is asked by
             # peers too, and making the adapter adds the topic's worktree.
-            key = str(self._workdir_for(event.chat_id, event.thread_id, create=False))
+            key = self._adapter_cache_key(event.chat_id, event.thread_id)
             if key in self._project_adapters:
                 adapter = self._project_adapters[key]
             elif (self.router.project_for(event.chat_id, event.thread_id) is not None
@@ -4143,6 +4157,16 @@ class AgentChannel:
             key = str(path)
             resolved = path
         self._project_adapters.pop(key, None)
+        for cache_key in list(self._project_adapters):
+            if not isinstance(cache_key, tuple):
+                continue
+            folder = str(cache_key[0])
+            try:
+                same = Path(folder).resolve() == resolved
+            except OSError:
+                same = folder == key
+            if same:
+                self._project_adapters.pop(cache_key, None)
         for cache_key in list(self._topic_folders):
             base, name = cache_key
             try:
@@ -10477,18 +10501,303 @@ class AgentChannel:
                             members=list(members), ttl_seconds=self._lease_ttl(),
                             clock=self._lease_clock)
 
-    def routing_coordinator(self, chat_id: int, thread_id: Optional[int]) -> str:
-        """The alias a topic routes to: its project's lease holder, else the swarm's (§6.3).
+    def _topic_member_up(self, alias: str, *, now: Optional[float] = None) -> bool:
+        """Whether *alias* can coordinate its topic now (#981).
 
-        Slice 5.3c (#644): a project topic is dispatched by ``lease/<key>``, not by the swarm
-        lease, so a project whose coordinator is away is not taken over by whichever bot
-        holds the swarm's. General and a topic with no project keep the swarm holder. An
-        empty string means "nobody dispatches this topic": the project has a lease record but
-        no live holder, so the swarm holder must not stand in for it.
+        Unlike the project-lease gate, an unknown peer is not down: only a real DOWN,
+        freeze, pause, hold or quarantine makes the topic coordinator unavailable, so a
+        fresh or stub swarm without pulses still routes to its roster coordinator.
         """
-        project = (self.router.project_for(chat_id, thread_id)
-                   if thread_id is not None else None)
+        try:
+            moment = self._lease_clock() if now is None else float(now)
+            canonical = self._canonical_bot_name(alias)
+            name = str(canonical or alias or "").strip().lower()
+            me = str(self.config.identity.alias or "").strip().lower()
+            if name == me:
+                return self._project_member_up(alias, now=moment)
+            if self._is_quarantined(name):
+                return False
+            blocked = self.blocked_peers()
+            if name in blocked:
+                return False
+            table = self.presence()
+            spellings = [str(alias).strip(), str(canonical or "").strip(), name]
+            peer = next((table.peers.get(one) for one in spellings
+                         if one and table.peers.get(one) is not None), None)
+            if peer is not None and (peer.frozen or peer.held):
+                return False
+            return not any(one and table.is_down(one, moment)
+                           for one in dict.fromkeys(spellings))
+        except Exception:                          # noqa: BLE001 - unknown is not unavailable
+            return True
+
+    def topic_standin(self, thread_id: Optional[int]) -> Optional[Dict[str, Any]]:
+        """The recorded coordinator stand-in for a topic, or None (#981)."""
+        return self._topic_standin_record(thread_id)
+
+    def _topic_standin_record(self, thread_id: Optional[int]) -> Optional[Dict[str, Any]]:
+        """The stored stand-in record for *thread_id*, or None (#981)."""
+        if thread_id is None:
+            return None
+        from swarmly.state import keys as K
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        if store is None or not getattr(store, "ready", False):
+            return None
+        try:
+            raw = store.read(K.topic_standin(int(thread_id)))
+        except Exception:                          # noqa: BLE001 - a routing read must answer
+            return None
+        return dict(raw) if isinstance(raw, dict) else None
+
+    def _topic_standin_candidate(self, project: Any, chat_id: Optional[int],
+                                 thread_id: Optional[int], assigned: str, *,
+                                 now: Optional[float] = None) -> str:
+        """Pick the one available topic member who can stand in for *assigned* (#981)."""
+        if project is None or not str(assigned or "").strip():
+            return ""
+        members = self._topic_roster_members(project, chat_id, thread_id)
+        if not members:
+            return ""
+        moment = self._lease_clock() if now is None else float(now)
+        eligible: List[str] = []
+        available: List[str] = []
+        for alias, spec in members.items():
+            if str(alias).strip().lower() == str(assigned).strip().lower():
+                continue
+            if not self._topic_member_up(str(alias), now=moment):
+                continue
+            name = str(alias).strip()
+            available.append(name)
+            roles = (spec or {}).get("roles") if isinstance(spec, dict) else None
+            if isinstance(roles, str):
+                roles = [roles]
+            role_list = [str(role).strip().lower() for role in roles or [] if str(role).strip()]
+            if any(not role_rules.compatible("coordinator", role) for role in role_list):
+                continue
+            eligible.append(name)
+        # Prefer a member who may hold coordinator beside their own roles; if none is free,
+        # any available topic member can cover temporarily (the record names the one stand-in).
+        candidates = eligible or available
+        if not candidates:
+            return ""
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        holder = ""
+        if store is not None and getattr(store, "ready", False):
+            try:
+                holder = str(store.holder() or "").strip()
+            except Exception:                      # noqa: BLE001 - no holder, first eligible
+                holder = ""
+        for name in candidates:
+            if holder and name.lower() == holder.lower():
+                return name
+        return candidates[0]
+
+    def _effective_topic_coordinator(self, project: Any, chat_id: int,
+                                     thread_id: Optional[int], *,
+                                     now: Optional[float] = None) -> str:
+        """The topic's coordinator, or its recorded/computed stand-in while it is down."""
+        assigned = self._topic_roster_coordinator(project, chat_id, thread_id)
+        if not assigned:
+            return ""
+        if self._topic_member_up(assigned, now=now):
+            return assigned
+        members = self._topic_roster_members(project, chat_id, thread_id)
+        by_norm = {str(name).strip().lower(): str(name).strip() for name in members}
+        record = self._topic_standin_record(thread_id)
+        if record is not None and str(record.get("coordinator") or "").strip().lower() \
+                == assigned.strip().lower():
+            stand_in = str(record.get("stand_in") or record.get("alias") or "").strip()
+            current = by_norm.get(stand_in.lower()) if stand_in else None
+            # A revoked/removed member is not a stand-in even before the holder's next
+            # beat replaces the stale record.
+            if current and current.lower() != assigned.lower() \
+                    and self._topic_member_up(current, now=now):
+                return current
+        candidate = self._topic_standin_candidate(project, chat_id, thread_id, assigned,
+                                                   now=now)
+        if candidate:
+            return candidate
+        # Last resort before the stand-in record lands: the live project lease holder may
+        # cover the topic if it is an eligible member (dashboard-v2 §6.3 fallback).
+        lease = self.project_lease(getattr(project, "key", ""))
+        if lease is not None:
+            try:
+                state = lease.state()
+            except Exception:                  # noqa: BLE001
+                state = None
+            if state is not None and state.live(self._lease_clock()):
+                holder = str(getattr(state, "holder", "") or "").strip()
+                match = by_norm.get(holder.lower()) if holder else None
+                if match is not None:
+                    spec = members.get(match) or {}
+                    roles = [str(r).strip().lower() for r in (spec.get("roles") or [])]
+                    if self._topic_member_up(match, now=now) \
+                            and all(role_rules.compatible("coordinator", role)
+                                    for role in roles):
+                        return match
+        return ""
+
+    async def _sync_topic_standins(self, *, now: Optional[float] = None) -> int:
+        """Lease holder only: record exactly one stand-in for each down topic coordinator (#981).
+
+        The role goes back (the record is removed) as soon as the assigned coordinator is
+        up again. Only the swarm lease holder writes ``topic/<id>/standin``; its key owner in
+        the store is holder-only, so another bot cannot add a second record.
+        """
+        from swarmly.state import keys as K
+        link = getattr(self, "state_link", None)
+        store = getattr(link, "store", None)
+        if not getattr(link, "enabled", False) or store is None \
+                or not getattr(store, "ready", False):
+            return 0
+        try:
+            if not store.holds_lease():
+                return 0
+        except Exception:                          # noqa: BLE001
+            return 0
+        moment = self._lease_clock() if now is None else float(now)
+        holder = str(self.config.identity.alias or "").strip()
+        from swarmly.state.records import now_iso
+        changes = 0
+        seen: Set[int] = set()
+        for project in self.effective_projects().values():
+            pairs: List[Tuple[Optional[int], int]] = []
+            try:
+                pairs.extend(parse_store_topics(getattr(project, "topics", None)))
+            except Exception:                      # noqa: BLE001
+                pass
+            mapping = getattr(project, "topic_members", None)
+            if isinstance(mapping, dict):
+                for pair in mapping:
+                    try:
+                        pairs.append((pair[0], int(pair[1])))
+                    except (TypeError, ValueError):
+                        continue
+            for cid, tid in pairs:
+                if tid in seen:
+                    continue
+                seen.add(tid)
+                chat_id = int(cid) if cid is not None else int(
+                    self.config.identity.home_channel_id or 0)
+                assigned = self._topic_roster_coordinator(project, chat_id, tid)
+                key = K.topic_standin(tid)
+                existing = store.read(key)
+                existing = dict(existing) if isinstance(existing, dict) else None
+                if not assigned or not getattr(project, "enabled", True):
+                    if existing is not None:
+                        try:
+                            res = await store.write(key, None)
+                            if getattr(res, "applied", res):
+                                changes += 1
+                        except Exception:          # noqa: BLE001
+                            logger.warning("standin: could not clear topic %s", tid,
+                                           exc_info=True)
+                    continue
+                if self._topic_member_up(assigned, now=moment):
+                    if existing is not None:
+                        try:
+                            res = await store.write(key, None)
+                            if getattr(res, "applied", res):
+                                changes += 1
+                        except Exception:              # noqa: BLE001
+                            logger.warning("standin: could not clear topic %s", tid,
+                                           exc_info=True)
+                    continue
+                candidate = self._topic_standin_candidate(
+                    project, chat_id, tid, assigned, now=moment)
+                if not candidate:
+                    if existing is not None:
+                        try:
+                            res = await store.write(key, None)
+                            if getattr(res, "applied", res):
+                                changes += 1
+                        except Exception:          # noqa: BLE001
+                            logger.warning("standin: could not clear topic %s", tid,
+                                           exc_info=True)
+                    continue
+                record = {
+                    "topic": int(tid),
+                    "coordinator": assigned,
+                    "stand_in": candidate,
+                    "by": holder,
+                    "at": now_iso(lambda: moment),
+                    "reason": "coordinator down",
+                }
+                if existing is not None and all(
+                        str(existing.get(field) or "") == str(value or "")
+                        for field, value in record.items() if field != "at"):
+                    continue
+                try:
+                    res = await store.write(key, record)
+                except Exception:                  # noqa: BLE001
+                    logger.warning("standin: could not write topic %s", tid, exc_info=True)
+                    continue
+                if getattr(res, "applied", res):
+                    changes += 1
+        return changes
+
+    def _project_owning_topic(self, chat_id: int, thread_id: Optional[int]) -> Optional[Any]:
+        """The project bound to *chat_id*/*thread_id*, falling back to store bindings (#981)."""
+        if thread_id is None:
+            return None
+        router = getattr(self, "router", None)
+        if router is not None:
+            found = router.project_for(chat_id, thread_id)
+            if found is not None:
+                return found
+        home = self.config.identity.home_channel_id
+        try:
+            pair = normalize_topic_pair(int(chat_id), int(thread_id), home)
+        except (TypeError, ValueError):
+            return None
+        projects = self.effective_projects()
+        for project in projects.values():
+            if not getattr(project, "enabled", True):
+                continue
+            try:
+                if pair in parse_store_topics(getattr(project, "topics", None)):
+                    return project
+            except Exception:                      # noqa: BLE001
+                pass
+            mapping = getattr(project, "topic_members", None)
+            if isinstance(mapping, dict) and pair in mapping:
+                return project
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        if store is None or not getattr(store, "ready", False):
+            return None
+        keys_fn = getattr(store, "keys", None)
+        read_fn = getattr(store, "read", None)
+        if not callable(keys_fn) or not callable(read_fn):
+            return None
+        from swarmly.state import keys as K
+        for key in keys_fn("project/"):
+            pkey = K.project_of(key)
+            record = read_fn(key) or {}
+            try:
+                pairs = parse_store_topics(record.get("topics"))
+                mapping = parse_topic_members(record.get("topic_members"), home)
+            except Exception:                      # noqa: BLE001
+                continue
+            if pair in pairs or pair in mapping:
+                if pkey in projects and getattr(projects[pkey], "enabled", True):
+                    return projects[pkey]
+        return None
+
+    def routing_coordinator(self, chat_id: int, thread_id: Optional[int]) -> str:
+        """The alias a topic routes to (#981).
+
+        A project topic routes to its own roster's coordinator, inherited from the project
+        when the topic did not choose one. While that coordinator is down the recorded (or
+        selectable) stand-in runs the topic; the assigned coordinator takes it back when it
+        returns. General and an unbound topic keep the swarm lease holder.
+        """
+        project = self._project_owning_topic(chat_id, thread_id)
         if project is not None:
+            assigned = self._topic_roster_coordinator(project, chat_id, thread_id)
+            if assigned:
+                return self._effective_topic_coordinator(project, chat_id, thread_id)
+            # Legacy fallback for a project record with no coordinator in its roster:
+            # the project lease holder still dispatches (or nobody when it has no live lease).
             lease = self.project_lease(project.key)
             if lease is not None:
                 try:
@@ -10501,6 +10810,18 @@ class AgentChannel:
                     return str(getattr(state, "holder", "") or "").strip()
                 return ""
         store = getattr(getattr(self, "state_link", None), "store", None)
+        if thread_id is not None:
+            override = self.__dict__.get("_orphan_coordinators", {}).get(int(thread_id))
+            if not override and store is not None and getattr(store, "ready", False):
+                from swarmly.state import keys as K
+                try:
+                    record = store.read(K.topic_coordinator(int(thread_id)))
+                except Exception:                  # noqa: BLE001
+                    record = None
+                if isinstance(record, dict):
+                    override = str(record.get("coordinator") or "").strip() or None
+            if override:
+                return override
         if store is None or not getattr(store, "ready", False):
             return ""
         holder_fn = getattr(store, "holder", None)
@@ -10531,6 +10852,54 @@ class AgentChannel:
             roles = [str(role).strip().lower() for role in (spec.get("roles") or [])]
             if "coordinator" in roles:
                 return alias
+        return ""
+
+    def _topic_own_roster(self, project: Any, chat_id: Optional[int],
+                          thread_id: Optional[int]) -> Optional[Dict[str, Dict[str, List[str]]]]:
+        """The topic's own copied roster (even empty), or None when it inherits the project's."""
+        if project is None or thread_id is None or chat_id is None:
+            return None
+        home = self.config.identity.home_channel_id
+        own = topic_members_for(project, int(chat_id), int(thread_id), home)
+        if own is not None:
+            return own
+        # A stubbed/short-lived project object can lag the store record; the record is the
+        # truth for a topic's copied roster.
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        key = str(getattr(project, "key", "") or "")
+        if store is not None and getattr(store, "ready", False) and key:
+            try:
+                from swarmly.state import keys as K
+                record = store.read(K.project(key)) or {}
+                mapping = parse_topic_members(record.get("topic_members"), home)
+                pair = normalize_topic_pair(int(chat_id), int(thread_id), home)
+                if pair in mapping:
+                    return mapping[pair]
+            except Exception:                  # noqa: BLE001 - fall back to project members
+                return None
+        return None
+
+    def _topic_roster_members(self, project: Any, chat_id: Optional[int],
+                              thread_id: Optional[int]) -> Dict[str, Dict[str, List[str]]]:
+        """The canonical roster that governs *project*'s topic: its own copy, else project members."""
+        if project is None:
+            return {}
+        own = self._topic_own_roster(project, chat_id, thread_id)
+        if own is not None:
+            return self._canonical_member_names(own)
+        return self._canonical_member_names(
+            project_members(project, getattr(project, "members", None)))
+
+    def _topic_roster_coordinator(self, project: Any, chat_id: Optional[int],
+                                  thread_id: Optional[int]) -> str:
+        """The coordinator named by the topic's own roster (inherited from the project)."""
+        members = self._topic_roster_members(project, chat_id, thread_id)
+        for alias, spec in members.items():
+            roles = (spec or {}).get("roles") if isinstance(spec, dict) else None
+            if isinstance(roles, str):
+                roles = [roles]
+            if any(str(role).strip().lower() == "coordinator" for role in roles or []):
+                return str(alias).strip()
         return ""
 
     def _project_member_order(self, project: Any) -> list:
@@ -19219,9 +19588,18 @@ class AgentChannel:
     def _topic_new_brief(self, project: Optional[Any], thread_id: Optional[int]) -> str:
         """The first message of a topic opened by ``/topic new``: project, folder, agents."""
         if project is None:
+            coordinator = (self.__dict__.get("_orphan_coordinators", {}).get(thread_id)
+                           if thread_id is not None else None)
             return ("Topic opened by the admin with /topic new. Orphan topic: no project; "
-                    "every agent in the swarm may work here.")
-        members = project_members(project, getattr(project, "members", None)) or {}
+                    "every agent in the swarm may work here."
+                    + (f"\nCoordinator: {coordinator}." if coordinator else ""))
+        fresh = self.effective_projects().get(str(getattr(project, "key", "") or "")) \
+            or (self.router.project_for(self.config.identity.home_channel_id, thread_id,
+                                        include_disabled=True)
+                if thread_id is not None else None) or project
+        members = (self._topic_roster_members(fresh, self.config.identity.home_channel_id,
+                                              thread_id)
+                   if fresh is not None else {})
         if members:
             agents = ", ".join(
                 f"{alias} ({', '.join(roles)})" if roles else alias
@@ -19229,6 +19607,9 @@ class AgentChannel:
                 for roles in [list((spec or {}).get("roles", ()) or ())])
         else:
             agents = "none yet"
+        coordinator = (self._topic_roster_coordinator(fresh, self.config.identity.home_channel_id,
+                                                      thread_id)
+                       if fresh is not None else "")
         folder = ""
         if thread_id is not None:
             try:
@@ -19252,6 +19633,7 @@ class AgentChannel:
             f"Project: {project.key} ({repo}).",
             f"Folder: {folder or '(none)'}.",
             f"Agents: {agents}.",
+            f"Coordinator: {coordinator or '(none)'}.",
         ])
 
     def _topic_new_names(self) -> Set[str]:
@@ -19260,10 +19642,87 @@ class AgentChannel:
             names |= self._project_ref_names(project)
         return names
 
+    def _topic_new_bot_names(self) -> Set[str]:
+        names: Set[str] = set()
+        identity = self.config.identity
+        values = [getattr(identity, "alias", ""), getattr(identity, "name", ""),
+                  getattr(identity, "username", "")]
+        for alias, handle in (self.config.peers or {}).items():
+            values.extend([alias, handle])
+        values.extend((self.config.peer_roles or {}).keys())
+        for value in values:
+            text = str(value or "").strip().lstrip("@").lower()
+            if text:
+                names.add(text)
+        return names
+
+    def _resolve_topic_new_coordinator(self, token: str,
+                                       project: Optional[Any]) -> Tuple[str, str]:
+        """Resolve a chosen coordinator to a canonical project member, or refuse."""
+        raw = str(token or "").strip().lstrip("@")
+        if not raw:
+            return "", "A coordinator choice needs a bot name."
+        alias = ""
+        identity = self.config.identity
+        if raw.lower() in {str(getattr(identity, field, "") or "").strip().lstrip("@").lower()
+                           for field in ("alias", "name", "username")}:
+            alias = str(identity.alias)
+        if not alias:
+            for method in ("peer_alias_for", "bot_alias_for"):
+                fn = getattr(self.config, method, None)
+                if not callable(fn):
+                    continue
+                for candidate in (raw, "@" + raw):
+                    try:
+                        found = fn(candidate)
+                    except Exception:              # noqa: BLE001 - try the next form
+                        found = None
+                    if found:
+                        alias = str(found)
+                        break
+                if alias:
+                    break
+        if not alias:
+            candidates = [str(identity.alias or "")]
+            candidates.extend(str(name) for name in (self.config.peers or {}))
+            candidates.extend(str(name) for name in (self.config.peer_roles or {}))
+            for candidate in candidates:
+                if raw.lower() == candidate.strip().lstrip("@").lower():
+                    alias = candidate.strip().lstrip("@")
+                    break
+                handle = str((self.config.peers or {}).get(candidate, "") or "").strip().lstrip("@")
+                if handle and raw.lower() == handle.lower():
+                    alias = candidate.strip().lstrip("@")
+                    break
+        if not alias:
+            alias = self._canonical_bot_name(raw) or raw
+        if project is None:
+            known = self._topic_new_bot_names()
+            if known:
+                found = next((name for name in (
+                    [str(identity.alias or "")]
+                    + [str(a) for a in (self.config.peers or {})]
+                    + [str(a) for a in (self.config.peer_roles or {})])
+                    if name.strip().lstrip("@").lower() == alias.lower()), None)
+                if found is None:
+                    return "", f"'{token}' is not a known bot."
+                alias = found.strip().lstrip("@")
+            return alias, ""
+        members = self._canonical_member_names(
+            project_members(project, getattr(project, "members", None)))
+        match = next((name for name in members
+                      if str(name).strip().lower() == alias.lower()
+                      or str(name).strip().lower() == raw.lower()), None)
+        if match is None:
+            return "", (f"'{token}' is not an agent of project '{project.key}'. Add them with "
+                        f"/project assign {project.key} {alias} coordinator first.")
+        return str(match).strip(), ""
+
     async def _topic_new_open(self, raw: str, event: ChannelEvent, *,
                               announce: bool, run_task: bool) -> Tuple[str, Dict[str, Any]]:
         """Parse and open one ``/topic new`` request through the card open path."""
-        title, project_token = parse_topic_new(raw, self._topic_new_names())
+        title, project_token, coordinator_token = parse_topic_new_with_coordinator(
+            raw, self._topic_new_names(), self._topic_new_bot_names())
         if not title.strip():
             return TOPIC_NEW_USAGE, {}
         project = None
@@ -19271,18 +19730,47 @@ class AgentChannel:
             project, refusal = self._resolve_topic_new_project(project_token)
             if refusal:
                 return f"⚠️ {refusal}", {}
+        coordinator = ""
+        if coordinator_token:
+            coordinator, refusal = self._resolve_topic_new_coordinator(
+                coordinator_token, project)
+            if refusal:
+                return f"⚠️ {refusal}", {}
         outcome: Dict[str, Any] = {}
         await self._open_topic(
             event, title, "", project=project, check_known=False, from_card=True,
             outcome=outcome, brief_builder=self._topic_new_brief,
-            run_task=run_task, announce=announce)
+            run_task=run_task, announce=announce, coordinator=coordinator)
         if not outcome.get("opened"):
             reason = outcome.get("reason") or "unknown error"
             return f"⚠️ Could not open a topic: {reason}.", outcome
         home = int(self.config.identity.home_channel_id or 0)
-        link = topic_link(home, int(outcome["thread_id"]))
+        tid = int(outcome["thread_id"])
+        link = topic_link(home, tid)
+        fresh = self._project_owning_topic(home, tid) if outcome.get("project") else None
+        chosen = (self._topic_roster_coordinator(fresh, home, tid)
+                  if fresh is not None else "")
+        if not outcome.get("project") and coordinator:
+            chosen = coordinator
+            self.__dict__.setdefault("_orphan_coordinators", {})[tid] = coordinator
+            store = getattr(getattr(self, "state_link", None), "store", None)
+            if store is not None and getattr(store, "ready", False):
+                from swarmly.state import keys as K
+                from swarmly.state.records import now_iso
+                try:
+                    await store.write(K.topic_coordinator(tid), {
+                        "coordinator": coordinator,
+                        "by": f"admin:{event.author_id}" if event.author_id else "admin",
+                        "at": now_iso(lambda: self._clock()),
+                    })
+                except Exception:              # noqa: BLE001 - the topic still opened
+                    logger.warning("topic %s: could not record orphan coordinator", tid,
+                                   exc_info=True)
+        outcome["coordinator"] = chosen
         where = (f" bound to project '{outcome['project']}'"
-                 if outcome.get("project") else " (orphan topic)")
+                 + (f", coordinator {chosen}" if chosen else "")
+                 if outcome.get("project") else
+                 (" (orphan topic" + (f", coordinator {chosen}" if chosen else "") + ")"))
         return f"✅ Opened topic «{outcome['name']}»{where}: {link}", outcome
 
     def _control_source_event(self) -> ChannelEvent:
@@ -21128,7 +21616,7 @@ class AgentChannel:
 
     async def _bind_new_topic_to_project(
         self, event: ChannelEvent, home: Any, thread_id: int,
-        project: Any = _AUTO_PROJECT,
+        project: Any = _AUTO_PROJECT, *, coordinator: str = "",
     ) -> Optional[str]:
         """Bind a new topic to its project and create its worktree (#744).
 
@@ -21189,6 +21677,28 @@ class AgentChannel:
             if pair not in mapping:
                 mapping[pair] = {name: {"roles": list(spec.get("roles") or [])}
                                  for name, spec in members.items()}
+            if coordinator:
+                roster = self._roster_copy(mapping[pair])
+                chosen = next((name for name in roster
+                               if name.lower() == str(coordinator).strip().lower()), None)
+                if chosen is None:
+                    return False, None, (f"'{coordinator}' is not an agent of project "
+                                         f"'{pkey}'.")
+                updated = dict(roster)
+                for name in list(updated):
+                    if name == chosen:
+                        continue
+                    roles_now = self._topic_roles(updated, name)
+                    if "coordinator" not in [r.lower() for r in roles_now]:
+                        continue
+                    changed: List[str] = []
+                    for r in roles_now:
+                        one = "developer" if r.lower() == "coordinator" else r
+                        if one not in changed:
+                            changed.append(one)
+                    updated[name] = {"roles": changed}
+                updated[chosen] = {"roles": ["coordinator"]}
+                mapping[pair] = updated
             base["topic_members"] = format_topic_members(mapping, home)
             if "members" in base:
                 base["members"] = members
@@ -22101,7 +22611,8 @@ class AgentChannel:
                           run_task: bool = True,
                           announce: bool = True,
                           copy_plan: bool = True,
-                          pre_brief_check: Optional[Callable[[], Any]] = None) -> Any:
+                          pre_brief_check: Optional[Callable[[], Any]] = None,
+                          coordinator: str = "") -> Any:
         """Open a forum topic for the brief (topic_open.py), or say why not.
 
         A model reply never reaches this directly: ``NEW_TOPIC:`` posts a suggestion card and
@@ -22190,7 +22701,13 @@ class AgentChannel:
                           if event.thread_id is not None else None)
         target_project = (self._new_topic_project(event, title, brief, source_project)
                           if project is _AUTO_PROJECT else project)
-        await self._bind_new_topic_to_project(event, home, thread_id, target_project)
+        if coordinator:
+            await self._bind_new_topic_to_project(event, home, thread_id, target_project,
+                                                  coordinator=coordinator)
+        else:
+            await self._bind_new_topic_to_project(event, home, thread_id, target_project)
+        if coordinator and target_project is None:
+            self.__dict__.setdefault("_orphan_coordinators", {})[thread_id] = coordinator
         if brief_builder is not None:
             brief = brief_builder(target_project, thread_id)
             hands = hands_over(brief, self._peer_handle())
@@ -24575,6 +25092,132 @@ class AgentChannel:
         self._self_tasks.add(asyncio.create_task(self.handle_event(task)))
         self._self_tasks = {t for t in self._self_tasks if not t.done()}
 
+    async def _queue_transport_event(self, target: str, text: str,
+                                     chat_id: int, thread_id: int, *,
+                                     project: Optional[str] = None,
+                                     project_repo: Optional[str] = None) -> bool:
+        """Queue a GitHub/transport event for the topic coordinator's next beat (#981)."""
+        link = getattr(self, "state_link", None)
+        store = getattr(link, "store", None)
+        if not getattr(link, "enabled", False) or store is None \
+                or not getattr(store, "ready", False):
+            return False
+        from swarmly.state import keys as K
+        from swarmly.state.records import now_iso
+        event_id = uuid.uuid4().hex[:16]
+        record = {
+            "target": str(target or "").strip(),
+            "chat_id": int(chat_id),
+            "thread_id": int(thread_id) if thread_id is not None else None,
+            "text": str(text or ""),
+            "project": str(project or ""),
+            "project_repo": str(project_repo or ""),
+            "by": str(self.config.identity.alias or ""),
+            "at": now_iso(lambda: self._clock()),
+        }
+        write_fn = getattr(store, "write", None)
+        if not callable(write_fn):
+            return False
+        try:
+            result = await write_fn(K.transport_event(event_id), record)
+        except Exception:                          # noqa: BLE001 - report the failure
+            logger.warning("transport event: could not queue for %s", target,
+                           exc_info=True)
+            return False
+        return bool(getattr(result, "applied", result))
+
+    async def _deliver_transport_events(self, *, now: Optional[float] = None) -> int:
+        """Consume transport events queued for this bot and the lease holder prunes acks."""
+        link = getattr(self, "state_link", None)
+        store = getattr(link, "store", None)
+        if not getattr(link, "enabled", False) or store is None \
+                or not getattr(store, "ready", False):
+            return 0
+        from swarmly.state import keys as K
+        from swarmly.state.records import now_iso
+        me = str(self.config.identity.alias or "").strip()
+        me_norm = K.norm(me)
+        acks_key = K.agent(me, "transport-acks")
+        raw_acks = store.read(acks_key)
+        raw_done = [str(item) for item in ((raw_acks or {}).get("ids") or ())
+                    if str(item)] if isinstance(raw_acks, dict) else []
+        rows: List[Tuple[str, str, str, Dict[str, Any]]] = []
+        keys_fn = getattr(store, "keys", None)
+        if not callable(keys_fn):
+            return 0
+        for key in keys_fn(K.TRANSPORT_PREFIX):
+            event_id = K.transport_event_of(key)
+            if not event_id:
+                continue
+            raw = store.read(key)
+            if isinstance(raw, dict):
+                rows.append((str(raw.get("at") or ""), event_id, key, dict(raw)))
+        rows.sort(key=lambda row: (row[0], row[1]))
+        # Ack ids are only pruned once their transport/<id> key is gone. Capping the list
+        # while records still exist would let an old event replay after >200 queued events.
+        live_ids = {event_id for _at, event_id, _key, _raw in rows}
+        done = list(dict.fromkeys(item for item in raw_done if item in live_ids))
+        moment = self._clock() if now is None else float(now)
+        if done != raw_done:
+            try:
+                await store.write(acks_key, {"ids": done,
+                                             "at": now_iso(lambda: moment)})
+            except Exception:                      # noqa: BLE001 - prune retried next beat
+                logger.warning("transport event: could not prune %s acks", me,
+                               exc_info=True)
+        if store.holds_lease():
+            # Prune events every target has acknowledged, so the holder-owned record stays
+            # bounded and a target's own ack key prevents any replay before this cleanup.
+            for _at, event_id, key, raw in rows:
+                target = K.norm(raw.get("target") or "")
+                if not target:
+                    continue
+                target_acks = store.read(K.agent(target, "transport-acks"))
+                ids = set(str(x) for x in ((target_acks or {}).get("ids") or ()))
+                if event_id not in ids:
+                    continue
+                try:
+                    await store.write(key, None)
+                except Exception:                  # noqa: BLE001 - pruned on a later beat
+                    logger.warning("transport event: could not prune %s", key,
+                                   exc_info=True)
+        delivered = 0
+        for _at, event_id, _key, raw in rows:
+            if K.norm(raw.get("target") or "") != me_norm:
+                continue
+            if event_id in done:
+                continue
+            try:
+                chat_id = int(raw.get("chat_id"))
+                thread = raw.get("thread_id")
+                thread_id = int(thread) if thread is not None else None
+            except (TypeError, ValueError):
+                continue
+            text = str(raw.get("text") or "")
+            try:
+                reply = await self.run_transport_turn(
+                    text, chat_id, thread_id,
+                    project=str(raw.get("project") or "") or None,
+                    project_repo=str(raw.get("project_repo") or "") or None)
+                if not getattr(reply, "ok", True):
+                    logger.warning("transport event: delivery for %s did not complete; "
+                                   "leaving it for the next beat", event_id)
+                    continue
+            except Exception:                      # noqa: BLE001 - retry next beat
+                logger.warning("transport event: delivery for %s failed", event_id,
+                               exc_info=True)
+                continue
+            # Ack after a successful turn, and prune only ids whose transport key is gone.
+            done.append(event_id)
+            try:
+                await store.write(acks_key, {"ids": done,
+                                             "at": now_iso(lambda: moment)})
+            except Exception:                      # noqa: BLE001 - dedup re-written next beat
+                logger.warning("transport event: could not write %s acks", me,
+                               exc_info=True)
+            delivered += 1
+        return delivered
+
     async def run_transport_turn(self, text: str, chat_id: int,
                                  thread_id: Optional[int], *,
                                  project: Optional[str] = None,
@@ -24597,6 +25240,25 @@ class AgentChannel:
                     self._nonmember_line(nonmember, chat_id, thread_id),
                     chat_id, thread_id)
             return types.SimpleNamespace(ok=True, text="", error="")
+        if thread_id is not None:
+            project = self._project_owning_topic(chat_id, thread_id)
+            if project is not None:
+                target = self.routing_coordinator(chat_id, thread_id)
+                me = str(self.config.identity.alias or "").strip().lower()
+                if target and target.strip().lower() != me:
+                    # #981: a project topic runs its GitHub/transport events only on its
+                    # coordinator (or recorded stand-in). Queue it for that bot's beat.
+                    queued = await self._queue_transport_event(
+                        target, text, chat_id, thread_id, project=project,
+                        project_repo=project_repo)
+                    if queued:
+                        logger.info("transport turn for topic %s queued for %s",
+                                    thread_id, target)
+                        return types.SimpleNamespace(
+                            ok=True, text=f"queued for {target}", error="")
+                    return types.SimpleNamespace(
+                        ok=False, text="",
+                        error=f"could not queue the event for coordinator {target}")
         task = ChannelEvent(text=text, chat_id=chat_id, thread_id=thread_id,
                             topic_name=self.topics.name(chat_id, thread_id), self_task=True,
                             author_username=f"{self.config.identity.alias} (own brief)",

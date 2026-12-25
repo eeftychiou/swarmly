@@ -15,6 +15,8 @@ key                        only writer
 ``accounts/<id>``          any bot that executes an admin ``/account`` command
 ``prices/<id>@<from>``     any bot that executes an admin ``/price`` command
 ``topic/<id>``             the lease holder of the current term
+``topic/<id>/standin``     the lease holder of the current term (#981)
+``transport/<id>``         the lease holder of the current term (#981, queued event)
 ``owed``                   the lease holder of the current term
 ``topic/<id>/agent/<a>``   agent ``<a>``'s own transport
 ``agent/<a>/<anything>``   agent ``<a>``'s own transport
@@ -44,8 +46,11 @@ ADMIN_INBOX = "admin_inbox"
 REQUEST_PREFIX = "request/"
 REQUEST_ACKS = "request-acks"
 SCHEDULE_PREFIX = "schedule/"
+TRANSPORT_PREFIX = "transport/"
 
 _TOPIC = re.compile(r"^topic/(-?\d+)$")
+_TOPIC_COORDINATOR = re.compile(r"^topic/(-?\d+)/coordinator\Z")
+_TOPIC_STANDIN = re.compile(r"^topic/(-?\d+)/standin\Z")
 _TOPIC_AGENT = re.compile(r"^topic/(-?\d+)/agent/([A-Za-z0-9_.-]+)$")
 _AGENT = re.compile(r"^agent/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
 _PROBE = re.compile(r"^probe/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
@@ -59,6 +64,7 @@ _APPROVAL = re.compile(r"^approval/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)$")
 _WAITING = re.compile(r"^waiting/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)$")
 _REQUEST = re.compile(r"^request/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
 _SCHEDULE = re.compile(r"^schedule/([A-Za-z0-9_.-]{1,64})\Z")
+_TRANSPORT = re.compile(r"^transport/([A-Za-z0-9_.-]{1,64})\Z")
 
 #: What ``owner`` returns for a key the lease holder writes.
 HOLDER = "@lease-holder"
@@ -80,6 +86,28 @@ def topic(topic_id: int) -> str:
 
 def topic_agent(topic_id: int, alias: str) -> str:
     return f"topic/{int(topic_id)}/agent/{norm(alias)}"
+
+
+def topic_coordinator(topic_id: int) -> str:
+    """An explicit coordinator for an orphan topic (#981), admin-written."""
+    return f"topic/{int(topic_id)}/coordinator"
+
+
+def coordinator_of(key: str) -> Optional[int]:
+    """The topic id for ``topic/<id>/coordinator``, else None."""
+    found = _TOPIC_COORDINATOR.match(str(key or ""))
+    return int(found.group(1)) if found else None
+
+
+def topic_standin(topic_id: int) -> str:
+    """The recorded coordinator stand-in for one topic (#981), holder-only."""
+    return f"topic/{int(topic_id)}/standin"
+
+
+def standin_of(key: str) -> Optional[int]:
+    """The topic id for ``topic/<id>/standin``, else None."""
+    found = _TOPIC_STANDIN.match(str(key or ""))
+    return int(found.group(1)) if found else None
 
 
 def agent(alias: str, part: str) -> str:
@@ -149,6 +177,17 @@ def price_of(key: str) -> Optional[Tuple[str, str]]:
     return (found.group(1), found.group(2)) if found else None
 
 
+def transport_event(event_id: str) -> str:
+    """A transport/GitHub event queued for a topic's coordinator (#981), holder-only."""
+    return f"{TRANSPORT_PREFIX}{str(event_id or '').strip()}"
+
+
+def transport_event_of(key: str) -> Optional[str]:
+    """Event id for a ``transport/<id>`` store key, else None."""
+    found = _TRANSPORT.match(str(key or ""))
+    return found.group(1) if found else None
+
+
 def schedule(schedule_id: str) -> str:
     """One admin schedule's record key: ``schedule/<id>`` (the lease holder writes it)."""
     return f"{SCHEDULE_PREFIX}{str(schedule_id or '').strip()}"
@@ -205,10 +244,11 @@ def owner(key: str) -> str:
             or _ACCOUNT.match(key) or _PRICE.match(key) \
             or _LEASE_KEY.match(key) or _QUARANTINE.match(key) \
             or _QUARANTINE_RELEASE.match(key) or _APPROVAL.match(key) \
-            or _WAITING.match(key):
+            or _WAITING.match(key) or _TOPIC_COORDINATOR.match(key):
         return ANYONE
     if key in (OWED, ADMIN_INBOX, REQUEST_ACKS) or _TOPIC.match(key) \
-            or _SCHEDULE.match(key):
+            or _SCHEDULE.match(key) or _TOPIC_STANDIN.match(key) \
+            or _TRANSPORT.match(key):
         return HOLDER
     for pattern, group in ((_REQUEST, 1), (_TOPIC_AGENT, 2), (_AGENT, 1), (_PROBE, 1)):
         found = pattern.match(key)

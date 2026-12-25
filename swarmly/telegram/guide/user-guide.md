@@ -133,10 +133,15 @@ topics become orphans and old folders stay for `/cleanup`.
 
 ## Open and manage topics
 - Keywords: new topic, topic new, topic assign, topic unassign, project topic, work topic
-- Commands: `/topic new <title> [project]`, `/topic assign <bot> <role>[,<role>...]`, `/topic unassign <bot>`
+- Commands: `/topic new <title> [project] [coordinator @bot]`, `/topic assign <bot> <role>[,<role>...]`, `/topic unassign <bot>`
 Admin-only. `/topic new Standup webapp` opens a topic named "Standup" bound to the active
 project `webapp` (omit the project for an orphan topic); it posts a first message naming
-the project, folder and agents, and counts against the hourly cap of 5. `/topic link <key>`
+the project, folder, agents and coordinator, and counts against the hourly cap of 5.
+Add `coordinator @bot` to choose that topic's coordinator from the project's members; without
+a choice, and for topics opened by Approve, the topic inherits the project's coordinator.
+The topic routes messages, GitHub events, assignments and its merge step to that coordinator
+even when another bot holds the project lease; while it is down the swarm lease holder
+records one stand-in, and the role returns when it comes back. `/topic link <key>`
 is an alias of `/project bind <key>`. Inside a project topic, `/topic assign` adds a bot to
 that topic's roster and project with those roles, and `/topic unassign` removes it from that
 topic only. `/topic #N` pins issues or PRs to the topic. Inside a work topic with open work
@@ -153,7 +158,8 @@ on one card and the admin picks the topic that keeps each.
 `/role@bot` shows the bot's role and the team's; admin-only `/role @bot <role>` (or
 `/role@bot <role>`) changes it for the swarm, and `/role @bot coordinator` names a new
 coordinator (the old one becomes a developer). Inside a project topic, `/role` changes only
-that topic's agent roster and role. Built-in roles are coordinator, architect, developer,
+that topic's agent roster and role; a new coordinator there takes that topic's routing and
+merge step from the next turn. Built-in roles are coordinator, architect, developer,
 reviewer, security-reviewer, qa-tester and researcher. A project's member order is its
 coordinator succession: an eligible member takes over as acting coordinator when the
 regular coordinator is offline, paused or out of quota, and hands back when it returns; a

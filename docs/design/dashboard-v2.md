@@ -424,7 +424,7 @@ store write (project writes are admin-only): routing is suppressed and the page 
   last round when the topic has recorded round state and, when the project has an open tracking
   issue, a pointer to the living plan in that issue; the acting coordinator's first turn
   carries the same plan pointer and round state, so it starts with the same context.
-- Routing's `Facts.coordinator` becomes the **project** lease holder for a project's topics.
+- Routing's `Facts.coordinator` becomes the topic roster's coordinator (or its recorded stand-in while that coordinator is down) for a project's topics (#981; the project lease holder was the earlier rule).
 
 ### 6.4 Non-members ignore a project, in the transport (D5, confirmed)
 

@@ -662,6 +662,15 @@ class StateLink:
                 done.append("admin_inbox")
             if self.sync_projects(store):
                 done.append("projects")
+            events = getattr(self.channel, "_deliver_transport_events", None)
+            if callable(events):
+                try:
+                    got = await events(now=moment)
+                    if got:
+                        done.append(f"transport events: {got}")
+                except Exception as exc:           # noqa: BLE001 - event queue not fatal
+                    logger.warning("state: transport event delivery failed: %s", exc,
+                                   exc_info=True)
             try:
                 cleaned = await self.cleanup_own_requests()
                 if cleaned:
@@ -713,6 +722,15 @@ class StateLink:
                             done.append(f"waiting topics: {opened}")
                     except Exception as exc:           # noqa: BLE001
                         logger.warning("state: waiting-topic recovery failed: %s", exc,
+                                       exc_info=True)
+                standins = getattr(self.channel, "_sync_topic_standins", None)
+                if callable(standins):
+                    try:
+                        changed = await standins(now=moment)
+                        if changed:
+                            done.append(f"topic stand-ins: {changed}")
+                    except Exception as exc:           # noqa: BLE001
+                        logger.warning("state: topic stand-in sync failed: %s", exc,
                                        exc_info=True)
             if moment - self._last_beat >= self.beat_seconds:
                 # The registry at the state cadence, not every heartbeat; its own failures
@@ -1071,6 +1089,32 @@ class StateLink:
     def _may_coordinate_topic(self, chat_id: int, thread_id: Optional[int]) -> bool:
         """Whether this bot is a coordinator for this topic (even without the store lease)."""
         me = K.norm(self.channel.config.identity.alias)
+        channel = self.channel
+        route = getattr(channel, "routing_coordinator", None)
+        # #981: a topic with its own roster is run by that roster's coordinator (or the
+        # recorded stand-in) only, not by the project's other coordinator or the swarm lead.
+        if thread_id is not None:
+            owning = getattr(channel, "_project_owning_topic", None)
+            project = None
+            if callable(owning):
+                try:
+                    project = owning(int(chat_id), thread_id)
+                except Exception:                  # noqa: BLE001
+                    project = None
+            if project is not None:
+                resolver = getattr(channel, "_topic_roster_coordinator", None)
+                assigned = ""
+                if callable(resolver):
+                    try:
+                        assigned = resolver(project, int(chat_id), thread_id) or ""
+                    except Exception:          # noqa: BLE001
+                        assigned = ""
+                if assigned and callable(route):
+                    try:
+                        who = route(int(chat_id), thread_id)
+                    except Exception:              # noqa: BLE001
+                        who = ""
+                    return bool(who and K.norm(who) == me)
         for name in ("is_coordinator", "is_named_coordinator"):
             fn = getattr(self.channel, name, None)
             if callable(fn):
@@ -1355,6 +1399,33 @@ class StateLink:
                 out.add(K.norm(text))
 
         channel = self.channel
+        # #981: a project topic with its own copied roster admits only its roster
+        # coordinator/stand-in; legacy project topics without a copied roster keep the
+        # broader coordinator aliases below.
+        router = getattr(channel, "router", None)
+        project = None
+        if router is not None and thread_id is not None:
+            owning = getattr(channel, "_project_owning_topic", None)
+            try:
+                project = (owning(int(chat_id), thread_id) if callable(owning)
+                           else router.project_for(int(chat_id), int(thread_id),
+                                                  include_disabled=True))
+            except Exception:                      # noqa: BLE001
+                project = None
+        if project is not None and thread_id is not None:
+            resolver = getattr(channel, "_topic_roster_coordinator", None)
+            assigned = ""
+            if callable(resolver):
+                try:
+                    assigned = resolver(project, int(chat_id), thread_id) or ""
+                except Exception:                  # noqa: BLE001
+                    assigned = ""
+            if assigned:
+                try:
+                    add(channel.routing_coordinator(int(chat_id), thread_id))
+                except Exception:                  # noqa: BLE001
+                    pass
+                return out
         topic_coord = getattr(channel, "_topic_coordinator", None)
         if callable(topic_coord):
             try:

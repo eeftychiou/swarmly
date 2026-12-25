@@ -1,10 +1,9 @@
-"""Project topics route by the project lease; General and unbound topics by the swarm lease.
+"""A topic routes by its own roster coordinator; unbound topics by the swarm lease.
 
-Dashboard v2 §6.3 / slice 5.3c (#644): 5.3a/b gave a project its own ``lease/<key>``. Until
-this slice nothing routed by it — ``route_facts`` always read the swarm lease — so a project
-whose regular coordinator was away was still dispatched by whichever bot held the swarm lease.
-Now a project topic's coordinator is that project's lease holder, and the swarm lease only
-decides topics with no project of their own.
+#981 (slice 3 of #978): the topic's roster names its coordinator (chosen at /topic new or
+inherited from the project, and changeable with /role in the topic). Routing follows that
+coordinator, even when another bot holds the project's lease; while the coordinator is down
+the holder records one stand-in and routing follows it until the coordinator returns.
 """
 
 from __future__ import annotations
@@ -72,7 +71,7 @@ class ProjectLeaseRoutingTests(unittest.TestCase):
         claims = channel.check_project_leases(now=self.server())
         self.assertEqual([claim.alias for claim in claims], ["Hermes"], claims)
 
-    def test_a_project_topic_routes_by_the_project_lease(self):
+    def test_a_project_topic_routes_by_its_roster_coordinator_or_stand_in(self):
         (hermes, _hstore), (codex, cstore) = self.both()
         self.project_coordinator(hermes)
         self.swarm_lease(cstore, "Codex")            # the swarm lease is another bot's
@@ -103,12 +102,15 @@ class ProjectLeaseRoutingTests(unittest.TestCase):
         self.assertIsNotNone(facts)
         self.assertEqual(facts.coordinator, "codex")
 
-    def test_no_live_project_lease_dispatches_nobody(self):
+    def test_a_down_coordinator_routes_to_a_stand_in_even_without_a_project_lease(self):
         (hermes, _hstore), (codex, cstore) = self.both()
         del codex
         self.swarm_lease(cstore, "Codex")
-        # Nobody has claimed the project lease: the swarm holder must not stand in.
-        self.assertIsNone(hermes.state_link.route_facts(GROUP, TOPIC))
+        # Reasonix (the roster coordinator) is down; Hermes is an available reviewer, so the
+        # topic keeps a coordinator instead of going silent while the lease is absent.
+        facts = hermes.state_link.route_facts(GROUP, TOPIC)
+        self.assertIsNotNone(facts)
+        self.assertEqual(facts.coordinator, "hermes")
 
 
 if __name__ == "__main__":      # pragma: no cover

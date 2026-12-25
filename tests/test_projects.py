@@ -590,7 +590,7 @@ class TestProjectChannel(unittest.TestCase):
             self.assertEqual(Path(a_gen.settings.cwd).resolve(), Path(tmp_main).resolve())
             self.assertIs(a_gen, channel.adapter)
 
-    def test_channel_two_topics_share_adapter_when_worktrees_false(self):
+    def test_channel_two_topics_never_share_an_adapter_when_worktrees_false(self):
         with TemporaryDirectory() as tmp_press:
             cfg = make_config(
                 projects={
@@ -605,8 +605,9 @@ class TestProjectChannel(unittest.TestCase):
             channel = AgentChannel(cfg, sender=FakeSender())
             a12 = channel._adapter_for(GROUP, 12)
             a15 = channel._adapter_for(GROUP, 15)
-            self.assertIs(a12, a15)
-            self.assertEqual(len(channel._project_adapters), 1)
+            self.assertIsNot(a12, a15)
+            self.assertIsNot(a12, channel.adapter)
+            self.assertEqual(len(channel._project_adapters), 2)
 
     def test_channel_two_topics_separate_adapters_when_worktrees_true(self):
         with TemporaryDirectory() as repo_dir:

@@ -46,8 +46,8 @@ def parse_new_topic(body: str) -> Optional[Tuple[str, str]]:
     return title, brief
 
 
-#: The usage line for the admin's explicit new-topic command (#820).
-TOPIC_NEW_USAGE = "Usage: /topic new <title> [project]"
+#: The usage line for the admin's explicit new-topic command (#820, #981).
+TOPIC_NEW_USAGE = "Usage: /topic new <title> [project] [coordinator @bot]"
 
 #: What the transport answers in a topic with no project when work is attempted (#884).
 UNBOUND_TOPIC_LINE = ("This topic isn't part of a project: `/project bind <name>` here first.")
@@ -69,6 +69,76 @@ def parse_topic_new_args(raw: str) -> List[str]:
         return text.split()
 
 
+def _topic_new_parts(tokens: List[str],
+                     project_names: Tuple[str, ...]) -> Tuple[str, Optional[str]]:
+    if not tokens:
+        return "", None
+    if len(tokens) == 1:
+        return tokens[0], None
+    names = {str(name or "").strip().lower() for name in project_names or ()}
+    names.discard("")
+    last = tokens[-1]
+    if last.lower() in names or "/" in last or len(tokens) == 2:
+        return " ".join(tokens[:-1]).strip(), last
+    return " ".join(tokens).strip(), None
+
+
+def parse_topic_new_with_coordinator(
+    raw: str, project_names=(), bot_names=(),
+) -> Tuple[str, Optional[str], Optional[str]]:
+    """``(title, project, coordinator)`` for ``/topic new`` (#981).
+
+    The optional coordinator is ``coordinator @bot`` / ``coord @bot``, a
+    ``coordinator=@bot`` token, a bare ``@bot`` anywhere, or a known bot name in last
+    position after the project (``/topic new Title app @Codex``). Ordinary title words such
+    as ``for``, ``with`` and ``as`` are never coordinator keywords. Without one the topic
+    inherits the project's coordinator at bind time. ``parse_topic_new`` keeps its two-value
+    contract for older callers.
+    """
+    tokens = parse_topic_new_args(raw)
+    names = {str(name or "").strip().lower() for name in project_names or ()}
+    names.discard("")
+    bots = {str(name or "").strip().lstrip("@").lower() for name in bot_names or ()}
+    bots.discard("")
+    coordinator: Optional[str] = None
+    rest: List[str] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        low = token.lower()
+        if coordinator is None and low in ("coordinator", "coord") \
+                and index + 1 < len(tokens):
+            coordinator = tokens[index + 1].strip().lstrip("@") or None
+            index += 2
+            continue
+        if coordinator is None:
+            for prefix in ("coordinator=", "coord="):
+                if low.startswith(prefix):
+                    coordinator = token[len(prefix):].strip().lstrip("@") or None
+                    break
+            else:
+                if token.startswith("@") and len(token) > 1:
+                    coordinator = token.strip().lstrip("@") or None
+                else:
+                    rest.append(token)
+            if coordinator is not None and low not in ("coordinator=", "coord="):
+                index += 1
+                continue
+            if low.startswith(("coordinator=", "coord=")):
+                index += 1
+                continue
+        else:
+            rest.append(token)
+        index += 1
+    if coordinator is None and len(rest) >= 2:
+        last = rest[-1].strip().lstrip("@").lower()
+        if last in bots and last not in names:
+            coordinator = rest[-1].strip().lstrip("@") or None
+            rest = rest[:-1]
+    title, project = _topic_new_parts(rest, tuple(project_names or ()))
+    return title, project, coordinator
+
+
 def parse_topic_new(raw: str, project_names=()) -> Tuple[str, Optional[str]]:
     """``(title, project)`` from the arguments of ``/topic new <title> [project]``.
 
@@ -80,16 +150,7 @@ def parse_topic_new(raw: str, project_names=()) -> Tuple[str, Optional[str]]:
     too (``/topic new Fix the CI presshub``).
     """
     tokens = parse_topic_new_args(raw)
-    if not tokens:
-        return "", None
-    if len(tokens) == 1:
-        return tokens[0], None
-    names = {str(name or "").strip().lower() for name in project_names or ()}
-    names.discard("")
-    last = tokens[-1]
-    if last.lower() in names or "/" in last or len(tokens) == 2:
-        return " ".join(tokens[:-1]).strip(), last
-    return " ".join(tokens).strip(), None
+    return _topic_new_parts(tokens, tuple(project_names or ()))
 
 
 def parse_report_back(body: str) -> Optional[str]:

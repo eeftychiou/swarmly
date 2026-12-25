@@ -6,9 +6,10 @@ the admin asked why. Now the recorded approval starts a coordinator turn in the 
 through the normal turn path (``run_transport_turn``); the coordinator still runs the merge
 gate itself, so a missing verdict or red CI fails the merge cleanly.
 
-The wake goes to the topic's coordinator -- the project lease holder for a project's topic,
-else the swarm lease holder, else the coordinator the admin named -- never to every bot that
-records the approval, and never into a project topic from a bot that cannot merge there.
+The wake goes to the topic's coordinator -- the topic roster's coordinator for a project's
+topic (#981), else the swarm lease holder, else the coordinator the admin named -- never to
+every bot that records the approval, and never into a project topic from a bot that cannot
+merge there.
 """
 
 from __future__ import annotations
@@ -223,22 +224,24 @@ class ProjectTopicWakeTests(WakeCase):
         self.loop.run_until_complete(reasonix.state_link.store.claim_lease(600))
         return reasonix, codex
 
-    def test_the_project_lease_holder_wakes_even_when_the_swarm_coordinator_speaks(self):
+    def test_the_topic_coordinator_wakes_not_the_project_lease_holder(self):
         reasonix, codex = self.pair(project=self.project(self.MEMBERS))
         codex.project_lease(APP_KEY).claim("Codex", now=self.server())
 
-        # The admin's command is routed to both transports; Reasonix (swarm holder) speaks,
-        # Codex (project lease holder) is the one that takes the merge turn.
+        # #981: routing follows the topic's roster coordinator (Reasonix), not the holder of
+        # the project's lease (Codex). The admin's command reaches both transports; only
+        # Reasonix takes the merge turn and runs the gate.
         self.approve(reasonix)
         self.approve(codex, message_id=22)
 
         self.assertTrue(any("Approved eeftychiou/swarmly#547" in said
                             for said in self.sent(reasonix)), self.sent(reasonix))
-        self.assertEqual(reasonix._wakes, [])
-        self.assertEqual(len(codex._wakes), 1)
-        self.assertEqual(len(codex.adapter.prompts), 1, codex.adapter.prompts)
-        self.assertIn("eeftychiou/swarmly#547", codex.adapter.prompts[0])
-        self.assertIn(HEAD, codex.adapter.prompts[0])
+        self.assertEqual(len(reasonix._wakes), 1)
+        self.assertEqual(len(reasonix.adapter.prompts), 1, reasonix.adapter.prompts)
+        self.assertIn("eeftychiou/swarmly#547", reasonix.adapter.prompts[0])
+        self.assertIn(HEAD, reasonix.adapter.prompts[0])
+        self.assertEqual(codex._wakes, [])
+        self.assertEqual(codex.adapter.prompts, [])
 
     def test_in_a_project_topic_the_project_coordinator_member_wakes_not_the_holder(self):
         """No live project lease: the project's own coordinator member takes the wake."""
