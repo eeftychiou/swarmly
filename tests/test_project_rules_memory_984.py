@@ -590,6 +590,16 @@ class ProjectMemoryTests(RulesMemoryCase):
                 "home_topic": HOME, "home_coordination": True,
             }
             await home.state_link.store.write(K.project("app"), record)
+            # An outsider cannot change repo (or any field) on a coordinator-less record.
+            bare = dict(record, members={"Codex": {"roles": ["developer"]}})
+            await home.state_link.store.write(K.project("app"), bare)
+            await attackers[0][1].state_link.store.refresh()
+            changed = await attackers[0][1].state_link.store.write(
+                K.project("app"), dict(bare, repo="evil/forged"))
+            self.assertFalse(changed.applied, changed)
+            rec = home.state_link.store.read(K.project("app")) or {}
+            self.assertEqual(rec.get("repo"), REPO)
+            await home.state_link.store.write(K.project("app"), record)
             await former.state_link.store.refresh()
             forged = dict(record, rules="STALE FORMER RULES")
             written = await former.state_link.store.write(K.project("app"), forged)
@@ -597,6 +607,27 @@ class ProjectMemoryTests(RulesMemoryCase):
             await home.state_link.store.refresh()
             self.assertEqual(
                 (home.state_link.store.read(K.project("app")) or {}).get("rules"), None)
+
+        run(go())
+
+    def test_configured_coordinator_can_bootstrap_a_project_record(self):
+        coord = self.make_channel(
+            "Coord", members={"Coord": {"roles": ["coordinator"]},
+                              "Hermes": {"roles": ["coordinator"]}},
+            role="coordinator")
+        self.start(coord)
+
+        async def go():
+            await coord.state_link.store.start()
+            rec = {"repo": REPO, "topics": [HOME], "state": "active", "enabled": True,
+                   "members": {"Hermes": {"roles": ["coordinator"]}},
+                   "rules": "Bootstrapped by configured coordinator"}
+            written = await coord.state_link.store.write(K.project("app"), rec)
+            self.assertTrue(written.applied, written)
+            await coord.state_link.store.refresh()
+            self.assertEqual(
+                (coord.state_link.store.read(K.project("app")) or {}).get("rules"),
+                "Bootstrapped by configured coordinator")
 
         run(go())
 
