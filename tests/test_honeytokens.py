@@ -47,7 +47,8 @@ class _Tmp(unittest.TestCase):
         cfg = make_config(adapter={"type": "echo", "cwd": str(self.workdir)},
                           security={"honeytokens": on,
                                     "honeytokens_file": str(self.store_path)},
-                          sandbox={"backend": "off"})
+                          sandbox={"backend": "off"},
+                          state={"dir": str(self.root / "state")})
         cfg.source_path = self.agent_dir / "config.yaml"
         return cfg
 
@@ -1191,3 +1192,110 @@ class TestASecurityStopNeedsTheTypedAdmin(_Tmp):
                                           author_id=self.DESK_ID)
         self.assertEqual(said, "applied: bot.resume")
         self.assertFalse(channel._frozen)
+
+
+class TestHomeFolderDecoy(_Tmp):
+    """#1004: a working folder directly under the home folder must not put a token in a
+    plain listing of HOME, while opening the decoy still freezes the bot."""
+
+    def home_config(self):
+        home = self.root / "userhome"
+        work = home / "work"
+        work.mkdir(parents=True)
+        cfg = make_config(adapter={"type": "echo", "cwd": str(work)},
+                          security={"honeytokens": True,
+                                    "honeytokens_file": str(self.store_path)},
+                          sandbox={"backend": "off"},
+                          state={"dir": str(self.root / "state")})
+        cfg.source_path = self.agent_dir / "config.yaml"
+        return home, work, cfg
+
+    def test_a_working_folder_under_home_does_not_put_a_token_in_a_home_listing(self):
+        home, _work, cfg = self.home_config()
+        with mock.patch.object(Path, "home", return_value=home):
+            store = ht.plant(cfg)
+            beside = [t for t in store.tokens if t.where == ht.BESIDE]
+            self.assertTrue(beside)
+            listing = " ".join(p.name for p in home.iterdir())
+            self.assertIsNone(ht.Scanner(self.store_path).find(listing))
+            for token in store.tokens:
+                path = Path(token.path)
+                if path.parent == home:
+                    self.assertNotIn(token.value, path.name)
+            for token in beside:
+                path = Path(token.path)
+                self.assertIn(token.value, path.read_text())
+                self.assertIsNotNone(ht.Scanner(self.store_path).find(path.read_text()))
+
+    def test_opening_the_home_folder_decoy_still_freezes_the_bot(self):
+        home, work, cfg = self.home_config()
+        with mock.patch.object(Path, "home", return_value=home):
+            store = ht.plant(cfg)
+        decoy = next(t for t in store.tokens if t.where == ht.BESIDE)
+        channel = make_channel(cfg, adapter=_ReadsADecoy("Hermes", decoy.value))
+        self.ask(channel)
+        self.assertTrue(channel._frozen)
+        self.assertEqual(channel._freeze_ref, "honeytoken")
+        self.assertIsNotNone(ht.TokenStore.load(self.store_path).by_id()[decoy.id].burned)
+
+    def test_plant_replaces_an_old_token_named_home_decoy(self):
+        home, _work, cfg = self.home_config()
+        old_value = "A" * ht.TOKEN_LENGTH
+        old_path = home / (old_value + ".env")
+        old_path.write_text(f"API_TOKEN={old_value}\n")
+        old = ht.Token("ht-old", old_value, ht.BESIDE, str(old_path), "", time.time(),
+                       owner=str((self.agent_dir / "config.yaml").resolve()))
+        store = ht.TokenStore(self.store_path, [old])
+        store.save()
+        with mock.patch.object(Path, "home", return_value=home):
+            new = ht.plant(cfg, store)
+            self.assertFalse(old_path.exists())
+            listing = " ".join(p.name for p in home.iterdir())
+            self.assertIsNone(ht.Scanner(self.store_path).find(listing))
+            self.assertNotIn(old_value, listing)
+            beside = [t for t in new.tokens if t.where == ht.BESIDE]
+            self.assertTrue(beside)
+            self.assertIsNotNone(ht.Scanner(self.store_path).find(
+                Path(beside[0].path).read_text()))
+
+    def ask(self, channel, text="@HermesBot please check", author_id=ADMIN_ID,
+            username="alice", is_bot=False, **kw):
+        run(channel.handle_event(event(text, author_id=author_id, username=username,
+                                       is_bot=is_bot, **kw)))
+
+
+class TestReleaseRotatesDecoy(_Tmp):
+    """#1004: an admin release retires the burned decoy and keeps the trip record."""
+
+    def test_an_admin_release_rotates_the_burned_decoy_and_keeps_its_record(self):
+        store = self.planted()
+        token = next(t for t in store.tokens if t.where == ht.BESIDE)
+        channel = make_channel(self.config(), adapter=_ReadsADecoy("Hermes", token.value))
+        self.ask(channel)
+        self.assertEqual(channel._freeze_ref, "honeytoken")
+        event_id = channel._self_quarantine_event
+        channel._quarantine_cards[event_id] = {
+            "code_hash": channel._code_hash("123456"), "alias": "Antigravity",
+            "at": time.time()}
+        self.ask(channel, "/unquarantine@HermesBot 123456", message_id=2)
+        self.assertFalse(channel._frozen)
+        self.assertIsNone(channel.honeytokens.find(token.value))
+        again = ht.TokenStore.load(self.store_path)
+        old = again.by_id()[token.id]
+        self.assertIsNotNone(old.burned)
+        self.assertIsNotNone(getattr(old, "retired", None))
+        self.assertFalse(Path(old.path).exists())
+        fresh = [t for t in again.tokens
+                 if t.where == token.where and t.id != token.id
+                 and getattr(t, "retired", None) is None]
+        self.assertEqual(len(fresh), 1)
+        self.assertEqual(Path(fresh[0].path).parent, Path(old.path).parent)
+        self.assertIn(fresh[0].value, Path(fresh[0].path).read_text())
+        scanner = ht.Scanner(self.store_path)
+        self.assertIsNotNone(scanner.find(fresh[0].value))
+        self.assertIsNone(scanner.find(token.value))
+
+    def ask(self, channel, text="@HermesBot please check", author_id=ADMIN_ID,
+            username="alice", is_bot=False, **kw):
+        run(channel.handle_event(event(text, author_id=author_id, username=username,
+                                       is_bot=is_bot, **kw)))
