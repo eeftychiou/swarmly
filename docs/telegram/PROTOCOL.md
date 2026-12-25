@@ -345,7 +345,12 @@ heartbeat or a reply within its `ttl` is *unknown*, not *fine* — the ladder ap
 **Rule 7a (when a hand-off counts as answered).** A hand-off is answered by the peer posting
 in the discussion it was made in — and, since #428, by the **item it names** merging or
 closing: the row carries the first `#N` of the hand-off line, and a merge or a close of that
-item settles it. A hand-off naming no item is answered only by the peer's reply. **No hand-off
+item settles it. Since #1012, every owed row naming a PR — `progress`, `review`/`qa` verdicts,
+`merge`, `hand-off`/`handover`, `ci`, `fix` — settles by itself when that PR merges or closes,
+whether the PR is linked to a topic as a work item or only named by the row, and a merged PR
+also settles every row on each issue its closing keywords close. An authorized `PHASE: #N done`
+clears those rows too, even when `#N` is a PR that is not a linked work item. A hand-off naming
+no item is answered only by the peer's reply. **No hand-off
 is kept against the admin's private chat** (a peer can never post there, so the row could never
 be answered and every reminder would land where the peer cannot read it): rows written there
 before #427 are closed on load, and a reminder for an item that is already done is not sent.
@@ -703,10 +708,12 @@ and only that: a PR opened from an item moves it to `review`, a merge — or an 
 phase. Green checks plus an approval promoting an item to `qa` is **not** implemented yet; that
 stays the coordinator's `PHASE:` line.
 
-**`PHASE: #N done` settles the item's owed rows (#603).** An authorized `PHASE: #N done` — the
-coordinator's line, applied by the lease holder, or the admin's `/phase #N done` — closes that
-item's `progress` and `hand-off` rows at once, without waiting for unrelated items in the same
-discussion. The admin can also close rows by hand: `/owed close` closes only the discussion's
+**`PHASE: #N done` settles the item's owed rows (#603, #1012).** An authorized `PHASE: #N done` —
+the coordinator's line, applied by the lease holder, or the admin's `/phase #N done` — closes
+every row that names that item at once (progress, review/QA verdicts, merge, hand-off, CI,
+fix), without waiting for unrelated items in the same discussion. It clears them even when `#N`
+is a PR that is not a linked work item, so a coordinator can always end a PR's rows by name.
+The admin can also close rows by hand: `/owed close` closes only the discussion's
 own rows (never an item's), `/owed close #N` closes that item's rows (optionally one debtor's,
 `/owed close #N @bot`), and `/owed close --all` closes the whole discussion — the rows that
 carry its place plus those of the work items its registry links. Each reply names what it

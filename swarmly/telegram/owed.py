@@ -136,9 +136,14 @@ def item_of(value: Any) -> str:
 _CLOSING_REF = re.compile(
     r"(?<![\w/])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*#(\d+)\b", re.I)
 
-#: The kinds of row a merged PR settles on the item it closes (#622): the work it owed, the
-#: hand-offs about it and its CI. A verdict or a merge debt is bound to a head, not the issue.
-MERGE_CLOSES_KINDS = ("progress", "handoff", "handover", "ci")
+#: The kinds of row bound to one item: a merge, a close or ``PHASE: #N done`` settles every
+#: one of them (#603, #622, #1012) -- progress, the review/QA verdicts, the merge, the fix,
+#: CI and the hand-offs. Only ``admin`` (a question) and ``self`` (a plan step) are not.
+ITEM_CLOSE_KINDS = ("progress", "verdict", "handoff", "handover", "merge", "ci", "fix")
+
+#: The kinds of row a merged PR settles on the item it closes (#622, #1012): every row kind
+#: that names the item, not only the work it owed, its hand-offs and its CI.
+MERGE_CLOSES_KINDS = ITEM_CLOSE_KINDS
 
 
 _REVERT_REF = re.compile(r"\breverts\s+(?:([\w.-]+/[\w.-]+))?#(\d+)\b", re.I)
@@ -684,9 +689,10 @@ def closes(row: Row, fact: Fact) -> Optional[str]:
         return None                  # not a sha: it cannot be the head a debt is bound to
     same_head = _same_head(head, row.head)
     if fact.kind == "item_done":
-        # #603: an authorized PHASE: #N done ends that item's own work -- the progress it owed
-        # and any hand-off made about it -- and nothing else in the discussion.
-        if same_item and row.kind in ("progress", "handoff"):
+        # #603/#1012: an authorized PHASE: #N done ends that item's own work -- every row
+        # that names #N (progress, review/QA verdicts, merge, hand-offs, CI, fix) -- and
+        # nothing else in the discussion.
+        if same_item and row.kind in ITEM_CLOSE_KINDS:
             return f"{item} done"
         return None
     if fact.kind == "dismiss_item":
@@ -704,7 +710,7 @@ def closes(row: Row, fact: Fact) -> Optional[str]:
         # and the merge itself.
         # A hand-off is bound to the item it names (#428): the peer it asked for an answer owes
         # nothing once that work has landed.
-        if same_item and row.kind in ("ci", "verdict", "fix", "merge", "progress", "handoff"):
+        if same_item and row.kind in ITEM_CLOSE_KINDS:
             return f"merged ({head or item})" if head else "merged"
         return None
     if fact.kind == "head":
@@ -749,8 +755,7 @@ def closes(row: Row, fact: Fact) -> Optional[str]:
             return "the admin answered"
         return None
     if fact.kind == "close":
-        if same_item and row.kind in ("progress", "verdict", "handoff", "handover", "merge",
-                                      "ci", "fix"):
+        if same_item and row.kind in ITEM_CLOSE_KINDS:
             return f"{item} closed"
         return None
     here = (item or "").lower()

@@ -99,12 +99,19 @@ class TestAMergedOrClosedPrSettlesRowsNamingIt(unittest.TestCase):
         channel.owed_pr_body_reader = lambda repo, label: "Closes #983"
         run(channel.owed_settle_from_github(now=NOW))
         self.assertEqual(open_ids(store), [])
+        rows = store.load(include_gone=True)
+        self.assertTrue(rows)
+        for row in rows:
+            self.assertFalse(row.is_open, row.id)
+            self.assertTrue(row.closed_by.endswith(" on GitHub"), row.closed_by)
 
-    def test_a_handover_row_on_a_merged_pr_also_settles(self):
-        channel, store = channel_with([handover(), handoff()], {"#999": "merged"})
-        channel.owed_pr_body_reader = lambda repo, label: "Closes #983"
-        run(channel.owed_settle_from_github(now=NOW))
-        self.assertEqual(open_ids(store), [])
+    def test_a_handover_row_on_a_merged_or_closed_pr_also_settles(self):
+        for state in ("merged", "closed"):
+            with self.subTest(state=state):
+                channel, store = channel_with([handover(), handoff()], {"#999": state})
+                channel.owed_pr_body_reader = lambda repo, label: "Closes #983"
+                run(channel.owed_settle_from_github(now=NOW))
+                self.assertEqual(open_ids(store), [])
 
 
 class TestAMergedPrSettlesTheIssueItCloses(unittest.TestCase):
@@ -165,6 +172,31 @@ class TestPhaseDoneSettlesRowsNamingAnUnlinkedPr(unittest.TestCase):
             store.save_all([verdict("#601", topic=""), merge("#601"),
                             progress_row("#601", topic=""), handoff("#601")])
             asyncio.run(self.say(link, "LINK: #601\nPHASE: #601 done"))
+            self.assertEqual([row.id for row in store.open_rows()], [])
+
+    def test_phase_done_persists_closes_for_rows_the_ref_filter_hides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            link, _store = self.link(tmp)
+            store = ow.OwedStore(
+                "Claudebot", state_dir=Path(tmp), clock=lambda: NOW,
+                ref_closed=lambda row: row.is_open)     # every open row reads "gone"
+            link.channel.owed_store = lambda: store
+            store.save_all([verdict("#999", topic=""), progress_row("#999", topic="")])
+            self.assertEqual(store.open_rows(), [])
+            asyncio.run(self.say(link, "PHASE: #999 done"))
+            raw = store.load(include_gone=True)
+            self.assertTrue(raw)
+            self.assertTrue(all(not row.is_open for row in raw), [r.id for r in raw])
+
+    def test_the_admin_phase_command_on_an_unlinked_pr_clears_its_rows_too(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            link, store = self.link(tmp)
+            store.save_all([verdict("#999", topic=""), merge("#999"),
+                            progress_row("#999", topic=""), handoff("#999")])
+            reply = asyncio.run(link.registry_command(SimpleNamespace(
+                text="/phase #999 done", author_id=1, author_is_bot=False,
+                chat_id=-100, thread_id=55)))
+            self.assertIn("settled owed rows", reply)
             self.assertEqual([row.id for row in store.open_rows()], [])
 
 
