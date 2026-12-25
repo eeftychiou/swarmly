@@ -1446,7 +1446,7 @@ class StateLink:
                                       if item not in done_items]
         if ok:
             self._settle_owed_items(settled_items)
-        if done_items or refused_done_items:
+        if ok and (done_items or refused_done_items):
             await self._prune_handover_notes()
         return ok
 
@@ -3297,14 +3297,15 @@ class StateLink:
         except ValueError as exc:
             return f"Not changed: {exc}"
         if said.startswith("refused"):
-            from swarmly.state.links import PhaseLine
-            refused_done = self._refused_phase_done_items(
-                topic, [PhaseLine(args[0], args[1].lower())], [said])
-            self._settle_owed_items(refused_done)
-            if refused_done:
-                await self._prune_handover_notes()
-                return (f"Not changed: {said} (settled owed rows for "
-                        f"{', '.join(refused_done)})")
+            if command == "phase" and len(args) == 2:
+                from swarmly.state.links import PhaseLine
+                refused_done = self._refused_phase_done_items(
+                    topic, [PhaseLine(args[0], args[1].lower())], [said])
+                self._settle_owed_items(refused_done)
+                if refused_done:
+                    await self._prune_handover_notes()
+                    return (f"Not changed: {said} (settled owed rows for "
+                            f"{', '.join(refused_done)})")
             return f"Not changed: {said}"
         try:
             saved = await ops.save(event.thread_id, topic)

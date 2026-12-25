@@ -12685,7 +12685,9 @@ class AgentChannel:
                 ref = _GH_ITEM_URL.match(str(link.get("ref") or ""))
                 if not issue or not ref or issue.group(2) != wanted:
                     continue
-                if repo_low and issue.group(1).lower() != repo_low:
+                if issue.group(1).lower() != ref.group(1).lower():
+                    continue
+                if repo_low and ref.group(1).lower() != repo_low:
                     continue
                 if "/pull/" in str(link.get("ref") or ""):
                     found.add(f"#{int(ref.group(2))}")

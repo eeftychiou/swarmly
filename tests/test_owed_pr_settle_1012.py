@@ -188,6 +188,17 @@ class TestPhaseDoneSettlesRowsNamingAnUnlinkedPr(unittest.TestCase):
             self.assertTrue(raw)
             self.assertTrue(all(not row.is_open for row in raw), [r.id for r in raw])
 
+    def test_a_refused_one_arg_link_does_not_raise_index_error(self):
+        # b1d14e8 review (Antigravity, High): the refused /phase settlement block read args[1]
+        # for every command, so a refused 1-arg /link (or /unlink) crashed with IndexError.
+        with tempfile.TemporaryDirectory() as tmp:
+            link, _store = self.link(tmp)
+            link.channel.config.projects = {}          # a bare #N then resolves no repo
+            reply = asyncio.run(link.registry_command(SimpleNamespace(
+                text="/link #700", author_id=1, author_is_bot=False,
+                chat_id=-100, thread_id=55)))
+            self.assertIn("Not changed", reply)
+
     def test_the_admin_phase_command_on_an_unlinked_pr_clears_its_rows_too(self):
         with tempfile.TemporaryDirectory() as tmp:
             link, store = self.link(tmp)
