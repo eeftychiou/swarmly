@@ -22077,6 +22077,42 @@ class AgentChannel:
             return False
         return True
 
+    def _card_superseded_marker(self, card: cards_mod.Card, project: Any,
+                                home_chat: int, home_thread: Any) -> bool:
+        """Whether another project bot recorded that *card* was superseded (#983).
+
+        The marker lives under the successor's own alias-owned key, so the old owner cannot
+        overwrite or delete it even if it rewrites its own ``home-card`` record back to open.
+        """
+        from swarmly.state import keys as K
+        store = self._message_store()
+        if store is None:
+            return False
+        try:
+            keys = list(store.keys(K.HOME_CARD_SUPERSEDED_PREFIX))
+        except Exception:                              # noqa: BLE001
+            return False
+        aliases = self._project_bot_aliases(project, int(card.chat_id), int(home_thread))
+        old_owner = K.norm(card.owner or "")
+        for key in keys:
+            parsed = K.home_card_superseded_of(key)
+            if parsed is None or parsed[1] != card.id:
+                continue
+            writer = parsed[0]
+            if writer == old_owner or writer not in aliases:
+                continue
+            if self._message_entry_writer(store, key) not in ("", writer):
+                continue
+            try:
+                payload = store.read(key)
+            except Exception:                          # noqa: BLE001
+                payload = None
+            if isinstance(payload, dict) and str(payload.get("card_id") or "") \
+                    and str(payload.get("card_id")) != card.id:
+                continue
+            return True
+        return False
+
     async def _write_home_card(self, card: cards_mod.Card, project: Any,
                                repo: str) -> None:
         """Record an approval card in the shared store so a successor can take over (#983)."""
@@ -22130,6 +22166,10 @@ class AgentChannel:
         project = self.effective_projects().get(str(card.project or ""))
         enforced = self._home_card_enforced(project)
         if enforced:
+            home_thread = project_home_topic(project)
+            if home_thread is not None and self._card_superseded_marker(
+                    card, project, int(card.chat_id), int(home_thread)):
+                return "That card was replaced by the current home coordinator."
             # Local card state is the bot's own file: it must agree with the shared record,
             # whose last writer must be this bot, the current home coordinator.
             owner_local = K.norm(card.owner or "")
@@ -22246,6 +22286,14 @@ class AgentChannel:
                 continue
             if K.norm(rec.get("owner") or "") == me_norm:
                 continue
+            # Record supersession under our own alias-owned key first: the old owner can
+            # rewrite its home-card record but cannot remove this marker.
+            marker_key = K.home_card_superseded(me, cid)
+            marker = {"card_id": cid, "by": me, "at": moment}
+            try:
+                await store.write(marker_key, dict(marker, superseded_by=""))
+            except Exception:                          # noqa: BLE001
+                pass
             before = set(store.keys(K.HOME_CARD_PREFIX))
             await self.post_monitoring_card(
                 project=project, kind=cards_mod.APPROVAL, items=undecided, repo=repo,
@@ -22260,6 +22308,10 @@ class AgentChannel:
             old["updated_at"] = moment
             try:
                 await store.write(key, old)
+            except Exception:                          # noqa: BLE001
+                pass
+            try:
+                await store.write(marker_key, dict(marker, superseded_by=new_id))
             except Exception:                          # noqa: BLE001
                 pass
             if new_id:

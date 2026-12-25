@@ -928,3 +928,71 @@ class HomeSecurityTests(HomeCase):
                 self.assertIn("Origin hint: none", prompt)
 
         run(go())
+
+
+class HomeCardOwnerRewriteTests(HomeCase):
+    def test_old_coordinator_cannot_reopen_its_own_superseded_card_after_takeover(self):
+        members = {"Hermes": {"roles": ["coordinator"]},
+                   "Antigravity": {"roles": ["reviewer"]},
+                   "Codex": {"roles": ["developer"]}}
+        topic_members = {
+            (None, HOME): {"Hermes": {"roles": ["coordinator"]},
+                           "Antigravity": {"roles": ["reviewer"]}},
+            (None, TOPIC): {"Hermes": {"roles": ["coordinator"]},
+                            "Antigravity": {"roles": ["reviewer"]}},
+        }
+        home = self.make_channel("Hermes", members=members,
+                                 topic_members=topic_members, role="coordinator")
+        succ = self.make_channel("Antigravity", members=members,
+                                 topic_members=topic_members, role="reviewer")
+        self.start(home, succ)
+
+        async def go():
+            await home.state_link.store.claim_lease(10 ** 6)
+            await self.seed_project(home.state_link.store, members=members,
+                                    topic_members=topic_members)
+            for ch in (home, succ):
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            await self.seed_topics(home.state_link.store, linked=False, approved=True)
+            await home.state_link.store.write(K.approval(REPO, 12), None)
+            for ch in (home, succ):
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            for ch in (home, succ):
+                ch._presence.note(Pulse(alias="Hermes", at=self.clock()))
+                ch._presence.note(Pulse(alias="Antigravity", at=self.clock()))
+            project = home.effective_projects()["app"]
+            await home.post_monitoring_card(
+                project=project, kind=cards_mod.APPROVAL,
+                items=["#12 Fix login (issue)"],
+                text="1 new GitHub item in app needs approval.",
+                repo=REPO, chat_id=GROUP, thread_id=HOME)
+            old_approve = next(data for label, data in
+                               flatten(home.bot.sent[-1]["reply_markup"])
+                               if label == cards_mod.APPROVE_LABEL)
+            old_id = old_approve.split(":")[2]
+            succ._presence.note(Pulse(alias="Hermes", at=self.clock(), frozen=True))
+            await succ.state_link.beat(now=self.clock())
+            await self.drain(succ)
+            self.assertEqual(len(succ.bot.sent), 1, succ.bot.sent)
+            # The old owner itself rewrites its superseded record back to open.
+            await home.state_link.store.write(K.home_card(old_id), {
+                "id": old_id, "project": "app", "repo": REPO, "chat_id": GROUP,
+                "thread_id": HOME, "state": "open", "owner": "Hermes",
+                "items": ["#12 Fix login (issue)"], "item_states": {},
+            })
+            # The old owner cannot delete the successor's alias-owned marker either.
+            await home.state_link.store.write(
+                K.home_card_superseded("Antigravity", old_id), None)
+            await home.state_link.store.refresh()
+            home._frozen = False
+            answer = await home.handle_topic_card_press(old_approve, ADMIN_ID)
+            self.assertFalse(approvals_mod.is_approved(
+                home.state_link.store, REPO, 12),
+                f"old owner rewriting its record revived the old card: {answer}")
+            self.assertTrue(any(word in answer.lower()
+                                for word in ("verif", "replac", "removed", "missing",
+                                             "superseded")), answer)
+
+        run(go())
