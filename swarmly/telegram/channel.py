@@ -21966,8 +21966,17 @@ class AgentChannel:
         """Whether an approval card is subject to #983's shared-card checks."""
         if project is None:
             return bool(getattr(card, "home_coordination", False))
-        return bool(project_home_coordination(project)
-                    and project_home_topic(project) is not None)
+        if not project_home_coordination(project):
+            return bool(getattr(card, "home_coordination", False))
+        if project_home_topic(project) is not None:
+            return True
+        # The project's home topic setting was removed after a shared card existed.
+        if card is not None and getattr(card, "home_coordination", False):
+            try:
+                return self._home_card_record(card.id) is not None
+            except Exception:                          # noqa: BLE001
+                return False
+        return False
 
     def _project_bot_aliases(self, project: Any, chat_id: Any,
                              thread_id: Any) -> Set[str]:
@@ -22366,6 +22375,14 @@ class AgentChannel:
                     return "That card is no longer live."
                 if K.norm(record.get("owner") or "") != me:
                     return "That card was replaced by the current home coordinator."
+                try:
+                    current = str(self.routing_coordinator(
+                        int(card.chat_id), int(home_thread)) or "")
+                except Exception:                      # noqa: BLE001
+                    current = ""
+                if current and K.norm(current) != me:
+                    return ("That card was replaced by the current home "
+                            "coordinator.")
             # A foreign/tampered shared record is ignored: the bot's local card state
             # and the alias-owned active-coordinator marker decide the press.
             return ""
@@ -22435,6 +22452,10 @@ class AgentChannel:
                 coordinator = ""
             if K.norm(coordinator) != me_norm:
                 continue
+            active = self._active_shared_home_coordinator(project, home_chat,
+                                                          int(home_thread))
+            if not active or K.norm(active) != me_norm:
+                continue
             if not self._valid_home_card_record(store, key, rec, project,
                                                 home_chat, int(home_thread)):
                 logger.warning("home cards: ignored unverified card record %s", cid)
@@ -22459,6 +22480,8 @@ class AgentChannel:
                                   or K.norm(coord) == K.norm(assigned)):
                         standin_pos = self._message_entry_pos(
                             store, K.topic_standin(int(home_thread)))
+                        if standin_pos is None:
+                            standin_pos = -1
                 if standin_pos is not None:
                     rec_pos = self._message_entry_pos(store, key)
                     if rec_pos is None or rec_pos > standin_pos:
@@ -24031,7 +24054,27 @@ class AgentChannel:
                 card_record = self._home_card_record(card.id)
                 if card_record is None:
                     if enforced:
-                        return "That card cannot be verified: its shared record is missing."
+                        if project is None:
+                            return ("That card cannot be verified: its project is no "
+                                    "longer configured.")
+                        home_thread = project_home_topic(project) or card.thread_id
+                        if home_thread is None:
+                            return ("That card cannot be verified: its shared record "
+                                    "is missing.")
+                        if self._card_superseded_marker(
+                                card, project, int(card.chat_id), int(home_thread)):
+                            return ("That card was replaced by the current home "
+                                    "coordinator.")
+                        from swarmly.state import keys as K_keys
+                        active = self._active_shared_home_coordinator(
+                            project, int(card.chat_id), int(home_thread))
+                        me = K_keys.norm(self.config.identity.alias)
+                        if not active or active != me \
+                                or me != K_keys.norm(card.owner or ""):
+                            return ("That card was replaced by the current home "
+                                    "coordinator.")
+                        # The active coordinator's own shared record vanished (e.g. an
+                        # outsider deleted the ANYONE key): proceed from the local card.
                 else:
                     problem = self._home_card_problem(card, card_record)
                     if problem:

@@ -707,15 +707,15 @@ class HomeCardTakeoverTests(HomeCase):
                                                by="admin:1", source="card")
             await home.state_link.store.refresh()
             await succ.state_link.store.refresh()
-            # Hermes freezes: Antigravity is the successor home coordinator.
+            # Hermes freezes: the lease holder records the shared stand-in, Antigravity.
             succ._presence.note(Pulse(alias="Hermes", at=self.clock(), frozen=True))
+            await home.state_link.store.write(K.topic_standin(HOME), {
+                "coordinator": "Hermes", "stand_in": "Antigravity", "at": self.clock()})
             self.assertEqual(succ.routing_coordinator(GROUP, HOME), "Antigravity")
             await succ.state_link.beat(now=self.clock())
             await self.drain(succ)
             self.assertEqual(len(succ.bot.sent), 1,
                              "the successor posted no card of its own")
-            await home.state_link.store.write(K.topic_standin(HOME), {
-                "coordinator": "Hermes", "stand_in": "Antigravity", "at": self.clock()})
             new_card = succ.bot.sent[-1]
             self.assertIn("#12", new_card["text"])
             self.assertNotIn("#13", new_card["text"])
@@ -852,11 +852,11 @@ class HomeSecurityTests(HomeCase):
                                if label == cards_mod.APPROVE_LABEL)
             old_id = old_approve.split(":")[2]
             succ._presence.note(Pulse(alias="Hermes", at=self.clock(), frozen=True))
+            await home.state_link.store.write(K.topic_standin(HOME), {
+                "coordinator": "Hermes", "stand_in": "Antigravity", "at": self.clock()})
             await succ.state_link.beat(now=self.clock())
             await self.drain(succ)
             self.assertEqual(len(succ.bot.sent), 1, succ.bot.sent)
-            await home.state_link.store.write(K.topic_standin(HOME), {
-                "coordinator": "Hermes", "stand_in": "Antigravity", "at": self.clock()})
             # Deleting the shared record must not revive the old card.
             await succ.state_link.store.write(K.home_card(old_id), None)
             await home.state_link.store.refresh()
@@ -977,12 +977,11 @@ class HomeCardOwnerRewriteTests(HomeCase):
                                if label == cards_mod.APPROVE_LABEL)
             old_id = old_approve.split(":")[2]
             succ._presence.note(Pulse(alias="Hermes", at=self.clock(), frozen=True))
+            await home.state_link.store.write(K.topic_standin(HOME), {
+                "coordinator": "Hermes", "stand_in": "Antigravity", "at": self.clock()})
             await succ.state_link.beat(now=self.clock())
             await self.drain(succ)
             self.assertEqual(len(succ.bot.sent), 1, succ.bot.sent)
-            # The lease holder records the shared stand-in while Hermes is frozen.
-            await home.state_link.store.write(K.topic_standin(HOME), {
-                "coordinator": "Hermes", "stand_in": "Antigravity", "at": self.clock()})
             # The old owner itself rewrites its superseded record back to open.
             await home.state_link.store.write(K.home_card(old_id), {
                 "id": old_id, "project": "app", "repo": REPO, "chat_id": GROUP,
@@ -1242,6 +1241,8 @@ class HomeCardStaleCoordinatorTests(HomeCase):
                 text="1 new GitHub item in app needs approval.",
                 repo=REPO, chat_id=GROUP, thread_id=HOME)
             succ._presence.note(Pulse(alias="Hermes", at=self.clock(), frozen=True))
+            await home.state_link.store.write(K.topic_standin(HOME), {
+                "coordinator": "Hermes", "stand_in": "Antigravity", "at": self.clock()})
             await succ.state_link.beat(now=self.clock())
             await self.drain(succ)
             self.assertEqual(len(succ.bot.sent), 1, succ.bot.sent)
@@ -1249,8 +1250,6 @@ class HomeCardStaleCoordinatorTests(HomeCase):
                                flatten(succ.bot.sent[-1]["reply_markup"])
                                if label == cards_mod.APPROVE_LABEL)
             new_id = new_approve.split(":")[2]
-            await home.state_link.store.write(K.topic_standin(HOME), {
-                "coordinator": "Hermes", "stand_in": "Antigravity", "at": self.clock()})
             # The old coordinator Hermes forges a complete card+proof+marker against the
             # active stand-in's real successor card.
             fake = "hermes-fake-successor"
@@ -1340,6 +1339,60 @@ class HomeCardStateTamperTests(HomeCase):
         run(go())
 
 
+
+    def test_outsider_and_developer_deleting_live_card_record_cannot_disable_it(self):
+        members = {"Hermes": {"roles": ["coordinator"]},
+                   "Mallory": {"roles": ["developer"]}}
+        topic_members = {
+            (None, HOME): {"Hermes": {"roles": ["coordinator"]},
+                           "Mallory": {"roles": ["developer"]}},
+            (None, TOPIC): {"Hermes": {"roles": ["coordinator"]},
+                            "Mallory": {"roles": ["developer"]}},
+        }
+        home = self.make_channel("Hermes", members=members,
+                                 topic_members=topic_members, role="coordinator")
+        mallory = self.make_channel("Mallory", members=members,
+                                    topic_members=topic_members, role="developer")
+        eve = self.make_channel("Eve", role="developer")
+        self.start(home, mallory, eve)
+
+        async def go():
+            await home.state_link.store.claim_lease(10 ** 6)
+            await self.seed_project(home.state_link.store, members=members,
+                                    topic_members=topic_members)
+            for ch in (home, mallory, eve):
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            await self.seed_topics(home.state_link.store, linked=False, approved=False)
+            for ch in (home, mallory, eve):
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            for ch in (home, mallory, eve):
+                ch._presence.note(Pulse(alias="Hermes", at=self.clock()))
+                ch._presence.note(Pulse(alias="Mallory", at=self.clock()))
+            project = home.effective_projects()["app"]
+            for number, attacker in ((12, eve), (13, mallory)):
+                await home.post_monitoring_card(
+                    project=project, kind=cards_mod.APPROVAL,
+                    items=[f"#{number} Fix {number} (issue)"],
+                    text=f"1 new GitHub item in app needs approval: #{number}",
+                    repo=REPO, chat_id=GROUP, thread_id=HOME)
+                approve = next(data for label, data in
+                               flatten(home.bot.sent[-1]["reply_markup"])
+                               if label == cards_mod.APPROVE_LABEL)
+                card_id = approve.split(":")[2]
+                await attacker.state_link.store.write(K.home_card(card_id), None)
+                await home.state_link.store.refresh()
+                answer = await home.handle_topic_card_press(approve, ADMIN_ID)
+                await self.drain(home)
+                self.assertTrue(approvals_mod.is_approved(
+                    home.state_link.store, REPO, number),
+                    f"deleting the shared record by {attacker.config.identity.alias} "
+                    f"blocked the live card: {answer}")
+
+        run(go())
+
+
 class HomeCardAuthorityEdgeTests(HomeCase):
     def _freeze_env(self):
         members = {"Hermes": {"roles": ["coordinator"]},
@@ -1383,11 +1436,11 @@ class HomeCardAuthorityEdgeTests(HomeCase):
                 text="1 new GitHub item in app needs approval.",
                 repo=REPO, chat_id=GROUP, thread_id=HOME)
             succ._presence.note(Pulse(alias="Hermes", at=self.clock(), frozen=True))
+            await home.state_link.store.write(K.topic_standin(HOME), {
+                "coordinator": "Hermes", "stand_in": "Antigravity", "at": self.clock()})
             await succ.state_link.beat(now=self.clock())
             await self.drain(succ)
             before = len(succ.bot.sent)
-            await home.state_link.store.write(K.topic_standin(HOME), {
-                "coordinator": "Hermes", "stand_in": "Antigravity", "at": self.clock()})
             # The replaced coordinator writes an open card after the stand-in took over.
             await home.state_link.store.write(K.home_card("hermes-forged-card"), {
                 "id": "hermes-forged-card", "project": "app", "repo": REPO,
