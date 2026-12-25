@@ -168,6 +168,13 @@ CONTROLS: Tuple[Control, ...] = (
     Control("project.home_coordination", "Home coordination", page_only=True,
             typed="on|off", confirm=True, one_tap_values=("off",),
             note="lets the admin's Approve open a topic for the issue"),
+    # #991: admin timed schedules; the desk Schedules panel and `/schedule` write the same
+    # CONTROL line. Pause/offline and daily schedules ask for a second tap (policy-level,
+    # because it depends on the value), so the table's own `confirm` stays false.
+    Control("schedule.add", "Add schedule", page_only=True,
+            typed="pause|resume|offline <target|*> daily HH:MM|once UTC [until ...] "
+                  "[max_runs N]"),
+    Control("schedule.cancel", "Cancel schedule", page_only=True, typed="schedule id"),
     # #674: the approval card's own button. Its target is the card key, and the press records
     # the same governance entry `/approve` writes for the commit the card binds.
     Control("approval", "approve this commit", confirm=True, card_only=True,
@@ -415,6 +422,7 @@ MENU_COVERAGE: Tuple[Coverage, ...] = (
         "reach the page with the Turns & costs panel in Phase 7 (#545).")),
     Coverage("inbox", why=(
         "/inbox bind acts on the Telegram topic it is typed in (#950).")),
+    Coverage("schedule", actions=("schedule.add", "schedule.cancel")),
 )
 
 _COVERAGE: Dict[str, Coverage] = {row.command: row for row in MENU_COVERAGE}

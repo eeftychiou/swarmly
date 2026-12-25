@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import json
 import os
+import time
+from datetime import datetime, timezone
 from typing import Any, Dict, Mapping, Optional
 
 from swarmly.crypto import HAS_ED25519, CryptoAuth, KeyPair
@@ -54,8 +56,48 @@ def _field_map(spec_or_mapping: Any) -> Dict[str, Any]:
     return {name: getattr(spec_or_mapping, name, None) for name in FIELDS}
 
 
-def _payload(fields: Mapping[str, Any]) -> Dict[str, Any]:
-    return {"kind": KIND, "schema": SCHEMA,
+def _parse_utc(value: Any) -> Optional[float]:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    try:
+        if len(text) == 10 and text[4] == "-" and text[7] == "-":
+            return datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
+        return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+def _valid_from_text(value: Any) -> Optional[str]:
+    """Canonical UTC timestamp for signed *valid_from*, or None when unreadable."""
+    if value is None:
+        # A caller that omits valid_from (tests, legacy callers) gets the UTC day of
+        # signing; the admin's /schedule command passes the real creation time.
+        return time.strftime("%Y-%m-%dT00:00:00Z", time.gmtime())
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(value)))
+    if not isinstance(value, str):
+        return None
+    stamp = _parse_utc(value)
+    if stamp is None:
+        return None
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(stamp))
+
+
+def valid_from_for(spec_or_mapping: Any) -> Optional[float]:
+    """The signed start of the max_runs window, or None when absent/unreadable."""
+    if isinstance(spec_or_mapping, Mapping):
+        authorization = spec_or_mapping.get("authorization")
+    else:
+        authorization = getattr(spec_or_mapping, "authorization", None)
+    if not isinstance(authorization, dict):
+        return None
+    return _parse_utc(authorization.get("valid_from"))
+
+
+def _payload(fields: Mapping[str, Any], valid_from: str) -> Dict[str, Any]:
+    return {"kind": KIND, "schema": SCHEMA, "valid_from": valid_from,
             **{name: fields.get(name) for name in FIELDS}}
 
 
@@ -67,15 +109,23 @@ def _same_value(left: Any, right: Any) -> bool:
         return False
 
 
-def sign_schedule(spec_or_mapping: Any, private_key: str) -> Optional[Dict[str, Any]]:
-    """Mint the admin-signed authorization for a schedule's immutable fields, or None."""
+def sign_schedule(spec_or_mapping: Any, private_key: str, *,
+                  valid_from: Any = None) -> Optional[Dict[str, Any]]:
+    """Mint the admin-signed authorization for a schedule's immutable fields, or None.
+
+    *valid_from* is the signed UTC start of the ``max_runs`` window (the UTC day of
+    signing when omitted); the admin's ``/schedule`` command passes the real creation time.
+    """
     fields = _field_map(spec_or_mapping)
     if not private_key or not HAS_ED25519:
         return None
     if not all(isinstance(fields.get(name), str) and fields.get(name)
                for name in ("id", "action", "target", "created_by")):
         return None
-    payload = _payload(fields)
+    start = _valid_from_text(valid_from)
+    if start is None:
+        return None
+    payload = _payload(fields, start)
     record = dict(payload)
     try:
         record["signature"] = CryptoAuth.sign_payload(payload, str(private_key), "ed25519")
@@ -104,11 +154,14 @@ def verify_schedule(spec_or_mapping: Any, public_key: Optional[str]) -> bool:
         if name not in authorization or not _same_value(authorization.get(name),
                                                          fields.get(name)):
             return False
+    valid_from = _valid_from_text(authorization.get("valid_from"))
+    if valid_from is None or authorization.get("valid_from") != valid_from:
+        return False
     signature = str(authorization.get("signature") or "")
     if not signature:
         return False
     try:
-        return bool(CryptoAuth.verify_payload(_payload(fields), signature,
+        return bool(CryptoAuth.verify_payload(_payload(fields, valid_from), signature,
                                               str(public_key), "ed25519"))
     except Exception:                                  # noqa: BLE001 - fail closed
         return False

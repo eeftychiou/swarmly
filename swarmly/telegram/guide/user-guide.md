@@ -273,6 +273,15 @@ something need the `!` form, `/cli!@bot <command>`.
 `/memory@bot` shows the bot's `memory.md` of lessons; admin-only `/memory@bot clear` empties
 it. The dashboard Memory button clears the coordinator's own memory after a second tap.
 
+## Schedule timed bot commands
+- Keywords: schedule, schedules, timed schedule, timer, /schedule, pause schedule, resume schedule, daily pause, off-peak, delay
+Admin-only, in the shared state store (so it needs `state.backend: telegram` and the admin signing key): `/schedule add <pause|resume|offline> <target|*> <daily HH:MM | once YYYY-MM-DDTHH:MM:SSZ> [until <YYYY-MM-DD|UTC time>] [max_runs <N>]`. Times are UTC; a daily schedule needs `until` or `max_runs`; `<target>` is `*` for the whole swarm or one bot alias. DeepSeek's peak hours are 01:00-04:00 and 06:00-10:00 UTC Monday to Friday (see **Prices and billing accounts**), so pause the swarm daily and resume it at the off-peak start like this:
+
+    /schedule add pause * daily 01:00 until 2027-01-31
+    /schedule add resume * daily 04:00 until 2027-01-31
+
+`/schedule add` pauses or stops and daily jobs ask for a second tap: repeat as `/schedule confirm <code>` (or press the confirmation button). `/schedule list` shows ids and run status; `/schedule cancel <id>` removes one. A refused schedule says why and changes nothing. The lease holder runs each due slot once, within a 5-minute grace window; a missed slot is skipped and the admin is told in the control topic, and a daily schedule moves to its next day. The dashboard's **Schedules** panel adds and cancels through the same `CONTROL schedule.add` / `CONTROL schedule.cancel` line as the command.
+
 ## Clean up finished topics and folders
 - Keywords: cleanup, clean up, delete topics, folder cleanup, scratch, worktrees, preview
 - Commands: `/cleanup`, `/cleanup preview`, `/cleanup topic <id>`, `/cleanup general`, `/cleanup keep`, `/cleanup unkeep`

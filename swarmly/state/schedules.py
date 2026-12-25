@@ -113,6 +113,14 @@ async def save_schedule(store: Any, spec: ScheduleLike) -> bool:
     key = K.schedule(record.id)
     try:
         await store.refresh()
+        current = store.read(key)
+        if isinstance(current, dict):
+            old_runs = current.get("runs")
+            if (isinstance(old_runs, int) and not isinstance(old_runs, bool)
+                    and record.runs < old_runs):
+                logger.warning("schedules: refusing to lower runs of %s from %s to %s",
+                               record.id, old_runs, record.runs)
+                return False
         result = await store.write(key, record.to_dict(), base=store.version(key))
     except Exception:                                  # noqa: BLE001 - refused, not fatal
         logger.warning("schedules: could not save %s", record.id, exc_info=True)

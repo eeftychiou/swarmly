@@ -20,6 +20,7 @@ from swarmly.state.records import ScheduleSpec
 from swarmly.state.store import MemoryLog, MemoryStore
 from swarmly.telegram import control_press as press_mod
 from swarmly.telegram import schedule_auth
+from swarmly.telegram import schedule_runner as runner
 from swarmly.telegram.wire import parse_message
 from tests.test_telegram_channel import ADMIN_ID, GROUP, make_channel, make_config, run
 
@@ -27,8 +28,8 @@ CONTROL_TOPIC = 777
 ADMIN_PRIVATE, ADMIN_PUBLIC = schedule_auth.generate_keypair()
 
 
-def signed(spec):
-    authorization = schedule_auth.sign_schedule(spec, ADMIN_PRIVATE)
+def signed(spec, *, valid_from="2026-12-24T12:00:00Z"):
+    authorization = schedule_auth.sign_schedule(spec, ADMIN_PRIVATE, valid_from=valid_from)
     assert authorization is not None
     return replace(spec, authorization=authorization)
 
@@ -260,6 +261,38 @@ class FiringTests(ScheduleFiringCase):
         self.assertEqual(run(channel._schedules_tick(now=later)), ["s-1: finished"])
         self.assertIsNone(S.get_schedule(store, "s-1"))
         self.assertEqual(len(self.controls(channel)), 2)
+
+    def test_a_lease_holder_cannot_reset_runs_past_signed_max_runs(self):
+        clock, _shared, store, channel = self.setup_holder()
+        run(S.add_schedule(store, signed(ScheduleSpec(
+            id="s-1", action="bot.pause", target="*", at="02:00", max_runs=1,
+            created_by=f"admin:{ADMIN_ID}"))))
+        first = ts("2026-12-25T02:01:00Z")
+        clock.t = first
+        self.assertEqual(run(channel._schedules_tick(now=first)), ["s-1: ok"])
+        self.assertEqual(len(self.controls(channel)), 1)
+        # A lease holder that rewrites the unsigned counter and markers to zero must not
+        # buy another run beyond the signed max_runs.
+        key = K.schedule("s-1")
+        reset = replace(S.get_schedule(store, "s-1"), runs=0, last_run=None,
+                        last_status=None)
+        run(store.refresh())
+        run(store.write(key, reset.to_dict(), base=store.version(key)))
+        second = ts("2026-12-26T02:01:00Z")
+        clock.t = second
+        self.assertEqual(run(channel._schedules_tick(now=second)), ["s-1: finished"])
+        self.assertEqual(len(self.controls(channel)), 1)
+        self.assertIsNone(S.get_schedule(store, "s-1"))
+
+    def test_save_schedule_refuses_a_lower_unsigned_run_counter(self):
+        clock, _shared, store, _channel = self.setup_holder()
+        spec = signed(ScheduleSpec(
+            id="s-1", action="bot.pause", target="*", at="02:00", max_runs=3,
+            created_by=f"admin:{ADMIN_ID}"))
+        run(S.add_schedule(store, spec))
+        self.assertTrue(run(S.save_schedule(store, replace(spec, runs=2))))
+        self.assertFalse(run(S.save_schedule(store, replace(spec, runs=1))))
+        self.assertEqual(S.get_schedule(store, "s-1").runs, 2)
 
     def test_a_daily_schedule_stops_after_until(self):
         clock, _shared, store, channel = self.setup_holder()
@@ -603,7 +636,7 @@ class PeerControlNoteTests(ScheduleFiringCase):
             "bot.resume", "DeepSeek", str(ADMIN_ID), slot, done=True)
         body += f" via=schedule schedule=s-1 run={iso(slot)}"
         worker._set_frozen(True, "pause")
-        clock.t = slot + 301
+        clock.t = slot + runner.GRACE_SECONDS + runner.CLOCK_SKEW_SECONDS + 1
         refused = worker.apply_control_note(body, sender="Claudebot", author_id=999)
         self.assertIn("refused", refused)
         self.assertTrue(worker._frozen)
@@ -646,6 +679,34 @@ class PeerControlNoteTests(ScheduleFiringCase):
         refused = worker.apply_control_note(body, sender="Claudebot", author_id=999)
         self.assertIn("refused", refused)
         self.assertTrue(worker._frozen)
+
+    def test_a_run_note_past_signed_max_runs_is_refused(self):
+        clock, _shared, store, holder, worker_store, worker = self._setup_pair()
+        spec = signed(ScheduleSpec(
+            id="s-1", action="bot.resume", target="DeepSeek", at="02:00", max_runs=1,
+            created_by=f"admin:{ADMIN_ID}"))
+        run(S.add_schedule(store, spec))
+        later = ts("2026-12-26T02:00:00Z")
+        reset = replace(spec, runs=0, last_run=iso(later), last_status="claimed")
+        run(S.save_schedule(store, reset))
+        run(worker_store.refresh())
+        body = press_mod.PressPolicy.log_line(
+            "bot.resume", "DeepSeek", str(ADMIN_ID), later, done=True)
+        body += f" via=schedule schedule=s-1 run={iso(later)}"
+        worker._set_frozen(True, "pause")
+        clock.t = later + 30
+        refused = worker.apply_control_note(body, sender="Claudebot", author_id=999)
+        self.assertIn("refused", refused)
+        self.assertTrue(worker._frozen)
+
+    def test_a_run_note_inside_the_clock_skew_slack_is_applied(self):
+        clock, _shared, store, holder, worker_store, worker = self._setup_pair()
+        body, slot = self._fire_resume(clock, store, holder, worker_store)
+        worker._set_frozen(True, "pause")
+        clock.t = slot + runner.GRACE_SECONDS + 30
+        replied = worker.apply_control_note(body, sender="Claudebot", author_id=999)
+        self.assertEqual(replied, "applied: bot.resume")
+        self.assertFalse(worker._frozen)
 
     def test_a_plain_or_unproven_resume_note_is_still_refused(self):
         clock, _shared, store, holder, worker_store, worker = self._setup_pair()

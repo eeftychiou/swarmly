@@ -128,6 +128,17 @@ def plan_for(spec: ScheduleSpec, *, created_at: Optional[float] = None,
         recent = _latest_at_or_before(spec.at, now)
         candidate = (recent if now - recent <= GRACE_SECONDS
                      else _next_at_after(spec.at, now))
+    # The signed max_runs window starts at the admin-signed valid_from: a lease holder that
+    # resets the unsigned runs/last_run fields gains no slot beyond max_runs (#994 note).
+    valid_from = schedule_auth.valid_from_for(spec)
+    if valid_from is not None:
+        first = _first_at_or_after(spec.at, float(valid_from))
+        if candidate < first:
+            candidate = first
+        if spec.max_runs is not None:
+            index = int(round((candidate - first) / _DAY))
+            if index >= spec.max_runs:
+                return Plan("finished")
     if until is not None and candidate > until:
         return Plan("finished")
     if candidate > now:
@@ -157,7 +168,18 @@ def slot_matches(spec: ScheduleSpec, slot: float) -> bool:
     if (when.hour, when.minute, when.second, when.microsecond) != (hour, minute, 0, 0):
         return False
     until = _parse_utc(spec.until, date_end=True) if spec.until is not None else None
-    return until is None or float(slot) <= until
+    if until is not None and float(slot) > until:
+        return False
+    valid_from = schedule_auth.valid_from_for(spec)
+    if valid_from is not None:
+        first = _first_at_or_after(spec.at, float(valid_from))
+        if float(slot) < first:
+            return False
+        if spec.max_runs is not None:
+            index = int(round((float(slot) - first) / _DAY))
+            if index >= spec.max_runs:
+                return False
+    return True
 
 
 def admin_creator_ok(created_by: Any, admin_id: Any) -> bool:
@@ -284,7 +306,7 @@ def scheduled_note_allowed(config: Any, store: Any, note: Any, *, sender: str) -
         now = float(store.server_now())
     except Exception:                              # noqa: BLE001 - no clock, no proof
         return False
-    if now < slot - CLOCK_SKEW_SECONDS or now - slot > GRACE_SECONDS:
+    if now < slot - CLOCK_SKEW_SECONDS or now - slot > GRACE_SECONDS + CLOCK_SKEW_SECONDS:
         return False
     if not schedule_auth.verify_schedule(spec, schedule_auth.public_key_for(config)):
         return False

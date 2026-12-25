@@ -93,6 +93,7 @@ from swarmly.telegram.control_center import ControlCenter
 from swarmly.telegram.control_press import PressPolicy
 from swarmly.telegram import control_press as press_mod
 from swarmly.telegram import schedule_runner as schedule_mod
+from swarmly.telegram import schedule_commands as schedule_cmds
 from swarmly.telegram import snapshot as snapshot_mod
 
 from swarmly.telegram import prices as prices_mod
@@ -2255,14 +2256,15 @@ class AgentChannel:
         # before the reply check, so a reply to the named bot carrying "/owed close @X" gives
         # that bot no turn either (#391): the command has one reader, the coordinator.
         if (command is not None and not command[1]
-                and command[0] in ("owed", "cleanup", "help") and not event.author_is_bot):
+                and command[0] in ("owed", "cleanup", "help", "schedule")
+                and not event.author_is_bot):
             # In /owed an @name is an argument -- "/owed close @Codex" names the debtor -- so
             # it must not send the command to that bot (live, 27 Oct: the coordinator dropped
             # it as "addressed to another peer", and the named bot took it as a model turn).
-            if command[0] in ("owed", "help") or not self._peer_handles_named(text):
+            if command[0] in ("owed", "help", "schedule") or not self._peer_handles_named(text):
                 if self._answers_for_swarm():
                     return True, "a bare swarm command; this bot coordinates"
-                if command[0] in ("owed", "help"):
+                if command[0] in ("owed", "help", "schedule"):
                     return False, f"a bare /{command[0]}: the coordinator answers it"
 
         if event.replies_to_bot:
@@ -3573,6 +3575,90 @@ class AgentChannel:
     # /cleanup (issue #63): the admin's tidy-up of the group
     # ------------------------------------------------------------------------------
 
+    async def _handle_schedule(self, event: ChannelEvent) -> Optional[str]:
+        """``/schedule add|list|cancel|confirm``: admin-only timed bot schedules (#991).
+
+        The lease holder answers a bare command and is the only bot that writes the
+        ``schedule/<id>`` records; the add/cancel path goes through the same control policy
+        and CONTROL line as the desk Schedules panel.
+        """
+        if not self._commands_enabled():
+            return None
+        parsed = parse_command(event.text or "")
+        if not parsed or parsed[0] != "schedule":
+            return None
+        _command, target = parsed
+        me = self.config.identity.name.lstrip("@").lower()
+        mine = bool(target) and target.lstrip("@").lower() == me
+        if target and not mine:
+            return None
+        if event.author_is_bot:
+            return ""
+        args = command_args(event.text or "")
+        if not mine and not self._answers_for_swarm():
+            if self._direct_chat(event):
+                store = getattr(self.state_link, "store", None)
+                holder = ""
+                try:
+                    holder = str(store.holder() or "").strip() if store is not None else ""
+                except Exception:                  # noqa: BLE001 - never guess a holder
+                    holder = ""
+                return (f"⛔ schedules are managed by the lease holder"
+                        f"{' (' + holder + ')' if holder else ''}; ask there.")
+            return None
+        if not self._is_admin_event(event):
+            return "⛔ only the admin can manage schedules"
+        sub = str(args[0]).lower() if args else "list"
+        if sub in ("help", "-h", "--help"):
+            return schedule_cmds.USAGE
+        if sub == "list":
+            store = getattr(self.state_link, "store", None)
+            if not getattr(self.state_link, "enabled", False) or store is None \
+                    or not getattr(store, "ready", False):
+                return "State store is not ready yet; schedules need it."
+            return schedule_cmds.list_text(self.schedules() or [])
+        store = getattr(self.state_link, "store", None)
+        if sub == "confirm":
+            if len(args) != 2:
+                return "Usage: /schedule confirm <code>"
+            press = press_mod.Press(user_id=int(event.author_id or 0),
+                                    data=press_mod.confirm_data(str(args[1]).lower()),
+                                    at=self._wall())
+            return await self.handle_control_press(press, pending={})
+        if sub not in ("add", "cancel"):
+            return schedule_cmds.USAGE
+        problem = schedule_cmds.holder_problem(store)
+        if problem:
+            return f"⛔ {problem}"
+        holder = str(store.holder() or self.config.identity.alias).strip()
+        if sub == "add":
+            try:
+                requested = schedule_cmds.validate_add_args(args[1:], config=self.config)
+            except schedule_cmds.ScheduleCommandError as exc:
+                return f"⛔ {exc}"
+            problem = schedule_cmds.signing_problem(self.config)
+            if problem:
+                return f"⛔ {problem}"
+            value = schedule_cmds.encode(requested)
+            press = press_mod.Press(
+                user_id=int(event.author_id or 0),
+                data=press_mod.callback_data("schedule.add", holder, value),
+                at=self._wall())
+            return await self.handle_control_press(press, pending={})
+        try:
+            schedule_id = schedule_cmds.parse_cancel_args(args[1:])
+        except schedule_cmds.ScheduleCommandError as exc:
+            return f"⛔ {exc}"
+        existing = [spec.id for spec in (self.schedules() or [])]
+        if schedule_id not in existing:
+            return f"⛔ unknown schedule id '{schedule_id}'; nothing changed."
+        value = schedule_cmds.encode_cancel(schedule_id)
+        press = press_mod.Press(
+            user_id=int(event.author_id or 0),
+            data=press_mod.callback_data("schedule.cancel", holder, value),
+            at=self._wall())
+        return await self.handle_control_press(press, pending={})
+
     async def _handle_cleanup(self, event: ChannelEvent) -> Optional[str]:
         """Answer ``/cleanup`` here, without a model turn; None when it is not one for us.
 
@@ -3606,7 +3692,8 @@ class AgentChannel:
 
     async def _transport_command(self, event: ChannelEvent) -> Optional[str]:
         """A command answered by the transport: the ones that await first, then the rest."""
-        for handler in (self._handle_cleanup, self._handle_rotate, self._handle_price_book):
+        for handler in (self._handle_cleanup, self._handle_rotate, self._handle_price_book,
+                        self._handle_schedule):
             reply = await handler(event)
             if reply is not None:
                 return reply
@@ -7822,6 +7909,8 @@ class AgentChannel:
         A security stop that only the typed command may lift raises :class:`ControlRefused`,
         so the presser is told why and no ``state=done`` note is posted (#564).
         """
+        if action in ("schedule.add", "schedule.cancel"):
+            return self._schedule_control_now(action, value)
         if action in ("project.monitor", "project.home_coordination"):
             # #827 / #980: a project switch from the desk/page. Only the coordinator writes
             # the shared record (the switch is swarm-wide, not per bot).
@@ -8096,7 +8185,7 @@ class AgentChannel:
                 "swarm.lease", "swarm.failback",
                 "swarm.hold", "swarm.release", "swarm.admit", "swarm.remove",
                 "item.nudge", "topic.new", "project.monitor",
-                "project.home_coordination")
+                "project.home_coordination", "schedule.add", "schedule.cancel")
 
     #: The controls that only *report*, read off the one table in
     #: :mod:`swarmly.telegram.control`: they change nothing, so they need no second tap and
@@ -9354,6 +9443,78 @@ class AgentChannel:
                          ref=self._alias_ref()),
                 line), silent=True, notice=True, allow_when_frozen=True)
 
+    async def _schedule_control(self, action: str, value: str) -> str:
+        """Apply an add/cancel on this bot (the lease holder's own press)."""
+        store = getattr(self.state_link, "store", None)
+        try:
+            if action == "schedule.add":
+                spec = await schedule_cmds.apply_add(
+                    store, self.config, value,
+                    admin_id=self.config.identity.admin_user_id, now=self._wall())
+                return schedule_cmds.added_text(spec)
+            schedule_id = await schedule_cmds.apply_cancel(store, value, now=self._wall())
+            return f"Schedule {schedule_id} cancelled."
+        except schedule_cmds.ScheduleCommandError as exc:
+            raise ControlRefused(str(exc)) from None
+
+    def _schedule_control_now(self, action: str, value: str) -> Any:
+        """Apply an add/cancel arriving in a desk CONTROL note (synchronous path)."""
+        store = getattr(self.state_link, "store", None)
+        try:
+            if action == "schedule.add":
+                spec = schedule_cmds.prepare_add_write(
+                    store, self.config, value,
+                    admin_id=self.config.identity.admin_user_id, now=self._wall())
+                text = schedule_cmds.added_text(spec)
+
+                async def write() -> bool:
+                    ok = await schedule_cmds.persist_add(store, spec)
+                    if not ok:
+                        logger.warning("schedules: store refused to add %s from a note",
+                                       spec.id)
+                    return ok
+            else:
+                schedule_id = schedule_cmds.prepare_cancel_write(store, value)
+                text = f"Schedule {schedule_id} cancelled."
+
+                async def write() -> bool:
+                    ok = await schedule_cmds.persist_cancel(store, schedule_id)
+                    if not ok:
+                        logger.warning("schedules: store refused to cancel %s from a note",
+                                       schedule_id)
+                    return ok
+        except schedule_cmds.ScheduleCommandError as exc:
+            return f"refused: {exc}"
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            try:
+                ok = asyncio.run(write())
+            except Exception:                      # noqa: BLE001 - a note must not break
+                logger.warning("schedules: %s failed", action, exc_info=True)
+                return f"failed: {action}"
+            return text if ok else f"failed: {action}"
+        task = loop.create_task(write())
+        self._self_tasks.add(task)
+        bucket = self.__dict__.setdefault("_schedule_write_tasks", [])
+        bucket.append(task)
+
+        def _done(done: asyncio.Task) -> None:
+            self._self_tasks.discard(done)
+            if done.cancelled() or done.exception() is not None:
+                logger.warning("schedules: %s from a note did not land", action,
+                               exc_info=done.exception() if not done.cancelled() else None)
+
+        task.add_done_callback(_done)
+        return f"accepted: {action} -- {text}"
+
+    async def _drain_schedule_write_tasks(self) -> None:
+        pending = list(self.__dict__.get("_schedule_write_tasks") or [])
+        if not pending:
+            return
+        self.__dict__["_schedule_write_tasks"] = []
+        await asyncio.gather(*pending, return_exceptions=True)
+
     async def _run_control(self, action: str, target: str, *, presser: str = "",
                            value: str = "", via: str = "",
                            pending: Optional[Dict[str, Any]] = None) -> Optional[str]:
@@ -9367,6 +9528,8 @@ class AgentChannel:
         # a peer's card would set *this* bot, and answering it later would let a press get one
         # tap too far (review, #345).
         self._refuse_peer_self_only(action, target)
+        if action in ("schedule.add", "schedule.cancel"):
+            return await self._schedule_control(action, value)
         if action == "project.monitor":
             return await self._monitor_project_set(target, value)
         if action == "project.home_coordination":
@@ -15490,6 +15653,7 @@ class AgentChannel:
         # FYI/closed notes) is recorded as state — never dispatched, never ticketed.
         if self._handle_machine_event(envelope, event):
             self.stats.handled += 1
+            await self._drain_schedule_write_tasks()
             self._on_lane_doorbell(envelope)
             return None
 
