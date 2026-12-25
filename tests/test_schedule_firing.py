@@ -436,6 +436,56 @@ class FiringTests(ScheduleFiringCase):
         self.assertIsNone(got.last_run)
         self.assertIsNone(got.last_status)
 
+    def test_save_schedule_is_cas_fenced_against_a_concurrent_update(self):
+        class GateSaveStore(MemoryStore):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.entered = asyncio.Event()
+                self.release = asyncio.Event()
+                self._gated = False
+                self.armed = False
+
+            async def write(self, key, value, *, base=None, confirm=False):
+                if self.armed and isinstance(value, dict) and not self._gated:
+                    self._gated = True
+                    self.entered.set()
+                    await self.release.wait()
+                return await super().write(key, value, base=base, confirm=confirm)
+
+        clock = Clock(ts("2026-12-24T12:00:00Z"))
+        shared = MemoryLog(clock=clock)
+        store = GateSaveStore("Claudebot", shared, clock=clock)
+        run(store.start())
+        run(store.claim_lease(10 ** 9))
+        slot = ts("2026-12-25T02:00:00Z")
+        spec = signed(ScheduleSpec(
+            id="s-1", action="bot.pause", target="DeepSeek", fire_at=iso(slot),
+            created_by=f"admin:{ADMIN_ID}"))
+        changed = signed(ScheduleSpec(
+            id="s-1", action="bot.pause", target="Antigravity", fire_at=iso(slot),
+            created_by=f"admin:{ADMIN_ID}"))
+        other = signed(ScheduleSpec(
+            id="s-1", action="bot.pause", target="*", fire_at=iso(slot),
+            created_by=f"admin:{ADMIN_ID}"))
+        run(S.add_schedule(store, spec))
+        store.armed = True
+
+        async def go():
+            task = asyncio.create_task(S.save_schedule(store, changed))
+            await asyncio.wait_for(store.entered.wait(), 5.0)
+            await store.refresh()
+            key = K.schedule("s-1")
+            update = await store.write(key, other.to_dict(), base=store.version(key))
+            store.release.set()
+            saved = await asyncio.wait_for(task, 5.0)
+            await store.refresh()
+            return update.applied, saved, S.get_schedule(store, "s-1")
+
+        applied, saved, got = run(go())
+        self.assertTrue(applied)
+        self.assertFalse(saved)
+        self.assertEqual(got, other)
+
     def test_a_due_run_does_not_act_if_the_lease_is_lost_right_after_the_claim(self):
         class HandoverOnClaimStore(MemoryStore):
             def __init__(self, *args, **kwargs):
