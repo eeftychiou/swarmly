@@ -21,6 +21,7 @@ can be held to.
 
 from __future__ import annotations
 
+import base64
 import secrets
 import time
 from urllib.parse import quote
@@ -117,7 +118,8 @@ MAX_VALUE_CHARS = 32
 
 #: Controls whose note value is free text rather than a picked token: the value is
 #: percent-encoded so a title can hold spaces, and may be longer than a picker's value.
-LONG_VALUE_ACTIONS = ("topic.new", "schedule.add", "schedule.cancel")
+LONG_VALUE_ACTIONS = ("topic.new", "schedule.add", "schedule.cancel",
+                       "project.rules", "project.memory")
 LONG_VALUE_CHARS = 512
 
 
@@ -416,7 +418,13 @@ class PressPolicy:
         """
         when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(moment))
         state = "done" if done else "asked"
-        if value and action in LONG_VALUE_ACTIONS:
+        if value and action == "project.rules":
+            # #984: rules are up to 2,000 characters, word for word. Base64 keeps them in
+            # one CONTROL token (no whitespace, 2,668 characters at the cap, under
+            # Telegram's 4,096 message limit) and is decoded by the coordinator.
+            picked = "b64:" + base64.urlsafe_b64encode(
+                str(value).encode("utf-8")).decode("ascii").rstrip("=")
+        elif value and action in LONG_VALUE_ACTIONS:
             picked = quote(str(value), safe="")[:LONG_VALUE_CHARS]
         else:
             picked = "".join(str(value).split())[:MAX_VALUE_CHARS] if value else ""

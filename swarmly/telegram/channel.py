@@ -99,6 +99,7 @@ from swarmly.telegram import snapshot as snapshot_mod
 from swarmly.telegram import prices as prices_mod
 from swarmly.telegram import guide as guide_mod
 from swarmly.telegram import project_brief
+from swarmly.telegram import project_memory as pm
 from swarmly.telegram import home_coordinator as hc
 from swarmly.telegram import role_rules
 from swarmly.telegram import usage as usage_mod
@@ -124,6 +125,7 @@ from swarmly.telegram.projects import (
     project_home_topic,
     project_monitoring,
     project_members,
+    project_rules,
     project_state,
     project_to_record,
     read_store_projects,
@@ -841,6 +843,9 @@ PROJECT_ACTIONS: Dict[str, ProjectAction] = {
                                        "_project_home_coordination"),
     "home_coordination": ProjectAction("/project home_coordination <key> on|off",
                                        "_project_home_coordination", alias=True),
+    "rules": ProjectAction("/project rules <key> [<text>|clear]", "_project_rules"),
+    "memory": ProjectAction("/project memory <key> [show <n>|restore <n>]",
+                            "_project_memory"),
     "pause": ProjectAction("/project pause <key>", "_project_state"),
     "resume": ProjectAction("/project resume <key>", "_project_state"),
     "archive": ProjectAction("/project archive <key>", "_project_state"),
@@ -7907,7 +7912,8 @@ class AgentChannel:
             # The presser's bot wrote "self" about itself: it names the sender, never the bot
             # reading it (a dashboard Pause, pressed for the coordinator, froze every peer).
             target = str(sender or "").strip().lower()
-        if note.action in ("project.monitor", "project.home_coordination"):
+        if note.action in ("project.monitor", "project.home_coordination",
+                           "project.rules", "project.memory"):
             if target in ("", "*", me.lower()):
                 return f"for {note.target}: not a project"
         elif target not in ("*", me.lower()):
@@ -7992,19 +7998,30 @@ class AgentChannel:
         """
         if action in ("schedule.add", "schedule.cancel"):
             return self._schedule_control_now(action, value)
-        if action in ("project.monitor", "project.home_coordination"):
-            # #827 / #980: a project switch from the desk/page. Only the coordinator writes
-            # the shared record (the switch is swarm-wide, not per bot).
+        if action in ("project.monitor", "project.home_coordination",
+                      "project.rules", "project.memory"):
+            # #827 / #980 / #984: a project setting from the desk/page. Only the coordinator
+            # writes the shared record (the setting is swarm-wide, not per bot).
             if not (self.is_coordinator() or self._answers_for_swarm()):
                 return (f"ignored: {self.config.identity.alias} is not the coordinator")
             try:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
                 return f"failed: {action} needs the transport's event loop"
-            setter = (self._monitor_project_set if action == "project.monitor"
-                      else self._home_coordination_set)
-            task = loop.create_task(setter(
-                str(target or "").strip(), str(value or "").strip().lower()))
+            if action == "project.monitor":
+                setter = self._monitor_project_set
+                arg = str(value or "").strip().lower()
+            elif action == "project.home_coordination":
+                setter = self._home_coordination_set
+                arg = str(value or "").strip().lower()
+            elif action == "project.rules":
+                setter = self._project_rules_set
+                arg = self._decode_rules_control_value(value)
+            else:
+                from urllib.parse import unquote
+                setter = self._project_memory_set
+                arg = unquote(str(value or ""))
+            task = loop.create_task(setter(str(target or "").strip(), arg))
             self._self_tasks.add(task)
             self._self_tasks = {t for t in self._self_tasks if not t.done()}
             return f"accepted: {action}"
@@ -8266,7 +8283,8 @@ class AgentChannel:
                 "swarm.lease", "swarm.failback",
                 "swarm.hold", "swarm.release", "swarm.admit", "swarm.remove",
                 "item.nudge", "topic.new", "project.monitor",
-                "project.home_coordination", "schedule.add", "schedule.cancel")
+                "project.home_coordination", "project.rules", "project.memory",
+                "schedule.add", "schedule.cancel")
 
     #: The controls that only *report*, read off the one table in
     #: :mod:`swarmly.telegram.control`: they change nothing, so they need no second tap and
@@ -9615,6 +9633,12 @@ class AgentChannel:
             return await self._monitor_project_set(target, value)
         if action == "project.home_coordination":
             return await self._home_coordination_set(target, value)
+        if action == "project.rules":
+            return await self._project_rules_set(
+                target, self._decode_rules_control_value(value))
+        if action == "project.memory":
+            from urllib.parse import unquote
+            return await self._project_memory_set(target, unquote(value))
         if action == "topic.new":
             return await self._topic_new_from_control(value)
         if action == approval_mod.ACTION:
@@ -16597,6 +16621,10 @@ class AgentChannel:
             if not home_prefix and project_settings is not None:
                 home_prefix = (hc.render_topic_table(self, project_settings,
                                                      now=self._message_clock()) + "\n\n")
+            feedback = self._home_memory_feedback_take(event)
+            if feedback:
+                home_prefix = (home_prefix + feedback + "\n\n"
+                               if home_prefix else feedback + "\n\n")
         text = home_prefix + brief + handover + recap + text
         if not event.author_is_bot and not is_admin_dm:     # peers can't see a DM
             text += self._waiting_note(event.text)
@@ -19277,6 +19305,7 @@ class AgentChannel:
         # with no END MEMORY the block runs to the end of the reply, so it must come after
         # everything that strips an ordered line -- otherwise a ROLE or ROUND_STATE line
         # written under it is swallowed as a lesson (#226 review).
+        body = await self.apply_project_memory_block(body, event)
         body = self.apply_memory_block(body, event)
         if self._unbound_topic(event.chat_id, event.thread_id):
             body, refused_assign = _strip_unbound_assign_lines(body)
@@ -22675,6 +22704,8 @@ class AgentChannel:
         if bound is None or bound.key != pkey:
             return f"This topic is not bound to project '{pkey}'."
 
+        survey: Dict[str, bool] = {"due": False}
+
         def build_home(current: Optional[Dict[str, Any]]) -> Tuple[bool, Optional[Dict[str, Any]], str]:
             base = current
             if base is None:
@@ -22687,12 +22718,40 @@ class AgentChannel:
             else:
                 base = dict(base)
             base["home_topic"] = int(event.thread_id)
+            if not base.get("surveyed_at") and base.get("members") and (
+                    str(base.get("repo") or "").strip()
+                    or str(base.get("folder") or "").strip()):
+                base["surveyed_at"] = now_iso()
+                base["surveyed_by"] = self.config.identity.alias
+                survey["due"] = True
             base["updated_by"] = self.config.identity.alias
             base["updated_at"] = now_iso()
             return True, base, f"Home topic for project '{pkey}' is now this topic."
 
         _ok, reply = await self._project_cas_write(store, pkey, build_home)
+        if _ok and survey["due"]:
+            self._start_project_survey(pkey, int(event.chat_id), int(event.thread_id))
         return reply
+
+    def _start_project_survey(self, pkey: str, chat_id: int, thread_id: int) -> None:
+        """One bot surveys the code once after a new project gets its home topic (#984)."""
+        try:
+            project = self.effective_projects().get(pkey)
+            folder = str(getattr(project, "cwd", "") or "").strip() if project else ""
+            repo = str(getattr(project, "repo", "") or "").strip() if project else ""
+            where = folder or repo or "(no checkout yet)"
+            prompt = (
+                "[Project survey — one time]\n"
+                f"Survey the code of project '{pkey}' once and draft its facts for the "
+                "shared project memory: what the project is, the main folders, how to build, "
+                f"test and deploy, and links to design docs. Working folder: {where}.\n"
+                "Post only a short facts draft in home for the admin to see; do not change "
+                "the project memory or do any issue work in this survey turn.")
+            name = self.topics.name(int(chat_id), int(thread_id)) or "home"
+            self._run_own_task(prompt, int(chat_id), int(thread_id), name)
+        except Exception:                              # noqa: BLE001 - a survey is best effort
+            logger.warning("projects: could not start the one-time survey for %s",
+                           pkey, exc_info=True)
 
     async def _project_home_coordination(self, call: _ProjectCall) -> str:
         """``/project home-coordination <key> on|off``: admin Approve opens a topic (#980)."""
@@ -22786,6 +22845,292 @@ class AgentChannel:
 
         _ok, reply = await self._project_cas_write(store, pkey, build)
         return reply
+
+    @staticmethod
+    def _decode_rules_control_value(value: str) -> str:
+        """Decode a dashboard CONTROL value for ``project.rules`` (``b64:`` from the note)."""
+        raw = str(value or "")
+        if not raw.startswith("b64:"):
+            return raw
+        import base64
+        body = raw[4:]
+        try:
+            padded = body + "=" * (-len(body) % 4)
+            return base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
+        except Exception:                              # noqa: BLE001 - a malformed value is raw
+            return raw
+
+    def _project_rule_record(self, store: Any, pkey: str) -> Optional[Dict[str, Any]]:
+        from swarmly.state import keys as K
+        if store is not None:
+            try:
+                current = store.read(K.project(pkey))
+            except Exception:                          # noqa: BLE001
+                current = None
+            if isinstance(current, dict):
+                return current
+        return None
+
+    def _project_rules_text(self, pkey: str) -> Optional[str]:
+        """The stored rules for *pkey*, or None when the project is not known at all."""
+        store = self._message_store()
+        record = self._project_rule_record(store, pkey)
+        if record is not None:
+            return project_rules(record)
+        project = (self.effective_projects().get(pkey)
+                   or self.config.projects.get(pkey))
+        if project is None:
+            return None
+        return project_rules(project)
+
+    def _project_rules_view(self, pkey: str) -> str:
+        text = self._project_rules_text(pkey)
+        if text is None:
+            return f"Unknown project '{pkey}'."
+        if not text:
+            return (f"Rules for '{pkey}': none recorded "
+                    f"(0/{pm.RULES_MAX_CHARS} characters).")
+        return (f"Rules for '{pkey}' ({len(text)}/{pm.RULES_MAX_CHARS} characters):\n"
+                f"{text}")
+
+    async def _project_rules(self, call: _ProjectCall) -> str:
+        """``/project rules <key> [<text>|clear]``: the admin's rules, word for word (#984)."""
+        event, store = call.event, call.store
+        from swarmly.state.records import now_iso
+        usage = "Usage: /project rules <key> [<text>|clear]"
+        raw = str(getattr(event, "text", "") or "")
+        found = re.match(r"^\s*/project(?:@\w+)?\s+rules[ \t\r\n]+(\S+)", raw, re.I)
+        if found is None:
+            return usage
+        pkey = found.group(1).strip()
+        if not _PROJECT_KEY_RE.fullmatch(pkey):
+            return f"Unknown project '{pkey}'."
+        rest = raw[found.end():]
+        if rest.startswith("\r\n"):
+            rest = rest[2:]
+        elif rest[:1] in (" ", "\t", "\n", "\r"):
+            rest = rest[1:]
+        if rest.strip() == "":
+            return self._project_rules_view(pkey)
+        if rest.strip().lower() == "clear":
+            text = ""
+        else:
+            problem = pm.rules_problem(rest)
+            if problem:
+                return problem
+            text = rest
+
+        project = (self.effective_projects().get(pkey)
+                   or self.config.projects.get(pkey))
+        if project is None and self._project_rule_record(store, pkey) is None:
+            return f"Unknown project '{pkey}'."
+
+        def build(current: Optional[Dict[str, Any]]
+                  ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            if current is None:
+                if project is None:
+                    return False, None, f"Unknown project '{pkey}'."
+                base = project_to_record(
+                    project, updated_by=self.config.identity.alias,
+                    updated_at=now_iso(),
+                    home_chat_id=self.config.identity.home_channel_id)
+            else:
+                base = dict(current)
+            if project_rules(base) == text:
+                return False, None, f"Rules for '{pkey}' are already that text."
+            base["rules"] = text
+            base["updated_by"] = self.config.identity.alias
+            base["updated_at"] = now_iso()
+            count = len(text)
+            reply = (f"Rules for '{pkey}' cleared." if not text
+                     else f"Rules for '{pkey}' updated ({count}/{pm.RULES_MAX_CHARS} "
+                          f"characters).")
+            return True, base, reply
+
+        ok, reply = await self._project_cas_write(store, pkey, build)
+        if ok:
+            author = str(event.author_id or "0")
+            line = press_mod.PressPolicy.log_line(
+                "project.rules", pkey, author, time.time(), done=True, value=text)
+            self._notice_soon(format_message(Envelope(
+                type=MessageType.NOTE, to="*", intent="CONTROL",
+                ref=self._alias_ref()), line))
+        return reply
+
+    async def _project_rules_set(self, target: str, value: str) -> str:
+        """Set a project's rules from the dashboard control (#984)."""
+        key = str(target or "").strip().lstrip("@")
+        raw = self._decode_rules_control_value(value)
+        if not key:
+            return "Usage: /project rules <key> [<text>|clear]"
+        store = self.state_link.store
+        if not self.state_link.enabled or store is None or not store.ready:
+            return "State store is not ready yet; try again in a moment."
+        text = "" if str(raw).strip().lower() == "clear" else str(raw)
+        problem = pm.rules_problem(text)
+        if problem:
+            return problem
+        projects = self.effective_projects()
+        wanted = key.lower()
+        matches = [proj for p, proj in projects.items()
+                   if wanted in {p.lower(), str(proj.repo or "").lower(),
+                                 str(proj.repo or "").split("/")[-1].lower()}]
+        if not matches:
+            return f"Unknown project '{key}'."
+        if len(matches) > 1:
+            return f"'{key}' names more than one project; pass the project key."
+        project = matches[0]
+        pkey = project.key
+
+        def build(current: Optional[Dict[str, Any]]
+                  ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            from swarmly.state.records import now_iso
+            if current is None:
+                base = project_to_record(
+                    project, updated_by=self.config.identity.alias,
+                    updated_at=now_iso(),
+                    home_chat_id=self.config.identity.home_channel_id)
+            else:
+                base = dict(current)
+            if project_rules(base) == text:
+                return False, None, f"Rules for '{pkey}' are already that text."
+            base["rules"] = text
+            base["updated_by"] = self.config.identity.alias
+            base["updated_at"] = now_iso()
+            return True, base, (
+                f"Rules for '{pkey}' cleared." if not text
+                else f"Rules for '{pkey}' updated ({len(text)}/{pm.RULES_MAX_CHARS} "
+                     f"characters).")
+
+        _ok, reply = await self._project_cas_write(store, pkey, build)
+        return reply
+
+    @staticmethod
+    def _memory_version(record: Dict[str, Any], raw: Any) -> Optional[Dict[str, Any]]:
+        try:
+            number = int(str(raw).strip())
+        except (TypeError, ValueError):
+            return None
+        for item in pm.versions_of(record):
+            try:
+                if int(item.get("version") or 0) == number:
+                    return item
+            except (TypeError, ValueError):
+                continue
+        return None
+
+    def _project_memory_show(self, pkey: str, *, version: Any = None) -> str:
+        store = self._message_store()
+        record = self._project_rule_record(store, pkey)
+        project = self.effective_projects().get(pkey)
+        if record is None:
+            if project is None:
+                return f"Unknown project '{pkey}'."
+            record = {}
+        if version is not None:
+            item = self._memory_version(record, version)
+            if item is None:
+                return f"Unknown project memory version '{version}' for '{pkey}'."
+            shown = pm.display_memory(self, project, str(item.get("text") or ""))
+            return (f"Project memory for '{pkey}' version {item.get('version')} "
+                    f"({item.get('at', '')}, {item.get('by', '')}):\n{shown}")
+        memory = str(record.get("memory") or "")
+        shown = pm.display_memory(self, project, memory) if memory.strip() else ""
+        lines = [
+            f"Project memory for '{pkey}' ({pm.memory_size(memory)}/{pm.MEMORY_MAX_BYTES} "
+            f"bytes):",
+            shown or "(empty)",
+        ]
+        versions = pm.versions_of(record)
+        if versions:
+            lines.append("Versions: " + "; ".join(
+                f"{item.get('version')} at {item.get('at', '')} by {item.get('by', '')} "
+                f"({pm.memory_size(str(item.get('text') or ''))} bytes)"
+                for item in versions))
+        else:
+            lines.append("Versions: none")
+        return "\n".join(lines)
+
+    async def _project_memory_restore(self, pkey: str, version: Any) -> str:
+        store = self._message_store()
+        from swarmly.state.records import now_iso
+        if store is None or not getattr(store, "ready", False):
+            return "State store is not ready yet; try again in a moment."
+        project = self.effective_projects().get(pkey)
+        if project is None and self._project_rule_record(store, pkey) is None:
+            return f"Unknown project '{pkey}'."
+
+        def build(current: Optional[Dict[str, Any]]
+                  ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            if current is None:
+                return False, None, f"Unknown project '{pkey}'."
+            item = self._memory_version(dict(current), version)
+            if item is None:
+                return False, None, f"Unknown project memory version '{version}' for '{pkey}'."
+            canonical, error = pm.normalize_memory(str(item.get("text") or ""))
+            if canonical is None:
+                return False, None, error
+            base = pm.with_new_version(
+                current, canonical, by=self.config.identity.alias, at=now_iso())
+            base["updated_by"] = self.config.identity.alias
+            base["updated_at"] = now_iso()
+            return True, base, (
+                f"Project memory for '{pkey}' restored to version {item.get('version')}.")
+
+        _ok, reply = await self._project_cas_write(store, pkey, build)
+        return reply
+
+    async def _project_memory(self, call: _ProjectCall) -> str:
+        """``/project memory <key> [show <n>|restore <n>]``: inspect or restore (#984)."""
+        args = list(call.args)
+        usage = "Usage: /project memory <key> [show <n>|restore <n>]"
+        if len(args) < 2:
+            return usage
+        pkey = str(args[1] or "").strip()
+        if not _PROJECT_KEY_RE.fullmatch(pkey):
+            return f"Unknown project '{pkey}'."
+        if len(args) == 2:
+            return self._project_memory_show(pkey)
+        verb = str(args[2] or "").strip().lower()
+        if verb == "restore":
+            if len(args) != 4:
+                return usage
+            return await self._project_memory_restore(pkey, args[3])
+        if verb == "show":
+            if len(args) > 4:
+                return usage
+            return self._project_memory_show(pkey, version=args[3] if len(args) == 4 else None)
+        if len(args) == 3:
+            return self._project_memory_show(pkey, version=args[2])
+        return usage
+
+    async def _project_memory_set(self, target: str, value: str) -> str:
+        """Show or restore a project memory version from the dashboard control (#984)."""
+        from urllib.parse import unquote
+        key = str(target or "").strip().lstrip("@")
+        if not key:
+            return "Usage: /project memory <key> [show <n>|restore <n>]"
+        store = self.state_link.store
+        if not self.state_link.enabled or store is None or not store.ready:
+            return "State store is not ready yet; try again in a moment."
+        projects = self.effective_projects()
+        wanted = key.lower()
+        matches = [proj for p, proj in projects.items()
+                   if wanted in {p.lower(), str(proj.repo or "").lower(),
+                                 str(proj.repo or "").split("/")[-1].lower()}]
+        if not matches:
+            return f"Unknown project '{key}'."
+        if len(matches) > 1:
+            return f"'{key}' names more than one project; pass the project key."
+        pkey = matches[0].key
+        text = unquote(str(value or "")).strip()
+        parts = text.split()
+        if not parts or parts[0].lower() in ("show", "view"):
+            version = parts[1] if len(parts) > 1 else None
+            return self._project_memory_show(pkey, version=version)
+        if parts[0].lower() == "restore" and len(parts) == 2:
+            return await self._project_memory_restore(pkey, parts[1])
+        return "Usage: /project memory <key> [show <n>|restore <n>]"
 
     async def _handle_monitor_command(self, event: ChannelEvent) -> Optional[str]:
         """``/monitor@bot <project> on|off``: turn GitHub monitoring on or off (#827)."""
@@ -23454,6 +23799,10 @@ class AgentChannel:
         if source_context:
             brief = (f"Shared plan context from the coordinating topic:\n{source_context}"
                      f"\n\nAssignment for this topic:\n{brief}")
+        if target_project is not None:
+            memory_note = pm.topic_note(self, target_project, title=title, brief=brief)
+            if memory_note:
+                brief = brief.rstrip() + "\n\n" + memory_note
         await self.send(brief, chat_id=home, thread_id=thread_id, token=True)
         self._log_topic(home, thread_id, self.config.identity.alias, brief,
                         self.last_first_message_id)
@@ -26003,6 +26352,93 @@ class AgentChannel:
         except Exception:                              # noqa: BLE001 - accounting only
             logger.debug("home: could not record last-turn tokens", exc_info=True)
 
+    async def _save_home_project_memory(self, project: Any, canonical: str) -> Tuple[bool, str]:
+        """Write *canonical* as the project's memory, keeping the last five versions (#984)."""
+        from swarmly.state.records import now_iso
+        store = self._message_store()
+        if store is None:
+            return False, "the state store is not available"
+        pkey = str(getattr(project, "key", "") or "")
+        me = str(self.config.identity.alias or "")
+
+        def build(current: Optional[Dict[str, Any]]
+                  ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            if current is None:
+                return False, None, f"Unknown project '{pkey}'."
+            base = pm.with_new_version(current, canonical, by=me, at=now_iso())
+            base["updated_by"] = me
+            base["updated_at"] = now_iso()
+            return True, base, (
+                f"Project memory updated ({pm.memory_size(canonical)}/"
+                f"{pm.MEMORY_MAX_BYTES} bytes).")
+
+        return await self._project_cas_write(store, pkey, build)
+
+    def _home_memory_feedback(self, event: Any, note: str) -> None:
+        try:
+            project = self._project_owning_topic(event.chat_id, event.thread_id)
+            if project is None:
+                return
+            notes = self.__dict__.setdefault("_home_memory_notes", {})
+            notes[str(project.key)] = str(note or "").strip()
+        except Exception:                              # noqa: BLE001 - feedback only
+            pass
+
+    def _home_memory_feedback_take(self, event: Any) -> str:
+        try:
+            project = self._project_owning_topic(event.chat_id, event.thread_id)
+            if project is None:
+                return ""
+            notes = self.__dict__.get("_home_memory_notes") or {}
+            note = str(notes.pop(str(project.key), "") or "").strip()
+            return f"[Project memory: {note}]" if note else ""
+        except Exception:                              # noqa: BLE001
+            return ""
+
+    async def apply_project_memory_block(self, text: str, event: ChannelEvent) -> str:
+        """Take a ``PROJECT_MEMORY:`` block out of a home reply and save it (#984).
+
+        Only the project's active shared home coordinator, in a turn in its home topic, can
+        change the project memory. The block is stripped in every case; an invalid or
+        over-limit block is refused and the old memory stays untouched.
+        """
+        if event is None or getattr(event, "thread_id", None) is None:
+            return text
+        try:
+            if not self._is_home_topic(event.chat_id, event.thread_id):
+                return text
+        except Exception:                              # noqa: BLE001 - not the home topic
+            return text
+        project = self._project_owning_topic(event.chat_id, event.thread_id)
+        if project is None:
+            return text
+        from swarmly.state import keys as K
+        me = K.norm(self.config.identity.alias)
+        active = self._active_shared_home_coordinator(
+            project, int(event.chat_id), int(event.thread_id))
+        if not active or active != me:
+            return text
+        body, block, reason = pm.extract_memory_block(text or "")
+        if block is None and reason is None:
+            return text
+        if block is None:
+            self._home_memory_feedback(event, reason or "the block was empty")
+            logger.info("home: ignored an empty project memory block")
+            return body
+        canonical, error = pm.normalize_memory(block)
+        if canonical is None:
+            self._home_memory_feedback(event, error)
+            logger.info("home: refused a project memory block: %s", error)
+            return body
+        ok, reply = await self._save_home_project_memory(project, canonical)
+        if not ok:
+            self._home_memory_feedback(event, reply)
+            logger.info("home: project memory was not saved: %s", reply)
+        else:
+            logger.info("home: project memory updated (%d bytes)",
+                        pm.memory_size(canonical))
+        return body
+
     def _home_sessions_path(self) -> Optional[Path]:
         return _state_file(self.config, "home-sessions")
 
@@ -26109,8 +26545,10 @@ class AgentChannel:
                     record = store.read(K.project(str(project.key))) or {}
                 except Exception:                  # noqa: BLE001
                     record = {}
-            rules = str(record.get("rules") or "") if isinstance(record, dict) else ""
-            memory = str(record.get("memory") or "") if isinstance(record, dict) else ""
+            rules = project_rules(record) if isinstance(record, dict) else ""
+            memory_raw = str(record.get("memory") or "") if isinstance(record, dict) else ""
+            memory = (pm.display_memory(self, project, memory_raw)
+                      if memory_raw.strip() else "")
             table = hc.render_topic_table(self, project, now=now)
             questions = hc.open_questions(self, project)
             recent: List[str] = []

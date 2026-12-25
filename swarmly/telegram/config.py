@@ -1380,6 +1380,8 @@ class ProjectSettings:
     home_coordination: bool = False
     #: The project's home topic (thread id in the home group), or None.
     home_topic: Optional[int] = None
+    #: #984: the admin's rules for this project (up to 2,000 characters), word for word.
+    rules: str = ""
     #: Issue #31: this project's topics get this reply budget instead of ``limits.reply_chars``.
     #: None (the default) keeps the global one, so a config without it behaves as before.
     reply_chars: Optional[int] = None
