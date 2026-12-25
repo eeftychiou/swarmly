@@ -21962,9 +21962,11 @@ class AgentChannel:
             return None
         return dict(value) if isinstance(value, dict) else None
 
-    def _home_card_enforced(self, project: Any) -> bool:
-        """Whether a project's approval cards are subject to #983's shared-card checks."""
-        return bool(project is not None and project_home_coordination(project)
+    def _home_card_enforced(self, project: Any, card: Any = None) -> bool:
+        """Whether an approval card is subject to #983's shared-card checks."""
+        if project is None:
+            return bool(getattr(card, "home_coordination", False))
+        return bool(project_home_coordination(project)
                     and project_home_topic(project) is not None)
 
     def _project_bot_aliases(self, project: Any, chat_id: Any,
@@ -22119,15 +22121,7 @@ class AgentChannel:
 
     def _card_superseded_marker(self, card: cards_mod.Card, project: Any,
                                 home_chat: int, home_thread: Any) -> bool:
-        """Whether a real successor recorded that *card* was superseded (#983).
-
-        Only the shared current/stand-in home coordinator (``_home_coordinator_aliases``:
-        roster coordinator, current routing coordinator, coordinator-role member or the
-        lease holder's recorded stand-in) may mint a marker. The marker must name its
-        successor card in ``superseded_by``; that card's alias-owned issued proof (and its
-        shared ``home-card`` record when present) must match the trusted project/repo/home
-        topic, be owned and written by the marker writer, and supersede this card.
-        """
+        """Whether a real successor recorded that *card* was superseded (#983)."""
         from swarmly.state import keys as K
         store = self._message_store()
         if store is None:
@@ -22164,74 +22158,124 @@ class AgentChannel:
             if K.norm(payload.get("by") or "") != writer:
                 continue
             new_id = str(payload.get("superseded_by") or "").strip()
-            if not new_id:
-                continue
-            proof_key = K.home_card_issued(writer, new_id)
-            try:
-                proof = store.read(proof_key)
-            except Exception:                          # noqa: BLE001
-                proof = None
-            if not isinstance(proof, dict):
-                continue
-            if self._message_entry_writer(store, proof_key) != writer:
-                continue
-            if K.norm(proof.get("owner") or "") != writer:
-                continue
-            if str(proof.get("id") or "") != new_id:
-                continue
-            if str(proof.get("supersedes") or "") != card.id:
-                continue
-            if str(proof.get("project") or "") != want_project:
-                continue
-            if not want_repo or K.norm(proof.get("repo") or "") != want_repo:
-                continue
-            try:
-                if int(proof.get("thread_id")) != int(home_thread):
+            candidates: List[Tuple[str, bool]] = [(new_id, True)] if new_id else []
+            if not candidates:
+                # A partial takeover may have written the proof/card but not the final
+                # marker: find the writer's issued proof (or real successor card) that
+                # supersedes this card.
+                try:
+                    proof_keys = list(store.keys(
+                        f"{K.HOME_CARD_ISSUED_PREFIX}{writer}/"))
+                except Exception:                      # noqa: BLE001
+                    proof_keys = []
+                for pkey in proof_keys:
+                    parsed_proof = K.home_card_issued_of(pkey)
+                    if parsed_proof is None or parsed_proof[0] != writer:
+                        continue
+                    try:
+                        pval = store.read(pkey)
+                    except Exception:                  # noqa: BLE001
+                        pval = None
+                    if not isinstance(pval, dict):
+                        continue
+                    if str(pval.get("supersedes") or "") != card.id:
+                        continue
+                    if str(pval.get("id") or "") != parsed_proof[1]:
+                        continue
+                    candidates.append((parsed_proof[1], True))
+                if not candidates:
+                    try:
+                        card_keys = list(store.keys(K.HOME_CARD_PREFIX))
+                    except Exception:                  # noqa: BLE001
+                        card_keys = []
+                    for ckey in card_keys:
+                        cid2 = K.home_card_of(ckey)
+                        if not cid2:
+                            continue
+                        if self._message_entry_writer(store, ckey) != writer:
+                            continue
+                        try:
+                            cval = store.read(ckey)
+                        except Exception:              # noqa: BLE001
+                            cval = None
+                        if not isinstance(cval, dict):
+                            continue
+                        if K.norm(cval.get("owner") or "") != writer:
+                            continue
+                        if str(cval.get("supersedes") or "") != card.id:
+                            continue
+                        candidates.append((cid2, False))
+            for new_id, require_proof in candidates:
+                proof_key = K.home_card_issued(writer, new_id)
+                try:
+                    proof = store.read(proof_key)
+                except Exception:                      # noqa: BLE001
+                    proof = None
+                if proof is not None and not isinstance(proof, dict):
+                    proof = None
+                if proof is None and require_proof:
                     continue
-                if int(proof.get("chat_id")) != int(card.chat_id):
+                if proof is not None:
+                    if self._message_entry_writer(store, proof_key) != writer:
+                        continue
+                    if K.norm(proof.get("owner") or "") != writer:
+                        continue
+                    if str(proof.get("id") or "") != new_id:
+                        continue
+                    if str(proof.get("supersedes") or "") != card.id:
+                        continue
+                    if str(proof.get("project") or "") != want_project:
+                        continue
+                    if not want_repo or K.norm(proof.get("repo") or "") != want_repo:
+                        continue
+                    try:
+                        if int(proof.get("thread_id")) != int(home_thread):
+                            continue
+                        if int(proof.get("chat_id")) != int(card.chat_id):
+                            continue
+                    except (TypeError, ValueError):
+                        continue
+                    proof_items = [str(x) for x in proof.get("items") or []
+                                   if str(x).strip()]
+                    if not proof_items or any(
+                            not re.match(r"^#\d+\b", label.strip())
+                            for label in proof_items):
+                        continue
+                new_key = K.home_card(new_id)
+                try:
+                    new_rec = store.read(new_key)
+                except Exception:                      # noqa: BLE001
+                    new_rec = None
+                if not isinstance(new_rec, dict):
                     continue
-            except (TypeError, ValueError):
-                continue
-            proof_items = [str(x) for x in proof.get("items") or [] if str(x).strip()]
-            if not proof_items or any(not re.match(r"^#\d+\b", label.strip())
-                                      for label in proof_items):
-                continue
-            # The proof must match a real shared successor card record owned and
-            # written by the same coordinator alias.
-            new_key = K.home_card(new_id)
-            try:
-                new_rec = store.read(new_key)
-            except Exception:                          # noqa: BLE001
-                new_rec = None
-            if not isinstance(new_rec, dict):
-                continue
-            if self._message_entry_writer(store, new_key) != writer:
-                continue
-            if K.norm(new_rec.get("owner") or "") != writer:
-                continue
-            if str(new_rec.get("id") or "") != new_id:
-                continue
-            if str(new_rec.get("supersedes") or "") != card.id:
-                continue
-            if not self._valid_home_card_record(
-                    store, new_key, new_rec, project, int(home_chat),
-                    int(home_thread)):
-                continue
-            if str(proof.get("project") or "") != str(new_rec.get("project") or ""):
-                continue
-            if K.norm(proof.get("repo") or "") != K.norm(new_rec.get("repo") or ""):
-                continue
-            try:
-                if int(proof.get("chat_id")) != int(new_rec.get("chat_id")):
+                if self._message_entry_writer(store, new_key) != writer:
                     continue
-                if int(proof.get("thread_id")) != int(new_rec.get("thread_id")):
+                if K.norm(new_rec.get("owner") or "") != writer:
                     continue
-            except (TypeError, ValueError):
-                continue
-            if [str(x) for x in proof.get("items") or []] \
-                    != [str(x) for x in new_rec.get("items") or []]:
-                continue
-            return True
+                if str(new_rec.get("id") or "") != new_id:
+                    continue
+                if str(new_rec.get("supersedes") or "") != card.id:
+                    continue
+                if not self._valid_home_card_record(
+                        store, new_key, new_rec, project, int(home_chat),
+                        int(home_thread)):
+                    continue
+                if proof is not None:
+                    if str(proof.get("project") or "") != str(new_rec.get("project") or ""):
+                        continue
+                    if K.norm(proof.get("repo") or "") != K.norm(new_rec.get("repo") or ""):
+                        continue
+                    try:
+                        if int(proof.get("chat_id")) != int(new_rec.get("chat_id")):
+                            continue
+                        if int(proof.get("thread_id")) != int(new_rec.get("thread_id")):
+                            continue
+                    except (TypeError, ValueError):
+                        continue
+                    if [str(x) for x in proof.get("items") or []] \
+                            != [str(x) for x in new_rec.get("items") or []]:
+                        continue
+                return True
         return False
 
     async def _write_home_card(self, card: cards_mod.Card, project: Any,
@@ -22285,27 +22329,46 @@ class AgentChannel:
         from swarmly.state import keys as K
         me = K.norm(self.config.identity.alias)
         project = self.effective_projects().get(str(card.project or ""))
-        enforced = self._home_card_enforced(project)
+        enforced = self._home_card_enforced(project, card)
         if enforced:
-            home_thread = project_home_topic(project)
-            if home_thread is not None and self._card_superseded_marker(
-                    card, project, int(card.chat_id), int(home_thread)):
+            home_thread = project_home_topic(project) if project is not None else None
+            if project is not None and home_thread is not None \
+                    and self._card_superseded_marker(
+                        card, project, int(card.chat_id), int(home_thread)):
                 return "That card was replaced by the current home coordinator."
-            # Local card state is the bot's own file: it must agree with the shared record,
-            # whose last writer must be this bot, the current home coordinator.
             owner_local = K.norm(card.owner or "")
             if not owner_local or owner_local != me:
                 return "That card was replaced by the current home coordinator."
-            if str(record.get("project") or "") != str(card.project or ""):
-                return "That card cannot be verified; it was replaced or removed."
-            if K.norm(record.get("repo") or "") != K.norm(card.repo or ""):
-                return "That card cannot be verified; it was replaced or removed."
-            try:
-                if card.thread_id is not None and record.get("thread_id") is not None \
-                        and int(record.get("thread_id")) != int(card.thread_id):
-                    return "That card cannot be verified; it was replaced or removed."
-            except (TypeError, ValueError):
-                return "That card cannot be verified; it was replaced or removed."
+            store = self._message_store()
+            record_valid = bool(
+                store is not None and project is not None and home_thread is not None
+                and self._valid_home_card_record(
+                    store, K.home_card(card.id), record, project,
+                    int(card.chat_id), int(home_thread), require_writer_me=True))
+            if record_valid:
+                if str(record.get("project") or "") != str(card.project or ""):
+                    record_valid = False
+                if K.norm(record.get("repo") or "") != K.norm(card.repo or ""):
+                    record_valid = False
+                try:
+                    if card.thread_id is not None and record.get("thread_id") is not None \
+                            and int(record.get("thread_id")) != int(card.thread_id):
+                        record_valid = False
+                except (TypeError, ValueError):
+                    record_valid = False
+            if record_valid:
+                state = str(record.get("state") or "").strip().lower()
+                if state == "superseded":
+                    return "That card was replaced by the current home coordinator."
+                if state in ("handled", "dismissed"):
+                    return "That card was already handled."
+                if state != "open":
+                    return "That card is no longer live."
+                if K.norm(record.get("owner") or "") != me:
+                    return "That card was replaced by the current home coordinator."
+            # A foreign/tampered shared record is ignored: the bot's local card state
+            # and the alias-owned active-coordinator marker decide the press.
+            return ""
         state = str(record.get("state") or "").strip().lower()
         if state == "superseded":
             return "That card was replaced by the current home coordinator."
@@ -22315,21 +22378,6 @@ class AgentChannel:
             return "That card is no longer live."
         if K.norm(record.get("owner") or "") != me:
             return "That card was replaced by the current home coordinator."
-        if enforced:
-            store = self._message_store()
-            home_thread = project_home_topic(project)
-            if store is None or home_thread is None \
-                    or not self._valid_home_card_record(
-                        store, K.home_card(card.id), record, project,
-                        int(card.chat_id), int(home_thread), require_writer_me=True):
-                return "That card cannot be verified; it was replaced or removed."
-            try:
-                current = str(self.routing_coordinator(
-                    int(card.chat_id), int(home_thread)) or "")
-            except Exception:                          # noqa: BLE001
-                current = ""
-            if current and K.norm(current) != me:
-                return "That card was replaced by the current home coordinator."
         return ""
 
     @staticmethod
@@ -22391,6 +22439,32 @@ class AgentChannel:
                                                 home_chat, int(home_thread)):
                 logger.warning("home cards: ignored unverified card record %s", cid)
                 continue
+            if K.norm(rec.get("owner") or "") != me_norm:
+                # Carry over an open card only when it predates the active stand-in:
+                # the replaced coordinator writing a new record after takeover is ignored.
+                standin = self._topic_standin_record(int(home_thread))
+                standin_pos = None
+                if isinstance(standin, dict):
+                    assigned = ""
+                    resolver = getattr(self, "_topic_roster_coordinator", None)
+                    if callable(resolver):
+                        try:
+                            assigned = str(resolver(project, home_chat,
+                                                    int(home_thread)) or "").strip()
+                        except Exception:              # noqa: BLE001
+                            assigned = ""
+                    coord = str(standin.get("coordinator") or "").strip()
+                    stand = str(standin.get("stand_in") or standin.get("alias") or "").strip()
+                    if stand and (not assigned or not coord
+                                  or K.norm(coord) == K.norm(assigned)):
+                        standin_pos = self._message_entry_pos(
+                            store, K.topic_standin(int(home_thread)))
+                if standin_pos is not None:
+                    rec_pos = self._message_entry_pos(store, key)
+                    if rec_pos is None or rec_pos > standin_pos:
+                        logger.info("home cards: ignored record %s written after the "
+                                    "active stand-in took over", cid)
+                        continue
             repo = str(getattr(project, "repo", "") or "")
             items = [str(x) for x in rec.get("items") or [] if str(x).strip()]
             undecided = [label for label in items
@@ -23949,10 +24023,14 @@ class AgentChannel:
             if card.kind == cards_mod.APPROVAL:
                 if action not in ("approve", "dismiss", "choose"):
                     return "That action is not for this card."
+                project = self.effective_projects().get(str(card.project or ""))
+                enforced = self._home_card_enforced(project, card)
+                if project is None and enforced:
+                    return ("That card cannot be verified: its project is no longer "
+                            "configured.")
                 card_record = self._home_card_record(card.id)
                 if card_record is None:
-                    if self._home_card_enforced(
-                            self.effective_projects().get(str(card.project or ""))):
+                    if enforced:
                         return "That card cannot be verified: its shared record is missing."
                 else:
                     problem = self._home_card_problem(card, card_record)
@@ -26800,6 +26878,23 @@ class AgentChannel:
         except Exception:                          # noqa: BLE001
             return ""
         return K.norm(getattr(entry, "writer", "") or "") if entry is not None else ""
+
+    @staticmethod
+    def _message_entry_pos(store: Any, key: str) -> Optional[int]:
+        log = getattr(store, "log", None)
+        get_fn = getattr(log, "get", None) if log is not None else None
+        if not callable(get_fn):
+            return None
+        try:
+            entry = get_fn(key)
+        except Exception:                          # noqa: BLE001
+            return None
+        if entry is None:
+            return None
+        try:
+            return int(getattr(entry, "pos", 0) or 0)
+        except (TypeError, ValueError):
+            return None
 
     def _authorized_issue_writers(
         self, store: Any, repo: str, number: int,

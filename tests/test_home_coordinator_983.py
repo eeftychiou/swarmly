@@ -714,6 +714,8 @@ class HomeCardTakeoverTests(HomeCase):
             await self.drain(succ)
             self.assertEqual(len(succ.bot.sent), 1,
                              "the successor posted no card of its own")
+            await home.state_link.store.write(K.topic_standin(HOME), {
+                "coordinator": "Hermes", "stand_in": "Antigravity", "at": self.clock()})
             new_card = succ.bot.sent[-1]
             self.assertIn("#12", new_card["text"])
             self.assertNotIn("#13", new_card["text"])
@@ -853,6 +855,8 @@ class HomeSecurityTests(HomeCase):
             await succ.state_link.beat(now=self.clock())
             await self.drain(succ)
             self.assertEqual(len(succ.bot.sent), 1, succ.bot.sent)
+            await home.state_link.store.write(K.topic_standin(HOME), {
+                "coordinator": "Hermes", "stand_in": "Antigravity", "at": self.clock()})
             # Deleting the shared record must not revive the old card.
             await succ.state_link.store.write(K.home_card(old_id), None)
             await home.state_link.store.refresh()
@@ -1272,5 +1276,225 @@ class HomeCardStaleCoordinatorTests(HomeCase):
             self.assertTrue(approvals_mod.is_approved(
                 succ.state_link.store, REPO, 12),
                 f"old coordinator marker blocked the active stand-in's card: {answer}")
+
+        run(go())
+
+
+class HomeCardStateTamperTests(HomeCase):
+    def test_outsider_and_developer_state_tamper_cannot_disable_live_cards(self):
+        members = {"Hermes": {"roles": ["coordinator"]},
+                   "Mallory": {"roles": ["developer"]}}
+        topic_members = {
+            (None, HOME): {"Hermes": {"roles": ["coordinator"]},
+                           "Mallory": {"roles": ["developer"]}},
+            (None, TOPIC): {"Hermes": {"roles": ["coordinator"]},
+                            "Mallory": {"roles": ["developer"]}},
+        }
+        home = self.make_channel("Hermes", members=members,
+                                 topic_members=topic_members, role="coordinator")
+        mallory = self.make_channel("Mallory", members=members,
+                                    topic_members=topic_members, role="developer")
+        eve = self.make_channel("Eve", role="developer")
+        self.start(home, mallory, eve)
+
+        async def go():
+            await home.state_link.store.claim_lease(10 ** 6)
+            await self.seed_project(home.state_link.store, members=members,
+                                    topic_members=topic_members)
+            for ch in (home, mallory, eve):
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            await self.seed_topics(home.state_link.store, linked=False, approved=False)
+            for ch in (home, mallory, eve):
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            for ch in (home, mallory, eve):
+                ch._presence.note(Pulse(alias="Hermes", at=self.clock()))
+                ch._presence.note(Pulse(alias="Mallory", at=self.clock()))
+            project = home.effective_projects()["app"]
+            for number, attacker, forged_state in (
+                    (12, eve, "handled"), (13, mallory, "dismissed"),
+                    (14, eve, "superseded")):
+                await home.post_monitoring_card(
+                    project=project, kind=cards_mod.APPROVAL,
+                    items=[f"#{number} Fix {number} (issue)"],
+                    text=f"1 new GitHub item in app needs approval: #{number}",
+                    repo=REPO, chat_id=GROUP, thread_id=HOME)
+                approve = next(data for label, data in
+                               flatten(home.bot.sent[-1]["reply_markup"])
+                               if label == cards_mod.APPROVE_LABEL)
+                card_id = approve.split(":")[2]
+                await attacker.state_link.store.write(K.home_card(card_id), {
+                    "id": card_id, "project": "app", "repo": REPO, "chat_id": GROUP,
+                    "thread_id": HOME, "state": forged_state, "owner": "Hermes",
+                    "items": [f"#{number} Fix {number} (issue)"], "item_states": {},
+                })
+                await home.state_link.store.refresh()
+                answer = await home.handle_topic_card_press(approve, ADMIN_ID)
+                await self.drain(home)
+                self.assertTrue(approvals_mod.is_approved(
+                    home.state_link.store, REPO, number),
+                    f"{forged_state} tamper by {attacker.config.identity.alias} "
+                    f"blocked the live card: {answer}")
+
+        run(go())
+
+
+class HomeCardAuthorityEdgeTests(HomeCase):
+    def _freeze_env(self):
+        members = {"Hermes": {"roles": ["coordinator"]},
+                   "Antigravity": {"roles": ["reviewer"]},
+                   "Codex": {"roles": ["developer"]}}
+        topic_members = {
+            (None, HOME): {"Hermes": {"roles": ["coordinator"]},
+                           "Antigravity": {"roles": ["reviewer"]}},
+            (None, TOPIC): {"Hermes": {"roles": ["coordinator"]},
+                            "Antigravity": {"roles": ["reviewer"]}},
+        }
+        home = self.make_channel("Hermes", members=members,
+                                 topic_members=topic_members, role="coordinator")
+        succ = self.make_channel("Antigravity", members=members,
+                                 topic_members=topic_members, role="reviewer")
+        return home, succ, members, topic_members
+
+    def test_replaced_coordinator_cannot_inject_items_after_standin_active(self):
+        home, succ, members, topic_members = self._freeze_env()
+        self.start(home, succ)
+
+        async def go():
+            await home.state_link.store.claim_lease(10 ** 6)
+            await self.seed_project(home.state_link.store, members=members,
+                                    topic_members=topic_members)
+            for ch in (home, succ):
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            await self.seed_topics(home.state_link.store, linked=False, approved=True)
+            await home.state_link.store.write(K.approval(REPO, 12), None)
+            for ch in (home, succ):
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            for ch in (home, succ):
+                ch._presence.note(Pulse(alias="Hermes", at=self.clock()))
+                ch._presence.note(Pulse(alias="Antigravity", at=self.clock()))
+            project = home.effective_projects()["app"]
+            await home.post_monitoring_card(
+                project=project, kind=cards_mod.APPROVAL,
+                items=["#12 Fix login (issue)"],
+                text="1 new GitHub item in app needs approval.",
+                repo=REPO, chat_id=GROUP, thread_id=HOME)
+            succ._presence.note(Pulse(alias="Hermes", at=self.clock(), frozen=True))
+            await succ.state_link.beat(now=self.clock())
+            await self.drain(succ)
+            before = len(succ.bot.sent)
+            await home.state_link.store.write(K.topic_standin(HOME), {
+                "coordinator": "Hermes", "stand_in": "Antigravity", "at": self.clock()})
+            # The replaced coordinator writes an open card after the stand-in took over.
+            await home.state_link.store.write(K.home_card("hermes-forged-card"), {
+                "id": "hermes-forged-card", "project": "app", "repo": REPO,
+                "chat_id": GROUP, "thread_id": HOME, "state": "open",
+                "owner": "Hermes", "items": ["#999 Attacker chosen item"],
+                "item_states": {},
+            })
+            await succ.state_link.store.refresh()
+            await succ.state_link.beat(now=self.clock() + 1)
+            await self.drain(succ)
+            texts = [str(m.get("text") or "") for m in succ.bot.sent[before:]]
+            self.assertFalse(any("999" in text or "Attacker" in text
+                                 for text in texts), texts)
+
+        run(go())
+
+    def test_aborted_marker_finalization_still_blocks_old_card_after_rewrite(self):
+        home, succ, members, topic_members = self._freeze_env()
+        self.start(home, succ)
+
+        async def go():
+            await home.state_link.store.claim_lease(10 ** 6)
+            await self.seed_project(home.state_link.store, members=members,
+                                    topic_members=topic_members)
+            for ch in (home, succ):
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            await self.seed_topics(home.state_link.store, linked=False, approved=True)
+            await home.state_link.store.write(K.approval(REPO, 12), None)
+            for ch in (home, succ):
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            for ch in (home, succ):
+                ch._presence.note(Pulse(alias="Hermes", at=self.clock()))
+                ch._presence.note(Pulse(alias="Antigravity", at=self.clock()))
+            project = home.effective_projects()["app"]
+            await home.post_monitoring_card(
+                project=project, kind=cards_mod.APPROVAL,
+                items=["#12 Fix login (issue)"],
+                text="1 new GitHub item in app needs approval.",
+                repo=REPO, chat_id=GROUP, thread_id=HOME)
+            old_approve = next(data for label, data in
+                               flatten(home.bot.sent[-1]["reply_markup"])
+                               if label == cards_mod.APPROVE_LABEL)
+            old_id = old_approve.split(":")[2]
+            await home.state_link.store.write(K.topic_standin(HOME), {
+                "coordinator": "Hermes", "stand_in": "Antigravity", "at": self.clock()})
+            succ._presence.note(Pulse(alias="Hermes", at=self.clock(), frozen=True))
+            orig_write = succ.state_link.store.write
+
+            async def failing_write(key, value, *args, **kwargs):
+                if key.startswith(K.HOME_CARD_SUPERSEDED_PREFIX) \
+                        and isinstance(value, dict) and value.get("superseded_by"):
+                    raise RuntimeError("marker finalization aborted")
+                return await orig_write(key, value, *args, **kwargs)
+
+            succ.state_link.store.write = failing_write
+            try:
+                await succ.state_link.beat(now=self.clock())
+                await self.drain(succ)
+            finally:
+                succ.state_link.store.write = orig_write
+            self.assertEqual(len(succ.bot.sent), 1, succ.bot.sent)
+            # The old owner rewrites its own record back to open.
+            await home.state_link.store.write(K.home_card(old_id), {
+                "id": old_id, "project": "app", "repo": REPO, "chat_id": GROUP,
+                "thread_id": HOME, "state": "open", "owner": "Hermes",
+                "items": ["#12 Fix login (issue)"], "item_states": {},
+            })
+            await home.state_link.store.refresh()
+            home._frozen = False
+            answer = await home.handle_topic_card_press(old_approve, ADMIN_ID)
+            self.assertFalse(approvals_mod.is_approved(
+                home.state_link.store, REPO, 12),
+                f"aborted marker finalization let the old card approve #12: {answer}")
+
+        run(go())
+
+    def test_unknown_project_approval_card_is_refused_fail_closed(self):
+        home, _succ, members, topic_members = self._freeze_env()
+        self.start(home)
+
+        async def go():
+            await home.state_link.store.claim_lease(10 ** 6)
+            await self.seed_project(home.state_link.store, members=members,
+                                    topic_members=topic_members)
+            await home.state_link.store.refresh()
+            await self.seed_topics(home.state_link.store, linked=False, approved=True)
+            await home.state_link.store.write(K.approval(REPO, 12), None)
+            await home.state_link.store.refresh()
+            home._rebuild_router()
+            project = home.effective_projects()["app"]
+            await home.post_monitoring_card(
+                project=project, kind=cards_mod.APPROVAL,
+                items=["#12 Fix login (issue)"],
+                text="1 new GitHub item in app needs approval.",
+                repo=REPO, chat_id=GROUP, thread_id=HOME)
+            approve = next(data for label, data in
+                           flatten(home.bot.sent[-1]["reply_markup"])
+                           if label == cards_mod.APPROVE_LABEL)
+            home.effective_projects = lambda: {}
+            answer = await home.handle_topic_card_press(approve, ADMIN_ID)
+            self.assertFalse(approvals_mod.is_approved(
+                home.state_link.store, REPO, 12),
+                f"unknown project still approved #12: {answer}")
+            self.assertTrue(any(word in answer.lower()
+                                for word in ("verif", "project", "resolv", "missing")),
+                            answer)
 
         run(go())
