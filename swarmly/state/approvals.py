@@ -13,6 +13,11 @@ work is not stopped.
 
 A GitHub issue or PR opened by a swarm account inherits its parent's approval through a
 ``Part of`` / ``Closes`` reference in the body, decided by the author's login only.
+
+#1014: a clear admin work request in a topic approves the issues a swarm account files in
+that topic's project repo during the turn that answers it (``admin-topic-request``), and a
+child with an approved parent is checked at link time (``inherited``).  Neither automatic
+source ever overrides an explicit denial.
 """
 
 from __future__ import annotations
@@ -91,6 +96,28 @@ _REQUEST_OPENER = re.compile(
     r"(?:work\s+on|approve|fix|handle|take(?:\s+on)?|start|implement|investigate|"
     r"look\s+into|go\s+ahead\s+with|proceed\s+with|pick\s+up|tackle|do|assign|claim|own|"
     r"review)\b")
+
+#: Whole-message work-request grammar (#1014): the admin asks for work without naming an
+#: issue because the coordinator will file the issues during its answering turn.  Anchored
+#: at the start of a sentence, so statements about work ("They will work on ...", "We
+#: discussed work on ...") are not requests; questions, negations, quotes and fenced
+#: examples are excluded by :func:`is_work_request`.
+_WORK_ACTIONS = (
+    r"work\s+on|fix|handle|take(?:\s+on)?|start|implement|investigate|look\s+into|"
+    r"go\s+ahead\s+with|proceed\s+with|pick\s+up|tackle|create|file|open|build|"
+    r"add|write|make|prepare|set\s*up|design|plan|do(?:\s+it)?|approve|assign|claim|"
+    r"own|review"
+)
+_WORK_REQUEST_PREFIX = (
+    r"(?:(?:yes|yeah|yep|ok|okay|sure)[\s,!.-]+)?"
+    r"(?:(?:please\s+)?(?:can\s+you|could\s+you|would\s+you)\s+(?:please\s+)?|"
+    r"(?:please\s+)?(?:i\s+want\s+you\s+to|i'd\s+like\s+you\s+to|i\s+need\s+you\s+to|"
+    r"let's|lets|go\s+ahead\s+and)\s+|please\s+|you\s+should\s+|just\s+)?"
+)
+_WORK_REQUEST_OPENER = re.compile(rf"(?i)^\s*{_WORK_REQUEST_PREFIX}(?:{_WORK_ACTIONS})\b")
+_GO_AHEAD_ONLY = re.compile(
+    r"(?i)^\s*(?:(?:yes|yeah|yep|ok|okay|sure)[\s,!.-]+)?(?:please\s+)?"
+    r"(?:go\s+ahead|proceed|do\s+it)[\s,!.-]*(?:please)?\s*[.!]*\s*$")
 
 
 def _strip_addresses(text: str) -> str:
@@ -358,6 +385,46 @@ def parse_item_refs(text: str, default_repo: str = "",
         elif list_mode and not bullet:
             list_mode = False
     return out
+
+
+def is_work_request(text: Any) -> bool:
+    """Whether an admin Telegram message clearly asks for work (#1014).
+
+    Only a direct, positive, non-question request counts; blockquotes, fenced code and
+    quoted spans are ignored.  A question, a discussion, a statement *about* work or a
+    negation approves nothing, so the transport falls back to the approval card.
+    """
+    body = _unquoted(text)
+    if not body.strip():
+        return False
+    for raw_line in body.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if _GO_AHEAD_ONLY.match(line):
+            return True
+        for sentence in _sentences(line):
+            stripped = _strip_addresses(sentence)
+            opener = _WORK_REQUEST_OPENER.match(stripped)
+            if _is_question(sentence):
+                # A polite request ("Can you file the issues?") with a work verb is not a
+                # question; every other question sentence is skipped.
+                polite = bool(re.match(
+                    r"(?i)^(?:please\s+)?(?:can|could|would)\s+you\b", stripped))
+                if not (polite and opener is not None):
+                    continue
+            if opener is None:
+                continue
+            remainder = stripped[opener.end():]
+            cut = re.search(r"[,;]|\bbut\b|\band\b", remainder)
+            probe = _UNREQUEST.sub("", remainder[:cut.start()] if cut else remainder)
+            # A negation in the clause carrying the request ("Please do not work on ...")
+            # withdraws it; a negation about another item in a later clause ("..., not Y")
+            # does not turn a clear request into a question.
+            if _UNREQUEST.search(sentence) or _NEGATION.search(probe):
+                continue
+            return True
+    return False
 
 
 def _HAS_REF_LINE(line: str) -> bool:
@@ -695,9 +762,20 @@ async def clear_waiting(store: Any, repo: str, number: int) -> bool:
         return False
 
 
+#: Approval sources that are inferred, not the admin acting on this item directly; an
+#: explicit denial always beats them (#967 security review, #1014).
+_AUTOMATIC_SOURCES = frozenset({"inherited", "admin-topic-request"})
+
+
+def is_denied(store: Any, repo: str, number: int) -> bool:
+    """Whether an explicit denial (Dismiss / unapprove) is stored for ``repo#number``."""
+    return _record_decision(approval_record(store, repo, number)) is False
+
+
 async def record_approval(store: Any, repo: str, number: int, *, by: str = "",
                           source: str = "admin-message", at: str = "",
-                          inherited_from: str = "") -> bool:
+                          inherited_from: str = "",
+                          from_message: Optional[Dict[str, Any]] = None) -> bool:
     """Record the admin's approval for ``repo#number``; True when it is now approved."""
     if store is None or not getattr(store, "ready", False):
         return False
@@ -717,7 +795,7 @@ async def record_approval(store: Any, repo: str, number: int, *, by: str = "",
     decision = _record_decision(existing)
     if decision is True:
         return True
-    if decision is False and source == "inherited":
+    if decision is False and source in _AUTOMATIC_SOURCES:
         return False
     record = {
         "approved": True,
@@ -730,6 +808,8 @@ async def record_approval(store: Any, repo: str, number: int, *, by: str = "",
         record["at"] = str(at)
     if inherited_from:
         record["inherited_from"] = str(inherited_from)
+    if from_message:
+        record["from_message"] = dict(from_message)
     try:
         result = await store.write(key, record)
     except Exception:                              # noqa: BLE001 - approval write never fatal

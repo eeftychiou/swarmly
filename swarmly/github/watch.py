@@ -2367,8 +2367,9 @@ class GitHubWatcher:
                 continue
             if self._linked_topic(repo, number) is not None:
                 continue
-            if self._has_tracking_label(raw):
-                continue
+            # #1014: a tracking issue with no approved parent needs the card too, so every
+            # unapproved item can be approved.  Approved items (including inherited ones)
+            # are skipped below.
             if self._item_approved(repo, number):
                 continue
             card_events.append(event)

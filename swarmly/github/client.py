@@ -87,6 +87,7 @@ class Issue:
     labels: List[str] = field(default_factory=list)
     assignees: List[str] = field(default_factory=list)
     comments: List[IssueComment] = field(default_factory=list)
+    created_at: str = ""
 
 
 @dataclass
@@ -360,9 +361,43 @@ class GitHubClient:
             return None
         return state, kind == "pr"
 
+    def item_meta(self, repo: str, number: int) -> Optional[Dict[str, Any]]:
+        """``author``, ``body``, ``created_at``, ``is_pr`` and ``state`` for an issue or PR.
+
+        One REST call answering for both kinds (#1014): the transport's link-time inheritance
+        and admin-turn approval checks need the author's login and the creation time, and
+        must fail closed (``None``) when GitHub cannot be read.
+        """
+        code, out, err = self._run(
+            ["api", f"repos/{repo}/issues/{int(number)}", "--jq",
+             '{author: (.user.login // ""), body: (.body // ""), '
+             'created_at: (.created_at // ""), is_pr: (.pull_request != null), '
+             'state: (.state // "")}'], timeout=20.0)
+        if code != 0:
+            logger.warning("item_meta(%s, %s) failed (code %d): %s", repo, number, code,
+                           err.strip())
+            return None
+        try:
+            data = json.loads(out)
+        except Exception as exc:                       # noqa: BLE001 - fail closed
+            logger.warning("failed to parse item_meta json: %s", exc)
+            return None
+        if not isinstance(data, dict):
+            return None
+        author = data.get("author")
+        if isinstance(author, dict):
+            author = author.get("login") or author.get("username") or ""
+        return {
+            "author": str(author or "").strip().lstrip("@").lower(),
+            "body": str(data.get("body") or ""),
+            "created_at": str(data.get("created_at") or ""),
+            "is_pr": bool(data.get("is_pr")),
+            "state": str(data.get("state") or ""),
+        }
+
     def issue_view(self, repo: str, number: int) -> Optional[Issue]:
         """Get details of an issue."""
-        fields = "number,title,body,author,state,labels,assignees,comments"
+        fields = "number,title,body,author,state,labels,assignees,comments,createdAt"
         code, out, err = self._run(["issue", "view", str(number), "--repo", repo, "--json", fields])
         if code != 0:
             logger.warning("issue_view(%s, %s) failed (code %d): %s", repo, number, code, err.strip())
@@ -403,6 +438,7 @@ class GitHubClient:
                 labels=labels,
                 assignees=assignees,
                 comments=comments,
+                created_at=str(data.get("createdAt") or data.get("created_at") or ""),
             )
         except Exception as exc:
             logger.warning("failed to parse issue_view json: %s", exc)

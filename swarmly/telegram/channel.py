@@ -19115,6 +19115,17 @@ class AgentChannel:
                     self.topics.context(event.chat_id, event.thread_id), event.thread_id,
                     tokens)
                 if reply.ok and reply.text:
+                    # #1014: issues a swarm account filed during the turn answering a clear
+                    # admin work request in this topic are approved for that turn's lines.
+                    approver = getattr(self.state_link, "approve_turn_filed_items", None)
+                    if callable(approver):
+                        try:
+                            await approver(event, reply.text, started_at=wall_started,
+                                           ended_at=time.time())
+                        except Exception:              # noqa: BLE001 - never fail posting
+                            logger.warning(
+                                "approvals: could not check issues filed in this turn",
+                                exc_info=True)
                     # Phase 5: the coordinator's LINK/ASSIGN/PHASE lines (holder only).
                     self.state_link.note_reply(event.chat_id, event.thread_id, reply.text,
                                                self._peer_handles_named(reply.text))
