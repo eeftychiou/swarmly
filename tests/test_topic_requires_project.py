@@ -225,6 +225,7 @@ class TestUnboundTopicGate(unittest.TestCase):
 
             async def go():
                 await peer.state_link.store.start()
+                await peer.state_link.store.claim_lease(10 ** 6)
                 self.assertTrue(peer._unbound_topic(GROUP, 42))
                 await peer.state_link.store.write(
                     K.project("app"), {"repo": "org/app", "topics": [42], "enabled": True})

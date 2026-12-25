@@ -69,6 +69,7 @@ class TestProjectTopicWorktree(unittest.TestCase):
 
             async def go():
                 await channel.state_link.store.start()
+                await channel.state_link.store.claim_lease(10 ** 6)
                 await channel.handle_event(event(
                     "/project new presshub eeftychiou/presshub",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
@@ -92,6 +93,7 @@ class TestProjectTopicWorktree(unittest.TestCase):
 
             async def go():
                 await channel.state_link.store.start()
+                await channel.state_link.store.claim_lease(10 ** 6)
                 await channel.handle_event(event(
                     "/project new presshub eeftychiou/presshub",
                     author_id=ADMIN_ID, username="admin", is_bot=False,
@@ -134,6 +136,7 @@ class TestProjectTopicWorktree(unittest.TestCase):
 
             async def go():
                 await channel.state_link.store.start()
+                await channel.state_link.store.claim_lease(10 ** 6)
                 await channel._open_topic(
                     event("open a follow-up", author_id=ADMIN_ID, username="admin",
                           is_bot=False, thread_id=50, message_id=2),
@@ -160,6 +163,7 @@ class TestProjectTopicWorktree(unittest.TestCase):
 
             async def go():
                 await channel.state_link.store.start()
+                await channel.state_link.store.claim_lease(10 ** 6)
                 await channel._open_topic(
                     event("open a follow-up", author_id=ADMIN_ID, username="admin",
                           is_bot=False, thread_id=50, message_id=2),
@@ -196,6 +200,7 @@ class TestProjectTopicWorktree(unittest.TestCase):
 
             async def go():
                 await channel.state_link.store.start()
+                await channel.state_link.store.claim_lease(10 ** 6)
                 await channel._open_topic(
                     event("@HermesBot Start a new topic to work on project presshub",
                           author_id=ADMIN_ID, username="admin", is_bot=False,
@@ -221,6 +226,7 @@ class TestProjectTopicWorktree(unittest.TestCase):
 
             async def go():
                 await channel.state_link.store.start()
+                await channel.state_link.store.claim_lease(10 ** 6)
                 await channel._open_topic(
                     event("start work on project presshub", author_id=ADMIN_ID,
                           username="admin", is_bot=False, thread_id=None, message_id=2),
@@ -253,6 +259,7 @@ class TestProjectTopicWorktree(unittest.TestCase):
 
             async def go():
                 await channel.state_link.store.start()
+                await channel.state_link.store.claim_lease(10 ** 6)
                 await channel._open_topic(
                     event("fix the binding first", author_id=ADMIN_ID, username="admin",
                           is_bot=False, thread_id=50, message_id=2),
@@ -281,6 +288,7 @@ class TestProjectTopicWorktree(unittest.TestCase):
 
             async def go():
                 await channel.state_link.store.start()
+                await channel.state_link.store.claim_lease(10 ** 6)
                 await channel._open_topic(
                     event("follow-up", author_id=ADMIN_ID, username="admin",
                           is_bot=False, thread_id=50, message_id=2),

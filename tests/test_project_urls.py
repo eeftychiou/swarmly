@@ -104,6 +104,7 @@ class AddCase(unittest.TestCase):
             extra={"github": dict(GITHUB)})
         self.channel.is_coordinator = lambda **_kw: True
         run(self.channel.state_link.store.start())
+        run(self.channel.state_link.store.claim_lease(10 ** 6))
         self._seq = 0
 
     def tearDown(self):

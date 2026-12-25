@@ -149,6 +149,7 @@ class TestBindUnbindSwitchFolders(unittest.TestCase):
 
             async def go():
                 await channel.state_link.store.start()
+                await channel.state_link.store.claim_lease(10 ** 6)
                 await channel.handle_event(admin_event("@HermesBot hi", thread_id=42,
                                                        message_id=1))
                 scratch = root / SCRATCH / "topic-42"
