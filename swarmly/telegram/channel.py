@@ -21970,13 +21970,20 @@ class AgentChannel:
             return bool(getattr(card, "home_coordination", False))
         if project_home_topic(project) is not None:
             return True
-        # The project's home topic setting was removed after a shared card existed.
-        if card is not None and getattr(card, "home_coordination", False):
-            try:
-                return self._home_card_record(card.id) is not None
-            except Exception:                          # noqa: BLE001
-                return False
-        return False
+        if card is None or not getattr(card, "home_coordination", False):
+            return False
+        # The project's home topic setting was removed after the card was created: keep
+        # enforcing #983 while the shared card record or a shared takeover stand-in
+        # survives, so deleting the record cannot bypass its checks. A card with no shared
+        # evidence at all keeps the #980 no-home-topic fallback behaviour.
+        try:
+            if self._home_card_record(card.id) is not None:
+                return True
+        except Exception:                              # noqa: BLE001
+            pass
+        thread_id = getattr(card, "thread_id", None)
+        return (thread_id is not None
+                and self._topic_standin_record(thread_id) is not None)
 
     def _project_bot_aliases(self, project: Any, chat_id: Any,
                              thread_id: Any) -> Set[str]:
@@ -22375,14 +22382,15 @@ class AgentChannel:
                     return "That card is no longer live."
                 if K.norm(record.get("owner") or "") != me:
                     return "That card was replaced by the current home coordinator."
-                try:
-                    current = str(self.routing_coordinator(
-                        int(card.chat_id), int(home_thread)) or "")
-                except Exception:                      # noqa: BLE001
-                    current = ""
-                if current and K.norm(current) != me:
-                    return ("That card was replaced by the current home "
-                            "coordinator.")
+            # The active coordinator check must apply even when the shared record is
+            # foreign/tampered: a bad record cannot revive a replaced coordinator's card.
+            coord_thread = home_thread if home_thread is not None else card.thread_id
+            active = ""
+            if project is not None and coord_thread is not None:
+                active = self._active_shared_home_coordinator(
+                    project, int(card.chat_id), int(coord_thread))
+            if not active or active != me:
+                return "That card was replaced by the current home coordinator."
             # A foreign/tampered shared record is ignored: the bot's local card state
             # and the alias-owned active-coordinator marker decide the press.
             return ""

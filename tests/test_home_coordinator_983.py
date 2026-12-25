@@ -1082,7 +1082,7 @@ class HomeCardMarkerSecurityTests(HomeCase):
 
         run(go())
 
-    def test_authorized_standin_marker_without_issued_proof_cannot_block(self):
+    def test_authorized_standin_marker_without_issued_proof_is_not_a_supersession(self):
         members = {"Hermes": {"roles": ["coordinator"]},
                    "Rita": {"roles": ["reviewer"]}}
         topic_members = {
@@ -1131,15 +1131,21 @@ class HomeCardMarkerSecurityTests(HomeCase):
                 "superseded_by": "fake-no-proof",
             })
             await home.state_link.store.refresh()
+            project = home.effective_projects()["app"]
+            card = home._topic_cards[card_id]
+            self.assertFalse(
+                home._card_superseded_marker(card, project, GROUP, HOME),
+                "a marker without issued-card proof was treated as a supersession")
             answer = await home.handle_topic_card_press(approve, ADMIN_ID)
             await self.drain(home)
-            self.assertTrue(approvals_mod.is_approved(
+            self.assertFalse(approvals_mod.is_approved(
                 home.state_link.store, REPO, 12),
-                f"a marker without issued-card proof blocked a legitimate card: {answer}")
+                f"the replaced coordinator's card still approved #12: {answer}")
+            self.assertIn("replaced", answer.lower())
 
         run(go())
 
-    def test_authorized_standin_marker_with_proof_but_no_successor_card_cannot_block(self):
+    def test_authorized_standin_marker_with_proof_but_no_successor_card_is_not_a_supersession(self):
         members = {"Hermes": {"roles": ["coordinator"]},
                    "Rita": {"roles": ["reviewer"]}}
         topic_members = {
@@ -1193,11 +1199,17 @@ class HomeCardMarkerSecurityTests(HomeCase):
                 "superseded_by": fake,
             })
             await home.state_link.store.refresh()
+            project = home.effective_projects()["app"]
+            card = home._topic_cards[card_id]
+            self.assertFalse(
+                home._card_superseded_marker(card, project, GROUP, HOME),
+                "a proof without a real successor card was treated as a supersession")
             answer = await home.handle_topic_card_press(approve, ADMIN_ID)
             await self.drain(home)
-            self.assertTrue(approvals_mod.is_approved(
+            self.assertFalse(approvals_mod.is_approved(
                 home.state_link.store, REPO, 12),
-                f"a proof without a real successor card blocked a legitimate card: {answer}")
+                f"the replaced coordinator's card still approved #12: {answer}")
+            self.assertIn("replaced", answer.lower())
 
         run(go())
 
@@ -1516,6 +1528,112 @@ class HomeCardAuthorityEdgeTests(HomeCase):
             self.assertFalse(approvals_mod.is_approved(
                 home.state_link.store, REPO, 12),
                 f"aborted marker finalization let the old card approve #12: {answer}")
+
+        run(go())
+
+    def test_tampered_and_untampered_old_card_refused_when_standin_active(self):
+        home, succ, members, topic_members = self._freeze_env()
+        eve = self.make_channel("Eve", role="developer")
+        self.start(home, succ, eve)
+
+        async def go():
+            await home.state_link.store.claim_lease(10 ** 6)
+            await self.seed_project(home.state_link.store, members=members,
+                                    topic_members=topic_members)
+            for ch in (home, succ, eve):
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            await self.seed_topics(home.state_link.store, linked=False, approved=True)
+            for number in (12, 13):
+                await home.state_link.store.write(K.approval(REPO, number), None)
+            for ch in (home, succ, eve):
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            for ch in (home, succ):
+                ch._presence.note(Pulse(alias="Hermes", at=self.clock()))
+                ch._presence.note(Pulse(alias="Antigravity", at=self.clock()))
+            project = home.effective_projects()["app"]
+            cards = {}
+            for number in (12, 13):
+                await home.post_monitoring_card(
+                    project=project, kind=cards_mod.APPROVAL,
+                    items=[f"#{number} Fix {number} (issue)"],
+                    text=f"1 new GitHub item in app needs approval: #{number}",
+                    repo=REPO, chat_id=GROUP, thread_id=HOME)
+                approve = next(data for label, data in
+                               flatten(home.bot.sent[-1]["reply_markup"])
+                               if label == cards_mod.APPROVE_LABEL)
+                cards[number] = (approve, approve.split(":")[2])
+            # A stand-in is active for the home topic, with no successor marker yet.
+            await home.state_link.store.write(K.topic_standin(HOME), {
+                "coordinator": "Hermes", "stand_in": "Antigravity", "at": self.clock()})
+            # An outsider overwrites #12's shared record; #13's valid record is untouched.
+            old_id = cards[12][1]
+            await eve.state_link.store.write(K.home_card(old_id), {
+                "id": old_id, "project": "app", "repo": REPO, "chat_id": GROUP,
+                "thread_id": HOME, "state": "open", "owner": "Hermes",
+                "items": ["#12 Fix 12 (issue)"], "item_states": {},
+            })
+            await home.state_link.store.refresh()
+            home._frozen = False
+            for number in (12, 13):
+                approve = cards[number][0]
+                answer = await home.handle_topic_card_press(approve, ADMIN_ID)
+                self.assertFalse(approvals_mod.is_approved(
+                    home.state_link.store, REPO, number),
+                    f"old card #{number} skipped the active coordinator check: {answer}")
+                self.assertIn("replaced", answer.lower())
+
+        run(go())
+
+    def test_deleted_record_after_home_topic_removal_cannot_revive_old_card(self):
+        home, succ, members, topic_members = self._freeze_env()
+        eve = self.make_channel("Eve", role="developer")
+        self.start(home, succ, eve)
+
+        async def go():
+            await home.state_link.store.claim_lease(10 ** 6)
+            await self.seed_project(home.state_link.store, members=members,
+                                    topic_members=topic_members)
+            for ch in (home, succ, eve):
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            await self.seed_topics(home.state_link.store, linked=False, approved=True)
+            await home.state_link.store.write(K.approval(REPO, 12), None)
+            for ch in (home, succ, eve):
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            for ch in (home, succ):
+                ch._presence.note(Pulse(alias="Hermes", at=self.clock()))
+                ch._presence.note(Pulse(alias="Antigravity", at=self.clock()))
+            project = home.effective_projects()["app"]
+            await home.post_monitoring_card(
+                project=project, kind=cards_mod.APPROVAL,
+                items=["#12 Fix login (issue)"],
+                text="1 new GitHub item in app needs approval.",
+                repo=REPO, chat_id=GROUP, thread_id=HOME)
+            old_approve = next(data for label, data in
+                               flatten(home.bot.sent[-1]["reply_markup"])
+                               if label == cards_mod.APPROVE_LABEL)
+            old_id = old_approve.split(":")[2]
+            await home.state_link.store.write(K.topic_standin(HOME), {
+                "coordinator": "Hermes", "stand_in": "Antigravity", "at": self.clock()})
+            # The project's home topic setting is removed after the shared card existed.
+            record = dict(home.state_link.store.read(K.project("app")) or {})
+            record["home_topic"] = None
+            await home.state_link.store.write(K.project("app"), record)
+            for ch in (home, succ, eve):
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            await eve.state_link.store.write(K.home_card(old_id), None)
+            await home.state_link.store.refresh()
+            home._frozen = False
+            answer = await home.handle_topic_card_press(old_approve, ADMIN_ID)
+            self.assertFalse(approvals_mod.is_approved(
+                home.state_link.store, REPO, 12),
+                f"deleting the record after home topic removal revived an old card: "
+                f"{answer}")
+            self.assertIn("replaced", answer.lower())
 
         run(go())
 
