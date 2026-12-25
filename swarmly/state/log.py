@@ -317,11 +317,13 @@ class StateLog:
 
         ``project/<key>`` stays ANYONE-writable so a bot handling an admin command can save
         it, but a forged record from another bot must not replace the roster, rules or memory.
-        Creation needs the live lease holder or the desk; replacing a record needs a
-        coordinator of the record in force before the op (project members, the home topic's
-        roster, or the recorded stand-in), its previous writer/``updated_by``, the lease
-        holder, or the desk. A record is never granted authority by its own new value: the
-        check reads the record and stand-in in force before this op.
+        The desk and the live lease holder may write. Creating a record with no previous value
+        also needs a configured coordinator for that project (``project_setup_writers``), which
+        is bootstrap-only: replacing a record needs a coordinator of the record in force before
+        the op (project members, the home topic's roster, or the recorded stand-in), its
+        previous writer, the lease holder, or the desk. A record is never granted authority by
+        its own new value or its ``updated_by`` field: the check reads the record and stand-in
+        in force before this op.
         """
         desk = {K.norm(name) for name in self.desk_writers}
         if op.writer in desk:
