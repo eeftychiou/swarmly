@@ -25240,15 +25240,15 @@ class AgentChannel:
             return False, f"{kind} works inside a topic."
         route = str(self.routing_coordinator(event.chat_id, source_thread) or "").strip()
         me = str(self.config.identity.alias or "").strip()
-        if not route:
-            route = me
-        if route.lower() != me.lower():
+        if not route or route.lower() != me.lower():
             return False, f"Only the topic's coordinator can send {kind}."
-        if kind in (hm.INSTRUCT, hm.HANDOVER) and project is not None:
-            home = project_home_topic(project)
-            if home is None:
+        if kind in (hm.INSTRUCT, hm.HANDOVER):
+            if project is None:
+                return False, f"{kind} needs a project with a home topic."
+            home_loc = self._home_location(project)
+            if home_loc is None:
                 return False, (f"{kind} needs a home topic: set one with /project home <key>.")
-            if int(source_thread) != int(home):
+            if int(source_thread) != int(home_loc[1]):
                 return False, f"{kind} must come from the project's home topic."
         return True, ""
 
@@ -25294,19 +25294,92 @@ class AgentChannel:
         except Exception:                          # noqa: BLE001 - a notice is best effort
             logger.warning("message: could not post notice %r", text[:80], exc_info=True)
 
-    def _prepare_loop_exchange(self, store: Any, repo: str, number: int,
-                               kind: str) -> Tuple[bool, str, Optional[Dict[str, Any]], bool]:
+    @staticmethod
+    def _message_entry_writer(store: Any, key: str) -> str:
         from swarmly.state import keys as K
-        record = store.read(K.issue_loop(repo, number))
+        log = getattr(store, "log", None)
+        get_fn = getattr(log, "get", None) if log is not None else None
+        if not callable(get_fn):
+            return ""
+        try:
+            entry = get_fn(key)
+        except Exception:                          # noqa: BLE001
+            return ""
+        return K.norm(getattr(entry, "writer", "") or "") if entry is not None else ""
+
+    def _authorized_issue_writers(
+        self, store: Any, repo: str, number: int,
+    ) -> Tuple[Set[str], Optional[Tuple[int, int]], Optional[Tuple[int, int]], str, str]:
+        from swarmly.state import keys as K
+        work = self._work_topic_for_issue(store, repo, number)
+        work_loc = (int(work[0]), int(work[1])) if work is not None else None
+        project = ((self._project_owning_topic(work_loc[0], work_loc[1])
+                    if work_loc is not None else None)
+                   or self._project_for_issue_work(repo, number))
+        home_loc = self._home_location(project) if project is not None else None
+        work_coord = (str(self.routing_coordinator(work_loc[0], work_loc[1]) or "").strip()
+                      if work_loc is not None else "")
+        home_coord = (str(self.routing_coordinator(home_loc[0], home_loc[1]) or "").strip()
+                      if home_loc is not None else "")
+        holder = ""
+        holder_fn = getattr(store, "holder", None)
+        if callable(holder_fn):
+            try:
+                holder = str(holder_fn() or "").strip()
+            except Exception:                      # noqa: BLE001
+                holder = ""
+        allowed = {K.norm(x) for x in (work_coord, home_coord, holder) if x}
+        return allowed, work_loc, home_loc, work_coord, home_coord
+
+    def _validated_loop_record(self, store: Any, repo: str, number: int) -> Dict[str, Any]:
+        from swarmly.state import keys as K
+        key = K.issue_loop(repo, number)
+        record = store.read(key)
         fingerprint = hm.progress_fingerprint(store, repo, number)
+        fresh = {"fingerprint": fingerprint, "count": 0, "stopped": False,
+                 "open_instruction": False}
         if not isinstance(record, dict) or record.get("fingerprint") != fingerprint:
-            record = {"fingerprint": fingerprint, "count": 0, "stopped": False,
-                      "open_instruction": False}
+            return fresh
+        writer = self._message_entry_writer(store, key)
+        if writer:
+            allowed, _w, _h, _wc, _hc = self._authorized_issue_writers(store, repo, number)
+            if allowed and writer not in allowed:
+                return fresh
+        return dict(record)
+
+    async def _clear_loop_open_instruction(self, store: Any, repo: str, number: int) -> None:
+        from swarmly.state import keys as K
+        key = K.issue_loop(repo, number)
+        record = self._validated_loop_record(store, repo, number)
+        if not record.get("open_instruction"):
+            return
+        write_fn = getattr(store, "write", None)
+        if not callable(write_fn):
+            return
+        payload = {
+            "repo": repo, "number": int(number),
+            "count": int(record.get("count") or 0),
+            "fingerprint": record.get("fingerprint") or hm.progress_fingerprint(store, repo, number),
+            "open_instruction": False,
+            "stopped": bool(record.get("stopped")),
+            "at": self._clock(),
+        }
+        try:
+            await write_fn(key, payload)
+        except Exception:                          # noqa: BLE001
+            logger.debug("message: could not clear open_instruction for %s#%s",
+                         repo, number, exc_info=True)
+
+    async def _record_loop_exchange(self, store: Any, repo: str, number: int,
+                                    kind: str, event: Any = None) -> Tuple[bool, str]:
+        from swarmly.state import keys as K
+        record = self._validated_loop_record(store, repo, number)
+        fingerprint = record.get("fingerprint") or hm.progress_fingerprint(store, repo, number)
         if record.get("stopped"):
             return False, (f"Stopped: #{number} already had three exchanges without "
-                           "progress; the admin was asked."), None, False
+                           "progress; the admin was asked.")
         if kind == hm.INSTRUCT and record.get("open_instruction"):
-            return False, (f"One open instruction at a time on #{number}; wait for its REPORT."), None, False
+            return False, (f"One open instruction at a time on #{number}; wait for its REPORT.")
         count = int(record.get("count") or 0)
         open_instruction = bool(record.get("open_instruction"))
         stopped = False
@@ -25323,27 +25396,20 @@ class AgentChannel:
             "fingerprint": fingerprint, "open_instruction": open_instruction,
             "stopped": stopped, "at": self._clock(),
         }
-        return True, "", payload, stopped
-
-    async def _commit_loop_exchange(self, store: Any, repo: str, number: int,
-                                    payload: Dict[str, Any], stopped: bool,
-                                    event: Any = None) -> None:
-        from swarmly.state import keys as K
         try:
             result = await store.write(K.issue_loop(repo, number), payload)
         except Exception:                          # noqa: BLE001
             logger.warning("message: could not record loop state for %s#%s",
                            repo, number, exc_info=True)
-            return
+            return True, ""
         if not getattr(result, "applied", result):
-            logger.warning("message: state store conflict recording loop state for %s#%s",
-                           repo, number)
-            return
+            return False, "State store conflict recording the exchange; try again."
         if stopped:
             await self._send_message_notice(
                 f"⚠️ Stopped home↔topic messages on #{number} after three exchanges "
                 "without progress (phase, assignee or PR unchanged); admin, please decide.",
                 event)
+        return True, ""
 
     async def _open_handover_request(self, store: Any, repo: str, number: int, *,
                                      message_key: str, target: str,
@@ -25402,12 +25468,13 @@ class AgentChannel:
     async def _save_handover_note(self, store: Any, repo: str, number: int, note: str, *,
                                   raw: str, generated: bool, home_chat: Any,
                                   home_thread: Any, topic_chat: Any, topic_thread: Any,
-                                  title: str = "") -> None:
+                                  title: str = "") -> bool:
         from swarmly.state import keys as K
         key = K.handover(repo, number)
         record = {
             "repo": repo, "number": int(number), "issue": f"{repo}#{number}",
-            "note": note, "text": note, "raw": raw, "generated": bool(generated),
+            "note": note, "text": note, "raw": str(raw or "")[:hm.HANDOVER_CAP],
+            "generated": bool(generated),
             "length": len(note), "title": title, "at": self._message_clock(),
             "by": "code" if generated else str(self.config.identity.alias or ""),
             "home_chat": int(home_chat) if home_chat else int(
@@ -25416,11 +25483,19 @@ class AgentChannel:
             "topic_chat": int(topic_chat) if topic_chat else None,
             "topic_thread": topic_thread,
         }
+        applied = False
         try:
-            await store.write(key, record)
+            if generated:
+                result = await store.write(key, record, base=0)
+            else:
+                result = await store.write(key, record)
+            applied = bool(getattr(result, "applied", result))
         except Exception:                          # noqa: BLE001
             logger.warning("handover: could not store note for %s#%s", repo, number,
                            exc_info=True)
+            return False
+        if not applied:
+            return False
         chat = record["home_chat"]
         if chat:
             await self._post_message_copy(note, chat, home_thread)
@@ -25429,6 +25504,7 @@ class AgentChannel:
         except Exception:                          # noqa: BLE001
             pass
         await self._close_handover_row(repo, number, "handover note stored")
+        return True
 
     async def _send_home_message(self, kind: str, token: str, text: str = "",
                                  status: str = "", *, event: Any = None,
@@ -25466,6 +25542,7 @@ class AgentChannel:
         if kind == hm.INSTRUCT and not approvals_mod.is_approved(store, repo, number):
             return False, f"Refused: #{number} is not approved by the admin."
         sender = str(self.config.identity.alias or "").strip()
+        home_loc = self._home_location(project) if project is not None else None
         if kind in (hm.INSTRUCT, hm.HANDOVER):
             if work is None:
                 return False, f"No topic works on #{number}; open or link one first."
@@ -25473,22 +25550,18 @@ class AgentChannel:
         else:
             if project is None:
                 return False, f"Cannot tell which project #{number} belongs to."
-            home_loc = self._home_location(project)
             if home_loc is None:
                 return False, (f"Project '{project.key}' has no home topic; set one with "
                                "/project home <key>.")
             target_chat, target_thread = home_loc
             target_title = self.topics.name(target_chat, target_thread) or str(project.key)
-        loop_payload: Optional[Dict[str, Any]] = None
-        loop_stopped = False
-        if kind in (hm.INSTRUCT, hm.REPORT):
-            loop_ok, why, loop_payload, loop_stopped = self._prepare_loop_exchange(
-                store, repo, number, kind)
-            if not loop_ok:
-                return False, why
         target_alias = str(self.routing_coordinator(target_chat, target_thread) or "").strip()
         if not target_alias:
             target_alias = sender
+        if kind in (hm.INSTRUCT, hm.REPORT):
+            loop_ok, why = await self._record_loop_exchange(store, repo, number, kind, event)
+            if not loop_ok:
+                return False, why
         message_id = uuid.uuid4().hex[:16]
         key = K.message(sender, message_id)
         record = {
@@ -25508,20 +25581,23 @@ class AgentChannel:
         except Exception:                          # noqa: BLE001
             logger.warning("message: could not queue %s for %s", kind, target_alias,
                            exc_info=True)
+            if kind == hm.INSTRUCT:
+                await self._clear_loop_open_instruction(store, repo, number)
             return False, "Could not queue the message; try again."
         if not getattr(result, "applied", result):
+            if kind == hm.INSTRUCT:
+                await self._clear_loop_open_instruction(store, repo, number)
             return False, "State store conflict queueing the message; try again."
-        if loop_payload is not None:
-            await self._commit_loop_exchange(store, repo, number, loop_payload, loop_stopped,
-                                             event)
         body = self._message_copy_text(kind, number, record["text"], record["status"],
                                        sender, target_alias, record["admin_text"])
         await self._post_message_copy(body, target_chat, target_thread)
         if kind == hm.HANDOVER:
+            h_chat = home_loc[0] if home_loc is not None else source_chat
+            h_thread = home_loc[1] if home_loc is not None else source_thread
             await self._open_handover_request(
                 store, repo, number, message_key=key, target=target_alias,
                 target_chat=target_chat, target_thread=target_thread,
-                home_chat=source_chat, home_thread=source_thread,
+                home_chat=h_chat, home_thread=h_thread,
                 title=target_title, sender=sender, event=event)
         if target_alias.lower() == sender.lower():
             self._schedule_message_delivery()
@@ -25562,6 +25638,22 @@ class AgentChannel:
         for line, why in refusals:
             await self._send_message_notice(f"⚠️ {why}: {line}", event)
 
+    def _speaks_for_home_message_command(self, event: ChannelEvent,
+                                         target: Optional[str] = None) -> bool:
+        """Only one bot handles a bare /instruct|/handover|/report or plain directive."""
+        from swarmly.state import keys as K
+        me = str(self.config.identity.name or "").lstrip("@").lower()
+        if target is not None:
+            return target.lstrip("@").lower() == me
+        if event.thread_id is not None:
+            route = str(self.routing_coordinator(event.chat_id, event.thread_id) or "").strip()
+            if route:
+                return K.norm(route) == K.norm(self.config.identity.alias)
+        answers = getattr(self, "_answers_for_swarm", None)
+        if callable(answers) and answers():
+            return True
+        return bool(self.is_coordinator())
+
     async def _handle_home_message_command(self, event: Any) -> Optional[str]:
         if not self._commands_enabled() or getattr(event, "author_is_bot", False):
             return None
@@ -25575,8 +25667,7 @@ class AgentChannel:
             if match is None:
                 return None
             target = parsed[1] if parsed else None
-            if target and target.lstrip("@").lower() != \
-                    self.config.identity.name.lstrip("@").lower():
+            if not self._speaks_for_home_message_command(event, target):
                 return ""
             if not self._is_admin_event(event):
                 return (f"⛔ only the admin can use /{command}")
@@ -25607,6 +25698,8 @@ class AgentChannel:
         if event.text and self._is_admin_event(event):
             directives, refusals = hm.parse_message_lines_with_refusals(event.text)
             if directives or refusals:
+                if not self._speaks_for_home_message_command(event, None):
+                    return ""
                 out: List[str] = []
                 for directive in directives:
                     ok, why = await self._send_home_message(
@@ -25685,6 +25778,35 @@ class AgentChannel:
                 continue
             if kind not in hm.KINDS or not repo or number <= 0:
                 continue
+            allowed, work_loc, home_loc, work_coord, home_coord = \
+                self._authorized_issue_writers(store, repo, number)
+            holder = ""
+            holder_fn = getattr(store, "holder", None)
+            if callable(holder_fn):
+                try:
+                    holder = str(holder_fn() or "").strip()
+                except Exception:                  # noqa: BLE001
+                    holder = ""
+            if kind in (hm.INSTRUCT, hm.HANDOVER):
+                expected_loc = work_loc
+                expected_target = K.norm(work_coord) if work_coord else ""
+                expected_senders = {K.norm(x) for x in (home_coord, holder) if x}
+            else:
+                expected_loc = home_loc
+                expected_target = K.norm(home_coord) if home_coord else ""
+                expected_senders = {K.norm(work_coord)} if work_coord else set()
+            if expected_loc is None or (chat_id, thread_id) != expected_loc \
+                    or not expected_target or expected_target != me_norm \
+                    or sender_key not in expected_senders:
+                await write_fn(receipt_key, {
+                    "message_key": key, "message_id": message_id, "from": raw.get("from"),
+                    "kind": kind, "issue": f"{repo}#{number}", "status": "refused",
+                    "attempts": attempts + 1, "at": moment,
+                    "error": "sender or target does not match the issue's coordinator",
+                })
+                if kind == hm.INSTRUCT:
+                    await self._clear_loop_open_instruction(store, repo, number)
+                continue
             if kind == hm.INSTRUCT and not approvals_mod.is_approved(store, repo, number):
                 await write_fn(receipt_key, {
                     "message_key": key, "message_id": message_id, "from": raw.get("from"),
@@ -25692,6 +25814,7 @@ class AgentChannel:
                     "attempts": attempts + 1, "at": moment,
                     "error": "the issue is not approved by the admin",
                 })
+                await self._clear_loop_open_instruction(store, repo, number)
                 await self._send_message_notice(
                     f"⚠️ Refused INSTRUCT #{number}: the issue is not approved by the admin.",
                     None, chat_id=raw.get("source_chat"), thread_id=raw.get("source_thread"))
@@ -25751,6 +25874,8 @@ class AgentChannel:
                     "error": error or "the turn failed",
                 })
                 if final:
+                    if kind == hm.INSTRUCT:
+                        await self._clear_loop_open_instruction(store, repo, number)
                     await self._send_message_notice(
                         f"⚠️ Message delivery failed twice for {kind} #{number} "
                         f"({raw.get('from')} → {me}); admin, please check the topic.",
@@ -25769,9 +25894,11 @@ class AgentChannel:
             if kind == hm.HANDOVER and answered:
                 facts = hm.handover_facts(store, repo, number)
                 note = hm.format_handover_note(reply_text, facts)
+                h_chat = home_loc[0] if home_loc is not None else raw.get("source_chat")
+                h_thread = home_loc[1] if home_loc is not None else raw.get("source_thread")
                 await self._save_handover_note(
                     store, repo, number, note, raw=reply_text, generated=False,
-                    home_chat=raw.get("source_chat"), home_thread=raw.get("source_thread"),
+                    home_chat=h_chat, home_thread=h_thread,
                     topic_chat=chat_id, topic_thread=thread_id,
                     title=str(raw.get("target_title") or ""))
             await write_fn(receipt_key, {
@@ -25832,11 +25959,30 @@ class AgentChannel:
                     await write_fn(key, None)
                 except Exception:                  # noqa: BLE001
                     logger.debug("message: could not clean up %s", key, exc_info=True)
+        # Prune this bot's own receipts once the corresponding message/ key is gone.
+        try:
+            live_ids = {parsed[1] for parsed in
+                        (K.message_of(k) for k in keys_fn(K.MESSAGE_PREFIX))
+                        if parsed is not None}
+            receipt_keys = list(keys_fn(f"{K.RECEIPT_PREFIX}{K.norm(me)}/"))
+        except Exception:                          # noqa: BLE001
+            return
+        for rkey in receipt_keys:
+            rparsed = K.receipt_of(rkey)
+            if rparsed is None or rparsed[1] in live_ids:
+                continue
+            try:
+                await write_fn(rkey, None)
+            except Exception:                      # noqa: BLE001
+                logger.debug("message: could not prune receipt %s", rkey, exc_info=True)
 
     async def _check_handover_deadlines(self, *, now: Optional[float] = None) -> int:
         from swarmly.state import keys as K
         store = self._message_store()
         if store is None:
+            return 0
+        holds = getattr(store, "holds_lease", None)
+        if not callable(holds) or not holds():
             return 0
         keys_fn = getattr(store, "keys", None)
         read_fn = getattr(store, "read", None)
@@ -25857,15 +26003,35 @@ class AgentChannel:
             request = read_fn(key)
             if not isinstance(request, dict):
                 continue
-            existing = read_fn(K.handover(repo, number))
-            if isinstance(existing, dict) and existing.get("note"):
+            allowed, work_loc, home_loc, work_coord, home_coord = \
+                self._authorized_issue_writers(store, repo, number)
+            req_writer = self._message_entry_writer(store, key)
+            holder = str(getattr(self.config.identity, "alias", "") or "").strip()
+            req_allowed = {K.norm(x) for x in (home_coord, holder) if x}
+            if req_writer and req_allowed and req_writer not in req_allowed:
+                try:
+                    await write_fn(key, None)
+                except Exception:                  # noqa: BLE001
+                    pass
+                continue
+            existing_key = K.handover(repo, number)
+            existing = read_fn(existing_key)
+            existing_writer = self._message_entry_writer(store, existing_key)
+            if isinstance(existing, dict) and existing.get("note") \
+                    and (not existing_writer or not allowed or existing_writer in allowed):
                 try:
                     await write_fn(key, None)
                 except Exception:                  # noqa: BLE001
                     pass
                 await self._close_handover_row(repo, number, "handover note stored")
                 continue
-            target = str(request.get("target") or "").strip()
+            if work_loc is None or home_loc is None:
+                continue
+            project = (self._project_owning_topic(work_loc[0], work_loc[1])
+                       or self._project_for_issue_work(repo, number))
+            assigned = (self._topic_roster_coordinator(project, work_loc[0], work_loc[1])
+                        if project is not None else "")
+            target = assigned or work_coord
             available = (self._topic_member_up(target, now=self.presence_clock())
                          if target else False)
             requested = float(request.get("requested_at") or 0.0)
@@ -25875,13 +26041,13 @@ class AgentChannel:
                       else "the coordinator did not answer in 10 minutes")
             facts = hm.handover_facts(store, repo, number)
             note = hm.fallback_handover_note(facts, f"#{number}", reason=reason)
-            await self._save_handover_note(
+            saved = await self._save_handover_note(
                 store, repo, number, note, raw="", generated=True,
-                home_chat=request.get("home_chat"), home_thread=request.get("home_thread"),
-                topic_chat=request.get("topic_chat"),
-                topic_thread=request.get("topic_thread"),
+                home_chat=home_loc[0], home_thread=home_loc[1],
+                topic_chat=work_loc[0], topic_thread=work_loc[1],
                 title=str(request.get("title") or ""))
-            built += 1
+            if saved:
+                built += 1
         return built
 
     async def _prune_handover_notes(self) -> int:
