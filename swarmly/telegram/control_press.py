@@ -117,7 +117,7 @@ MAX_VALUE_CHARS = 32
 
 #: Controls whose note value is free text rather than a picked token: the value is
 #: percent-encoded so a title can hold spaces, and may be longer than a picker's value.
-LONG_VALUE_ACTIONS = ("topic.new",)
+LONG_VALUE_ACTIONS = ("topic.new", "schedule.add", "schedule.cancel")
 LONG_VALUE_CHARS = 512
 
 
@@ -270,6 +270,29 @@ class PressPolicy:
             # rule still cannot carry it out -- but the page is never handed a dead code.
             return Decision(REFUSED, command=command, reason=ACTION_REFUSED,
                             action=command.action, target=command.target, text=said)
+        if command.action in ("schedule.add", "schedule.cancel"):
+            from swarmly.telegram import schedule_commands
+            if not command.value:
+                return Decision(REFUSED, command=command, reason=ACTION_REFUSED,
+                                action=command.action, target=command.target,
+                                text="that control needs a schedule value")
+            error, confirm, desc = schedule_commands.check_control_value(
+                command.action, command.value)
+            if error:
+                return Decision(REFUSED, command=command, reason=ACTION_REFUSED,
+                                action=command.action, target=command.target, text=error)
+            if not confirm:
+                return Decision(RUN, command=command, action=command.action,
+                                target=command.target, value=command.value,
+                                log=self.log_line(command.action, command.target, actor,
+                                                  moment, done=True, value=command.value),
+                                text=f"{desc}.")
+            code = self._mint(command, moment, actor)
+            return Decision(CONFIRM, command=command, action=command.action,
+                            target=command.target, value=command.value, code=code,
+                            text=(f"Tap again to confirm {desc}. Or answer "
+                                  f"`{PREFIX}confirm:{code}` (or `/schedule confirm {code}`) "
+                                  f"within {self.confirm_seconds / 60:g} minute(s)."))
         one_tap_values = {str(v).strip().lower() for v in found.one_tap_values}
         if command.value and (found.one_tap
                               or str(command.value).strip().lower() in one_tap_values):
@@ -323,7 +346,12 @@ class PressPolicy:
                             text="Only the admin who asked can confirm that.")
         found = lookup(pending.action)
         label = found.label if found else pending.action
-        said = (f"{label} set to {pending.value}." if pending.value else f"{label} done.")
+        if pending.action in ("schedule.add", "schedule.cancel"):
+            from swarmly.telegram import schedule_commands
+            said = schedule_commands.done_text(pending.action, pending.value)
+        else:
+            said = (f"{label} set to {pending.value}." if pending.value
+                    else f"{label} done.")
         return Decision(RUN, command=command, action=pending.action, target=pending.target,
                         value=pending.value, text=said,
                         log=self.log_line(pending.action, pending.target, pending.actor,

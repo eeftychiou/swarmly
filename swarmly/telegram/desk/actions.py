@@ -506,6 +506,41 @@ class DeskActions:
             return f"Project '{row.get('key')}' is {state}, not active."
         return ""
 
+    def _lease_holder(self) -> str:
+        """The live lease holder alias in the shared store, or ``""`` when there is none."""
+        state = self.state
+        link = getattr(state, "link", None) if state is not None else None
+        store = getattr(link, "store", None) if link is not None else None
+        if store is not None and getattr(store, "ready", False):
+            try:
+                holder = store.holder()
+            except Exception:                      # noqa: BLE001 - unreadable is no holder
+                holder = None
+            return str(holder or "").strip()
+        try:
+            lease = state.lease() if state is not None else None
+        except Exception:                          # noqa: BLE001 - no lease view
+            lease = None
+        holder = str(getattr(lease, "holder", "") or "").strip()
+        expires = float(getattr(lease, "expires_at", 0.0) or 0.0)
+        return holder if holder and expires > self.clock() else ""
+
+    def _known_aliases(self) -> set:
+        """Bot aliases the desk has seen pulse, plus the live lease holder.
+
+        Keyed case-insensitively so a target resolves to one canonical spelling even when
+        the lease holder (lower-case) and its pulse (alias case) are both present.
+        """
+        names = {}
+        holder = self._lease_holder()
+        if holder:
+            names[holder.lower()] = holder
+        for row in self._snapshots().values():
+            alias = str(getattr(row, "alias", "") or "").strip()
+            if alias:
+                names[alias.lower()] = alias
+        return set(names.values())
+
     async def act(self, request: Mapping[str, Any]) -> Dict[str, Any]:
         """Carry out one page press: refuse, ask again, or post the desk's CONTROL note."""
         action = str(request.get("action") or "").strip()
@@ -524,6 +559,27 @@ class DeskActions:
         if any(ch.isspace() for ch in code):
             return self._answer("that confirmation expired or was already used",
                                 refused=press_mod.EXPIRED, action=action)
+        if action in ("schedule.add", "schedule.cancel"):
+            holder = self._lease_holder()
+            if not holder:
+                return self._answer("no live lease holder holds the state store; try again",
+                                    refused=press_mod.ACTION_REFUSED, action=action)
+            from swarmly.telegram import schedule_commands
+            try:
+                if action == "schedule.add":
+                    requested = schedule_commands.validate_add_value(
+                        value, known_targets=self._known_aliases())
+                    value = schedule_commands.encode(requested)
+                else:
+                    rows = self.state.schedules() if self.state is not None else []
+                    ids = [str(getattr(row, "id", "") or "") for row in rows or []]
+                    schedule_id = schedule_commands.validate_cancel_value(
+                        value, existing_ids=ids)
+                    value = schedule_commands.encode_cancel(schedule_id)
+            except schedule_commands.ScheduleCommandError as exc:
+                return self._answer(str(exc), refused=press_mod.ACTION_REFUSED,
+                                    action=action, target=holder)
+            target = holder
         if action in PROJECT_ACTIONS:
             # 4.6: a project action is the desk's own store write, not a CONTROL note.
             return await self._project_action(action, target, value)
@@ -582,6 +638,12 @@ class DeskActions:
         done_action = str(decision.action or action)
         done_target = str(decision.target or target)
         done_value = str(decision.value or value)
+        if done_action in ("schedule.add", "schedule.cancel"):
+            holder = self._lease_holder()
+            if not holder:
+                return self._answer("no live lease holder holds the state store; try again",
+                                    refused=press_mod.ACTION_REFUSED, action=done_action)
+            done_target = holder
         if authority.tier_of(done_action) is authority.Tier.RELEASE or not \
                 authority.may_command(self.principal, done_action):
             return self._answer(RELEASE_IN_TELEGRAM, refused=press_mod.ACTION_REFUSED,

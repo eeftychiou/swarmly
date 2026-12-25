@@ -963,10 +963,43 @@ function inboxBoard(inbox) {
 }
 
 
+function scheduleValue() {
+  const action = document.getElementById("schedule-action").value;
+  const target = (document.getElementById("schedule-target").value || "").trim() || "*";
+  const when = document.getElementById("schedule-when").value;
+  const time = (document.getElementById("schedule-time").value || "").trim();
+  const until = (document.getElementById("schedule-until").value || "").trim();
+  const maxRuns = (document.getElementById("schedule-max-runs").value || "").trim();
+  const parts = ["action=bot." + action, "target=" + target];
+  parts.push((when === "once" ? "fire_at=" : "at=") + time);
+  if (until) parts.push("until=" + until);
+  if (maxRuns) parts.push("max_runs=" + maxRuns);
+  return parts.join(";");
+}
+
+function bindScheduleForm() {
+  const button = document.getElementById("schedule-add");
+  if (!button || button.dataset.bound) return;
+  button.dataset.bound = "1";
+  button.addEventListener("click", () => {
+    const time = (document.getElementById("schedule-time").value || "").trim();
+    if (!time) { toast("a schedule needs a time", "bad"); return; }
+    press("schedule.add", "", scheduleValue());
+  });
+}
+
 function scheduleBoard(state) {
   const box = document.getElementById("schedule-rows");
   if (!box) return;
   box.replaceChildren();
+  const addControl = control(state, "schedule.add");
+  const cancelControl = control(state, "schedule.cancel");
+  const canWrite = Boolean(ADMIN && addControl && cancelControl);
+  const form = document.getElementById("schedule-form");
+  if (form) {
+    form.hidden = !canWrite;
+    bindScheduleForm();
+  }
   const rows = state.schedules;
   if (rows === null || rows === undefined) {
     box.append(el("p", "note", "schedules are not read on this bot"));
@@ -987,7 +1020,16 @@ function scheduleBoard(state) {
     if (job.last_status) {
       parts.push(job.last_status + (job.last_run ? " @ " + job.last_run : ""));
     }
-    box.append(el("div", "row", parts.join(" \u00b7 ")));
+    const row = el("div", "row", parts.join(" \u00b7 "));
+    if (canWrite) {
+      const cancel = el("button", "", "Cancel");
+      cancel.type = "button";
+      cancel.addEventListener("click", () => {
+        press("schedule.cancel", "", "id=" + job.id);
+      });
+      row.append(" ", cancel);
+    }
+    box.append(row);
   });
 }
 

@@ -53,6 +53,28 @@
   <section class="panel" id="schedules">
     <h2>Schedules</h2>
     <div id="schedule-rows"></div>
+    <div id="schedule-form" hidden>
+      <h3>Add schedule</h3>
+      <label>Action
+        <select id="schedule-action">
+          <option value="pause">pause</option>
+          <option value="resume">resume</option>
+          <option value="offline">offline</option>
+        </select>
+      </label>
+      <label>Target <input id="schedule-target" value="*" size="14"
+                           placeholder="* or bot alias"></label>
+      <label>When
+        <select id="schedule-when">
+          <option value="daily">daily</option>
+          <option value="once">once</option>
+        </select>
+      </label>
+      <label>Time (UTC) <input id="schedule-time" placeholder="02:00 or 2027-01-01T02:00:00Z"></label>
+      <label>Until (optional) <input id="schedule-until" placeholder="2027-01-31"></label>
+      <label>Max runs (optional) <input id="schedule-max-runs" inputmode="numeric"></label>
+      <button id="schedule-add" type="button">Add schedule</button>
+    </div>
   </section>
 
   <section class="panel" id="topics">
