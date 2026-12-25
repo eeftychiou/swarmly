@@ -701,7 +701,7 @@ class HomeCardTakeoverTests(HomeCase):
             self.assertEqual(len(home.bot.sent), 1, home.bot.sent)
             old_buttons = flatten(home.bot.sent[-1]["reply_markup"])
             old_approve = next(data for label, data in old_buttons
-                               if label == cards_mod.APPROVE_LABEL)
+                               if str(label).startswith(cards_mod.APPROVE_LABEL + " "))
             # Item #13 is already decided; only #12 is still undecided.
             await approvals_mod.record_approval(succ.state_link.store, REPO, 13,
                                                by="admin:1", source="card")
@@ -721,7 +721,7 @@ class HomeCardTakeoverTests(HomeCase):
             self.assertNotIn("#13", new_card["text"])
             new_buttons = flatten(new_card["reply_markup"])
             new_approve = next(data for label, data in new_buttons
-                               if label == cards_mod.APPROVE_LABEL)
+                               if str(label).startswith(cards_mod.APPROVE_LABEL + " "))
             # The old card, even if the old bot answers the tap, changes nothing.
             home._frozen = False
             answer = await home.handle_topic_card_press(old_approve, ADMIN_ID)
@@ -849,7 +849,7 @@ class HomeSecurityTests(HomeCase):
                 repo=REPO, chat_id=GROUP, thread_id=HOME)
             old_approve = next(data for label, data in
                                flatten(home.bot.sent[-1]["reply_markup"])
-                               if label == cards_mod.APPROVE_LABEL)
+                               if str(label).startswith(cards_mod.APPROVE_LABEL + " "))
             old_id = old_approve.split(":")[2]
             succ._presence.note(Pulse(alias="Hermes", at=self.clock(), frozen=True))
             await home.state_link.store.write(K.topic_standin(HOME), {
@@ -974,7 +974,7 @@ class HomeCardOwnerRewriteTests(HomeCase):
                 repo=REPO, chat_id=GROUP, thread_id=HOME)
             old_approve = next(data for label, data in
                                flatten(home.bot.sent[-1]["reply_markup"])
-                               if label == cards_mod.APPROVE_LABEL)
+                               if str(label).startswith(cards_mod.APPROVE_LABEL + " "))
             old_id = old_approve.split(":")[2]
             succ._presence.note(Pulse(alias="Hermes", at=self.clock(), frozen=True))
             await home.state_link.store.write(K.topic_standin(HOME), {
@@ -1050,7 +1050,7 @@ class HomeCardMarkerSecurityTests(HomeCase):
                 repo=REPO, chat_id=GROUP, thread_id=HOME)
             approve = next(data for label, data in
                            flatten(home.bot.sent[-1]["reply_markup"])
-                           if label == cards_mod.APPROVE_LABEL)
+                           if str(label).startswith(cards_mod.APPROVE_LABEL + " "))
             card_id = approve.split(":")[2]
             # A developer, a non-standin reviewer and an outsider each write a complete
             # self-asserted marker + issued-card proof for the live card.
@@ -1124,7 +1124,7 @@ class HomeCardMarkerSecurityTests(HomeCase):
                 repo=REPO, chat_id=GROUP, thread_id=HOME)
             approve = next(data for label, data in
                            flatten(home.bot.sent[-1]["reply_markup"])
-                           if label == cards_mod.APPROVE_LABEL)
+                           if str(label).startswith(cards_mod.APPROVE_LABEL + " "))
             card_id = approve.split(":")[2]
             await rita.state_link.store.write(K.home_card_superseded("Rita", card_id), {
                 "card_id": card_id, "by": "Rita", "at": self.clock(),
@@ -1185,7 +1185,7 @@ class HomeCardMarkerSecurityTests(HomeCase):
                 repo=REPO, chat_id=GROUP, thread_id=HOME)
             approve = next(data for label, data in
                            flatten(home.bot.sent[-1]["reply_markup"])
-                           if label == cards_mod.APPROVE_LABEL)
+                           if str(label).startswith(cards_mod.APPROVE_LABEL + " "))
             card_id = approve.split(":")[2]
             fake = "no-real-card"
             await rita.state_link.store.write(K.home_card_issued("Rita", fake), {
@@ -1260,7 +1260,7 @@ class HomeCardStaleCoordinatorTests(HomeCase):
             self.assertEqual(len(succ.bot.sent), 1, succ.bot.sent)
             new_approve = next(data for label, data in
                                flatten(succ.bot.sent[-1]["reply_markup"])
-                               if label == cards_mod.APPROVE_LABEL)
+                               if str(label).startswith(cards_mod.APPROVE_LABEL + " "))
             new_id = new_approve.split(":")[2]
             # The old coordinator Hermes forges a complete card+proof+marker against the
             # active stand-in's real successor card.
@@ -1333,7 +1333,7 @@ class HomeCardStateTamperTests(HomeCase):
                     repo=REPO, chat_id=GROUP, thread_id=HOME)
                 approve = next(data for label, data in
                                flatten(home.bot.sent[-1]["reply_markup"])
-                               if label == cards_mod.APPROVE_LABEL)
+                               if str(label).startswith(cards_mod.APPROVE_LABEL + " "))
                 card_id = approve.split(":")[2]
                 await attacker.state_link.store.write(K.home_card(card_id), {
                     "id": card_id, "project": "app", "repo": REPO, "chat_id": GROUP,
@@ -1391,7 +1391,7 @@ class HomeCardStateTamperTests(HomeCase):
                     repo=REPO, chat_id=GROUP, thread_id=HOME)
                 approve = next(data for label, data in
                                flatten(home.bot.sent[-1]["reply_markup"])
-                               if label == cards_mod.APPROVE_LABEL)
+                               if str(label).startswith(cards_mod.APPROVE_LABEL + " "))
                 card_id = approve.split(":")[2]
                 await attacker.state_link.store.write(K.home_card(card_id), None)
                 await home.state_link.store.refresh()
@@ -1496,7 +1496,7 @@ class HomeCardAuthorityEdgeTests(HomeCase):
                 repo=REPO, chat_id=GROUP, thread_id=HOME)
             old_approve = next(data for label, data in
                                flatten(home.bot.sent[-1]["reply_markup"])
-                               if label == cards_mod.APPROVE_LABEL)
+                               if str(label).startswith(cards_mod.APPROVE_LABEL + " "))
             old_id = old_approve.split(":")[2]
             await home.state_link.store.write(K.topic_standin(HOME), {
                 "coordinator": "Hermes", "stand_in": "Antigravity", "at": self.clock()})
@@ -1562,7 +1562,7 @@ class HomeCardAuthorityEdgeTests(HomeCase):
                     repo=REPO, chat_id=GROUP, thread_id=HOME)
                 approve = next(data for label, data in
                                flatten(home.bot.sent[-1]["reply_markup"])
-                               if label == cards_mod.APPROVE_LABEL)
+                               if str(label).startswith(cards_mod.APPROVE_LABEL + " "))
                 cards[number] = (approve, approve.split(":")[2])
             # A stand-in is active for the home topic, with no successor marker yet.
             await home.state_link.store.write(K.topic_standin(HOME), {
@@ -1614,7 +1614,7 @@ class HomeCardAuthorityEdgeTests(HomeCase):
                 repo=REPO, chat_id=GROUP, thread_id=HOME)
             old_approve = next(data for label, data in
                                flatten(home.bot.sent[-1]["reply_markup"])
-                               if label == cards_mod.APPROVE_LABEL)
+                               if str(label).startswith(cards_mod.APPROVE_LABEL + " "))
             old_id = old_approve.split(":")[2]
             await home.state_link.store.write(K.topic_standin(HOME), {
                 "coordinator": "Hermes", "stand_in": "Antigravity", "at": self.clock()})
@@ -1658,7 +1658,7 @@ class HomeCardAuthorityEdgeTests(HomeCase):
                 repo=REPO, chat_id=GROUP, thread_id=HOME)
             approve = next(data for label, data in
                            flatten(home.bot.sent[-1]["reply_markup"])
-                           if label == cards_mod.APPROVE_LABEL)
+                           if str(label).startswith(cards_mod.APPROVE_LABEL + " "))
             home.effective_projects = lambda: {}
             answer = await home.handle_topic_card_press(approve, ADMIN_ID)
             self.assertFalse(approvals_mod.is_approved(

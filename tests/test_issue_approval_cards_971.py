@@ -165,8 +165,11 @@ class ApprovalCardTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("#484", card["text"])
             self.assertIn("#485", card["text"])
             buttons = flatten(card["reply_markup"])
-            self.assertEqual([label for label, _ in buttons],
-                             ["Approve", "Dismiss"] * 3)
+            self.assertEqual([label for label, _ in buttons], [
+                "Approve #483", "Dismiss #483",
+                "Approve #484", "Dismiss #484",
+                "Approve #485", "Dismiss #485",
+            ])
             self.assertEqual(adapter.prompts, [], "a new-item card started a model turn")
             self.assertEqual(outcome.turns_queued, 0)
             self.assertEqual(outcome.monitor_wakes, 0)
@@ -729,8 +732,11 @@ class AdminApprovalMessageTests(unittest.IsolatedAsyncioTestCase):
             await watcher.poll_once()
             card_send = channel.bot.sent[-1]
             buttons = flatten(card_send["reply_markup"])
-            self.assertEqual([label for label, _ in buttons],
-                             ["Approve", "Dismiss"] * 3)
+            self.assertEqual([label for label, _ in buttons], [
+                "Approve #600", "Dismiss #600",
+                "Approve #601", "Dismiss #601",
+                "Approve #602", "Dismiss #602",
+            ])
             card = next(c for c in channel._topic_cards.values())
             # approve only the first item: one wake, only #600 approved
             first, _ = callback(buttons[0][1])
@@ -747,8 +753,10 @@ class AdminApprovalMessageTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("#601", adapter.prompts[0])
             # the card is still open with buttons for the other two items
             remaining = flatten(channel.bot.edits[-1]["reply_markup"])
-            self.assertEqual([label for label, _ in remaining],
-                             ["Approve", "Dismiss"] * 2)
+            self.assertEqual([label for label, _ in remaining], [
+                "Approve #601", "Dismiss #601",
+                "Approve #602", "Dismiss #602",
+            ])
             # dismiss the second item: denial only, no second wake
             dismiss_second, _ = callback(remaining[1][1])
             await channel._on_aiogram_callback(dismiss_second)
