@@ -166,8 +166,8 @@ regular coordinator is offline, paused or out of quota, and hands back when it r
 project with no eligible member is auto-paused. `/project order` sets that order.
 
 ## Merge gate, review verdicts and approvals
-- Keywords: merge gate, merge, verdict, review, qa, security, approve, protected paths, approval
-- Commands: `/approve`, `/approve owner/repo#N <head-sha>`, `/approve list`, `/approve revoke owner/repo#N`
+- Keywords: merge gate, merge, verdict, review, qa, security, approve, unapprove, admin request, tracking issue, inheritance, protected paths, approval, admin inbox
+- Commands: `/approve`, `/approve owner/repo#N <head-sha>`, `/approve list`, `/approve revoke owner/repo#N`, `/unapprove <ref>`
 - Admin inbox: `/inbox`, `/inbox bind` (bind an unbound topic as the Admin inbox). The
   full cards stay in their own topics (project home topic for new GitHub items, the PR's
   topic for protected-path approvals, the requesting topic for move cards, the source topic
@@ -196,6 +196,25 @@ gate; approving the same head again (a double tap or a repeated `/approve`) star
 second turn, a release card or a local-only commit starts none, and with the Admin inbox
 bound the turn runs in the PR's own topic, never in the inbox. A moved head
 invalidates the approval and the gate verdicts anchored to it.
+
+Only the admin approves a GitHub item's work, by an approval card or a clear admin request in
+Telegram. A new tracking issue with no approved parent appears on the approval card too, and
+approving it lets its swarm-authored children inherit. When the admin asks for work in a
+project topic and the coordinator files issues for it in the turn answering that message,
+the GitHub issues a swarm account opens in that topic's project repo during the turn are
+approved; the record names the admin message it came from. Only the issue is approved —
+designs, protected-path approvals and merges keep their own gates. A peer's message, a
+transport wake, an own brief, a GitHub comment, quoted or forwarded text, a question or a
+discussion or a declarative statement/status line about work ("Plan looks good", "Design
+done", "Fix pending", "Build green") approves nothing — only an imperative request with an
+object counts, and anything unclear goes to the card — nor does an existing issue or one
+opened by another account or in another repo. On `LINK:` (work/tracking), `ASSIGN:` or `PHASE:` for an item with no
+approval record, the transport checks GitHub (author login, `Part of`/`Closes`) and records
+an approved parent's inheritance right then, before any poll; a child of an unapproved or
+dismissed parent, or an unreadable GitHub read, stays refused. Approved items post no
+approval card or Admin inbox link. `unapprove #N` or `/unapprove #N` stores a denial that
+always wins over inheritance and turn approvals, and later `LINK:`/`ASSIGN:`/`PHASE:` are
+refused even on already-linked open work.
 
 ## Monitor GitHub and limit monitoring turns
 - Keywords: monitor, monitoring, github, notifications, backlog, home topic, monitor_turns, monitor_turns_per_hour, wake cap

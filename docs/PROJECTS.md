@@ -191,11 +191,14 @@ and an optional `home_topic`. GitHub polling is per project:
   approved item only; **Dismiss** records a denial for that item and wakes nobody. Both
   buttons are admin-only, a second tap on the same item does nothing, the tap's confirmation
   names the item number and what was done, and the card and its per-item states are persisted
-  so they survive a restart (cards posted before the numbered layout keep working). A swarm
-  account's own item opened for approved work inherits that approval through a body `Part of`
-  / `Closes` reference (decided by the configured GitHub login, never by a body signature);
-  with no approved parent it needs the card too. A project with `members: {}` is not polled;
-  its baseline is taken when its first member is assigned.
+  so they survive a restart (cards posted before the numbered layout keep working). Every
+  unapproved item gets a card, a new **tracking** issue with no approved parent included; a
+  swarm account's own item opened for approved work inherits that approval through a body
+  `Part of` / `Closes` reference (decided by the configured GitHub login, never by a body
+  signature); with no approved parent it needs the card too. Approving a tracking issue lets
+  its swarm-opened children inherit. Items already approved by a turn's admin request (#1014)
+  or by inheritance post no card and no Admin inbox link. A project with `members: {}` is not
+  polled; its baseline is taken when its first member is assigned.
 - **What approves, and how to take it back.** Only a clear admin request in Telegram approves
   an item: "work on #500", "approve #500", a full GitHub URL, a list after "please fix the
   following issues:", and similar direct requests, with or without `#`. A question, a
@@ -208,6 +211,25 @@ and an optional `home_topic`. GitHub polling is per project:
   That is separate from `/approve revoke`, which still revokes protected-path PR approvals.
   Tracking issues linked before this upgrade (on an issue still open) count as approved, so
   their swarm-opened children inherit; later links never create an approval.
+- **Work the admin asked for in a topic counts as approved (#1014).** When the admin sends a
+  clear work request in a project topic and the coordinator files issues for it in the turn
+  that answers that message, the issues a swarm GitHub account opened in that topic's own
+  project repo during that turn are approved; the record's `source` is
+  `admin-topic-request` and its `from_message` names the admin message (chat, topic, message
+  id). Only an issue (not a PR) is approved, and only the item-approval gate is satisfied:
+  designs, protected-path changes and merges keep their own gates. A peer-triggered turn, a
+  transport wake, an own brief, a GitHub comment, a quoted or forwarded message, a question,
+  a discussion or a declarative statement/status line about work ("Plan looks good", "Design
+  done", "Fix pending", "Work on X is in progress") approves nothing: only an imperative
+  request with an object counts, and anything unclear goes to the card. An existing issue or one opened by any other account or in another repo
+  still needs the card or a named Telegram request. An explicit Dismiss or `/unapprove`
+  always wins, and if GitHub cannot be read the item stays refused.
+- **Inheritance is checked at link time (#1014).** On `LINK:` (work/tracking), `ASSIGN:` or
+  `PHASE:` for an item with no approval record, the transport reads the item on GitHub
+  (author login, `Part of`/`Closes`) before refusing: a swarm-authored child of an approved
+  parent gets its inherited approval recorded there and then, even before any poll has run.
+  A child of an unapproved or dismissed parent, or an item whose GitHub read fails, stays
+  refused.
 - **Comments and notifications start no turn.** A comment, mention, subscription, assignment
   or review request on an item linked to a topic posts one **information only** notice in that
   topic; on an unlinked item it posts in the project's home topic (General when there is

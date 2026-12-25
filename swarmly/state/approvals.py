@@ -13,6 +13,11 @@ work is not stopped.
 
 A GitHub issue or PR opened by a swarm account inherits its parent's approval through a
 ``Part of`` / ``Closes`` reference in the body, decided by the author's login only.
+
+#1014: a clear admin work request in a topic approves the issues a swarm account files in
+that topic's project repo during the turn that answers it (``admin-topic-request``), and a
+child with an approved parent is checked at link time (``inherited``).  Neither automatic
+source ever overrides an explicit denial.
 """
 
 from __future__ import annotations
@@ -91,6 +96,132 @@ _REQUEST_OPENER = re.compile(
     r"(?:work\s+on|approve|fix|handle|take(?:\s+on)?|start|implement|investigate|"
     r"look\s+into|go\s+ahead\s+with|proceed\s+with|pick\s+up|tackle|do|assign|claim|own|"
     r"review)\b")
+
+#: Whole-message work-request grammar (#1014): the admin asks for work without naming an
+#: issue because the coordinator will file the issues during its answering turn.  Anchored
+#: at the start of a sentence, so statements about work ("They will work on ...", "We
+#: discussed work on ...") are not requests; questions, negations, quotes and fenced
+#: examples are excluded by :func:`is_work_request`.
+_WORK_ACTIONS = (
+    r"work\s+on|fix|handle|take(?:\s+on)?|start|implement|investigate|look\s+into|"
+    r"go\s+ahead\s+with|proceed\s+with|pick\s+up|tackle|create|file|open|build|"
+    r"add|write|make|prepare|set\s*up|design|plan|do|approve|assign|claim|"
+    r"own|review"
+)
+_WORK_REQUEST_PREFIX = (
+    r"(?:(?:yes|yeah|yep|ok|okay|sure)[\s,!.-]+)?"
+    r"(?:(?:please\s+)?(?:can\s+you|could\s+you|would\s+you)\s+(?:please\s+)?|"
+    r"(?:please\s+)?(?:i\s+want\s+you\s+to|i'd\s+like\s+you\s+to|i\s+need\s+you\s+to|"
+    r"let's|lets|go\s+ahead\s+and)\s+|please\s+|you\s+should\s+|just\s+)?"
+)
+_WORK_REQUEST_OPENER = re.compile(
+    rf"(?i)^\s*(?P<prefix>{_WORK_REQUEST_PREFIX})(?P<action>{_WORK_ACTIONS})\b")
+_GO_AHEAD_ONLY = re.compile(
+    r"(?i)^(?:yes|yeah|yep|ok|okay|sure)?[,!.\s-]*(?:please\s+)?"
+    r"(?:go\s+ahead|proceed|do\s+it)(?:[\s,.]*please)?[\s,.!-]*$")
+#: Words that only follow a copula/auxiliary or say what state work is in; after the action
+#: phrase they turn the sentence into a statement ("Work on X is in progress", "Design
+#: done", "Fix pending", "Build green", "Review complete") rather than an imperative (#1014).
+_DECLARATIVE_MARKERS = re.compile(
+    r"(?i)\b(?:is|are|was|were|am|be|been|being|"
+    r"seems?|looks?|sounds?|feels?|appears?|remains?|becomes?|became|"
+    r"has|have|had|does|did|will|would|shall|should|can|could|may|might|must|"
+    r"works?|needs?|fails?|succeeds?|runs?|goes?|comes?|means?|makes?|takes?|"
+    r"got|gets?|went|came|ran|made|took|gave|saw|said|found|kept|sent|held|built|"
+    r"wrote|began|brought|thought|told|happened|knew|grew|drew|chose|spoke|broke|"
+    r"fell|felt|lost|met|paid|rose|sat|stood|taught|threw|won|"
+    r"ships?|lands?|blocks?|waits?|depends?|happens?|arrives?|launches?|"
+    r"expects?|requires?)\b")
+_STATUS_WORDS = frozenset({
+    "done", "pending", "green", "red", "yellow", "amber", "complete", "completed",
+    "approved", "merged", "started", "finished", "failed", "passed", "passing",
+    "failing", "ready", "unclear", "clear", "good", "bad", "ok", "okay", "fine",
+    "final", "blocked", "open", "closed", "underway", "progress", "waiting",
+    "working", "running", "stale", "broken", "fixed", "shipped", "deployed",
+    "drafted", "reviewed", "tested", "updated", "overdue",
+})
+_STATUS_PHRASE = re.compile(
+    r"(?i)\b(?:in\s+(?:progress|review|development|testing|qa|flight|production)|"
+    r"under\s*way)\b")
+_TIME_AFTER_STATUS = frozenset({
+    "yesterday", "today", "tomorrow", "tonight", "earlier", "already", "recently",
+    "before", "ago", "later", "now", "just", "last", "next",
+})
+_PREDICATE_PREPOSITIONS = frozenset({
+    "by", "with", "for", "in", "on", "at", "to", "into", "since", "until",
+})
+_RELATIVE_RE = re.compile(
+    r"(?i)\b(?:what|which|who|whom|whose|that|where|when|why|how)\b")
+_FUSED_RELATIVE = frozenset({"what", "who", "whom", "whose"})
+_ACTION_FILLER = frozenset({"please", "kindly", "now", "asap", "soon"})
+_PRONOUN_OBJECTS = frozenset({
+    "it", "this", "that", "these", "those", "them", "me", "us", "him", "her",
+    "what", "who", "whom", "whose",
+})
+#: A bare single-word action ("Design ...", "Plan ...") without a request prefix is only
+#: an imperative when its object is introduced like one (determiner, pronoun, ref, proper
+#: noun); otherwise it is commonly a heading or noun phrase ("Design notes", "Plan for X").
+_OBJECT_STARTERS = frozenset({
+    "the", "a", "an", "this", "that", "these", "those", "it", "them", "me", "us", "him",
+    "her", "all", "each", "every", "some", "any", "no", "our", "your", "my", "its",
+    "their", "both", "one", "two", "three", "new", "next", "current", "existing",
+    "following", "below", "what", "who", "whom", "whose",
+})
+_COLON_NOT_URL = re.compile(r":(?!//)")
+#: A later retraction makes the message unclear, so it approves nothing (#1014).
+_RETRACTION = re.compile(
+    r"(?i)\b(?:never\s*mind|on\s+second\s+thought|forget\s+it|"
+    r"actually\s+(?:don'?t|do\s+not|not)|not\s+yet|hold\s+off)\b")
+_TOKEN_RE = re.compile(r"[A-Za-z0-9#/._@'-]+")
+
+
+def _request_tokens(text: str) -> List[str]:
+    out: List[str] = []
+    for raw in _TOKEN_RE.findall(text or ""):
+        token = raw.strip(".,;:!?()[]{}\"'").lower()
+        if token:
+            out.append(token)
+    return out
+
+
+def _chunk_is_statement(chunk: str, *, has_prefix: bool) -> bool:
+    """Whether a comma/conjunction chunk of a request is really a declarative statement."""
+    tokens = [token for token in _request_tokens(chunk)
+              if token not in _ACTION_FILLER]
+    if not tokens:
+        return False
+    relative = _RELATIVE_RE.search(chunk)
+    if relative is not None:
+        marker = relative.group(0).lower()
+        before = [token for token in _request_tokens(chunk[:relative.start()])
+                  if token not in _ACTION_FILLER]
+        after = [token for token in _request_tokens(chunk[relative.end():])
+                 if token not in _ACTION_FILLER and token not in _TIME_AFTER_STATUS]
+        if not before and marker not in _FUSED_RELATIVE and after:
+            return True                        # "Design that is unclear"
+        return False                           # a relative clause attached to the object
+    if _STATUS_PHRASE.search(chunk) or _DECLARATIVE_MARKERS.search(chunk):
+        return True
+    if tokens[0] in _STATUS_WORDS and (not has_prefix or len(tokens) == 1):
+        return True
+    for index, token in enumerate(tokens):
+        predicate = token in _STATUS_WORDS or bool(re.fullmatch(r"[a-z]{2,}ed", token))
+        if not predicate:
+            continue
+        following = tokens[index + 1] if index + 1 < len(tokens) else ""
+        if not following or following in _TIME_AFTER_STATUS \
+                or following in _PREDICATE_PREPOSITIONS or following.endswith("ly"):
+            return True
+    return False
+
+
+def _contains_statement(remainder: str, *, has_prefix: bool) -> bool:
+    """Whether any clause after the action phrase reads as a statement, not an object."""
+    chunks = re.split(r"[,;]|\band\b|\bbut\b|\bor\b", remainder or "")
+    for chunk in chunks:
+        if _chunk_is_statement(chunk, has_prefix=has_prefix):
+            return True
+    return False
 
 
 def _strip_addresses(text: str) -> str:
@@ -358,6 +489,76 @@ def parse_item_refs(text: str, default_repo: str = "",
         elif list_mode and not bullet:
             list_mode = False
     return out
+
+
+def is_work_request(text: Any) -> bool:
+    """Whether an admin Telegram message is clearly an imperative work request (#1014).
+
+    Deny by default: only a direct, positive, non-question imperative with an object counts.
+    Questions, discussions, declarative statements and status lines ("Design done", "Fix
+    pending", "Work on X is in progress"), headings, negations, blockquotes, fenced code and
+    quoted spans approve nothing, so the transport falls back to the approval card.
+    """
+    body = _unquoted(text)
+    if not body.strip() or _RETRACTION.search(body):
+        return False
+    for raw_line in body.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        addressed = _strip_addresses(line)
+        if _GO_AHEAD_ONLY.match(addressed) or _GO_AHEAD_ONLY.match(line):
+            return True
+        for sentence in _sentences(addressed):
+            stripped = _strip_addresses(sentence)
+            opener = _WORK_REQUEST_OPENER.match(stripped)
+            if _is_question(sentence):
+                # A polite request ("Can you fix the failed test?") with a work verb is not
+                # a question; every other question sentence is skipped.
+                polite = bool(re.match(
+                    r"(?i)^(?:please\s+)?(?:can|could|would)\s+you\b", stripped))
+                if not (polite and opener is not None):
+                    continue
+            if opener is None:
+                continue
+            has_prefix = bool((opener.group("prefix") or "").strip())
+            remainder = stripped[opener.end():]
+            first_clause = re.split(r"[,;]|\bbut\b|\band\b", remainder)[0]
+            probe = _UNREQUEST.sub("", first_clause)
+            # A negation in the clause carrying the request ("Please do not work on ...")
+            # withdraws it; a negation about another item in a later clause ("..., not Y")
+            # does not turn a clear request into a question.
+            if _UNREQUEST.search(sentence) or _NEGATION.search(probe):
+                continue
+            # A colon heading ("Open issue: auth timeout") is not a request unless it
+            # introduces a list ("Please fix the following issues:").
+            if _COLON_NOT_URL.search(remainder) and not _LIST_HINT.search(sentence):
+                continue
+            raw_object = [raw.strip(".,;:!?()[]{}\"'")
+                          for raw in _TOKEN_RE.findall(remainder)
+                          if raw.strip(".,;:!?()[]{}\"'").lower() not in _ACTION_FILLER]
+            raw_object = [token for token in raw_object if token]
+            object_tokens = [token.lower() for token in raw_object]
+            if not object_tokens:
+                continue                       # a bare verb ("Please fix") is unclear
+            action_text = str(opener.group("action") or "").strip().lower()
+            if not has_prefix and " " not in action_text:
+                first_object = object_tokens[0]
+                first_raw = raw_object[0]
+                if first_object not in _OBJECT_STARTERS \
+                        and not re.search(r"[#0-9/@.\\-]", first_raw) \
+                        and not any(ch.isupper() for ch in first_raw):
+                    continue                   # heading/noun phrase ("Design notes", "Plan for X")
+            if not has_prefix and len(object_tokens) == 1:
+                only = object_tokens[0]
+                only_raw = raw_object[0]
+                if only not in _PRONOUN_OBJECTS and not re.search(r"[#0-9/@.\\-]", only_raw) \
+                        and not any(ch.isupper() for ch in only_raw):
+                    continue                   # a heading-like lone common noun ("Design notes")
+            if _contains_statement(remainder, has_prefix=has_prefix):
+                continue
+            return True
+    return False
 
 
 def _HAS_REF_LINE(line: str) -> bool:
@@ -695,9 +896,20 @@ async def clear_waiting(store: Any, repo: str, number: int) -> bool:
         return False
 
 
+#: Approval sources that are inferred, not the admin acting on this item directly; an
+#: explicit denial always beats them (#967 security review, #1014).
+_AUTOMATIC_SOURCES = frozenset({"inherited", "admin-topic-request"})
+
+
+def is_denied(store: Any, repo: str, number: int) -> bool:
+    """Whether an explicit denial (Dismiss / unapprove) is stored for ``repo#number``."""
+    return _record_decision(approval_record(store, repo, number)) is False
+
+
 async def record_approval(store: Any, repo: str, number: int, *, by: str = "",
                           source: str = "admin-message", at: str = "",
-                          inherited_from: str = "") -> bool:
+                          inherited_from: str = "",
+                          from_message: Optional[Dict[str, Any]] = None) -> bool:
     """Record the admin's approval for ``repo#number``; True when it is now approved."""
     if store is None or not getattr(store, "ready", False):
         return False
@@ -717,7 +929,7 @@ async def record_approval(store: Any, repo: str, number: int, *, by: str = "",
     decision = _record_decision(existing)
     if decision is True:
         return True
-    if decision is False and source == "inherited":
+    if decision is False and source in _AUTOMATIC_SOURCES:
         return False
     record = {
         "approved": True,
@@ -730,6 +942,8 @@ async def record_approval(store: Any, repo: str, number: int, *, by: str = "",
         record["at"] = str(at)
     if inherited_from:
         record["inherited_from"] = str(inherited_from)
+    if from_message:
+        record["from_message"] = dict(from_message)
     try:
         result = await store.write(key, record)
     except Exception:                              # noqa: BLE001 - approval write never fatal

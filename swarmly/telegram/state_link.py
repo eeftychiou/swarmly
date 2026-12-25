@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import io
 import logging
 import re
@@ -985,6 +986,341 @@ class StateLink:
                 return next(iter(linked.values()))
         return ""
 
+    #: A GitHub creation stamp may trail or lead the host clock a few seconds; an issue
+    #: filed during the answering turn still falls inside this window (#1014).
+    TURN_CREATED_SKEW_SECONDS = 5.0
+
+    def _swarm_config_logins(self) -> Set[str]:
+        """The configured swarm GitHub accounts (github.login / github.logins), lower case."""
+        gh = getattr(getattr(self.channel, "config", None), "github", None)
+        out: Set[str] = set()
+        if gh is None:
+            return out
+        names = [getattr(gh, "login", "")]
+        names.extend(getattr(gh, "logins", None) or ())
+        for name in names:
+            clean = str(name or "").strip().lstrip("@").lower()
+            if clean:
+                out.add(clean)
+        return out
+
+    def _topic_project_repo(self, chat_id: int, thread_id: Optional[int]) -> str:
+        """The repo of the project this topic belongs to ("" when the topic has no project)."""
+        if thread_id is None:
+            return ""
+        channel = self.channel
+        project = None
+        owner = getattr(channel, "_project_owning_topic", None)
+        if callable(owner):
+            try:
+                project = owner(int(chat_id), int(thread_id))
+            except Exception:                      # noqa: BLE001 - unknown fails closed
+                project = None
+        if project is None:
+            router = getattr(channel, "router", None)
+            if router is not None:
+                try:
+                    project = router.project_for(int(chat_id), int(thread_id))
+                except Exception:                  # noqa: BLE001
+                    project = None
+        if project is None or not getattr(project, "enabled", True):
+            return ""
+        return str(getattr(project, "repo", "") or "")
+
+    @staticmethod
+    def _normalise_item_meta(data: Any) -> Optional[Dict[str, Any]]:
+        """Normalise a client/issue payload into author/body/created_at/is_pr, else None."""
+        if data is None:
+            return None
+        if isinstance(data, dict):
+            raw_author = data.get("author")
+            if raw_author is None:
+                raw_author = data.get("login") or data.get("user") or ""
+            raw_body = data.get("body", "")
+            raw_created = data.get("created_at", data.get("createdAt", ""))
+            raw_pr = data.get("is_pr", data.get("is_pull_request"))
+            if raw_pr is None and "pull_request" in data:
+                raw_pr = data.get("pull_request") is not None
+        else:
+            raw_author = getattr(data, "author", "")
+            raw_body = getattr(data, "body", "")
+            raw_created = getattr(data, "created_at", "") or getattr(
+                data, "createdAt", "")
+            raw_pr = getattr(data, "is_pr", getattr(data, "is_pull_request", False))
+        if isinstance(raw_author, dict):
+            raw_author = raw_author.get("login") or raw_author.get("username") or ""
+        if not isinstance(raw_author, str) or not isinstance(raw_body, str) \
+                or not isinstance(raw_created, str):
+            return None
+        return {
+            "author": raw_author.strip().lstrip("@").lower(),
+            "body": raw_body,
+            "created_at": raw_created,
+            "is_pr": bool(raw_pr) if isinstance(raw_pr, bool) else False,
+        }
+
+    async def _github_item_meta(self, repo: str, number: int) -> Optional[Dict[str, Any]]:
+        """Author, body and creation time of a GitHub issue/PR; None when unreadable."""
+        channel = self.channel
+        client = getattr(channel, "_gh_client", None)
+        if client is None:
+            gh_cfg = getattr(getattr(channel, "config", None), "github", None)
+            if gh_cfg is None:
+                return None
+            maker = getattr(channel, "_github_client", None)
+            if not callable(maker):
+                return None
+            try:
+                client = maker()
+            except Exception:                      # noqa: BLE001 - fail closed
+                return None
+        if client is None:
+            return None
+        method = None
+        for name in ("item_meta", "issue_meta", "issue_view"):
+            fn = getattr(client, name, None)
+            if callable(fn):
+                method = fn
+                break
+        if method is None:
+            return None
+        try:
+            if inspect.iscoroutinefunction(method):
+                data = await method(repo, int(number))
+            else:
+                data = await asyncio.to_thread(method, repo, int(number))
+        except Exception:                          # noqa: BLE001 - unreadable fails closed
+            logger.debug("approvals: could not read %s#%s from GitHub", repo, number,
+                         exc_info=True)
+            return None
+        return self._normalise_item_meta(data)
+
+    @staticmethod
+    def _parse_iso_epoch(value: Any) -> Optional[float]:
+        text = str(value or "").strip()
+        if not re.match(r"^\d{4}-\d{2}-\d{2}[T ]", text):
+            return None
+        try:
+            from datetime import datetime, timezone
+            stamp = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            return stamp.timestamp()
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _github_items_in_lines(topic: Any, lines: list,
+                               default_repo: str) -> List[Tuple[str, int]]:
+        """Every GitHub (repo, number) that LINK work/tracking, ASSIGN or PHASE touches."""
+        from swarmly.state.approvals import parse_github_item
+        from swarmly.state.links import AssignLine, LinkLine, PhaseLine, parse_ref
+        out: List[Tuple[str, int]] = []
+        seen: Set[Tuple[str, int]] = set()
+
+        def add(token: Any) -> None:
+            parsed = parse_ref(str(token or "").strip(), repo=default_repo or None)
+            if parsed is None or parsed.provider != "github":
+                return
+            item = parse_github_item(parsed.ref)
+            if item is None:
+                return
+            key = (item[0].lower(), int(item[1]))
+            if key in seen:
+                return
+            seen.add(key)
+            out.append((item[0], int(item[1])))
+
+        for line in lines or ():
+            if isinstance(line, LinkLine):
+                if str(line.role or "").lower() not in ("work", "tracking"):
+                    continue
+                add(line.ref)
+                continue
+            if not isinstance(line, (AssignLine, PhaseLine)):
+                continue
+            token = str(getattr(line, "ref", "") or "").strip()
+            link = None
+            if topic is not None:
+                if token.upper().startswith("L") and hasattr(topic, "link"):
+                    link = topic.link(token.upper())
+                if link is None:
+                    parsed = parse_ref(token, repo=default_repo or None)
+                    if parsed is not None:
+                        for candidate in getattr(topic, "links", []) or []:
+                            if candidate.provider == "github" and candidate.ref == parsed.ref:
+                                link = candidate
+                                break
+            if link is not None:
+                add(link.ref)
+            else:
+                add(token)
+        return out
+
+    async def _ensure_inherited_approvals(self, topic: Any, lines: list,
+                                          default_repo: str) -> List[Tuple[str, int]]:
+        """Record inherited approval for referenced GitHub items with an approved parent."""
+        from swarmly.state import approvals as approvals_mod
+        from swarmly.state.records import now_iso
+        store = self.store
+        if store is None or not getattr(store, "ready", False) or not lines:
+            return []
+        items = self._github_items_in_lines(topic, lines, default_repo)
+        if not items:
+            return []
+        swarm = self._swarm_config_logins()
+        if not swarm:
+            return []
+        out: List[Tuple[str, int]] = []
+        for repo, number in items:
+            if approvals_mod.is_denied(store, repo, number):
+                continue
+            if approvals_mod.is_approved(store, repo, number):
+                continue
+            meta = await self._github_item_meta(repo, number)
+            if meta is None:
+                continue
+            parent = approvals_mod.inherits_approval(
+                store, repo, number, body=meta.get("body") or "",
+                author=meta.get("author") or "", swarm_logins=swarm)
+            if parent is None:
+                continue
+            ok = await approvals_mod.record_approval(
+                store, repo, number, by=f"github:{meta.get('author') or ''}",
+                source="inherited", at=now_iso(self.clock),
+                inherited_from=f"{repo.lower()}#{int(parent)}")
+            if ok:
+                out.append((repo, number))
+        return out
+
+    def _admin_work_request_event(self, event: Any) -> bool:
+        """Whether *event* is a real admin Telegram message in a topic (rule 1, #1014)."""
+        if event is None:
+            return False
+        if getattr(event, "author_is_bot", False) or getattr(event, "self_task", False) \
+                or getattr(event, "from_model", False) \
+                or getattr(event, "handoff_relay", False):
+            return False
+        if getattr(event, "thread_id", None) is None:
+            return False
+        home = int(getattr(self.channel.config.identity, "home_channel_id", 0) or 0)
+        if home and int(getattr(event, "chat_id", 0) or 0) != home:
+            return False
+        checker = getattr(self.channel, "_is_admin_event", None)
+        if callable(checker):
+            try:
+                if not checker(event):
+                    return False
+            except Exception:                      # noqa: BLE001 - fail closed
+                return False
+        else:
+            is_admin = getattr(self.channel.config, "is_admin", None)
+            if not callable(is_admin) or not is_admin(getattr(event, "author_id", None)):
+                return False
+        raw = getattr(event, "raw", None)
+        if raw is not None and (
+                getattr(raw, "forward_origin", None) is not None
+                or getattr(raw, "forward_date", None) is not None
+                or getattr(raw, "is_automatic_forward", False) or getattr(raw, "via_bot", None)):
+            return False
+        return True
+
+    @staticmethod
+    def _admin_request_text(event: Any) -> str:
+        """The admin's own words, with any Telegram quote of another message removed."""
+        text = str(getattr(event, "text", "") or "")
+        raw = getattr(event, "raw", None)
+        quote = getattr(raw, "quote", None) if raw is not None else None
+        quoted = getattr(quote, "text", None) if quote is not None else None
+        if isinstance(quoted, str) and quoted.strip():
+            clean = quoted.strip()
+            if text.strip() == clean:
+                return ""
+            if clean in text:
+                text = text.replace(clean, " ")
+        return text
+
+    async def approve_turn_filed_items(self, event: Any, text: str, *,
+                                       started_at: Optional[float] = None,
+                                       ended_at: Optional[float] = None
+                                       ) -> List[Tuple[str, int]]:
+        """Approve issues a swarm account filed during the admin-request answering turn (#1014).
+
+        Only a real admin work request in this topic qualifies.  The item must be a GitHub
+        issue (not a PR), opened by a configured swarm account in this topic's own project
+        repo during the turn, and must not already be denied; anything unreadable stays
+        refused.
+        """
+        from swarmly.state import approvals as approvals_mod
+        from swarmly.state.links import parse_lines_with_refusals
+        from swarmly.state.records import now_iso
+        store = self.store
+        if store is None or not getattr(store, "ready", False) or not (text or "").strip():
+            return []
+        if not self._admin_work_request_event(event):
+            return []
+        if not approvals_mod.is_work_request(self._admin_request_text(event)):
+            return []
+        chat_id = int(getattr(event, "chat_id", 0) or 0)
+        thread_id = int(getattr(event, "thread_id"))
+        repo = self._topic_project_repo(chat_id, thread_id)
+        if not repo:
+            return []
+        lines, _refused = parse_lines_with_refusals(text or "")
+        if not lines:
+            return []
+        name = ""
+        topics = getattr(self.channel, "topics", None)
+        if topics is not None and callable(getattr(topics, "name", None)):
+            try:
+                name = topics.name(chat_id, thread_id) or ""
+            except Exception:                      # noqa: BLE001
+                name = ""
+        topic = self._ops(thread_id).topic(thread_id, name)
+        items = self._github_items_in_lines(topic, lines, repo)
+        if not items:
+            return []
+        swarm = self._swarm_config_logins()
+        if not swarm:
+            return []
+        start = time.time() if started_at is None else float(started_at)
+        end = time.time() if ended_at is None else float(ended_at)
+        author_id = getattr(event, "author_id", None)
+        by = f"admin:{author_id}" if author_id is not None else "admin"
+        from_message = {
+            "chat_id": chat_id,
+            "thread_id": thread_id,
+            "message_id": getattr(event, "message_id", None),
+            "author_id": author_id,
+        }
+        out: List[Tuple[str, int]] = []
+        for repo_i, number in items:
+            if str(repo_i).lower() != str(repo).lower():
+                continue
+            if approvals_mod.is_denied(store, repo_i, number):
+                continue
+            if approvals_mod.is_approved(store, repo_i, number):
+                continue
+            meta = await self._github_item_meta(repo_i, number)
+            if meta is None or meta.get("is_pr"):
+                continue
+            login = str(meta.get("author") or "").strip().lower()
+            if login not in swarm:
+                continue
+            created = self._parse_iso_epoch(meta.get("created_at"))
+            if created is None:
+                continue
+            if created < start - self.TURN_CREATED_SKEW_SECONDS:
+                continue
+            if created > end + self.TURN_CREATED_SKEW_SECONDS:
+                continue
+            ok = await approvals_mod.record_approval(
+                store, repo_i, number, by=by, source="admin-topic-request",
+                at=now_iso(self.clock), from_message=from_message)
+            if ok:
+                out.append((repo_i, number))
+        return out
+
     async def ensure_legacy_approvals(self) -> bool:
         """Snapshot pre-upgrade work/tracking links once (#971 point 3)."""
         from swarmly.state import approvals as approvals_mod
@@ -1377,6 +1713,9 @@ class StateLink:
                 await store.refresh()
                 await self.ensure_legacy_approvals()
                 topic = ops.topic(thread_id, name)
+                await self._ensure_inherited_approvals(
+                    topic, lines, ops.repo_for(topic)
+                    or self.registry._repo(thread_id) or "")
                 start = len(topic.history)
                 done = ops.apply(topic, lines, by)
                 refused_done_items = self._refused_phase_done_items(topic, lines, done)
@@ -2680,8 +3019,12 @@ class StateLink:
             await store.refresh()
             await self.ensure_legacy_approvals()
             topic = ops.topic(int(thread_id), name)
+            work_line = LinkLine(ref=ref, role="work", title=title)
+            await self._ensure_inherited_approvals(
+                topic, [work_line], ops.repo_for(topic)
+                or self.registry._repo(int(thread_id)) or "")
             start = len(topic.history)
-            done = ops.apply(topic, [LinkLine(ref=ref, role="work", title=title)], by)
+            done = ops.apply(topic, [work_line], by)
             if done and str(done[0]).startswith("refused"):
                 return False, str(done[0]).split(":", 1)[-1].strip()
             try:
@@ -3013,6 +3356,7 @@ class StateLink:
                             topic = ops.topic(thread_id, name)   # moved writes changed it
                         lines = parse_lines(
                             "\n".join(f"LINK: {ref} as work" for ref in remaining))
+                        await self._ensure_inherited_approvals(topic, lines, repo)
                         start = len(topic.history)
                         done = ops.apply(topic, lines, by)
                         refusals = self._line_refusals(lines, done)
@@ -3292,11 +3636,18 @@ class StateLink:
                             event.thread_id,
                             self.channel.topics.name(event.chat_id, event.thread_id) or "")
                         start = len(topic.history)
+                    await self._ensure_inherited_approvals(
+                        topic, ready, repo or ops.repo_for(topic)
+                        or self.registry._repo(event.thread_id) or "")
                     said = "; ".join(ops.apply(topic, ready, by)) or "nothing to link"
             elif command == "unlink" and args:
                 said = ops.unlink_agent(topic, args[0].lstrip("@"), by)
             elif command == "phase" and len(args) == 2:
-                said = "; ".join(ops.apply(topic, [PhaseLine(args[0], args[1].lower())], by))
+                phase_line = PhaseLine(args[0], args[1].lower())
+                await self._ensure_inherited_approvals(
+                    topic, [phase_line], ops.repo_for(topic)
+                    or self.registry._repo(event.thread_id) or "")
+                said = "; ".join(ops.apply(topic, [phase_line], by))
             else:
                 return ("Usage: /link @bot | /link <ref> [as work|reference|tracking], "
                         "/unlink @bot, /phase <ref|L1> <phase>")
