@@ -976,6 +976,9 @@ class HomeCardOwnerRewriteTests(HomeCase):
             await succ.state_link.beat(now=self.clock())
             await self.drain(succ)
             self.assertEqual(len(succ.bot.sent), 1, succ.bot.sent)
+            # The lease holder records the shared stand-in while Hermes is frozen.
+            await home.state_link.store.write(K.topic_standin(HOME), {
+                "coordinator": "Hermes", "stand_in": "Antigravity", "at": self.clock()})
             # The old owner itself rewrites its superseded record back to open.
             await home.state_link.store.write(K.home_card(old_id), {
                 "id": old_id, "project": "app", "repo": REPO, "chat_id": GROUP,
@@ -999,38 +1002,43 @@ class HomeCardOwnerRewriteTests(HomeCase):
 
 
 class HomeCardMarkerSecurityTests(HomeCase):
-    def test_developer_and_outsider_markers_cannot_block_a_legitimate_card(self):
+    def test_developer_reviewer_and_outsider_markers_cannot_block_a_legitimate_card(self):
         members = {"Hermes": {"roles": ["coordinator"]},
                    "Mallory": {"roles": ["developer"]},
+                   "Rita": {"roles": ["reviewer"]},
                    "Codex": {"roles": ["developer"]}}
         topic_members = {
             (None, HOME): {"Hermes": {"roles": ["coordinator"]},
-                           "Mallory": {"roles": ["developer"]}},
+                           "Mallory": {"roles": ["developer"]},
+                           "Rita": {"roles": ["reviewer"]}},
             (None, TOPIC): {"Hermes": {"roles": ["coordinator"]},
-                            "Mallory": {"roles": ["developer"]}},
+                            "Rita": {"roles": ["reviewer"]}},
         }
         home = self.make_channel("Hermes", members=members,
                                  topic_members=topic_members, role="coordinator")
         mallory = self.make_channel("Mallory", members=members,
                                     topic_members=topic_members, role="developer")
+        rita = self.make_channel("Rita", members=members,
+                                 topic_members=topic_members, role="reviewer")
         eve = self.make_channel("Eve", role="developer")
-        self.start(home, mallory, eve)
+        self.start(home, mallory, rita, eve)
 
         async def go():
             await home.state_link.store.claim_lease(10 ** 6)
             await self.seed_project(home.state_link.store, members=members,
                                     topic_members=topic_members)
-            for ch in (home, mallory, eve):
+            for ch in (home, mallory, rita, eve):
                 await ch.state_link.store.refresh()
                 ch._rebuild_router()
             await self.seed_topics(home.state_link.store, linked=False, approved=True)
             await home.state_link.store.write(K.approval(REPO, 12), None)
-            for ch in (home, mallory, eve):
+            for ch in (home, mallory, rita, eve):
                 await ch.state_link.store.refresh()
                 ch._rebuild_router()
-            for ch in (home, mallory, eve):
+            for ch in (home, mallory, rita, eve):
                 ch._presence.note(Pulse(alias="Hermes", at=self.clock()))
                 ch._presence.note(Pulse(alias="Mallory", at=self.clock()))
+                ch._presence.note(Pulse(alias="Rita", at=self.clock()))
             project = home.effective_projects()["app"]
             await home.post_monitoring_card(
                 project=project, kind=cards_mod.APPROVAL,
@@ -1041,20 +1049,89 @@ class HomeCardMarkerSecurityTests(HomeCase):
                            flatten(home.bot.sent[-1]["reply_markup"])
                            if label == cards_mod.APPROVE_LABEL)
             card_id = approve.split(":")[2]
-            # A developer member and an outsider each write markers for the live card.
-            await mallory.state_link.store.write(K.home_card_superseded("Mallory", card_id), {
-                "card_id": card_id, "by": "Mallory", "at": self.clock(),
-                "superseded_by": "",
-            })
-            await eve.state_link.store.write(K.home_card_superseded("Eve", card_id), {
-                "card_id": card_id, "by": "Eve", "at": self.clock(),
-                "superseded_by": "fake",
-            })
+            # A developer, a non-standin reviewer and an outsider each write a complete
+            # self-asserted marker + issued-card proof for the live card.
+            for alias, channel in (("Mallory", mallory), ("Rita", rita), ("Eve", eve)):
+                fake = f"fake-{alias.lower()}"
+                await channel.state_link.store.write(K.home_card(fake), {
+                    "id": fake, "project": "app", "repo": REPO, "chat_id": GROUP,
+                    "thread_id": HOME, "state": "open", "owner": alias,
+                    "items": ["#12 Fix login (issue)"], "item_states": {},
+                    "supersedes": card_id,
+                })
+                await channel.state_link.store.write(K.home_card_issued(alias, fake), {
+                    "id": fake, "owner": alias, "by": alias, "project": "app",
+                    "repo": REPO, "chat_id": GROUP, "thread_id": HOME,
+                    "items": ["#12 Fix login (issue)"], "supersedes": card_id,
+                    "at": self.clock(),
+                })
+                await channel.state_link.store.write(
+                    K.home_card_superseded(alias, card_id), {
+                        "card_id": card_id, "by": alias, "at": self.clock(),
+                        "superseded_by": fake,
+                    })
             await home.state_link.store.refresh()
             answer = await home.handle_topic_card_press(approve, ADMIN_ID)
             await self.drain(home)
             self.assertTrue(approvals_mod.is_approved(
                 home.state_link.store, REPO, 12),
                 f"a non-coordinator marker blocked a legitimate card: {answer}")
+
+        run(go())
+
+    def test_authorized_standin_marker_without_issued_proof_cannot_block(self):
+        members = {"Hermes": {"roles": ["coordinator"]},
+                   "Rita": {"roles": ["reviewer"]}}
+        topic_members = {
+            (None, HOME): {"Hermes": {"roles": ["coordinator"]},
+                           "Rita": {"roles": ["reviewer"]}},
+            (None, TOPIC): {"Hermes": {"roles": ["coordinator"]},
+                            "Rita": {"roles": ["reviewer"]}},
+        }
+        home = self.make_channel("Hermes", members=members,
+                                 topic_members=topic_members, role="coordinator")
+        rita = self.make_channel("Rita", members=members,
+                                 topic_members=topic_members, role="reviewer")
+        self.start(home, rita)
+
+        async def go():
+            await home.state_link.store.claim_lease(10 ** 6)
+            await self.seed_project(home.state_link.store, members=members,
+                                    topic_members=topic_members)
+            for ch in (home, rita):
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            await self.seed_topics(home.state_link.store, linked=False, approved=True)
+            await home.state_link.store.write(K.approval(REPO, 12), None)
+            for ch in (home, rita):
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            for ch in (home, rita):
+                ch._presence.note(Pulse(alias="Hermes", at=self.clock()))
+                ch._presence.note(Pulse(alias="Rita", at=self.clock()))
+            # Rita is the recorded stand-in, hence an authorised coordinator alias, but
+            # writes a marker naming a successor card with no alias-owned issued proof.
+            await home.state_link.store.write(K.topic_standin(HOME), {
+                "coordinator": "Hermes", "stand_in": "Rita", "at": self.clock()})
+            project = home.effective_projects()["app"]
+            await home.post_monitoring_card(
+                project=project, kind=cards_mod.APPROVAL,
+                items=["#12 Fix login (issue)"],
+                text="1 new GitHub item in app needs approval.",
+                repo=REPO, chat_id=GROUP, thread_id=HOME)
+            approve = next(data for label, data in
+                           flatten(home.bot.sent[-1]["reply_markup"])
+                           if label == cards_mod.APPROVE_LABEL)
+            card_id = approve.split(":")[2]
+            await rita.state_link.store.write(K.home_card_superseded("Rita", card_id), {
+                "card_id": card_id, "by": "Rita", "at": self.clock(),
+                "superseded_by": "fake-no-proof",
+            })
+            await home.state_link.store.refresh()
+            answer = await home.handle_topic_card_press(approve, ADMIN_ID)
+            await self.drain(home)
+            self.assertTrue(approvals_mod.is_approved(
+                home.state_link.store, REPO, 12),
+                f"a marker without issued-card proof blocked a legitimate card: {answer}")
 
         run(go())

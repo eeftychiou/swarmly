@@ -22077,34 +22077,16 @@ class AgentChannel:
             return False
         return True
 
-    def _marker_writer_coordinator_capable(self, project: Any, writer: str,
-                                           home_chat: int, home_thread: Any) -> bool:
-        """Whether *writer* can be a home-coordinator successor for marker purposes."""
-        from swarmly.state import keys as K
-        if writer in self._home_coordinator_aliases(project, home_chat, home_thread):
-            return True
-        members = self._topic_members(project, int(home_chat), int(home_thread)) or {}
-        for alias, spec in members.items():
-            if K.norm(alias) != writer:
-                continue
-            roles = (spec.get("roles") if isinstance(spec, dict)
-                     else getattr(spec, "roles", None)) or []
-            if isinstance(roles, str):
-                roles = [roles]
-            names = [str(role).strip().lower() for role in roles if str(role).strip()]
-            if names and all(role_rules.compatible("coordinator", role) for role in names):
-                return True
-        return False
-
     def _card_superseded_marker(self, card: cards_mod.Card, project: Any,
                                 home_chat: int, home_thread: Any) -> bool:
         """Whether a real successor recorded that *card* was superseded (#983).
 
-        A marker counts only when it was written by a coordinator-capable project bot other
-        than the old owner, names the next card, and is backed by that writer's own
-        alias-owned ``home-card-issued`` proof for the successor card (its fields match the
-        trusted project/home topic and it supersedes this card). Both keys are owned by the
-        successor's alias, so the old owner cannot write, overwrite or delete them.
+        Only the shared current/stand-in home coordinator (``_home_coordinator_aliases``:
+        roster coordinator, current routing coordinator, coordinator-role member or the
+        lease holder's recorded stand-in) may mint a marker. The marker must name its
+        successor card in ``superseded_by``; that card's alias-owned issued proof (and its
+        shared ``home-card`` record when present) must match the trusted project/repo/home
+        topic, be owned and written by the marker writer, and supersede this card.
         """
         from swarmly.state import keys as K
         store = self._message_store()
@@ -22114,7 +22096,7 @@ class AgentChannel:
             keys = list(store.keys(K.HOME_CARD_SUPERSEDED_PREFIX))
         except Exception:                              # noqa: BLE001
             return False
-        aliases = self._project_bot_aliases(project, int(card.chat_id), int(home_thread))
+        aliases = self._home_coordinator_aliases(project, int(home_chat), int(home_thread))
         old_owner = K.norm(card.owner or "")
         want_repo = K.norm(getattr(project, "repo", "") or "")
         want_project = str(getattr(project, "key", "") or "")
@@ -22126,9 +22108,6 @@ class AgentChannel:
             if not writer or writer == old_owner or writer not in aliases:
                 continue
             if self._message_entry_writer(store, key) != writer:
-                continue
-            if not self._marker_writer_coordinator_capable(
-                    project, writer, int(home_chat), int(home_thread)):
                 continue
             try:
                 payload = store.read(key)
@@ -22173,6 +22152,24 @@ class AgentChannel:
             if not proof_items or any(not re.match(r"^#\d+\b", label.strip())
                                       for label in proof_items):
                 continue
+            # The issued proof is alias-owned (the old owner cannot delete/tamper it);
+            # also check the shared successor card record when it is present and ours.
+            new_key = K.home_card(new_id)
+            try:
+                new_rec = store.read(new_key)
+            except Exception:                          # noqa: BLE001
+                new_rec = None
+            if isinstance(new_rec, dict):
+                same_owner = K.norm(new_rec.get("owner") or "") == writer
+                same_writer = self._message_entry_writer(store, new_key) == writer
+                same_supersedes = str(new_rec.get("supersedes") or "") == card.id
+                if same_owner and same_writer and not same_supersedes:
+                    continue
+                if same_owner and same_writer and same_supersedes:
+                    if not self._valid_home_card_record(
+                            store, new_key, new_rec, project, int(home_chat),
+                            int(home_thread)):
+                        continue
             return True
         return False
 
@@ -22377,6 +22374,15 @@ class AgentChannel:
                 except Exception:                      # noqa: BLE001
                     logger.warning("home cards: could not store successor proof for %s",
                                    new_id, exc_info=True)
+            if new_id:
+                new_rec = store.read(K.home_card(new_id))
+                if isinstance(new_rec, dict):
+                    new_rec = dict(new_rec)
+                    new_rec["supersedes"] = cid
+                    try:
+                        await store.write(K.home_card(new_id), new_rec)
+                    except Exception:                  # noqa: BLE001
+                        pass
             try:
                 await store.write(marker_key, dict(marker, superseded_by=new_id))
             except Exception:                          # noqa: BLE001
@@ -22389,15 +22395,6 @@ class AgentChannel:
                 await store.write(key, old)
             except Exception:                          # noqa: BLE001
                 pass
-            if new_id:
-                new_rec = store.read(K.home_card(new_id))
-                if isinstance(new_rec, dict):
-                    new_rec = dict(new_rec)
-                    new_rec["supersedes"] = cid
-                    try:
-                        await store.write(K.home_card(new_id), new_rec)
-                    except Exception:                  # noqa: BLE001
-                        pass
             changed += 1
         return changed
 
