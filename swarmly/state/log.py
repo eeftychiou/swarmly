@@ -356,9 +356,6 @@ class StateLog:
         allowed = set(coordinators)
         if entry is not None and entry.writer:
             allowed.add(K.norm(entry.writer))
-        updated = K.norm(str(previous.get("updated_by") or ""))
-        if updated:
-            allowed.add(updated)
         if lease_holder:
             allowed.add(lease_holder)
         allowed |= setup

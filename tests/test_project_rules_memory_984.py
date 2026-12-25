@@ -20,11 +20,14 @@ from swarmly.telegram import control as control_mod
 from swarmly.telegram import topic_cards as cards_mod
 from swarmly.telegram.config import ProjectSettings
 from swarmly.telegram.desk.actions import DeskActions
+from swarmly.telegram.desk.state import DeskState
 from swarmly.telegram.presence import Pulse
+from swarmly.state.telegram_store import TelegramStore
 from swarmly.telegram.projects import project_to_record
 from tests.aio import run
 from tests.gitenv import git_env
 from tests.test_desk_web import desk_config, real_state
+from tests.test_state_store import FakeIO
 from tests.test_home_coordinator_983 import (GROUP, HOME, ISSUE, REPO, TOPIC, HomeCase,
                                              SessionRuntime)
 from tests.test_topic_cards import flatten
@@ -426,7 +429,7 @@ class ProjectMemoryTests(RulesMemoryCase):
                 "memory": "Facts:\n- " + ("FORGED FACT BY MALLORY. " * 300),
                 "members": {"Mallory": {"roles": ["coordinator"]}},
                 "topic_members": {str(HOME): {"Mallory": {"roles": ["coordinator"]}}},
-                "home_topic": HOME,
+                "home_topic": HOME, "updated_by": "Hermes",
             }
             written = await mallory.state_link.store.write(K.project("app"), forged)
             self.assertFalse(written.applied, written)
@@ -508,6 +511,11 @@ class ProjectMemoryTests(RulesMemoryCase):
             await self.drain(succ)
             rec = home.state_link.store.read(K.project("app")) or {}
             self.assertIn("Roster fact.", str(rec.get("memory") or ""))
+            await succ.handle_event(self.admin("/project rules app Roster rule",
+                                              message_id=632))
+            await self.drain(succ)
+            rec = home.state_link.store.read(K.project("app")) or {}
+            self.assertEqual(rec.get("rules"), "Roster rule")
 
             # Now a recorded stand-in on a Hermes-owned project record.
             rec = dict(rec)
@@ -641,6 +649,70 @@ class ProjectMemoryTests(RulesMemoryCase):
             self.assertEqual(rec.get("rules"), "Dashboard rule")
 
         run(go())
+
+    def test_desk_rules_and_memory_restore_reach_worker_by_desk_user_id(self):
+        desk_id = 888
+        home, _adapter = self.make_home()
+        home.config.desk = SimpleNamespace(user_id=desk_id)
+
+        async def go():
+            with tempfile.TemporaryDirectory() as tmp:
+                desk_store = TelegramStore(
+                    "swarmdeskbot", FakeIO(self.group, "swarmdeskbot"), clock=self.clock)
+                self.group.stores["swarmdeskbot"] = desk_store
+                desk_state = DeskState(desk_config(tmp), clock=self.clock, store=desk_store)
+                await home.state_link.store.start()
+                await home.state_link.store.claim_lease(10 ** 6)
+                await desk_store.start()
+                await desk_state.start()
+                await self.seed_project(home.state_link.store)
+                await home.state_link.store.refresh()
+                home._rebuild_router()
+                rec = dict(home.state_link.store.read(K.project("app")) or {})
+                old = "Facts:\n- Safe desk fact. [files: app.py] [commit: deadbeef]"
+                rec["memory"] = old
+                rec["memory_versions"] = [{
+                    "version": 1, "at": "2026-12-25T00:00:00Z", "by": "Hermes",
+                    "text": old,
+                }]
+                await home.state_link.store.write(K.project("app"), rec)
+
+                async def note(_text):
+                    return None
+
+                actions = DeskActions(desk_config(tmp), state=desk_state, send_note=note)
+                self.group.stores.pop("Hermes", None)
+                captured = []
+                self.group.deliver = lambda author, mid, text, data=None, hold_for=None:                     captured.append((author, mid, text))
+
+                answer = await actions.act({"action": "project.rules", "target": "app",
+                                            "value": "Two-store rule"})
+                self.assertTrue(answer["ok"], answer)
+                self._deliver_worker(home, captured, desk_id)
+                await home.state_link.store.refresh()
+                rec = home.state_link.store.read(K.project("app")) or {}
+                self.assertEqual(rec.get("rules"), "Two-store rule")
+
+                captured.clear()
+                restored = await actions.act({"action": "project.memory", "target": "app",
+                                              "value": "restore 1"})
+                self.assertTrue(restored["ok"], restored)
+                self._deliver_worker(home, captured, desk_id)
+                await home.state_link.store.refresh()
+                rec = home.state_link.store.read(K.project("app")) or {}
+                self.assertIn("Safe desk fact.", str(rec.get("memory") or ""))
+
+        run(go())
+
+    def _deliver_worker(self, home, captured, desk_id):
+        from swarmly.telegram.wire import parse_message
+        self.assertTrue(captured)
+        for _author, mid, text in captured:
+            envelope, _body = parse_message(text)
+            ev = event(text, author_id=desk_id, username="SwarmDeskBot", is_bot=True,
+                       message_id=mid)
+            ev.raw = SimpleNamespace(date=self.clock())
+            self.assertTrue(home.state_link.on_machine(envelope, ev))
 
     def test_new_project_is_surveyed_once_and_draft_appears_in_home(self):
         home, adapter = self.make_home()
