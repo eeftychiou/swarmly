@@ -512,8 +512,22 @@ class StateLog:
                 "ops": [{**o.to_wire(), "pos": o.pos, "at": o.at} for o in self.ops]}
 
     @classmethod
-    def load(cls, data: Dict[str, Any]) -> "StateLog":
+    def load(cls, data: Dict[str, Any], *,
+             desk_writers: Optional[Iterable[str]] = None,
+             project_setup_writers: Optional[Dict[str, Iterable[str]]] = None) -> "StateLog":
+        """Load the local cache, with any trusted writer sets in force before its ops fold.
+
+        The cache's ``ops`` can still hold project-record writes the trusted writers made;
+        setting the sets before ``add_all`` keeps those ops from being wrongly rejected
+        (#1011).
+        """
         log = cls.from_snapshot(data.get("base"))
+        if desk_writers:
+            log.desk_writers = {K.norm(name) for name in desk_writers}
+        if project_setup_writers:
+            log.project_setup_writers = {
+                str(key): {K.norm(name) for name in names}
+                for key, names in project_setup_writers.items()}
         log.add_all(Op.from_wire(o, pos=o["pos"], at=o["at"]) for o in data.get("ops") or [])
         return log
 

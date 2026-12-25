@@ -116,17 +116,14 @@ class StateStore:
         cached = self._read_cache()
         if cached is not None:
             try:
-                loaded = StateLog.load(cached)
+                # #1011: the trusted-writer sets are process-local config, never in the
+                # snapshot or cache; give them to the cache fold so cached ops replay rightly.
+                self.log = StateLog.load(
+                    cached,
+                    desk_writers=self.log.desk_writers,
+                    project_setup_writers=self.log.project_setup_writers)
             except (ValueError, KeyError, TypeError):
                 logger.warning("state: the local cache is unreadable; ignoring it")
-            else:
-                # #1011: the trusted-writer sets are process-local config, never in the
-                # snapshot or cache; keep them when the cache replaces the log object.
-                loaded.desk_writers = set(self.log.desk_writers)
-                loaded.project_setup_writers = {
-                    key: set(names)
-                    for key, names in self.log.project_setup_writers.items()}
-                self.log = loaded
         await self._load_snapshot()
         await self.refresh()
         self.ready = True
