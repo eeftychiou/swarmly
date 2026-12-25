@@ -317,11 +317,13 @@ class StateLog:
 
         ``project/<key>`` stays ANYONE-writable so a bot handling an admin command can save
         it, but a forged record from another bot must not replace the roster, rules or memory.
-        Creation needs the live lease holder or the desk; replacing a record needs a
-        coordinator of the record in force before the op (project members, the home topic's
-        roster, or the recorded stand-in), its previous writer/``updated_by``, the lease
-        holder, or the desk. A record is never granted authority by its own new value: the
-        check reads the record and stand-in in force before this op.
+        The desk and the live lease holder may write. Creating a record with no previous value
+        also needs a configured coordinator for that project (``project_setup_writers``), which
+        is bootstrap-only: replacing a record needs a coordinator of the record in force before
+        the op (project members, the home topic's roster, or the recorded stand-in), its
+        previous writer, the lease holder, or the desk. A record is never granted authority by
+        its own new value or its ``updated_by`` field: the check reads the record and stand-in
+        in force before this op.
         """
         desk = {K.norm(name) for name in self.desk_writers}
         if op.writer in desk:
@@ -510,8 +512,22 @@ class StateLog:
                 "ops": [{**o.to_wire(), "pos": o.pos, "at": o.at} for o in self.ops]}
 
     @classmethod
-    def load(cls, data: Dict[str, Any]) -> "StateLog":
+    def load(cls, data: Dict[str, Any], *,
+             desk_writers: Optional[Iterable[str]] = None,
+             project_setup_writers: Optional[Dict[str, Iterable[str]]] = None) -> "StateLog":
+        """Load the local cache, with any trusted writer sets in force before its ops fold.
+
+        The cache's ``ops`` can still hold project-record writes the trusted writers made;
+        setting the sets before ``add_all`` keeps those ops from being wrongly rejected
+        (#1011).
+        """
         log = cls.from_snapshot(data.get("base"))
+        if desk_writers:
+            log.desk_writers = {K.norm(name) for name in desk_writers}
+        if project_setup_writers:
+            log.project_setup_writers = {
+                str(key): {K.norm(name) for name in names}
+                for key, names in project_setup_writers.items()}
         log.add_all(Op.from_wire(o, pos=o["pos"], at=o["at"]) for o in data.get("ops") or [])
         return log
 
