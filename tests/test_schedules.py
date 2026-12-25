@@ -161,7 +161,7 @@ class ScheduleRecordTests(unittest.TestCase):
         self.assertEqual(spec.on_miss, "skip_notify")
         self.assertIsNone(spec.last_run)
         self.assertIsNone(spec.last_status)
-        for status in ("ok", "missed", "skipped", "refused", "failed"):
+        for status in ("claimed", "ok", "missed", "skipped", "refused", "failed"):
             ok = records.ScheduleSpec.from_dict(_one_off(last_status=status,
                                                          last_run=FIRE_AT))
             self.assertEqual(ok.last_status, status)
@@ -186,6 +186,11 @@ class ScheduleRecordTests(unittest.TestCase):
         for good in ("admin", "admin:42", "admin@example"):
             self.assertEqual(records.ScheduleSpec.from_dict(
                 _one_off(created_by=good)).created_by, good)
+        self.assertEqual(records.ScheduleSpec.from_dict(_one_off()).runs, 0)
+        self.assertEqual(records.ScheduleSpec.from_dict(_one_off(runs=3)).runs, 3)
+        for bad in (-1, True, "1", 1.5, None):
+            with self.subTest(runs=bad), self.assertRaises(records.RecordError):
+                records.ScheduleSpec.from_dict(_one_off(runs=bad))
 
 
 class ScheduleKeyTests(unittest.TestCase):

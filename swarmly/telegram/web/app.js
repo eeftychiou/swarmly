@@ -963,6 +963,34 @@ function inboxBoard(inbox) {
 }
 
 
+function scheduleBoard(state) {
+  const box = document.getElementById("schedule-rows");
+  if (!box) return;
+  box.replaceChildren();
+  const rows = state.schedules;
+  if (rows === null || rows === undefined) {
+    box.append(el("p", "note", "schedules are not read on this bot"));
+    return;
+  }
+  if (!rows.length) {
+    box.append(el("p", "note", "no schedules"));
+    return;
+  }
+  rows.forEach((job) => {
+    const when = job.fire_at ? "once at " + job.fire_at : "daily at " + job.at + " UTC";
+    const parts = [job.id, job.action, "\u2192 " + job.target, when];
+    if (job.until) parts.push("until " + job.until);
+    if (job.max_runs !== null && job.max_runs !== undefined) {
+      parts.push("max " + job.max_runs + " runs");
+    }
+    if (job.runs) parts.push(job.runs + " run(s)");
+    if (job.last_status) {
+      parts.push(job.last_status + (job.last_run ? " @ " + job.last_run : ""));
+    }
+    box.append(el("div", "row", parts.join(" \u00b7 ")));
+  });
+}
+
 function render(state) {
   // #481: an open dropdown cannot be redrawn without closing it, so the redraw waits for the
   // pick. The state the tick fetched is kept and drawn on release: held, not skipped.
@@ -986,6 +1014,7 @@ function render(state) {
   (state.bots || []).forEach((bot) => bots.append(card(bot, state)));
 
   roundBoard(state);
+  scheduleBoard(state);
 
   const cards = document.getElementById("topic-cards");
   cards.replaceChildren();
