@@ -50,7 +50,9 @@ class DeskChannel:
         self.clock = clock
         home = config.home_channel_id
         self.config = SimpleNamespace(
-            identity=SimpleNamespace(alias=_alias_for(config.name), name=config.name,
+            # The desk is not a swarm bot: its project-record writes use the fixed
+            # ``desk`` writer the store's project provenance rule allows (#984).
+            identity=SimpleNamespace(alias="desk", name=config.name,
                                      home_channel_id=home, role=None),
             state=StateSettings(backend="telegram", mode="shadow", heartbeat_minutes=10,
                                 dir=str(config.state_dir)),

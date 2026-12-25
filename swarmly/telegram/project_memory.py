@@ -31,6 +31,7 @@ _OPEN = re.compile(r"(?m)^[ \t]*" + re.escape(PROJECT_MEMORY) + r"[ \t]*$", re.I
 _CLOSE = re.compile(r"(?m)^[ \t]*" + re.escape(END_PROJECT_MEMORY) + r"[ \t]*$", re.I)
 _META = re.compile(r"\s*\[(files|commit|recheck)(?::\s*([^\]]*))?\]\s*$", re.I)
 _DATE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:\s*:\s*|\s+)(.+)$")
+_OID = re.compile(r"^[0-9a-fA-F]{4,40}$")
 _ISSUE_REF = re.compile(r"(?<![A-Za-z0-9_])#(\d+)\b")
 _PATH_TOKEN = re.compile(r"(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+|[A-Za-z0-9_.-]+\.[A-Za-z0-9_.-]+")
 
@@ -56,9 +57,14 @@ class Memory:
 
 
 def rules_of(record: Any) -> str:
-    """The admin's rules from a project record/settings, word for word; "" when unset."""
+    """The admin's rules from a project record/settings, word for word; "" when unset.
+
+    A value over the 2,000-character cap is ignored on read as well as refused on write.
+    """
     raw = record.get("rules") if isinstance(record, Mapping) else getattr(record, "rules", "")
-    return raw if isinstance(raw, str) else ""
+    if not isinstance(raw, str) or len(raw) > RULES_MAX_CHARS:
+        return ""
+    return raw
 
 
 def rules_problem(text: str) -> str:
@@ -114,6 +120,8 @@ def parse_memory(text: str) -> Tuple[Optional[Memory], str]:
         body, files, commit = _metadata(line[2:].strip())
         if not body:
             return None, "an empty memory line is not allowed"
+        if commit and not _OID.fullmatch(commit):
+            return None, "a fact commit must be a hex object id"
         if section == "facts":
             facts.append(Fact(text=body, files=files, commit=commit))
             continue
@@ -239,12 +247,17 @@ def fact_recheck(channel: Any, project: Any, fact: Fact) -> bool:
     """Whether the files *fact* names changed after its commit (unknown counts as changed)."""
     if not fact.files or not fact.commit:
         return False
+    if project is None:
+        return False
+    if not _OID.fullmatch(str(fact.commit or "")):
+        return True
     cwd = str(getattr(project, "cwd", "") or "")
     if not cwd:
         return True
     try:
-        code, out = _git_runner(channel)(cwd, "diff", "--name-only", fact.commit, "--",
-                                         *fact.files, timeout=5)
+        code, out = _git_runner(channel)(
+            cwd, "diff", "--name-only", "--no-ext-diff", "--no-textconv",
+            str(fact.commit), "--", *fact.files, timeout=5)
     except Exception:                                  # noqa: BLE001 - fail safe to recheck
         return True
     if code != 0:
@@ -253,15 +266,45 @@ def fact_recheck(channel: Any, project: Any, fact: Fact) -> bool:
 
 
 def display_memory(channel: Any, project: Any, raw: str) -> str:
-    """The memory as shown to home or the admin: *raw* with facts needing a recheck marked."""
+    """The memory as shown to home or the admin: *raw* with facts needing a recheck marked.
+
+    An invalid or over-cap value is not shown (the caller uses :func:`memory_text_for_record`
+    to fall back to the last valid version instead of trusting a forged/oversized field).
+    """
     raw = str(raw or "").strip()
     if not raw:
         return ""
     memory, _error = parse_memory(raw)
     if memory is None:
-        return raw
+        return ""
+    canonical = render_memory(memory)
+    if memory_size(canonical) > MEMORY_MAX_BYTES:
+        return ""
     marks = [fact_recheck(channel, project, fact) for fact in memory.facts]
     return render_memory(memory, rechecked=marks)
+
+
+def memory_text_for_record(record: Any) -> str:
+    """The valid, within-cap memory text for *record*: current value, else last valid version.
+
+    This keeps a forged/oversized ``memory`` write from being loaded or erasing the live
+    memory on read: invalid/over-cap current values fall back to the newest valid snapshot.
+    """
+    if not isinstance(record, Mapping):
+        return ""
+    raw = record.get("memory")
+    if isinstance(raw, str) and raw.strip():
+        canonical, _error = normalize_memory(raw)
+        if canonical is not None:
+            return canonical
+    for item in reversed(versions_of(record)):
+        text = item.get("text")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        canonical, _error = normalize_memory(text)
+        if canonical is not None:
+            return canonical
+    return ""
 
 
 def _lesson_matches(lesson: Lesson, text: str, issue_numbers: Sequence[str]) -> bool:
@@ -289,8 +332,8 @@ def topic_note(channel: Any, project: Any, *, title: str, brief: str) -> str:
         record = store.read(K.project(str(getattr(project, "key", "") or ""))) or {}
     except Exception:                                  # noqa: BLE001 - no memory is fine
         return ""
-    raw = record.get("memory") if isinstance(record, Mapping) else ""
-    if not isinstance(raw, str) or not raw.strip():
+    raw = memory_text_for_record(record)
+    if not raw:
         return ""
     memory, _error = parse_memory(raw)
     if memory is None or not (memory.facts or memory.lessons):

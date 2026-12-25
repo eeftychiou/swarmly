@@ -7998,30 +7998,24 @@ class AgentChannel:
         """
         if action in ("schedule.add", "schedule.cancel"):
             return self._schedule_control_now(action, value)
-        if action in ("project.monitor", "project.home_coordination",
-                      "project.rules", "project.memory"):
-            # #827 / #980 / #984: a project setting from the desk/page. Only the coordinator
-            # writes the shared record (the setting is swarm-wide, not per bot).
+        if action in ("project.rules", "project.memory"):
+            # #984: the desk's page writes rules/memory through its project-record door and
+            # posts only a short audit note; a note never overwrites the record (the typed
+            # command writes it directly too).
+            return f"accepted: {action} -- audit only; the record was written directly"
+        if action in ("project.monitor", "project.home_coordination"):
+            # #827 / #980: a project switch from the desk/page. Only the coordinator writes
+            # the shared record (the switch is swarm-wide, not per bot).
             if not (self.is_coordinator() or self._answers_for_swarm()):
                 return (f"ignored: {self.config.identity.alias} is not the coordinator")
             try:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
                 return f"failed: {action} needs the transport's event loop"
-            if action == "project.monitor":
-                setter = self._monitor_project_set
-                arg = str(value or "").strip().lower()
-            elif action == "project.home_coordination":
-                setter = self._home_coordination_set
-                arg = str(value or "").strip().lower()
-            elif action == "project.rules":
-                setter = self._project_rules_set
-                arg = self._decode_rules_control_value(value)
-            else:
-                from urllib.parse import unquote
-                setter = self._project_memory_set
-                arg = unquote(str(value or ""))
-            task = loop.create_task(setter(str(target or "").strip(), arg))
+            setter = (self._monitor_project_set if action == "project.monitor"
+                      else self._home_coordination_set)
+            task = loop.create_task(setter(
+                str(target or "").strip(), str(value or "").strip().lower()))
             self._self_tasks.add(task)
             self._self_tasks = {t for t in self._self_tasks if not t.done()}
             return f"accepted: {action}"
@@ -22951,7 +22945,8 @@ class AgentChannel:
         if ok:
             author = str(event.author_id or "0")
             line = press_mod.PressPolicy.log_line(
-                "project.rules", pkey, author, time.time(), done=True, value=text)
+                "project.rules", pkey, author, time.time(), done=True,
+                value="clear" if not text else "set")
             self._notice_soon(format_message(Envelope(
                 type=MessageType.NOTE, to="*", intent="CONTROL",
                 ref=self._alias_ref()), line))
@@ -23034,8 +23029,8 @@ class AgentChannel:
             shown = pm.display_memory(self, project, str(item.get("text") or ""))
             return (f"Project memory for '{pkey}' version {item.get('version')} "
                     f"({item.get('at', '')}, {item.get('by', '')}):\n{shown}")
-        memory = str(record.get("memory") or "")
-        shown = pm.display_memory(self, project, memory) if memory.strip() else ""
+        memory = pm.memory_text_for_record(record)
+        shown = pm.display_memory(self, project, memory) if memory else ""
         lines = [
             f"Project memory for '{pkey}' ({pm.memory_size(memory)}/{pm.MEMORY_MAX_BYTES} "
             f"bytes):",
@@ -26546,9 +26541,9 @@ class AgentChannel:
                 except Exception:                  # noqa: BLE001
                     record = {}
             rules = project_rules(record) if isinstance(record, dict) else ""
-            memory_raw = str(record.get("memory") or "") if isinstance(record, dict) else ""
+            memory_raw = pm.memory_text_for_record(record) if isinstance(record, dict) else ""
             memory = (pm.display_memory(self, project, memory_raw)
-                      if memory_raw.strip() else "")
+                      if memory_raw else "")
             table = hc.render_topic_table(self, project, now=now)
             questions = hc.open_questions(self, project)
             recent: List[str] = []

@@ -794,9 +794,15 @@ def project_home_coordination(record: Any, default: bool = False) -> bool:
 
 
 def project_rules(record: Any) -> str:
-    """The admin's rules for the project (#984); "" by default, up to 2,000 characters."""
+    """The admin's rules for the project (#984); "" by default, up to 2,000 characters.
+
+    A value over the cap is ignored on read as well as refused on write (#984 security).
+    """
+    from swarmly.telegram.project_memory import RULES_MAX_CHARS
     raw = record.get("rules") if isinstance(record, Mapping) else getattr(record, "rules", "")
-    return raw if isinstance(raw, str) else ""
+    if not isinstance(raw, str) or len(raw) > RULES_MAX_CHARS:
+        return ""
+    return raw
 
 
 def project_home_topic(record: Any) -> Optional[int]:

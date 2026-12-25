@@ -260,6 +260,10 @@ class StateLog:
         project = K.lease_of(op.key)
         if project is not None:
             return self._project_lease_refusal(op, project)
+        if K.project_of(op.key) is not None:
+            why = self._project_record_refusal(op)
+            if why is not None:
+                return why
         who = K.owner(op.key)
         if who == K.ANYONE:
             return None
@@ -273,6 +277,47 @@ class StateLog:
         if op.writer != who:
             return f"{op.writer} does not own {op.key}"
         return None
+
+    def _project_record_refusal(self, op: Op) -> Optional[str]:
+        """Whether a ``project/<key>`` write is allowed by the record's provenance (#984).
+
+        ``project/<key>`` stays ANYONE-writable so a bot handling an admin command can save
+        it, but a forged record from another bot must not replace the roster, rules or memory.
+        Once a record exists, only the project's previous coordinator (or the desk's own
+        store writer) may replace it; when no coordinator is named yet, the bot that wrote
+        the record may keep editing it (empty projects and legacy records). A record is never
+        granted authority by its own new value: the check reads the record in force before
+        this op.
+        """
+        if op.writer == "desk":
+            return None
+        entry = self.entries.get(op.key)
+        previous = entry.value if entry is not None and isinstance(entry.value, dict) else None
+        if previous is None:
+            return None
+        members = previous.get("members")
+        coordinators = set()
+        if isinstance(members, dict):
+            for alias, spec in members.items():
+                roles = (spec or {}).get("roles") if isinstance(spec, dict) else None
+                if isinstance(roles, str):
+                    roles = [roles]
+                if any(str(role).strip().lower() == "coordinator" for role in roles or []):
+                    coordinators.add(K.norm(str(alias).lstrip("@")))
+        allowed = set(coordinators)
+        if entry is not None and entry.writer:
+            allowed.add(K.norm(entry.writer))
+        updated = K.norm(str(previous.get("updated_by") or ""))
+        if updated:
+            allowed.add(updated)
+        if op.writer in allowed:
+            return None
+        # A project with no coordinator yet (empty members, legacy record) still lets any
+        # bot write it while commands set it up; once a coordinator exists, only the proven
+        # writers may replace the record.
+        if not coordinators:
+            return None
+        return f"{op.writer} may not change {op.key} (not its coordinator)"
 
     @staticmethod
     def _lease_refusal(op: Op, lease: Lease) -> Optional[str]:

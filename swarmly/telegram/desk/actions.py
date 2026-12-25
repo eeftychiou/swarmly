@@ -34,11 +34,12 @@ from swarmly.state.records import now_iso
 from swarmly.telegram import authority
 from swarmly.telegram import control as control_mod
 from swarmly.telegram import control_press as press_mod
+from swarmly.telegram import project_memory as pm
 from swarmly.telegram import role_rules
 from swarmly.telegram.authority import Principal, PrincipalKind
 from swarmly.telegram.projects import (project_key_for, project_members,
-                                       read_store_projects, repo_owner_name,
-                                       repo_readable)
+                                       project_rules, read_store_projects,
+                                       repo_owner_name, repo_readable)
 from swarmly.telegram.snapshot import Snapshot
 
 logger = logging.getLogger("swarmly.telegram.desk.actions")
@@ -237,6 +238,164 @@ class DeskActions:
         if action in ("project.pause", "project.resume", "project.archive"):
             return await self._project_state(key, action.split(".", 1)[1])
         return await self._project_order(key, value)
+
+    async def _project_setting_action(self, action: str, target: str,
+                                      raw_value: str) -> Dict[str, Any]:
+        """``project.rules`` / ``project.memory`` from the page: validate, then write/read."""
+        link = getattr(self.state, "link", None)
+        store = getattr(link, "store", None)
+        if link is None or store is None or not getattr(store, "ready", False):
+            return self._answer("the desk's store is not readable just now",
+                                refused="not_ready", action=action, target=target)
+        key = str(target or "").strip()
+        if not PROJECT_KEY_RE.fullmatch(key):
+            return self._answer(f"Unknown project '{key}'.",
+                                refused=press_mod.ACTION_REFUSED, action=action, target=key)
+        keys = {str(row.get("key") or "") for row in
+                (self.state.projects() if self.state is not None else [])}
+        if key not in keys:
+            return self._answer(f"Unknown project '{key}'.",
+                                refused=press_mod.ACTION_REFUSED, action=action, target=key)
+        if action == "project.rules":
+            return await self._project_rules_action(key, raw_value)
+        return await self._project_memory_action(key, raw_value)
+
+    async def _send_setting_note(self, action: str, key: str, value: str) -> None:
+        if self.send_note is None:
+            return
+        line = press_mod.PressPolicy.log_line(
+            action, key, str(self.admin_id), self.clock(), done=True, value=value)
+        try:
+            await self.send_note(line)
+        except Exception:                              # noqa: BLE001 - the record is written
+            logger.warning("desk: could not post the %s audit note", action, exc_info=True)
+
+    async def _project_rules_action(self, key: str, raw_value: str) -> Dict[str, Any]:
+        if not str(raw_value or "").strip():
+            return self._answer("Usage: /project rules <key> [<text>|clear]",
+                                refused=press_mod.ACTION_REFUSED,
+                                action="project.rules", target=key)
+        text = "" if str(raw_value).strip().lower() == "clear" else str(raw_value)
+        problem = pm.rules_problem(text)
+        if problem:
+            return self._answer(problem, refused=press_mod.ACTION_REFUSED,
+                                action="project.rules", target=key)
+
+        def build(current: Optional[Dict[str, Any]]
+                  ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            if current is None:
+                return False, None, f"Unknown project '{key}'."
+            if project_rules(current) == text:
+                return False, None, f"Rules for '{key}' are already that text."
+            payload = dict(current)
+            payload["rules"] = text
+            return True, self._stamped(payload), (
+                f"Rules for '{key}' cleared." if not text
+                else f"Rules for '{key}' updated ({len(text)}/{pm.RULES_MAX_CHARS} "
+                     f"characters).")
+
+        async with self._project_lock:
+            message, ok, _ = await self._project_write(key, build)
+        if ok:
+            await self._send_setting_note("project.rules", key, "clear" if not text else "set")
+        return self._answer(message, action="project.rules", target=key, ok=ok,
+                            refused="" if ok else press_mod.ACTION_REFUSED)
+
+    @staticmethod
+    def _memory_version(record: Mapping[str, Any], raw: Any) -> Optional[Dict[str, Any]]:
+        try:
+            number = int(str(raw).strip())
+        except (TypeError, ValueError):
+            return None
+        for item in pm.versions_of(record):
+            try:
+                if int(item.get("version") or 0) == number:
+                    return item
+            except (TypeError, ValueError):
+                continue
+        return None
+
+    def _memory_show_text(self, key: str, record: Mapping[str, Any],
+                          version: Any = None) -> str:
+        if version is not None:
+            item = self._memory_version(record, version)
+            if item is None:
+                return f"Unknown project memory version '{version}' for '{key}'."
+            shown = pm.display_memory(None, None, str(item.get("text") or ""))
+            return (f"Project memory for '{key}' version {item.get('version')} "
+                    f"({item.get('at', '')}, {item.get('by', '')}):\n{shown}")
+        memory = pm.memory_text_for_record(record)
+        shown = pm.display_memory(None, None, memory) if memory else ""
+        lines = [
+            f"Project memory for '{key}' ({pm.memory_size(memory)}/{pm.MEMORY_MAX_BYTES} "
+            f"bytes):",
+            shown or "(empty)",
+        ]
+        versions = pm.versions_of(record)
+        if versions:
+            lines.append("Versions: " + "; ".join(
+                f"{item.get('version')} at {item.get('at', '')} by {item.get('by', '')} "
+                f"({pm.memory_size(str(item.get('text') or ''))} bytes)"
+                for item in versions))
+        else:
+            lines.append("Versions: none")
+        return "\n".join(lines)
+
+    async def _project_memory_action(self, key: str, raw_value: str) -> Dict[str, Any]:
+        usage = "Usage: /project memory <key> [show <n>|restore <n>]"
+        parts = str(raw_value or "").strip().split()
+        if not parts:
+            return self._answer(usage, refused=press_mod.ACTION_REFUSED,
+                                action="project.memory", target=key)
+        await self.state.link.store.refresh()
+        record = self.state.link.store.read(K.project(key))
+        if not isinstance(record, Mapping):
+            return self._answer(f"Unknown project '{key}'.",
+                                refused=press_mod.ACTION_REFUSED,
+                                action="project.memory", target=key)
+        verb = parts[0].lower()
+        if verb in ("show", "view"):
+            if len(parts) > 2:
+                return self._answer(usage, refused=press_mod.ACTION_REFUSED,
+                                    action="project.memory", target=key)
+            version = parts[1] if len(parts) == 2 else None
+            text = self._memory_show_text(key, record, version)
+            ok = not text.startswith("Unknown project memory version")
+            return self._answer(text, action="project.memory", target=key, ok=ok,
+                                refused="" if ok else press_mod.ACTION_REFUSED)
+        if verb == "restore":
+            if len(parts) != 2:
+                return self._answer(usage, refused=press_mod.ACTION_REFUSED,
+                                    action="project.memory", target=key)
+            version = parts[1]
+
+            def build(current: Optional[Dict[str, Any]]
+                      ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+                if current is None:
+                    return False, None, f"Unknown project '{key}'."
+                item = self._memory_version(current, version)
+                if item is None:
+                    return False, None, (
+                        f"Unknown project memory version '{version}' for '{key}'.")
+                canonical, error = pm.normalize_memory(str(item.get("text") or ""))
+                if canonical is None:
+                    return False, None, error
+                payload = pm.with_new_version(
+                    current, canonical,
+                    by=str(getattr(self.config, "name", "") or "desk"),
+                    at=now_iso())
+                return True, self._stamped(payload), (
+                    f"Project memory for '{key}' restored to version "
+                    f"{item.get('version')}.")
+
+            async with self._project_lock:
+                message, ok, _ = await self._project_write(key, build)
+            if ok:
+                await self._send_setting_note("project.memory", key, f"restore:{version}")
+            return self._answer(message, action="project.memory", target=key, ok=ok,
+                                refused="" if ok else press_mod.ACTION_REFUSED)
+        return self._answer(usage, refused=press_mod.ACTION_REFUSED,
+                            action="project.memory", target=key)
 
     def _stamped(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         payload["updated_by"] = str(getattr(self.config, "name", "") or "desk")
@@ -573,7 +732,8 @@ class DeskActions:
         """Carry out one page press: refuse, ask again, or post the desk's CONTROL note."""
         action = str(request.get("action") or "").strip()
         target = str(request.get("target") or "").strip()
-        value = str(request.get("value") or "").strip()
+        raw_value = str(request.get("value") or "")
+        value = raw_value.strip()
         code = str(request.get("code") or "").strip()
         if not action and not code:
             return self._answer("a write needs an action or a confirm code",
@@ -608,6 +768,11 @@ class DeskActions:
                 return self._answer(str(exc), refused=press_mod.ACTION_REFUSED,
                                     action=action, target=holder)
             target = holder
+        if action in ("project.rules", "project.memory"):
+            # #984: the rule text can be 2,000 characters (and non-ASCII) and memory show
+            # must return its words; both are direct project-record actions like §10's
+            # project actions, so the value never has to survive a CONTROL token.
+            return await self._project_setting_action(action, target, raw_value)
         if action in PROJECT_ACTIONS:
             # 4.6: a project action is the desk's own store write, not a CONTROL note.
             return await self._project_action(action, target, value)
@@ -621,26 +786,16 @@ class DeskActions:
             if problem:
                 return self._answer(problem, refused=press_mod.ACTION_REFUSED,
                                     action=action, target=target)
-        if action in ("project.monitor", "project.home_coordination",
-                      "project.rules", "project.memory"):
+        if action in ("project.monitor", "project.home_coordination"):
             if not target or target.strip().lower() == "self":
                 return self._answer("that control needs a project; pick one from its card",
                                     refused=press_mod.TARGET, action=action, target=target)
-            if action in ("project.monitor", "project.home_coordination") \
-                    and value not in ("on", "off"):
+            if value not in ("on", "off"):
                 usage = ("Usage: /monitor@<bot> <project> on|off"
                          if action == "project.monitor"
                          else "Usage: /project home-coordination <key> on|off")
                 return self._answer(usage, refused=press_mod.ACTION_REFUSED,
                                     action=action, target=target)
-            if action == "project.rules" and not str(value or "").strip():
-                return self._answer("Usage: /project rules <key> [<text>|clear]",
-                                    refused=press_mod.ACTION_REFUSED, action=action,
-                                    target=target)
-            if action == "project.memory" and not str(value or "").strip():
-                return self._answer(
-                    "Usage: /project memory <key> [show <n>|restore <n>]",
-                    refused=press_mod.ACTION_REFUSED, action=action, target=target)
             keys = {str(row.get("key") or "") for row in
                     (self.state.projects() if self.state is not None else [])}
             if target not in keys:
