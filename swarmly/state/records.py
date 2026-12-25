@@ -11,8 +11,10 @@ Times are ISO-8601 UTC strings, as in the design; ``now_iso`` makes one.
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import MISSING, asdict, dataclass, field, fields
+from datetime import datetime
 from typing import Any, ClassVar, Dict, List, Optional, Type, TypeVar
 
 T = TypeVar("T", bound="Record")
@@ -27,10 +29,17 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max", "default")
 MODEL_SOURCES = ("profile", "topic")
 CHANGE_FIELDS = ("role", "model", "effort", "status", "phase", "assignees")
 ROTATION_REASONS = ("drift", "turns", "age", "admin")
+SCHEDULE_ACTIONS = ("bot.pause", "bot.resume", "bot.offline")
+SCHEDULE_ON_MISS = ("skip_notify",)
+SCHEDULE_STATUS = ("ok", "missed", "skipped", "refused", "failed")
 
 
 class RecordError(ValueError):
     """A record that does not match the data dictionary."""
+
+
+class ScheduleError(RecordError):
+    """A schedule record outside the closed set, time shape or bounds (#989)."""
 
 
 def now_iso(clock: Any = time.time) -> str:
@@ -279,6 +288,108 @@ class Profile(Record):
 
     def validate(self) -> None:
         _check("default_effort", self.default_effort, EFFORTS, optional=False)
+
+
+
+_SCHEDULE_ID = re.compile(r"^[A-Za-z0-9_.-]{1,64}\Z")
+_SCHEDULE_TARGET = re.compile(r"^(?:\*|[A-Za-z0-9_.-]{1,64})\Z")
+_SCHEDULE_AT = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d\Z")
+_SCHEDULE_UTC = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
+_SCHEDULE_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
+
+
+def _schedule_enum(name: str, value: Any, allowed: tuple, *, optional: bool = False) -> None:
+    if value is None and optional:
+        return
+    if value not in allowed:
+        raise ScheduleError(f"{name}={value!r}; allowed: {', '.join(allowed)}")
+
+
+def _schedule_text(name: str, value: Any, *, limit: int = 128) -> None:
+    if not isinstance(value, str) or not value.strip() or len(value) > limit \
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ScheduleError(
+            f"{name} must be a printable non-empty string of at most {limit} chars")
+
+
+def _schedule_time(name: str, value: Any, *, allow_date: bool = False) -> None:
+    if not isinstance(value, str):
+        raise ScheduleError(f"{name} must be an ISO-8601 UTC timestamp")
+    if _SCHEDULE_UTC.match(value):
+        try:
+            datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+        except ValueError as exc:
+            raise ScheduleError(f"{name}={value!r} is not a valid UTC timestamp") from exc
+        return
+    if allow_date and _SCHEDULE_DATE.match(value):
+        try:
+            datetime.strptime(value, "%Y-%m-%d")
+        except ValueError as exc:
+            raise ScheduleError(f"{name}={value!r} is not a valid UTC date") from exc
+        return
+    allowed = "YYYY-MM-DDTHH:MM:SSZ" + (" or YYYY-MM-DD" if allow_date else "")
+    raise ScheduleError(f"{name}={value!r} must be {allowed}")
+
+
+@dataclass
+class ScheduleSpec(Record):
+    """One admin schedule (#687 slice 1, #989), at ``schedule/<id>`` (lease holder only).
+
+    A one-off has ``fire_at``; a daily has ``at`` (UTC HH:MM) and at least one of ``until``
+    or ``max_runs``. ``on_miss`` is closed to ``skip_notify``: a missed schedule is skipped
+    and the admin is told, never fired late. Actions are a closed list (no free text/shell).
+    """
+
+    id: str
+    action: str
+    target: str
+    created_by: str
+    fire_at: Optional[str] = None
+    at: Optional[str] = None
+    until: Optional[str] = None
+    max_runs: Optional[int] = None
+    on_miss: str = "skip_notify"
+    last_run: Optional[str] = None
+    last_status: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        self.validate()
+
+    def validate(self) -> None:
+        if not isinstance(self.id, str) or not _SCHEDULE_ID.match(self.id):
+            raise ScheduleError("id must be 1-64 chars of [A-Za-z0-9_.-]")
+        _schedule_enum("action", self.action, SCHEDULE_ACTIONS)
+        if not isinstance(self.target, str) or not _SCHEDULE_TARGET.match(self.target):
+            raise ScheduleError("target must be '*' or a bot alias ([A-Za-z0-9_.-])")
+        _schedule_text("created_by", self.created_by)
+        if (self.fire_at is None) == (self.at is None):
+            raise ScheduleError("a schedule needs exactly one of fire_at or at")
+        if self.fire_at is not None:
+            _schedule_time("fire_at", self.fire_at)
+        if self.at is not None:
+            if not isinstance(self.at, str) or not _SCHEDULE_AT.match(self.at):
+                raise ScheduleError("at must be a UTC time HH:MM")
+            if self.until is None and self.max_runs is None:
+                raise ScheduleError("a daily schedule needs until or max_runs")
+        if self.until is not None:
+            _schedule_time("until", self.until, allow_date=True)
+        if self.max_runs is not None:
+            if isinstance(self.max_runs, bool) or not isinstance(self.max_runs, int) \
+                    or self.max_runs < 1:
+                raise ScheduleError("max_runs must be a positive integer")
+        _schedule_enum("on_miss", self.on_miss, SCHEDULE_ON_MISS)
+        if self.last_run is not None:
+            _schedule_time("last_run", self.last_run)
+        _schedule_enum("last_status", self.last_status, SCHEDULE_STATUS, optional=True)
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "ScheduleSpec":
+        try:
+            return super().from_dict(data)
+        except ScheduleError:
+            raise
+        except RecordError as exc:
+            raise ScheduleError(str(exc)) from exc
 
 
 def as_dict(record: Any) -> Dict[str, Any]:

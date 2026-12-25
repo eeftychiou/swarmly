@@ -20,6 +20,7 @@ key                        only writer
 ``agent/<a>/<anything>``   agent ``<a>``'s own transport
 ``probe/<a>/<anything>``   agent ``<a>`` (shadow-mode heartbeats, store tests)
 ``release/<event>``        any bot recording the admin's signed quarantine release (#676)
+``schedule/<id>``          the lease holder of the current term
 ``approval/<repo>#<n>``     any bot recording the admin's approval of a GitHub item (#967)
 ``approval-legacy``         any bot recording the pre-upgrade link snapshot (#971)
 ``waiting/<repo>#<n>``      any bot recording an approved item waiting for a topic (#980)
@@ -42,6 +43,7 @@ WAITING_PREFIX = "waiting/"
 ADMIN_INBOX = "admin_inbox"
 REQUEST_PREFIX = "request/"
 REQUEST_ACKS = "request-acks"
+SCHEDULE_PREFIX = "schedule/"
 
 _TOPIC = re.compile(r"^topic/(-?\d+)$")
 _TOPIC_AGENT = re.compile(r"^topic/(-?\d+)/agent/([A-Za-z0-9_.-]+)$")
@@ -56,6 +58,7 @@ _QUARANTINE_RELEASE = re.compile(r"^release/([A-Za-z0-9_.:-]+)$")
 _APPROVAL = re.compile(r"^approval/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)$")
 _WAITING = re.compile(r"^waiting/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)$")
 _REQUEST = re.compile(r"^request/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
+_SCHEDULE = re.compile(r"^schedule/([A-Za-z0-9_.-]{1,64})\Z")
 
 #: What ``owner`` returns for a key the lease holder writes.
 HOLDER = "@lease-holder"
@@ -146,6 +149,17 @@ def price_of(key: str) -> Optional[Tuple[str, str]]:
     return (found.group(1), found.group(2)) if found else None
 
 
+def schedule(schedule_id: str) -> str:
+    """One admin schedule's record key: ``schedule/<id>`` (the lease holder writes it)."""
+    return f"{SCHEDULE_PREFIX}{str(schedule_id or '').strip()}"
+
+
+def schedule_of(key: str) -> Optional[str]:
+    """Schedule id for a ``schedule/<id>`` store key, else None."""
+    found = _SCHEDULE.match(str(key or ""))
+    return found.group(1) if found else None
+
+
 def lease(key: str) -> str:
     """A project's lease key: ``lease/<key>``, any bot may claim it (#642)."""
     return f"lease/{str(key or '').strip()}"
@@ -193,7 +207,8 @@ def owner(key: str) -> str:
             or _QUARANTINE_RELEASE.match(key) or _APPROVAL.match(key) \
             or _WAITING.match(key):
         return ANYONE
-    if key in (OWED, ADMIN_INBOX, REQUEST_ACKS) or _TOPIC.match(key):
+    if key in (OWED, ADMIN_INBOX, REQUEST_ACKS) or _TOPIC.match(key) \
+            or _SCHEDULE.match(key):
         return HOLDER
     for pattern, group in ((_REQUEST, 1), (_TOPIC_AGENT, 2), (_AGENT, 1), (_PROBE, 1)):
         found = pattern.match(key)
