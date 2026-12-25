@@ -186,31 +186,57 @@ class AdminInboxTests(unittest.TestCase):
         self.assertEqual(ch.adapter.seen, [])
         self.assertEqual(seen, [])
 
-    def test_approval_card_routed_to_inbox_with_pointer_and_retired_on_approve(self):
+    def test_approval_card_in_topic_with_inbox_link_and_retired_on_approve(self):
         ch = self._channel(limits={"admin_inbox_topic_id": 50})
+        deleted = []
+
+        class DeleteBot(FakeBot):
+            async def delete_message(self, **kw):
+                deleted.append(kw)
+
+        ch.bot = DeleteBot(shared_pin=True)
         ch._work_place = lambda: (GROUP, 42)
         req = ac.Request(
             repo="eeftychiou/swarmly", head="a" * 40, branch="b", subject="sub",
             files=("AGENTS.md",), number=10, title="Test PR", asked_by="Antigravity")
         card = run(ch._post_approval_card(req))
-        self.assertEqual(card.thread_id, 50)
-        self.assertTrue(card.extra.get("pointer_message_id"))
-        self.assertTrue(any(m.get("message_thread_id") == 42 for m in ch.bot.sent))
-        self.assertTrue(any(m.get("message_thread_id") == 50 for m in ch.bot.sent))
+        # #1006: full card in the PR's own topic, one short link in the Admin inbox
+        self.assertEqual(card.thread_id, 42)
+        self.assertFalse(card.extra.get("pointer_message_id"))
+        card_msgs = [m for m in ch.bot.sent
+                     if m.get("message_thread_id") == 42
+                     and m.get("text", "").startswith("🔐 Approval needed")]
+        self.assertEqual(len(card_msgs), 1)
+        link_msgs = [m for m in ch.bot.sent
+                     if m.get("message_thread_id") == 50]
+        self.assertEqual(len(link_msgs), 1)
+        self.assertIn("approve protected-path push", link_msgs[0]["text"])
+        self.assertIn("eeftychiou/swarmly #10", link_msgs[0]["text"])
+        self.assertNotIn("reply_markup", link_msgs[0])
+        self.assertIn("/42/", link_msgs[0]["text"])
 
-        # Approve (2 taps) -> strips/deletes or edit-collapses inbox card & retires pointer
+        # Approve (2 taps) -> card edited in its topic, inbox link deleted
         asked = {}
         run(ch.handle_control_press(
             cp.Press(user_id=ADMIN_ID, data=ac.callback_data(req), at=1000.0), observed=asked))
         run(ch.handle_control_press(
             cp.Press(user_id=ADMIN_ID, data=f"ctl:confirm:{asked['code']}", at=1001.0)))
         self.assertTrue(ch.bot.edits)
+        self.assertTrue(deleted)
+        self.assertEqual(ch._inbox_links, {})
 
-    def test_choice_card_routed_to_inbox_and_retired_on_stay(self):
+    def test_choice_card_in_source_topic_with_inbox_link_and_retired_on_stay(self):
         ch = self._channel(
             reply_text="NEW_TOPIC: #945 review\n@CodexBot review #945.",
             limits={"admin_inbox_topic_id": 50},
         )
+        deleted = []
+
+        class DeleteBot(FakeBot):
+            async def delete_message(self, **kw):
+                deleted.append(kw)
+
+        ch.bot = DeleteBot(shared_pin=True)
         ch.topics.remember(GROUP, 42, "Origin topic")
         ch.topics.remember(GROUP, 44, "Swarmly Theme 4")
         ch.state_link.topic_for_refs = lambda refs, **kw: (
@@ -220,42 +246,68 @@ class AdminInboxTests(unittest.TestCase):
         origin_msgs = [m for m in ch.bot.sent if m.get("message_thread_id") == 42]
         self.assertEqual(len(inbox_msgs), 1)
         self.assertEqual(len(origin_msgs), 1)
-        self.assertIn("Admin inbox", origin_msgs[0]["text"])
+        # #1006: the choice card stays in its source topic; the inbox has a link only
+        self.assertIn("reply_markup", origin_msgs[0])
+        self.assertNotIn("reply_markup", inbox_msgs[0])
+        self.assertIn("choose topic", inbox_msgs[0]["text"])
+        self.assertIn("/42/", inbox_msgs[0]["text"])
 
-        stay_btn = inbox_msgs[0]["reply_markup"].inline_keyboard[1][1].callback_data
+        stay_btn = origin_msgs[0]["reply_markup"].inline_keyboard[1][1].callback_data
         cb, ans = callback(stay_btn)
         run(ch._on_aiogram_callback(cb))
         self.assertIn("stayed", ans[0].lower())
-        self.assertTrue(ch.bot.edits)
+        self.assertTrue(deleted)
+        self.assertEqual(ch._inbox_links, {})
 
-    def test_admin_owed_card_owned_rate_limited_and_retired_on_lease_loss(self):
+    def test_admin_owed_links_one_per_row_empty_when_none_and_retired_on_close_or_lease_loss(self):
+        from swarmly.telegram import owed as owed_mod
         ch = self._channel(limits={"admin_inbox_topic_id": 50})
-        ch.current_coordinator = lambda: "Hermes"
+        deleted = []
+
+        class DeleteBot(FakeBot):
+            async def delete_message(self, **kw):
+                deleted.append(kw)
+
+        ch.bot = DeleteBot(shared_pin=True)
+        ch.current_coordinator = lambda *a, **kw: "Hermes"
+        # Nothing owed: the inbox stays empty (#1006)
         run(ch._sync_admin_owed_card(now=1000.0))
+        self.assertEqual([m for m in ch.bot.sent if m.get("message_thread_id") == 50], [])
+        self.assertEqual(ch._inbox_links, {})
+
+        rows = [owed_mod.Row(kind="admin", item="#946", debtor="admin",
+                             owes="sign-off on #946", topic="tg-307")]
+        ch.topics.remember(GROUP, 307, "Swarmly Theme 4")
+        ch.owed_store = lambda: type("FakeOwed", (), {
+            "open_rows": staticmethod(lambda now: list(rows))
+        })()
+        run(ch._sync_admin_owed_card(now=1010.0))
         inbox_msgs = [m for m in ch.bot.sent if m.get("message_thread_id") == 50]
         self.assertEqual(len(inbox_msgs), 1)
-        self.assertIn("Nothing owed to admin", inbox_msgs[0]["text"])
-        refresh_data = inbox_msgs[0]["reply_markup"].inline_keyboard[0][0].callback_data
+        self.assertIn("sign-off on #946", inbox_msgs[0]["text"])
+        self.assertIn("#946", inbox_msgs[0]["text"])
+        self.assertIn("/307", inbox_msgs[0]["text"])
+        self.assertNotIn("tg-307", inbox_msgs[0]["text"])
+        self.assertNotIn("Admin owed", inbox_msgs[0]["text"])
+        self.assertEqual(len(ch._inbox_links), 1)
 
-        # Non-admin refused
-        cb_bad, ans_bad = callback(refresh_data, user=99999)
-        run(ch._on_aiogram_callback(cb_bad))
-        self.assertIn("admin", ans_bad[0].lower())
+        # Row closes -> its inbox link is deleted
+        rows.clear()
+        run(ch._sync_admin_owed_card(now=1020.0))
+        self.assertTrue(deleted)
+        self.assertEqual(ch._inbox_links, {})
 
-        # Admin refresh succeeds, immediate second refresh is rate-limited
-        cb1, ans1 = callback(refresh_data)
-        run(ch._on_aiogram_callback(cb1))
-        self.assertIn("refreshed", ans1[0].lower())
-        cb2, ans2 = callback(refresh_data)
-        run(ch._on_aiogram_callback(cb2))
-        self.assertIn("wait", ans2[0].lower())
-
-        # Lease loss retires the card
-        ch.current_coordinator = lambda: "Claudebot"
-        run(ch._sync_admin_owed_card(now=1010.0))
+        # Row reopens -> one message; lease loss retires the bot's own owed links
+        rows.append(owed_mod.Row(kind="admin", item="#946", debtor="admin",
+                                 owes="sign-off on #946", topic="tg-307"))
+        run(ch._sync_admin_owed_card(now=1030.0))
+        self.assertEqual(len(ch._inbox_links), 1)
+        ch.current_coordinator = lambda *a, **kw: "Claudebot"
+        run(ch._sync_admin_owed_card(now=1040.0))
+        self.assertEqual(ch._inbox_links, {})
         self.assertIsNone(ch._admin_owed_card_id)
 
-    def test_admin_owed_card_renders_real_owed_row_and_resolves_topic(self):
+    def test_admin_owed_link_renders_row_and_rebinds_to_new_inbox_topic(self):
         from swarmly.telegram import owed as owed_mod
         ch = self._channel(limits={"admin_inbox_topic_id": 50})
         ch.current_coordinator = lambda *a, **kw: "Hermes"
@@ -270,13 +322,14 @@ class AdminInboxTests(unittest.TestCase):
         text = inbox_msgs[-1]["text"]
         self.assertIn("sign-off on #946", text)
         self.assertIn("#946", text)
-        self.assertIn("Swarmly Theme 4", text)
+        self.assertIn("/307", text)
         self.assertNotIn("tg-307", text)
 
-        # Rebinding to a new inbox topic retires the old owed card
+        # Rebinding to a new inbox topic retires the old link and posts it in the new one
         ch._admin_inbox_thread_id = 60
         run(ch._sync_admin_owed_card(now=1005.0))
         self.assertTrue(any(m.get("message_thread_id") == 60 for m in ch.bot.sent))
+        self.assertIn("60", str(ch._inbox_links))
 
     def test_retire_inbox_message_strips_buttons_deletes_or_collapses_and_retires_pointer(self):
         calls = []

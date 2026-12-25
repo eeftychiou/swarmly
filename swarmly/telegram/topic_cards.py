@@ -40,6 +40,9 @@ DUPLICATES = "duplicates"
 #: #980: an approved item waiting for a topic: pick an existing topic or open a new one.
 TOPIC_PICK = "topic_pick"
 
+#: Per-item states that mean the item no longer needs a decision (and has no button).
+FINISHED_ITEM_STATES = ("approved", "dismissed", "closed", "merged")
+
 #: Card states.
 OPEN = "open"
 OPENED = "opened"
@@ -121,7 +124,8 @@ class Card:
     move_choices: List[str] = field(default_factory=list)
     expected_phase: str = ""
     turn_running: bool = False
-    #: #971: per-item decision state on an approval card (item index -> approved/dismissed).
+    #: #971: per-item decision state on an approval card (item index -> approved/dismissed/
+    #: closed/merged; finished items lose their buttons).
     item_states: Dict[str, str] = field(default_factory=dict)
     #: #979: duplicate-work-link rows: {key, ref, label, topics: [{id,title}], resolved}.
     dupes: List[Dict[str, Any]] = field(default_factory=list)
@@ -129,6 +133,8 @@ class Card:
     home_coordination: bool = False
     #: #983: the bot that posted this card (local state, not trustable from the store).
     owner: str = ""
+    #: #1006: the approval card this topic-pick card belongs to, so its inbox link is one.
+    parent_card_id: str = ""
 
     @property
     def is_open(self) -> bool:
@@ -343,7 +349,7 @@ def keyboard(card: Card) -> List[List[Dict[str, Any]]]:
         rows: List[List[Dict[str, Any]]] = []
         for index, item in enumerate(card.items):
             state = str((card.item_states or {}).get(str(index)) or "")
-            if state in ("approved", "dismissed"):
+            if state in FINISHED_ITEM_STATES:
                 continue
             ref = item_ref(item)
             suffix = f" {ref}" if ref else ""
@@ -476,6 +482,7 @@ def card_to_dict(card: Card) -> Dict[str, Any]:
         "dupes": [dict(row) for row in (card.dupes or ())],
         "home_coordination": bool(card.home_coordination),
         "owner": str(card.owner or ""),
+        "parent_card_id": str(card.parent_card_id or ""),
     }
 
 
@@ -546,6 +553,7 @@ def card_from_dict(row: Any) -> Optional[Card]:
             dupes=dupes,
             home_coordination=bool(row.get("home_coordination", False)),
             owner=str(row.get("owner") or ""),
+            parent_card_id=str(row.get("parent_card_id") or ""),
         )
     except (TypeError, ValueError):
         return None

@@ -843,14 +843,21 @@ class ProactiveCardTests(unittest.TestCase):
                      if sent.get("text", "").startswith("🔐 Approval needed")]
             self.assertEqual(len(cards), 1, channel.bot.sent)
             self.assertEqual(cards[0]["chat_id"], GROUP)
-            self.assertEqual(cards[0]["message_thread_id"], 999)
+            # #1006: the full card stays in the PR's own topic (309); the Admin inbox
+            # (999) gets one short link to it instead of the card.
+            self.assertEqual(cards[0]["message_thread_id"], 309)
             self.assertIn("eeftychiou/swarmly#998", cards[0]["text"])
             self.assertIn("<code>69959a3</code>", cards[0]["text"])
             self.assertIn("swarmly/telegram/roles/reviewer.md", cards[0]["text"])
-            pointers = [sent for sent in channel.bot.sent
-                        if "Approval card posted in Admin inbox" in sent.get("text", "")]
-            self.assertEqual(len(pointers), 1, channel.bot.sent)
-            self.assertEqual(pointers[0]["message_thread_id"], 309)
+            inbox_links_sent = [sent for sent in channel.bot.sent
+                                if sent.get("message_thread_id") == 999]
+            self.assertEqual(len(inbox_links_sent), 1, channel.bot.sent)
+            self.assertIn("approve protected-path push", inbox_links_sent[0]["text"])
+            self.assertIn("eeftychiou/swarmly #998", inbox_links_sent[0]["text"])
+            self.assertIn("/309/", inbox_links_sent[0]["text"])
+            self.assertNotIn("reply_markup", inbox_links_sent[0])
+            self.assertFalse(any("posted in Admin inbox" in sent.get("text", "")
+                                 for sent in channel.bot.sent))
             self.assertEqual(watch.call_count, 1)
 
             # A later turn naming the same PR does not repeat the card, and the poll

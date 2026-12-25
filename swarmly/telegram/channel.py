@@ -84,6 +84,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from swarmly.transports.base import BusTransport
 from swarmly.telegram.presence import Presence, Pulse, hold_action
 
+from swarmly.telegram import admin_inbox as inbox_links
 from swarmly.telegram import approval_card as approval_mod
 from swarmly.telegram import topic_cards as cards_mod
 from swarmly.github.monitor_text import fenced_titles, safe_title
@@ -1359,6 +1360,11 @@ class AgentChannel:
             (cid for cid, c in self._topic_cards.items()
              if c.kind == cards_mod.OWED and c.is_open),
             None)
+        #: #1006: one Admin-inbox link per outstanding admin action, kept across restarts.
+        self._inbox_links: Dict[str, Dict[str, Any]] = {}
+        self._inbox_links_upgraded: bool = False
+        self._load_inbox_links()
+        self._inbox_sweep_last_at: float = 0.0
         self._owed_refresh_last_at: float = 0.0
         #: The one PR lookup tried per commit and process, so a beat never shells out twice for
         #: the same card; empty is remembered too (a local-only branch is not retried at once).
@@ -9887,6 +9893,15 @@ class AgentChannel:
             await self._approvals_tick(now=moment)
         except Exception:                          # noqa: BLE001 - a beat must not fail on it
             logger.warning("approval cards: the beat could not post them", exc_info=True)
+        try:
+            # #1006: keep the Admin inbox to one link per outstanding action, and clear
+            # links whose item closed, merged or was handled elsewhere. GitHub item states
+            # are re-read at most once a minute.
+            sweep_gh = bool(self._inbox_sweep_last_at <= 0.0
+                            or moment - float(self._inbox_sweep_last_at) >= 60.0)
+            await self._sync_admin_inbox(now=moment, check_github=sweep_gh)
+        except Exception:                          # noqa: BLE001 - a beat must not fail
+            logger.warning("admin inbox: the beat could not sync links", exc_info=True)
         # Close rows for disabled/removed projects and expire stale rows before GitHub checks.
         try:
             self.owed_settle_stale(now=moment)
@@ -10451,9 +10466,9 @@ class AgentChannel:
             except Exception:                              # noqa: BLE001 - a tick must never die silently
                 logger.exception("quarantine release check failed")
             try:
-                await self._sync_admin_owed_card()
+                await self._sync_admin_inbox()
             except Exception:                              # noqa: BLE001 - a tick must never die silently
-                logger.exception("admin owed card sync failed")
+                logger.exception("admin inbox sync failed")
 
     # -- durable-plane fallback --------------------------------------------------------
     def _gitbus_root(self) -> Path:
@@ -15993,6 +16008,10 @@ class AgentChannel:
                     except Exception:                  # noqa: BLE001 - never fail routing
                         logger.warning("registry: could not move admin-requested items",
                                        exc_info=True)
+                # #1006: a typed approval/unapproval closes or updates the card's inbox link.
+                for open_card in list(self._topic_cards.values()):
+                    if open_card.kind == cards_mod.APPROVAL and open_card.is_open:
+                        await self._sync_card_inbox_link(open_card)
             if is_unapprove_cmd or is_unapprove_msg:
                 # /unapprove (and a plain "unapprove ...") is a transport action; it never
                 # falls through to a model turn, even with no ref or in General.
@@ -17744,6 +17763,37 @@ class AgentChannel:
             return held_event, card, "ok"
         return None, None, ("locked" if any_locked else "invalid")
 
+    async def _retire_released_card(self, event: str,
+                                    done_text: str = "✅ Released by the admin.") -> None:
+        """#1006: a release card with no topic of its own is deleted once acted on."""
+        event = str(event or "").strip()
+        req = approval_mod.release_request(event, self._aliases_of_event(event))
+        card = self._approval_cards.get(req.key)
+        if card is not None:
+            if not card.extra.get("approved_at"):
+                card.extra["approved_at"] = time.strftime(
+                    "%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            card.extra.pop("confirm_armed", None)
+            self._sync_approval_confirm(card)
+            self._save_approval_cards()
+        entry = self._quarantine_cards.get(event)
+        target_mid = None
+        if card is not None and self._is_admin_inbox(card.chat_id, card.thread_id):
+            target_mid = card.message_id
+        elif isinstance(entry, dict) and isinstance(entry.get("message_id"), int):
+            target_mid = entry["message_id"]
+        if card is not None and self._is_admin_inbox(card.chat_id, card.thread_id):
+            if target_mid is not None:
+                await self._retire_inbox_message(int(card.chat_id), int(target_mid),
+                                                 done_text)
+                card.message_id = None
+                self._save_approval_cards()
+            return
+        home = int(self.config.identity.home_channel_id or 0)
+        inbox_tid = self._admin_inbox_topic()
+        if target_mid is not None and home and inbox_tid:
+            await self._retire_inbox_message(home, int(target_mid), done_text)
+
     def _live_release_card_hint(self, now: float) -> str:
         """Where the newest live release card lives (with link, never the code)."""
         latest: Optional[Tuple[float, str, Dict[str, Any]]] = None
@@ -18431,6 +18481,7 @@ class AgentChannel:
             released = self._finish_release(found_event, found_card, wall_now, aliases=aliases)
         else:
             released = self._finish_release(found_event, found_card, wall_now, aliases=aliases)
+        await self._retire_released_card(found_event, "▶ Quarantine released.")
         self._last_release_event = ""
         if not named:
             return ""
@@ -20602,7 +20653,8 @@ class AgentChannel:
             self.drift.fold_inbox()
         except Exception:                          # noqa: BLE001 - the rows are already saved
             logger.debug("approval cards: the drift inbox did not fold", exc_info=True)
-        self._prune_approval_cards()
+        for pruned in self._prune_approval_cards():
+            await self._sync_approval_inbox_link(pruned)
         posted = 0
         for row in list(getattr(self.drift, "rows", ())):
             if getattr(row, "kind", "") not in ("protected_path_unapproved",
@@ -20702,26 +20754,29 @@ class AgentChannel:
         origin_chat, origin_thread = place if place is not None else self._approval_place()
         inbox_tid = self._admin_inbox_topic()
         home = int(self.config.identity.home_channel_id or 0)
-        to_inbox = bool(inbox_tid and home)
-        chat_id = home if to_inbox else origin_chat
-        thread_id = int(inbox_tid) if to_inbox else origin_thread
+        in_inbox = bool(inbox_tid and home)
+        has_topic = bool(origin_chat) and origin_thread is not None \
+            and not (in_inbox and int(origin_thread) == int(inbox_tid))
         extra: Dict[str, Any] = {}
-        if to_inbox and origin_thread is not None and int(origin_thread) != int(inbox_tid):
-            extra["origin_chat_id"] = int(origin_chat)
-            extra["origin_thread_id"] = int(origin_thread)
+        if in_inbox and has_topic:
+            # #1006: the full card stays in the PR's own topic; the Admin inbox gets one
+            # short link to it.
+            chat_id = int(origin_chat)
+            thread_id = int(origin_thread)
+        elif in_inbox:
+            # A card with no topic of its own stays in the Admin inbox as a full card.
+            chat_id = home
+            thread_id = int(inbox_tid)
+        else:
+            chat_id = origin_chat
+            thread_id = origin_thread
         card = approval_mod.Card(request=request, chat_id=chat_id, thread_id=thread_id,
                                  posted_at=moment, extra=extra)
         await self._send_approval_card(card)
-        if to_inbox and origin_thread is not None and int(origin_thread) != int(inbox_tid):
-            ptr_link = topic_link(home, int(inbox_tid))
-            ptr = await self._post_inbox_pointer(
-                int(origin_chat), int(origin_thread),
-                f"🔐 Approval card posted in Admin inbox ({ptr_link}).")
-            if ptr is not None:
-                card.extra["pointer_message_id"] = int(ptr)
         cards[card.key] = card
         self._sync_approval_confirm(card)
         self._save_approval_cards()
+        await self._sync_approval_inbox_link(card)
         return card
 
     @staticmethod
@@ -20763,6 +20818,7 @@ class AgentChannel:
                                               dismissed=card.dismissed))
         self._sync_approval_confirm(card)
         self._save_approval_cards()
+        await self._sync_approval_inbox_link(card)
 
     async def _send_approval_card(self, card: approval_mod.Card) -> None:
         """Post the card and its buttons; a delivery failure falls back to the pasted line."""
@@ -20845,6 +20901,7 @@ class AgentChannel:
                                            approval_mod.keyboard(card.request, stale=True))
         self._sync_approval_confirm(card)
         self._save_approval_cards()
+        await self._sync_approval_inbox_link(card)
 
     async def _revive_approval_card(self, key_pr: str) -> None:
         """A revoked approval puts a live card's button back, so the same head can be pressed."""
@@ -20868,6 +20925,8 @@ class AgentChannel:
             self._sync_approval_confirm(card)
         if changed:
             self._save_approval_cards()
+            for card in self._approval_cards.values():
+                await self._sync_approval_inbox_link(card)
 
     def _approval_refusal(self, key: str) -> str:
         """Why this card cannot be pressed, or "" -- the one rule both taps share."""
@@ -20919,6 +20978,7 @@ class AgentChannel:
                 card, text, approval_mod.keyboard(card.request, dismissed=True))
         self._sync_approval_confirm(card)
         self._save_approval_cards()
+        await self._sync_approval_inbox_link(card)
         logger.info("approval: dismissed %s by %s", card.request.binding,
                     presser or "unknown")
         return (f"✖️ Dismissed {approval_mod.summary(card.request)}. "
@@ -20966,6 +21026,7 @@ class AgentChannel:
                                            approval_mod.keyboard(request, approved=True))
         self._sync_approval_confirm(card)
         self._save_approval_cards()
+        await self._sync_approval_inbox_link(card)
         logger.info("quarantine: %s released %s by card press (%s)", event,
                     ", ".join(released) or "the event", presser or "unknown")
         return f"✅ Released {', '.join(released) or 'the quarantine'} for event `{event}`."
@@ -21045,6 +21106,7 @@ class AgentChannel:
                                            approval_mod.keyboard(request, approved=True))
         self._sync_approval_confirm(card)
         self._save_approval_cards()
+        await self._sync_approval_inbox_link(card)
         recorded = self._approvals.get(key_pr)
         if not isinstance(recorded, dict):
             recorded = entry
@@ -21122,6 +21184,11 @@ class AgentChannel:
                 continue
             state = self._approval_pr_state(request.repo, request.number, states)
             if state in ("merged", "closed"):
+                card.stale = True
+                card.extra["stale_at"] = self._clock()
+                card.extra["closed_reason"] = str(state)
+                card.extra.pop("confirm_armed", None)
+                self._sync_approval_confirm(card)
                 removed.append(card)
                 self._approval_cards.pop(key, None)
         if removed:
@@ -21217,6 +21284,8 @@ class AgentChannel:
                 unknown = " (state unknown)" if pr and state is None else ""
                 approval_lines.append(f"- {key} head {sha}{suffix}{unknown}")
             pruned = self._prune_approval_cards(states)
+            for gone in pruned:
+                await self._sync_approval_inbox_link(gone)
             hidden += sum(1 for card in pruned if not card.extra.get("approved_at"))
             waiting = self._approval_waiting_lines(self._clock(), states)
             if not approval_lines and not waiting and not hidden:
@@ -21283,6 +21352,7 @@ class AgentChannel:
                 return ("⛔ signed release could not be published; quarantine remains in force."
                         if speaks else "")
             released = self._finish_release(found_event, found_card, wall_now, aliases=aliases)
+            await self._retire_released_card(found_event, "▶ Quarantine released.")
             self._last_release_event = ""
             if not speaks:
                 return ""
@@ -21347,6 +21417,8 @@ class AgentChannel:
             return True, nxt
 
         ok = await self._write_approval_change(do_approve)
+        if ok is not None:
+            await self._sync_typed_approval_cards(repo, num, sha)
         if ok is not None and self._approval_wakes_me(event, speaks=speaks):
             # #691: the approval was recorded and answered here, and this path used to return
             # before routing -- so the coordinator was never woken and the approved PR waited
@@ -21439,6 +21511,39 @@ class AgentChannel:
         return (f"Admin approval recorded for {repo}#{number} at {head}. "
                 "Run the merge gate on this head and merge the PR if review, QA and CI pass; "
                 "if a gate is still missing, say what is missing and wait.")
+
+    async def _sync_typed_approval_cards(self, repo: str, number: int, sha: str) -> None:
+        """A typed `/approve owner/repo#N <sha>` closes the matching card and its inbox link."""
+        from swarmly.state.records import now_iso
+        stamp = now_iso()
+        for card in list(self._approval_cards.values()):
+            request = card.request
+            if request.kind == approval_mod.RELEASE_KIND:
+                continue
+            if str(request.repo).lower() != str(repo).lower():
+                continue
+            if int(request.number or 0) != int(number or 0):
+                continue
+            head = str(request.head or "").lower()
+            wanted = str(sha or "").lower()
+            if not head or not wanted:
+                continue
+            if not (head.startswith(wanted) or wanted.startswith(head)):
+                continue
+            if card.extra.get("approved_at") or card.stale \
+                    or getattr(card, "dismissed", False):
+                continue
+            card.extra.update({"approved_at": stamp, "approved_head": head,
+                               "typed": True})
+            card.extra.pop("confirm_armed", None)
+            text = (approval_mod.render(request)
+                    + f"\n\n✅ Approved by the admin (typed) at {stamp}.")
+            if not self._is_admin_inbox(card.chat_id, card.thread_id):
+                await self._edit_approval_card(
+                    card, text, approval_mod.keyboard(request, approved=True))
+            self._sync_approval_confirm(card)
+            self._save_approval_cards()
+            await self._sync_approval_inbox_link(card)
 
     def _wake_for_approval(self, event: ChannelEvent, repo: str, number: int, sha: str) -> None:
         """Start the coordinator's turn for a recorded admin approval (#691).
@@ -22790,6 +22895,11 @@ class AgentChannel:
                     await store.write(key, rec2)
                 except Exception:                      # noqa: BLE001
                     pass
+                local = self._topic_cards.get(cid)
+                if local is not None and local.is_open:
+                    local.state = cards_mod.HANDLED
+                    self._save_topic_cards()
+                    await self._sync_card_inbox_link(local)
                 changed += 1
                 continue
             if K.norm(rec.get("owner") or "") == me_norm:
@@ -22848,6 +22958,11 @@ class AgentChannel:
                 await store.write(key, old)
             except Exception:                          # noqa: BLE001
                 pass
+            local = self._topic_cards.get(cid)
+            if local is not None and local.is_open:
+                local.state = cards_mod.HANDLED
+                self._save_topic_cards()
+                await self._sync_card_inbox_link(local)
             changed += 1
         return changed
 
@@ -22910,6 +23025,8 @@ class AgentChannel:
         self._save_topic_cards()
         if kind == cards_mod.APPROVAL and project_home_coordination(project):
             await self._write_home_card(card, project, repo_text)
+        if kind == cards_mod.APPROVAL:
+            await self._sync_card_inbox_link(card)
         return sent
 
     async def _triage_monitoring_backlog(self, card: cards_mod.Card) -> Any:
@@ -24199,6 +24316,436 @@ class AgentChannel:
         task.add_done_callback(_done)
         return task
 
+    # -- #1006: Admin inbox links (one per outstanding admin action) ---------------------
+    def _inbox_links_path(self) -> Optional[Path]:
+        return _state_file(self.config, "admin-inbox-links")
+
+    def _load_inbox_links(self) -> None:
+        """Load the inbox-link registry saved beside the other per-bot state."""
+        path = self._inbox_links_path()
+        data = load_state(path, "admin inbox links") if path is not None else {}
+        links = data.get("links") if isinstance(data, dict) else None
+        loaded: Dict[str, Dict[str, Any]] = {}
+        if isinstance(links, dict):
+            for key, value in links.items():
+                if not isinstance(value, dict):
+                    continue
+                try:
+                    chat = int(value.get("inbox_chat_id") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if not str(key).strip() or not chat:
+                    continue
+                loaded[str(key)] = dict(value)
+        self._inbox_links = loaded
+        self._inbox_links_upgraded = bool(
+            isinstance(data, dict) and data.get("upgraded"))
+
+    def _save_inbox_links(self) -> None:
+        path = self._inbox_links_path()
+        if path is None:
+            return
+        try:
+            save_state(path, {"links": dict(self._inbox_links),
+                              "upgraded": bool(self._inbox_links_upgraded)},
+                       "admin inbox links")
+        except Exception:                          # noqa: BLE001 - state write never fatal
+            logger.warning("admin inbox: could not save %s", path, exc_info=True)
+
+    def _inbox_link_record(self, action: str) -> Optional[Dict[str, Any]]:
+        rec = self._inbox_links.get(str(action or "").strip())
+        return rec if isinstance(rec, dict) else None
+
+    async def _send_inbox_message(self, text: str) -> Optional[int]:
+        """Post one persistent message in the Admin inbox; None when unbound or refused."""
+        home = int(self.config.identity.home_channel_id or 0)
+        inbox_tid = self._admin_inbox_topic()
+        if not home or not inbox_tid or not str(text or "").strip():
+            return None
+        bot = getattr(self, "bot", None)
+        if bot is not None and callable(getattr(bot, "send_message", None)):
+            kwargs: Dict[str, Any] = {
+                "chat_id": home, "message_thread_id": int(inbox_tid),
+                "text": self.format_outgoing(text),
+                "disable_web_page_preview": True,
+            }
+            try:
+                with _api_kind("other"):
+                    sent = await bot.send_message(**kwargs)
+            except Exception:                      # noqa: BLE001 - a link is best effort
+                logger.warning("admin inbox: could not post a link", exc_info=True)
+                return None
+            mid = getattr(sent, "message_id", None)
+            return int(mid) if isinstance(mid, int) else None
+        try:
+            sent = await self.send(str(text), chat_id=home, thread_id=int(inbox_tid),
+                                   notice=False, address_peers=False,
+                                   return_message_id=True)
+        except Exception:                          # noqa: BLE001
+            return None
+        mid = sent if isinstance(sent, int) else getattr(self, "last_sent_message_id", None)
+        return int(mid) if isinstance(mid, int) else None
+
+    async def _discard_inbox_message(self, rec: Mapping[str, Any]) -> str:
+        """Delete one inbox message; on refusal edit it done and keep for retry.
+
+        Returns ``deleted``, ``gone``, ``collapsed`` (edited done, no delete capability --
+        nothing more to retry) or ``pending`` (Telegram refused the delete: retry later).
+        """
+        chat = rec.get("inbox_chat_id")
+        mid = rec.get("message_id")
+        bot = getattr(self, "bot", None)
+        if not chat or mid is None:
+            return "gone"
+        if bot is None:
+            return "gone"
+        if callable(getattr(bot, "edit_message_reply_markup", None)):
+            try:
+                await bot.edit_message_reply_markup(
+                    chat_id=int(chat), message_id=int(mid), reply_markup=None)
+            except Exception:                      # noqa: BLE001
+                pass
+        can_delete = callable(getattr(bot, "delete_message", None))
+        if can_delete:
+            try:
+                await bot.delete_message(chat_id=int(chat), message_id=int(mid))
+                return "deleted"
+            except Exception:                      # noqa: BLE001 - fall back to edit-collapse
+                pass
+        done_text = str(rec.get("done_text") or "✅ Done.")
+        if callable(getattr(bot, "edit_message_text", None)):
+            try:
+                await bot.edit_message_text(
+                    chat_id=int(chat), message_id=int(mid),
+                    text=self.format_outgoing(done_text),
+                    disable_web_page_preview=True)
+            except Exception:                      # noqa: BLE001
+                pass
+        return "pending" if can_delete else "collapsed"
+
+    async def _put_inbox_link(self, action: str, body: str, *,
+                              target_chat: int,
+                              target_thread: Optional[int] = None,
+                              target_message: Optional[int] = None) -> Optional[int]:
+        """Post or update the one Admin-inbox link for *action*; returns its message id."""
+        inbox_tid = self._admin_inbox_topic()
+        home = int(self.config.identity.home_channel_id or 0)
+        action = str(action or "").strip()
+        body = str(body or "").strip()
+        if not inbox_tid or not home or not action or not body:
+            return None
+        rec = self._inbox_link_record(action)
+        if rec is not None and (rec.get("done") or rec.get("delete_pending")):
+            # A completed link still awaiting delete is retried, then replaced by a fresh one.
+            if rec.get("done"):
+                outcome = await self._discard_inbox_message(rec)
+                if outcome == "pending":
+                    return rec.get("message_id")
+                self._inbox_links.pop(action, None)
+                self._save_inbox_links()
+                rec = None
+        if rec is None:
+            mid = await self._send_inbox_message(body)
+            if mid is None:
+                return None
+            self._inbox_links[action] = {
+                "inbox_chat_id": home, "inbox_thread_id": int(inbox_tid),
+                "message_id": int(mid), "text": body,
+                "target_chat_id": int(target_chat or 0),
+                "target_thread_id": (int(target_thread)
+                                     if target_thread is not None else None),
+                "target_message_id": (int(target_message)
+                                      if target_message is not None else None),
+                "done": False, "delete_pending": False,
+            }
+            self._save_inbox_links()
+            return int(mid)
+        same_place = (int(rec.get("inbox_chat_id") or 0) == home
+                      and int(rec.get("inbox_thread_id") or 0) == int(inbox_tid))
+        if not same_place:
+            await self._retire_inbox_link(action, "✅ Moved to the current Admin inbox.")
+            self._inbox_links.pop(action, None)
+            return await self._put_inbox_link(
+                action, body, target_chat=target_chat, target_thread=target_thread,
+                target_message=target_message)
+        if str(rec.get("text") or "") != body:
+            rec["text"] = body
+            rec["target_chat_id"] = int(target_chat or 0)
+            rec["target_thread_id"] = (int(target_thread)
+                                       if target_thread is not None else None)
+            rec["target_message_id"] = (int(target_message)
+                                        if target_message is not None else None)
+            bot = getattr(self, "bot", None)
+            if bot is not None and rec.get("message_id") is not None \
+                    and callable(getattr(bot, "edit_message_text", None)):
+                try:
+                    await bot.edit_message_text(
+                        chat_id=int(rec["inbox_chat_id"]),
+                        message_id=int(rec["message_id"]),
+                        text=self.format_outgoing(body),
+                        disable_web_page_preview=True)
+                except Exception:                  # noqa: BLE001 - the link text still stands
+                    pass
+            self._save_inbox_links()
+        return rec.get("message_id")
+
+    async def _retire_inbox_link(self, action: str, done_text: str = "✅ Done.") -> None:
+        """Delete one Admin-inbox link (edit-collapse and retry when Telegram refuses)."""
+        action = str(action or "").strip()
+        rec = self._inbox_link_record(action)
+        if rec is None:
+            return
+        if rec.get("done") and not rec.get("delete_pending"):
+            return
+        rec["done"] = True
+        rec["done_text"] = str(done_text or "✅ Done.")
+        outcome = await self._discard_inbox_message(rec)
+        if outcome in ("deleted", "gone", "collapsed"):
+            self._inbox_links.pop(action, None)
+        else:
+            rec["delete_pending"] = True
+        self._save_inbox_links()
+
+    async def _retry_inbox_deletes(self) -> None:
+        """Retry deletes Telegram refused; keep only the ones still refused."""
+        changed = False
+        for action, rec in list(self._inbox_links.items()):
+            if not rec.get("done") or not rec.get("delete_pending"):
+                continue
+            outcome = await self._discard_inbox_message(rec)
+            if outcome != "pending":
+                self._inbox_links.pop(action, None)
+                changed = True
+        if changed:
+            self._save_inbox_links()
+
+    def _project_key_for_place(self, chat_id: Optional[int],
+                               thread_id: Optional[int]) -> str:
+        router = getattr(self, "router", None)
+        if router is None or chat_id is None or thread_id is None:
+            return ""
+        try:
+            project = router.project_for(int(chat_id), int(thread_id))
+        except Exception:                          # noqa: BLE001
+            return ""
+        return str(getattr(project, "key", "") or "") if project is not None else ""
+
+    def _card_item_github_state(self, repo: str, label: str) -> Optional[str]:
+        """GitHub state of one card item, only when a reader is configured."""
+        if self.owed_item_reader is None and getattr(self.config, "github", None) is None:
+            return None
+        try:
+            return self._owed_item_state(repo, label)
+        except Exception:                          # noqa: BLE001 - a sweep never fails a turn
+            return None
+
+    def _card_open_items(self, card: cards_mod.Card, *, check_store: bool = True,
+                         check_github: bool = False) -> List[str]:
+        """The card items still outstanding (not decided, not closed/merged on GitHub)."""
+        repo = str(card.repo or "").strip()
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        out: List[str] = []
+        for index, raw in enumerate(card.items or ()):
+            label = str(raw or "").strip()
+            if not label:
+                continue
+            state = str((card.item_states or {}).get(str(index)) or "")
+            if state in ("approved", "dismissed", "closed", "merged"):
+                continue
+            if check_store and repo and self._approval_item_decided(store, repo, label):
+                continue
+            if check_github and repo:
+                parsed = inbox_links.parse_item(label)
+                if parsed is not None:
+                    gh = self._card_item_github_state(repo, f"#{parsed['number']}")
+                    if gh in ("closed", "merged"):
+                        continue
+            out.append(label)
+        return out
+
+    def _absorb_typed_item_decisions(self, card: cards_mod.Card) -> bool:
+        """Mirror the admin's typed approve/unapprove decisions into the card's item states."""
+        if card.kind != cards_mod.APPROVAL:
+            return False
+        repo = str(card.repo or "").strip()
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        if not repo or store is None or not getattr(store, "ready", False):
+            return False
+        from swarmly.state import approvals as approvals_mod
+        changed = False
+        for index, raw in enumerate(card.items or ()):
+            if str((card.item_states or {}).get(str(index)) or ""):
+                continue
+            found = re.match(r"^#(\d+)\b", str(raw or "").strip())
+            if found is None:
+                continue
+            number = int(found.group(1))
+            try:
+                record = approvals_mod.approval_record(store, repo, number)
+            except Exception:                      # noqa: BLE001
+                record = None
+            if record is None:
+                continue
+            approved = isinstance(record, dict) and record.get("approved") is True
+            card.item_states[str(index)] = "approved" if approved else "dismissed"
+            changed = True
+        if changed:
+            if all(str(i) in (card.item_states or {}) for i in range(len(card.items or ()))):
+                card.state = cards_mod.HANDLED
+            card.text = ((card.text or "").rstrip()
+                         + "\n\n✏️ Updated from the admin's typed decision.")
+        return changed
+
+    def _absorb_github_closed_items(self, card: cards_mod.Card) -> bool:
+        """Persist card items GitHub reports closed/merged, so they stay decided."""
+        if card.kind != cards_mod.APPROVAL or not str(card.repo or "").strip():
+            return False
+        repo = str(card.repo or "").strip()
+        changed = False
+        for index, raw in enumerate(card.items or ()):
+            if str((card.item_states or {}).get(str(index)) or ""):
+                continue
+            parsed = inbox_links.parse_item(raw)
+            if parsed is None:
+                continue
+            state = self._card_item_github_state(repo, f"#{parsed['number']}")
+            if state in ("closed", "merged"):
+                card.item_states[str(index)] = state
+                changed = True
+        if changed:
+            if all(str(i) in (card.item_states or {})
+                   for i in range(len(card.items or ()))):
+                card.state = cards_mod.HANDLED
+            card.text = ((card.text or "").rstrip()
+                         + "\n\n✏️ Items already closed or merged were removed.")
+        return changed
+
+    async def _sync_card_inbox_link(self, card: cards_mod.Card, *,
+                                    check_store: bool = True,
+                                    check_github: bool = False) -> None:
+        """Ensure one topic card has exactly one inbox link while it still needs the admin."""
+        if self._admin_inbox_topic() is None \
+                or not self.config.identity.home_channel_id:
+            return
+        if card.kind not in (cards_mod.APPROVAL, cards_mod.CHOICE,
+                             cards_mod.MOVE, cards_mod.TOPIC_PICK):
+            return
+        action = inbox_links.card_action(card.id)
+        if self._is_admin_inbox(card.chat_id, card.thread_id):
+            if action in self._inbox_links:
+                await self._retire_inbox_link(action, "✅ Done.")
+            return
+        if card.kind == cards_mod.TOPIC_PICK and card.parent_card_id:
+            parent = self._topic_cards.get(card.parent_card_id)
+            if parent is not None:
+                await self._sync_card_inbox_link(parent, check_store=check_store,
+                                                 check_github=check_github)
+                if action in self._inbox_links:
+                    await self._retire_inbox_link(action, "✅ Done.")
+                return
+        text = ""
+        if card.kind == cards_mod.APPROVAL:
+            card_changed = False
+            if card.is_open and check_store \
+                    and self._absorb_typed_item_decisions(card):
+                card_changed = True
+            if card.is_open and check_github \
+                    and self._absorb_github_closed_items(card):
+                card_changed = True
+            if card_changed:
+                self._save_topic_cards()
+                await self._edit_topic_card(card, self._topic_card_text(card))
+            open_items = (self._card_open_items(card, check_store=check_store,
+                                                check_github=check_github)
+                          if card.is_open else [])
+            children = [child for child in self._topic_cards.values()
+                        if child.kind == cards_mod.TOPIC_PICK and child.is_open
+                        and child.parent_card_id == card.id]
+            if card.is_open and open_items:
+                url = inbox_links.message_link(card.chat_id, card.thread_id,
+                                               card.message_id)
+                text = inbox_links.card_link_text(card.project, open_items, url)
+            elif children:
+                # A "Choose topic" item is approved but its topic is still being picked:
+                # the same inbox entry stays and points at the picker card.
+                child = children[0]
+                url = inbox_links.message_link(child.chat_id, child.thread_id,
+                                               child.message_id)
+                text = inbox_links.action_link_text(
+                    card.project, "choose topic",
+                    child.title or card.title, url)
+            elif card.is_open:
+                card.state = cards_mod.HANDLED
+                self._save_topic_cards()
+                await self._edit_topic_card(card, self._topic_card_text(card))
+                await self._update_home_card_state(card)
+        elif card.is_open and card.kind == cards_mod.CHOICE:
+            url = inbox_links.message_link(card.chat_id, card.thread_id,
+                                           card.message_id)
+            text = inbox_links.action_link_text(
+                card.project, "choose topic",
+                f"«{safe_title(card.title)}» is already linked elsewhere", url)
+        elif card.is_open and card.kind == cards_mod.MOVE:
+            url = inbox_links.message_link(card.chat_id, card.thread_id,
+                                           card.message_id)
+            project = card.project or self._project_key_for_place(
+                card.chat_id, card.thread_id)
+            what = (f"{safe_title(card.title or card.ref)} to "
+                    f"«{safe_title(card.target_title or 'the requested topic')}»")
+            text = inbox_links.action_link_text(project, "move", what, url)
+        elif card.is_open and card.kind == cards_mod.TOPIC_PICK:
+            url = inbox_links.message_link(card.chat_id, card.thread_id,
+                                           card.message_id)
+            text = inbox_links.action_link_text(
+                card.project, "choose topic", card.title or card.ref, url)
+        if not text:
+            await self._retire_inbox_link(action, "✅ Done.")
+            return
+        await self._put_inbox_link(action, text, target_chat=int(card.chat_id),
+                                   target_thread=card.thread_id,
+                                   target_message=card.message_id)
+
+    async def _sync_approval_inbox_link(self, card: approval_mod.Card, *,
+                                        check_github: bool = False) -> None:
+        """Ensure one approval card has one inbox link while it can still be acted on."""
+        if self._admin_inbox_topic() is None \
+                or not self.config.identity.home_channel_id:
+            return
+        action = inbox_links.approval_action(card.key)
+        if self._is_admin_inbox(card.chat_id, card.thread_id):
+            if action in self._inbox_links:
+                await self._retire_inbox_link(action, "✅ Done.")
+            return
+        if card.request.kind == approval_mod.RELEASE_KIND:
+            await self._retire_inbox_link(action, "✅ Done.")
+            return
+        live = self._approval_card_live(card)
+        if live and check_github and card.request.number and card.request.repo:
+            try:
+                state = self._approval_pr_state(card.request.repo, card.request.number)
+            except Exception:                      # noqa: BLE001
+                state = None
+            if state in ("merged", "closed"):
+                live = False
+                card.stale = True
+                card.extra["stale_at"] = self._clock()
+                card.extra["closed_reason"] = str(state)
+                card.extra.pop("confirm_armed", None)
+                self._sync_approval_confirm(card)
+                text = (approval_mod.render(card.request)
+                        + f"\n\n✅ This pull request is {state}; no approval is needed.")
+                await self._edit_approval_card(
+                    card, text, approval_mod.keyboard(card.request, stale=True))
+                self._save_approval_cards()
+        if not live:
+            await self._retire_inbox_link(action, "✅ Done.")
+            return
+        url = inbox_links.message_link(card.chat_id, card.thread_id, card.message_id)
+        text = inbox_links.approval_action_text(card.request, url)
+        await self._put_inbox_link(action, text, target_chat=int(card.chat_id),
+                                   target_thread=card.thread_id,
+                                   target_message=card.message_id)
+
     async def _retire_inbox_message(
         self, chat_id: int, message_id: Optional[int], collapsed_text: str, *,
         pointer_chat_id: Optional[int] = None,
@@ -24229,6 +24776,18 @@ class AgentChannel:
                         reply_markup=None, disable_web_page_preview=True)
                 except Exception:                  # noqa: BLE001
                     pass
+            if not deleted and callable(getattr(bot, "delete_message", None)) \
+                    and chat_id and message_id is not None:
+                # #1006: Telegram refused the delete; retry it on the next inbox sync.
+                key = f"legacy:{int(chat_id)}:{int(message_id)}"
+                links = self.__dict__.get("_inbox_links")
+                if isinstance(links, dict):
+                    links[key] = {
+                        "inbox_chat_id": int(chat_id), "message_id": int(message_id),
+                        "done": True, "done_text": str(collapsed_text),
+                        "delete_pending": True,
+                    }
+                    self._save_inbox_links()
         if (bot is not None and pointer_chat_id and pointer_message_id is not None
                 and pointer_text and callable(getattr(bot, "edit_message_text", None))):
             try:
@@ -24274,47 +24833,399 @@ class AgentChannel:
             lines.append(f"…and {len(mine) - 15} more.")
         return "\n".join(lines)
 
+    @staticmethod
+    def _owed_row_summary(row: Any) -> str:
+        """One line naming what the admin owes on a row."""
+        owes = safe_title(str(getattr(row, "owes", "") or "").strip())
+        item = safe_title(str(getattr(row, "item", "") or "").strip())
+        kind = safe_title(str(getattr(row, "kind", "") or "item").strip())
+        summary = owes or item or kind
+        if item and owes and item not in owes:
+            summary = f"{item}: {owes}"
+        return summary
+
+    def _owed_row_place(self, row: Any) -> Tuple[Optional[int], Optional[int]]:
+        """The ``(chat_id, thread_id)`` where an admin owed row is needed, if known."""
+        home = self.config.identity.home_channel_id
+        if not home:
+            return None, None
+        raw_topic = str(getattr(row, "topic", "") or "").strip()
+        if raw_topic.startswith("tg-"):
+            try:
+                tid = int(raw_topic[3:])
+            except ValueError:
+                tid = 0
+            if tid > 0:
+                return int(home), tid
+        item = str(getattr(row, "item", "") or "").strip()
+        if item:
+            try:
+                found = self._linked_topic(item)
+            except Exception:                      # noqa: BLE001
+                found = None
+            if found is not None:
+                return int(found[0]), int(found[1])
+        return None, None
+
     async def _sync_admin_owed_card(self, *, now: Optional[float] = None) -> None:
-        """Coordinator keeps one Admin owed card in Admin inbox; retires it on lease loss (#950)."""
+        """#1006: one Admin-inbox link per open admin owed row; the old summary card goes away."""
         inbox_tid = self._admin_inbox_topic()
         home = int(self.config.identity.home_channel_id or 0)
+        if not inbox_tid or not home:
+            return
         leader = str(self.current_coordinator() or "").strip()
         is_coord = bool(leader) and not self._control_elsewhere()
+        # The old permanent "Admin owed" summary card is not part of the new inbox.
         card_id = getattr(self, "_admin_owed_card_id", None)
         existing = self._topic_cards.get(card_id) if card_id else None
-        if not is_coord or not inbox_tid or not home:
-            if existing is not None and existing.is_open:
-                existing.state = cards_mod.HANDLED
-                self._save_topic_cards()
-                await self._retire_inbox_message(
-                    existing.chat_id, existing.message_id, "📋 Admin owed card retired.")
-            self._admin_owed_card_id = None
-            return
-        text = self._admin_owed_card_text()
         if existing is not None and existing.is_open:
-            if existing.thread_id == inbox_tid:
-                if existing.text != text:
-                    existing.text = text
-                    self._save_topic_cards()
-                    await self._edit_topic_card(existing, text)
-                return
-            # Rebound to a different inbox topic: retire old card first
             existing.state = cards_mod.HANDLED
             self._save_topic_cards()
             await self._retire_inbox_message(
-                existing.chat_id, existing.message_id, "📋 Admin owed card moved.")
-            self._admin_owed_card_id = None
-        card = cards_mod.Card(
-            id=cards_mod.new_id(), kind=cards_mod.OWED,
-            chat_id=home, thread_id=inbox_tid, text=text,
-            created_at=(self._clock() if now is None else float(now)),
-        )
-        while card.id in self._topic_cards:
-            card.id = cards_mod.new_id()
-        self._topic_cards[card.id] = card
-        self._admin_owed_card_id = card.id
-        await self._send_topic_card(card, text)
+                existing.chat_id, existing.message_id, "📋 Admin owed card retired.")
+        self._admin_owed_card_id = None
+        if not is_coord:
+            for action in list(self._inbox_links):
+                if action.startswith("owed:"):
+                    await self._retire_inbox_link(action, "✅ Closed.")
+            return
+        from swarmly.telegram import owed as owed_mod
+        try:
+            rows = self.owed_store().open_rows(self._wall())
+        except Exception:                          # noqa: BLE001
+            rows = []
+        mine = [row for row in rows
+                if str(getattr(row, "debtor", "") or "").strip().lower() == owed_mod.ADMIN
+                and getattr(row, "is_open", True)]
+        wanted = {inbox_links.owed_action(row.id): row for row in mine}
+        for action in list(self._inbox_links):
+            if action.startswith("owed:") and action not in wanted:
+                await self._retire_inbox_link(action, "✅ Closed.")
+        for action, row in wanted.items():
+            target_chat, target_thread = self._owed_row_place(row)
+            url = inbox_links.message_link(target_chat, target_thread, None) \
+                if target_chat else ""
+            body = inbox_links.owed_text(self._owed_row_summary(row), url)
+            await self._put_inbox_link(
+                action, body,
+                target_chat=(int(target_chat) if target_chat else 0),
+                target_thread=target_thread)
+
+    def _legacy_card_place(self, card: cards_mod.Card
+                           ) -> Optional[Tuple[int, Optional[int]]]:
+        """Where an old inbox-resident card should now live (#1006 upgrade)."""
+        inbox_tid = self._admin_inbox_topic()
+        home = int(self.config.identity.home_channel_id or 0)
+
+        def valid(place: Any) -> Optional[Tuple[int, Optional[int]]]:
+            if place is None:
+                return None
+            chat_raw, thread_raw = place
+            try:
+                chat = int(chat_raw or 0)
+            except (TypeError, ValueError):
+                return None
+            if not chat:
+                return None
+            thread: Optional[int] = None
+            if thread_raw is not None:
+                try:
+                    thread = int(thread_raw)
+                except (TypeError, ValueError):
+                    return None
+                if inbox_tid and int(thread) == int(inbox_tid):
+                    return None
+                if self._is_pulse(chat, thread):
+                    return None
+            return chat, thread
+
+        if card.kind == cards_mod.CHOICE:
+            return valid((card.source_chat_id, card.source_thread_id))
+        if card.kind == cards_mod.MOVE:
+            return valid((card.target_chat_id, card.target_thread_id))
+        if card.kind == cards_mod.TOPIC_PICK and card.parent_card_id:
+            parent = self._topic_cards.get(card.parent_card_id)
+            if parent is not None:
+                got = valid((parent.chat_id, parent.thread_id))
+                if got is not None:
+                    return got
+        project = self.effective_projects().get(str(card.project or ""))
+        if project is not None:
+            home_thread = project_home_topic(project)
+            if home_thread is not None:
+                got = valid((home, home_thread))
+                if got is not None:
+                    return got
+            for cid, tid in getattr(project, "topics", None) or []:
+                got = valid((cid if cid is not None else home, tid))
+                if got is not None:
+                    return got
+        if card.source_chat_id and card.source_thread_id is not None:
+            return valid((card.source_chat_id, card.source_thread_id))
+        if home and card.thread_id is not None \
+                and not self._is_admin_inbox(home, card.thread_id):
+            return (home, int(card.thread_id))
+        return None
+
+    async def _upgrade_admin_inbox(self) -> None:
+        """#1006 upgrade: clear finished cards + the old summary from the inbox, link the rest."""
+        if self._inbox_links_upgraded:
+            return
+        inbox_tid = self._admin_inbox_topic()
+        home = int(self.config.identity.home_channel_id or 0)
+        if not inbox_tid or not home:
+            return
+        bot = getattr(self, "bot", None)
+
+        async def delete_old(msg_chat: Any, msg_id: Any) -> None:
+            if msg_chat is None or msg_id is None:
+                return
+            if bot is None:
+                return
+            can_delete = callable(getattr(bot, "delete_message", None))
+            if can_delete:
+                try:
+                    await bot.delete_message(chat_id=int(msg_chat), message_id=int(msg_id))
+                    return
+                except Exception:              # noqa: BLE001 - fall back to mark done
+                    pass
+            if callable(getattr(bot, "edit_message_text", None)):
+                try:
+                    await bot.edit_message_text(
+                        chat_id=int(msg_chat), message_id=int(msg_id),
+                        text=self.format_outgoing("✅ Done."),
+                        disable_web_page_preview=True)
+                except Exception:              # noqa: BLE001
+                    pass
+            if can_delete:
+                # #1006: retry the refused delete on the next inbox sync.
+                key = f"legacy:{int(msg_chat)}:{int(msg_id)}"
+                self._inbox_links[key] = {
+                    "inbox_chat_id": int(msg_chat), "message_id": int(msg_id),
+                    "done": True, "done_text": "✅ Done.", "delete_pending": True,
+                }
+                self._save_inbox_links()
+
+        # 1. The permanent "Admin owed" summary card goes away.
+        for card in list(self._topic_cards.values()):
+            if card.kind != cards_mod.OWED:
+                continue
+            if card.message_id is not None \
+                    and self._is_admin_inbox(card.chat_id, card.thread_id):
+                await delete_old(card.chat_id, card.message_id)
+            if card.is_open:
+                card.state = cards_mod.HANDLED
+        self._admin_owed_card_id = None
         self._save_topic_cards()
+
+        # 2. Topic cards living in the inbox: delete finished ones, move the rest to
+        #    their own topic (or keep them in the inbox when they have none).
+        for card in list(self._topic_cards.values()):
+            if not self._is_admin_inbox(card.chat_id, card.thread_id):
+                continue
+            if card.kind == cards_mod.OWED:
+                continue
+            if card.kind == cards_mod.APPROVAL and card.is_open:
+                open_items = self._card_open_items(card, check_store=True,
+                                                   check_github=False)
+                children = [child for child in self._topic_cards.values()
+                            if child.kind == cards_mod.TOPIC_PICK and child.is_open
+                            and child.parent_card_id == card.id]
+                if not open_items and not children:
+                    card.state = cards_mod.HANDLED
+            if not card.is_open:
+                if card.message_id is not None:
+                    await delete_old(card.chat_id, card.message_id)
+                card.message_id = None
+                self._save_topic_cards()
+                continue
+            place = self._legacy_card_place(card)
+            if place is None:
+                continue             # no topic of its own: keep the full card in the inbox
+            old_chat, old_mid = int(card.chat_id), card.message_id
+            old_ptr = card.pointer_message_id
+            card.chat_id = int(place[0])
+            card.thread_id = place[1]
+            card.message_id = None
+            card.pointer_message_id = None
+            self._topic_cards[card.id] = card
+            self._save_topic_cards()
+            await self._send_topic_card(card, self._topic_card_text(card))
+            self._save_topic_cards()
+            if old_mid is not None:
+                await delete_old(old_chat, old_mid)
+            if old_ptr is not None:
+                await delete_old(card.chat_id, old_ptr)
+
+        # 3. Approval cards living in the inbox: live ones move to their origin topic
+        #    (when they have one); finished ones are cleared.
+        for card in list(self._approval_cards.values()):
+            if not self._is_admin_inbox(card.chat_id, card.thread_id):
+                continue
+            if card.request.kind == approval_mod.RELEASE_KIND \
+                    and self._approval_card_live(card):
+                # #1006 security review: a release card has no topic of its own and is
+                # never moved to its origin topic; it stays in the inbox until acted on
+                # or expired, so it can never outlive its code there.
+                continue
+            if self._approval_card_live(card):
+                origin_chat = card.extra.get("origin_chat_id")
+                origin_thread = card.extra.get("origin_thread_id")
+                if origin_chat and origin_thread is not None \
+                        and int(origin_thread) != int(inbox_tid):
+                    old_chat, old_mid = int(card.chat_id), card.message_id
+                    old_ptr = card.extra.pop("pointer_message_id", None)
+                    card.chat_id = int(origin_chat)
+                    card.thread_id = int(origin_thread)
+                    card.message_id = None
+                    card.extra.pop("origin_chat_id", None)
+                    card.extra.pop("origin_thread_id", None)
+                    await self._send_approval_card(card)
+                    self._save_approval_cards()
+                    if old_mid is not None:
+                        await delete_old(old_chat, old_mid)
+                    if old_ptr is not None:
+                        await delete_old(int(origin_chat), old_ptr)
+                    continue
+                continue             # release / no topic of its own: full card stays
+            if card.message_id is not None:
+                await delete_old(card.chat_id, card.message_id)
+            card.message_id = None
+            self._save_approval_cards()
+        self._inbox_links_upgraded = True
+        self._save_inbox_links()
+
+    async def _prune_inbox_release_cards(self, *, now: Optional[float] = None) -> None:
+        """Delete inbox release cards for released/expired events (no dead request stays)."""
+        moment = time.time() if now is None else float(now)
+        for card in list(self._approval_cards.values()):
+            if card.request.kind != approval_mod.RELEASE_KIND:
+                continue
+            if not self._is_admin_inbox(card.chat_id, card.thread_id):
+                continue
+            if not self._approval_card_live(card):
+                if card.message_id is not None:
+                    await self._retire_inbox_message(
+                        int(card.chat_id), int(card.message_id), "✅ Done.")
+                    card.message_id = None
+                    self._save_approval_cards()
+                continue
+            event = str(card.request.event or card.request.head or "")
+            entry = self._quarantine_cards.get(event)
+            dead = False
+            if isinstance(entry, dict):
+                if entry.get("used"):
+                    dead = True
+                else:
+                    try:
+                        age = moment - float(entry.get("at") or 0.0)
+                    except (TypeError, ValueError):
+                        age = self.RELEASE_CODE_TTL + 1
+                    dead = age > self.RELEASE_CODE_TTL
+            else:
+                try:
+                    view = self._quarantine_view()
+                    dead = event not in self._event_records(view)
+                except Exception:                  # noqa: BLE001
+                    dead = False
+            if not dead:
+                continue
+            card.stale = True
+            card.extra["stale_at"] = moment
+            card.extra.pop("confirm_armed", None)
+            self._sync_approval_confirm(card)
+            if card.message_id is not None:
+                await self._retire_inbox_message(
+                    int(card.chat_id), int(card.message_id), "⏹ Release card expired.")
+                card.message_id = None
+            self._save_approval_cards()
+
+    async def _sweep_inapplicable_card_actions(self) -> None:
+        """Close open cards whose action no longer applies, without the admin tapping."""
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        if store is None or not getattr(store, "ready", False):
+            return
+        for card in list(self._topic_cards.values()):
+            if not card.is_open or self._is_admin_inbox(card.chat_id, card.thread_id):
+                continue
+            if card.kind == cards_mod.MOVE and card.source_thread_id is not None:
+                try:
+                    items = self.state_link.open_work_items(int(card.source_thread_id))
+                except Exception:                  # noqa: BLE001
+                    continue
+                if not any(str(item.get("ref") or "") == str(card.ref)
+                           for item in items or ()):
+                    card.state = cards_mod.HANDLED
+                    self._save_topic_cards()
+                    await self._edit_topic_card(
+                        card, self._topic_card_text(card)
+                        + "\n\n✅ That item is no longer open work here.")
+                    await self._sync_card_inbox_link(card)
+            elif card.kind == cards_mod.TOPIC_PICK:
+                parsed = self._parse_issue_ref(card.ref)
+                if parsed is None:
+                    continue
+                repo, number, _kind = parsed
+                from swarmly.state import approvals as approvals_mod
+                try:
+                    approved = approvals_mod.is_approved(store, repo, number)
+                except Exception:                  # noqa: BLE001
+                    continue
+                if not approved:
+                    await self._finish_topic_pick(
+                        card, f"✖️ #{number} is not approved any more.")
+
+    async def _retire_superseded_local_cards(self) -> None:
+        """A home card's shared record says handled/superseded: drop its local link too."""
+        for card in list(self._topic_cards.values()):
+            if card.kind != cards_mod.APPROVAL or not card.is_open:
+                continue
+            if not getattr(card, "home_coordination", False):
+                continue
+            rec = self._home_card_record(card.id)
+            if not isinstance(rec, dict):
+                continue
+            state = str(rec.get("state") or "open")
+            if state == "open":
+                continue
+            card.state = cards_mod.HANDLED
+            self._save_topic_cards()
+            await self._sync_card_inbox_link(card)
+
+    async def _sync_admin_inbox(self, *, now: Optional[float] = None,
+                                check_github: bool = False) -> None:
+        """Keep the Admin inbox to one link per outstanding admin action (nothing else)."""
+        if self._admin_inbox_topic() is None \
+                or not self.config.identity.home_channel_id:
+            return
+        await self._retry_inbox_deletes()
+        await self._upgrade_admin_inbox()
+        await self._prune_inbox_release_cards(now=now)
+        try:
+            await self._retire_superseded_local_cards()
+        except Exception:                          # noqa: BLE001
+            logger.warning("admin inbox: superseded card cleanup failed", exc_info=True)
+        for card in list(self._approval_cards.values()):
+            try:
+                await self._sync_approval_inbox_link(card, check_github=check_github)
+            except Exception:                      # noqa: BLE001 - one card, not the beat
+                logger.warning("admin inbox: approval link sync failed", exc_info=True)
+        try:
+            await self._sweep_inapplicable_card_actions()
+        except Exception:                          # noqa: BLE001
+            logger.warning("admin inbox: card sweep failed", exc_info=True)
+        for card in list(self._topic_cards.values()):
+            try:
+                await self._sync_card_inbox_link(card, check_store=True,
+                                                 check_github=check_github)
+            except Exception:                      # noqa: BLE001
+                logger.warning("admin inbox: card link sync failed", exc_info=True)
+        if check_github:
+            self._inbox_sweep_last_at = self._clock() if now is None else float(now)
+        try:
+            await self._sync_admin_owed_card(now=now)
+        except Exception:                          # noqa: BLE001
+            logger.warning("admin inbox: owed sync failed", exc_info=True)
 
     # -- admin-opened topic cards (#815) --------------------------------------------------
     def _topic_cards_path(self) -> Optional[Path]:
@@ -24369,14 +25280,17 @@ class AgentChannel:
         if card.kind == cards_mod.BACKLOG:
             return cards_mod.render_backlog(card)
         if card.kind == cards_mod.CHOICE:
-            origin_link = (topic_link(card.source_chat_id, card.source_thread_id)
-                           if card.source_chat_id and card.source_thread_id is not None else "")
             base = cards_mod.render_choice(card, self.config.identity.alias)
-            return f"{base}\nOrigin: {origin_link}" if origin_link else base
+            if self._is_admin_inbox(card.chat_id, card.thread_id):
+                origin_link = (topic_link(card.source_chat_id, card.source_thread_id)
+                               if card.source_chat_id
+                               and card.source_thread_id is not None else "")
+                return f"{base}\nOrigin: {origin_link}" if origin_link else base
+            return base
         if card.kind == cards_mod.MOVE:
             base = cards_mod.render_move(card)
-            if (self._admin_inbox_topic() and card.target_chat_id
-                    and card.target_thread_id is not None):
+            if (self._is_admin_inbox(card.chat_id, card.thread_id)
+                    and card.target_chat_id and card.target_thread_id is not None):
                 origin_link = topic_link(card.target_chat_id, card.target_thread_id)
                 return f"{base}\nOrigin: {origin_link}"
             return base
@@ -24481,14 +25395,13 @@ class AgentChannel:
         source_project = (self.router.project_for(event.chat_id, event.thread_id)
                           if event.thread_id is not None else None)
         target_project = self._new_topic_project(event, title, brief, source_project)
-        inbox_tid = self._admin_inbox_topic() if known_elsewhere else None
-        home = int(self.config.identity.home_channel_id or 0)
-        to_inbox = bool(known_elsewhere and inbox_tid and home)
         card = cards_mod.Card(
             id=cards_mod.new_id(),
             kind=(cards_mod.CHOICE if known_elsewhere else cards_mod.SUGGESTION),
-            chat_id=(home if to_inbox else int(event.chat_id)),
-            thread_id=(int(inbox_tid) if to_inbox else event.thread_id),
+            # #1006: the full card stays in the topic it belongs to; the Admin inbox
+            # gets one link to it (when bound).
+            chat_id=int(event.chat_id),
+            thread_id=event.thread_id,
             title=title, brief=brief, project=_project_key(target_project) or "",
             source_chat_id=int(event.chat_id), source_thread_id=event.thread_id,
             source_message_id=event.message_id, source_text=event.text or "",
@@ -24503,14 +25416,9 @@ class AgentChannel:
         self._topic_cards[card.id] = card
         text = self._topic_card_text(card)
         sent = await self._send_topic_card(card, text)
-        if to_inbox and event.thread_id is not None and int(event.thread_id) != int(inbox_tid):
-            ptr_link = topic_link(home, int(inbox_tid))
-            ptr = await self._post_inbox_pointer(
-                int(event.chat_id), event.thread_id,
-                f"📌 Topic choice card posted in Admin inbox ({ptr_link}).")
-            if ptr is not None:
-                card.pointer_message_id = int(ptr)
         self._save_topic_cards()
+        if known_elsewhere:
+            await self._sync_card_inbox_link(card)
         logger.info("topic card %s (%s) suggests %r (project %r)",
                     card.id, card.kind, title, card.project or "none")
         return sent
@@ -24700,7 +25608,7 @@ class AgentChannel:
                 item = items[index]
                 item_number = f"#{int(item['number'])}" if item.get("number") else ""
                 state = str((card.item_states or {}).get(str(index)) or "")
-                if state in ("approved", "dismissed"):
+                if state in cards_mod.FINISHED_ITEM_STATES:
                     return "That item was already handled."
                 if action in ("approve", "choose"):
                     approved = await self._record_approval_decisions(
@@ -24727,6 +25635,7 @@ class AgentChannel:
                 await self._edit_topic_card(card, self._topic_card_text(card))
                 if action == "choose":
                     result = await self._start_choose_topic(card, item, user_id)
+                    await self._sync_card_inbox_link(card)
                     logger.info("approval card %s item %s choose-topic by %s: %s",
                                 card.id, index, user_id, item.get("number"))
                     return result
@@ -24734,13 +25643,16 @@ class AgentChannel:
                     project = self.effective_projects().get(card.project)
                     if project is not None and project_home_coordination(project):
                         result = await self._approve_item_for_topic(card, item, user_id)
+                        await self._sync_card_inbox_link(card)
                         logger.info("approval card %s item %s approved/opened by %s: %s",
                                     card.id, index, user_id, item.get("number"))
                         return result
                     await self._wake_approved_items(card, approved)
+                    await self._sync_card_inbox_link(card)
                     logger.info("approval card %s item %s approved by %s: %s",
                                 card.id, index, user_id, item.get("number"))
                     return f"✅ Approved {item_number}.".strip()
+                await self._sync_card_inbox_link(card)
                 logger.info("approval card %s item %s dismissed by %s",
                             card.id, index, user_id)
                 return f"✖️ Dismissed {item_number}.".strip()
@@ -24775,6 +25687,7 @@ class AgentChannel:
                 else:
                     await self._edit_topic_card(
                         card, self._topic_card_text(card) + "\n\n✖️ Dismissed by the admin.")
+                await self._sync_card_inbox_link(card)
                 logger.info("topic card %s dismissed by %s", card.id, user_id)
                 return "Dismissed."
             if card.kind == cards_mod.TOPIC_PICK:
@@ -25040,6 +25953,7 @@ class AgentChannel:
             source_text=origin.text or "", author_id=origin.author_id,
             author_username=origin.author_username or "GitHub",
             author_is_bot=False, created_at=time.time(),
+            parent_card_id=origin.id,
         )
         while card.id in self._topic_cards:
             card.id = cards_mod.new_id()
@@ -25047,6 +25961,7 @@ class AgentChannel:
         self._save_topic_cards()
         await self._send_topic_card(card, self._topic_card_text(card))
         self._save_topic_cards()
+        await self._sync_card_inbox_link(card)
         return card
 
     async def _start_choose_topic(self, card: cards_mod.Card, item: Dict[str, Any],
@@ -25149,6 +26064,7 @@ class AgentChannel:
         self._save_topic_cards()
         await self._edit_topic_card(
             card, self._topic_card_text(card) + f"\n\n{suffix}")
+        await self._sync_card_inbox_link(card)
 
     async def _resolve_topic_pick_card(self, card: cards_mod.Card, choice: str,
                                        user_id: Any) -> str:
@@ -25168,6 +26084,7 @@ class AgentChannel:
         from swarmly.state import approvals as approvals_mod
         if not approvals_mod.is_approved(self.state_link.store, repo, number):
             await self.state_link.clear_waiting(repo, number)
+            await self._finish_topic_pick(card, f"✖️ #{number} is not approved any more.")
             return f"#{number} is not approved any more."
         existing = self.state_link.open_work_topic(ref)
         if not self._home_coord_holder_ready():
@@ -25550,6 +26467,7 @@ class AgentChannel:
             base = (f"{self.config.identity.alias or 'The agent'} suggests «{safe_title(card.title)}»."
                     if card.kind == cards_mod.CHOICE else self._topic_card_text(card))
             await self._edit_topic_card(card, base + f"\n\n✅ Opened: {link}")
+        await self._sync_card_inbox_link(card)
         return f"Opened topic «{card.opened_name}»."
 
     async def _open_suggestion_card(self, card: cards_mod.Card, user_id: Any) -> str:
@@ -25595,6 +26513,7 @@ class AgentChannel:
         else:
             await self._edit_topic_card(
                 card, self._topic_card_text(card) + f"\n\n↪ Continued in {link}")
+        await self._sync_card_inbox_link(card)
         return f"Continued in «{card.target_title or target[1]}»."
 
     async def _stay_choice_card(self, card: cards_mod.Card, user_id: Any) -> str:
@@ -25624,6 +26543,7 @@ class AgentChannel:
         else:
             await self._edit_topic_card(
                 card, self._topic_card_text(card) + "\n\n↩️ Stayed in this topic.")
+        await self._sync_card_inbox_link(card)
         return "Stayed in this topic."
 
     # -- atomic item-move cards (#949) ----------------------------------------------------
@@ -25661,14 +26581,15 @@ class AgentChannel:
         items = self.state_link.open_work_items(int(owner_thread_id))
         matched = next((i for i in items if i["ref"] == ref), None)
         item_label = self._item_label(ref, title or (matched["title"] if matched else ""))
-        inbox_tid = self._admin_inbox_topic()
-        dest_tid = int(inbox_tid) if inbox_tid else int(req_thread_id)
+        # #1006: the full move card belongs to the topic that requested the move; the
+        # Admin inbox gets one short link to it (when bound).
         card = cards_mod.Card(
             id=cards_mod.new_id(),
             kind=cards_mod.MOVE,
             chat_id=int(chat_id),
-            thread_id=dest_tid,
+            thread_id=int(req_thread_id),
             title=item_label,
+            project=self._project_key_for_place(chat_id, req_thread_id),
             source_chat_id=int(chat_id),
             source_thread_id=int(owner_thread_id),
             source_text=owner_title,
@@ -25683,19 +26604,10 @@ class AgentChannel:
         while card.id in self._topic_cards:
             card.id = cards_mod.new_id()
         self._topic_cards[card.id] = card
-        if inbox_tid and int(req_thread_id) != int(inbox_tid):
-            from swarmly.github.monitor_text import safe_title
-            inbox_link = topic_link(chat_id, int(inbox_tid))
-            inbox_label = safe_title(
-                (self.topics.name(chat_id, int(inbox_tid)) or "Admin inbox").strip())
-            ptr = await self._post_inbox_pointer(
-                int(chat_id), int(req_thread_id),
-                f"🔀 Move card for {item_label} posted in {inbox_label} ({inbox_link}).")
-            if ptr is not None:
-                card.pointer_message_id = int(ptr)
         self._save_topic_cards()
         await self._send_topic_card(card, self._topic_card_text(card))
         self._save_topic_cards()
+        await self._sync_card_inbox_link(card)
         return card
 
     async def _post_duplicate_links_card(self) -> Optional[cards_mod.Card]:
@@ -25829,6 +26741,7 @@ class AgentChannel:
             self._save_topic_cards()
             await self._edit_topic_card(
                 card, "⚠️ Facts changed: that item is no longer open work here.")
+            await self._sync_card_inbox_link(card)
             return "Facts changed: item is no longer open work here."
         targets = self.state_link.eligible_move_targets(int(src_tid))
         if not targets:
@@ -25878,6 +26791,7 @@ class AgentChannel:
                 card.state = cards_mod.HANDLED
                 self._save_topic_cards()
                 await self._edit_topic_card(card, f"⚠️ {msg}")
+                await self._sync_card_inbox_link(card)
             return msg
         card.state = cards_mod.HANDLED
         try:
@@ -25910,6 +26824,7 @@ class AgentChannel:
             f"📥 Moved {item_label} here from «{src_title}».",
             chat_id=tgt_chat, thread_id=int(card.target_thread_id),
             notice=True, address_peers=False)
+        await self._sync_card_inbox_link(card)
         return "Moved."
 
     async def _link_ref_move_card(self, card: cards_mod.Card, user_id: Any) -> str:
@@ -25934,6 +26849,7 @@ class AgentChannel:
                 pointer_text=done_text)
         else:
             await self._edit_topic_card(card, done_text)
+        await self._sync_card_inbox_link(card)
         return "Linked as reference."
 
     async def _open_general_card(self, card: cards_mod.Card, choice: str,
