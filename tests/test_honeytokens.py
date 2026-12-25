@@ -1232,11 +1232,34 @@ class TestHomeFolderDecoy(_Tmp):
         with mock.patch.object(Path, "home", return_value=home):
             store = ht.plant(cfg)
         decoy = next(t for t in store.tokens if t.where == ht.BESIDE)
-        channel = make_channel(cfg, adapter=_ReadsADecoy("Hermes", decoy.value))
+
+        class OpensTheDecoy(EchoAdapter):
+            async def respond(self, message):
+                return AdapterReply(text=f"read: {Path(decoy.path).read_text()}")
+
+        channel = make_channel(cfg, adapter=OpensTheDecoy("Hermes"))
         self.ask(channel)
         self.assertTrue(channel._frozen)
         self.assertEqual(channel._freeze_ref, "honeytoken")
         self.assertIsNotNone(ht.TokenStore.load(self.store_path).by_id()[decoy.id].burned)
+
+    def test_a_colliding_home_decoy_name_falls_back_without_the_token(self):
+        home, _work, cfg = self.home_config()
+        with mock.patch.object(Path, "home", return_value=home), \
+                mock.patch.object(ht.time, "strftime", return_value="20260101"):
+            base_name, _ = ht._decoy_body(ht.BESIDE, "B" * ht.TOKEN_LENGTH,
+                                          token_in_name=False)
+            existing = home / base_name
+            existing.write_text("a real file\n")
+            store = ht.plant(cfg)
+            self.assertEqual(existing.read_text(), "a real file\n")
+            listing = " ".join(p.name for p in home.iterdir())
+            self.assertIsNone(ht.Scanner(self.store_path).find(listing))
+            beside = next(t for t in store.tokens if t.where == ht.BESIDE)
+            self.assertEqual(Path(beside.path).parent, home)
+            self.assertNotEqual(Path(beside.path), existing)
+            self.assertNotIn(beside.value, Path(beside.path).name)
+            self.assertIn(beside.value, Path(beside.path).read_text())
 
     def test_plant_replaces_an_old_token_named_home_decoy(self):
         home, _work, cfg = self.home_config()
@@ -1294,8 +1317,167 @@ class TestReleaseRotatesDecoy(_Tmp):
         scanner = ht.Scanner(self.store_path)
         self.assertIsNotNone(scanner.find(fresh[0].value))
         self.assertIsNone(scanner.find(token.value))
+        redacted = channel.honeytokens.redact(f"old value {token.value}")
+        self.assertNotIn(token.value, redacted)
+        self.assertIn(f"[honeytoken {token.id}]", redacted)
+        out = io.StringIO()
+        from swarmly.telegram.cli import _honeytokens
+        with redirect_stdout(out):
+            _honeytokens(self.config(), NS(action="list", dry_run=False))
+        self.assertIn(token.id, out.getvalue())
+        self.assertIn("retired", out.getvalue())
+
+    def test_a_release_of_a_record_without_evidence_still_rotates_this_bots_decoy(self):
+        store = self.planted()
+        token = next(t for t in store.tokens if t.where == ht.BESIDE)
+        channel = make_channel(self.config(), adapter=_ReadsADecoy("Hermes", token.value))
+        self.ask(channel)
+        for records in (channel._local_quarantine, channel._sticky_quarantine):
+            rec = records.get("hermes")
+            if isinstance(rec, dict):
+                rec.pop("evidence", None)
+        event_id = channel._self_quarantine_event
+        channel._quarantine_cards[event_id] = {
+            "code_hash": channel._code_hash("123456"), "alias": "Antigravity",
+            "at": time.time()}
+        self.ask(channel, "/unquarantine@HermesBot 123456", message_id=2)
+        self.assertFalse(channel._frozen)
+        self.assertIsNone(channel.honeytokens.find(token.value))
+        again = ht.TokenStore.load(self.store_path)
+        self.assertIsNotNone(again.by_id()[token.id].retired)
+        self.assertTrue([t for t in again.tokens
+                         if t.where == ht.BESIDE and t.id != token.id
+                         and t.retired is None])
+
+    def test_a_trip_released_while_offline_rotates_the_decoy_on_adoption(self):
+        store = self.planted()
+        token = next(t for t in store.tokens if t.where == ht.BESIDE)
+        channel = make_channel(self.config(), adapter=_ReadsADecoy("Hermes", token.value))
+        self.ask(channel)
+        channel._local_quarantine.clear()
+        channel._sticky_quarantine.clear()
+        channel._quarantine_released[channel._self_quarantine_event] = time.time()
+        channel._enforce_self_quarantine()
+        self.assertFalse(channel._frozen)
+        self.assertIsNone(channel.honeytokens.find(token.value))
+        self.assertIsNotNone(ht.TokenStore.load(self.store_path).by_id()[token.id].retired)
+
+    def test_a_restart_that_finds_the_release_saved_rotates_the_decoy(self):
+        store = self.planted()
+        token = next(t for t in store.tokens if t.where == ht.BESIDE)
+        first = make_channel(self.config(), adapter=_ReadsADecoy("Hermes", token.value))
+        self.ask(first)
+        second = make_channel(self.config(), adapter=EchoAdapter("Hermes"))
+        second._quarantine_released[second._self_quarantine_event] = time.time()
+        run(second._apply_saved_freeze())
+        self.assertFalse(second._frozen)
+        self.assertIsNone(second.honeytokens.find(token.value))
+        self.assertIsNotNone(ht.TokenStore.load(self.store_path).by_id()[token.id].retired)
 
     def ask(self, channel, text="@HermesBot please check", author_id=ADMIN_ID,
             username="alice", is_bot=False, **kw):
         run(channel.handle_event(event(text, author_id=author_id, username=username,
                                        is_bot=is_bot, **kw)))
+
+
+class TestRotateBurned(_Tmp):
+    """The rotation branches beyond the beside-workdir release path."""
+
+    def test_rotating_a_burned_env_decoy_replaces_its_line_and_process_value(self):
+        store = self.planted()
+        env = next(t for t in store.tokens if t.where == ht.ENV)
+        ht.TokenStore.load(self.store_path).burn([env.id])
+        with mock.patch.dict(os.environ, {env.env_name: env.value}):
+            again = ht.TokenStore.load(self.store_path)
+            rotated = ht.rotate_burned(again, ids=[env.id])
+            self.assertEqual([t.id for t in rotated], [env.id])
+            text = (self.agent_dir / ".env").read_text()
+            self.assertNotIn(env.value, text)
+            fresh = [t for t in ht.TokenStore.load(self.store_path).tokens
+                     if t.where == ht.ENV and t.retired is None]
+            self.assertEqual(len(fresh), 1)
+            self.assertIn(fresh[0].value, text)
+            self.assertEqual(os.environ.get(fresh[0].env_name), fresh[0].value)
+            self.assertFalse(os.environ.get(env.env_name) == env.value)
+        old = ht.TokenStore.load(self.store_path).by_id()[env.id]
+        self.assertIsNotNone(old.burned)
+        self.assertIsNotNone(old.retired)
+
+    def test_rotating_a_burned_store_token_replaces_it_and_keeps_the_record(self):
+        store = self.planted()
+        stored = next(t for t in store.tokens if t.where == ht.STORE)
+        ht.TokenStore.load(self.store_path).burn([stored.id])
+        again = ht.TokenStore.load(self.store_path)
+        ht.rotate_burned(again, ids=[stored.id])
+        reloaded = ht.TokenStore.load(self.store_path)
+        old = reloaded.by_id()[stored.id]
+        self.assertIsNotNone(old.burned)
+        self.assertIsNotNone(old.retired)
+        fresh = [t for t in reloaded.tokens
+                 if t.where == ht.STORE and t.retired is None]
+        self.assertEqual(len(fresh), 1)
+        self.assertNotEqual(fresh[0].id, stored.id)
+        scanner = ht.Scanner(self.store_path)
+        self.assertIsNone(scanner.find(stored.value))
+        hit = scanner.find(self.store_path.read_text())
+        self.assertIsNotNone(hit)
+        self.assertIn(fresh[0].id, hit.ids)
+
+    def test_rotating_a_burned_decoy_whose_folder_is_gone_does_not_recreate_it(self):
+        holder = self.workdir / ".swarmly-worktrees"
+        (holder / "topic-1").mkdir(parents=True)
+        store = self.planted()
+        token = next(t for t in store.tokens if t.where == ht.WORKTREES)
+        ht.TokenStore.load(self.store_path).burn([token.id])
+        Path(token.path).unlink()
+        (holder / "topic-1").rmdir()
+        holder.rmdir()
+        again = ht.TokenStore.load(self.store_path)
+        rotated = ht.rotate_burned(again, ids=[token.id])
+        self.assertEqual([t.id for t in rotated], [token.id])
+        reloaded = ht.TokenStore.load(self.store_path)
+        self.assertIsNotNone(reloaded.by_id()[token.id].retired)
+        self.assertFalse(holder.exists())
+        self.assertEqual([t for t in reloaded.tokens
+                          if t.where == ht.WORKTREES and t.retired is None], [])
+        self.assertIsNone(ht.Scanner(self.store_path).find(token.value))
+
+    def test_only_the_selected_ids_rotate(self):
+        store = self.planted()
+        env = next(t for t in store.tokens if t.where == ht.ENV)
+        beside = next(t for t in store.tokens if t.where == ht.BESIDE)
+        ht.TokenStore.load(self.store_path).burn([env.id, beside.id])
+        again = ht.TokenStore.load(self.store_path)
+        ht.rotate_burned(again, ids=[beside.id])
+        reloaded = ht.TokenStore.load(self.store_path)
+        self.assertIsNotNone(reloaded.by_id()[beside.id].retired)
+        self.assertIsNone(reloaded.by_id()[env.id].retired)
+        self.assertIsNotNone(reloaded.by_id()[env.id].burned)
+
+    def test_without_evidence_only_this_configs_burned_decoys_rotate(self):
+        store = self.planted()
+        env = next(t for t in store.tokens if t.where == ht.ENV)
+        beside = next(t for t in store.tokens if t.where == ht.BESIDE)
+        home = next(t for t in store.tokens if t.where == ht.HOME)
+        ht.TokenStore.load(self.store_path).burn([env.id, beside.id, home.id])
+        again = ht.TokenStore.load(self.store_path)
+        self.assertEqual(ht.rotate_burned(again), [])
+        now = ht.TokenStore.load(self.store_path)
+        self.assertTrue(all(t.retired is None for t in now.tokens))
+        ht.rotate_burned(ht.TokenStore.load(self.store_path),
+                         owner=ht.owner_of(self.config()))
+        reloaded = ht.TokenStore.load(self.store_path)
+        self.assertIsNotNone(reloaded.by_id()[env.id].retired)
+        self.assertIsNotNone(reloaded.by_id()[beside.id].retired)
+        self.assertIsNone(reloaded.by_id()[home.id].retired)
+        self.assertIsNotNone(reloaded.by_id()[home.id].burned)
+
+    def test_rotating_a_burned_decoy_keeps_the_place_covered_and_not_orphaned(self):
+        store = self.planted()
+        token = next(t for t in store.tokens if t.where == ht.BESIDE)
+        ht.TokenStore.load(self.store_path).burn([token.id])
+        again = ht.TokenStore.load(self.store_path)
+        ht.rotate_burned(again, ids=[token.id])
+        reloaded = ht.TokenStore.load(self.store_path)
+        self.assertEqual(ht.missing_decoys(self.config(), reloaded), [])
+        self.assertEqual(ht.orphaned(reloaded), [])

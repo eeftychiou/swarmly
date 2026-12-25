@@ -864,8 +864,12 @@ def _honeytokens(config, args) -> int:
               "plant`")
         return 0
     for token in store.tokens:
-        state = (time.strftime("burned %Y-%m-%d %H:%M", time.localtime(token.burned))
-                 if token.burned else "orphaned" if token.id in orphans else "live")
+        if token.retired is not None:
+            state = "burned, retired"
+        elif token.burned:
+            state = time.strftime("burned %Y-%m-%d %H:%M", time.localtime(token.burned))
+        else:
+            state = "orphaned" if token.id in orphans else "live"
         print(f"{token.id}  {token.where:15} {state:22} {show(token.path)}")
     return 0
 

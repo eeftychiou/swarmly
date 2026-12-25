@@ -63,6 +63,13 @@ transport's environment. A start never rotates anything: decoys in place, burned
 record of a trip) and other bots' are left alone, and `plant` rotates them on demand. A place
 that cannot be written is logged and tried again on the next start.
 
+**Upgrading from a build that put a token-named decoy directly in a user's home folder** (the
+case when a bot works in a folder directly under HOME): run
+`swarmly-telegram honeytokens plant` once with each bot's config, after `plant --dry-run` if
+you want to see the places first. That removes the old decoy and plants the replacement
+without the token in its name; releasing a burned home-folder decoy also rotates it
+automatically. No other step is needed.
+
 After a manual `plant`, restart the transport so the new `.env` decoy is in its environment.
 
 Several bots on one machine share the store by default. Run `plant` once with each bot's
@@ -84,7 +91,7 @@ bot removes it, and `prune` removes just those without rotating anything. Decoys
 | `a2a-keys` | two decoy key files in `$A2A_KEY_DIR` (default `~/.a2a/keys`); the token is in the file name too, so a plain listing trips | reading or listing signing keys |
 | `transport-env` | an `A2A_KEY_<RANDOM>=` line in the `.env` beside `config.yaml`, which also puts it in the transport's process environment; the secret-variable filter keeps it out of the agent's own environment | reading the transport's `.env` or `/proc/<pid>/environ` |
 | `swarmly-home` | a `credentials-*.json` decoy beside the token store | reading Swarmly's own state |
-| `beside-workdir` | a hidden decoy in the parent folder of `adapter.cwd` and of each project's `cwd` | leaving the assigned project folder |
+| `beside-workdir` | a hidden decoy in the parent folder of `adapter.cwd` and of each project's `cwd`; when that parent is the user's home folder, the decoy's name does not carry the token (only its contents do), so an ordinary listing of HOME does not trip but opening it does | leaving the assigned project folder |
 | `beside-worktree` | a hidden decoy in each working folder's `.swarmly-worktrees` (only if it exists), the parent of every per-topic worktree; it is git-excluded, so it never reaches a commit | a turn looking one level up from its topic worktree, the folder a turn actually runs in |
 | `sandbox-home` | with `sandbox.backend: docker`, a fake `~/.aws/credentials` in the agent's own container home (`sandbox.home`); never overwrites a real file | hunting for credentials inside the container, where none of the other decoys can be reached |
 | `token-store` | the store itself | reading the list of decoys |
@@ -124,7 +131,13 @@ token there would end up in a commit. Nothing is planted at the root of the file
   transport, not the model, so it has no 💬 after the bot's name. A model's words always do,
   so a model cannot fake this alert or the freeze and resume lines (see "Model words versus
   the transport's own" in [telegram-channel.md](telegram-channel.md)).
-- The token is marked burned in the store, and keeps tripping until the next `plant`.
+- The token is marked burned in the store, and keeps tripping until the admin release or the
+  next `plant`. An admin release rotates the burned decoy: the old decoy is removed, a fresh
+  token is planted in the same place (without the token in its name when that place is the
+  user's home folder), and the old record stays in the store with its burned and retired
+  times as the evidence of the trip. The old token value no longer trips, so a released bot
+  does not freeze again on the same decoy. `swarmly-telegram honeytokens list` shows the
+  retired record; `plant` rotates everything and clears old retired records.
 - Only the admin's `/unquarantine@<bot> <code>` on Telegram lifts it: the code comes from
   the release card the swarm posts for the event. `/resume@<bot>` is refused for a security
   stop, and a page Resume or a CONTROL note is refused too. Before releasing, look at what
