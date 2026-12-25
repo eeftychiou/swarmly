@@ -58,7 +58,7 @@ _QUARANTINE_RELEASE = re.compile(r"^release/([A-Za-z0-9_.:-]+)$")
 _APPROVAL = re.compile(r"^approval/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)$")
 _WAITING = re.compile(r"^waiting/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)$")
 _REQUEST = re.compile(r"^request/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
-_SCHEDULE = re.compile(r"^schedule/([A-Za-z0-9_.-]{1,64})$")
+_SCHEDULE = re.compile(r"^schedule/([A-Za-z0-9_.-]{1,64})\Z")
 
 #: What ``owner`` returns for a key the lease holder writes.
 HOLDER = "@lease-holder"

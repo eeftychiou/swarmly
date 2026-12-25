@@ -139,6 +139,23 @@ class ScheduleRecordTests(unittest.TestCase):
             with self.subTest(until=bad), self.assertRaises(records.RecordError):
                 records.ScheduleSpec.from_dict(_daily(until=bad))
 
+    def test_trailing_newlines_are_refused_in_every_field(self):
+        one_off_newline_fire = {"id": "s-2", "action": "bot.resume",
+                                "target": "DeepSeek", "fire_at": FIRE_AT + "\n",
+                                "created_by": "admin:42"}
+        cases = [
+            ("id", _daily(id="s-1\n")),
+            ("target", _one_off(target="DeepSeek\n")),
+            ("at", _daily(at="02:00\n")),
+            ("fire_at", one_off_newline_fire),
+            ("until", _daily(until="2027-01-31\n")),
+            ("until_time", _daily(until="2027-01-31T00:00:00Z\n")),
+            ("last_run", _one_off(last_run=FIRE_AT + "\n")),
+        ]
+        for field, data in cases:
+            with self.subTest(field=field), self.assertRaises(records.RecordError):
+                records.ScheduleSpec.from_dict(data)
+
     def test_status_fields_and_created_by_are_validated(self):
         spec = records.ScheduleSpec.from_dict(_one_off())
         self.assertEqual(spec.on_miss, "skip_notify")
@@ -184,6 +201,10 @@ class ScheduleKeyTests(unittest.TestCase):
         self.assertTrue(K.may_write("schedule/s-1", "Claudebot", "claudebot"))
         self.assertFalse(K.may_write("schedule/s-1", "DeepSeek", "claudebot"))
         self.assertFalse(K.may_write("schedule/s-1", "Claudebot", None))
+
+    def test_schedule_key_pattern_refuses_a_trailing_newline(self):
+        self.assertFalse(K.valid("schedule/s-1\n"))
+        self.assertIsNone(K.schedule_of("schedule/s-1\n"))
 
 
 class ScheduleStoreTests(unittest.TestCase):
@@ -289,6 +310,46 @@ class ScheduleStoreTests(unittest.TestCase):
         self.assertEqual(after_dup, spec)
         self.assertTrue(saved)
         self.assertEqual(final, updated)
+
+    def test_remove_is_cas_fenced_against_a_concurrent_update(self):
+        spec = records.ScheduleSpec.from_dict(_daily(id="s-1"))
+        changed = records.ScheduleSpec.from_dict(_daily(id="s-1", target="Codex"))
+        from swarmly.state import schedules as S
+
+        class GateStore(MemoryStore):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.entered = asyncio.Event()
+                self.release = asyncio.Event()
+                self._gated = False
+
+            async def write(self, key, value, *, base=None, confirm=False):
+                if value is None and not self._gated:
+                    self._gated = True
+                    self.entered.set()
+                    await self.release.wait()
+                return await super().write(key, value, base=base, confirm=confirm)
+
+        clock = Clock()
+        shared = MemoryLog(clock=clock)
+        holder = GateStore("Claudebot", shared, clock=clock)
+
+        async def go():
+            await holder.start()
+            await holder.claim_lease(600)
+            await S.add_schedule(holder, spec)
+            remove_task = asyncio.create_task(S.remove_schedule(holder, "s-1"))
+            await asyncio.wait_for(holder.entered.wait(), 5.0)
+            updated = await S.save_schedule(holder, changed)
+            holder.release.set()
+            removed = await asyncio.wait_for(remove_task, 5.0)
+            await holder.refresh()
+            return updated, removed, S.get_schedule(holder, "s-1")
+
+        updated, removed, got = run(go())
+        self.assertTrue(updated)
+        self.assertFalse(removed)
+        self.assertEqual(got, changed)
 
     def test_a_concurrent_add_of_the_same_id_has_one_winner(self):
         spec = records.ScheduleSpec.from_dict(_daily(id="s-1"))

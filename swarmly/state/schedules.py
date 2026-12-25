@@ -127,7 +127,7 @@ async def remove_schedule(store: Any, schedule_id: str) -> bool:
         await store.refresh()
         if store.read(key) is None:
             return False
-        result = await store.write(key, None)
+        result = await store.write(key, None, base=store.version(key))
     except Exception:                                  # noqa: BLE001 - refused, not fatal
         logger.warning("schedules: could not remove %s", schedule_id, exc_info=True)
         return False

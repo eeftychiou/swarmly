@@ -291,11 +291,11 @@ class Profile(Record):
 
 
 
-_SCHEDULE_ID = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
-_SCHEDULE_TARGET = re.compile(r"^(?:\*|[A-Za-z0-9_.-]{1,64})$")
-_SCHEDULE_AT = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
-_SCHEDULE_UTC = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
-_SCHEDULE_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_SCHEDULE_ID = re.compile(r"^[A-Za-z0-9_.-]{1,64}\Z")
+_SCHEDULE_TARGET = re.compile(r"^(?:\*|[A-Za-z0-9_.-]{1,64})\Z")
+_SCHEDULE_AT = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d\Z")
+_SCHEDULE_UTC = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
+_SCHEDULE_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}\Z")
 
 
 def _schedule_enum(name: str, value: Any, allowed: tuple, *, optional: bool = False) -> None:
