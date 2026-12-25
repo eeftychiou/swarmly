@@ -19,9 +19,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from swarmly.state import keys as K
 from swarmly.state.telegram_store import TelegramStore
 from swarmly.telegram import approval_card as ac
 from swarmly.telegram import control_press as cp
+from swarmly.telegram.channel import PULSE_TOPIC_NAME
 from swarmly.telegram.presence import Presence, Pulse
 from tests.test_state_store import Clock, FakeGroup, FakeIO
 from tests.test_telegram_channel import ADMIN_ID, GROUP, event, make_channel, make_config
@@ -311,6 +313,11 @@ class CardApprovalWakeTests(WakeCase):
     MEMBERS = {"Reasonix": {"roles": ["coordinator"]},
                "Codex": {"roles": ["developer"]}}
 
+    def project(self, members):
+        return {APP_KEY: {"repo": CARD_REPO, "topics": [TOPIC],
+                          "cwd": self._workspace.name,
+                          "members": dict(members)}}
+
     def request(self, **kw):
         data = dict(repo=CARD_REPO, head=HEAD, branch="deepseek/547-gate",
                     subject="547: protected path change", number=CARD_PR,
@@ -514,32 +521,156 @@ class CardApprovalWakeTests(WakeCase):
         self.start(codex)
         req = self.request()
         self.post_card(codex, req)
-        self.tap_card(codex, req)
+        reply, asked = self.tap_card(codex, req)
+        # Positive control: the card press itself succeeded and recorded the approval.
+        self.assertEqual(asked.get("verdict"), cp.RUN, reply)
+        self.assertIn("Approved", reply)
+        self.assertIn(f"{CARD_REPO}#{CARD_PR}", codex._approvals)
         self.assertEqual(codex._wakes, [])
         self.assertEqual(codex.adapter.prompts, [])
 
-    def test_an_unbound_topic_card_wakes_the_owner_when_no_coordinator_exists(self):
+    def test_an_unbound_topic_card_wakes_nobody(self):
         channel = self.channel(alias="Codex", role="developer", peers={})
         self.start(channel)
         req = self.request()
         self.post_card(channel, req, place=(GROUP, TOPIC))
-        self.tap_card(channel, req)
-        self.assertEqual(len(channel._wakes), 1)
-        self.assertEqual(len(channel.adapter.prompts), 1, channel.adapter.prompts)
-        self.assertIn(HEAD, channel.adapter.prompts[0])
+        reply, asked = self.tap_card(channel, req)
+        self.assertEqual(asked.get("verdict"), cp.RUN, reply)
+        self.assertIn("Approved", reply)
+        self.assertEqual(channel._wakes, [])
+        self.assertEqual(channel.adapter.prompts, [])
 
-    def test_a_stray_wake_claim_without_a_matching_approval_runs_no_turn(self):
+    def test_a_stray_wake_request_without_a_matching_approval_runs_no_turn(self):
         channel = self.coordinator_channel()
-        key = f"approval-wake/{CARD_REPO}#{CARD_PR}@{HEAD}"
+        key = K.approval_wake_request("Reasonix", CARD_REPO, CARD_PR, HEAD)
         record = {"repo": CARD_REPO, "number": CARD_PR, "head": HEAD,
                   "approved_at": "2026-12-25T00:00:00Z", "chat_id": GROUP,
-                  "thread_id": TOPIC, "target": "Reasonix", "status": "pending",
-                  "by": "Codex"}
+                  "thread_id": TOPIC, "target": "Reasonix", "by": "Reasonix"}
         result = self.loop.run_until_complete(
             channel.state_link.store.write(key, record))
         self.assertTrue(result.applied, result)
         self.loop.run_until_complete(channel.state_link.beat(now=self.server()))
         self.assertEqual(channel.adapter.prompts, [])
+
+    def test_a_wake_request_for_a_pulse_topic_runs_no_turn(self):
+        project = {APP_KEY: {"repo": CARD_REPO, "topics": [TOPIC, 5555],
+                             "cwd": self._workspace.name,
+                             "members": dict(self.MEMBERS)}}
+        channel = self.channel(alias="Reasonix", projects=project,
+                               up=("Reasonix", "Codex"))
+        self.start(channel)
+        self.loop.run_until_complete(channel.state_link.store.claim_lease(600))
+        channel.topics.remember(GROUP, 5555, PULSE_TOPIC_NAME, current=True)
+        approved_at = "2026-12-25T00:00:00Z"
+
+        async def forge() -> None:
+            store = channel.state_link.store
+            result = await store.write(K.GOVERNANCE_APPROVALS, {"approvals": {
+                f"{CARD_REPO}#{CARD_PR}": {
+                    "repo": CARD_REPO, "number": CARD_PR, "head": HEAD,
+                    "approved_at": approved_at, "by": 1, "recorded_by": "Reasonix"}}})
+            self.assertTrue(result.applied, result)
+            key = K.approval_wake_request("Reasonix", CARD_REPO, CARD_PR, HEAD)
+            result = await store.write(key, {
+                "repo": CARD_REPO, "number": CARD_PR, "head": HEAD,
+                "approved_at": approved_at, "chat_id": GROUP, "thread_id": 5555,
+                "target": "Reasonix", "by": "Reasonix"})
+            self.assertTrue(result.applied, result)
+
+        seen = []
+        original = channel.run_transport_turn
+
+        async def record(text, chat_id, thread_id, **kw):
+            seen.append((chat_id, thread_id))
+            return await original(text, chat_id, thread_id, **kw)
+
+        channel.run_transport_turn = record
+        self.loop.run_until_complete(forge())
+        self.loop.run_until_complete(channel.state_link.beat(now=self.server()))
+        self.assertEqual(seen, [])
+        self.assertEqual(channel.adapter.prompts, [])
+
+    def test_a_peer_cannot_overwrite_the_coordinators_wake_claim(self):
+        project = self.project(self.MEMBERS)
+        reasonix = self.channel(alias="Reasonix", peers={"Codex": "CodexBot"},
+                                projects=project, up=("Reasonix", "Codex"))
+        codex = self.channel(alias="Codex", role="developer",
+                             peers={"Reasonix": "ReasonixBot"}, projects=project,
+                             up=("Reasonix", "Codex"))
+        self.start(reasonix, codex)
+        self.loop.run_until_complete(reasonix.state_link.store.claim_lease(600))
+        req = self.request()
+        self.post_card(reasonix, req)
+        self.tap_card(reasonix, req)
+        self.assertEqual(len(reasonix.adapter.prompts), 1)
+        key = K.approval_wake("Reasonix", CARD_REPO, CARD_PR, HEAD)
+        raw = reasonix.state_link.store.read(key)
+        self.assertIsInstance(raw, dict)
+
+        async def tamper() -> None:
+            await codex.state_link.store.refresh()
+            for value in ({**raw, "status": "delivered"}, None):
+                result = await codex.state_link.store.write(key, value)
+                self.assertFalse(result.applied, result)
+
+        self.loop.run_until_complete(tamper())
+        self.loop.run_until_complete(reasonix.state_link.beat(now=self.server()))
+        self.assertEqual(len(reasonix.adapter.prompts), 1)
+
+    def test_a_peer_cannot_suppress_a_card_owners_wake_request(self):
+        project = self.project(self.MEMBERS)
+        reasonix = self.channel(alias="Reasonix", peers={"Codex": "CodexBot"},
+                                projects=project, up=("Reasonix", "Codex"))
+        codex = self.channel(alias="Codex", role="developer",
+                             peers={"Reasonix": "ReasonixBot"}, projects=project,
+                             up=("Reasonix", "Codex"))
+        self.start(reasonix, codex)
+        self.loop.run_until_complete(reasonix.state_link.store.claim_lease(600))
+        req = self.request()
+        self.post_card(codex, req)
+        self.tap_card(codex, req)
+        key = K.approval_wake_request("Codex", CARD_REPO, CARD_PR, HEAD)
+        raw = codex.state_link.store.read(key)
+        self.assertIsInstance(raw, dict)
+
+        async def tamper() -> None:
+            await reasonix.state_link.store.refresh()
+            result = await reasonix.state_link.store.write(
+                key, {**raw, "target": "Other", "chat_id": 1})
+            self.assertFalse(result.applied, result)
+
+        self.loop.run_until_complete(tamper())
+        self.loop.run_until_complete(reasonix.state_link.beat(now=self.server()))
+        self.assertEqual(len(reasonix.adapter.prompts), 1, reasonix.adapter.prompts)
+        self.assertIn(HEAD, reasonix.adapter.prompts[0])
+
+    def test_concurrent_wake_claims_start_only_one_turn(self):
+        channel = self.coordinator_channel()
+        store = channel.state_link.store
+        original_write = store.write
+        waiting = []
+        loop = self.loop
+
+        async def gated_write(key, value, **kw):
+            if str(key).startswith(K.APPROVAL_WAKE_PREFIX):
+                fut = loop.create_future()
+                waiting.append(fut)
+                if len(waiting) == 2:
+                    for item in waiting:
+                        item.set_result(None)
+                await fut
+            return await original_write(key, value, **kw)
+
+        store.write = gated_write
+        approved_at = "2026-12-25T00:00:00Z"
+
+        async def claim_twice():
+            return await asyncio.gather(
+                channel._claim_approval_wake(CARD_REPO, CARD_PR, HEAD, approved_at),
+                channel._claim_approval_wake(CARD_REPO, CARD_PR, HEAD, approved_at))
+
+        results = loop.run_until_complete(claim_twice())
+        self.assertEqual(sorted(results), [False, True], results)
 
     def test_a_card_approval_without_a_shared_store_wakes_once(self):
         channel = self.channel(alias="Reasonix", projects=self.project(self.MEMBERS),

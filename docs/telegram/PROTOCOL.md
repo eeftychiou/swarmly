@@ -942,10 +942,12 @@ card carries:
   coordinator's merge-gate turn exactly once, the same turn a typed `/approve` starts. The
   turn runs in the PR's own work topic; with the Admin inbox bound it runs in the topic
   named by the card's origin link, never in the inbox (where no model turns run). A bot
-  that is not the topic's coordinator leaves the wake in the shared store for that
-  coordinator's next beat. A double tap, or `/approve` typed after the card for the same
-  head, starts no second turn; a release card or a card for a commit without a PR starts
-  no merge turn;
+  that is not the topic's coordinator writes a wake request in its own keyspace; the
+  coordinator claims the turn once in its own keyspace on its next beat, re-validating the
+  recorded approval, its home-channel PR work topic and project binding before running, so
+  a peer can neither suppress nor replay the wake. A double tap, or `/approve` typed after
+  the card for the same head, starts no second turn; a release card or a card for a commit
+  without a PR starts no merge turn;
 - the card carries **one decision pair** on its first row: `✅ Approve` and `✖️ Dismiss`;
   `🔗 View PR on GitHub` is a secondary URL link on its own row below them, only there to
   open the PR for inspection -- it records nothing, and a local-only push has prose and the
