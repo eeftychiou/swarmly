@@ -10765,10 +10765,14 @@ class AgentChannel:
         store = getattr(getattr(self, "state_link", None), "store", None)
         if store is None or not getattr(store, "ready", False):
             return None
+        keys_fn = getattr(store, "keys", None)
+        read_fn = getattr(store, "read", None)
+        if not callable(keys_fn) or not callable(read_fn):
+            return None
         from swarmly.state import keys as K
-        for key in store.keys("project/"):
+        for key in keys_fn("project/"):
             pkey = K.project_of(key)
-            record = store.read(key) or {}
+            record = read_fn(key) or {}
             try:
                 pairs = parse_store_topics(record.get("topics"))
                 mapping = parse_topic_members(record.get("topic_members"), home)
@@ -25111,8 +25115,11 @@ class AgentChannel:
             "by": str(self.config.identity.alias or ""),
             "at": now_iso(lambda: self._clock()),
         }
+        write_fn = getattr(store, "write", None)
+        if not callable(write_fn):
+            return False
         try:
-            result = await store.write(K.transport_event(event_id), record)
+            result = await write_fn(K.transport_event(event_id), record)
         except Exception:                          # noqa: BLE001 - report the failure
             logger.warning("transport event: could not queue for %s", target,
                            exc_info=True)
@@ -25135,7 +25142,10 @@ class AgentChannel:
         done = [str(item) for item in ((raw_acks or {}).get("ids") or ())
                 if str(item)] if isinstance(raw_acks, dict) else []
         rows: List[Tuple[str, str, str, Dict[str, Any]]] = []
-        for key in store.keys(K.TRANSPORT_PREFIX):
+        keys_fn = getattr(store, "keys", None)
+        if not callable(keys_fn):
+            return 0
+        for key in keys_fn(K.TRANSPORT_PREFIX):
             event_id = K.transport_event_of(key)
             if not event_id:
                 continue
