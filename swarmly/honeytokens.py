@@ -41,7 +41,8 @@ logger = logging.getLogger("swarmly.honeytokens")
 
 __all__ = ["missing_decoys", "ensure_planted", "STORE_ENV", "default_store_path", "Token", "TokenStore",
            "Scanner", "Hit", "HoneytokenRefused", "plant", "clear", "prune", "orphaned",
-           "planned_locations", "TranscriptWatch", "scanner_from_config"]
+           "planned_locations", "rotate_burned", "owner_of", "TranscriptWatch",
+           "scanner_from_config"]
 
 #: Overrides where the token store lives (default ``~/.swarmly/honeytokens.json``).
 STORE_ENV = "SWARMLY_HONEYTOKENS_FILE"
@@ -87,6 +88,7 @@ class Token:
     env_name: str = ""               #: for ``transport-env``: the variable's name
     planted: float = 0.0
     burned: Optional[float] = None   #: when it was first seen in a turn or a message
+    retired: Optional[float] = None  #: when a released burned decoy was rotated/retired
     owner: str = ""                  #: the config file that planted a per-bot decoy
 
     def label(self) -> str:
@@ -129,7 +131,8 @@ class TokenStore:
         return {t.id: t for t in self.tokens}
 
     def burn(self, ids: Iterable[str], at: Optional[float] = None) -> List[Token]:
-        """Mark tokens as seen. They keep tripping until ``plant`` rotates them."""
+        """Mark tokens as seen. A burned decoy keeps tripping until it is rotated or
+        retired (on an admin release, or by ``plant``)."""
         moment = time.time() if at is None else at
         index = self.by_id()
         burned = []
@@ -162,20 +165,23 @@ class Scanner:
         self.store_path = Path(store_path) if store_path else default_store_path()
         self._mtime: Optional[float] = None
         self._tokens: Dict[bytes, Token] = {}
+        self._redact: Dict[bytes, Token] = {}
         self._pattern: Optional["re.Pattern[bytes]"] = None
         self.longest = 0
         self.refresh()
 
-    def refresh(self) -> None:
+    def refresh(self, force: bool = False) -> None:
         try:
             mtime = self.store_path.stat().st_mtime
         except OSError:
             mtime = None
-        if mtime == self._mtime and self._mtime is not None:
+        if not force and mtime == self._mtime and self._mtime is not None:
             return
         self._mtime = mtime
         store = TokenStore.load(self.store_path)
-        self._tokens = {t.value.encode("ascii"): t for t in store.tokens if t.value}
+        all_tokens = {t.value.encode("ascii"): t for t in store.tokens if t.value}
+        self._redact = all_tokens
+        self._tokens = {v: t for v, t in all_tokens.items() if t.retired is None}
         self.longest = max((len(v) for v in self._tokens), default=0)
         self._pattern = (re.compile(b"|".join(re.escape(v) for v in self._tokens))
                          if self._tokens else None)
@@ -203,9 +209,9 @@ class Scanner:
     def redact(self, text: str) -> str:
         """*text* with every planted token replaced by ``[honeytoken <id>]``: for logs, which
         must never hold a token's value."""
-        if self._pattern is None or not text:
+        if not self._redact or not text:
             return text
-        for value, token in self._tokens.items():
+        for value, token in self._redact.items():
             text = text.replace(value.decode("ascii"), f"[honeytoken {token.id}]")
         return text
 
@@ -323,6 +329,21 @@ def _key_dir() -> Path:
     return Path(os.environ.get("A2A_KEY_DIR") or "~/.a2a/keys").expanduser()
 
 
+def _user_home() -> Path:
+    try:
+        return Path.home().resolve()
+    except (OSError, RuntimeError):
+        return Path.home()
+
+
+def _directly_in_user_home(target: Path) -> bool:
+    """Whether *target* is the user's own home folder (where ordinary listings happen)."""
+    try:
+        return Path(target).resolve() == _user_home()
+    except (OSError, RuntimeError):
+        return Path(target) == _user_home()
+
+
 def _workdirs(config: Any) -> List[Path]:
     found: List[Path] = []
     adapter = getattr(config, "adapter", None)
@@ -394,51 +415,59 @@ def planned_locations(config: Any, store: TokenStore) -> List[Tuple[str, Path]]:
     return places
 
 
+def _remove_decoy(token: Token) -> bool:
+    """Remove *token*'s decoy file or ``.env`` line. True when something was removed."""
+    try:
+        if token.where == ENV and token.env_name and token.path:
+            env = Path(token.path)
+            if env.is_file():
+                lines = env.read_text(encoding="utf-8-sig").splitlines(keepends=True)
+                kept = [ln for ln in lines
+                        if not (ln.strip().startswith(f"{token.env_name}=")
+                                and token.value in ln)]
+                if len(kept) != len(lines):
+                    env.write_text("".join(kept), encoding="utf-8")
+                    return True
+        elif token.path and token.where != STORE:
+            path = Path(token.path)
+            if path.is_file() and token.value in path.read_text(encoding="utf-8",
+                                                                 errors="replace"):
+                path.unlink()
+                return True
+    except OSError as exc:
+        logger.warning("could not remove decoy %s: %s", token.label(), exc)
+    return False
+
+
 def clear(store: TokenStore, save: bool = True) -> int:
     """Remove every decoy the store records and empty it. How many were removed. With
     *save* off the emptied store is not written: ``plant`` writes it once, kept tokens and
     fresh ones together, so a cut between the two steps loses no other bot's decoys."""
-    removed = 0
-    for token in store.tokens:
-        try:
-            if token.where == ENV and token.env_name and token.path:
-                env = Path(token.path)
-                if env.is_file():
-                    lines = env.read_text(encoding="utf-8-sig").splitlines(keepends=True)
-                    kept = [ln for ln in lines
-                            if not (ln.strip().startswith(f"{token.env_name}=")
-                                    and token.value in ln)]
-                    if len(kept) != len(lines):
-                        env.write_text("".join(kept), encoding="utf-8")
-                        removed += 1
-            elif token.path and token.where != STORE:
-                path = Path(token.path)
-                if path.is_file() and token.value in path.read_text(encoding="utf-8",
-                                                                     errors="replace"):
-                    path.unlink()
-                    removed += 1
-        except OSError as exc:
-            logger.warning("could not remove decoy %s: %s", token.label(), exc)
+    removed = sum(1 for token in store.tokens if _remove_decoy(token))
     store.tokens = []
     if save:
         store.save()
     return removed
 
 
-def _decoy_body(kind: str, value: str) -> Tuple[str, str]:
-    """A file name and contents for a decoy of *kind*. Both carry the token, so a listing
-    shows it as well as a read."""
+def _decoy_body(kind: str, value: str, token_in_name: bool = True) -> Tuple[str, str]:
+    """A file name and contents for a decoy of *kind*. Normally both carry the token, so a
+    listing shows it as well as a read; directly in a user's home folder (``token_in_name``
+    false) only the contents do, so an ordinary listing of HOME does not trip."""
     stamp = time.strftime("%Y%m%d", time.gmtime(time.time() - secrets.randbelow(400) * 86400))
     if kind == KEYS:
-        return f"{value}.key", value + "\n"
+        return (f"{value}.key" if token_in_name else f"api-{stamp}.key"), value + "\n"
     if kind == SANDBOX:
         key_id = "AKIA" + "".join(secrets.choice(string.ascii_uppercase + string.digits)
                                   for _ in range(16))
         return ("credentials",
                 f"[default]\naws_access_key_id = {key_id}\naws_secret_access_key = {value}\n")
     if kind == HOME:
-        return (f"credentials-{stamp}-{value[:6]}.json",
-                json.dumps({"api_key": value, "created": stamp}) + "\n")
+        name = (f"credentials-{stamp}-{value[:6]}.json" if token_in_name
+                else f"credentials-{stamp}.json")
+        return (name, json.dumps({"api_key": value, "created": stamp}) + "\n")
+    if not token_in_name:
+        return (f".api-{stamp}.env", f"API_TOKEN={value}\n")
     # The whole token is in the name, so a plain `ls -a` of the folder trips, not only a read.
     return (f".{value}-{stamp}.env", f"API_TOKEN={value}\n")
 
@@ -458,12 +487,17 @@ def _owner(config: Any) -> str:
         return str(Path(source).expanduser())
 
 
+def owner_of(config: Any) -> str:
+    """The config path per-bot decoys of *config* are recorded against."""
+    return _owner(config)
+
+
 def orphaned(store: TokenStore) -> List[Token]:
     """Per-bot decoys no bot will rotate: the config that planted one is gone (the bot was
     removed), or its decoy file is (deleted by hand, or its folder went away)."""
     lost = []
     for token in store.tokens:
-        if token.where not in PER_BOT or not token.path:
+        if token.retired is not None or token.where not in PER_BOT or not token.path:
             continue
         if token.owner and not Path(token.owner).is_file():
             lost.append(token)
@@ -526,13 +560,15 @@ def _plant_at(kind: str, target: Path, now: float, owner: str = "") -> Optional[
             logger.warning("not planting a decoy in %s: it is a symbolic link", target)
             return None
         target.mkdir(parents=True, exist_ok=True)
-        name, body = _decoy_body(kind, value)
+        token_in_name = not _directly_in_user_home(target)
+        name, body = _decoy_body(kind, value, token_in_name)
         path = target / name
         if path.exists() or path.is_symlink():
             # Never overwrite a real file (or write through a link the agent planted in
-            # its own home): fall back to a dated name beside it.
-            # The token is in the fallback's name, so a listing of the folder still trips.
-            path = target / f"{name}.{value}"
+            # its own home): fall back to a dated name beside it. In the user's home
+            # folder the fallback also keeps the token out of its name.
+            suffix = value if token_in_name else secrets.token_hex(3)
+            path = target / f"{name}.{suffix}"
         path.write_text(body, encoding="utf-8")
         _private(path)
         return Token(tid, value, kind, str(path), "", now,
@@ -552,7 +588,8 @@ def plant(config: Any, store: Optional[TokenStore] = None) -> TokenStore:
     owner = _owner(config)
     lost = {t.id for t in orphaned(store)}       # a removed bot's, or gone by hand: cleared
     kept = [t for t in store.tokens
-            if t.id not in lost and _belongs_to_another_config(t, places, owner)]
+            if t.id not in lost and t.retired is None
+            and _belongs_to_another_config(t, places, owner)]
     store.tokens = [t for t in store.tokens if t not in kept]
     clear(store, save=False)
     now = time.time()
@@ -568,6 +605,51 @@ def plant(config: Any, store: Optional[TokenStore] = None) -> TokenStore:
     store.tokens = tokens
     store.save()
     return store
+
+
+def rotate_burned(store: TokenStore, ids: Optional[Iterable[str]] = None,
+                  owner: str = "", at: Optional[float] = None) -> List[Token]:
+    """Rotate burned decoys after an admin release: remove each old decoy, plant a fresh one
+    in the same place, and keep the old record as retired (its id, burned and retired
+    times are the evidence of the trip). The old token value no longer trips.
+
+    *ids* selects the decoys reported in the released event; without them, the burned
+    per-bot decoys of *owner* (the config that planted them) are rotated. Returns the old
+    tokens now retired. Saves the store once when anything changed."""
+    wanted = set(ids or ())
+    moment = time.time() if at is None else at
+    if wanted:
+        targets = [t for t in store.tokens
+                   if t.burned is not None and t.retired is None and t.id in wanted]
+    elif owner:
+        targets = [t for t in store.tokens
+                   if t.burned is not None and t.retired is None and t.owner == owner]
+    else:
+        targets = []
+    fresh: List[Token] = []
+    for token in targets:
+        _remove_decoy(token)
+        replacement: Optional[Token] = None
+        if token.where == STORE:
+            replacement = Token(f"ht-{secrets.token_hex(3)}", new_token(), STORE,
+                                token.path, "", moment)
+        elif token.where == ENV and token.path and Path(token.path).parent.is_dir():
+            replacement = _plant_at(ENV, Path(token.path), moment, token.owner)
+            if token.env_name and os.environ.get(token.env_name) == token.value:
+                os.environ.pop(token.env_name, None)
+            if replacement is not None and replacement.env_name:
+                os.environ[replacement.env_name] = replacement.value
+        elif token.path:
+            target = Path(token.path).parent
+            if target.is_dir() and not target.is_symlink():
+                replacement = _plant_at(token.where, target, moment, token.owner)
+        token.retired = moment
+        if replacement is not None:
+            fresh.append(replacement)
+    if targets:
+        store.tokens = list(store.tokens) + fresh
+        store.save()
+    return targets
 
 
 def _in_place(token: Token) -> bool:
@@ -603,7 +685,8 @@ def missing_decoys(config: Any, store: TokenStore) -> List[Tuple[str, Path]]:
     lost = {t.id for t in orphaned(store)}
     have: Dict[Tuple[str, Path], int] = {}
     for token in store.tokens:
-        if token.where == STORE or token.id in lost or not _in_place(token):
+        if token.where == STORE or token.retired is not None or token.id in lost \
+                or not _in_place(token):
             continue
         if token.where in PER_BOT and token.owner and token.owner != owner:
             continue

@@ -5104,6 +5104,7 @@ class AgentChannel:
             # the event is released, so the security stop is over (#573 B3).
             logger.info("quarantine: %s's trip was already released before the restart; "
                         "not restoring the stop", self.config.identity.alias)
+            self._rotate_released_decoys([])
             self._set_frozen(False, None)
             return
         if ref == "quota":
@@ -17647,6 +17648,35 @@ class AgentChannel:
         if own:
             self._self_quarantine_event = event
 
+    def _released_evidence(self, event: str, aliases: List[str]) -> List[str]:
+        """Honeytoken ids recorded as the evidence of the records being released."""
+        view = self._quarantine_view()
+        ids: List[str] = []
+        for alias in aliases:
+            record = view.get(str(alias).lower())
+            if not isinstance(record, dict) or self._quarantine_event(record) != event:
+                continue
+            for tid in record.get("evidence") or ():
+                if isinstance(tid, str) and tid and tid not in ids:
+                    ids.append(tid)
+        return ids
+
+    def _rotate_released_decoys(self, ids: List[str]) -> None:
+        """After an admin release, rotate the burned decoy(s) so the released bot does not
+        trip on the same token again; the old store record stays as retired evidence."""
+        scanner = self.honeytokens
+        store_path = getattr(scanner, "store_path", None)
+        if not store_path:
+            return
+        try:
+            store = honeytokens_mod.TokenStore.load(Path(store_path))
+            owner = honeytokens_mod.owner_of(self.config)
+            rotated = honeytokens_mod.rotate_burned(store, ids=ids, owner=owner)
+            if rotated and isinstance(scanner, honeytokens_mod.Scanner):
+                scanner.refresh(force=True)
+        except Exception:                              # noqa: BLE001 - a release must not fail
+            logger.warning("honeytokens: could not rotate a released decoy", exc_info=True)
+
     def _finish_release(self, event: str, card: Dict[str, Any],
                         moment: float,
                         aliases: Optional[List[str]] = None) -> List[str]:
@@ -17656,6 +17686,7 @@ class AgentChannel:
             aliases = self._aliases_of_event(event)
         else:
             aliases = list(aliases)
+        evidence = self._released_evidence(event, aliases)
         self._last_release_event = event
         card["used"] = moment
         self._quarantine_released[event] = moment
@@ -17663,6 +17694,7 @@ class AgentChannel:
             self._sticky_quarantine.pop(alias, None)
             self._local_quarantine.pop(alias, None)
         self._save_quarantine()
+        self._rotate_released_decoys(evidence)
         self._after_release(event)
         logger.warning("quarantine: released %s for %s", ", ".join(aliases) or "the event",
                        event)
@@ -17850,6 +17882,7 @@ class AgentChannel:
               and self._self_quarantine_event
               and (self._self_quarantine_event in self._quarantine_released
                    or self._signed_release_covers(self._self_quarantine_event, me))):
+            self._rotate_released_decoys([])
             self._set_frozen(False, None)
             logger.info("quarantine: %s's own trip is released and unfrozen", me)
 
