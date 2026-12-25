@@ -256,22 +256,27 @@ class InboxLinkTests(unittest.TestCase):
             self.assertEqual(ch._inbox_links, {})
 
     def test_closed_or_merged_items_remove_the_link_without_a_tap(self):
-        ch = self._channel(limits={"admin_inbox_topic_id": 50})
-        card = self._post_item_card(
-            ch, ["#31 Open issue (issue)", "#32 Closing issue (issue)"])
-        link_idx = [i for i, m in enumerate(ch.bot.sent)
-                    if m.get("message_thread_id") == 50][0]
-        link_mid = ch.bot.sent_ids[link_idx]
-        state = {"#31": "open", "#32": "closed"}
-        ch.owed_item_reader = lambda repo, label: state.get(label, "open")
-        run(ch._sync_admin_inbox(check_github=True))
-        self.assertIn(f"card:{card.id}", ch._inbox_links)
-        self.assertNotIn("#32", str(ch._inbox_links[f"card:{card.id}"]["text"]))
-        state["#31"] = "closed"
-        run(ch._sync_admin_inbox(check_github=True))
-        self.assertIn((GROUP, link_mid), ch.bot.deleted)
-        self.assertEqual(ch._inbox_links, {})
-        self.assertEqual(card.state, tc.HANDLED)
+        with TemporaryDirectory() as tmp:
+            ch = self._channel(tmp=tmp, limits={"admin_inbox_topic_id": 50})
+            card = self._post_item_card(
+                ch, ["#31 Open issue (issue)", "#32 Closing issue (issue)"])
+            link_idx = [i for i, m in enumerate(ch.bot.sent)
+                        if m.get("message_thread_id") == 50][0]
+            link_mid = ch.bot.sent_ids[link_idx]
+            state = {"#31": "open", "#32": "closed"}
+            ch.owed_item_reader = lambda repo, label: state.get(label, "open")
+            run(ch._sync_admin_inbox(check_github=True))
+            self.assertIn(f"card:{card.id}", ch._inbox_links)
+            self.assertNotIn("#32", str(ch._inbox_links[f"card:{card.id}"]["text"]))
+            self.assertEqual(card.item_states.get("1"), "closed")
+            state["#31"] = "closed"
+            run(ch._sync_admin_inbox(check_github=True))
+            self.assertIn((GROUP, link_mid), ch.bot.deleted)
+            self.assertEqual(ch._inbox_links, {})
+            self.assertEqual(card.state, tc.HANDLED)
+            # The closed state was persisted with the card across a reload
+            reloaded = ch._load_topic_cards()[card.id]
+            self.assertEqual(reloaded.item_states.get("1"), "closed")
 
     def test_merged_protected_pr_card_link_removed_without_a_tap(self):
         ch = self._channel(limits={"admin_inbox_topic_id": 50})
@@ -324,6 +329,31 @@ class InboxLinkTests(unittest.TestCase):
         self.assertEqual(approval.thread_id, 42)
         self.assertEqual(ch._inbox_links, {})
         self.assertFalse(any(m.get("message_thread_id") == 50 for m in ch.bot.sent))
+
+    def test_upgrade_keeps_live_release_cards_in_the_inbox_not_the_origin_topic(self):
+        with TemporaryDirectory() as tmp:
+            ch = self._channel(tmp=tmp, limits={"admin_inbox_topic_id": 50})
+            req = ac.release_request(f"{GROUP}:9", ["codex"], asked_by="Hermes",
+                                     at=time.time())
+            live = ac.Card(request=req, chat_id=GROUP, thread_id=50, message_id=910,
+                           posted_at=time.time(),
+                           extra={"origin_chat_id": GROUP, "origin_thread_id": 42,
+                                  "pointer_message_id": 911})
+            ch._approval_cards[req.key] = live
+            ch._quarantine_cards = {req.event: {"code_hash": "x", "alias": "hermes",
+                                                "at": time.time(), "message_id": 910}}
+            ch.bot.sent.clear()
+            ch.bot.sent_ids.clear()
+            ch.bot.deleted.clear()
+            run(ch._sync_admin_inbox())
+            # The live release card stays a full card in the Admin inbox (not moved to
+            # origin topic 42 and not deleted)
+            self.assertEqual((live.chat_id, live.thread_id, live.message_id),
+                             (GROUP, 50, 910))
+            self.assertEqual(ch.bot.sent, [])
+            self.assertNotIn((GROUP, 910), ch.bot.deleted)
+            self.assertEqual(ch._inbox_links, {})
+            self.assertTrue(ch._inbox_links_upgraded)
 
     def test_upgrade_clears_finished_and_summary_and_links_still_open_actions(self):
         with TemporaryDirectory() as tmp:
@@ -567,12 +597,19 @@ class TypedDecisionLinkTests(unittest.IsolatedAsyncioTestCase):
                      if m.get("message_thread_id") == 50]
             self.assertEqual(len(inbox), 1)
             self.assertNotIn("reply_markup", inbox[0])
-            # An approval mention inside the inbox starts no model turn
+            # Positive control: the same mention in the work topic reaches the model
+            await channel.handle_event(event(
+                "@Claude_obot approve #80", author_id=ADMIN_ID, username="admin",
+                is_bot=False, message_id=8, thread_id=TOPIC))
+            await asyncio.sleep(0)
+            self.assertTrue(safe.seen)
+            seen_before = len(safe.seen)
+            # The same mention inside the inbox starts no model turn
             await channel.handle_event(event(
                 "@Claude_obot approve #80", author_id=ADMIN_ID, username="admin",
                 is_bot=False, message_id=9, thread_id=50))
             await asyncio.sleep(0)
-            self.assertEqual(safe.seen, [])
+            self.assertEqual(len(safe.seen), seen_before)
 
 
 if __name__ == "__main__":

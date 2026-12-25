@@ -24596,6 +24596,27 @@ class AgentChannel:
                          + "\n\n✏️ Updated from the admin's typed decision.")
         return changed
 
+    def _absorb_github_closed_items(self, card: cards_mod.Card) -> bool:
+        """Persist card items GitHub reports closed/merged, so they stay decided."""
+        if card.kind != cards_mod.APPROVAL or not str(card.repo or "").strip():
+            return False
+        repo = str(card.repo or "").strip()
+        changed = False
+        for index, raw in enumerate(card.items or ()):
+            if str((card.item_states or {}).get(str(index)) or ""):
+                continue
+            parsed = inbox_links.parse_item(raw)
+            if parsed is None:
+                continue
+            state = self._card_item_github_state(repo, f"#{parsed['number']}")
+            if state in ("closed", "merged"):
+                card.item_states[str(index)] = state
+                changed = True
+        if changed:
+            card.text = ((card.text or "").rstrip()
+                         + "\n\n✏️ Items already closed or merged were removed.")
+        return changed
+
     async def _sync_card_inbox_link(self, card: cards_mod.Card, *,
                                     check_store: bool = True,
                                     check_github: bool = False) -> None:
@@ -24621,8 +24642,14 @@ class AgentChannel:
                 return
         text = ""
         if card.kind == cards_mod.APPROVAL:
+            card_changed = False
             if card.is_open and check_store \
                     and self._absorb_typed_item_decisions(card):
+                card_changed = True
+            if card.is_open and check_github \
+                    and self._absorb_github_closed_items(card):
+                card_changed = True
+            if card_changed:
                 self._save_topic_cards()
                 await self._edit_topic_card(card, self._topic_card_text(card))
             open_items = (self._card_open_items(card, check_store=check_store,
@@ -24986,6 +25013,7 @@ class AgentChannel:
             if card.is_open:
                 card.state = cards_mod.HANDLED
         self._admin_owed_card_id = None
+        self._save_topic_cards()
 
         # 2. Topic cards living in the inbox: delete finished ones, move the rest to
         #    their own topic (or keep them in the inbox when they have none).
@@ -25006,6 +25034,7 @@ class AgentChannel:
                 if card.message_id is not None:
                     await delete_old(card.chat_id, card.message_id)
                 card.message_id = None
+                self._save_topic_cards()
                 continue
             place = self._legacy_card_place(card)
             if place is None:
@@ -25030,6 +25059,12 @@ class AgentChannel:
         for card in list(self._approval_cards.values()):
             if not self._is_admin_inbox(card.chat_id, card.thread_id):
                 continue
+            if card.request.kind == approval_mod.RELEASE_KIND \
+                    and self._approval_card_live(card):
+                # #1006 security review: a release card has no topic of its own and is
+                # never moved to its origin topic; it stays in the inbox until acted on
+                # or expired, so it can never outlive its code there.
+                continue
             if self._approval_card_live(card):
                 origin_chat = card.extra.get("origin_chat_id")
                 origin_thread = card.extra.get("origin_thread_id")
@@ -25053,6 +25088,7 @@ class AgentChannel:
             if card.message_id is not None:
                 await delete_old(card.chat_id, card.message_id)
             card.message_id = None
+            self._save_approval_cards()
         self._inbox_links_upgraded = True
         self._save_inbox_links()
 
