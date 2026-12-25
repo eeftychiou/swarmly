@@ -21012,6 +21012,10 @@ class AgentChannel:
                                            approval_mod.keyboard(request, approved=True))
         self._sync_approval_confirm(card)
         self._save_approval_cards()
+        recorded = self._approvals.get(key_pr)
+        if not isinstance(recorded, dict):
+            recorded = entry
+        await self._wake_for_card_approval(card, request, head, recorded)
         return f"✅ Approved {approval_mod.summary(request)}. The merge gate can read it now."
 
     @staticmethod
@@ -21314,8 +21318,19 @@ class AgentChannel:
             # #691: the approval was recorded and answered here, and this path used to return
             # before routing -- so the coordinator was never woken and the approved PR waited
             # until the admin asked why. Recorded, it starts the coordinator's merge turn.
+            # #1003: one claim per recorded head, shared with the card path, so a repeated
+            # /approve after a card tap (or another bot's record) starts no second turn.
             # A CAS conflict (``ok is None``) schedules nothing: the admin is told to retry.
-            self._wake_for_approval(event, repo, num, sha)
+            recorded = self._approvals.get(key)
+            if not isinstance(recorded, dict):
+                recorded = entry
+            recorded_head = str(recorded.get("head") or sha).strip().lower()
+            recorded_at = str(recorded.get("approved_at") or "")
+            claimed = await self._claim_approval_wake(
+                repo, num, recorded_head, recorded_at, target="",
+                chat_id=int(event.chat_id), thread_id=event.thread_id, direct=True)
+            if claimed:
+                self._wake_for_approval(event, repo, num, sha)
         if not speaks:
             return ""
         if ok is None:
@@ -21385,6 +21400,14 @@ class AgentChannel:
         me = str(self.config.identity.alias or "").strip().lstrip("@").lower()
         return target.lstrip("@").lower() == me
 
+    def _approval_wake_text(self, repo: str, number: int, sha: str) -> str:
+        """The coordinator's one merge-gate brief for a recorded approval (#691, #1003)."""
+        head = sha if len(sha) >= 40 else (
+            f"{sha} (a short form: resolve the full head with `gh pr view` before the gate)")
+        return (f"Admin approval recorded for {repo}#{number} at {head}. "
+                "Run the merge gate on this head and merge the PR if review, QA and CI pass; "
+                "if a gate is still missing, say what is missing and wait.")
+
     def _wake_for_approval(self, event: ChannelEvent, repo: str, number: int, sha: str) -> None:
         """Start the coordinator's turn for a recorded admin approval (#691).
 
@@ -21393,14 +21416,139 @@ class AgentChannel:
         coordinator still runs the merge gate itself: a missing verdict or red CI fails the
         merge cleanly instead of landing on the approval alone.
         """
-        head = sha if len(sha) >= 40 else (
-            f"{sha} (a short form: resolve the full head with `gh pr view` before the gate)")
-        text = (f"Admin approval recorded for {repo}#{number} at {head}. "
-                "Run the merge gate on this head and merge the PR if review, QA and CI pass; "
-                "if a gate is still missing, say what is missing and wait.")
+        text = self._approval_wake_text(repo, number, sha)
         task = asyncio.create_task(self.run_transport_turn(text, event.chat_id, event.thread_id))
         self._self_tasks.add(task)
         self._self_tasks = {t for t in self._self_tasks if not t.done()}
+
+    def _approval_pr_topic(self, request: Any) -> Optional[Tuple[int, Optional[int]]]:
+        """The open work topic linked to the card's PR, when the card itself has none."""
+        if not request.number or not request.repo:
+            return None
+        link = getattr(self.state_link, "topic_for_refs", None)
+        if callable(link):
+            try:
+                found = link([f"#{int(request.number)}"], repo=request.repo)
+            except Exception:                      # noqa: BLE001 - a wake, not the lookup
+                found = None
+            if isinstance(found, tuple) and len(found) == 2 \
+                    and self._work_topic((int(found[0]), found[1])):
+                return (int(found[0]), found[1])
+        finder = getattr(self, "topic_for_text", None)
+        if callable(finder):
+            try:
+                found = finder(f"{request.repo}#{int(request.number)}")
+            except Exception:                      # noqa: BLE001 - a wake, not the lookup
+                found = None
+            if isinstance(found, tuple) and len(found) == 2 \
+                    and self._work_topic((int(found[0]), found[1])):
+                return (int(found[0]), found[1])
+        return None
+
+    def _approval_wake_place(self, card: Any) -> Optional[Tuple[int, Optional[int]]]:
+        """Where a card approval's merge turn runs: the PR's work topic, never Admin inbox."""
+        place: Optional[Tuple[int, Optional[int]]] = None
+        origin_chat = card.extra.get("origin_chat_id")
+        origin_thread = card.extra.get("origin_thread_id")
+        if origin_chat is not None and origin_thread is not None:
+            try:
+                place = (int(origin_chat), int(origin_thread))
+            except (TypeError, ValueError):
+                place = None
+        elif self._is_admin_inbox(card.chat_id, card.thread_id):
+            place = self._approval_pr_topic(card.request)
+        elif card.chat_id:
+            place = (int(card.chat_id), card.thread_id)
+        if place is None or not self._work_topic(place):
+            return None
+        return place
+
+    async def _claim_approval_wake(self, repo: str, number: int, head: str,
+                                   approved_at: str, *, target: str,
+                                   chat_id: int, thread_id: Optional[int],
+                                   direct: bool) -> bool:
+        """Claim the one merge turn for this recorded approval (#1003).
+
+        The card and typed ``/approve`` share one claim keyed by the approval record, so a
+        double tap or a later ``/approve`` for the same head starts no second turn. When the
+        card owner is not the topic's coordinator, the claim is left pending for that
+        coordinator's next beat (any bot may write it; no lease is needed to hand it over).
+        """
+        from swarmly.state import keys as K
+        repo_s = str(repo or "").strip().lower()
+        head_s = str(head or "").strip().lower()
+        try:
+            number_i = int(number)
+        except (TypeError, ValueError):
+            return False
+        if not repo_s or number_i <= 0 or not head_s:
+            return False
+        key = K.approval_wake(repo_s, number_i, head_s)
+        record = {
+            "repo": repo_s, "number": number_i, "head": head_s,
+            "approved_at": str(approved_at or ""),
+            "chat_id": int(chat_id),
+            "thread_id": int(thread_id) if thread_id is not None else None,
+            "target": str(target or "").strip(),
+            "status": "started" if direct else "pending",
+            "by": str(self.config.identity.alias or "").strip(),
+        }
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        if store is not None and getattr(store, "ready", False):
+            for _ in range(3):
+                await store.refresh()
+                raw = store.read(key)
+                if isinstance(raw, dict) \
+                        and str(raw.get("approved_at") or "") == record["approved_at"] \
+                        and str(raw.get("head") or "").strip().lower() == head_s:
+                    return False
+                try:
+                    result = await store.write(key, record)
+                except Exception:                  # noqa: BLE001 - the press still records
+                    logger.warning("approval wake: could not claim %s", key, exc_info=True)
+                    return False
+                if getattr(result, "applied", result):
+                    return True
+            await store.refresh()
+            return False
+        local = self.__dict__.setdefault("_approval_wake_claims", {})
+        if local.get(key) == record["approved_at"]:
+            return False
+        local[key] = record["approved_at"]
+        return True
+
+    async def _wake_for_card_approval(self, card: Any, request: Any,
+                                      head: str, recorded: Dict[str, Any]) -> None:
+        """#1003: a PR-bound card approval starts its topic coordinator's merge turn once."""
+        if request.kind == approval_mod.RELEASE_KIND or not request.number \
+                or not request.repo:
+            return
+        place = self._approval_wake_place(card)
+        if place is None:
+            logger.info("approval wake: card %s has no work topic; not waking",
+                        request.short)
+            return
+        chat_id, thread_id = int(place[0]), place[1]
+        event = ChannelEvent(
+            text="", chat_id=chat_id, thread_id=thread_id,
+            author_id=self.config.identity.admin_user_id, author_username="admin")
+        if self._direct_chat(event):
+            return
+        project = self._project_for_topic(event)
+        target = self._approval_wake_target(event)
+        if not target and project is not None:
+            return
+        me = str(self.config.identity.alias or "").strip().lstrip("@").lower()
+        direct = not target or target.strip().lstrip("@").lower() == me
+        recorded_head = str(recorded.get("head") or head).strip().lower()
+        approved_at = str(recorded.get("approved_at") or "")
+        claimed = await self._claim_approval_wake(
+            request.repo, int(request.number), recorded_head, approved_at,
+            target=str(target or "").strip(), chat_id=chat_id, thread_id=thread_id,
+            direct=direct)
+        if claimed and direct:
+            self._wake_for_approval(event, request.repo, int(request.number),
+                                    recorded_head)
 
     async def _write_approval_change(
         self,
@@ -28254,6 +28402,89 @@ class AgentChannel:
                            exc_info=True)
             return False
         return bool(getattr(result, "applied", result))
+
+    async def _deliver_approval_wakes(self, *, now: Optional[float] = None) -> int:
+        """Deliver pending card-approval wakes queued for this bot by a card's owner (#1003)."""
+        link = getattr(self, "state_link", None)
+        store = getattr(link, "store", None)
+        if not getattr(link, "enabled", False) or store is None \
+                or not getattr(store, "ready", False):
+            return 0
+        from swarmly.state import keys as K
+        from swarmly.telegram import governance as gov
+        me = str(self.config.identity.alias or "").strip().lstrip("@").lower()
+        try:
+            await store.refresh()
+        except Exception:                          # noqa: BLE001 - try next beat
+            return 0
+        delivered = 0
+        for key in list(store.keys(K.APPROVAL_WAKE_PREFIX)):
+            raw = store.read(key)
+            if not isinstance(raw, dict) or raw.get("status") != "pending":
+                continue
+            target = str(raw.get("target") or "").strip().lstrip("@").lower()
+            if not me or target != me:
+                continue
+            repo = str(raw.get("repo") or "").strip().lower()
+            head = str(raw.get("head") or "").strip().lower()
+            try:
+                number = int(raw.get("number") or 0)
+            except (TypeError, ValueError):
+                continue
+            if K.approval_wake_of(key) != (repo, number, head):
+                continue
+            approvals = gov.normalize_approvals(store.read(K.GOVERNANCE_APPROVALS))
+            entry = approvals.get(gov.pr_key(repo, number))
+            if not isinstance(entry, dict) \
+                    or str(entry.get("head") or "").strip().lower() != head \
+                    or str(entry.get("approved_at") or "") \
+                    != str(raw.get("approved_at") or ""):
+                continue
+            try:
+                chat_id = int(raw.get("chat_id"))
+                thread_raw = raw.get("thread_id")
+                thread_id = int(thread_raw) if thread_raw is not None else None
+            except (TypeError, ValueError):
+                continue
+            event = ChannelEvent(text="", chat_id=chat_id, thread_id=thread_id,
+                                 author_id=self.config.identity.admin_user_id,
+                                 author_username="admin")
+            if self._direct_chat(event) or self._is_admin_inbox(chat_id, thread_id):
+                continue
+            if str(self._approval_wake_target(event) or "").strip() \
+                    .lstrip("@").lower() != me:
+                continue
+            version = store.version(key)
+            started = dict(raw)
+            started["status"] = "started"
+            try:
+                result = await store.write(key, started, base=version)
+            except Exception:                      # noqa: BLE001 - try next beat
+                logger.warning("approval wake: could not claim delivery of %s", key,
+                               exc_info=True)
+                continue
+            if not getattr(result, "applied", result):
+                continue
+            text = self._approval_wake_text(repo, number, head)
+            try:
+                reply = await self.run_transport_turn(text, chat_id, thread_id)
+                if reply is None or not getattr(reply, "ok", True):
+                    logger.warning("approval wake: turn for %s#%s did not complete: %s",
+                                   repo, number, getattr(reply, "error", "no reply"))
+                    continue
+            except Exception:                      # noqa: BLE001 - one recorded attempt
+                logger.warning("approval wake: turn for %s#%s failed", repo, number,
+                               exc_info=True)
+                continue
+            acked = dict(started)
+            acked["status"] = "delivered"
+            try:
+                await store.write(key, acked)
+            except Exception:                      # noqa: BLE001 - already started
+                logger.warning("approval wake: could not mark %s delivered", key,
+                               exc_info=True)
+            delivered += 1
+        return delivered
 
     async def _deliver_transport_events(self, *, now: Optional[float] = None) -> int:
         """Consume transport events queued for this bot and the lease holder prunes acks."""

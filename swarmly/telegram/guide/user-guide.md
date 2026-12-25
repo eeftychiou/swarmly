@@ -179,7 +179,11 @@ or `QA: fail` (on its own line at the head); the security reviewer posts `Securi
 pass at the real head and CI is green. A PR touching protected paths also needs the
 admin's approval of the exact head: tap Approve on the approval card (two taps), or use
 the fallback `/approve owner/repo#N <head-sha>`; `/approve list` shows waiting cards and
-recorded approvals, and `/approve revoke owner/repo#N` removes an approval. A moved head
+recorded approvals, and `/approve revoke owner/repo#N` removes an approval. Approving a
+PR's head by card or by `/approve` wakes the topic's coordinator once to run the merge
+gate; approving the same head again (a double tap or a repeated `/approve`) starts no
+second turn, a release card or a local-only commit starts none, and with the Admin inbox
+bound the turn runs in the PR's own topic, never in the inbox. A moved head
 invalidates the approval and the gate verdicts anchored to it.
 
 ## Monitor GitHub and limit monitoring turns

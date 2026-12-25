@@ -24,6 +24,7 @@ key                        only writer
 ``release/<event>``        any bot recording the admin's signed quarantine release (#676)
 ``schedule/<id>``          the lease holder of the current term
 ``approval/<repo>#<n>``     any bot recording the admin's approval of a GitHub item (#967)
+``approval-wake/<repo>#<n>@<head>`` any bot recording the one merge wake for a recorded approval (#1003)
 ``approval-legacy``         any bot recording the pre-upgrade link snapshot (#971)
 ``waiting/<repo>#<n>``      any bot recording an approved item waiting for a topic (#980)
 ``message/<alias>/<id>``    that agent's own transport (a home/topic message, #982)
@@ -53,6 +54,7 @@ LEASE = "lease"
 OWED = "owed"
 GOVERNANCE_APPROVALS = "governance/approvals"
 APPROVAL_PREFIX = "approval/"
+APPROVAL_WAKE_PREFIX = "approval-wake/"
 APPROVAL_LEGACY = "approval-legacy"
 WAITING_PREFIX = "waiting/"
 ADMIN_INBOX = "admin_inbox"
@@ -87,6 +89,7 @@ _LEASE_KEY = re.compile(r"^lease/([A-Za-z0-9_.-]+)$")
 _QUARANTINE = re.compile(r"^quarantine/([A-Za-z0-9_.-]+)$")
 _QUARANTINE_RELEASE = re.compile(r"^release/([A-Za-z0-9_.:-]+)$")
 _APPROVAL = re.compile(r"^approval/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)$")
+_APPROVAL_WAKE = re.compile(r"^approval-wake/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)@([0-9a-f]{7,40})\Z")
 _WAITING = re.compile(r"^waiting/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)$")
 _REQUEST = re.compile(r"^request/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
 _SCHEDULE = re.compile(r"^schedule/([A-Za-z0-9_.-]{1,64})\Z")
@@ -168,6 +171,18 @@ def approval_of(key: str) -> Optional[Tuple[str, int]]:
     """``(repo, number)`` for an ``approval/<owner>/<repo>#<n>`` key, else None."""
     found = _APPROVAL.match(str(key or ""))
     return (found.group(1).lower(), int(found.group(2))) if found else None
+
+
+def approval_wake(repo: str, number: int, head: str) -> str:
+    """One recorded approval's merge wake claim (#1003): ``approval-wake/repo#N@head``."""
+    return (f"{APPROVAL_WAKE_PREFIX}{str(repo or '').strip().lower()}#{int(number)}"
+            f"@{str(head or '').strip().lower()}")
+
+
+def approval_wake_of(key: str) -> Optional[Tuple[str, int, str]]:
+    """``(repo, number, head)`` for an ``approval-wake/...`` key, else None."""
+    found = _APPROVAL_WAKE.match(str(key or ""))
+    return (found.group(1).lower(), int(found.group(2)), found.group(3)) if found else None
 
 
 def waiting(repo: str, number: int) -> str:
@@ -416,6 +431,7 @@ def owner(key: str) -> str:
             or _ACCOUNT.match(key) or _PRICE.match(key) \
             or _LEASE_KEY.match(key) or _QUARANTINE.match(key) \
             or _QUARANTINE_RELEASE.match(key) or _APPROVAL.match(key) \
+            or _APPROVAL_WAKE.match(key) \
             or _WAITING.match(key) or _TOPIC_COORDINATOR.match(key) \
             or _HANDOVER.match(key) or _HANDOVER_REQUEST.match(key) \
             or _LOOP.match(key) or _REPORT.match(key) \
