@@ -24613,6 +24613,9 @@ class AgentChannel:
                 card.item_states[str(index)] = state
                 changed = True
         if changed:
+            if all(str(i) in (card.item_states or {})
+                   for i in range(len(card.items or ()))):
+                card.state = cards_mod.HANDLED
             card.text = ((card.text or "").rstrip()
                          + "\n\n✏️ Items already closed or merged were removed.")
         return changed
@@ -25605,7 +25608,7 @@ class AgentChannel:
                 item = items[index]
                 item_number = f"#{int(item['number'])}" if item.get("number") else ""
                 state = str((card.item_states or {}).get(str(index)) or "")
-                if state in ("approved", "dismissed"):
+                if state in cards_mod.FINISHED_ITEM_STATES:
                     return "That item was already handled."
                 if action in ("approve", "choose"):
                     approved = await self._record_approval_decisions(

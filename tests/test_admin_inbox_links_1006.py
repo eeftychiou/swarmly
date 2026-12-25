@@ -278,6 +278,42 @@ class InboxLinkTests(unittest.TestCase):
             reloaded = ch._load_topic_cards()[card.id]
             self.assertEqual(reloaded.item_states.get("1"), "closed")
 
+    def test_partially_closed_multi_item_card_drops_closed_buttons_and_refuses_taps(self):
+        with TemporaryDirectory() as tmp:
+            ch = self._channel(tmp=tmp, limits={"admin_inbox_topic_id": 50})
+            card = self._post_item_card(
+                ch, ["#61 Still open (issue)", "#62 Closed item (issue)"])
+            state = {"#61": "open", "#62": "closed"}
+            ch.owed_item_reader = lambda repo, label: state.get(label, "open")
+            run(ch._sync_admin_inbox(check_github=True))
+            # The closed item's row loses its buttons; the open item keeps its buttons
+            labels = [label for label, _data in
+                      flatten({"inline_keyboard": tc.keyboard(card)})]
+            self.assertTrue(any("#61" in label for label in labels), labels)
+            self.assertFalse(any("#62" in label for label in labels), labels)
+            # A stale tap on the closed item is refused and does not overwrite its state
+            stale = tc.callback_data("approve", card.id, "1")
+            cb, answered = callback(stale)
+            run(ch._on_aiogram_callback(cb))
+            self.assertIn("already handled", answered[0].lower())
+            self.assertEqual(card.item_states.get("1"), "closed")
+            # Tapping the still-open item works normally
+            open_btn = [data for label, data in flatten({"inline_keyboard": tc.keyboard(card)})
+                        if label.startswith("Approve #61")][0]
+            cb, _ = callback(open_btn)
+            run(ch._on_aiogram_callback(cb))
+            self.assertEqual(card.item_states.get("0"), "approved")
+
+    def test_all_items_closed_or_merged_marks_card_handled_in_one_pass(self):
+        ch = self._channel(limits={"admin_inbox_topic_id": 50})
+        card = self._post_item_card(
+            ch, ["#71 First (issue)", "#72 Second (issue)"])
+        state = {"#71": "closed", "#72": "merged"}
+        ch.owed_item_reader = lambda repo, label: state.get(label, "open")
+        self.assertTrue(ch._absorb_github_closed_items(card))
+        self.assertEqual(card.state, tc.HANDLED)
+        self.assertEqual(card.item_states, {"0": "closed", "1": "merged"})
+
     def test_merged_protected_pr_card_link_removed_without_a_tap(self):
         ch = self._channel(limits={"admin_inbox_topic_id": 50})
         ch._work_place = lambda: (GROUP, 42)
