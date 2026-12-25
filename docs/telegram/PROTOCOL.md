@@ -973,6 +973,35 @@ card carries:
 never the request. A repeated `/approve` for an already-recorded head (including a head a
 card tap recorded) starts no second merge turn.
 
+### Admin inbox (issue #1006)
+
+The Admin inbox is a bound topic (`/inbox bind`) that holds **only** outstanding admin
+actions, each as one short message linking to the full card in the topic it belongs to.
+
+- **Full card in its own topic.** New GitHub items post their card in the project's home
+  topic; protected-path approvals post in the PR's own topic; move cards post in the
+  requesting topic; topic-choice cards post in the source topic. Each card keeps its buttons.
+- **One link per outstanding action.** The inbox message names the project, item number,
+  title and what is needed (for example `swarmly #1005: approve new issue "…"`), and opens
+  the card. A card with several items keeps its one entry until every item is decided and the
+  entry shows only the items still open.
+- **Deleted when done.** The inbox entry is deleted after Approve, Choose topic (once the
+  choice is made), Dismiss, a typed approval/dismissal, or when the item is closed, merged,
+  handled elsewhere or replaced by a newer card/commit. If Telegram refuses the delete, the
+  message is edited to show it is done and the delete is retried until it succeeds.
+- **No topic of its own.** A card with no topic (such as a quarantine release of a frozen
+  bot) stays in the Admin inbox as a full card and is deleted once acted on.
+- **Admin owed rows.** There is no permanent "Admin owed" summary card. Each open admin owed
+  row gets its own inbox message with a link to where it is needed and is deleted when the
+  row closes.
+- **Nothing else.** No confirmations, status lines, pointers or bot replies stay behind; an
+  inbox link carries no buttons, so no approval can be given from it, and no model turn runs
+  in the Admin inbox. With no Admin inbox bound, cards appear as before.
+- **Upgrade.** On deployment, finished cards and the old summary card are cleared from the
+  inbox, open cards with a topic of their own move there and get a link, and cards with no
+  topic keep working where they are. No duplicate or orphaned links are left after a restart,
+  a coordinator handover or a successor's cards.
+
 ### The QA checklist (W3, #630)
 
 A `QA: pass` checks the evidence, not only the prose. Read the PR's three evidence lines and

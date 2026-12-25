@@ -381,7 +381,9 @@ class CardApprovalWakeTests(WakeCase):
         channel._admin_inbox_thread_id = INBOX
         req = self.request()
         card = self.post_card(channel, req)
-        self.assertEqual((card.chat_id, card.thread_id), (GROUP, INBOX))
+        # #1006: the full card stays in the PR's own topic when the Admin inbox is bound
+        # (the inbox gets only a short link); the approval turn still runs in the PR topic.
+        self.assertEqual((card.chat_id, card.thread_id), (GROUP, TOPIC))
         seen = []
         original = channel.run_transport_turn
 

@@ -148,7 +148,7 @@ topic only. `/topic #N` pins issues or PRs to the topic. Inside a work topic wit
 items, bare `/topic` or `/topics@bot` also offers a button card to move an item (with its phase,
 assignees, its PRs, and owed rows) atomically to another topic by title; when a bot's `LINK: #N
 as work` is refused because another topic holds it, a **Move here** / **Link as reference**
-/ **Leave it there** card is posted (in Admin inbox when bound, else the requesting topic).
+/ **Leave it there** card is posted in the requesting topic (with one link in Admin inbox when bound).
 If an older record still holds two open work links for one issue, the lease holder lists them
 on one card and the admin picks the topic that keeps each.
 
@@ -168,7 +168,18 @@ project with no eligible member is auto-paused. `/project order` sets that order
 ## Merge gate, review verdicts and approvals
 - Keywords: merge gate, merge, verdict, review, qa, security, approve, protected paths, approval
 - Commands: `/approve`, `/approve owner/repo#N <head-sha>`, `/approve list`, `/approve revoke owner/repo#N`
-- Admin inbox: `/inbox`, `/inbox bind` (bind an unbound topic as the Admin inbox; approval, release, and topic-choice cards route there with an origin pointer, and the coordinator keeps an Admin owed card with Refresh)
+- Admin inbox: `/inbox`, `/inbox bind` (bind an unbound topic as the Admin inbox). The
+  full cards stay in their own topics (project home topic for new GitHub items, the PR's
+  topic for protected-path approvals, the requesting topic for move cards, the source topic
+  for topic-choice cards). The Admin inbox holds only one short link per outstanding admin
+  action, naming the project, item number, title and what is needed; it shows only the
+  items still open and is deleted once the admin acts (Approve, Choose topic, Dismiss, a
+  typed decision, or the item closes, merges or is replaced). If Telegram refuses the
+  delete, the message is edited as done and the delete is retried. A release card (no topic
+  of its own) stays in the inbox as a full card and is deleted once acted on. There is no
+  permanent "Admin owed" summary: each open admin owed row gets its own link and is deleted
+  when the row closes. With nothing waiting, the inbox is empty; no buttons are on links and
+  no model turn runs there. With no Admin inbox bound, cards appear as before.
 Bots share one GitHub account, so formal GitHub reviews are unavailable; formal gates are
 signed PR comments naming the real head. A reviewer posts the `Design:` and `Edge cases:`
 sections (the approved design checklist and the edge cases checked and how they were

@@ -120,18 +120,28 @@ class MoveCardTests(unittest.TestCase):
             ch._turns.add(fut)
             ch._turn_keys[fut] = (GROUP, 41)
 
-            # Bot's LINK: #946 as work in topic 42 is refused -> posts MOVE card in Admin inbox 50
+            # Bot's LINK: #946 as work in topic 42 is refused -> full MOVE card in the
+            # requesting topic 42, one short link in Admin inbox 50 (#1006)
             card = run(ch._post_move_refusal_card(
                 GROUP, 42, 41, "https://github.com/eeftychiou/swarmly/issues/946", "Admin inbox"))
             self.assertIsNotNone(card)
-            self.assertEqual(card.thread_id, 50)
+            self.assertEqual(card.thread_id, 42)
             self.assertTrue(card.turn_running)
-            self.assertIsNotNone(card.pointer_message_id)
+            self.assertIsNone(card.pointer_message_id)
+            card_msgs = [m for m in ch.bot.sent
+                         if m.get("message_thread_id") == 42
+                         and m.get("text", "").startswith("ℹ️")
+                         or (m.get("message_thread_id") == 42 and m.get("reply_markup"))]
+            self.assertTrue(card_msgs)
+            card_msg = card_msgs[-1]
+            self.assertIn("Swarmly Theme 4", card_msg["text"])
+            self.assertIn("A turn is currently running", card_msg["text"])
+            self.assertNotIn("topic 41", card_msg["text"].lower())
             inbox_msgs = [m for m in ch.bot.sent if m.get("message_thread_id") == 50]
-            self.assertTrue(inbox_msgs)
-            self.assertIn("Swarmly Theme 4", inbox_msgs[-1]["text"])
-            self.assertIn("A turn is currently running", inbox_msgs[-1]["text"])
-            self.assertNotIn("topic 41", inbox_msgs[-1]["text"].lower())
+            self.assertEqual(len(inbox_msgs), 1)
+            self.assertNotIn("reply_markup", inbox_msgs[0])
+            self.assertIn("move", inbox_msgs[0]["text"])
+            self.assertIn("/42/", inbox_msgs[0]["text"])
 
             # Deduplicates open refusal card
             card_dup = run(ch._post_move_refusal_card(
@@ -177,6 +187,8 @@ class MoveCardTests(unittest.TestCase):
             texts = [m["text"] for m in ch2._test_sender.sent]
             self.assertTrue(any("Admin Inbox Work" in t and "Moved" in t for t in texts))
             self.assertTrue(any("Swarmly Theme 4" in t and "Moved" in t for t in texts))
+            # The inbox link for the finished move is retired (#1006)
+            self.assertNotIn(f"card:{card.id}", ch2._inbox_links)
 
     def test_three_step_picker_from_topic_work_items(self):
         with tempfile.TemporaryDirectory() as tmp:
