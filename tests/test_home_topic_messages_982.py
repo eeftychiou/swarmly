@@ -622,6 +622,32 @@ class MessageDeliveryTests(MessageCase):
             self.assertEqual(loop.get("count"), 1, loop)
         run(go())
 
+    def test_refused_instruct_without_work_topic_leaves_no_loop_record(self):
+        home = self.make_channel("Hermes")
+        topic = self.make_channel("Codex")
+        self.start(home, topic)
+        async def go():
+            await home.state_link.store.claim_lease(10 ** 6)
+            await self.seed_project(home.state_link.store)
+            await home.state_link.store.refresh()
+            # Seed topics with no work link to #12 yet, but #12 is approved.
+            await self.seed_topics(home.state_link.store, linked=False, approved=True)
+            home._rebuild_router()
+            await home.handle_event(self.admin("/instruct #12 before link", message_id=1))
+            await self.drain(home)
+            self.assertTrue(any("No topic works on #12" in t for t in self.sent_texts(home)),
+                            self.sent_texts(home))
+            self.assertIsNone(home.state_link.store.read(K.issue_loop(REPO, ISSUE)))
+            # Once a work topic is linked, the real /instruct #12 succeeds instead of wedging.
+            await self.seed_topics(home.state_link.store)
+            home._rebuild_router()
+            await home.handle_event(self.admin("/instruct #12 after link", message_id=2))
+            await self.drain(home)
+            self.assertTrue(any("INSTRUCT #12 queued for Codex" in t
+                                for t in self.sent_texts(home)),
+                            self.sent_texts(home))
+        run(go())
+
 
 class HandoverTests(MessageCase):
     def test_handover_note_store_post_owed_row_and_removed_when_issue_closes(self):

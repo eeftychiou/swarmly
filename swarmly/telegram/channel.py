@@ -25294,8 +25294,8 @@ class AgentChannel:
         except Exception:                          # noqa: BLE001 - a notice is best effort
             logger.warning("message: could not post notice %r", text[:80], exc_info=True)
 
-    async def _record_loop_exchange(self, store: Any, repo: str, number: int,
-                                    kind: str, event: Any = None) -> Tuple[bool, str]:
+    def _prepare_loop_exchange(self, store: Any, repo: str, number: int,
+                               kind: str) -> Tuple[bool, str, Optional[Dict[str, Any]], bool]:
         from swarmly.state import keys as K
         record = store.read(K.issue_loop(repo, number))
         fingerprint = hm.progress_fingerprint(store, repo, number)
@@ -25304,9 +25304,9 @@ class AgentChannel:
                       "open_instruction": False}
         if record.get("stopped"):
             return False, (f"Stopped: #{number} already had three exchanges without "
-                           "progress; the admin was asked.")
+                           "progress; the admin was asked."), None, False
         if kind == hm.INSTRUCT and record.get("open_instruction"):
-            return False, (f"One open instruction at a time on #{number}; wait for its REPORT.")
+            return False, (f"One open instruction at a time on #{number}; wait for its REPORT."), None, False
         count = int(record.get("count") or 0)
         open_instruction = bool(record.get("open_instruction"))
         stopped = False
@@ -25323,20 +25323,27 @@ class AgentChannel:
             "fingerprint": fingerprint, "open_instruction": open_instruction,
             "stopped": stopped, "at": self._clock(),
         }
+        return True, "", payload, stopped
+
+    async def _commit_loop_exchange(self, store: Any, repo: str, number: int,
+                                    payload: Dict[str, Any], stopped: bool,
+                                    event: Any = None) -> None:
+        from swarmly.state import keys as K
         try:
             result = await store.write(K.issue_loop(repo, number), payload)
         except Exception:                          # noqa: BLE001
             logger.warning("message: could not record loop state for %s#%s",
                            repo, number, exc_info=True)
-            return True, ""
+            return
         if not getattr(result, "applied", result):
-            return False, "State store conflict recording the exchange; try again."
+            logger.warning("message: state store conflict recording loop state for %s#%s",
+                           repo, number)
+            return
         if stopped:
             await self._send_message_notice(
                 f"⚠️ Stopped home↔topic messages on #{number} after three exchanges "
                 "without progress (phase, assignee or PR unchanged); admin, please decide.",
                 event)
-        return True, ""
 
     async def _open_handover_request(self, store: Any, repo: str, number: int, *,
                                      message_key: str, target: str,
@@ -25458,10 +25465,6 @@ class AgentChannel:
             return False, why
         if kind == hm.INSTRUCT and not approvals_mod.is_approved(store, repo, number):
             return False, f"Refused: #{number} is not approved by the admin."
-        if kind in (hm.INSTRUCT, hm.REPORT):
-            loop_ok, why = await self._record_loop_exchange(store, repo, number, kind, event)
-            if not loop_ok:
-                return False, why
         sender = str(self.config.identity.alias or "").strip()
         if kind in (hm.INSTRUCT, hm.HANDOVER):
             if work is None:
@@ -25476,6 +25479,13 @@ class AgentChannel:
                                "/project home <key>.")
             target_chat, target_thread = home_loc
             target_title = self.topics.name(target_chat, target_thread) or str(project.key)
+        loop_payload: Optional[Dict[str, Any]] = None
+        loop_stopped = False
+        if kind in (hm.INSTRUCT, hm.REPORT):
+            loop_ok, why, loop_payload, loop_stopped = self._prepare_loop_exchange(
+                store, repo, number, kind)
+            if not loop_ok:
+                return False, why
         target_alias = str(self.routing_coordinator(target_chat, target_thread) or "").strip()
         if not target_alias:
             target_alias = sender
@@ -25501,6 +25511,9 @@ class AgentChannel:
             return False, "Could not queue the message; try again."
         if not getattr(result, "applied", result):
             return False, "State store conflict queueing the message; try again."
+        if loop_payload is not None:
+            await self._commit_loop_exchange(store, repo, number, loop_payload, loop_stopped,
+                                             event)
         body = self._message_copy_text(kind, number, record["text"], record["status"],
                                        sender, target_alias, record["admin_text"])
         await self._post_message_copy(body, target_chat, target_thread)
