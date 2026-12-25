@@ -130,6 +130,7 @@ class TestTheCommandsWriteState(unittest.TestCase):
 
             async def go():
                 await channel.state_link.store.start()
+                await channel.state_link.store.claim_lease(10 ** 6)
                 await channel.handle_event(event(
                     "/project new app org/app", author_id=ADMIN_ID,
                     username="admin", is_bot=False, thread_id=50, message_id=1))
@@ -162,6 +163,7 @@ class TestTheCommandsWriteState(unittest.TestCase):
 
             async def go():
                 await channel.state_link.store.start()
+                await channel.state_link.store.claim_lease(10 ** 6)
                 await channel.handle_event(event(
                     "/project new app org/app", author_id=ADMIN_ID,
                     username="admin", is_bot=False, thread_id=50, message_id=1))

@@ -50,9 +50,7 @@ class DeskChannel:
         self.clock = clock
         home = config.home_channel_id
         self.config = SimpleNamespace(
-            # The desk is not a swarm bot: its project-record writes use the fixed
-            # ``desk`` writer the store's project provenance rule allows (#984).
-            identity=SimpleNamespace(alias="desk", name=config.name,
+            identity=SimpleNamespace(alias=_alias_for(config.name), name=config.name,
                                      home_channel_id=home, role=None),
             state=StateSettings(backend="telegram", mode="shadow", heartbeat_minutes=10,
                                 dir=str(config.state_dir)),
@@ -136,8 +134,17 @@ class DeskState:
             except Exception as exc:                   # noqa: BLE001 - a read, not a start-up
                 self.link.error = f"{type(exc).__name__}: {exc}"[:200]
                 logger.warning("desk: the store did not start: %s", self.link.error)
+        self._trust_desk_store()
         if self.pulse_bus is not None:
             self.refresh_refs()
+
+    def _trust_desk_store(self) -> None:
+        """The desk's own store writer is its identity for project provenance (#984)."""
+        from swarmly.state import keys as K
+        store = getattr(self.link, "store", None)
+        log = getattr(store, "log", None)
+        if log is not None and hasattr(log, "desk_writers"):
+            log.desk_writers.add(K.norm(str(getattr(store, "alias", "") or "desk")))
 
     # -- inbound -----------------------------------------------------------------------
     def on_message(self, event: Any) -> bool:

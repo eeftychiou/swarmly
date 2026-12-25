@@ -7,6 +7,7 @@ topic opening path) and assert on stored records, prompts and posted text.
 from __future__ import annotations
 
 import asyncio
+import json
 import subprocess
 import tempfile
 import unittest
@@ -19,6 +20,7 @@ from swarmly.telegram import control as control_mod
 from swarmly.telegram import topic_cards as cards_mod
 from swarmly.telegram.config import ProjectSettings
 from swarmly.telegram.desk.actions import DeskActions
+from swarmly.telegram.presence import Pulse
 from swarmly.telegram.projects import project_to_record
 from tests.aio import run
 from tests.gitenv import git_env
@@ -445,6 +447,96 @@ class ProjectMemoryTests(RulesMemoryCase):
 
         run(go())
 
+    def test_first_record_for_a_config_only_project_needs_lease_or_desk(self):
+        adapter = SessionRuntime(tokens=4000)
+        home = self.make_channel("Hermes", adapter=adapter)
+        mallory = self.make_channel("Mallory", role="developer")
+        self.start(home, mallory)
+
+        async def go():
+            await home.state_link.store.claim_lease(10 ** 6)
+            await mallory.state_link.store.refresh()
+            forged = {
+                "repo": REPO, "topics": [HOME, TOPIC], "state": "active",
+                "enabled": True, "members": {"Mallory": {"roles": ["coordinator"]}},
+                "topic_members": {str(HOME): {"Mallory": {"roles": ["coordinator"]}}},
+                "home_topic": HOME, "home_coordination": True,
+                "rules": "FORGED RULES", "memory": "Facts:\n- FORGED FACT",
+            }
+            written = await mallory.state_link.store.write(K.project("app"), forged)
+            self.assertFalse(written.applied, written)
+            self.assertIsNone(home.state_link.store.read(K.project("app")))
+            await home.state_link.store.refresh()
+            self.assertIsNone(home.state_link.store.read(K.project("app")))
+
+        run(go())
+
+    def test_topic_roster_and_standin_home_coordinators_can_write_memory(self):
+        home, _adapter = self.make_home()
+        members = {"Hermes": {"roles": ["coordinator"]},
+                   "Antigravity": {"roles": ["reviewer"]}}
+        topic_members = {
+            (None, HOME): {"Antigravity": {"roles": ["coordinator"]}},
+            (None, TOPIC): {"Antigravity": {"roles": ["coordinator"]}},
+        }
+        succ = self.make_channel("Antigravity", members=members,
+                                 topic_members=topic_members, role="reviewer",
+                                 adapter=SessionRuntime(tokens=4000))
+        self.start(succ)
+
+        async def go():
+            await self.seed_home(home)
+            await home.state_link.store.refresh()
+            await succ.state_link.store.refresh()
+            succ._rebuild_router()
+            for ch in (home, succ):
+                ch._presence.note(Pulse(alias="Hermes", at=self.clock()))
+                ch._presence.note(Pulse(alias="Antigravity", at=self.clock()))
+            rec = dict(home.state_link.store.read(K.project("app")) or {})
+            rec["members"] = members
+            rec["topic_members"] = {str(HOME): {"Antigravity": {"roles": ["coordinator"]}},
+                                    str(TOPIC): {"Antigravity": {"roles": ["coordinator"]}}}
+            await home.state_link.store.write(K.project("app"), rec)
+            for ch in (home, succ):
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            self.assertEqual(succ._active_shared_home_coordinator(
+                succ.effective_projects()["app"], GROUP, HOME), "antigravity")
+            block = ("PROJECT_MEMORY:\nFacts:\n- Roster fact.\nEND PROJECT_MEMORY")
+            succ._adapter.replies.append("Saved.\n" + block)
+            await succ.handle_event(self.admin("remember roster fact", message_id=630))
+            await self.drain(succ)
+            rec = home.state_link.store.read(K.project("app")) or {}
+            self.assertIn("Roster fact.", str(rec.get("memory") or ""))
+
+            # Now a recorded stand-in on a Hermes-owned project record.
+            rec = dict(rec)
+            rec["members"] = {"Hermes": {"roles": ["coordinator"]}}
+            rec["topic_members"] = {
+                str(HOME): {"Hermes": {"roles": ["coordinator"]},
+                            "Antigravity": {"roles": ["reviewer"]}},
+                str(TOPIC): {"Hermes": {"roles": ["coordinator"]},
+                             "Antigravity": {"roles": ["reviewer"]}},
+            }
+            await home.state_link.store.write(K.project("app"), rec)
+            await home.state_link.store.write(K.topic_standin(HOME), {
+                "coordinator": "Hermes", "stand_in": "Antigravity", "at": self.clock()})
+            for ch in (home, succ):
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+            succ._presence.note(Pulse(alias="Hermes", at=self.clock(), frozen=True))
+            self.assertEqual(succ._active_shared_home_coordinator(
+                succ.effective_projects()["app"], GROUP, HOME), "antigravity")
+            self.assertEqual(succ.routing_coordinator(GROUP, HOME), "Antigravity", "gate")
+            block2 = ("PROJECT_MEMORY:\nFacts:\n- Standin fact.\nEND PROJECT_MEMORY")
+            succ._adapter.replies.append("Saved.\n" + block2)
+            await succ.handle_event(self.admin("remember standin fact", message_id=631))
+            await self.drain(succ)
+            rec = home.state_link.store.read(K.project("app")) or {}
+            self.assertIn("Standin fact.", str(rec.get("memory") or ""))
+
+        run(go())
+
     def test_oversized_memory_on_record_is_ignored_and_falls_back_to_version(self):
         home, adapter = self.make_home()
 
@@ -517,6 +609,36 @@ class ProjectMemoryTests(RulesMemoryCase):
             self.assertIn("recheck", fact.lower())
             shown = await home.handle_event(self.admin("/project memory app", message_id=624))
             self.assertIn("recheck", str(shown).lower())
+
+        run(go())
+
+    def test_desk_state_line_is_trusted_on_worker_by_desk_user_id(self):
+        home, _adapter = self.make_home()
+        home.config.desk = SimpleNamespace(user_id=777)
+
+        async def go():
+            await home.state_link.store.start()
+            await home.state_link.store.claim_lease(10 ** 6)
+            record = {
+                "repo": REPO, "topics": [HOME, TOPIC], "state": "active",
+                "enabled": True, "members": {"Hermes": {"roles": ["coordinator"]}},
+                "rules": "Dashboard rule",
+            }
+            wire = {"k": K.project("app"), "b": 0, "t": 0, "w": "swarmdeskbot",
+                    "v": record}
+            from swarmly.telegram.wire import (Envelope, MessageType,
+                                               format_message, parse_message)
+            text = format_message(Envelope(
+                type=MessageType.NOTE, to="*", intent="STATE",
+                ref=K.project("app")), json.dumps(wire))
+            envelope, _body = parse_message(text)
+            ev = event(text, author_id=777, username="SwarmDeskBot", is_bot=True,
+                       message_id=900)
+            ev.raw = SimpleNamespace(date=self.clock())
+            self.assertTrue(home.state_link.on_machine(envelope, ev))
+            await home.state_link.store.refresh()
+            rec = home.state_link.store.read(K.project("app")) or {}
+            self.assertEqual(rec.get("rules"), "Dashboard rule")
 
         run(go())
 

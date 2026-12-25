@@ -315,6 +315,7 @@ class ProjectLeaseAliasTests(unittest.TestCase):
         antigravity, _astore = self.channel(
             "Antigravity", "agy_dd_bot", role="researcher",
             peers={"Claudebot": "Claude_obot"})
+        self.loop.run_until_complete(cstore.claim_lease(10 ** 6))
         claudebot._presence.note(Pulse(alias="Antigravity", at=self.clock()))
         antigravity._presence.note(Pulse(alias="Claudebot", at=self.clock()))
         return (claudebot, cstore), (antigravity, _astore)

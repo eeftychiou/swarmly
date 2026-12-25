@@ -157,6 +157,7 @@ class TestNoCloneWithoutAssignment(unittest.TestCase):
 
             async def go():
                 await ch.state_link.store.start()
+                await ch.state_link.store.claim_lease(10 ** 6)
                 res = await ch.state_link.store.write(
                     K.project("myapp"),
                     {"repo": "org/myapp", "topics": [77], "state": "active",
@@ -208,6 +209,7 @@ class TestNoCloneWithoutAssignment(unittest.TestCase):
 
             async def go():
                 await ch.state_link.store.start()
+                await ch.state_link.store.claim_lease(10 ** 6)
                 res = await ch.state_link.store.write(
                     K.project("myapp"),
                     {"repo": "org/myapp", "topics": [77], "state": "active",

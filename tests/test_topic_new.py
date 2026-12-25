@@ -119,6 +119,7 @@ class TestTheCommandOpensTopics(TopicNewCase):
 
             async def go():
                 await channel.state_link.store.start()
+                await channel.state_link.store.claim_lease(10 ** 6)
                 await channel.handle_event(admin("/project new presshub org/presshub", message_id=1))
                 await channel.handle_event(admin(
                     "/project assign presshub Hermes coordinator", message_id=2))
@@ -167,6 +168,7 @@ class TestTheCommandOpensTopics(TopicNewCase):
 
             async def go():
                 await channel.state_link.store.start()
+                await channel.state_link.store.claim_lease(10 ** 6)
                 await channel.handle_event(admin("/project new presshub org/presshub", message_id=1))
                 await channel.handle_event(admin("/project pause presshub", message_id=2))
                 await channel.handle_event(admin("/topic new Standup presshub", message_id=3))

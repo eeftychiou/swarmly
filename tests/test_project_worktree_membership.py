@@ -148,6 +148,7 @@ class TestProjectWorktreeMembership(unittest.TestCase):
                 workspace={"root": ws}, fake_add_clone=False)
             channel.is_coordinator = lambda **_kw: True
             run(channel.state_link.store.start())
+            run(channel.state_link.store.claim_lease(10 ** 6))
             store = channel.state_link.store
             record = {"repo": "org/app", "folder": "app", "topics": [12],
                       "worktrees": True,

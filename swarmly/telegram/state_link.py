@@ -279,7 +279,43 @@ class StateLink:
                                    ChannelIO(self.channel, read_only=self.read_only),
                                    clock=self.clock, cache=_state_file(self.channel.config,
                                                                        "state"))
+        self.configure_project_provenance()
         self._starting = asyncio.get_running_loop().create_task(self._start())
+
+    def configure_project_provenance(self) -> None:
+        """Give the store's project fold the trusted setup writers from local config (#984).
+
+        Project members whose roles may hold coordinator (never a developer-only member)
+        are trusted to run the setup/role commands that create or edit a project record.
+        A forged record from an outsider or a developer still fails the fold.
+        """
+        from swarmly.state import keys as K
+        from swarmly.telegram import role_rules
+        store = getattr(self, "store", None)
+        log = getattr(store, "log", None)
+        if log is None or not hasattr(log, "project_setup_writers"):
+            return
+        projects = getattr(getattr(self.channel, "config", None), "projects", None) or {}
+        setup: Dict[str, Set[str]] = {}
+        for key, project in projects.items():
+            members = getattr(project, "members", None) or {}
+            allowed: Set[str] = set()
+            for alias, spec in members.items():
+                roles = (spec or {}).get("roles") if isinstance(spec, dict) else None
+                if isinstance(roles, str):
+                    roles = [roles]
+                role_list = [str(role).strip().lower() for role in roles or []
+                             if str(role).strip()]
+                if any(role == "developer" for role in role_list):
+                    continue
+                if all(role_rules.compatible("coordinator", role) for role in role_list):
+                    allowed.add(K.norm(str(alias).lstrip("@")))
+            if allowed:
+                setup[str(key)] = allowed
+        if setup:
+            target = log.project_setup_writers
+            for key, aliases in setup.items():
+                target.setdefault(key, set()).update(aliases)
 
     async def wait_started(self) -> None:
         """Wait for the background ``start()`` read; a no-op for an injected store."""
@@ -340,6 +376,20 @@ class StateLink:
                 return buffer.getvalue()
         intent = str(getattr(envelope, "intent", "") or "").upper()
         author = self.channel._alias_for(event)
+        # #984: the desk's store messages come from the desk bot's own Telegram account; map
+        # its configured user id to the writer alias its local store uses, so the project
+        # provenance rule accepts the desk's project-record writes on every worker.
+        try:
+            from swarmly.state import keys as _K
+            desk = getattr(getattr(self.channel, "config", None), "desk", None)
+            desk_id = getattr(desk, "user_id", None)
+            if desk_id is not None and event.author_id is not None \
+                    and int(desk_id) == int(event.author_id):
+                log = getattr(self.store, "log", None)
+                if log is not None and hasattr(log, "desk_writers"):
+                    log.desk_writers.add(_K.norm(str(author or '').lstrip('@')))
+        except (TypeError, ValueError):
+            pass
         took = self.store.ingest(message_id=int(event.message_id or 0), date=_date(raw),
                                  author=author, text=event.text or "", read_file=read)
         self.refresh_quarantine()
@@ -588,6 +638,13 @@ class StateLink:
         store = self.store
         if store is None or not getattr(store, "ready", False):
             raise ReadOnlyStoreError("the store is not ready")
+        try:
+            from swarmly.state import keys as _K
+            log = getattr(store, "log", None)
+            if log is not None and hasattr(log, "desk_writers"):
+                log.desk_writers.add(_K.norm(str(getattr(store, "alias", "") or "desk")))
+        except Exception:                              # noqa: BLE001 - provenance only
+            pass
         text = str(key or "")
         segment = text[len("project/"):] if text.startswith("project/") else ""
         if not segment or "/" in segment:

@@ -136,6 +136,13 @@ class StateLog:
     #: an op arrived at or below this log's base: something this reader compacted away may
     #: have missed it, so the caller reads the snapshot again
     late: bool = False
+    #: writers known to be the standalone desk (its store alias, and on a worker the
+    #: author mapped by ``desk.user_id``); never part of the snapshot itself (#984).
+    desk_writers: Set[str] = field(default_factory=set)
+    #: coordinator-compatible project members from the worker's trusted local config, per
+    #: project key; lets setup/role commands write a project record that does not exist yet
+    #: without letting an outsider forge it (#984).
+    project_setup_writers: Dict[str, Set[str]] = field(default_factory=dict)
 
     # -- reading ---------------------------------------------------------------------------
     def get(self, key: str) -> Optional[Entry]:
@@ -278,46 +285,104 @@ class StateLog:
             return f"{op.writer} does not own {op.key}"
         return None
 
+    @staticmethod
+    def _record_coordinators(members: Any) -> Set[str]:
+        """Aliases with the coordinator role in a members/topic-roster map."""
+        out: Set[str] = set()
+        if not isinstance(members, dict):
+            return out
+        for alias, spec in members.items():
+            roles = (spec or {}).get("roles") if isinstance(spec, dict) else None
+            if isinstance(roles, str):
+                roles = [roles]
+            if any(str(role).strip().lower() == "coordinator" for role in roles or []):
+                out.add(K.norm(str(alias).lstrip("@")))
+        return out
+
+    def _home_roster_coordinators(self, previous: dict) -> Set[str]:
+        home = previous.get("home_topic")
+        topic_members = previous.get("topic_members")
+        out: Set[str] = set()
+        if not isinstance(topic_members, dict):
+            return out
+        for place, roster in topic_members.items():
+            leaf = str(place).rsplit("/", 1)[-1]
+            if home is not None and str(home).strip() and leaf != str(home).strip():
+                continue
+            out |= self._record_coordinators(roster)
+        return out
+
     def _project_record_refusal(self, op: Op) -> Optional[str]:
         """Whether a ``project/<key>`` write is allowed by the record's provenance (#984).
 
         ``project/<key>`` stays ANYONE-writable so a bot handling an admin command can save
         it, but a forged record from another bot must not replace the roster, rules or memory.
-        Once a record exists, only the project's previous coordinator (or the desk's own
-        store writer) may replace it; when no coordinator is named yet, the bot that wrote
-        the record may keep editing it (empty projects and legacy records). A record is never
-        granted authority by its own new value: the check reads the record in force before
-        this op.
+        Creation needs the live lease holder or the desk; replacing a record needs a
+        coordinator of the record in force before the op (project members, the home topic's
+        roster, or the recorded stand-in), its previous writer/``updated_by``, the lease
+        holder, or the desk. A record is never granted authority by its own new value: the
+        check reads the record and stand-in in force before this op.
         """
-        if op.writer == "desk":
+        desk = {K.norm(name) for name in self.desk_writers}
+        if op.writer in desk:
             return None
+        project = K.project_of(op.key) or ""
+        setup = {K.norm(name) for name in self.project_setup_writers.get(project, set())}
+        holder = self.lease().held_by(op.at)
+        lease_holder = K.norm(holder or "")
         entry = self.entries.get(op.key)
         previous = entry.value if entry is not None and isinstance(entry.value, dict) else None
         if previous is None:
-            return None
-        members = previous.get("members")
-        coordinators = set()
-        if isinstance(members, dict):
-            for alias, spec in members.items():
-                roles = (spec or {}).get("roles") if isinstance(spec, dict) else None
-                if isinstance(roles, str):
-                    roles = [roles]
-                if any(str(role).strip().lower() == "coordinator" for role in roles or []):
-                    coordinators.add(K.norm(str(alias).lstrip("@")))
+            if lease_holder and op.writer == lease_holder:
+                return None
+            if op.writer in setup:
+                return None
+            return f"{op.writer} may not create {op.key} (not the lease holder or desk)"
+        coordinators = self._record_coordinators(previous.get("members"))
+        coordinators |= self._home_roster_coordinators(previous)
+        home = previous.get("home_topic")
+        if home is not None:
+            try:
+                standin_entry = self.entries.get(K.topic_standin(int(home)))
+            except (TypeError, ValueError):
+                standin_entry = None
+            standin = (standin_entry.value
+                       if standin_entry is not None
+                       and isinstance(standin_entry.value, dict) else None)
+            if standin:
+                stand = K.norm(str(standin.get("stand_in") or standin.get("alias") or ""))
+                if stand:
+                    coordinators.add(stand)
         allowed = set(coordinators)
         if entry is not None and entry.writer:
             allowed.add(K.norm(entry.writer))
         updated = K.norm(str(previous.get("updated_by") or ""))
         if updated:
             allowed.add(updated)
+        if lease_holder:
+            allowed.add(lease_holder)
+        allowed |= setup
         if op.writer in allowed:
             return None
-        # A project with no coordinator yet (empty members, legacy record) still lets any
-        # bot write it while commands set it up; once a coordinator exists, only the proven
-        # writers may replace the record.
-        if not coordinators:
-            return None
+        # A still-coordinator-less record (legacy/empty project) may be edited by another
+        # bot only on non-policy fields: a forged roster/rules/memory write still fails.
+        policy = ("members", "rules", "memory", "memory_versions", "home_topic",
+                  "home_coordination", "monitoring")
+        if not coordinators and isinstance(op.value, dict) and all(
+                op.value.get(field) == previous.get(field) for field in policy):
+            old_tm = previous.get("topic_members")
+            new_tm = op.value.get("topic_members")
+            if not self._topic_roster_coordinator_roles(new_tm) and \
+                    not self._topic_roster_coordinator_roles(old_tm):
+                return None
         return f"{op.writer} may not change {op.key} (not its coordinator)"
+
+    @classmethod
+    def _topic_roster_coordinator_roles(cls, topic_members: Any) -> bool:
+        if not isinstance(topic_members, dict):
+            return False
+        return any(cls._record_coordinators(roster)
+                   for roster in topic_members.values())
 
     @staticmethod
     def _lease_refusal(op: Op, lease: Lease) -> Optional[str]:

@@ -43,6 +43,7 @@ class TestPause(ProjectStatesCase):
 
         async def go():
             await channel.state_link.store.start()
+            await channel.state_link.store.claim_lease(10 ** 6)
             await channel.handle_event(self.message("/project new app org/app", 50, 1))
             quoted = channel._test_sender.sent[-1]["text"]
             self.assertIn("state=active", quoted)
@@ -71,6 +72,7 @@ class TestPause(ProjectStatesCase):
 
         async def go():
             await channel.state_link.store.start()
+            await channel.state_link.store.claim_lease(10 ** 6)
             await channel.handle_event(self.message("/project new app org/app", 50, 1))
             await channel.handle_event(self.message("/project bind app", 50, 2))
             await channel.handle_event(self.message("/project pause app", 50, 3))
@@ -90,6 +92,7 @@ class TestArchive(ProjectStatesCase):
 
         async def go():
             await channel.state_link.store.start()
+            await channel.state_link.store.claim_lease(10 ** 6)
             await channel.handle_event(self.message("/project new app org/app", 50, 1))
             await channel.handle_event(self.message("/project bind app", 50, 2))
             await channel.handle_event(self.message("/project archive app", 50, 3))
@@ -118,6 +121,7 @@ class TestArchive(ProjectStatesCase):
 
         async def go():
             await channel.state_link.store.start()
+            await channel.state_link.store.claim_lease(10 ** 6)
             await channel.handle_event(self.message("/project new app org/app", 50, 1))
             await channel.handle_event(self.message("/project bind app", 50, 2))
             record = channel.state_link.store.read(K.project("app"))
@@ -138,6 +142,7 @@ class TestTheCommands(ProjectStatesCase):
 
         async def go():
             await channel.state_link.store.start()
+            await channel.state_link.store.claim_lease(10 ** 6)
             await channel.handle_event(self.message("/project pause nope", 50, 1))
             self.assertIn("Unknown project 'nope'", channel._test_sender.sent[-1]["text"])
             await channel.handle_event(self.message("/project pause", 50, 2))

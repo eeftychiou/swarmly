@@ -27,6 +27,7 @@ import asyncio
 import logging
 import re
 import time
+from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from swarmly.state import keys as K
@@ -317,15 +318,18 @@ class DeskActions:
 
     def _memory_show_text(self, key: str, record: Mapping[str, Any],
                           version: Any = None) -> str:
+        # The desk holds no checkout, so named files cannot be diffed here: show a
+        # conservative recheck mark on them instead of silently saying they are fresh.
+        display_project = SimpleNamespace(cwd="")
         if version is not None:
             item = self._memory_version(record, version)
             if item is None:
                 return f"Unknown project memory version '{version}' for '{key}'."
-            shown = pm.display_memory(None, None, str(item.get("text") or ""))
+            shown = pm.display_memory(None, display_project, str(item.get("text") or ""))
             return (f"Project memory for '{key}' version {item.get('version')} "
                     f"({item.get('at', '')}, {item.get('by', '')}):\n{shown}")
         memory = pm.memory_text_for_record(record)
-        shown = pm.display_memory(None, None, memory) if memory else ""
+        shown = pm.display_memory(None, display_project, memory) if memory else ""
         lines = [
             f"Project memory for '{key}' ({pm.memory_size(memory)}/{pm.MEMORY_MAX_BYTES} "
             f"bytes):",

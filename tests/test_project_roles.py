@@ -75,6 +75,7 @@ class ProjectCommandCase(unittest.TestCase):
             group=FakeGroup(StoreClock()), workspace={"root": self._workspace.name})
         self.channel.is_coordinator = lambda **_kw: True
         run(self.channel.state_link.store.start())
+        run(self.channel.state_link.store.claim_lease(10 ** 6))
         self._seq = 0
 
     def tearDown(self):
