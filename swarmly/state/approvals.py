@@ -105,7 +105,7 @@ _REQUEST_OPENER = re.compile(
 _WORK_ACTIONS = (
     r"work\s+on|fix|handle|take(?:\s+on)?|start|implement|investigate|look\s+into|"
     r"go\s+ahead\s+with|proceed\s+with|pick\s+up|tackle|create|file|open|build|"
-    r"add|write|make|prepare|set\s*up|design|plan|do(?:\s+it)?|approve|assign|claim|"
+    r"add|write|make|prepare|set\s*up|design|plan|do|approve|assign|claim|"
     r"own|review"
 )
 _WORK_REQUEST_PREFIX = (
@@ -118,6 +118,21 @@ _WORK_REQUEST_OPENER = re.compile(rf"(?i)^\s*{_WORK_REQUEST_PREFIX}(?:{_WORK_ACT
 _GO_AHEAD_ONLY = re.compile(
     r"(?i)^\s*(?:(?:yes|yeah|yep|ok|okay|sure)[\s,!.-]+)?(?:please\s+)?"
     r"(?:go\s+ahead|proceed|do\s+it)[\s,!.-]*(?:please)?\s*[.!]*\s*$")
+#: A declarative sentence can start with the same word as a work verb ("Plan looks good",
+#: "Fix is in progress", "Design is unclear", "Work on X was discussed earlier").  A copula,
+#: auxiliary, finite present verb or past tense after the action phrase means it is a
+#: statement about work, not an imperative request (#1014 security review).
+_AFTER_ACTION_DECLARATIVE = re.compile(
+    r"(?i)\b(?:is|are|was|were|am|be|been|being|"
+    r"seems?|looks?|sounds?|feels?|appears?|remains?|becomes?|became|"
+    r"has|have|had|does|did|will|would|shall|should|can|could|may|might|must|"
+    r"works?|needs?|fails?|succeeds?|runs?|goes?|comes?|means?|makes?|takes?|"
+    r"got|gets?|went|came|ran|made|took|gave|saw|said|found|kept|sent|held|built|"
+    r"wrote|began|brought|thought|told|happened|knew|grew|drew|chose|spoke|broke|"
+    r"fell|felt|lost|met|paid|rose|sat|stood|taught|threw|won|"
+    r"[A-Za-z]{2,}ed)\b")
+#: Words after the action that are only politeness/filler, not an object (#1014).
+_ACTION_FILLER = frozenset({"please", "kindly", "now", "asap", "soon"})
 
 
 def _strip_addresses(text: str) -> str:
@@ -417,11 +432,21 @@ def is_work_request(text: Any) -> bool:
                 continue
             remainder = stripped[opener.end():]
             cut = re.search(r"[,;]|\bbut\b|\band\b", remainder)
-            probe = _UNREQUEST.sub("", remainder[:cut.start()] if cut else remainder)
+            clause = remainder[:cut.start()] if cut else remainder
+            probe = _UNREQUEST.sub("", clause)
             # A negation in the clause carrying the request ("Please do not work on ...")
             # withdraws it; a negation about another item in a later clause ("..., not Y")
             # does not turn a clear request into a question.
             if _UNREQUEST.search(sentence) or _NEGATION.search(probe):
+                continue
+            # Only an imperative with an object: a bare verb ("Please fix"), or a statement
+            # continuing after the action word ("Fix is in progress", "Plan looks good",
+            # "Work on X was discussed"), approves nothing.
+            words = re.findall(r"[A-Za-z0-9#/._@-]+", clause)
+            if not [word for word in words
+                    if word.lower() not in _ACTION_FILLER]:
+                continue
+            if _AFTER_ACTION_DECLARATIVE.search(clause):
                 continue
             return True
     return False

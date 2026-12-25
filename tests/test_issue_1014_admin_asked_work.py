@@ -521,6 +521,9 @@ class AdminRequestClassifierTests(unittest.TestCase):
             "Okay, go ahead and work on it",
             "Please work on the export worker, not the old one",
             "Please work on the export worker and don't touch billing",
+            "Please fix the export worker",
+            "Please do it",
+            "Do it",
         ):
             self.assertTrue(approvals_mod.is_work_request(text), text)
         for text in (
@@ -536,6 +539,18 @@ class AdminRequestClassifierTests(unittest.TestCase):
             "```\nPlease work on the export worker\n```",
             "/topic #55",
             "",
+            # Declarative statements that start with a work-action word (#1014 review)
+            "Plan looks good",
+            "Fix is in progress",
+            "Design is unclear",
+            "Work on X was discussed earlier",
+            "Fix works",
+            "Design fails",
+            "Work on the export worker started yesterday",
+            "Plan approved",
+            "Fix has been deployed",
+            "Please fix",
+            "Please work on",
         ):
             self.assertFalse(approvals_mod.is_work_request(text), text)
 
