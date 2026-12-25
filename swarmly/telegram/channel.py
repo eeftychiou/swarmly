@@ -21962,6 +21962,121 @@ class AgentChannel:
             return None
         return dict(value) if isinstance(value, dict) else None
 
+    def _home_card_enforced(self, project: Any) -> bool:
+        """Whether a project's approval cards are subject to #983's shared-card checks."""
+        return bool(project is not None and project_home_coordination(project)
+                    and project_home_topic(project) is not None)
+
+    def _project_bot_aliases(self, project: Any, chat_id: Any,
+                             thread_id: Any) -> Set[str]:
+        """Normalised aliases of the bots in a project (members of the topic/home)."""
+        from swarmly.state import keys as K
+        out: Set[str] = set()
+        try:
+            members = self._topic_members(project, int(chat_id), int(thread_id)) or {}
+            out |= {K.norm(alias) for alias in members if str(alias).strip()}
+        except Exception:                              # noqa: BLE001
+            pass
+        store = self._message_store()
+        try:
+            home = self.config.identity.home_channel_id
+            home_thread = project_home_topic(project)
+            if home is not None and home_thread is not None:
+                try:
+                    if (int(chat_id), int(thread_id)) != (int(home), int(home_thread)):
+                        members = self._topic_members(project, int(home),
+                                                      int(home_thread)) or {}
+                        out |= {K.norm(alias) for alias in members if str(alias).strip()}
+                except (TypeError, ValueError):
+                    pass
+        except Exception:                              # noqa: BLE001
+            pass
+        if store is not None:
+            try:
+                raw = store.read(K.project(str(getattr(project, "key", "") or ""))) or {}
+                for alias in (raw.get("members") or {}):
+                    if str(alias).strip():
+                        out.add(K.norm(alias))
+            except Exception:                          # noqa: BLE001
+                pass
+        return out
+
+    def _home_coordinator_aliases(self, project: Any, home_chat: int,
+                                  home_thread: Any) -> Set[str]:
+        """Bots allowed to own an approval card in the home topic (#983 security)."""
+        from swarmly.state import keys as K
+        out: Set[str] = set()
+        resolver = getattr(self, "_topic_roster_coordinator", None)
+        if callable(resolver):
+            try:
+                roster = str(resolver(project, int(home_chat), int(home_thread)) or "").strip()
+                if roster:
+                    out.add(K.norm(roster))
+            except Exception:                          # noqa: BLE001
+                pass
+        try:
+            current = str(self.routing_coordinator(int(home_chat), int(home_thread))
+                          or "").strip()
+            if current:
+                out.add(K.norm(current))
+        except Exception:                              # noqa: BLE001
+            pass
+        try:
+            members = self._topic_members(project, int(home_chat), int(home_thread)) or {}
+            for alias, spec in members.items():
+                roles = (spec.get("roles") if isinstance(spec, dict)
+                         else getattr(spec, "roles", None)) or []
+                if "coordinator" in [str(role).strip().lower() for role in roles]:
+                    out.add(K.norm(alias))
+        except Exception:                              # noqa: BLE001
+            pass
+        try:
+            standin = self._topic_standin_record(int(home_thread))
+            if isinstance(standin, dict):
+                alias = str(standin.get("stand_in") or standin.get("alias") or "").strip()
+                if alias:
+                    out.add(K.norm(alias))
+        except Exception:                              # noqa: BLE001
+            pass
+        return out
+
+    def _valid_home_card_record(self, store: Any, key: str, rec: Any, project: Any,
+                                home_chat: int, home_thread: Any, *,
+                                require_writer_me: bool = False) -> bool:
+        """Validate a shared home-card record against its writer/project (#983 security)."""
+        from swarmly.state import keys as K
+        if not isinstance(rec, dict) or project is None:
+            return False
+        cid = K.home_card_of(key)
+        if not cid or str(rec.get("id") or "") != cid:
+            return False
+        writer = self._message_entry_writer(store, key)
+        owner = K.norm(rec.get("owner") or "")
+        if not writer or not owner or writer != owner:
+            return False
+        me = K.norm(self.config.identity.alias)
+        if require_writer_me and writer != me:
+            return False
+        allowed = self._home_coordinator_aliases(project, home_chat, home_thread)
+        if writer not in allowed:
+            return False
+        if str(rec.get("project") or "") != str(getattr(project, "key", "") or ""):
+            return False
+        want_repo = K.norm(getattr(project, "repo", "") or "")
+        if not want_repo or K.norm(rec.get("repo") or "") != want_repo:
+            return False
+        try:
+            if int(rec.get("thread_id")) != int(home_thread):
+                return False
+            if int(rec.get("chat_id")) != int(home_chat):
+                return False
+        except (TypeError, ValueError):
+            return False
+        items = [str(x) for x in rec.get("items") or [] if str(x).strip()]
+        if not items or any(not re.match(r"^#\d+\b", label.strip()) for label in items):
+            return False
+        return True
+
     async def _write_home_card(self, card: cards_mod.Card, project: Any,
                                repo: str) -> None:
         """Record an approval card in the shared store so a successor can take over (#983)."""
@@ -21978,7 +22093,7 @@ class AgentChannel:
             "title": card.title, "brief": card.brief, "items": list(card.items or []),
             "text": card.text, "item_states": dict(card.item_states or {}),
             "state": "open" if card.is_open else str(card.state or "open"),
-            "owner": str(self.config.identity.alias or ""),
+            "owner": str(card.owner or self.config.identity.alias or ""),
             "created_at": self._message_clock(), "updated_at": self._message_clock(),
         }
         try:
@@ -22011,6 +22126,25 @@ class AgentChannel:
                            record: Dict[str, Any]) -> str:
         """Why a press on *card* must change nothing (#983): blank when it may act."""
         from swarmly.state import keys as K
+        me = K.norm(self.config.identity.alias)
+        project = self.effective_projects().get(str(card.project or ""))
+        enforced = self._home_card_enforced(project)
+        if enforced:
+            # Local card state is the bot's own file: it must agree with the shared record,
+            # whose last writer must be this bot, the current home coordinator.
+            owner_local = K.norm(card.owner or "")
+            if not owner_local or owner_local != me:
+                return "That card was replaced by the current home coordinator."
+            if str(record.get("project") or "") != str(card.project or ""):
+                return "That card cannot be verified; it was replaced or removed."
+            if K.norm(record.get("repo") or "") != K.norm(card.repo or ""):
+                return "That card cannot be verified; it was replaced or removed."
+            try:
+                if card.thread_id is not None and record.get("thread_id") is not None \
+                        and int(record.get("thread_id")) != int(card.thread_id):
+                    return "That card cannot be verified; it was replaced or removed."
+            except (TypeError, ValueError):
+                return "That card cannot be verified; it was replaced or removed."
         state = str(record.get("state") or "").strip().lower()
         if state == "superseded":
             return "That card was replaced by the current home coordinator."
@@ -22018,21 +22152,23 @@ class AgentChannel:
             return "That card was already handled."
         if state != "open":
             return "That card is no longer live."
-        me = K.norm(self.config.identity.alias)
         if K.norm(record.get("owner") or "") != me:
             return "That card was replaced by the current home coordinator."
-        project = self.effective_projects().get(str(card.project or ""))
-        if project is not None and project_home_coordination(project) \
-                and project_home_topic(project) is not None:
+        if enforced:
+            store = self._message_store()
             home_thread = project_home_topic(project)
-            if home_thread is not None:
-                try:
-                    current = str(self.routing_coordinator(
-                        int(card.chat_id), int(home_thread)) or "")
-                except Exception:                      # noqa: BLE001
-                    current = ""
-                if current and K.norm(current) != me:
-                    return "That card was replaced by the current home coordinator."
+            if store is None or home_thread is None \
+                    or not self._valid_home_card_record(
+                        store, K.home_card(card.id), record, project,
+                        int(card.chat_id), int(home_thread), require_writer_me=True):
+                return "That card cannot be verified; it was replaced or removed."
+            try:
+                current = str(self.routing_coordinator(
+                    int(card.chat_id), int(home_thread)) or "")
+            except Exception:                          # noqa: BLE001
+                current = ""
+            if current and K.norm(current) != me:
+                return "That card was replaced by the current home coordinator."
         return ""
 
     @staticmethod
@@ -22081,14 +22217,8 @@ class AgentChannel:
             home_thread = project_home_topic(project)
             if home_thread is None:
                 continue
-            home_chat = int(self.config.identity.home_channel_id or rec.get("chat_id") or 0)
+            home_chat = int(self.config.identity.home_channel_id or 0)
             if not home_chat:
-                continue
-            try:
-                if rec.get("thread_id") is not None \
-                        and int(rec.get("thread_id")) != int(home_thread):
-                    continue
-            except (TypeError, ValueError):
                 continue
             try:
                 coordinator = str(self.routing_coordinator(home_chat, int(home_thread)) or "")
@@ -22096,7 +22226,11 @@ class AgentChannel:
                 coordinator = ""
             if K.norm(coordinator) != me_norm:
                 continue
-            repo = str(rec.get("repo") or getattr(project, "repo", "") or "")
+            if not self._valid_home_card_record(store, key, rec, project,
+                                                home_chat, int(home_thread)):
+                logger.warning("home cards: ignored unverified card record %s", cid)
+                continue
+            repo = str(getattr(project, "repo", "") or "")
             items = [str(x) for x in rec.get("items") or [] if str(x).strip()]
             undecided = [label for label in items
                          if not self._approval_item_decided(store, repo, label)]
@@ -22190,6 +22324,7 @@ class AgentChannel:
                 author_id=None, author_username="GitHub", author_is_bot=False,
                 home_coordination=(kind == cards_mod.APPROVAL
                                    and project_home_coordination(project)),
+                owner=str(self.config.identity.alias or ""),
                 created_at=time.time())
             if card.id not in self._topic_cards:
                 break
@@ -23625,7 +23760,11 @@ class AgentChannel:
                 if action not in ("approve", "dismiss", "choose"):
                     return "That action is not for this card."
                 card_record = self._home_card_record(card.id)
-                if card_record is not None:
+                if card_record is None:
+                    if self._home_card_enforced(
+                            self.effective_projects().get(str(card.project or ""))):
+                        return "That card cannot be verified: its shared record is missing."
+                else:
                     problem = self._home_card_problem(card, card_record)
                     if problem:
                         return problem
@@ -25812,41 +25951,64 @@ class AgentChannel:
                                exc_info=True)
         return recorded
 
-    def _origin_hint(self, store: Any, project: Any, repo: str, number: int) -> str:
-        """The FILED origin hint for an issue, verified against the store's writer (#983)."""
+    def _origin_hint(self, store: Any, project: Any, repo: str, number: int, *,
+                     author_verified: bool = False) -> str:
+        """The FILED origin hint for an issue (#983), re-verified at read time.
+
+        The store record is not proof of the GitHub author check: the caller verifies the
+        issue's author now, the record's writer must be a project bot, and the title comes
+        from the topic record, never the record's own text.
+        """
         from swarmly.state import keys as K
+        none = "Origin hint: none (no FILED record)."
+        if not author_verified:
+            return none
         key = K.filed(repo, number)
         try:
             record = store.read(key)
         except Exception:                              # noqa: BLE001
             record = None
         if not isinstance(record, dict):
-            return "Origin hint: none (no FILED record)."
+            return none
         writer = self._message_entry_writer(store, key)
-        by = str(record.get("by") or "").strip().lower()
-        if writer and by and writer != by:
-            return "Origin hint: none (no FILED record)."
+        by = K.norm(record.get("by") or "")
+        if not writer or not by or writer != by:
+            return none
         try:
             tid = int(record.get("topic_thread"))
         except (TypeError, ValueError):
-            return "Origin hint: none (no FILED record)."
-        title = str(record.get("title") or "").strip()
-        if not title:
-            try:
-                raw = store.read(K.topic(tid)) or {}
-                title = str(raw.get("title") or "") if isinstance(raw, dict) else ""
-            except Exception:                          # noqa: BLE001
-                title = ""
-        state = ""
+            return none
+        try:
+            if tid not in hc.project_topic_ids(self, project):
+                return none
+        except Exception:                              # noqa: BLE001
+            return none
+        try:
+            topic_chat = int(record.get("topic_chat"))
+        except (TypeError, ValueError):
+            topic_chat = int(self.config.identity.home_channel_id or 0)
+        try:
+            aliases = self._project_bot_aliases(project, topic_chat, tid)
+            if not aliases:
+                home_thread = project_home_topic(project)
+                aliases = self._project_bot_aliases(
+                    project, int(self.config.identity.home_channel_id or 0), home_thread)
+            if writer not in aliases:
+                return none
+        except Exception:                              # noqa: BLE001
+            return none
         try:
             raw = store.read(K.topic(tid)) or {}
-            if isinstance(raw, dict):
-                closed = str(raw.get("status") or "open").strip().lower() != "open" \
-                    or bool(raw.get("archived"))
-                state = ", closed" if closed else ", open"
         except Exception:                              # noqa: BLE001
-            state = ""
-        label = f"«{safe_title(title)}» (topic {tid}{state})" if title else f"topic {tid}{state}"
+            raw = {}
+        if not isinstance(raw, dict):
+            return none
+        title = str(raw.get("title") or "").strip()
+        closed = str(raw.get("status") or "open").strip().lower() != "open" \
+            or bool(raw.get("archived"))
+        state = ", closed" if closed else ", open"
+        label = f"«{safe_title(title)}» (topic {tid}{state})" if title \
+            else f"topic {tid}{state}"
         return f"Origin hint: filed from {label}."
 
     async def _route_requests_tick(self, *, now: Optional[float] = None) -> int:
@@ -25975,18 +26137,26 @@ class AgentChannel:
                 if isinstance(issue, dict):
                     title = str(issue.get("title") or title)
                     body = str(issue.get("body") or "")
-                    author = str(issue.get("author") or "")
+                    raw_author = issue.get("author") or ""
                 elif issue is not None:
                     title = str(getattr(issue, "title", "") or title)
                     body = str(getattr(issue, "body", "") or "")
-                    author = str(getattr(issue, "author", "") or "")
+                    raw_author = getattr(issue, "author", "") or ""
+                else:
+                    raw_author = ""
+                if isinstance(raw_author, dict):
+                    raw_author = raw_author.get("login") or raw_author.get("username") or ""
+                author = str(raw_author or "")
             except Exception:                          # noqa: BLE001
                 logger.debug("route: could not read the issue", exc_info=True)
         if len(body) > 2000:
             body = body[:1999] + "…"
+        author_clean = str(author or "").strip().lstrip("@").strip().lower()
+        author_verified = bool(author_clean and author_clean in self._swarm_account_logins())
         store = self._message_store()
-        hint = (self._origin_hint(store, project, repo, number) if store is not None
-                else "Origin hint: none (no FILED record).")
+        hint = (self._origin_hint(store, project, repo, number,
+                                  author_verified=author_verified)
+                if store is not None else "Origin hint: none (no FILED record).")
         table = hc.render_topic_table(self, project, now=self._message_clock())
         lines = [
             f"[A waiting approved issue needs a topic. Read the issue and the topic table, "

@@ -327,6 +327,13 @@ def _session_text(channel: Any, project: Any, home: Any, thread: int,
     return f"session {pct}% full"
 
 
+def project_topic_ids(channel: Any, project: Any) -> List[int]:
+    """The open-topic ids the project's fresh store record binds (for FILED checks)."""
+    identity = getattr(getattr(channel, "config", None), "identity", None)
+    home = getattr(identity, "home_channel_id", None)
+    return _project_topic_ids(channel, project, home)
+
+
 def topic_lines(channel: Any, project: Any, *, now: Optional[float] = None) -> List[str]:
     """One rendered line per open topic of *project*, built from the store on each call."""
     identity = getattr(getattr(channel, "config", None), "identity", None)

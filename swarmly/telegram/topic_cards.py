@@ -126,6 +126,8 @@ class Card:
     dupes: List[Dict[str, Any]] = field(default_factory=list)
     #: #980: an approval card created while the project's home_coordination is on.
     home_coordination: bool = False
+    #: #983: the bot that posted this card (local state, not trustable from the store).
+    owner: str = ""
 
     @property
     def is_open(self) -> bool:
@@ -453,6 +455,7 @@ def card_to_dict(card: Card) -> Dict[str, Any]:
         "item_states": dict(card.item_states or {}),
         "dupes": [dict(row) for row in (card.dupes or ())],
         "home_coordination": bool(card.home_coordination),
+        "owner": str(card.owner or ""),
     }
 
 
@@ -522,6 +525,7 @@ def card_from_dict(row: Any) -> Optional[Card]:
             item_states=item_states,
             dupes=dupes,
             home_coordination=bool(row.get("home_coordination", False)),
+            owner=str(row.get("owner") or ""),
         )
     except (TypeError, ValueError):
         return None
