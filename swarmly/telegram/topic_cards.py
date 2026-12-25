@@ -12,6 +12,7 @@ works after a restart.
 
 from __future__ import annotations
 
+import re
 import secrets
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -246,7 +247,7 @@ def render_duplicates(card: Card) -> str:
     """The #979 card listing issues with more than one open work link."""
     lines = ["Some issues have more than one open work link. Pick the topic that keeps each:"]
     for row in card.dupes or ():
-        label = str(row.get("label") or row.get("ref") or "item").strip()
+        label = duplicate_item_label(row)
         resolved = row.get("resolved")
         names = []
         for topic in row.get("topics") or ():
@@ -289,6 +290,22 @@ def render_backlog(card: Card) -> str:
     return f"{card.project} has {card.issue_count} open issues and {card.pr_count} open PRs."
 
 
+def item_ref(label: str) -> str:
+    """The short ``#N`` an approval-card item label names, or ``""`` when it names none."""
+    found = re.match(r"^#(\d+)\b", str(label or "").strip())
+    return f"#{found.group(1)}" if found else ""
+
+
+def duplicate_item_label(row: Dict[str, Any]) -> str:
+    """The visible label for a duplicate-link row, always naming its issue number (#1005)."""
+    from swarmly.telegram.owed import item_of
+    raw = str(row.get("label") or row.get("ref") or "item").strip()
+    ref = item_of(row.get("ref")) or item_of(raw)
+    if ref and ref not in raw:
+        return f"{ref} {raw}" if raw and raw != ref else ref
+    return ref or raw
+
+
 def choice_key(card: Card, choice: str) -> Optional[str]:
     """The project key a General card pick names, ``""`` for orphan, None when invalid."""
     if choice == ORPHAN_CHOICE:
@@ -319,26 +336,27 @@ def keyboard(card: Card) -> List[List[Dict[str, Any]]]:
             {"text": IGNORE_LABEL, "callback_data": callback_data("ignore", card.id)},
         ]]
     if card.kind == APPROVAL:
+        # #1005: every button names the item it acts on, so several items on one card stay
+        # unambiguous (also after another item's row disappears). The decision pair shares a
+        # row; the topic choice gets its own row so three full words and a four-digit number
+        # are never squeezed into one phone-width row.
         rows: List[List[Dict[str, Any]]] = []
-        for index, _item in enumerate(card.items):
+        for index, item in enumerate(card.items):
             state = str((card.item_states or {}).get(str(index)) or "")
             if state in ("approved", "dismissed"):
                 continue
+            ref = item_ref(item)
+            suffix = f" {ref}" if ref else ""
+            rows.append([
+                {"text": f"{APPROVE_LABEL}{suffix}",
+                 "callback_data": callback_data("approve", card.id, str(index))},
+                {"text": f"{DISMISS_LABEL}{suffix}",
+                 "callback_data": callback_data("dismiss", card.id, str(index))},
+            ])
             if getattr(card, "home_coordination", False):
                 rows.append([
-                    {"text": APPROVE_LABEL,
-                     "callback_data": callback_data("approve", card.id, str(index))},
-                    {"text": CHOOSE_TOPIC_LABEL,
+                    {"text": f"{CHOOSE_TOPIC_LABEL}{suffix}",
                      "callback_data": callback_data("choose", card.id, str(index))},
-                    {"text": DISMISS_LABEL,
-                     "callback_data": callback_data("dismiss", card.id, str(index))},
-                ])
-            else:
-                rows.append([
-                    {"text": APPROVE_LABEL,
-                     "callback_data": callback_data("approve", card.id, str(index))},
-                    {"text": DISMISS_LABEL,
-                     "callback_data": callback_data("dismiss", card.id, str(index))},
                 ])
         return rows
     if card.kind == MONITOR:
@@ -380,14 +398,16 @@ def keyboard(card: Card) -> List[List[Dict[str, Any]]]:
     if card.kind == DUPLICATES:
         from swarmly.github.monitor_text import safe_title
         rows: List[List[Dict[str, Any]]] = []
+        from swarmly.telegram.owed import item_of
         for i, row in enumerate(card.dupes or ()):
             if row.get("resolved") is not None:
                 continue
-            label = safe_title(str(row.get("label") or row.get("ref") or "item"))
+            label = safe_title(duplicate_item_label(row))
+            issue = item_of(row.get("ref")) or item_ref(label) or label[:24]
             for j, topic in enumerate(row.get("topics") or ()):
                 short = safe_title(str(topic.get("title") or f"topic {topic.get('id')}"))[:32]
                 rows.append([{
-                    "text": f"{KEEP_LABEL} «{short}» #{str(label).lstrip('#')}",
+                    "text": f"{KEEP_LABEL} «{short}» {issue}",
                     "callback_data": callback_data("dup", card.id, f"{i}-{j}"),
                 }])
         if rows:

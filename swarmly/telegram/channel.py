@@ -24439,6 +24439,7 @@ class AgentChannel:
                 if index < 0 or index >= len(items):
                     return "That item is not on this card."
                 item = items[index]
+                item_number = f"#{int(item['number'])}" if item.get("number") else ""
                 state = str((card.item_states or {}).get(str(index)) or "")
                 if state in ("approved", "dismissed"):
                     return "That item was already handled."
@@ -24480,10 +24481,10 @@ class AgentChannel:
                     await self._wake_approved_items(card, approved)
                     logger.info("approval card %s item %s approved by %s: %s",
                                 card.id, index, user_id, item.get("number"))
-                    return "Approved."
+                    return f"✅ Approved {item_number}.".strip()
                 logger.info("approval card %s item %s dismissed by %s",
                             card.id, index, user_id)
-                return "Dismissed."
+                return f"✖️ Dismissed {item_number}.".strip()
             if action == "dismiss":
                 if card.kind == cards_mod.GENERAL:
                     return "This card has no dismiss button."

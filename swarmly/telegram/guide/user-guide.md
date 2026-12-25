@@ -190,9 +190,8 @@ project (turning it on asks for confirmation); the Projects panel switch writes 
 CONTROL line. Monitoring off stops repo CI wakes, rulebook PR checks, the notifications
 backstop and tracking-close wakes; per-PR CI watches still work. The first poll records a
 baseline and wakes nobody; new items wake the coordinator once in the project's home topic,
-or post one General card with Open topic/Dismiss when no home topic is set (with home
-coordination on, the approval card's Approve routes via home or opens a topic; see that
-section). The live cap
+or post one General approval card whose per-item buttons name the issue (`Approve #N`,
+`Dismiss #N`, and `Choose topic #N` with home coordination on; see that section). The live cap
 `limits.monitor_turns_per_hour` defaults to 4 (`0` turns monitoring wakes off);
 `/monitor_turns@bot <n>` sets it, and excess events batch into one digest for the next
 allowed turn. The same cap value also holds comment-driven turns, counted separately from
@@ -205,7 +204,8 @@ its first member is assigned.
 - Commands: `/project home-coordination <key> on|off`
 Home coordination is off by default. `/project home-coordination webapp on` (or the dashboard's
 **Home coordination** switch) turns it on for one project. Approval cards then offer
-**Approve**, **Choose topic** and **Dismiss**: Approve marks the issue waiting; when the
+**Approve #N**, **Dismiss #N** and **Choose topic #N** for each item (the topic choice on its
+own row so the labels stay readable on a phone): Approve marks the issue waiting; when the
 project has a home topic and home coordinator, home answers with a ROUTE line and code checks
 and carries it out, while without a home topic code opens a new topic built from the issue.
 Choose topic lets the admin pick an existing project topic or open a new one, and an issue

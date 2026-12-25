@@ -103,7 +103,7 @@ class ApproveOpensTopicTests(unittest.IsolatedAsyncioTestCase):
             await _post_card(channel, project, 600, "Fix login")
             buttons = flatten(channel.bot.sent[-1]["reply_markup"])
             self.assertEqual([label for label, _ in buttons],
-                             ["Approve", "Choose topic", "Dismiss"])
+                             ["Approve #600", "Dismiss #600", "Choose topic #600"])
             cb, _ = callback(buttons[0][1])
             await channel._on_aiogram_callback(cb)
             await asyncio.sleep(0)
@@ -133,7 +133,7 @@ class ApproveOpensTopicTests(unittest.IsolatedAsyncioTestCase):
             await watcher.poll_once()
             buttons = flatten(channel.bot.sent[-1]["reply_markup"])
             self.assertEqual([label for label, _ in buttons],
-                             ["Approve", "Choose topic", "Dismiss"])
+                             ["Approve #600", "Dismiss #600", "Choose topic #600"])
             cb, _ = callback(buttons[0][1])
             await channel._on_aiogram_callback(cb)
             await asyncio.sleep(0)

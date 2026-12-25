@@ -181,13 +181,17 @@ and an optional `home_topic`. GitHub polling is per project:
   until the admin approves it (the transport refuses those lines otherwise).
 - **New items wait for the admin.** After the baseline, new issues and new PRs from outside the
   swarm post **one approval card per poll** in the project's `home_topic` (General when it has
-  none), listing every new item. Each item has its own **Approve** and **Dismiss** buttons, so
-  acting on one item leaves the others waiting. This applies to every author, the admin's
-  GitHub account included. No model turn, link or assignment happens before the tap.
-  **Approve** records the admin's approval for that item in the shared state store and wakes
-  the coordinator once for that approved item only; **Dismiss** records a denial for that item
-  and wakes nobody. Both buttons are admin-only, a second tap on the same item does nothing,
-  and the card and its per-item states are persisted so they survive a restart. A swarm
+  none), listing every new item. Each item has its own **Approve** and **Dismiss** buttons,
+  numbered with the item (`Approve #1003`, `Dismiss #1003`; with home coordination on each
+  item also gets `Choose topic #1003` on its own row so three labels never squeeze into one
+  phone-width row), so acting on one item leaves the others waiting and the remaining rows
+  still name their issues. This applies to every author, the admin's GitHub account included.
+  No model turn, link or assignment happens before the tap. **Approve** records the admin's
+  approval for that item in the shared state store and wakes the coordinator once for that
+  approved item only; **Dismiss** records a denial for that item and wakes nobody. Both
+  buttons are admin-only, a second tap on the same item does nothing, the tap's confirmation
+  names the item number and what was done, and the card and its per-item states are persisted
+  so they survive a restart (cards posted before the numbered layout keep working). A swarm
   account's own item opened for approved work inherits that approval through a body `Part of`
   / `Closes` reference (decided by the configured GitHub login, never by a body signature);
   with no approved parent it needs the card too. A project with `members: {}` is not polled;
