@@ -140,13 +140,15 @@ def peer_event(text="@HermesBot take a look", thread_id=307, message_id=10):
 
 
 def admin_event(text, thread_id=307, message_id=20, is_bot=False, date=None, *,
-                real_ingress=True, raw=None):
+                real_ingress=True, raw=None, message_at=None):
     if raw is None and date is not None:
         raw = SimpleNamespace(date=datetime.datetime.fromtimestamp(
             date, datetime.timezone.utc))
     ev = event(text, author_id=ADMIN_ID, username="admin", is_bot=is_bot,
                thread_id=thread_id, message_id=message_id, raw=raw)
     ev.real_ingress = real_ingress
+    if message_at is not None:
+        ev.message_at = message_at
     return ev
 
 
@@ -357,6 +359,51 @@ class TestCoordinatorClosingLine(unittest.TestCase):
             ev = channel.event_from_aiogram(message)
             rebuilt = event_from(_event_data(ev), ChannelEvent)
             self.assertEqual(getattr(rebuilt, "message_at", None), NOW)
+
+    def test_an_older_delayed_admin_message_does_not_regress_the_newest_date(self):
+        """Fix-first round 2: keep the newest admin date, not the last one processed."""
+        with TemporaryDirectory() as tmp:
+            channel, store, ad = make_test_channel(tmp, reply="Noted.")
+            row = question("owed-rows-999", "tg-307", created=NOW - 60)
+            store.save_all([row])
+            channel._test_clock["t"] = NOW + 60
+            # The newer admin message is processed first and does not close the row.
+            run(channel.handle_event(admin_event(
+                "@HermesBot yes, go ahead", message_id=70, date=NOW + 60)))
+            self.assertTrue(store.load(include_gone=True)[0].is_open)
+            # A delayed older admin message arrives later; the coordinator's turn tries to
+            # close the row, which is valid because the newer admin message postdated it.
+            ad.reply = ("Closing the question.\n"
+                        "OWED CLOSE: question owed-rows-999 — answered")
+            run(channel.handle_event(admin_event(
+                "@HermesBot older reply", message_id=66, date=NOW - 7200,
+                real_ingress=False, message_at=NOW - 7200)))
+            saved = store.load(include_gone=True)[0]
+            self.assertFalse(saved.is_open)
+            self.assertIn("#70", saved.closed_by)
+            self.assertNotIn("#66", saved.closed_by)
+
+    def test_a_replayed_older_admin_message_does_not_block_a_newer_answer(self):
+        """A paused-queue replay of an old message keeps the newer message's date."""
+        with TemporaryDirectory() as tmp:
+            channel, store, ad = make_test_channel(tmp, reply="Noted.")
+            row = question("owed-rows-999", "tg-307", created=NOW - 60)
+            store.save_all([row])
+            channel._test_clock["t"] = NOW + 60
+            run(channel.handle_event(admin_event(
+                "@HermesBot yes, go ahead", message_id=71, date=NOW + 60)))
+            ad.reply = ("Closing the question.\n"
+                        "OWED CLOSE: question owed-rows-999 — answered")
+            self.assertTrue(channel._admin_topic_msgs)
+            recorded = next(iter(channel._admin_topic_msgs.values()))
+            self.assertEqual(float(recorded.get("at", 0.0)), NOW + 60)
+            # The replay carries its original (older) date, so it must not overwrite NOW+60.
+            run(channel.handle_event(admin_event(
+                "@HermesBot replayed old message", message_id=65, date=NOW - 7200,
+                real_ingress=False, message_at=NOW - 7200)))
+            recorded = next(iter(channel._admin_topic_msgs.values()))
+            self.assertEqual(float(recorded.get("at", 0.0)), NOW + 60)
+            self.assertFalse(store.load(include_gone=True)[0].is_open)
 
     def test_an_unresolved_topic_coordinator_is_refused_not_the_global_coordinator(self):
         """Security review 2: no resolved topic coordinator means refuse (no global fallback)."""

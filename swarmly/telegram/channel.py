@@ -11987,6 +11987,19 @@ class AgentChannel:
             if not getattr(event, "real_ingress", False):
                 return                             # a replay that lost its date proves nothing
             moment = float(self._clock())
+        # Keep the newest message: a delayed or replayed older admin message must never push
+        # the recorded date back and block closes for rows opened after the newer message.
+        existing = self._admin_topic_msgs.get(str(key))
+        if isinstance(existing, dict):
+            try:
+                old_at = float(existing.get("at", 0.0))
+            except (TypeError, ValueError):
+                old_at = 0.0
+            old_mid, new_mid = existing.get("message_id"), event.message_id
+            if old_at > moment or (
+                    old_at == moment and isinstance(old_mid, int)
+                    and isinstance(new_mid, int) and old_mid > new_mid):
+                return
         self._admin_topic_msgs[str(key)] = {
             "at": moment,
             "message_id": event.message_id,
