@@ -28072,7 +28072,11 @@ class AgentChannel:
                 return True
         except Exception:                          # noqa: BLE001
             pass
-        return True
+        # Empty routing still names exactly one explicit authority: the swarm coordinator /
+        # lease holder (or the admin-named coordinator while no lease is live). Never any
+        # Topics-capable bot -- a project home topic with a down coordinator and no stand-in
+        # must not collect a pinned Topics board from every bot on its beat.
+        return False
 
     def _topics_project_ids(self, project: Any) -> List[int]:
         try:
@@ -28497,8 +28501,46 @@ class AgentChannel:
             pkey, chat_id, thread_id, text=topics_btn.initial_text(pkey),
             rows=topics_btn.initial_markup(pkey))
 
+    async def _publish_topics_admin_needed(self, *, now: Optional[float] = None) -> bool:
+        """Beat hook: publish this bot's needs-you topics for the desk (#1022).
+
+        The desk reads the shared store rather than the workers' local card and inbox-link
+        state, so each bot publishes its own Admin-inbox-needing topic ids under its own
+        ``agent/<alias>/admin-needed`` key. A display view only, never an authority.
+        """
+        from swarmly.state import keys as K
+        store = self._message_store()
+        if store is None:
+            return False
+        try:
+            needed = sorted(int(tid) for tid in self._topics_admin_needed(now=now))
+        except Exception:                          # noqa: BLE001 - a view, not authority
+            logger.debug("topics button: admin-needed topics unreadable", exc_info=True)
+            return False
+        key = K.agent(self.config.identity.alias, "admin-needed")
+        try:
+            current = store.read(key)
+        except Exception:                          # noqa: BLE001 - unknown is not empty
+            current = None
+        published = current.get("topics") if isinstance(current, dict) else None
+        if needed == published and isinstance(published, list):
+            return False
+        if not needed and current is None:
+            return False
+        try:
+            result = await store.write(key, {"topics": needed} if needed else None)
+        except Exception:                          # noqa: BLE001 - a view, not authority
+            logger.warning("topics button: could not publish admin-needed topics",
+                           exc_info=True)
+            return False
+        return bool(getattr(result, "applied", result))
+
     async def _refresh_topics_buttons(self, *, now: Optional[float] = None) -> int:
         """Beat hook: keep each project's pinned Topics button present (#1022)."""
+        try:
+            await self._publish_topics_admin_needed(now=now)
+        except Exception:                          # noqa: BLE001 - never kill a beat
+            logger.warning("topics button: admin-needed publish failed", exc_info=True)
         if not self._topics_button_capable(require_pin=False):
             return 0
         try:

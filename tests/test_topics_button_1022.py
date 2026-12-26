@@ -14,6 +14,7 @@ import unittest
 
 from swarmly.state import keys as K
 from swarmly.state.records import Link, Topic
+from swarmly.telegram import topic_cards as cards_mod
 from swarmly.telegram.owed import Row
 from swarmly.telegram.projects import ProjectSettings, project_to_record
 from tests.aio import run
@@ -276,6 +277,77 @@ class TopicsCoordinatorTests(TopicsButtonCase):
         run(go())
 
 
+    def test_empty_routing_allows_only_the_swarm_coordinator(self):
+        # No roster coordinator for home and no live project lease: routing_coordinator() is
+        # "", so the button must still have one explicit owner (the swarm coordinator / lease
+        # holder), never every Topics-capable bot.
+        home = self.make_channel("Hermes", adapter=TokenScripted())
+        codex = self.make_channel("Codex", adapter=TokenScripted())
+        self.start(home, codex)
+
+        async def go():
+            store = home.state_link.store
+            await store.claim_lease(10 ** 6)
+            await self.seed_project(store)
+            rec = dict(store.read(K.project("app")) or {})
+            mapping = dict(rec.get("topic_members") or {})
+            mapping[str(HOME)] = {
+                "Hermes": {"roles": ["developer"]},
+                "Codex": {"roles": ["developer"]},
+            }
+            rec["topic_members"] = mapping
+            await store.write(K.project("app"), rec)
+            now = self.clock()
+            for tid, title, stamp in (
+                    (HOME, "Home", now), (TOPIC, "Login fixes", now - 60)):
+                await store.write(K.topic(tid), Topic(
+                    topic_id=tid, chat_id=GROUP, title=title, status="open",
+                    opened_by="admin", opened_at=STAMP,
+                    last_activity=iso(stamp),
+                    links=([work(12)] if tid == TOPIC else []),
+                ).to_dict())
+            await store.refresh()
+            for ch in (home, codex):
+                ch.bot = BoardBot()
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+                for tid, title, _stamp in ((HOME, "Home", now),
+                                           (TOPIC, "Login fixes", now)):
+                    ch.topics.remember(GROUP, tid, title)
+            self.assertEqual(home.routing_coordinator(GROUP, HOME), "")
+            codex.is_coordinator = lambda *a, **k: False
+            codex._answers_for_swarm = lambda: False
+            self.assertTrue(home.is_coordinator())
+            # The non-coordinator's beat posts and pins nothing.
+            await codex.state_link.beat(now=now)
+            await self.drain(codex)
+            self.assertEqual(
+                [m for m in codex.bot.sent if m.get("message_thread_id") == HOME], [],
+                "a non-coordinator posted a Topics button on empty routing")
+            self.assertEqual(codex.bot.pins, [],
+                             "a non-coordinator pinned a Topics button on empty routing")
+            # The swarm coordinator's beat owns the one button.
+            await home.state_link.beat(now=now)
+            await self.drain(home)
+            board = await self._board(home, thread_id=HOME)
+            self.assertIsNotNone(board, "the swarm coordinator posted no Topics button")
+            self.assertTrue(home.bot.pins)
+            data = next(data for label, data, _ in buttons(board["reply_markup"])
+                        if "topics" in str(label).lower())
+            before_sent, before_edits = len(codex.bot.sent), len(codex.bot.edited)
+            answers = await self._press(codex, data)
+            self.assertEqual(len(codex.bot.sent), before_sent)
+            self.assertEqual(len(codex.bot.edited), before_edits)
+            self.assertTrue(answers and "does not manage" in answers[-1].lower(), answers)
+            await self._press(home, data)
+            self.assertEqual(home.bot.edited[-1].get("message_id"),
+                             board.get("message_id"))
+            self.assertIn("Login fixes",
+                          str(home.bot.edited[-1].get("text") or ""))
+
+        run(go())
+
+
 class TopicsListTests(TopicsButtonCase):
     def _topics(self):
         now = self.clock()
@@ -518,6 +590,69 @@ class DashboardStatesTests(TopicsButtonCase):
             owed_ids = [row.get("item") for row in
                         (state["inbox"].get("admin_owed") or [])]
             self.assertIn("#12", owed_ids)
+
+        run(go())
+
+    def test_desk_dashboard_marks_card_topics_as_needs_you(self):
+        from swarmly.state.telegram_store import TelegramStore
+        from swarmly.telegram.desk.state import DeskState
+        from tests.test_desk_state import desk_config
+        from tests.test_state_store import FakeIO
+
+        home = self.make_channel("Hermes", adapter=TokenScripted())
+        self.start(home)
+
+        async def go():
+            now = self.clock()
+            topics = [
+                {"topic_id": HOME, "title": "Home", "last_activity": now},
+                {"topic_id": 81, "title": "Login fixes", "last_activity": now - 3600,
+                 "links": [work(12)]},
+            ]
+            desk_store = TelegramStore("desk", FakeIO(self.group, "desk"),
+                                       clock=self.clock)
+            self.group.stores["desk"] = desk_store
+            await desk_store.start()
+            desk = DeskState(desk_config(self._tmp.name), clock=self.clock,
+                             store=desk_store)
+            await desk.start()
+            store = await self._ready(home, topics)
+            card = cards_mod.Card(
+                id="card-81", kind=cards_mod.APPROVAL, chat_id=GROUP, thread_id=81,
+                message_id=501, title="Approve #12", state=cards_mod.OPEN)
+            home._topic_cards[card.id] = card
+            await home.state_link.beat(now=now)
+            await self.drain(home)
+            self.assertEqual(home._topics_admin_needed(now=now), {81})
+            key = K.agent("Hermes", "admin-needed")
+            self.assertEqual(store.read(key), {"topics": [81]})
+            version = store.version(key)
+            # An unchanged set is not rewritten on the next beat.
+            await home.state_link.beat(now=now)
+            await self.drain(home)
+            self.assertEqual(store.version(key), version)
+            await desk_store.refresh()
+            view = desk.registry(now=now, projects=home.web_projects())
+            groups = {g["key"]: g for g in view["projects"]}
+            cards = {c["topic"]: c for c in groups["app"]["topics"]}
+            self.assertIn("Login fixes", cards, view)
+            self.assertEqual(cards["Login fixes"].get("state"), "needs you")
+            # Closing the card clears the published set and the desk state follows.
+            card.state = cards_mod.HANDLED
+            await home.state_link.beat(now=now + 1)
+            await self.drain(home)
+            self.assertEqual(home._topics_admin_needed(now=now + 1), set())
+            self.assertIsNone(store.read(key))
+            version = store.version(key)
+            await home.state_link.beat(now=now + 2)
+            await self.drain(home)
+            self.assertEqual(store.version(key), version)
+            await desk_store.refresh()
+            view = desk.registry(now=now + 1, projects=home.web_projects())
+            groups = {g["key"]: g for g in view["projects"]}
+            cards = {c["topic"]: c for c in groups["app"]["topics"]}
+            self.assertIn("Login fixes", cards, view)
+            self.assertEqual(cards["Login fixes"].get("state"), "idle")
 
         run(go())
 

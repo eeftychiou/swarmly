@@ -483,6 +483,36 @@ class DeskState:
             logger.warning("desk: the projects are not readable", exc_info=True)
             return []
 
+    def topics_admin_needed(self) -> set:
+        """Topic ids the workers published as needing the admin (#1022).
+
+        The desk does not hold the workers' approval cards, topic cards or inbox links; each
+        worker publishes the derived topic ids in its own ``agent/<alias>/admin-needed``
+        key. Display only: a bad key is skipped and never becomes an authority.
+        """
+        store = getattr(self.link, "store", None)
+        if store is None or not getattr(store, "ready", False):
+            return set()
+        needed = set()
+        try:
+            keys = list(store.keys("agent/"))
+        except Exception:                          # noqa: BLE001 - page still serves
+            return set()
+        for key in keys:
+            if not str(key).endswith("/admin-needed"):
+                continue
+            try:
+                record = store.read(key)
+            except Exception:                      # noqa: BLE001 - one bad key is skipped
+                continue
+            rows = record.get("topics") if isinstance(record, dict) else None
+            if not isinstance(rows, (list, tuple)):
+                continue
+            for tid in rows:
+                if isinstance(tid, int) and not isinstance(tid, bool):
+                    needed.add(tid)
+        return needed
+
     def registry(self, now: Optional[float] = None, *,
                  projects: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
         """The grouped Topics panel; *projects* lets one request reuse its project read."""
@@ -509,7 +539,9 @@ class DeskState:
                                     stall_seconds=float("inf"),
                                     projects=self.projects() if projects is None else projects,
                                     home_chat_id=self.config.home_channel_id,
-                                    owed=self.owed(), running=running)
+                                    owed=self.owed(),
+                                    needs_admin=self.topics_admin_needed(),
+                                    running=running)
 
     def pulse_view(self) -> Dict[str, Dict[str, Any]]:
         now = self.clock()
