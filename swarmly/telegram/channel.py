@@ -14178,22 +14178,34 @@ class AgentChannel:
         return (int(home), None) if home else None
 
     @staticmethod
-    def _work_link_for_item(record: Any, item: str) -> Optional[Dict[str, Any]]:
-        """The work link in *record* for *item* (``#N``), by ref or title, or None."""
+    def _work_link_for_item(record: Any, item: str, repo: str = ""
+                            ) -> Optional[Dict[str, Any]]:
+        """The work link in *record* for *item* (``#N``), by ref or title, or None.
+
+        When *repo* is known, a GitHub link for the same number in another repo is not a
+        match; the title/ref fallback is only for links that carry no GitHub repo.
+        """
         from swarmly.telegram.owed import item_of
         wanted = str(item or "").strip()
         if not isinstance(record, dict) or not wanted:
             return None
         number = wanted.lstrip("#")
+        want_repo = str(repo or "").strip().lower()
+        fallback = None
         for link in record.get("links") or ():
             if not isinstance(link, dict) or link.get("role") != "work":
                 continue
             found = _GH_ITEM_URL.match(str(link.get("ref") or ""))
-            if found is not None and found.group(2) == number:
+            if found is not None:
+                if found.group(2) != number:
+                    continue
+                if want_repo and found.group(1).lower() != want_repo:
+                    continue
                 return link
-            if item_of(link.get("ref")) == wanted or item_of(link.get("title")) == wanted:
-                return link
-        return None
+            if not want_repo and (item_of(link.get("ref")) == wanted
+                                  or item_of(link.get("title")) == wanted):
+                fallback = fallback or link
+        return fallback
 
     @staticmethod
     def _work_link_needs_owner(link: Any) -> bool:
@@ -14231,7 +14243,9 @@ class AgentChannel:
         except Exception:                          # noqa: BLE001 - best effort
             pass
         record = store.read(K.topic(int(target_tid)))
-        existing = (self._work_link_for_item(record, f"#{int(number)}")
+        parsed_ref = self._parse_issue_ref(str(ref or ""))
+        start_repo = str(parsed_ref[0]) if parsed_ref is not None else ""
+        existing = (self._work_link_for_item(record, f"#{int(number)}", start_repo)
                     if isinstance(record, dict) else None)
         if existing is not None and not self._work_link_needs_owner(existing):
             return None
@@ -14259,15 +14273,12 @@ class AgentChannel:
             self.topics.remember(int(target_chat), int(target_tid), name)
         except Exception:                          # noqa: BLE001 - memory is a cache
             pass
-        repo_tag = ""
-        parsed_ref = self._parse_issue_ref(str(ref or ""))
-        if parsed_ref is not None:
-            repo_tag = f" repo={parsed_ref[0]}"
+        repo_tag = f" repo={parsed_ref[0]}" if parsed_ref is not None else ""
         owed = self.owed_store()
         row = start_row(
             item=f"#{int(number)}", debtor=coord, topic=token,
-            opened_by=(f"#{int(number)} routed to topic {int(target_tid)}{repo_tag}"
-                       + (f": {reason}" if reason else "")),
+            opened_by=(f"#{int(number)} routed to topic {int(target_tid)}"
+                       + (f": {reason}" if reason else "") + repo_tag),
             at=time.time())
         try:
             if any(seen.id == row.id and seen.is_open for seen in owed.load()):
@@ -14309,8 +14320,14 @@ class AgentChannel:
             record = None
         if not isinstance(record, dict):
             return ""
+        from swarmly.github.monitor_text import safe_title
         item = str(getattr(row, "item", "") or "").strip()
-        link = self._work_link_for_item(record, item)
+        row_repo = ""
+        try:
+            row_repo = self._owed_row_repo(row)
+        except Exception:                          # noqa: BLE001 - unknown keeps the fallback
+            row_repo = ""
+        link = self._work_link_for_item(record, item, row_repo)
         if not isinstance(link, dict):
             return ""
         ref = str(link.get("ref") or "").strip()
@@ -14328,10 +14345,12 @@ class AgentChannel:
                 else str(getattr(project, "repo", "") or ""))
         item_word = "PR" if kind == "pr" else "issue"
         plain = self._issue_topic_plain_title(number, title) if number else title
+        plain = safe_title(plain, limit=80) if plain else ""
         lines = [
             f"Approved {item_word} #{number} was routed to this topic"
             + (f": {plain}." if plain else "."),
-            f"Project: {pkey}" + (f" ({repo})" if repo else "") + ".",
+            f"Project: {safe_title(pkey, limit=80)}"
+            + (f" ({safe_title(repo, limit=80)})" if repo else "") + ".",
             f"Link: {ref}",
             f"You owe an owner for #{number}: assign or hold #{number} "
             f"(assign with `ASSIGN: @<bot> {ref} as developer`, or hold with "
@@ -14358,17 +14377,17 @@ class AgentChannel:
                 or record.get("archived"):
             return "the topic is closed"
         item = str(getattr(row, "item", "") or "").strip()
-        link = self._work_link_for_item(record, item)
+        row_repo = ""
+        try:
+            row_repo = self._owed_row_repo(row)
+        except Exception:                      # noqa: BLE001 - unknown keeps the row
+            row_repo = ""
+        link = self._work_link_for_item(record, item, row_repo)
         if not isinstance(link, dict):
-            repo = ""
-            try:
-                repo = self._owed_row_repo(row)
-            except Exception:                  # noqa: BLE001 - unknown keeps the row
-                repo = ""
             number = int(item.lstrip("#")) if item.lstrip("#").isdigit() else 0
-            if repo and number:
+            if row_repo and number:
                 try:
-                    if approvals_mod.is_waiting(registry, repo, number):
+                    if approvals_mod.is_waiting(registry, row_repo, number):
                         return None            # the link is still in flight; waiting holds it
                 except Exception:              # noqa: BLE001 - unknown keeps the row
                     return None
@@ -14388,8 +14407,8 @@ class AgentChannel:
             repo, number = found
             try:
                 approved = approvals_mod.is_approved(registry, repo, number)
-            except Exception:                      # noqa: BLE001 - unknown is not withdrawn
-                approved = True
+            except Exception:                      # noqa: BLE001 - unreadable fails closed
+                approved = False
             if not approved:
                 return f"{item} is not approved any more"
         return None
@@ -14416,10 +14435,17 @@ class AgentChannel:
         except Exception:                          # noqa: BLE001 - a tick must survive
             logger.warning("owed: the start rows could not be read", exc_info=True)
             return []
+        me = str(getattr(self.config.identity, "alias", "") or "").strip().lower()
+        coordinating: Optional[bool] = None
         closed: List[Any] = []
         for row in rows:
             if not row.is_open or str(getattr(row, "key_extra", "")) != START_KEY:
                 continue
+            if str(row.debtor or "").strip().lower() != me:
+                if coordinating is None:
+                    coordinating = bool(self.is_coordinator(now=moment))
+                if not coordinating:
+                    continue                       # only the coordinator settles peers' rows
             reason = self._start_row_close_fact(row, registry, approvals_mod, topic_filter)
             if reason is None:
                 continue

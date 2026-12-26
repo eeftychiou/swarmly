@@ -327,6 +327,70 @@ class RouteToExistingTopicTests(RoutedStartCase):
 
         run(go())
 
+    def test_non_coordinator_does_not_close_another_bots_start_row(self):
+        adapter = Recorder()
+        home = self.make_channel("Hermes", adapter=adapter)
+        self.start(home)
+
+        async def go():
+            store = await self.ready(home)
+            await self.waiting(store, ISSUE, "Billing login")
+            adapter.replies = [f"ROUTE: #{ISSUE} to {TOPIC} | related"]
+            await home.state_link.beat(now=self.clock())
+            await self.drain(home)
+            self.assertEqual(len(self.start_rows(home, TOPIC, open_only=True)), 1)
+            # The closing fact (assigned) is true in the shared topic record.
+            data = store.read(K.topic(TOPIC))
+            data["links"] = [work_link(ISSUE, assignees=("Codex",))]
+            await store.write(K.topic(TOPIC), data)
+            await store.refresh()
+            peer_adapter = Recorder(alias="Codex")
+            peer = self.make_channel("Codex", role="developer", adapter=peer_adapter)
+            peer.state_link.store = store
+            peer._rebuild_router()
+            peer.topics.remember(GROUP, HOME, "Home")
+            peer.topics.remember(GROUP, TOPIC, "Login fixes")
+            peer.is_coordinator = lambda *a, **k: False
+            done = peer.owed_settle_start_rows(now=self.clock() + 1)
+            self.assertEqual(done, [], f"non-coordinator closed the row: {done}")
+            self.assertEqual(len(self.start_rows(peer, TOPIC, open_only=True)), 1,
+                             "a non-coordinator closed the coordinator's start row")
+            # Positive control: the coordinator (this bot) may close it.
+            peer.is_coordinator = lambda *a, **k: True
+            done = peer.owed_settle_start_rows(now=self.clock() + 2)
+            self.assertTrue(done, "the coordinator's settle did not close the row")
+            self.assertEqual(self.start_rows(peer, TOPIC, open_only=True), [])
+
+        run(go())
+
+    def test_unreadable_approval_closes_the_start_row(self):
+        adapter = Recorder()
+        home = self.make_channel("Hermes", adapter=adapter)
+        self.start(home)
+
+        async def go():
+            store = await self.ready(home)
+            await self.waiting(store, ISSUE, "Billing login")
+            adapter.replies = [f"ROUTE: #{ISSUE} to {TOPIC} | related"]
+            await home.state_link.beat(now=self.clock())
+            await self.drain(home)
+            self.assertEqual(len(self.start_rows(home, TOPIC, open_only=True)), 1)
+            original = approvals_mod.is_approved
+
+            def unreadable(*_args, **_kwargs):
+                raise RuntimeError("approval store unreadable")
+
+            approvals_mod.is_approved = unreadable
+            try:
+                done = home.owed_settle_start_rows(now=self.clock() + 1)
+            finally:
+                approvals_mod.is_approved = original
+            self.assertTrue(done, "an unreadable approval did not close the row")
+            self.assertEqual(self.start_rows(home, TOPIC, open_only=True), [],
+                             "an unreadable approval left the start row open")
+
+        run(go())
+
     def test_admin_pick_of_existing_topic_also_owns_and_wakes_it(self):
         adapter = Recorder()
         home = self.make_channel("Hermes", adapter=adapter)
@@ -513,6 +577,10 @@ class DisplayTests(RoutedStartCase):
                 record["links"], now=self.clock())}
             self.assertEqual(cards[f"L{ISSUE}"]["phase"], "not started")
             self.assertEqual(cards[f"L{EARLIER}"]["phase"], "review")
+            closed_dev = work_link(1024, status="closed")
+            closed_card = webui.link_cards([closed_dev], now=self.clock())[0]
+            self.assertEqual(closed_card["phase"], "development",
+                             "a closed unassigned item must not read not started")
             # The unassigned item is still development for the stage filter: only the
             # shown label changes.
             self.assertEqual(topic_filter.item_stage(cards[f"L{ISSUE}"]), "development")

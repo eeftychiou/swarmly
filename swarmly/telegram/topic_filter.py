@@ -136,7 +136,9 @@ def display_phase(link: Mapping[str, Any]) -> str:
     data = dict(link or {})
     phase = str(data.get("phase") or "").strip()
     role = str(data.get("role") or "work").strip().lower()
-    if role == "work" and phase.lower() == "development" and not assignees_of(data):
+    status = str(data.get("status") or "open").strip().lower()
+    if role == "work" and status == "open" and phase.lower() == "development" \
+            and not assignees_of(data):
         return "not started"
     return phase
 
