@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import datetime
 import html
 import inspect
 import json
@@ -766,6 +767,48 @@ def is_terminal_peer_ack(text: str) -> bool:
     return any(re.search(pat, lowered) for pat in ack_patterns)
 
 
+def _message_date(value: Any) -> Optional[float]:
+    """A Telegram message date as UTC epoch seconds, or None when it names none."""
+    if value is None:
+        return None
+    if isinstance(value, datetime.datetime):
+        stamp = value if value.tzinfo is not None else value.replace(tzinfo=datetime.timezone.utc)
+        try:
+            return float(stamp.timestamp())
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            stamp = datetime.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=datetime.timezone.utc)
+        try:
+            return float(stamp.timestamp())
+        except (OverflowError, OSError, ValueError):
+            return None
+    return None
+
+
+def _event_message_at(event: Any) -> Optional[float]:
+    """The event's own message date: its carried ``message_at``, else ``raw.date``."""
+    carried = getattr(event, "message_at", None)
+    if carried is not None:
+        stamp = _message_date(carried)
+        if stamp is not None:
+            return stamp
+    raw = getattr(event, "raw", None)
+    if raw is not None:
+        date = getattr(raw, "date", None)
+        if date is None and isinstance(raw, dict):
+            date = raw.get("date")
+        return _message_date(date)
+    return None
+
+
 @dataclass
 class ChannelEvent:
     """A normalised inbound message — everything the routing rules need, nothing else."""
@@ -794,6 +837,9 @@ class ChannelEvent:
     reassembled: bool = False              # #29: the split parts of one reply, joined already
     from_model: bool = False               # a peer's post behind MODEL_MARK: a model's words
     real_ingress: bool = False             # set by event_from_aiogram: a Telegram update
+    #: The Telegram message's own posted time (UTC epoch seconds), carried across replays so
+    #: time-based gates use when the admin wrote, never when the transport processed it.
+    message_at: Optional[float] = None
     general_status_turn: bool = False      # the @coordinator status turn in General (#815; read-only is prompted, not enforced)
     handoff_relay: bool = False            # replayed from a peer's handoff-queue; never carries admin authority
     roster_rechecked: bool = False         # #852: replayed once after a topic-roster catch-up wait
@@ -1168,6 +1214,22 @@ class AgentChannel:
             str(k): int(v) for k, v in _raw_unreachable.items()
             if isinstance(v, (int, float)) and not isinstance(v, bool) and int(v) > 0
         }
+        # #1017: the latest real admin message seen in each discussion, so a coordinator may
+        # close an admin question only after the admin wrote there since the row opened.
+        self._admin_topic_msgs_path = _state_file(config, "admin-topic-messages")
+        _raw_admin_msgs = load_state(self._admin_topic_msgs_path, "admin topic messages")
+        self._admin_topic_msgs: Dict[str, Dict[str, Any]] = {}
+        for _akey, _aval in (_raw_admin_msgs.get("messages") or {}).items() \
+                if isinstance(_raw_admin_msgs, dict) else ():
+            if isinstance(_aval, dict) and _aval.get("at") is not None:
+                try:
+                    self._admin_topic_msgs[str(_akey)] = {
+                        "at": float(_aval.get("at")),
+                        "message_id": _aval.get("message_id"),
+                        "text": str(_aval.get("text") or "")[:200],
+                    }
+                except (TypeError, ValueError):
+                    continue
         self._owed_settings_path = _state_file(config, "owed-settings")
         _raw_owed_cfg = load_state(self._owed_settings_path, "owed settings")
         self._owed_overrides: Dict[str, Any] = {}
@@ -11892,6 +11954,407 @@ class AgentChannel:
             notes = [f"⚠️ NEXT_STEP not recorded: {exc}"]
         return "\n".join([body, *notes]).strip()
 
+    def _note_admin_topic_message(self, event: Optional[ChannelEvent]) -> None:
+        """Remember the latest real admin message in a topic (#1017).
+
+        A coordinator closes an admin question only after an admin message in that topic was
+        posted after the row opened; this is the record that fact is checked against. A bot's
+        message (even one carrying the admin's id), a forward, or an anonymous admin post
+        never counts -- ``_is_admin_event`` refuses all of those. The record is local to this
+        bot and survives a restart in ``admin-topic-messages-<alias>.json``.
+        """
+        if event is None or event.author_is_bot or getattr(event, "from_model", False) \
+                or event.self_task or event.thread_id is None:
+            return
+        # A synthetic event is not the admin's word; a replayed event is only when its
+        # original Telegram message date came with it.
+        if not getattr(event, "real_ingress", False) \
+                and getattr(event, "message_at", None) is None:
+            return
+        try:
+            if not self._is_admin_event(event):
+                return
+        except Exception:                          # noqa: BLE001 - authority read failed
+            return
+        try:
+            key = self._place_key(event.chat_id, event.thread_id)
+        except Exception:                          # noqa: BLE001 - book-keeping only
+            return
+        if not key:
+            return
+        moment = _event_message_at(event)
+        if moment is None:
+            if not getattr(event, "real_ingress", False):
+                return                             # a replay that lost its date proves nothing
+            moment = float(self._clock())
+        # Keep the newest message: a delayed or replayed older admin message must never push
+        # the recorded date back and block closes for rows opened after the newer message.
+        existing = self._admin_topic_msgs.get(str(key))
+        if isinstance(existing, dict):
+            try:
+                old_at = float(existing.get("at", 0.0))
+            except (TypeError, ValueError):
+                old_at = 0.0
+            old_mid, new_mid = existing.get("message_id"), event.message_id
+            if old_at > moment or (
+                    old_at == moment and isinstance(old_mid, int)
+                    and isinstance(new_mid, int) and old_mid > new_mid):
+                return
+        self._admin_topic_msgs[str(key)] = {
+            "at": moment,
+            "message_id": event.message_id,
+            "text": str(event.text or "")[:200],
+        }
+        try:
+            save_state(self._admin_topic_msgs_path,
+                       {"messages": self._admin_topic_msgs}, "admin topic messages")
+        except Exception:                          # noqa: BLE001 - never fail routing
+            logger.warning("owed: could not save the admin topic message record",
+                           exc_info=True)
+
+    def _latest_admin_topic_message(self, chat_id: int, thread_id: Optional[int]
+                                    ) -> Optional[Dict[str, Any]]:
+        """The latest admin message recorded for this exact discussion (#1017)."""
+        keys: Set[str] = set()
+        try:
+            keys.add(str(self._place_key(chat_id, thread_id) or "").lower())
+        except Exception:                          # noqa: BLE001 - fall back to tokens
+            pass
+        try:
+            token = str(self._topic_token(chat_id, thread_id) or "").lower()
+            if token:
+                keys.add(token)
+        except Exception:                          # noqa: BLE001
+            pass
+        if thread_id is not None:
+            try:
+                keys.add(f"tg-{int(thread_id)}")
+            except (TypeError, ValueError):
+                pass
+        keys.discard("")
+        best: Optional[Dict[str, Any]] = None
+        for key, entry in self._admin_topic_msgs.items():
+            if str(key).lower() not in keys:
+                continue
+            if best is None or float(entry.get("at", 0.0)) > float(best.get("at", 0.0)):
+                best = entry
+        return best
+
+    def _is_topic_coordinator_for(self, event: Optional[ChannelEvent], chat_id: int,
+                                  thread_id: Optional[int]) -> bool:
+        """Whether this bot is the coordinator of this topic (#1017)."""
+        me = str(self.config.identity.alias or "").strip().lstrip("@").lower()
+        if not me:
+            return False
+        target = ""
+        try:
+            target = str(self.routing_coordinator(int(chat_id), thread_id) or "").strip()
+        except Exception:                          # noqa: BLE001 - try the topic resolver
+            logger.debug("owed: routing_coordinator failed; using topic coordinator",
+                         exc_info=True)
+        if not target:
+            try:
+                probe = event
+                if probe is None:
+                    probe = types.SimpleNamespace(chat_id=int(chat_id),
+                                                  thread_id=thread_id)
+                target = str(self._topic_coordinator(probe) or "").strip()
+            except Exception:                      # noqa: BLE001 - unknown is no authority
+                target = ""
+        if not target:
+            return False                           # no resolved topic coordinator: refuse
+        return target.lstrip("@").lower() == me
+
+    def _owed_topic_scope(self, chat_id: int, thread_id: Optional[int]
+                          ) -> Tuple[str, str, Set[Tuple[str, str]], Set[str]]:
+        """``(place, token, linked items, repos)`` for a discussion's owed scope (#1017).
+
+        Linked items are ``(repo, "#N")`` pairs from the registry links; repos are the topic's
+        project repo and every repo its links name. A row's ``#N`` is matched against these,
+        so closing Presshub #513 cannot touch Swarmly #513.
+        """
+        from swarmly.state import keys as K
+        place = ""
+        try:
+            place = str(self._place_key(chat_id, thread_id) or "")
+        except Exception:                          # noqa: BLE001
+            place = ""
+        token = ""
+        try:
+            token = str(self._topic_token(chat_id, thread_id) or "")
+        except Exception:                          # noqa: BLE001
+            token = ""
+        linked: Set[Tuple[str, str]] = set()
+        repos: Set[str] = set()
+        project = None
+        try:
+            router = getattr(self, "router", None)
+            if router is not None and thread_id is not None:
+                project = router.project_for(int(chat_id), thread_id)
+            if project is None:
+                owning = getattr(self, "_project_owning_topic", None)
+                if callable(owning) and thread_id is not None:
+                    project = owning(int(chat_id), thread_id)
+        except Exception:                          # noqa: BLE001 - no project, no repo
+            project = None
+        if project is not None and getattr(project, "repo", None):
+            repos.add(str(project.repo).strip().lower())
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        if store is not None and getattr(store, "ready", False) and thread_id is not None:
+            try:
+                record = store.read(K.topic(int(thread_id))) or {}
+            except Exception:                      # noqa: BLE001 - no registry, no links
+                record = {}
+            links = record.get("links") if isinstance(record, dict) else None
+            for entry in links or []:
+                if not isinstance(entry, dict):
+                    continue
+                for field in ("ref", "issue"):
+                    found = re.match(
+                        r"^https?://github\.com/([^/\s]+/[^/\s]+)/(?:issues|pull)/(\d+)\b",
+                        str(entry.get(field) or ""), re.I)
+                    if found is None:
+                        continue
+                    repo = found.group(1).lower()
+                    label = f"#{int(found.group(2))}"
+                    linked.add((repo, label))
+                    repos.add(repo)
+        return place, token, linked, repos
+
+    @staticmethod
+    def _owed_row_place_match(row: Any, place: str, token: str,
+                              thread_id: Optional[int]) -> Optional[bool]:
+        """True/False when the row names a place, None when it carries none (#1017)."""
+        candidates = {str(place or "").lower(), str(token or "").lower()}
+        if thread_id is not None:
+            candidates.add(f"tg-{int(thread_id)}")
+        candidates.discard("")
+        topic = str(getattr(row, "topic", "") or "").strip().lower()
+        if topic:
+            return topic in candidates
+        key_extra = str(getattr(row, "key_extra", "") or "").strip().lower()
+        if key_extra and "#q" in key_extra:
+            prefix = key_extra.split("#q", 1)[0].strip()
+            if prefix:
+                return prefix in candidates
+        if key_extra and key_extra in candidates:
+            return True
+        return None
+
+    def _owed_row_repo_for_close(self, row: Any) -> str:
+        """The row's repo for a close check; unknown stays "" (#1017).
+
+        Falls back to the round state when ``_owed_row_repo`` cannot decide, matching the item
+        by its owner (for progress rows) or head so two repositories with the same ``#N`` can
+        still be told apart; an ambiguous answer stays "" and the close is refused.
+        """
+        try:
+            repo = str(self._owed_row_repo(row) or "").strip().lower()
+        except Exception:                          # noqa: BLE001 - unknown keeps the row
+            logger.debug("owed: could not resolve %s's repo", row.id, exc_info=True)
+            repo = ""
+        if repo or not getattr(row, "item", ""):
+            return repo
+        item = str(row.item).strip()
+        if not item.startswith("#"):
+            item = "#" + item
+        try:
+            rounds = self.round_store()
+            keys = rounds.rounds()
+        except Exception:                          # noqa: BLE001 - no rounds, no answer
+            return ""
+        found: Set[str] = set()
+        debtor = str(getattr(row, "debtor", "") or "").strip().lower()
+        head = str(getattr(row, "head", "") or "").strip().lower()
+        for key in keys:
+            try:
+                state = rounds.load(key)
+            except Exception:                      # noqa: BLE001 - one round, one failure
+                continue
+            if getattr(state, "status", "") != "ok":
+                continue
+            repo = str(getattr(state, "repo", "") or "").strip().lower()
+            if not repo:
+                continue
+            items = state.order or list(state.items or {})
+            for item_key in items:
+                if f"#{str(item_key).lstrip('#')}" != item:
+                    continue
+                entry = state.item(item_key)
+                owner = str(entry.get("owner") or "").strip().lower()
+                item_head = str(entry.get("head") or "").strip().lower()
+                if (debtor and owner == debtor) or (
+                        head and item_head and self._owed_head_matches(head, item_head)):
+                    found.add(repo)
+        return next(iter(found)) if len(found) == 1 else ""
+
+    async def apply_owed_close_lines(self, text: str, event: Optional[ChannelEvent] = None,
+                                     *, now: Optional[float] = None) -> str:
+        """Apply the coordinator's ``OWED CLOSE:`` lines and remove them from the reply (#1017).
+
+        Only the coordinator of the topic may close a row, and only a row that belongs to that
+        topic (its place, its project repo, or an item its registry links). An admin question
+        additionally needs an admin message in that topic posted after the row opened; a bot's
+        message never counts. Each close records who closed it, why, and the admin message it
+        relied on, and closing never touches approvals or item phases.
+        """
+        from swarmly.telegram.owed import (CLOSED, item_of, parse_owed_close_lines,
+                                           question_matches)
+        body, lines, malformed = parse_owed_close_lines(text or "")
+        if not lines and not malformed:
+            return text
+        notes: List[str] = [f"⚠️ OWED CLOSE refused: {reason}" for reason in malformed]
+        if not lines:
+            return "\n".join([part for part in (body, *notes) if part]).strip()
+        moment = self._clock() if now is None else float(now)
+        me = str(self.config.identity.alias or "").strip()
+        if event is None or not self._is_topic_coordinator_for(
+                event, event.chat_id, event.thread_id):
+            notes.extend("⚠️ OWED CLOSE refused: only this topic's coordinator can close owed "
+                         "rows" for _line in lines)
+            return "\n".join([part for part in (body, *notes) if part]).strip()
+        chat_id, thread_id = int(event.chat_id), event.thread_id
+        place, token, linked, topic_repos = self._owed_topic_scope(chat_id, thread_id)
+        linked_labels = {label for _repo, label in linked}
+        try:
+            store = self.owed_store()
+            rows = store.load(include_gone=True)
+        except Exception:                          # noqa: BLE001 - never fail the reply
+            logger.warning("owed: could not read the table for OWED CLOSE", exc_info=True)
+            notes.append("⚠️ OWED CLOSE refused: the owed table could not be read")
+            return "\n".join([part for part in (body, *notes) if part]).strip()
+        open_rows = [row for row in rows if row.is_open]
+        closed: List[Any] = []
+        closed_meta: List[Tuple[Any, str, str]] = []
+        latest_admin = self._latest_admin_topic_message(chat_id, thread_id)
+
+        def say_refused(why: str) -> None:
+            notes.append(f"⚠️ OWED CLOSE refused: {why}")
+
+        for line in lines:
+            if line.kind == "item":
+                label = line.item
+                if line.repo and (topic_repos or linked) \
+                        and line.repo not in topic_repos \
+                        and (line.repo, label) not in linked:
+                    say_refused(f"{line.repo} is not this topic's repository")
+                    continue
+                allowed_repos = set(topic_repos)
+                if line.repo:
+                    allowed_repos = {line.repo}
+                canonical = self._owed_alias_for_name(line.debtor).lower()
+                wanted = {line.debtor.lower(), canonical}
+                wanted.discard("")
+                same_item = [row for row in open_rows
+                             if item_of(row.item) == label
+                             and str(row.debtor or "").strip().lower() in wanted]
+                matched: List[Any] = []
+                elsewhere = False
+                for row in same_item:
+                    placed = self._owed_row_place_match(row, place, token, thread_id)
+                    if placed is True:
+                        # The row carries this topic's place, so it is already scoped to the
+                        # topic; an explicit repository must still agree with the row's own.
+                        if line.repo:
+                            row_repo = self._owed_row_repo_for_close(row)
+                            if row_repo and row_repo != line.repo:
+                                elsewhere = True
+                                continue
+                        matched.append(row)
+                        continue
+                    if placed is False:
+                        elsewhere = True
+                        continue
+                    # An item row with no place of its own: match on the topic's repository
+                    # or an item its registry links. Unknown never matches.
+                    row_repo = self._owed_row_repo_for_close(row)
+                    if line.repo:
+                        if not row_repo or row_repo != line.repo:
+                            elsewhere = True
+                            continue
+                    if not row_repo or not allowed_repos or row_repo not in allowed_repos:
+                        elsewhere = True
+                        continue
+                    matched.append(row)
+                if not matched:
+                    if same_item or elsewhere:
+                        say_refused(f"{label} @{line.debtor} is not in this topic or repository")
+                    else:
+                        say_refused(f"no open owed row {label} @{line.debtor} in this topic")
+                    continue
+                for row in matched:
+                    if not row.is_open:
+                        continue
+                    admin_msg = ""
+                    reason = line.reason
+                    if row.kind == "admin" or str(row.debtor or "").lower() == "admin":
+                        if latest_admin is None or float(latest_admin.get("at", 0.0)) \
+                                <= float(row.created_at or 0.0):
+                            say_refused(f"the admin has not written in this topic since "
+                                        f"{row.debtor} owed {row.owes}")
+                            continue
+                        mid = latest_admin.get("message_id")
+                        admin_msg = (f"admin message #{mid}" if mid is not None
+                                     else "admin message in this topic")
+                    row.state = CLOSED
+                    row.closed_by = f"closed by {me}: {reason}"
+                    if admin_msg:
+                        row.closed_by += f" ({admin_msg})"
+                    row.updated_at = moment
+                    closed.append(row)
+                    closed_meta.append((row, reason, admin_msg))
+            else:
+                name = line.question
+                candidates: List[Any] = []
+                for row in open_rows:
+                    if not row.is_open or not question_matches(row, name):
+                        continue
+                    placed = self._owed_row_place_match(row, place, token, thread_id)
+                    if placed is True:
+                        candidates.append(row)
+                    elif placed is None and item_of(row.item) in linked_labels:
+                        row_repo = self._owed_row_repo_for_close(row)
+                        if row_repo and (row_repo in topic_repos
+                                         or (row_repo, item_of(row.item)) in linked):
+                            candidates.append(row)
+                if not candidates:
+                    say_refused(f"no open owed question {name!r} in this topic")
+                    continue
+                for row in candidates:
+                    if not row.is_open:
+                        continue
+                    if latest_admin is None or float(latest_admin.get("at", 0.0)) \
+                            <= float(row.created_at or 0.0):
+                        say_refused(f"the admin has not written in this topic since "
+                                    f"{row.debtor} owed {row.owes}")
+                        continue
+                    mid = latest_admin.get("message_id")
+                    admin_msg = (f"admin message #{mid}" if mid is not None
+                                 else "admin message in this topic")
+                    row.state = CLOSED
+                    row.closed_by = f"closed by {me}: {line.reason} ({admin_msg})"
+                    row.updated_at = moment
+                    closed.append(row)
+                    closed_meta.append((row, line.reason, admin_msg))
+        if closed:
+            try:
+                store.save_all(closed)
+            except Exception:                      # noqa: BLE001 - said back, not swallowed
+                logger.warning("owed: could not save the coordinator closes", exc_info=True)
+                notes.append("⚠️ OWED CLOSE could not be saved")
+            else:
+                for row, reason, admin_msg in closed_meta:
+                    notes.append(f"✅ Owed row closed: {row.debtor} owed {row.owes} — {reason}")
+                    logger.info("owed: %s closed %s by %s: %s%s", me, row.id, me, reason,
+                                f" ({admin_msg})" if admin_msg else "")
+                if any(row.kind == "admin" for row in closed):
+                    try:
+                        await self._sync_admin_owed_card(now=moment)
+                    except Exception:              # noqa: BLE001 - link sync is best effort
+                        logger.warning("owed: could not sync the Admin inbox after closes",
+                                       exc_info=True)
+        return "\n".join([part for part in (body, *notes) if part]).strip()
+
     def apply_memory_block(self, text: str, event: ChannelEvent) -> str:
         """Take a ``MEMORY:`` block out of a reply and save it as this bot's lessons (#226).
 
@@ -12121,6 +12584,69 @@ class AgentChannel:
         if changed:
             store.save_all(changed)
         return len(changed)
+
+    def _owed_topic_finished_at(self, topic_token: str) -> float:
+        """When every work item the topic links finished, or 0 when any is still open (#1017)."""
+        import calendar
+        from swarmly.state import keys as K
+        registry = self.state_link.store
+        if registry is None or not getattr(registry, "ready", False) or not topic_token:
+            return 0.0
+        try:
+            target = self._place_target(topic_token)
+            record = registry.read(K.topic(target[1])) \
+                if target is not None and target[1] is not None else None
+        except Exception:                          # noqa: BLE001 - unknown keeps the row
+            return 0.0
+        work = [link for link in ((record or {}).get("links") or [])
+                if isinstance(link, dict) and link.get("role") == "work"]
+        if not (work and all(link.get("status") in ("closed", "abandoned")
+                             or link.get("phase") == "done" for link in work)):
+            return 0.0
+        at = 0.0
+        for link in work:
+            stamp = str(link.get("updated_at") or link.get("phase_at") or "")
+            try:
+                at = max(at, float(calendar.timegm(
+                    time.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ"))))
+            except ValueError:
+                continue
+        return at
+
+    def _owed_close_finished_row(self, row: Any, moment: float) -> Optional[Any]:
+        """Close *row* when local facts show its work is finished (#1017), else None.
+
+        A reminder that reaches the coordinator for a finished row closes it instead of
+        reporting it. Only facts already held here are used (the merged/closed/done ref state
+        the ref filter reads, or a topic whose linked work all finished after the hand-off);
+        unknown never closes. The close names who and why on the row itself.
+        """
+        from swarmly.telegram.owed import Fact, closes
+        reason = None
+        if row.item:
+            try:
+                state = self._owed_ref_state(row)
+            except Exception:                      # noqa: BLE001 - unknown keeps the row
+                state = None
+            fact = None
+            if state == "merged":
+                fact = Fact(kind="merge", item=row.item, head=row.head or "")
+            elif state == "closed":
+                fact = Fact(kind="close", item=row.item)
+            elif state == "done":
+                fact = Fact(kind="item_done", item=row.item)
+            if fact is not None:
+                reason = closes(row, fact)
+        if reason is None and row.kind in ("handoff", "handover") and row.topic:
+            at = self._owed_topic_finished_at(str(row.topic))
+            if at:
+                reason = closes(row, Fact(kind="finished", item=row.topic, at=at))
+        if reason is None:
+            return None
+        me = str(self.config.identity.alias or "").strip()
+        row.state, row.closed_by, row.updated_at = (
+            "closed", f"closed by {me}: {reason}", moment)
+        return row
 
     def owed_settle_topics_done(self, *, now: Optional[float] = None) -> List[str]:
         """Close the hand-offs made in a topic whose work has all finished since (live, 27 Oct).
@@ -13518,9 +14044,15 @@ class AgentChannel:
         if parked and (self.is_coordinator(now=moment) if coordinating is None else coordinating):
             listed = "; ".join(f"{r.subject} ({r.debtor})" for r in parked[:8])
             more = f" (+{len(parked) - 8} more)" if len(parked) > 8 else ""
-            self._post_general_notice(
-                f"{len(parked)} owed row(s) unreachable (parked): {listed}{more} — "
-                f"`/owed` shows them; `/owed close` or `/project disable <key>` clears them.")
+            notice = (
+                f"Coordinator: {len(parked)} owed row(s) unreachable (parked): {listed}{more}. "
+                f"Check whether their work is finished; close stale rows with OWED CLOSE, or "
+                f"tell the admin in plain words what is needed. `/owed` shows them.")
+            target = self._place_target("")
+            if target is not None:
+                self._run_own_task(notice, int(target[0]), target[1], None)
+            else:
+                logger.info("owed: %s", notice)
         done = ([f"closed {row.id} ({row.closed_by})" for row in closed]
                 + [f"flagged {row.id} (unreachable)" for row in parked]
                 + [f"reopened {row.id} (reopened on GitHub)" for row in reopened_rows]
@@ -13768,11 +14300,19 @@ class AgentChannel:
         escalated_wakes: List[Any] = []
         by_id = {row.id: row for row in rows}
         me = str(getattr(self.config.identity, "alias", "") or "").strip().lower()
+        escalated_closed: List[Any] = []
         for wake in wakes:
             if wake.escalated:
                 if not self.is_coordinator(now=moment):
                     done.append(f"{wake.row}: held: the escalation is the coordinator's to post")
                     continue
+                row_obj = by_id.get(wake.row)
+                if row_obj is not None:
+                    closed = self._owed_close_finished_row(row_obj, moment)
+                    if closed is not None:
+                        escalated_closed.append(closed)
+                        done.append(f"{wake.row}: closed ({closed.closed_by})")
+                        continue
                 escalated_wakes.append(wake)
                 continue
             if str(wake.debtor or "").strip().lower() != me:
@@ -13847,12 +14387,19 @@ class AgentChannel:
                 summary = "; ".join(w.text for w in escalated_wakes[:5])
                 more = f" (+{n - 5} more)" if n > 5 else ""
                 proj_hint = self._escalation_project_hint(escalated_wakes, by_id)
-                notice = (f"{n} owed {noun} you: {summary}{more} — "
-                          f"`/owed close` here, or `/project disable {proj_hint}`")
-                self._post_notice(notice, int(admin_target[0]), admin_target[1])
+                notice = (
+                    f"Coordinator: {n} owed {noun} your attention: {summary}{more}. "
+                    f"Close any row whose work is finished with OWED CLOSE, or tell the admin "
+                    f"in plain words what is needed (or `/project disable {proj_hint}`).")
+                self._run_own_task(notice, int(admin_target[0]), admin_target[1], None)
                 for wake in escalated_wakes:
                     acted.append(wake)
-                    done.append(f"{wake.row}: escalated to admin (notice)")
+                    done.append(f"{wake.row}: coordinator told")
+        if escalated_closed:
+            try:
+                store.save_all(escalated_closed)
+            except Exception:                      # noqa: BLE001 - the next tick tries again
+                logger.warning("owed wake: could not close the finished rows", exc_info=True)
         if acted:
             try:
                 store.save_all(mark_woken(rows, acted, now=moment,
@@ -14121,7 +14668,8 @@ class AgentChannel:
         the row itself -- ``updated_at`` moves only when a fact changed it -- so a beat that
         writes nothing cannot keep a stuck item looking fresh.
         """
-        from swarmly.telegram.owed_guard import (STALL_ADMIN, STALL_REMINDER, advance, stalls)
+        from swarmly.telegram.owed_guard import (STALL_ADMIN, STALL_COORDINATOR, STALL_REMINDER,
+                                                advance, stalls)
         minutes = float(getattr(self.config.limits, "stall_minutes", 0) or 0)
         if self.held():
             return []                              # on hold, nothing is late
@@ -14138,12 +14686,40 @@ class AgentChannel:
         decided = stalls(rows, now=moment, minutes=minutes, unable=self.blocked_peers())
         if not decided:
             return []
+        # #1017: when a reminder reaches the coordinator for a row whose work is finished,
+        # close the row instead of reporting it.
+        me = str(self.config.identity.alias or "").strip().lower()
+        stale_closed: List[Any] = []
+        kept_decided: List[Any] = []
+        for stall in decided:
+            row = next((item for item in rows if item.id == stall.row), None)
+            coordinator_rung = stall.step in (STALL_COORDINATOR, STALL_ADMIN) and coordinating
+            own_reminder = (stall.step == STALL_REMINDER
+                            and str(stall.debtor or "").strip().lower() == me)
+            if row is not None and (coordinator_rung or own_reminder):
+                closed = self._owed_close_finished_row(row, moment)
+                if closed is not None:
+                    stale_closed.append(closed)
+                    continue
+            kept_decided.append(stall)
+        saved_stale: List[Any] = []
+        if stale_closed:
+            try:
+                store.save_all(stale_closed)
+            except Exception:                      # noqa: BLE001 - the next tick tries again
+                logger.warning("owed guard: could not close finished rows", exc_info=True)
+            else:
+                saved_stale = stale_closed
+                for row in saved_stale:
+                    logger.info("owed guard: %s", row.closed_by)
+        decided = kept_decided
+        if not decided:
+            return [f"{row.id}: closed ({row.closed_by})" for row in saved_stale]
         # Who may deliver a rung. The table folds every writer's documents, so a bot that
         # neither owes the row nor coordinates would otherwise climb its own copy of the
         # ladder and advance it for everyone: four bots, one stall, four reminders and four
         # rungs (#177's rule, and the reason `stalls` is durable).
-        me = str(self.config.identity.alias or "").strip().lower()
-        done: List[str] = []
+        done: List[str] = [f"{row.id}: closed ({row.closed_by})" for row in saved_stale]
         climbed: List[Any] = []
         fired: Set[Any] = set()
         for stall in decided:
@@ -16038,6 +16614,9 @@ class AgentChannel:
             self.topics.touch(event.chat_id, event.thread_id)
             if in_home_channel:
                 self.state_link.topic_seen(event.thread_id)  # open again, if it was closed
+        # #1017: a real admin message in a topic is the fact that lets its coordinator close
+        # an admin question asked before it. A bot's message never counts as the admin's.
+        self._note_admin_topic_message(event)
         # #967 / #971: an admin Telegram message clearly requesting work on / approving an
         # item approves it; "unapprove #N" takes it back; a peer bot, own brief, transport
         # wake or GitHub text never does.  /approve stays the protected-path command.
@@ -19474,6 +20053,8 @@ class AgentChannel:
         body = self.apply_next_step_lines(body, event)
         # Round 5.5 (#165): a WAIT line is a row, taken out of the reply the same way.
         body = self.apply_wait_lines(body, event)
+        # #1017: the coordinator closes named owed rows with an OWED CLOSE line.
+        body = await self.apply_owed_close_lines(body, event)
         # The coordinator switches a peer's role with a ROLE line in any reply (#189).
         body = await self.membership.apply_role_lines(body, event)
         body = self.apply_round_block(body, event).strip()
@@ -31428,6 +32009,7 @@ class AgentChannel:
                 text = defuse_model_text(text)
         return ChannelEvent(
             text=text, from_model=from_model, real_ingress=True,
+            message_at=_message_date(getattr(message, "date", None)),
             chat_id=int(getattr(getattr(message, "chat", None), "id", 0)),
             author_id=getattr(author, "id", None),
             author_username=getattr(author, "username", None),

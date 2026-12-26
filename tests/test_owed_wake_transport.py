@@ -199,11 +199,12 @@ class TestNoNewsNoTurnInTheTransport(unittest.TestCase):
         channel.owed_wake_tick(now=1000.0 + WAKE_GRACE + 1)      # ignored: one nudge
         self.assertEqual(len(channel._test_turns), 2)
         self.assertEqual(channel._test_table[1].load()[0].wakes, 2)
-        channel.owed_wake_tick(now=1000.0 + 2 * WAKE_GRACE + 2)  # still ignored: the admin
-        self.assertEqual(len(channel._test_turns), 2)          # escalation is a notice, not a turn
-        self.assertEqual(len(channel._test_notices), 1)
-        self.assertIn("owed row needs you", channel._test_notices[0][0])
-        self.assertIn("/owed close", channel._test_notices[0][0])
+        channel.owed_wake_tick(now=1000.0 + 2 * WAKE_GRACE + 2)  # still ignored: coordinator
+        self.assertEqual(len(channel._test_turns), 3)          # a coordinator task, not admin
+        self.assertEqual(channel._test_notices, [])
+        text = channel._test_turns[-1][0]
+        self.assertIn("Coordinator:", text)
+        self.assertNotIn("/owed close", text)
         self.assertTrue(channel._test_table[1].load()[0].escalated)
 
     def test_closed_rows_wake_nobody(self):
@@ -436,15 +437,15 @@ class TestAnEscalationWakesTheAdminOnce(unittest.TestCase):
         row = bot_row(topic=token, observed="green", woken="green", wakes=2)
         channel._test_table[1].save_all([row])
         channel.owed_wake_tick(now=1000.0)
-        self.assertEqual(channel._test_turns, [])
-        self.assertEqual(len(channel._test_notices), 1)
-        text, chat_id, thread_id = channel._test_notices[0]
-        self.assertIn("owed row needs you", text)
-        self.assertIn("/owed close", text)
+        self.assertEqual(len(channel._test_turns), 1)
+        self.assertEqual(channel._test_notices, [])
+        text, chat_id, thread_id, _name = channel._test_turns[0]
+        self.assertIn("Coordinator:", text)
+        self.assertNotIn("/owed close", text)
         self.assertIn("/project disable", text)
-        # The admin is spoken to in General, not in the discussion the debt lives in.
+        # The coordinator gets it in General, not an admin notice.
         self.assertEqual((chat_id, thread_id), (GROUP, None))
         # Marked, so it never comes back.
         self.assertEqual(channel.owed_wake_tick(now=1060.0), [])
-        self.assertEqual(len(channel._test_notices), 1)
+        self.assertEqual(len(channel._test_turns), 1)
         self.assertTrue(channel._test_table[1].load()[0].escalated)

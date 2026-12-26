@@ -205,8 +205,8 @@ def stall_text(row: Row, step: str, *, minutes: float, unable: str = "",
         return (f"{row.debtor} still owes {row.owes} on {row.subject} and {waited}. "
                 f"Coordinator: reassign it or escalate it; the table says nobody else can.")
     return (f"{row.debtor} owes {row.owes} on {row.subject}, {waited}, and two rungs of "
-            f"reminders have not moved it. The admin should decide: if it no longer applies, "
-            f"/owed close in that discussion clears it.")
+            f"reminders have not moved it. Coordinator: close it with OWED CLOSE if the work "
+            f"is finished, or tell the admin in plain words what is needed.")
 
 
 def ci_wait_text(row: Row, step: str, *, minutes: float) -> str:
@@ -220,9 +220,9 @@ def ci_wait_text(row: Row, step: str, *, minutes: float) -> str:
     head = str(row.head or "").strip()[:7]
     what = f"ci {check} @{head}" if check else f"ci @{head}"
     if step == STALL_ADMIN:
-        return (f"{what} has still not completed after {_wait_words(minutes)}. The admin "
-                f"should decide: check the run, or /owed close in that discussion if the wait "
-                f"no longer applies.")
+        return (f"{what} has still not completed after {_wait_words(minutes)}. Coordinator: "
+                f"check the run; close the row with OWED CLOSE if the wait no longer applies, "
+                f"or tell the admin in plain words what is needed.")
     return (f"{what} has not completed after {_wait_words(minutes)}. This row is a wait, not "
             f"a merge: check the run, or say in one line why it is still owed; merge only on a "
             f"green result.")

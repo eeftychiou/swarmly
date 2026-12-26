@@ -48,7 +48,7 @@ PAUSE_MAX_ENTRIES = 50
 #: The ChannelEvent fields a replay needs. ``raw`` (an aiogram object) is not kept.
 _FIELDS = ("text", "chat_id", "author_id", "author_username", "author_is_bot", "message_id",
            "replies_to_bot", "thread_id", "topic_name", "topic_name_current", "attachments",
-           "handoff", "reassembled")
+           "handoff", "reassembled", "message_at")
 
 
 def _event_data(event: Any) -> Dict[str, Any]:

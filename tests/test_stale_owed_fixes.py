@@ -256,19 +256,21 @@ class TestUnreachableParking(unittest.TestCase):
         saved = store.load()[0]
         self.assertEqual(saved.flag, "unreachable")
         self.assertIn("unreachable", store.summary(now=NOW + 2000))
-        self.assertEqual(len(channel._test_notices), 1)
-        self.assertIn("unreachable", channel._test_notices[0][0])
+        self.assertEqual(channel._test_notices, [])
+        self.assertEqual(len(channel._test_turns), 1)
+        self.assertIn("unreachable", channel._test_turns[0][0])
+        self.assertNotIn("/owed close", channel._test_turns[0][0])
 
         # plan(), owed_wake_tick(), and owed_guard_tick() never wake a flagged row.
         self.assertEqual(wk.plan([saved], now=NOW + 2000), [])
         channel.owed_wake_tick(now=NOW + 2000)
         channel.owed_guard_tick(now=NOW + 10000)
-        self.assertEqual(channel._test_turns, [])
+        self.assertEqual(len(channel._test_turns), 1)       # just the one coordinator task
         # Parked row is not re-polled or re-notified.
         before_asks = len(channel._test_asked)
         run(channel.owed_settle_from_github(now=NOW + 4000))
         self.assertEqual(len(channel._test_asked), before_asks)
-        self.assertEqual(len(channel._test_notices), 1)
+        self.assertEqual(len(channel._test_turns), 1)
 
     def test_unresolvable_repo_parks_after_unreachable_checks(self):
         channel, store = make_owed_channel(
@@ -290,7 +292,9 @@ class TestUnreachableParking(unittest.TestCase):
         self.assertEqual(store.load()[0].flag, "")
         run(channel.owed_settle_from_github(now=NOW + 2000))
         self.assertEqual(store.load()[0].flag, "unreachable")
-        self.assertEqual(len(channel._test_notices), 1)
+        self.assertEqual(len(channel._test_turns), 1)
+        self.assertIn("unreachable", channel._test_turns[0][0])
+        self.assertNotIn("/owed close", channel._test_turns[0][0])
 
     def test_github_client_ref_state_or_404_distinguishes_404_from_other_errors(self):
         client = GitHubClient(alias="Hermes")
@@ -376,15 +380,15 @@ class TestBatchedEscalationsOneWakePerItemDisabledProjects(unittest.TestCase):
         ]
         store.save_all(rows)
         done = channel.owed_wake_tick(now=NOW)
-        self.assertEqual(channel._test_turns, [])
-        self.assertEqual(len(channel._test_notices), 1)
-        notice, chat_id, thread_id = channel._test_notices[0]
+        self.assertEqual(channel._test_notices, [])
+        self.assertEqual(len(channel._test_turns), 1)
+        notice, chat_id, thread_id, _name = channel._test_turns[0]
         self.assertEqual((chat_id, thread_id), (GROUP, None))
-        self.assertIn("3 owed rows need you:", notice)
-        self.assertIn("/owed close", notice)
+        self.assertIn("Coordinator: 3 owed rows need your attention:", notice)
+        self.assertNotIn("/owed close", notice)
         self.assertIn("/project disable showcase", notice)
         self.assertTrue(all(r.escalated for r in store.load()))
-        self.assertEqual(len([d for d in done if "escalated" in d]), 3)
+        self.assertEqual(len([d for d in done if "coordinator told" in d]), 3)
 
     def test_one_wake_per_item_newest_head_wins(self):
         old_head = ow.Row(kind="merge", item="#10", head="9027efb", debtor="Reasonix",

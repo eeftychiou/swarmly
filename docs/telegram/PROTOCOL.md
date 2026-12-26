@@ -713,11 +713,31 @@ the coordinator's line, applied by the lease holder, or the admin's `/phase #N d
 every row that names that item at once (progress, review/QA verdicts, merge, hand-off, CI,
 fix), without waiting for unrelated items in the same discussion. It clears them even when `#N`
 is a PR that is not a linked work item, so a coordinator can always end a PR's rows by name.
-The admin can also close rows by hand: `/owed close` closes only the discussion's
-own rows (never an item's), `/owed close #N` closes that item's rows (optionally one debtor's,
-`/owed close #N @bot`), and `/owed close --all` closes the whole discussion — the rows that
-carry its place plus those of the work items its registry links. Each reply names what it
-closed.
+
+**The coordinator manages the owed list (#1017).** In its reply the topic's **coordinator**
+closes a named row in that topic with a reason, without changing the item's phase:
+
+```
+OWED CLOSE: #N @<debtor> — <reason>      (or owner/repo#N to name the repository)
+OWED CLOSE: question <name> — <reason>
+```
+
+Only the topic's coordinator may use the line, and only for rows in that topic: item rows are
+matched by their repository or place as well as `#N`, so closing Presshub #513 cannot touch
+Swarmly #513. An admin question closes only after a real admin message in that topic posted
+after the row was opened (by the message's own Telegram date, not when the transport
+processed it; a replay that lost its date never counts) — a bot's message never counts; when the admin answers in ordinary
+words the coordinator closes the row in the same turn, and if the answer is unclear it asks
+again and the row stays open. Rows that still need an admin action stay open until the admin
+confirms. Closing a row is never an approval, and each close records who closed it, the reason,
+and the admin message it relied on. When a reminder reaches the coordinator for a row whose
+work is finished, it closes the row instead of reporting it; the "owed rows need" and
+"unreachable (parked)" notices go to the coordinator first and never ask the admin for the
+command. The admin's `/owed close` remains a manual fallback: `/owed close` closes only the
+discussion's own rows (never an item's), `/owed close #N` closes that item's rows (optionally
+one debtor's, `/owed close #N @bot`), and `/owed close --all` closes the whole discussion — the
+rows that carry its place plus those of the work items its registry links. Each reply names
+what it closed.
 
 ### 11.4 General and Swarm pulse are transport-only
 
