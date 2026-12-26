@@ -24,6 +24,8 @@ PROVIDERS = ("github", "gitlab", "gdrive", "cloud", "local", "topic")
 LINK_KINDS = ("issue", "pr", "doc", "folder", "file", "task")
 LINK_ROLES = ("tracking", "work", "reference")
 LINK_STATUS = ("open", "closed", "abandoned")
+#: Why an issue was routed to its work topic (#1020), one line of at most this many chars.
+REASON_CAP = 240
 PHASES = ("research", "design", "development", "review", "qa", "done", "blocked")
 EFFORTS = ("low", "medium", "high", "xhigh", "max", "default")
 MODEL_SOURCES = ("profile", "topic")
@@ -45,6 +47,14 @@ class ScheduleError(RecordError):
 
 def now_iso(clock: Any = time.time) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(clock())))
+
+
+def clean_reason(value: object) -> str:
+    """One line, collapsed whitespace, capped at :data:`REASON_CAP`."""
+    text = " ".join(str(value or "").split())
+    if len(text) > REASON_CAP:
+        text = text[:max(0, REASON_CAP - 1)].rstrip() + "…"
+    return text
 
 
 def _check(name: str, value: Any, allowed: tuple, *, optional: bool = True) -> None:
@@ -142,6 +152,8 @@ class Link(Record):
     title: str = ""
     #: The GitHub issue a PR link belongs to (full issue URL); empty for legacy links.
     issue: str = ""
+    #: Why the issue was routed to this topic (#1020); empty when not recorded.
+    reason: str = ""
     #: Paths a merged PR changed, from the provider (#1019); empty when not recorded.
     changed_files: List[str] = field(default_factory=list)
     status: Optional[str] = None
@@ -163,6 +175,10 @@ class Link(Record):
                               "assignees")
         if self.role == "work" and (self.status is None or self.phase is None):
             raise RecordError(f"link {self.id}: a work item needs a status and a phase (§1a)")
+        if self.reason and (len(self.reason) > REASON_CAP or "\n" in self.reason
+                            or "\r" in self.reason):
+            raise RecordError(f"link {self.id}: reason must be one line of at most "
+                              f"{REASON_CAP} characters")
 
 
 @dataclass

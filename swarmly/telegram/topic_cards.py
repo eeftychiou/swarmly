@@ -64,6 +64,7 @@ MOVE_HERE_LABEL = "Move here"
 LINK_REF_LABEL = "Link as reference"
 LEAVE_THERE_LABEL = "Leave it there"
 MOVE_CONFIRM_LABEL = "Confirm move"
+MOVE_LABEL = "Move"
 CANCEL_LABEL = "Cancel"
 KEEP_LABEL = "Keep in"
 #: The button label for a project choice on a General card.
@@ -127,6 +128,8 @@ class Card:
     #: #971: per-item decision state on an approval card (item index -> approved/dismissed/
     #: closed/merged; finished items lose their buttons).
     item_states: Dict[str, str] = field(default_factory=dict)
+    #: #1020: per-item routed result (item index -> topic id, title, link, reason).
+    item_results: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     #: #979: duplicate-work-link rows: {key, ref, label, topics: [{id,title}], resolved}.
     dupes: List[Dict[str, Any]] = field(default_factory=list)
     #: #980: an approval card created while the project's home_coordination is on.
@@ -149,7 +152,7 @@ def new_id() -> str:
 def callback_data(action: str, card_id: str, choice: str = "") -> str:
     """The callback data for one card button, always inside Telegram's 64-byte budget."""
     if action in ("pick", "mv_item", "mv_tgt", "approve", "dismiss", "dup",
-                  "choose", "tpick") and choice != "":
+                  "choose", "tpick", "move") and choice != "":
         return f"{PREFIX}{action}:{card_id}:{choice}"
     return f"{PREFIX}{action}:{card_id}"
 
@@ -166,7 +169,7 @@ def parse_callback(data: str) -> Optional[Tuple[str, str, str]]:
         return parts[0], parts[1], ""
     if len(parts) == 3 and parts[0] in (
             "pick", "mv_item", "mv_tgt", "approve", "dismiss", "dup",
-            "choose", "tpick") and parts[1] and parts[2]:
+            "choose", "tpick", "move") and parts[1] and parts[2]:
         return parts[0], parts[1], parts[2]
     if len(parts) == 2 and parts[0] in ("triage", "ignore") and parts[1]:
         return parts[0], parts[1], ""
@@ -279,13 +282,44 @@ def render_monitor(card: Card) -> str:
     return text or f"New GitHub items in {card.project}: " + ", ".join(card.items)
 
 
+def _approval_status_lines(card: Card) -> List[str]:
+    """Per-item routing status/result lines shown after the card body (#1020)."""
+    from swarmly.github.monitor_text import safe_title
+    results = getattr(card, "item_results", None) or {}
+    out: List[str] = []
+    for index, raw in enumerate(card.items or ()):
+        key = str(index)
+        state = str((card.item_states or {}).get(key) or "")
+        result = results.get(key) if isinstance(results.get(key), dict) else None
+        label = item_ref(raw) or safe_title(str(raw or "item").strip())[:40]
+        if result:
+            title = safe_title(str(result.get("title") or
+                                   f"topic {result.get('topic_id', '')}"))
+            link = str(result.get("link") or "").strip()
+            reason = safe_title(str(result.get("reason") or "").strip(), limit=240)
+            line = f"✅ {label} is now worked in «{title}»"
+            if link:
+                line += f" ({link})"
+            if reason:
+                line += f", because {reason}"
+            line += "."
+            if line not in out:
+                out.append(line)
+        elif state == "approved" and getattr(card, "home_coordination", False):
+            line = f"⏳ {label}: the home coordinator is choosing a topic."
+            if line not in out:
+                out.append(line)
+    return out
+
+
 def render_approval(card: Card) -> str:
     """The #967 approval card body: new GitHub items waiting for the admin."""
     text = (card.text or "").strip()
-    if text:
-        return text
-    return (f"{len(card.items)} new GitHub item(s) in {card.project} need approval: "
-            + ", ".join(card.items))
+    if not text:
+        text = (f"{len(card.items)} new GitHub item(s) in {card.project} need approval: "
+                + ", ".join(card.items))
+    extra = _approval_status_lines(card)
+    return text + ("\n\n" + "\n".join(extra) if extra else "")
 
 
 def render_backlog(card: Card) -> str:
@@ -328,6 +362,48 @@ def choice_key(card: Card, choice: str) -> Optional[str]:
 def keyboard(card: Card) -> List[List[Dict[str, Any]]]:
     """The card's buttons: Open/Dismiss for a suggestion, picks for General, and the
     monitoring card's Open topic / Dismiss or Triage backlog / Ignore (#827)."""
+    if card.kind == APPROVAL:
+        # #1005: every button names the item it acts on, so several items on one card stay
+        # unambiguous (also after another item's row disappears). The decision pair shares a
+        # row; the topic choice gets its own row so three full words and a four-digit number
+        # are never squeezed into one phone-width row.
+        rows: List[List[Dict[str, Any]]] = []
+        if card.is_open:
+            for index, item in enumerate(card.items):
+                state = str((card.item_states or {}).get(str(index)) or "")
+                if state in FINISHED_ITEM_STATES:
+                    continue
+                ref = item_ref(item)
+                suffix = f" {ref}" if ref else ""
+                rows.append([
+                    {"text": f"{APPROVE_LABEL}{suffix}",
+                     "callback_data": callback_data("approve", card.id, str(index))},
+                    {"text": f"{DISMISS_LABEL}{suffix}",
+                     "callback_data": callback_data("dismiss", card.id, str(index))},
+                ])
+                if getattr(card, "home_coordination", False):
+                    rows.append([
+                        {"text": f"{CHOOSE_TOPIC_LABEL}{suffix}",
+                         "callback_data": callback_data("choose", card.id, str(index))},
+                    ])
+        # #1020: a routed item keeps a Move button on the same card, even after the card
+        # itself is handled (all items decided). Each item names its own issue number.
+        results = getattr(card, "item_results", None) or {}
+        if card.state != DISMISSED:
+            for index, item in enumerate(card.items or ()):
+                key = str(index)
+                if not isinstance(results.get(key), dict):
+                    continue
+                state = str((card.item_states or {}).get(key) or "")
+                if state in ("dismissed", "closed", "merged"):
+                    continue
+                ref = item_ref(item)
+                suffix = f" {ref}" if ref else ""
+                rows.append([{
+                    "text": f"{MOVE_LABEL}{suffix}",
+                    "callback_data": callback_data("move", card.id, key),
+                }])
+        return rows
     if not card.is_open:
         return []
     if card.kind == GENERAL:
@@ -341,30 +417,6 @@ def keyboard(card: Card) -> List[List[Dict[str, Any]]]:
             {"text": TRIAGE_LABEL, "callback_data": callback_data("triage", card.id)},
             {"text": IGNORE_LABEL, "callback_data": callback_data("ignore", card.id)},
         ]]
-    if card.kind == APPROVAL:
-        # #1005: every button names the item it acts on, so several items on one card stay
-        # unambiguous (also after another item's row disappears). The decision pair shares a
-        # row; the topic choice gets its own row so three full words and a four-digit number
-        # are never squeezed into one phone-width row.
-        rows: List[List[Dict[str, Any]]] = []
-        for index, item in enumerate(card.items):
-            state = str((card.item_states or {}).get(str(index)) or "")
-            if state in FINISHED_ITEM_STATES:
-                continue
-            ref = item_ref(item)
-            suffix = f" {ref}" if ref else ""
-            rows.append([
-                {"text": f"{APPROVE_LABEL}{suffix}",
-                 "callback_data": callback_data("approve", card.id, str(index))},
-                {"text": f"{DISMISS_LABEL}{suffix}",
-                 "callback_data": callback_data("dismiss", card.id, str(index))},
-            ])
-            if getattr(card, "home_coordination", False):
-                rows.append([
-                    {"text": f"{CHOOSE_TOPIC_LABEL}{suffix}",
-                     "callback_data": callback_data("choose", card.id, str(index))},
-                ])
-        return rows
     if card.kind == MONITOR:
         return [[
             {"text": OPEN_TOPIC_LABEL, "callback_data": callback_data("open", card.id)},
@@ -479,6 +531,8 @@ def card_to_dict(card: Card) -> Dict[str, Any]:
         "expected_phase": card.expected_phase,
         "turn_running": card.turn_running,
         "item_states": dict(card.item_states or {}),
+        "item_results": {str(k): dict(v) for k, v in (card.item_results or {}).items()
+                         if isinstance(v, dict)},
         "dupes": [dict(row) for row in (card.dupes or ())],
         "home_coordination": bool(card.home_coordination),
         "owner": str(card.owner or ""),
@@ -506,6 +560,10 @@ def card_from_dict(row: Any) -> Optional[Card]:
         raw_dupes = row.get("dupes")
         dupes = [dict(d) for d in raw_dupes if isinstance(d, dict)] \
             if isinstance(raw_dupes, list) else []
+        raw_results = row.get("item_results")
+        item_results = ({str(k): dict(v) for k, v in raw_results.items()
+                         if isinstance(v, dict)}
+                        if isinstance(raw_results, dict) else {})
         return Card(
             id=card_id,
             kind=kind,
@@ -550,6 +608,7 @@ def card_from_dict(row: Any) -> Optional[Card]:
             expected_phase=str(row.get("expected_phase") or ""),
             turn_running=bool(row.get("turn_running")),
             item_states=item_states,
+            item_results=item_results,
             dupes=dupes,
             home_coordination=bool(row.get("home_coordination", False)),
             owner=str(row.get("owner") or ""),

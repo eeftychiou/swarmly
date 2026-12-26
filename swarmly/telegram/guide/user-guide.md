@@ -247,12 +247,17 @@ its first member is assigned.
 Home coordination is off by default. `/project home-coordination webapp on` (or the dashboard's
 **Home coordination** switch) turns it on for one project. Approval cards then offer
 **Approve #N**, **Dismiss #N** and **Choose topic #N** for each item (the topic choice on its
-own row so the labels stay readable on a phone): Approve marks the issue waiting; when the
-project has a home topic and home coordinator, home answers with a ROUTE line and code checks
-and carries it out, while without a home topic code opens a new topic built from the issue.
-Choose topic lets the admin pick an existing project topic or open a new one, and an issue
-already open work asks whether to use that topic or open a new one. The hourly limit of five
-new topics still applies; an issue over it waits. Turning it on asks for a second tap.
+own row so the labels stay readable on a phone): Approve marks the issue waiting and the card
+says the home coordinator is choosing a topic; when the project has a home topic and home
+coordinator, home answers with a ROUTE line and code checks and carries it out, while without
+a home topic code opens a new topic built from the issue. Once chosen, the same card shows
+the topic as a link and the reason (kept on the issue's link) and a **Move** button opens the
+existing move picker; each item on a card with several issues shows its own result, the card
+updates after a restart, and if code opens the topic itself after the timeout the card says
+so. A new topic's title carries the issue number once. Choose topic lets the admin pick an
+existing project topic or open a new one, and an issue already open work asks whether to use
+that topic or open a new one. The hourly limit of five new topics still applies; an issue
+over it waits. Turning it on asks for a second tap.
 
 ## Coordinate a project from its home topic
 - Keywords: home coordinator, topic table, route, filed, home topic, session restart, successor cards
@@ -276,8 +281,10 @@ matching candidates. Home can reply `DETAILS: <topic id>` to read one topic's st
 PRs changed) in home without waking it. Code checks the ROUTE line at that moment that the
 issue is approved, the target is an open topic of the same project and not home, and the
 five-new-topics hourly limit applies. With no valid ROUTE in 10 minutes code opens one new
-topic itself, and a late answer changes nothing; if the chosen topic closes first the issue
-goes back to waiting and home is asked again. A bot that creates an issue adds
+topic itself (the approval card then says so), and a late answer changes nothing; if the
+chosen topic closes first the issue goes back to waiting and home is asked again. Once the
+topic is chosen the card shows it as a link with the reason and a Move button; the reason is
+stored on the issue's link. A bot that creates an issue adds
 `FILED: #N` to its reply; code records the origin topic only after checking a swarm GitHub
 account created the issue, and home gets it as a hint only — a claim in the issue text gives
 no hint. Home's session restarts after 30 minutes without a message, 15 turns or 60,000 input

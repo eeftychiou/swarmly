@@ -23467,7 +23467,8 @@ class AgentChannel:
             logger.warning("home cards: could not update card %s", card.id, exc_info=True)
 
     def _home_card_problem(self, card: cards_mod.Card,
-                           record: Dict[str, Any]) -> str:
+                           record: Dict[str, Any], *,
+                           allow_handled: bool = False) -> str:
         """Why a press on *card* must change nothing (#983): blank when it may act."""
         from swarmly.state import keys as K
         me = K.norm(self.config.identity.alias)
@@ -23503,9 +23504,10 @@ class AgentChannel:
                 state = str(record.get("state") or "").strip().lower()
                 if state == "superseded":
                     return "That card was replaced by the current home coordinator."
-                if state in ("handled", "dismissed"):
+                handled_ok = allow_handled and state == "handled"
+                if state in ("handled", "dismissed") and not handled_ok:
                     return "That card was already handled."
-                if state != "open":
+                if state != "open" and not handled_ok:
                     return "That card is no longer live."
                 if K.norm(record.get("owner") or "") != me:
                     return "That card was replaced by the current home coordinator."
@@ -23524,9 +23526,10 @@ class AgentChannel:
         state = str(record.get("state") or "").strip().lower()
         if state == "superseded":
             return "That card was replaced by the current home coordinator."
-        if state in ("handled", "dismissed"):
+        handled_ok = allow_handled and state == "handled"
+        if state in ("handled", "dismissed") and not handled_ok:
             return "That card was already handled."
-        if state != "open":
+        if state != "open" and not handled_ok:
             return "That card is no longer live."
         if K.norm(record.get("owner") or "") != me:
             return "That card was replaced by the current home coordinator."
@@ -26271,7 +26274,8 @@ class AgentChannel:
                 return f"That card is already opened: topic {card.opened_thread_id}."
             if card.state == cards_mod.DISMISSED:
                 return "That card was dismissed."
-            if getattr(cards_mod, "HANDLED", "handled") == card.state:
+            if getattr(cards_mod, "HANDLED", "handled") == card.state \
+                    and not (card.kind == cards_mod.APPROVAL and action == "move"):
                 return "That card was already handled."
             if card.kind == cards_mod.BACKLOG:
                 if action == "ignore":
@@ -26303,7 +26307,7 @@ class AgentChannel:
                     return await self._card_open(card, project, user_id)
                 return "That action is not for this card."
             if card.kind == cards_mod.APPROVAL:
-                if action not in ("approve", "dismiss", "choose"):
+                if action not in ("approve", "dismiss", "choose", "move"):
                     return "That action is not for this card."
                 project = self.effective_projects().get(str(card.project or ""))
                 enforced = self._home_card_enforced(project, card)
@@ -26335,7 +26339,8 @@ class AgentChannel:
                         # The active coordinator's own shared record vanished (e.g. an
                         # outsider deleted the ANYONE key): proceed from the local card.
                 else:
-                    problem = self._home_card_problem(card, card_record)
+                    problem = self._home_card_problem(
+                        card, card_record, allow_handled=(action == "move"))
                     if problem:
                         return problem
                 items = self._approval_card_items(card)
@@ -26347,6 +26352,11 @@ class AgentChannel:
                     return "That item is not on this card."
                 item = items[index]
                 item_number = f"#{int(item['number'])}" if item.get("number") else ""
+                if action == "move":
+                    result = (card.item_results or {}).get(str(index))
+                    if not isinstance(result, dict):
+                        return "That item has no chosen topic to move."
+                    return await self._start_approval_move(card, item, result, user_id)
                 state = str((card.item_states or {}).get(str(index)) or "")
                 if state in cards_mod.FINISHED_ITEM_STATES:
                     return "That item was already handled."
@@ -26384,6 +26394,7 @@ class AgentChannel:
                     if project is not None and project_home_coordination(project):
                         result = await self._approve_item_for_topic(card, item, user_id)
                         await self._sync_card_inbox_link(card)
+                        await self._refresh_approval_cards()
                         logger.info("approval card %s item %s approved/opened by %s: %s",
                                     card.id, index, user_id, item.get("number"))
                         return result
@@ -26496,6 +26507,24 @@ class AgentChannel:
         return f"https://github.com/{str(repo or '').strip()}/{word}/{int(number)}"
 
     @staticmethod
+    def _issue_topic_title(number: int, title: str) -> str:
+        """An issue's topic title with its ``#N`` exactly once at the start (#1020)."""
+        n = int(number)
+        text = " ".join(str(title or "").split())
+        found = re.match(rf"^(?:#\s*)?{n}(?!\d)\s*[\u2014\u2013:-]?\s*", text, re.I)
+        if found:
+            text = text[found.end():]
+        return f"#{n} {text}".strip() if text else f"#{n}"
+
+    @staticmethod
+    def _issue_topic_plain_title(number: int, title: str) -> str:
+        """*title* without a leading ``#N`` (for a brief that names the issue itself)."""
+        text = " ".join(str(title or "").split())
+        found = re.match(rf"^(?:#\s*)?{int(number)}(?!\d)\s*[\u2014\u2013:-]?\s*", text,
+                         re.I)
+        return text[found.end():] if found else text
+
+    @staticmethod
     def _approval_item_title(label: str, number: int) -> str:
         from swarmly.telegram.topic_open import defuse_mentions
         text = str(label or "").strip()
@@ -26576,8 +26605,10 @@ class AgentChannel:
     def _approval_topic_brief(self, project: Any, repo: str, number: int, title: str,
                               ref: str, kind: str = "issue") -> str:
         item = "PR" if str(kind or "").lower() in ("pr", "pull") else "issue"
+        plain = self._issue_topic_plain_title(number, title)
+        head = f"Topic opened by the admin's approval for {item} #{int(number)}"
         lines = [
-            f"Topic opened by the admin's approval for {item} #{int(number)}: {title}.",
+            f"{head}: {plain}." if plain else f"{head}.",
             f"Project: {getattr(project, 'key', '')} ({getattr(project, 'repo', repo)}).",
             f"Link: {ref}",
             "Work on this issue here.",
@@ -26590,7 +26621,8 @@ class AgentChannel:
                                 by: str = "admin",
                                 source_chat: Optional[int] = None,
                                 source_thread: Optional[int] = None,
-                                subject: str = ""
+                                subject: str = "",
+                                reason: str = ""
                                 ) -> Tuple[bool, str, Optional[int], str]:
         home = int(self.config.identity.home_channel_id or 0)
         from swarmly.state import approvals as approvals_mod
@@ -26598,7 +26630,7 @@ class AgentChannel:
             return False, "the lease holder must open the topic", None, ""
         if not approvals_mod.is_approved(self.state_link.store, repo, number):
             return False, f"#{int(number)} is not approved any more", None, ""
-        title_text = f"#{int(number)} {title}".strip()
+        title_text = self._issue_topic_title(number, title)
         brief = self._approval_topic_brief(project, repo, number, title, ref, kind)
 
         async def still_approved():
@@ -26647,14 +26679,14 @@ class AgentChannel:
             return False, f"#{int(number)} is not approved any more", thread_id, name
         if existing_work is not None and int(existing_work) != thread_id:
             ok, msg, _info = await self.state_link.move_work_item(
-                int(existing_work), thread_id, ref, by=by)
+                int(existing_work), thread_id, ref, by=by, reason=reason)
             if not ok:
                 return False, msg, thread_id, name
         else:
             current = self.state_link.open_work_topic(ref)
             if current != thread_id:
                 ok, msg = await self.state_link.link_work_item(
-                    thread_id, ref, title=title_text, by=by)
+                    thread_id, ref, title=title_text, by=by, reason=reason)
                 if not ok:
                     return False, msg, thread_id, name
         await self.state_link.clear_waiting(repo, number)
@@ -26695,7 +26727,7 @@ class AgentChannel:
         card = cards_mod.Card(
             id=cards_mod.new_id(), kind=cards_mod.TOPIC_PICK,
             chat_id=int(origin.chat_id), thread_id=origin.thread_id,
-            title=f"#{number} {title}".strip(), ref=ref, repo=repo,
+            title=self._issue_topic_title(number, title), ref=ref, repo=repo,
             project=str(getattr(project, "key", "") or origin.project),
             items=[label], projects=[name for _tid, name in choices],
             move_choices=[str(tid) for tid, _name in choices],
@@ -26802,7 +26834,8 @@ class AgentChannel:
                     "to route it.")
         ok, msg, _tid, _name = await self._open_issue_topic(
             project, repo, number, title, ref, kind=kind, existing_work=None,
-            by=by, source_chat=card.chat_id, source_thread=card.thread_id)
+            by=by, source_chat=card.chat_id, source_thread=card.thread_id,
+            reason="no home coordinator was available; code opened a new topic")
         if ok:
             return f"Approved; {msg}."
         if not approvals_mod.is_approved(self.state_link.store, repo, number):
@@ -26856,7 +26889,8 @@ class AgentChannel:
             ok, msg, _tid, _name = await self._open_issue_topic(
                 project, repo, number, title, ref, kind=kind,
                 existing_work=existing, by=by,
-                source_chat=card.chat_id, source_thread=card.thread_id)
+                source_chat=card.chat_id, source_thread=card.thread_id,
+                reason="the admin chose a new topic")
             if not ok:
                 if not approvals_mod.is_approved(self.state_link.store, repo, number):
                     await self.state_link.clear_waiting(repo, number)
@@ -26868,6 +26902,7 @@ class AgentChannel:
                     return f"Waiting for a topic ({msg})."
                 return msg
             await self._finish_topic_pick(card, f"✅ {msg[0].upper()}{msg[1:]}.")
+            await self._refresh_approval_cards()
             return f"{msg[0].upper()}{msg[1:]}."
         try:
             index = int(choice)
@@ -26891,20 +26926,184 @@ class AgentChannel:
         if existing == target_tid:
             await self.state_link.clear_waiting(repo, number)
             await self._finish_topic_pick(card, f"✅ Using «{target_title}».")
+            await self._refresh_approval_cards()
             return f"Using «{target_title}»."
         if existing is not None:
             ok, msg, _info = await self.state_link.move_work_item(
-                int(existing), target_tid, ref, by=by)
+                int(existing), target_tid, ref, by=by,
+                reason="the admin chose this topic")
             if not ok:
                 return msg
         else:
             ok, msg = await self.state_link.link_work_item(
-                target_tid, ref, title=f"#{number} {title}".strip(), by=by)
+                target_tid, ref, title=self._issue_topic_title(number, title), by=by,
+                reason="the admin chose this topic")
             if not ok:
                 return msg
         await self.state_link.clear_waiting(repo, number)
         await self._finish_topic_pick(card, f"✅ #{number} is now worked in «{target_title}».")
+        await self._refresh_approval_cards()
         return f"#{number} is now worked in «{target_title}»."
+
+    def _work_link_in_topic(self, thread_id: int, ref: str
+                            ) -> Optional[Dict[str, Any]]:
+        """The open ``work`` link for *ref* in *thread_id*, from the store."""
+        store = self._message_store()
+        if store is None:
+            return None
+        from swarmly.state import keys as K
+        try:
+            data = store.read(K.topic(int(thread_id)))
+        except Exception:                              # noqa: BLE001
+            return None
+        if not isinstance(data, dict):
+            return None
+        key = self.state_link._github_item_key(ref)
+        target = str(ref or "").strip()
+        for link in data.get("links") or ():
+            if not isinstance(link, dict):
+                continue
+            if link.get("role") != "work" \
+                    or (link.get("status") or "open") != "open":
+                continue
+            link_ref = str(link.get("ref") or "").strip()
+            if key is not None:
+                if self.state_link._github_item_key(link_ref) == key:
+                    return link
+            elif link_ref == target:
+                return link
+        return None
+
+    async def _refresh_approval_cards(self, *, now: Optional[float] = None) -> int:
+        """Update home approval cards with each routed item's topic link and reason (#1020).
+
+        Reads the store's open work link and its recorded reason, so a card updated after a
+        restart, or by the bot that owns it on a later beat, still shows the result.
+        """
+        if not getattr(self, "_topic_cards", None):
+            return 0
+        store = self._message_store()
+        if store is None:
+            return 0
+        from swarmly.github.monitor_text import safe_title
+        from swarmly.state import keys as K
+        from swarmly.telegram.topic_open import topic_link
+        home = int(self.config.identity.home_channel_id or 0)
+        changed = 0
+        for card in list(self._topic_cards.values()):
+            if card.kind != cards_mod.APPROVAL \
+                    or not getattr(card, "home_coordination", False):
+                continue
+            if card.state == cards_mod.DISMISSED:
+                continue
+            rec = self._home_card_record(card.id)
+            if isinstance(rec, dict) \
+                    and str(rec.get("state") or "").strip().lower() == "superseded":
+                continue
+            results = {str(k): dict(v) for k, v in (card.item_results or {}).items()
+                       if isinstance(v, dict)}
+            dirty = False
+            for index, item in enumerate(self._approval_card_items(card)):
+                key = str(index)
+                state = str((card.item_states or {}).get(key) or "")
+                if state not in ("approved", "routed") and key not in results:
+                    continue
+                ref = self._issue_ref(item["repo"], item["number"], item["kind"])
+                try:
+                    tid = self.state_link.open_work_topic(ref)
+                except Exception:                      # noqa: BLE001
+                    tid = None
+                if tid is None:
+                    continue
+                link = self._work_link_in_topic(int(tid), ref) or {}
+                title = self._topic_title(home, int(tid)) or f"Topic {int(tid)}"
+                result = {
+                    "topic_id": int(tid),
+                    "title": safe_title(str(title)),
+                    "link": topic_link(home, int(tid)) if home else "",
+                    "reason": str(link.get("reason") or "").strip(),
+                }
+                if results.get(key) != result:
+                    results[key] = result
+                    dirty = True
+            if not dirty:
+                continue
+            card.item_results = results
+            self._save_topic_cards()
+            try:
+                await self._update_home_card_state(card)
+            except Exception:                          # noqa: BLE001 - card update still goes
+                logger.debug("approval cards: could not update shared card state",
+                             exc_info=True)
+            await self._edit_topic_card(card, self._topic_card_text(card))
+            changed += 1
+        return changed
+
+    async def _start_approval_move(self, card: cards_mod.Card, item: Dict[str, Any],
+                                   result: Dict[str, Any], user_id: Any) -> str:
+        """Move button on a routed approval card: post the existing move picker (#1020)."""
+        from swarmly.github.monitor_text import safe_title
+        repo = str(item.get("repo") or card.repo or "")
+        try:
+            number = int(item.get("number") or 0)
+        except (TypeError, ValueError):
+            number = 0
+        kind = str(item.get("kind") or "issue")
+        ref = self._issue_ref(repo, number, kind)
+        store = self._message_store()
+        if store is None or not getattr(store, "holds_lease", lambda: False)():
+            return "The lease holder must move that issue."
+        try:
+            src_tid = self.state_link.open_work_topic(ref)
+        except Exception:                              # noqa: BLE001
+            src_tid = None
+        if src_tid is None:
+            try:
+                src_tid = int(result.get("topic_id") or 0) or None
+            except (TypeError, ValueError):
+                src_tid = None
+        if src_tid is None:
+            return "That issue is not open work in a topic."
+        want_key = self.state_link._github_item_key(ref)
+
+        def _matches(candidate: Any) -> bool:
+            if want_key is not None:
+                return self.state_link._github_item_key(str(candidate or "")) == want_key
+            return str(candidate or "").strip() == ref
+
+        matched = next((row for row in self.state_link.open_work_items(int(src_tid))
+                        if _matches(row.get("ref"))), None)
+        if matched is None:
+            return "That issue is not open work in that topic."
+        targets = self.state_link.eligible_move_targets(int(src_tid))
+        if not targets:
+            return "No other open topics in this project to move to."
+        home = int(self.config.identity.home_channel_id or 0)
+        src_title = safe_title(self.state_link._topic_title(home, int(src_tid))
+                               or f"Topic {int(src_tid)}")
+        label = self._item_label(ref, str(matched.get("title") or safe_title(
+            f"#{number}")))
+        move_card = cards_mod.Card(
+            id=cards_mod.new_id(), kind=cards_mod.MOVE_PICK,
+            chat_id=int(card.chat_id), thread_id=card.thread_id,
+            source_chat_id=int(card.chat_id),
+            source_thread_id=int(src_tid),
+            source_text=src_title,
+            ref=ref, title=label,
+            expected_phase=str(matched.get("phase") or ""),
+            move_stage="pick_target",
+            projects=[safe_title(title) for _tid, title in targets],
+            move_choices=[str(tid) for tid, _title in targets],
+            author_id=(int(user_id) if user_id is not None else None),
+            created_at=self._clock(),
+        )
+        while move_card.id in self._topic_cards:
+            move_card.id = cards_mod.new_id()
+        self._topic_cards[move_card.id] = move_card
+        self._save_topic_cards()
+        await self._send_topic_card(move_card, self._topic_card_text(move_card))
+        self._save_topic_cards()
+        return f"Move #{number}: choose the target topic."
 
     def _home_coord_holder_ready(self) -> bool:
         """Whether this bot holds the store lease and coordinator authority (#988)."""
@@ -26970,10 +27169,12 @@ class AgentChannel:
                     ok, _msg, _tid, _name = await self._open_issue_topic(
                         project, repo, number, title, ref, kind=kind, existing_work=None,
                         by=str(record.get("by") or "admin"), source_chat=None,
-                        source_thread=None)
+                        source_thread=None,
+                        reason="no home topic to ask; code opened a new topic")
                     if ok:
                         opened += 1
                         await self._clear_route_state(store, repo, number)
+                        await self._refresh_approval_cards()
                     continue
                 req_key = K.route(repo, number)
                 req = store.read(req_key)
@@ -27042,10 +27243,13 @@ class AgentChannel:
                     ok, _msg, _tid, _name = await self._open_issue_topic(
                         project, repo, number, title, ref, kind=kind, existing_work=None,
                         by=str(record.get("by") or "admin"), source_chat=int(home_chat),
-                        source_thread=int(home_thread))
+                        source_thread=int(home_thread),
+                        reason=("the home coordinator did not answer in 10 minutes; "
+                                "code opened a new topic"))
                     if ok:
                         opened += 1
                         await self._clear_route_state(store, repo, number)
+                        await self._refresh_approval_cards()
                     elif not approvals_mod.is_approved(store, repo, number):
                         await approvals_mod.clear_waiting(store, repo, number)
                         await self._clear_route_state(store, repo, number)
@@ -27576,6 +27780,7 @@ class AgentChannel:
             chat_id=tgt_chat, thread_id=int(card.target_thread_id),
             notice=True, address_peers=False)
         await self._sync_card_inbox_link(card)
+        await self._refresh_approval_cards()
         return "Moved."
 
     async def _link_ref_move_card(self, card: cards_mod.Card, user_id: Any) -> str:
@@ -28997,8 +29202,10 @@ class AgentChannel:
                             problem)
                 return "reask"
             target_title = safe_title(self._topic_title(home_chat, target))
+            reason = why or "the home coordinator chose it"
             ok, msg = await self.state_link.link_work_item(
-                target, ref, title=f"#{number} {title}".strip(), by=by)
+                target, ref, title=self._issue_topic_title(number, title), by=by,
+                reason=reason)
             if not ok:
                 if not approvals_mod.is_approved(store, repo, number):
                     await approvals_mod.clear_waiting(store, repo, number)
@@ -29009,7 +29216,7 @@ class AgentChannel:
                 return "reask"
             await approvals_mod.clear_waiting(store, repo, number)
             await self._clear_route_state(store, repo, number)
-            reason = why or "the home coordinator chose it"
+            await self._refresh_approval_cards()
             await self._send_message_notice(
                 f"#{number} is now worked in «{target_title}», because {reason}.",
                 None, chat_id=home_chat, thread_id=home_thread)
@@ -29018,14 +29225,15 @@ class AgentChannel:
             new_title = safe_title(str(answer.get("title") or "").strip())
             if not new_title:
                 return "reask"
+            reason = why or "the home coordinator chose a new topic"
             ok, msg, thread_id, name = await self._open_issue_topic(
                 project, repo, number, new_title, ref, kind=kind, existing_work=None,
                 by=by, source_chat=home_chat, source_thread=home_thread,
-                subject=title)
+                subject=title, reason=reason)
             if ok:
                 await approvals_mod.clear_waiting(store, repo, number)
                 await self._clear_route_state(store, repo, number)
-                reason = why or "the home coordinator chose a new topic"
+                await self._refresh_approval_cards()
                 await self._send_message_notice(
                     f"#{number} is now worked in «{name}», because {reason}.",
                     None, chat_id=home_chat, thread_id=home_thread)

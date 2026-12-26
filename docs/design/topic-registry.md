@@ -119,6 +119,7 @@ A link with `role: work` is a **work item**: a piece of work the swarm assigns a
 | `title` | string | no | transport | Human label, needed when `ref` is not self-explanatory. |
 | `issue` | string | for a PR link | transport | The GitHub issue URL a PR closes or is part of (`Closes`/`Part of`). A move carries only the PRs whose issue moves. |
 | `changed_files` | list of string | no | transport | Paths a merged PR changed, read from GitHub at merge time and used by home's `DETAILS:` view (#1019). |
+| `reason` | string (one line, at most 240 characters) | no | lease holder | Why the issue was routed to this topic, from the home coordinator's `ROUTE` line, the admin's `Choose topic`, or code when it opened the topic itself after a timeout (#1020). |
 | `role` | enum `tracking`, `work`, `reference` | yes | transport | How the item relates to the topic: `tracking` the round or umbrella item; `work` an item worked here; `reference` input material (spec, dataset, prior PR). It does **not** say how far the work has got: that is `phase`. |
 | `status` | enum `open`, `closed`, `abandoned` | for `work` | lease holder | Whether the item is still live. `closed` comes from the provider (merged, issue closed) or the coordinator; `abandoned` only from the coordinator or the admin. |
 | `phase` | enum `research`, `design`, `development`, `review`, `qa`, `done`, `blocked` | for `work` | lease holder | Where the work on this item stands. |
