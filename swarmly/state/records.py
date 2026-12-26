@@ -27,7 +27,8 @@ LINK_STATUS = ("open", "closed", "abandoned")
 PHASES = ("research", "design", "development", "review", "qa", "done", "blocked")
 EFFORTS = ("low", "medium", "high", "xhigh", "max", "default")
 MODEL_SOURCES = ("profile", "topic")
-CHANGE_FIELDS = ("role", "model", "effort", "status", "phase", "assignees")
+CHANGE_FIELDS = ("role", "model", "effort", "status", "phase", "assignees",
+                 "subject")
 ROTATION_REASONS = ("drift", "turns", "age", "admin")
 SCHEDULE_ACTIONS = ("bot.pause", "bot.resume", "bot.offline")
 SCHEDULE_ON_MISS = ("skip_notify",)
@@ -141,6 +142,8 @@ class Link(Record):
     title: str = ""
     #: The GitHub issue a PR link belongs to (full issue URL); empty for legacy links.
     issue: str = ""
+    #: Paths a merged PR changed, from the provider (#1019); empty when not recorded.
+    changed_files: List[str] = field(default_factory=list)
     status: Optional[str] = None
     phase: Optional[str] = None
     phase_at: Optional[str] = None
@@ -216,6 +219,10 @@ class Topic(Record):
     status: str
     opened_by: str
     opened_at: str
+    #: One short sentence about the topic's main subject (#1019); untrusted when from GitHub.
+    subject: str = ""
+    #: Where the subject came from: ``github``, ``coordinator`` or ``admin`` (#1019).
+    subject_source: str = ""
     last_activity: str = ""
     closed_at: Optional[str] = None
     links: List[Link] = field(default_factory=list)
@@ -232,6 +239,12 @@ class Topic(Record):
 
     def validate(self) -> None:
         _check("status", self.status, TOPIC_STATUS, optional=False)
+        _check("subject_source", self.subject_source,
+               ("", "github", "coordinator", "admin"))
+        if self.subject and (len(self.subject) > 240 or "\n" in self.subject
+                             or "\r" in self.subject):
+            raise RecordError(f"topic {self.topic_id}: subject must be one line of at most "
+                              "240 characters")
         seen = set()
         for link in self.links:
             if link.id in seen:

@@ -14,7 +14,8 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
 from swarmly.state import keys as K
 from swarmly.state.approvals import is_approved, parse_github_item
-from swarmly.state.links import AssignLine, LinkLine, PhaseLine, parse_ref
+from swarmly.state.links import (SUBJECT_CAP, AssignLine, LinkLine, PhaseLine,
+                                 SubjectLine, clean_subject, parse_ref)
 from swarmly.state.records import (PHASES, Assignment, Binding, Change, Link, RecordError,
                                    Topic, now_iso)
 
@@ -103,12 +104,33 @@ class RegistryOps:
                     done.append(self._assign(topic, line, by))
                 elif isinstance(line, PhaseLine):
                     done.append(self._phase(topic, line.ref, line.phase, by))
+                elif isinstance(line, SubjectLine):
+                    done.append(self._subject(topic, line, by))
             except (RecordError, ValueError) as exc:
                 done.append(f"refused: {exc}")
         return done
 
     def _stamp(self) -> str:
         return now_iso(self.clock)
+
+    def _subject(self, topic: Topic, line: SubjectLine, by: str) -> str:
+        """Set the topic's main subject, kept as untrusted unless the admin wrote it."""
+        if self.is_home(topic.topic_id):
+            raise ValueError("the home topic has no subject")
+        text = clean_subject(line.text)
+        if not text:
+            raise ValueError("SUBJECT needs one short sentence")
+        if len(text) > SUBJECT_CAP:
+            raise ValueError(f"subject is longer than {SUBJECT_CAP} characters")
+        source = "admin" if str(by or "").strip().lower().startswith("admin") \
+            else "coordinator"
+        old = topic.subject
+        if old == text and topic.subject_source == source:
+            return "subject unchanged"
+        topic.history.append(Change(at=self._stamp(), field="subject", old=old or None,
+                                    to=text, by=by))
+        topic.subject, topic.subject_source = text, source
+        return f"subject: {text[:80]}"
 
     def _require_approval(self, repo: str, number: int, *, label: str = "") -> None:
         """Refuse an unapproved GitHub item (#967): LINK work/tracking, ASSIGN, PHASE."""

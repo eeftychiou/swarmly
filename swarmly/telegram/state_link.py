@@ -1593,7 +1593,7 @@ class StateLink:
 
     @staticmethod
     def _encode_request_lines(lines: list) -> List[Dict[str, Any]]:
-        from swarmly.state.links import AssignLine, LinkLine, PhaseLine
+        from swarmly.state.links import AssignLine, LinkLine, PhaseLine, SubjectLine
         rows: List[Dict[str, Any]] = []
         for line in lines:
             if isinstance(line, LinkLine):
@@ -1605,11 +1605,14 @@ class StateLink:
             elif isinstance(line, PhaseLine):
                 rows.append({"kind": "phase", "ref": str(line.ref),
                              "phase": str(line.phase)})
+            elif isinstance(line, SubjectLine):
+                rows.append({"kind": "subject", "text": str(line.text)})
         return rows
 
     @staticmethod
     def _decode_request_lines(payload: Dict[str, Any]) -> Tuple[list, List[Tuple[str, str]]]:
-        from swarmly.state.links import AssignLine, LinkLine, PhaseLine
+        from swarmly.state.links import (SUBJECT_CAP, AssignLine, LinkLine, PhaseLine,
+                                         SubjectLine, clean_subject)
         from swarmly.state.links import describe_line
         from swarmly.state.records import LINK_ROLES, PHASES
         lines: list = []
@@ -1656,6 +1659,12 @@ class StateLink:
                                       f"unknown phase {phase!r}" if ref else "malformed PHASE"))
                     continue
                 lines.append(PhaseLine(ref, phase))
+            elif kind == "subject":
+                text = clean_subject(row.get("text"))
+                if not text or len(text) > SUBJECT_CAP:
+                    malformed.append((f"SUBJECT: {row.get('text')!r}", "malformed SUBJECT"))
+                    continue
+                lines.append(SubjectLine(text))
         return lines, malformed
 
     async def _write_request(self, chat_id: int, thread_id: int, lines: list,
@@ -1716,6 +1725,22 @@ class StateLink:
                 await self._ensure_inherited_approvals(
                     topic, lines, ops.repo_for(topic)
                     or self.registry._repo(thread_id) or "")
+                from swarmly.state.links import SubjectLine, describe_line
+                admin_source = str(by or "").strip().lower().startswith("admin:")
+                coordinators = ({K.norm(x) for x in
+                                 self._topic_coordinator_aliases(chat_id, thread_id)}
+                                if not admin_source else set())
+                if any(isinstance(line, SubjectLine) for line in lines) and not admin_source \
+                        and K.norm(by) not in coordinators:
+                    kept = []
+                    for line in lines:
+                        if isinstance(line, SubjectLine):
+                            refusals.append((describe_line(line),
+                                             "only the topic's coordinator or the admin "
+                                             "changes its subject"))
+                        else:
+                            kept.append(line)
+                    lines = kept
                 start = len(topic.history)
                 done = ops.apply(topic, lines, by)
                 refused_done_items = self._refused_phase_done_items(topic, lines, done)
@@ -2015,8 +2040,10 @@ class StateLink:
                     continue
                 lines, malformed = self._decode_request_lines(value)
                 actor = str(value.get("by") or alias).strip()
+                from swarmly.state.links import SubjectLine
+                only_subject = bool(lines) and all(isinstance(l, SubjectLine) for l in lines)
                 if not actor or len(actor) > 64 or any(ch.isspace() for ch in actor) \
-                        or (actor.lower().startswith("admin:") and lines):
+                        or (actor.lower().startswith("admin:") and not only_subject):
                     actor = alias
                 handles = [str(h) for h in value.get("handles") or () if str(h)]
                 ok = await self._apply_topic_lines(chat, topic, lines, handles, actor,
@@ -3003,6 +3030,57 @@ class StateLink:
         """The open topic whose work link already holds *ref*, or None."""
         return self._open_work_topic(ref)
 
+    async def set_topic_subject(self, thread_id: int, subject: str, *,
+                                by: str = "admin", source: str = "github") -> bool:
+        """Set a topic's main subject from the issue when it opens (lease holder, #1019)."""
+        store = self.store
+        if store is None or not getattr(store, "ready", False) or thread_id is None \
+                or not store.holds_lease():
+            return False
+        from swarmly.state.links import SUBJECT_CAP, clean_subject
+        from swarmly.state.records import Change, RecordError, Topic, now_iso
+        text = clean_subject(subject)
+        if not text or len(text) > SUBJECT_CAP:
+            return False
+        async with self.topic_lock:
+            await store.refresh()
+            current = store.read(K.topic(int(thread_id)))
+            if not isinstance(current, dict):
+                return False
+            try:
+                topic = Topic.from_dict(current)
+            except RecordError:
+                return False
+            old = topic.subject
+            topic.subject, topic.subject_source = text, str(source or "github")
+            topic.history.append(Change(at=now_iso(self.clock), field="subject",
+                                        old=old or None, to=text, by=by))
+            result = await store.write(K.topic(int(thread_id)),
+                                       Topic.from_dict(topic.to_dict()).to_dict())
+            return bool(getattr(result, "applied", result))
+
+    def note_admin_subject(self, chat_id: int, thread_id: Optional[int], subject: str,
+                           author_id: Optional[int] = None) -> bool:
+        """The admin's ``/topic subject``: applied here as holder, else requested (#1019)."""
+        store = self.store
+        if store is None or not store.ready or thread_id is None \
+                or int(chat_id) != int(self.channel.config.identity.home_channel_id or 0):
+            return False
+        from swarmly.state.links import SUBJECT_CAP, SubjectLine, clean_subject
+        text = clean_subject(subject)
+        if not text or len(text) > SUBJECT_CAP:
+            return False
+        line = SubjectLine(text)
+        by = f"admin:{author_id}" if author_id is not None else "admin"
+        if store.holds_lease():
+            self._spawn(self._apply_topic_lines(chat_id, int(thread_id), [line], [],
+                                                by, [], wake=False))
+            return True
+        if self._may_coordinate_topic(chat_id, int(thread_id)):
+            self._spawn(self._write_request(chat_id, int(thread_id), [line], [], by, []))
+            return True
+        return False
+
     async def link_work_item(self, thread_id: int, ref: str, *,
                              title: str = "", by: str = "admin") -> Tuple[bool, str]:
         """Link *ref* as open work in *thread_id* (admin approval and duplicate checks apply)."""
@@ -3471,12 +3549,19 @@ class StateLink:
         order = sorted(wanted, key=lambda ref: (self._github_checked.get(ref, float("-inf")),
                                                 ref))
         by_topic: Dict[int, Dict[Any, Any]] = {}
+        files_by_ref: Dict[str, List[str]] = {}
+        list_files = getattr(client, "pr_changed_files", None)
         for ref in order[:self.GITHUB_MAX_ITEMS]:
             repo, number, places = wanted[ref]
             self._github_checked[ref] = self.clock()
             answer = await asyncio.to_thread(client.ref_kind_state, repo, number)
             for topic_id, link_id in places:
                 by_topic.setdefault(topic_id, {})[link_id] = answer
+            if answer == ("merged", True) and callable(list_files):
+                found_files = await asyncio.to_thread(list_files, repo, number)
+                if isinstance(found_files, (list, tuple)):
+                    files_by_ref[ref] = [str(path)[:200] for path in found_files
+                                         if str(path or "").strip()][:200]
         for topic_id, states in sorted(by_topic.items()):
             async with self.topic_lock:
                 await store.refresh()
@@ -3506,6 +3591,8 @@ class StateLink:
                     elif state == "open" and is_pr and \
                             link.phase in ("research", "design", "development"):
                         phase = "review"
+                    if state == "merged" and is_pr and str(link.ref or "") in files_by_ref:
+                        link.changed_files = list(files_by_ref[str(link.ref or "")])
                     if (phase, status) == (link.phase, link.status):
                         if relabelled:
                             link.updated_by, link.updated_at = "github", stamp

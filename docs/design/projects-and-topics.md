@@ -162,15 +162,27 @@ builds the note from the store, the issue and its PRs. The admin can send `/inst
 `/handover` or `/report` or a plain directive line; a coordinator writes the same lines in its
 reply, and the admin's own message is attached word for word when that is the source.
 
-**Home coordinator (slice 5, #983).** Code builds a topic table from the stored open topics on
-each read, one line per topic with its open items, waits, last activity and coordinator session
-size from the last-turn input tokens each bot records. A home coordinator answers a waiting
-approved issue with `ROUTE: #N new — <title> | <why>` or `ROUTE: #N to <topic id> | <why>`;
-code checks it at that moment: the issue is approved, the target is an open topic of the same
-project and not home, and the hourly new-topic limit applies. With no valid ROUTE in 10 minutes
-code opens one new topic itself, and a late answer changes nothing; a chosen topic that closes
-first leaves the issue waiting and home is asked again. Home normally sends an issue filed from
-a topic back there unless it is complicated or that topic is closed, blocked or too full. After
+**Home coordinator (slice 5, #983; overview #1019).** Code builds a topic overview from the
+stored open topics on each read, one line per topic with its main subject (set from the issue
+at open, kept current by the topic coordinator's `SUBJECT:` line or `/topic subject` from the
+admin), tracking issue, open work items with phases and assignees, finished issues newest
+first with short titles and a count of the rest, waits, last activity, and the coordinator
+session's fullness — the input tokens of the last model call against the known context limit
+of that bot's model, or `session unknown` when either is unknown. GitHub titles and subjects
+are marked as untrusted data. The overview is capped at 6,000 characters, full lines for
+topics with open work or activity in the last 6 hours and shorter lines for older ones, and it
+says when it shortened or dropped something. A home coordinator answers a waiting approved
+issue with `ROUTE: #N new — <title> | <why>` or `ROUTE: #N to <topic id> | <why>`; code
+checks it at that moment: the issue is approved, the target is an open topic of the same
+project and not home, and the hourly new-topic limit applies. The routing prompt carries the
+design's reuse rules (a new topic is the default; reuse for a filed-from origin, the same code
+or the same tracking issue, when the topic has fewer than three open work items, is not blocked
+and is under about 60% full) and code offers matching candidate topics. Home can reply
+`DETAILS: <topic id>` to read one topic's stored details — links with phases, open questions,
+the latest report or handover note, and the files its merged PRs changed — in home, starting no
+turn in that topic. With no valid ROUTE in 10 minutes code opens one new topic itself, and a
+late answer changes nothing; a chosen topic that closes first leaves the issue waiting and
+home is asked again. After
 creating an issue a bot adds `FILED: #N`; code records the topic where that reply ran only
 after checking a swarm GitHub account created the issue, and home gets it as a hint only (a
 claim in the issue text gives none). Work links and assignments in home are refused, and only
@@ -272,12 +284,15 @@ The brief lists only the project’s own topics and links, skipping closed and a
 | `/topic new <title> [project] [coordinator @bot]` | admin | Open a topic, optionally bound and with a chosen coordinator. Counts against the hourly cap. |
 | `/topic assign <bot> <role>[,...]` | admin | Add an agent to this project topic, and to the project if new. |
 | `/topic unassign <bot>` | admin | Remove an agent from this topic only. |
+| `/topic subject <sentence>` | admin | Change a topic's main subject (starts from the issue at open; the topic coordinator's `SUBJECT:` line also updates it). |
 | `/monitor@bot <project> on\|off` | admin | GitHub monitoring for a project. |
 | `/where` | anyone | Kind, project, repo, folder, worktree, agents, roles, coordinator. |
 | `/instruct <ref> <text>` | admin | Home→topic INSTRUCT, refused on an unapproved issue. |
 | `/handover <ref>` | admin | Home→topic HANDOVER request, tracked as an owed row. |
 | `/report <ref> done\|blocked\|question [text]` | admin | Topic→home report; done updates only, blocked/question wakes home. |
 | `ROUTE: #N new — <title> \| <why>` / `ROUTE: #N to <topic id> \| <why>` | home coordinator reply | Chooses the topic for a waiting approved issue; code validates and carries it out. |
+| `DETAILS: <topic id>` | home coordinator reply | Returns one topic's stored details in home; starts no turn in that topic. |
+| `SUBJECT: <sentence>` | topic coordinator reply | Updates the topic's main subject. |
 | `FILED: #N` | bot reply | Records the topic an issue came from after checking a swarm GitHub account created it; home gets it as a hint only. |
 
 ### Settings retired or changed

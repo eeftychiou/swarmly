@@ -150,7 +150,9 @@ even when another bot holds the project lease; while it is down the swarm lease 
 records one stand-in, and the role returns when it comes back. `/topic link <key>`
 is an alias of `/project bind <key>`. Inside a project topic, `/topic assign` adds a bot to
 that topic's roster and project with those roles, and `/topic unassign` removes it from that
-topic only. `/topic #N` pins issues or PRs to the topic. Inside a work topic with open work
+topic only. `/topic #N` pins issues or PRs to the topic. `/topic subject <sentence>` sets the
+topic's main subject (the coordinator can also keep it current with a `SUBJECT:` line); it
+starts from the issue when the topic opens. Inside a work topic with open work
 items, bare `/topic` or `/topics@bot` also offers a button card to move an item (with its phase,
 assignees, its PRs, and owed rows) atomically to another topic by title; when a bot's `LINK: #N
 as work` is refused because another topic holds it, a **Move here** / **Link as reference**
@@ -257,15 +259,25 @@ new topics still applies; an issue over it waits. Turning it on asks for a secon
 - Commands: `/project home <key>`, `/project home-coordination <key> on|off`
 Home's coordinator oversees the project and does no work there: only it takes turns in the
 home topic, and work links and assignments there are refused. On each read code builds a topic
-table from the store with one line per open topic (items, phase and assignee, waits, activity,
-and the coordinator session size from each bot's last-turn input tokens). For a waiting
-approved issue home replies `ROUTE: #N new — <title> | <why>` or
-`ROUTE: #N to <topic id> | <why>`; code checks at that moment that the issue is approved, the
-target is an open topic of the same project and not home, and the five-new-topics hourly limit
-applies. With no valid ROUTE in 10 minutes code opens one new topic itself, and a late answer
-changes nothing; if the chosen topic closes first the issue goes back to waiting and home is
-asked again. Home normally sends an issue filed from a topic back there unless it is
-complicated or that topic is closed, blocked or too full. A bot that creates an issue adds
+table from the store with one line per open topic: its main subject (set from the issue at
+open, kept current with the coordinator's `SUBJECT:` line or `/topic subject`), tracking
+issue, open work items (phase and assignee), finished issues newest first with short titles
+and a count of the rest, waits, activity, and the coordinator session size at its last model
+call against the model's known context window (`session unknown` when either is unknown).
+GitHub titles and subjects are marked as untrusted data. The overview is capped (6,000
+characters): topics with open work or recent activity get full lines, older ones shorter
+lines, and it says when it shortened something. For a waiting approved issue home replies
+`ROUTE: #N new — <title> | <why>` or `ROUTE: #N to <topic id> | <why>`; a new topic is the
+default, and home reuses one only when the issue came from it, touches the same code or
+belongs to the same tracking issue, and that topic has fewer than three open work items, is
+not blocked and is under about 60% full; a complicated issue gets its own topic. Code offers
+matching candidates. Home can reply `DETAILS: <topic id>` to read one topic's stored details
+(links with phases, open questions, latest report or handover note, and the files its merged
+PRs changed) in home without waking it. Code checks the ROUTE line at that moment that the
+issue is approved, the target is an open topic of the same project and not home, and the
+five-new-topics hourly limit applies. With no valid ROUTE in 10 minutes code opens one new
+topic itself, and a late answer changes nothing; if the chosen topic closes first the issue
+goes back to waiting and home is asked again. A bot that creates an issue adds
 `FILED: #N` to its reply; code records the origin topic only after checking a swarm GitHub
 account created the issue, and home gets it as a hint only — a claim in the issue text gives
 no hint. Home's session restarts after 30 minutes without a message, 15 turns or 60,000 input

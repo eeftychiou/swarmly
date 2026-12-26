@@ -110,13 +110,15 @@ applies outside explicit windows. Both commands are admin-only and answered by t
 | `/phase <ref\|L1> <phase>` | yes | Moves a work item: `research`, `design`, `development`, `review`, `qa`, `done`, `blocked`. GitHub also moves linked items by itself (open PR → review, merged → done). |
 | `/topic new <title> [project] [coordinator @bot]` | yes | Opens a new topic, admin only, from anywhere: an orphan without a project, or bound to the named active project (its key, repository or short repository name). It uses the same open path as the Open button on a card: the new topic gets the project's worktree and dev environment and a first message naming the project, folder, agents and coordinator, and no model turn; counts against the hourly cap of 5. With a project, an optional coordinator chooses the topic's coordinator from the project's members (`coordinator @bot`, `coordinator=@bot`, or a bare `@bot`); without one the topic inherits the project's coordinator, and topics opened by Approve inherit it too. The topic routes messages, GitHub events, assignments and its merge step to that coordinator even when another bot holds the project lease; if it is down the swarm lease holder records one stand-in and the role returns when it comes back. A multi-word title works as written; quote it when its last word could read as a project (`/topic new "Fix the CI"`). The last argument names the project when it matches one (key, repository or short repository name) or looks like a repository (`o/r`). Unknown or inactive projects, an unknown/non-member coordinator, a missing title and non-admins are refused with the reason and change nothing. |
 | `/topic #N …` | yes | The same as `/link #N` for each item: these issues/PRs live in this topic, and replies about them are posted here. When an item is already open work in another topic, `/topic #N` moves it here atomically with a one-line notice in both topics. Inside a work topic with open work items, bare `/topic` or `/topics@bot` also posts an interactive move card (pick item → pick target topic by title → **Confirm move**), and a refused bot `LINK: #N as work` posts a **Move here** / **Link as reference** / **Leave it there** card in the requesting topic (with a link in Admin inbox when bound) that atomically moves the item, its phase, assignees, its PRs, and owed rows while leaving a `reference` link in the old topic. If an existing record already holds two open work links for one item, the lease holder lists them on one card and the admin picks the topic that keeps each (every button names its issue number and topic); other topics become references. |
+| `/topic subject <one short sentence>` | yes | Changes this topic's main subject (one line, up to 240 characters): the admin sets it here, and the topic's coordinator keeps it current with a `SUBJECT: <sentence>` reply line. When a topic is opened for an issue the subject starts from the issue title; subjects copied from GitHub are shown as untrusted data. Writes go through the store lease holder, so a non-holder coordinator's admin command is applied on the holder's next beat. |
 | `/topic link <key>` | yes | Inside an orphan topic: an alias of `/project bind <key>`; creates the topic's project worktree and dev environment before the next turn. |
 | `/topic assign <bot> <role>[,…]` | yes | Inside a project topic: adds the bot to this topic's agent roster with those roles (and to the project if it is not yet a member, but to no other topic). The role rules (one coordinator, no coordinator + developer) are checked inside the project record's CAS. |
 | `/topic unassign <bot>` | yes | Inside a project topic: removes the bot from this topic's agent roster only; the project still lists it. |
 
 These work inside a topic, and only `/topic` is in the `/` menu. The coordinator records the
 same things with lines in its replies: `LINK: …`, `ASSIGN: @bot <ref|L1> as <role>`,
-`PHASE: <ref|L1> <phase>`. A coordinator that does not hold the state store's lease writes
+`PHASE: <ref|L1> <phase>`, and `SUBJECT: <one short sentence>` (the topic's coordinator or the
+admin, never a developer's line). A coordinator that does not hold the state store's lease writes
 those lines as a request under that bot's own store key; the lease holder checks and applies
 them on its beat, reporting refusals in the topic. A work item has at most one open work link;
 a second developer is refused while one is already assigned, and a PR link records the issue
@@ -150,19 +152,32 @@ reference, and an unapproved INSTRUCT are refused with the reason and change not
 
 ## Home coordinator (#983)
 
-Code builds a **topic table** from the shared state store on each read, one line per open
-topic of the project: title and id, open work items with phase and assignee, waits, last
-activity and the coordinator session size from the input tokens each bot records for its last
-turn. `check` warns when `limits.max_parallel_turns` is 1, because home cannot answer while
-its bot is busy in a topic.
+Code builds a **topic overview** from the shared state store on each read, one line per open
+topic of the project: title and id; its main subject (set from the issue when the topic opens,
+kept current by the topic coordinator's `SUBJECT:` line, changeable by the admin with
+`/topic subject`); its tracking issue; open work items with phase and assignee; its finished
+issues, newest first with short titles and a count of the rest; waits; last activity; and the
+coordinator session's fullness. Fullness is the input tokens of the session at its **last
+model call**, measured against the known context window of that bot's model — if the size or
+the model's limit is not known it says `session unknown`, never a guess. GitHub titles and
+subjects are marked as untrusted data. The overview is capped at 6,000 characters: topics with
+open work or activity in the last 6 hours get full lines, older ones get shorter lines, and
+the block says when it shortened or dropped anything. `check` warns when
+`limits.max_parallel_turns` is 1, because home cannot answer while its bot is busy in a topic.
 
 The **home coordinator** replies to a waiting approved issue with one line:
 `ROUTE: #N new — <topic title> | <why>` or `ROUTE: #N to <topic id> | <why>`. Code checks it at
 that moment (approved, open same-project topic, not home, topic limit) and carries it out; no
 valid line in 10 minutes opens one new topic and a late answer changes nothing; a chosen topic
-that closes first leaves the issue waiting and home is asked again. Home normally sends an issue
-filed from a topic back there unless it is complicated or that topic is closed, blocked or too
-full. After creating an issue a bot writes `FILED: #N`; code records the topic where that reply
+that closes first leaves the issue waiting and home is asked again. The routing prompt carries
+the reuse rules: a new topic is the default; reuse an existing topic only when the issue came
+out of it (filed from it), touches the same code, or belongs to the same tracking issue, and
+that topic has fewer than three open work items, is not blocked and is less than about 60%
+full; a complicated issue gets its own topic even when related. Code also offers matching
+topics as candidates with the reason. Before deciding, home can reply `DETAILS: <topic id>` to
+read one topic's stored details — links with phases, open questions, the latest report or
+handover note, and the files its merged PRs changed — returned in home without waking that
+topic. After creating an issue a bot writes `FILED: #N`; code records the topic where that reply
 ran only after checking a swarm GitHub account created the issue, and home gets it as a hint
 only — a claim in the issue text gives no hint. Only the home coordinator takes turns in home,
 and work links and assignments there are refused. Home's session restarts after 30 minutes
