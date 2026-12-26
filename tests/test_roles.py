@@ -493,6 +493,20 @@ class TestRoleTrustAndRobustness(unittest.TestCase):
             self.assertEqual(AgentConfig.load(path).role().name, "lead")
 
 
+class TestTheCoordinatorRebriefsOwnersAndReportsTheNextDecision(unittest.TestCase):
+    """#1027: #1023 dropped these two coordinator rules; a later trim must not repeat that."""
+
+    def test_the_role_says_to_rebrief_owners_on_scope_changes(self):
+        instructions = flat("coordinator")
+        self.assertIn("Re-brief owners on scope changes", instructions)
+
+    def test_the_round_report_says_what_the_human_decides_next(self):
+        instructions = flat("coordinator")
+        # Both the report rule and the "decides next" item belong to the same point 8.
+        report = instructions.split("A round ends with a report", 1)[1].split("Never reopen", 1)[0]
+        self.assertIn("what the human decides next", report)
+
+
 class TestTheCoordinatorActsInTheTurnThatUnblocksIt(unittest.TestCase):
     """Issue #26: the coordinator role says to act in the turn that brings the last missing
     piece, so a round cannot stall on "I'll merge once X is back"."""
