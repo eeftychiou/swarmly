@@ -418,6 +418,48 @@ class ConflictWakeAndCardTests(ConflictCase):
             self.assertEqual(len(adapter.prompts), 1, adapter.prompts)
 
 
+    def test_a_card_becoming_conflicting_cancels_a_pending_undo_and_refuses(self):
+        from swarmly.telegram.channel import ControlRefused
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            watcher, project = self.watcher(tmp, channel,
+                                            [pr_row(mergeable="MERGEABLE")])
+            self.poll(watcher, project, [pr_row(mergeable="MERGEABLE")])
+            card = self.cards_for_pr(channel)[0]
+            asked = {}
+            run(channel.handle_control_press(
+                cp.Press(user_id=ADMIN_ID, data=ac.callback_data(card.request), at=1000.0),
+                observed=asked))
+            self.assertNotEqual(asked.get("verdict"), cp.REFUSED)
+            self.assertIsNotNone(channel._approval_pending(card))
+            self.assertEqual(channel._approvals, {})
+
+            # The PR becomes conflicting before the 15s Undo window ends.
+            self.poll(watcher, project, [pr_row(mergeable="CONFLICTING")])
+            self.assertTrue(card.request.conflict)
+            self.assertIsNone(channel._approval_pending(card))
+            labels = [b["text"] for row in ac.keyboard(card.request) for b in row
+                      if "text" in b]
+            self.assertNotIn(ac.APPROVE_LABEL, labels)
+            self.assertNotIn(ac.UNDO_LABEL, labels)
+            wakes = list(channel._wakes)               # the one conflict wake
+            run(channel._approvals_tick(now=1020.0))
+            self.assertEqual(channel._approvals, {})   # the window passed, nothing recorded
+            self.assertEqual(channel._wakes, wakes)
+
+            # Direct entry points also refuse a conflicting head.
+            with self.assertRaises(ControlRefused):
+                run(channel._start_approval_card(card.key))
+            card.extra["approve_pending"] = {"at": 1000.0, "apply_at": 1001.0,
+                                             "head": HEAD.lower(), "by": str(ADMIN_ID)}
+            edits = len(channel.bot.edits)
+            reply = run(channel._apply_pending_approval(card.key, now=1030.0))
+            self.assertIn("conflict", reply.lower())
+            self.assertEqual(len(channel.bot.edits), edits)   # no "did not take effect" edit
+            self.assertIsNone(channel._approval_pending(card))
+            self.assertEqual(channel._approvals, {})
+
+
 class ConflictCardUnitTests(unittest.TestCase):
     def request(self, **kw):
         data = dict(repo=REPO, head=HEAD, branch="reasonix/1019-topic-overview",
