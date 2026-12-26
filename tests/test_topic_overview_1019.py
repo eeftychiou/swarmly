@@ -354,7 +354,9 @@ class TopicOverviewTests(OverviewCase):
             await store.claim_lease(10 ** 6)
             await self.seed_project(store)
             await store.refresh()
-            now = self.clock()
+            # Keep the 30-day-old timestamps positive on Windows (time.gmtime rejects
+            # negative epochs on that platform).
+            now = max(self.clock(), 1_700_000_000.0)
             ids = []
             record = store.read(K.project("app")) or {}
             topics = list(record.get("topics") or [])
