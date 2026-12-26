@@ -79,6 +79,8 @@ from swarmly.telegram.config import (EFFORT_LEVELS, MAX_PARALLEL_TURNS, MAX_REPL
                                      stall_seconds_problem)
 from swarmly.telegram import native as native_cli
 from swarmly.telegram import topic_filter
+from swarmly.telegram import topics_button as topics_btn
+from swarmly.state import keys as K
 from swarmly.telegram.poll import bus_poll_once
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -7645,7 +7647,9 @@ class AgentChannel:
                                             stall_seconds=self.registry_stall_seconds(),
                                             filters=filters, projects=projects,
                                             home_chat_id=self.config.identity.home_channel_id,
-                                            owed=owed)
+                                            owed=owed,
+                                            needs_admin=self._topics_admin_needed(now=moment),
+                                            running=self._topics_running_ids())
         except Exception:                          # noqa: BLE001 - a page without topics
             logger.warning("web dashboard: the registry is not readable", exc_info=True)
             registry = {"ready": False, "topics": []}
@@ -24581,6 +24585,16 @@ class AgentChannel:
             return True, base, f"Home topic for project '{pkey}' is now this topic."
 
         _ok, reply = await self._project_cas_write(store, pkey, build_home)
+        if _ok:
+            try:
+                project = self.effective_projects().get(pkey)
+                if project is not None:
+                    await self._ensure_topics_board(
+                        project, chat=int(event.chat_id), thread=int(event.thread_id),
+                        probe=False, require_pin=False)
+            except Exception:                      # noqa: BLE001 - the command still holds
+                logger.warning("topics button: could not create after /project home",
+                               exc_info=True)
         if _ok and survey["due"]:
             self._start_project_survey(pkey, int(event.chat_id), int(event.thread_id))
         return reply
@@ -27969,6 +27983,586 @@ class AgentChannel:
         await self._send_topic_card(move_card, self._topic_card_text(move_card))
         self._save_topic_cards()
         return f"Move #{number}: choose the target topic."
+
+    # -- the pinned Topics button in each project's home topic (#1022) -------------------
+    def _topics_boards_path(self) -> Optional[Path]:
+        return _state_file(self.config, "topics-buttons")
+
+    def _topics_boards(self) -> Dict[str, Dict[str, Any]]:
+        cached = getattr(self, "_topics_boards_cache", None)
+        if isinstance(cached, dict):
+            return cached
+        path = self._topics_boards_path()
+        raw_data = load_state(path, "topics buttons") if path is not None else {}
+        boards: Dict[str, Dict[str, Any]] = {}
+        raw = raw_data.get("boards") if isinstance(raw_data, dict) else None
+        if isinstance(raw, dict):
+            for key, value in raw.items():
+                if not isinstance(value, dict):
+                    continue
+                pkey = str(key or "").strip()
+                if not pkey:
+                    continue
+                try:
+                    chat_id = int(value.get("chat_id") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if not chat_id:
+                    continue
+                thread_id = value.get("thread_id")
+                try:
+                    thread_id = int(thread_id) if thread_id is not None else None
+                except (TypeError, ValueError):
+                    thread_id = None
+                try:
+                    message_id = int(value.get("message_id") or 0)
+                except (TypeError, ValueError):
+                    message_id = 0
+                rows = value.get("rows")
+                if not isinstance(rows, list):
+                    rows = topics_btn.initial_markup(pkey)
+                boards[pkey] = {
+                    "chat_id": chat_id,
+                    "thread_id": thread_id,
+                    "message_id": message_id,
+                    "text": str(value.get("text") or topics_btn.initial_text(pkey)),
+                    "rows": rows,
+                }
+        self._topics_boards_cache = boards
+        return boards
+
+    def _save_topics_boards(self) -> None:
+        path = self._topics_boards_path()
+        if path is None:
+            return
+        boards = getattr(self, "_topics_boards_cache", None) or {}
+        try:
+            save_state(path, {"boards": dict(boards)}, "topics buttons")
+        except Exception:                          # noqa: BLE001 - state write never fatal
+            logger.warning("topics button: could not save %s", path, exc_info=True)
+
+    def _topics_button_capable(self, *, require_pin: bool = True) -> bool:
+        bot = getattr(self, "bot", None)
+        return bool(bot is not None
+                    and callable(getattr(bot, "send_message", None))
+                    and callable(getattr(bot, "edit_message_text", None))
+                    and (not require_pin
+                         or callable(getattr(bot, "pin_chat_message", None))))
+
+    def _topics_button_coordinator(self, project: Any, chat_id: int,
+                                   thread_id: Optional[int]) -> bool:
+        """Whether this bot is the one that keeps this project's home Topics message."""
+        me = str(self.config.identity.alias or "").strip().lstrip("@").lower()
+        try:
+            route = str(self.routing_coordinator(int(chat_id), thread_id) or "").strip()
+        except Exception:                          # noqa: BLE001 - unknown routing
+            route = ""
+        if route and route.lstrip("@").lower() == me:
+            return True
+        try:
+            if callable(getattr(self, "is_coordinator", None)) and self.is_coordinator():
+                return True
+        except Exception:                          # noqa: BLE001
+            pass
+        try:
+            if self._answers_for_swarm():
+                return True
+        except Exception:                          # noqa: BLE001
+            pass
+        return not route
+
+    def _topics_project_ids(self, project: Any) -> List[int]:
+        try:
+            ids = hc.project_topic_ids(self, project)
+        except Exception:                          # noqa: BLE001 - a view, not authority
+            return []
+        out: List[int] = []
+        for tid in ids:
+            try:
+                value = int(tid)
+            except (TypeError, ValueError):
+                continue
+            if value not in out:
+                out.append(value)
+        return out
+
+    def _topics_open_owed_rows(self, now: Optional[float] = None) -> List[Any]:
+        moment = self.presence_clock() if now is None else float(now)
+        rows: List[Any] = []
+        try:
+            rows.extend(self.owed_store().open_rows(now=moment))
+        except Exception:                          # noqa: BLE001 - a view, not authority
+            logger.debug("topics button: owed rows unreadable", exc_info=True)
+        try:
+            rows.extend(row for row in self.state_link.owed_from_store()
+                        if bool(getattr(row, "is_open", True)))
+        except Exception:                          # noqa: BLE001
+            logger.debug("topics button: shared owed rows unreadable", exc_info=True)
+        unique: Dict[Any, Any] = {}
+        for row in rows:
+            unique[getattr(row, "id", id(row))] = row
+        return list(unique.values())
+
+    def _topics_card_topic_id(self, card: Any, all_ids: Set[int],
+                              home_topics: Set[int]) -> int:
+        """The project topic a pending card belongs to, when it names one."""
+        try:
+            direct = int(getattr(card, "thread_id", 0) or 0)
+        except (TypeError, ValueError):
+            direct = 0
+        if direct and direct in all_ids and direct not in home_topics:
+            return direct
+        try:
+            target = int(getattr(card, "target_thread_id", 0) or 0)
+        except (TypeError, ValueError):
+            target = 0
+        if target and target in all_ids and target not in home_topics:
+            return target
+        request = getattr(card, "request", None)
+        if request is None:
+            return 0
+        repo = str(getattr(request, "repo", "") or "").strip()
+        try:
+            number = int(getattr(request, "number", 0) or 0)
+        except (TypeError, ValueError):
+            number = 0
+        if not repo or not number:
+            return 0
+        reader = getattr(getattr(self, "state_link", None), "topic_for_refs", None)
+        if not callable(reader):
+            return 0
+        try:
+            found = reader([f"#{number}"], repo=repo)
+        except Exception:                          # noqa: BLE001 - best effort mapping
+            found = None
+        if not found:
+            return 0
+        try:
+            tid = int(found[1] if isinstance(found, (tuple, list)) else found)
+        except (TypeError, ValueError):
+            return 0
+        return tid if tid in all_ids else 0
+
+    def _topics_admin_needed(self, now: Optional[float] = None) -> Set[int]:
+        """Topic ids with an outstanding Admin inbox action (#1022).
+
+        The same sources as the Admin inbox links: admin-owed rows from the shared owed
+        table, live protected-path approval cards, and open topic cards (approval, choice,
+        move, topic pick), plus any inbox-link target that names a topic.
+        """
+        moment = self.presence_clock() if now is None else float(now)
+        records_by_tid: Dict[int, Dict[str, Any]] = {}
+        home_topics: Set[int] = set()
+        try:
+            projects = self.effective_projects()
+        except Exception:                          # noqa: BLE001
+            projects = {}
+        for project in projects.values():
+            try:
+                home_topic = project_home_topic(project)
+            except Exception:                      # noqa: BLE001
+                home_topic = None
+            if isinstance(home_topic, int):
+                home_topics.add(home_topic)
+        store = self._message_store()
+        for project in projects.values():
+            for tid in self._topics_project_ids(project):
+                if tid in records_by_tid:
+                    continue
+                if tid in home_topics:
+                    continue
+                try:
+                    data = store.read(K.topic(tid)) if store is not None else None
+                except Exception:                  # noqa: BLE001
+                    data = None
+                if isinstance(data, dict):
+                    records_by_tid[tid] = data
+        all_ids = set(records_by_tid)
+        if not all_ids:
+            return set()
+        home_chat = int(self.config.identity.home_channel_id or 0)
+        needed: Set[int] = set()
+        for row in self._topics_open_owed_rows(now=moment):
+            debtor = str(getattr(row, "debtor", "") or "").strip().lower()
+            if debtor != topics_btn.ADMIN:
+                continue
+            for tid, record in records_by_tid.items():
+                if topics_btn.row_belongs(row, record, chat_id=home_chat,
+                                          thread_id=tid, home_chat_id=home_chat):
+                    needed.add(tid)
+                    break
+        for card in (getattr(self, "_approval_cards", None) or {}).values():
+            request = getattr(card, "request", None)
+            if request is None:
+                continue
+            try:
+                if not self._approval_card_live(card):
+                    continue
+            except Exception:                      # noqa: BLE001 - unknown card is not live
+                continue
+            if getattr(request, "kind", "") == approval_mod.RELEASE_KIND:
+                continue
+            tid = self._topics_card_topic_id(card, all_ids, home_topics)
+            if tid:
+                needed.add(tid)
+        for card in (getattr(self, "_topic_cards", None) or {}).values():
+            if not getattr(card, "is_open", False):
+                continue
+            if getattr(card, "kind", "") not in (
+                    cards_mod.APPROVAL, cards_mod.CHOICE, cards_mod.MOVE,
+                    cards_mod.TOPIC_PICK):
+                continue
+            tid = self._topics_card_topic_id(card, all_ids, home_topics)
+            if tid:
+                needed.add(tid)
+        for rec in (getattr(self, "_inbox_links", None) or {}).values():
+            if not isinstance(rec, dict):
+                continue
+            if rec.get("done") or rec.get("delete_pending"):
+                continue
+            for field in ("target_thread_id", "origin_thread_id", "thread_id"):
+                try:
+                    tid = int(rec.get(field) or 0)
+                except (TypeError, ValueError):
+                    continue
+                if tid and tid in all_ids and tid not in home_topics:
+                    needed.add(tid)
+        return needed
+
+    def _topics_running_ids(self) -> Set[int]:
+        home_chat = int(self.config.identity.home_channel_id or 0)
+        if not home_chat:
+            return set()
+        try:
+            projects = self.effective_projects()
+        except Exception:                          # noqa: BLE001
+            return set()
+        all_ids: Set[int] = set()
+        for project in projects.values():
+            all_ids.update(self._topics_project_ids(project))
+        out: Set[int] = set()
+        for tid in all_ids:
+            try:
+                if self._topic_turn_running(home_chat, tid):
+                    out.add(tid)
+            except Exception:                      # noqa: BLE001
+                continue
+        # Working states reported by any bot's snapshot (a peer may hold the turn).
+        try:
+            snapshots = self.control_snapshots(self.presence_clock())
+        except Exception:                          # noqa: BLE001 - page may lack presence
+            snapshots = []
+        for snap in snapshots or ():
+            try:
+                if snap.is_stale(self.presence_clock()):
+                    continue
+            except Exception:                      # noqa: BLE001
+                pass
+            state = str(getattr(snap, "state", "") or "").strip().lower()
+            tokens: List[str] = []
+            for raw_turn in getattr(snap, "turns", ()) or ():
+                if isinstance(raw_turn, (tuple, list)) and raw_turn:
+                    tokens.append(str(raw_turn[0] or "").strip().lower())
+                elif isinstance(raw_turn, dict):
+                    tokens.append(str(raw_turn.get("topic") or "").strip().lower())
+            if not tokens and state in ("busy", "stuck"):
+                tokens.append(str(getattr(snap, "topic", "") or "").strip().lower())
+            for tid in all_ids:
+                if any(token == f"tg-{tid}" or token == str(tid)
+                       or token.endswith(f"-{tid}") for token in tokens if token):
+                    out.add(tid)
+        return out
+
+    def _topics_topic_title(self, home_chat: int, tid: int,
+                            record: Dict[str, Any]) -> str:
+        title = str(record.get("title") or "").strip()
+        if not title:
+            title = str(record.get("subject") or "").strip()
+        if not title:
+            try:
+                title = str(self.topics.name(int(home_chat), int(tid)) or "").strip()
+            except Exception:                      # noqa: BLE001 - best effort
+                title = ""
+        return safe_title(title or f"Topic {int(tid)}")
+
+    def _topics_topic_allowed(self, home_chat: int, tid: int,
+                              home_thread: Optional[int]) -> bool:
+        if home_thread is not None and int(tid) == int(home_thread):
+            return False
+        try:
+            if self._is_admin_inbox(int(home_chat), int(tid)):
+                return False
+        except Exception:                          # noqa: BLE001
+            pass
+        try:
+            if self._is_pulse(int(home_chat), int(tid)):
+                return False
+        except Exception:                          # noqa: BLE001
+            pass
+        return True
+
+    async def topics_board_payload(self, project: Any, *, mode: str = topics_btn.MODE_OPEN,
+                                   page: int = 0,
+                                   now: Optional[float] = None
+                                   ) -> Tuple[str, List[List[Dict[str, Any]]]]:
+        """The Topics view for *project*: text and inline keyboard, from stored records."""
+        moment = self.presence_clock() if now is None else float(now)
+        store = self.state_link.store
+        if store is not None and getattr(store, "ready", False):
+            try:
+                await store.refresh()
+            except Exception:                      # noqa: BLE001 - render what we have
+                logger.debug("topics button: could not refresh the store", exc_info=True)
+        home_chat = int(self.config.identity.home_channel_id or 0)
+        location = self._home_location(project)
+        home_thread = location[1] if location else None
+        needed = self._topics_admin_needed(now=moment)
+        owed = self._topics_open_owed_rows(now=moment)
+        running_ids = self._topics_running_ids()
+        open_entries: List[Dict[str, Any]] = []
+        archived_entries: List[Dict[str, Any]] = []
+        for tid in self._topics_project_ids(project):
+            if not self._topics_topic_allowed(home_chat, tid, home_thread):
+                continue
+            try:
+                data = store.read(K.topic(tid)) if store is not None else None
+            except Exception:                      # noqa: BLE001
+                data = None
+            if not isinstance(data, dict):
+                continue
+            title = self._topics_topic_title(home_chat, tid, data)
+            archived = bool(data.get("archived")) or str(
+                data.get("status") or "").strip().lower() == "archived"
+            info = topics_btn.derive_state(
+                data, owed_rows=owed, admin_needed=tid in needed,
+                running=tid in running_ids, now=moment,
+                chat_id=home_chat, thread_id=tid, home_chat_id=home_chat,
+                fallback_activity=self._topic_archive_activity(data, home_chat, tid))
+            url = topic_link(home_chat, tid) if home_chat else ""
+            entry = {
+                "topic_id": tid,
+                "title": title,
+                "state": info["state"],
+                "open_issues": info["open_issues"],
+                "activity": info.get("activity"),
+                "age_seconds": info.get("age_seconds"),
+                "url": url,
+            }
+            if archived:
+                archived_entries.append(entry)
+            elif str(data.get("status") or "open").strip().lower() == "open":
+                open_entries.append(entry)
+
+        def _sort_key(entry: Dict[str, Any]) -> Tuple[Any, ...]:
+            activity = entry.get("activity")
+            return (0 if entry.get("state") == topics_btn.NEEDS_YOU else 1,
+                    0 if activity is not None else 1,
+                    -float(activity or 0.0))
+
+        open_entries.sort(key=_sort_key)
+        archived_entries.sort(key=_sort_key)
+        return topics_btn.render_view(
+            str(project.key), open_entries, archived_entries,
+            archived_count=len(archived_entries), mode=mode, page=page,
+            home_chat_id=home_chat)
+
+    async def _pin_topics_board(self, chat_id: int, message_id: int) -> None:
+        pin = getattr(getattr(self, "bot", None), "pin_chat_message", None)
+        if not callable(pin):
+            return
+        try:
+            await pin(chat_id=int(chat_id), message_id=int(message_id),
+                      disable_notification=True)
+        except TypeError:
+            try:
+                await pin(chat_id=int(chat_id), message_id=int(message_id))
+            except Exception as exc:               # noqa: BLE001 - unpinned still exists
+                logger.warning("topics button: did not pin: %s", exc)
+        except Exception as exc:                   # noqa: BLE001 - unpinned still exists
+            logger.warning("topics button: did not pin: %s", exc)
+
+    async def _post_topics_board(self, pkey: str, chat_id: int,
+                                 thread_id: Optional[int], *, text: str,
+                                 rows: List[List[Dict[str, Any]]]) -> str:
+        if not self._topics_button_capable(require_pin=False):
+            return ""
+        old = self._topics_boards().get(pkey)
+        if old and (int(old.get("chat_id") or 0) != int(chat_id)
+                    or old.get("thread_id") != thread_id):
+            unpin = getattr(self.bot, "unpin_chat_message", None)
+            if callable(unpin) and old.get("message_id"):
+                try:
+                    await unpin(chat_id=int(old["chat_id"]),
+                                message_id=int(old["message_id"]))
+                except Exception:                  # noqa: BLE001 - best effort
+                    logger.debug("topics button: could not unpin old message", exc_info=True)
+        kwargs: Dict[str, Any] = {
+            "chat_id": int(chat_id),
+            "message_thread_id": thread_id,
+            "text": self.format_outgoing(text),
+            "reply_markup": self._markup(rows),
+            "disable_web_page_preview": True,
+        }
+        try:
+            sent = await self.bot.send_message(**kwargs)
+        except Exception:                          # noqa: BLE001 - a beat must not fail
+            logger.warning("topics button: could not post the Topics message", exc_info=True)
+            return ""
+        mid = getattr(sent, "message_id", sent if isinstance(sent, int) else None)
+        if not isinstance(mid, int):
+            return ""
+        await self._pin_topics_board(chat_id, mid)
+        board = {
+            "chat_id": int(chat_id),
+            "thread_id": thread_id,
+            "message_id": int(mid),
+            "text": text,
+            "rows": rows,
+        }
+        self._topics_boards()[pkey] = board
+        self._save_topics_boards()
+        return "created"
+
+    async def _edit_topics_board(self, pkey: str, board: Dict[str, Any], text: str,
+                                 rows: List[List[Dict[str, Any]]]) -> str:
+        if not self._topics_button_capable(require_pin=False):
+            return ""
+        chat_id = int(board.get("chat_id") or 0)
+        message_id = int(board.get("message_id") or 0)
+        if not chat_id or not message_id:
+            return ""
+        try:
+            await self.bot.edit_message_text(
+                chat_id=chat_id, message_id=message_id,
+                text=self.format_outgoing(text),
+                reply_markup=self._markup(rows),
+                disable_web_page_preview=True)
+        except Exception as exc:                   # noqa: BLE001 - refresh never breaks
+            low = str(exc).lower()
+            if "not modified" in low:
+                if board.get("text") != text or board.get("rows") != rows:
+                    board["text"] = text
+                    board["rows"] = rows
+                    self._save_topics_boards()
+                return "unchanged"
+            gone = ("message to edit not found" in low
+                    or "message_id_invalid" in low
+                    or "message can't be edited" in low
+                    or "message thread not found" in low)
+            if gone:
+                logger.info("topics button: the pinned Topics message is gone (%s); "
+                            "posting again", exc)
+                thread_id = board.get("thread_id")
+                return await self._post_topics_board(
+                    pkey, chat_id, thread_id, text=text, rows=rows)
+            logger.warning("topics button: could not edit the Topics message", exc_info=True)
+            return ""
+        board["text"] = text
+        board["rows"] = rows
+        self._save_topics_boards()
+        return "edited"
+
+    async def _ensure_topics_board(self, project: Any, *, chat: Optional[int] = None,
+                                   thread: Optional[int] = None,
+                                   probe: bool = True,
+                                   require_pin: bool = True) -> str:
+        if not self._topics_button_capable(require_pin=require_pin):
+            return ""
+        pkey = str(getattr(project, "key", "") or "").strip()
+        if not pkey:
+            return ""
+        location = self._home_location(project)
+        if location is None and chat is not None and thread is not None:
+            location = (int(chat), int(thread))
+        if location is None or not location[0] or location[1] is None:
+            return ""
+        chat_id, thread_id = int(location[0]), int(location[1])
+        if not self._topics_button_coordinator(project, chat_id, thread_id):
+            return ""
+        board = self._topics_boards().get(pkey)
+        if (board and int(board.get("chat_id") or 0) == chat_id
+                and board.get("thread_id") == thread_id
+                and int(board.get("message_id") or 0)):
+            if not probe:
+                return "unchanged"
+            text = str(board.get("text") or topics_btn.initial_text(pkey))
+            rows = board.get("rows")
+            if not isinstance(rows, list):
+                rows = topics_btn.initial_markup(pkey)
+            return await self._edit_topics_board(pkey, board, text, rows)
+        return await self._post_topics_board(
+            pkey, chat_id, thread_id, text=topics_btn.initial_text(pkey),
+            rows=topics_btn.initial_markup(pkey))
+
+    async def _refresh_topics_buttons(self, *, now: Optional[float] = None) -> int:
+        """Beat hook: keep each project's pinned Topics button present (#1022)."""
+        if not self._topics_button_capable(require_pin=False):
+            return 0
+        try:
+            projects = self.effective_projects()
+        except Exception:                          # noqa: BLE001 - never kill a beat
+            return 0
+        created = 0
+        for pkey, project in projects.items():
+            try:
+                if not getattr(project, "enabled", True):
+                    continue
+                location = self._home_location(project)
+                if location is None or location[1] is None:
+                    continue
+                board = self._topics_boards().get(str(pkey))
+                has_pin = self._topics_button_capable(require_pin=True)
+                # Without a pin call (a minimal test double) an existing board created by
+                # /project home is still probed and re-posted when deleted; a new board is
+                # only posted on beat when the bot can actually pin it.
+                if board is None and not has_pin:
+                    continue
+                got = await self._ensure_topics_board(
+                    project, probe=True, require_pin=has_pin)
+                if got == "created":
+                    created += 1
+            except Exception:                      # noqa: BLE001 - never kill a beat
+                logger.warning("topics button: refresh failed for %s",
+                               getattr(project, "key", "?"), exc_info=True)
+        return created
+
+    async def handle_topics_button_press(self, data: str, user_id: Any) -> str:
+        """One press on a pinned Topics button: admin-only, edits the same message."""
+        parsed = topics_btn.parse_callback(data)
+        if parsed is None:
+            return "That is not a Topics button."
+        try:
+            is_admin = int(user_id) == int(self.config.identity.admin_user_id)
+        except (TypeError, ValueError):
+            is_admin = False
+        if not is_admin:
+            self.stats.ignored += 1
+            return "Only the admin can use the Topics list."
+        mode, pkey, page = parsed
+        if (self._frozen or self._freeze_ref in SECURITY_FREEZE_REFS
+                or self._is_quarantined(self.config.identity.alias)):
+            logger.info("topics press refused: actor=%s target=%s reason=%s",
+                        user_id, pkey, press_mod.ACTION_REFUSED)
+            return "⛔ This bot is frozen and cannot open the Topics list."
+        project = self.effective_projects().get(pkey)
+        if project is None or not getattr(project, "enabled", True):
+            return f"Unknown project '{pkey}'."
+        location = self._home_location(project)
+        if location is None or location[1] is None:
+            return f"Project '{pkey}' has no home topic."
+        if not self._topics_button_coordinator(project, location[0], location[1]):
+            return "This bot does not manage that project's Topics list."
+        async with self._topic_card_lock:
+            text, rows = await self.topics_board_payload(project, mode=mode, page=page)
+            board = self._topics_boards().get(pkey)
+            if (board and int(board.get("chat_id") or 0) == int(location[0])
+                    and board.get("thread_id") == location[1]
+                    and int(board.get("message_id") or 0)):
+                got = await self._edit_topics_board(pkey, board, text, rows)
+                return "Topics refreshed." if got else "Could not refresh the Topics list."
+            got = await self._post_topics_board(
+                pkey, int(location[0]), location[1], text=text, rows=rows)
+            return "Topics refreshed." if got else "Could not post the Topics list."
 
     # -- topic archive (#1021) -----------------------------------------------------------
     def _topic_turn_running(self, chat_id: int, thread_id: int) -> bool:
@@ -34299,6 +34893,19 @@ class AgentChannel:
         Telegram button that is never answered spins for the presser until it times out.
         """
         data = str(getattr(callback, "data", "") or "")
+        if data.startswith(topics_btn.PREFIX):
+            # #1022: the pinned home-topic Topics button; admin only, edits in place.
+            user = getattr(callback, "from_user", None)
+            user_id = int(getattr(user, "id", 0) or 0)
+            text = await self.handle_topics_button_press(data, user_id)
+            answer = getattr(callback, "answer", None)
+            if answer is not None:
+                try:
+                    await answer(text[:200])
+                except Exception:       # noqa: BLE001 - the press already happened
+                    logger.warning("topics button: could not answer the press",
+                                   exc_info=True)
+            return
         if data.startswith(cards_mod.PREFIX):
             # #815: a topic card (NEW_TOPIC suggestion or General request choices). Admin
             # only; answered in the chat like every other button, and the card state decides

@@ -488,11 +488,28 @@ class DeskState:
         """The grouped Topics panel; *projects* lets one request reuse its project read."""
         from swarmly.telegram import webui
         moment = self.clock() if now is None else now
+        running: set = set()
+        try:
+            snapshots = self.snapshots(now=moment)
+        except Exception:                              # noqa: BLE001 - a view, not authority
+            snapshots = []
+        for snap in snapshots:
+            try:
+                if snap.is_stale(moment):
+                    continue
+            except Exception:                          # noqa: BLE001
+                pass
+            state = str(getattr(snap, "state", "") or "").strip().lower()
+            for turn in getattr(snap, "turns", ()) or ():
+                if isinstance(turn, (tuple, list)) and turn and turn[0]:
+                    running.add(str(turn[0]).strip().lower())
+            if state in ("busy", "stuck") and getattr(snap, "topic", ""):
+                running.add(str(getattr(snap, "topic")).strip().lower())
         return webui.registry_panel(now=moment, store=self.link.store,
                                     stall_seconds=float("inf"),
                                     projects=self.projects() if projects is None else projects,
                                     home_chat_id=self.config.home_channel_id,
-                                    owed=self.owed())
+                                    owed=self.owed(), running=running)
 
     def pulse_view(self) -> Dict[str, Dict[str, Any]]:
         now = self.clock()

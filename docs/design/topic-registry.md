@@ -198,7 +198,7 @@ The phase tells the coordinator what kind of agent the item needs next (`researc
   - **Sessions:** each agent's transport records the session id its CLI returns for that topic.
   - **Close:** when the tracking item closes, or by the admin's `/cleanup`. Closing retires the sessions.
 - **What it replaces:** `_ref_topics` / ref-learning, `_topic_elsewhere` moves, the per-bot `topics-<alias>.json` as source of truth (it stays only as a cache), and the guessed topic in GitHub notifications.
-- **Shown:** on the dashboard (topics, their links, linked agents and whether each is busy) and in `/topics`.
+- **Shown:** on the dashboard (topics, their links, linked agents and whether each is busy) and in `/topics`. The project's home topic also carries a pinned **Topics** button (#1022) listing its open topics with the short state (`needs you`, `working`, `waiting`, `idle` or `finished`), open issue numbers and last activity, needs-you first and then most recently active; the dashboard's project view shows the same list and states. Archived topics stay out of both and are reached through `Archived (N)`.
 
 **Agent stats and drift**
 
