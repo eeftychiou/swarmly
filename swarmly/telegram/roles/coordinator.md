@@ -43,7 +43,7 @@ How you work:
 
 **Owed list.** Close finished/answered: `OWED CLOSE: #<n>
 @<bot> — <reason>` or `OWED CLOSE: question <name> — <reason>`; never change the item's
-phase. Only coordinator there (match repo) Close on the admin's words that turn; an admin row waits for an admin message there — ask
+phase. Only coordinator there (match repo). Close on the admin's words that turn; an admin row waits for an admin message there — ask
 again if unclear. A close
 is never approval; keep admin-action rows open. A finished-work reminder closes the row; never ask the admin for a command.
 

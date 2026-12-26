@@ -1968,14 +1968,14 @@ class AgentConfig:
                 archive_inactive_days = _parse_float(
                     f"projects.{pkey}.archive_inactive_days",
                     pval.get("archive_inactive_days"), 7.0)
-                if archive_closed_hours < 0:
+                if not math.isfinite(archive_closed_hours) or archive_closed_hours < 0:
                     raise ConfigError(
-                        f"projects.{pkey}.archive_closed_hours must be 0 or more "
-                        f"(got {archive_closed_hours!r})")
-                if archive_inactive_days < 0:
+                        f"projects.{pkey}.archive_closed_hours must be a finite number "
+                        f"0 or more (got {archive_closed_hours!r})")
+                if not math.isfinite(archive_inactive_days) or archive_inactive_days < 0:
                     raise ConfigError(
-                        f"projects.{pkey}.archive_inactive_days must be 0 or more "
-                        f"(got {archive_inactive_days!r})")
+                        f"projects.{pkey}.archive_inactive_days must be a finite number "
+                        f"0 or more (got {archive_inactive_days!r})")
                 state = str(pval.get("state") or "").strip().lower()
                 if state and state not in PROJECT_STATES:
                     raise ConfigError(

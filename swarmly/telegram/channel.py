@@ -27614,6 +27614,8 @@ class AgentChannel:
         store = self._message_store()
         if store is None or not getattr(store, "holds_lease", lambda: False)():
             return False, "the lease holder must restore topics"
+        if project is None:
+            return False, "the topic's project is not known"
         from swarmly.state import keys as K
         from swarmly.state.records import Change, RecordError, Topic, clean_reason, now_iso
         chat = int(chat_id if chat_id is not None else
@@ -27744,7 +27746,7 @@ class AgentChannel:
             changed += 1
         return changed
 
-    async def _mark_archive_cards_restored(self, thread_id: int) -> None:
+    async def _mark_archive_cards_restored(self, thread_id: int) -> int:
         cards = [card for card in getattr(self, "_topic_cards", {}).values()
                  if card.kind == cards_mod.ARCHIVED]
         if not cards:
@@ -27823,6 +27825,8 @@ class AgentChannel:
             int(self.config.identity.home_channel_id or 0), tid)
         if project is None:
             project = self.effective_projects().get(str(card.project or ""))
+        if project is None:
+            return "That topic's project is not known; restore it from its own topic."
         by = f"admin:{user_id}" if user_id is not None else "admin"
         ok, msg = await self.restore_archived_topic(
             tid, by=by, reason="Undo on the archive summary",
@@ -27896,7 +27900,9 @@ class AgentChannel:
                               if isinstance(link, dict) and link.get("role") == "work"]
                 open_work = self._topic_open_work_reason(raw)
                 stamp = self._topic_archive_activity(raw, chat, int(tid))
-                quiet = max(0.0, moment - float(stamp)) if stamp is not None else 0.0
+                if stamp is None:
+                    continue
+                quiet = max(0.0, moment - float(stamp))
                 if open_work:
                     if quiet < inactive_days * 86400.0:
                         continue
@@ -27910,8 +27916,6 @@ class AgentChannel:
                     })
                     continue
                 if self._topic_archive_problem(int(tid), project, chat_id=chat):
-                    continue
-                if stamp is None:
                     continue
                 if work_links:
                     threshold = closed_hours * 3600.0
@@ -28195,16 +28199,19 @@ class AgentChannel:
             except Exception:                          # noqa: BLE001
                 coord = ""
             if not alias or chat != home or not home_thread \
-                    or K.norm(coord) != K.norm(alias):
-                logger.warning("archive: ignoring home request %s from non-coordinator %s",
-                               key, alias)
+                    or K.norm(coord) != K.norm(alias) \
+                    or not self._is_home_topic(chat, home_thread):
+                logger.warning("archive: ignoring home request %s from non-home "
+                               "coordinator %s", key, alias)
                 done[key] = self._message_clock()
                 await self._write_home_action_acks(store, done)
                 continue
             pkey = str(value.get("project") or "")
             project = self._project_owning_topic(chat, home_thread)
             if project is None or (pkey and pkey != str(project.key or "")) \
-                    or not getattr(project, "enabled", True):
+                    or not getattr(project, "enabled", True) \
+                    or project_home_topic(project) is None \
+                    or int(project_home_topic(project)) != int(home_thread):
                 logger.warning("archive: ignoring home request %s for a foreign project %s",
                                key, pkey)
                 done[key] = self._message_clock()
@@ -28222,7 +28229,7 @@ class AgentChannel:
                 except (TypeError, ValueError):
                     continue
                 reason = str(act.get("reason") or "")
-                by = str(value.get("by") or alias)
+                by = alias
                 if kind == "archive":
                     ok, msg, _note = await self.archive_topic(
                         tid, by=by, reason=reason, project=project, chat_id=chat)

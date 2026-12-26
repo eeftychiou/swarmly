@@ -2524,6 +2524,10 @@ class StateLink:
                     await mark(int(thread_id))
                 except Exception:                      # noqa: BLE001
                     pass
+            self._closed.discard(int(thread_id))
+            dead = getattr(self.channel, "_dead_topics", None)
+            if isinstance(dead, set):
+                dead.discard((home, int(thread_id)))
         return True
 
     async def record_close_decision(self, thread_id: Optional[int], repo: str,

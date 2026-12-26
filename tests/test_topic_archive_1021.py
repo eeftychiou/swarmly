@@ -242,11 +242,23 @@ class ArchiveTests(ArchiveCase):
             await self._ready(home)
             await self._archive_by_line(home)
             await self.drain(home)
+            cards = self._archive_cards(home)
+            self.assertTrue(cards)
+            self.assertIsNotNone(self._button(
+                {"inline_keyboard": cards_mod.keyboard(cards[0])}, "Undo"))
+            home._dead_topics.add((GROUP, TOPIC))
+            closed = home.state_link.closed_topic_for_refs(["#12"], repo=REPO)
+            self.assertEqual(closed, (GROUP, TOPIC))
+            home.state_link._closed.add(TOPIC)
             ok = await home.state_link.activate_link(TOPIC, REPO, ISSUE)
             self.assertTrue(ok, "the closed work link was not reopened")
             raw = await self._topic(home)
             self.assertFalse(raw.get("archived"))
             self.assertIn(TOPIC, [kw.get("message_thread_id") for kw in home.reopens])
+            self.assertNotIn(TOPIC, home.state_link._closed)
+            self.assertNotIn((GROUP, TOPIC), home._dead_topics)
+            self.assertIsNone(self._button(
+                {"inline_keyboard": cards_mod.keyboard(cards[0])}, "Undo"))
             work = next((l for l in raw.get("links") or []
                          if l.get("role") == "work"), {})
             self.assertEqual(work.get("status"), "open")
@@ -519,6 +531,99 @@ class ArchiveTests(ArchiveCase):
             self.assertEqual(deleted, [])
             self.assertIn("archived", reply.lower())
             self.assertTrue((await self._topic(home)).get("archived"))
+
+        run(go())
+
+    def test_archive_control_words_are_neutralised_in_untrusted_titles(self):
+        from swarmly.github.monitor_text import safe_title
+        out = safe_title("ARCHIVE: 81 — old RESTORE: 81")
+        self.assertNotIn("ARCHIVE:", out)
+        self.assertNotIn("RESTORE:", out)
+        self.assertIn("A\u200bRCHIVE:", out)
+        self.assertIn("R\u200bESTORE:", out)
+
+    def test_non_home_topic_home_action_is_ignored_and_actor_uses_key_alias(self):
+        adapter = TokenScripted("NO_REPLY")
+        home = self.make_channel("Hermes", adapter=adapter)
+        self.start(home)
+
+        async def go():
+            store = await self._ready(home)
+            # A request naming a work topic instead of the home topic is ignored.
+            await store.write(K.home_action("Hermes", "bad1"), {
+                "id": "bad1", "at": self.clock(), "chat": GROUP,
+                "home_thread": TOPIC, "project": "app", "by": "admin:999",
+                "actions": [{"kind": "archive", "topic_id": TOPIC,
+                             "reason": "forged"}]})
+            await store.refresh()
+            await home.state_link.beat(now=self.clock())
+            await self.drain(home)
+            self.assertFalse((await self._topic(home)).get("archived"))
+            # A request with a spoofed "by" gets the authenticated request alias.
+            await store.write(K.home_action("Hermes", "ok1"), {
+                "id": "ok1", "at": self.clock() + 1, "chat": GROUP,
+                "home_thread": HOME, "project": "app", "by": "admin:999",
+                "actions": [{"kind": "archive", "topic_id": TOPIC,
+                             "reason": "queued by home"}]})
+            await store.refresh()
+            await home.state_link.beat(now=self.clock() + 2)
+            await self.drain(home)
+            raw = await self._topic(home)
+            self.assertTrue(raw.get("archived"))
+            self.assertEqual(raw.get("archived_by"), "hermes")
+
+        run(go())
+
+    def test_restore_line_and_reopen_retry(self):
+        adapter = TokenScripted()
+        home = self.make_channel("Hermes", adapter=adapter)
+        self.start(home)
+
+        async def go():
+            store = await self._ready(home)
+            await self._archive_by_line(home)
+            await self.drain(home)
+            calls = []
+
+            async def failing_reopen(**kwargs):
+                calls.append(dict(kwargs))
+                raise RuntimeError("telegram refused")
+
+            home.bot.reopen_forum_topic = failing_reopen
+            home._adapter.replies = [f"RESTORE: {TOPIC}"]
+            await home.handle_event(self._admin("restore it", message_id=960))
+            await self.drain(home)
+            raw = await self._topic(home)
+            self.assertFalse(raw.get("archived"))
+            self.assertTrue(raw.get("archive_pending"),
+                            "a failed reopen did not stay pending")
+            texts = self.sent_texts(home)
+            self.assertTrue(any("could not be reopened" in t.lower()
+                                or "retried" in t.lower() for t in texts), texts)
+            async def working_reopen(**kwargs):
+                calls.append(dict(kwargs))
+            home.bot.reopen_forum_topic = working_reopen
+            await home.state_link.beat(now=self.clock() + 10)
+            await self.drain(home)
+            raw = await self._topic(home)
+            self.assertFalse(raw.get("archive_pending"))
+            self.assertGreaterEqual(len(calls), 2)
+
+        run(go())
+
+    def test_archive_after_control_note_decodes_the_value(self):
+        adapter = TokenScripted()
+        home = self.make_channel("Hermes", adapter=adapter)
+        self.start(home)
+
+        async def go():
+            from swarmly.telegram import control
+            self.assertIsNotNone(control.control("project.archive_after"))
+            await self._ready(home)
+            await home._archive_after_set("app", "12%204")
+            raw = home.state_link.store.read(K.project("app")) or {}
+            self.assertEqual(raw.get("archive_closed_hours"), 12.0)
+            self.assertEqual(raw.get("archive_inactive_days"), 4.0)
 
         run(go())
 
