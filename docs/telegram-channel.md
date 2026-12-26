@@ -1908,7 +1908,8 @@ coordinator manages the owed list with an explicit line in its reply, giving a r
 `OWED CLOSE: #N @<debtor> — <reason>` or `OWED CLOSE: question <name> — <reason>`. Only the
 topic's coordinator may use it, only for rows in that topic (matched by repository/place too),
 and an admin question closes only after an admin message in that topic posted after the row
-opened. Closing never changes an item's phase or counts as an approval; each close records who
+opened (by the message's own date, not processing time; a replay that lost its date does not
+count). Closing never changes an item's phase or counts as an approval; each close records who
 closed it, why, and the admin message it relied on. Reminders and notices send the coordinator
 to the row (close finished work or ask the admin in plain words), never asking the admin for a
 command. The admin's `/owed close` remains a manual fallback, scoped so it cannot wipe live

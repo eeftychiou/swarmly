@@ -6,6 +6,7 @@ scoping, the Admin inbox link, stale-row closure and the notices/role text.
 
 from __future__ import annotations
 
+import datetime
 import time
 import unittest
 from pathlib import Path
@@ -138,9 +139,15 @@ def peer_event(text="@HermesBot take a look", thread_id=307, message_id=10):
                  thread_id=thread_id, message_id=message_id)
 
 
-def admin_event(text, thread_id=307, message_id=20, is_bot=False):
-    return event(text, author_id=ADMIN_ID, username="admin", is_bot=is_bot,
-                 thread_id=thread_id, message_id=message_id)
+def admin_event(text, thread_id=307, message_id=20, is_bot=False, date=None, *,
+                real_ingress=True, raw=None):
+    if raw is None and date is not None:
+        raw = SimpleNamespace(date=datetime.datetime.fromtimestamp(
+            date, datetime.timezone.utc))
+    ev = event(text, author_id=ADMIN_ID, username="admin", is_bot=is_bot,
+               thread_id=thread_id, message_id=message_id, raw=raw)
+    ev.real_ingress = real_ingress
+    return ev
 
 
 class TestCoordinatorClosingLine(unittest.TestCase):
@@ -183,7 +190,7 @@ class TestCoordinatorClosingLine(unittest.TestCase):
             link_mid = channel._inbox_links[f"owed:{row.id}"]["message_id"]
             admin = admin_event(
                 "@HermesBot Please do file issues on these identified problems and close "
-                "anything that should not be owed", message_id=77)
+                "anything that should not be owed", message_id=77, date=NOW + 60)
             channel._test_clock["t"] = NOW + 60
             run(channel.handle_event(admin))
             saved = store.load(include_gone=True)[0]
@@ -215,7 +222,7 @@ class TestCoordinatorClosingLine(unittest.TestCase):
             channel._test_clock["t"] = NOW - 7200
             # The admin writes in the topic first...
             run(channel.handle_event(admin_event(
-                "@HermesBot yes, go ahead", message_id=60)))
+                "@HermesBot yes, go ahead", message_id=60, date=NOW - 7200)))
             # ...then the question row is opened later.
             channel._test_clock["t"] = NOW
             row = question("owed-rows-999", "tg-307", created=NOW - 60)
@@ -302,6 +309,70 @@ class TestCoordinatorClosingLine(unittest.TestCase):
                              and channel.state_link.approvals)
 
 
+    def test_an_admin_message_dated_before_the_row_processed_later_does_not_count(self):
+        """Security review 1: the gate uses the message's Telegram date, not processing time."""
+        with TemporaryDirectory() as tmp:
+            channel, store, _ad = make_test_channel(
+                tmp, reply="Closing the question.\n"
+                           "OWED CLOSE: question owed-rows-999 — answered")
+            row = question("owed-rows-999", "tg-307", created=NOW - 60)
+            store.save_all([row])
+            channel._test_clock["t"] = NOW + 60
+            # Dated two hours before the row opened, processed long after it.
+            admin = admin_event(
+                "@HermesBot yes, go ahead", message_id=66, date=NOW - 7200)
+            run(channel.handle_event(admin))
+            saved = store.load(include_gone=True)[0]
+            self.assertTrue(saved.is_open)
+            self.assertIn("refused", channel._test_sender.sent[-1]["text"].lower())
+
+    def test_a_replayed_admin_message_that_lost_its_date_does_not_count(self):
+        """Security review 1: a replay without its original date is not the admin's word."""
+        with TemporaryDirectory() as tmp:
+            channel, store, _ad = make_test_channel(
+                tmp, reply="Closing the question.\n"
+                           "OWED CLOSE: question owed-rows-999 — answered")
+            row = question("owed-rows-999", "tg-307", created=NOW - 60)
+            store.save_all([row])
+            channel._test_clock["t"] = NOW + 60
+            admin = admin_event(
+                "@HermesBot yes, go ahead", message_id=67, raw=None,
+                real_ingress=False)
+            run(channel.handle_event(admin))
+            saved = store.load(include_gone=True)[0]
+            self.assertTrue(saved.is_open)
+            self.assertIn("refused", channel._test_sender.sent[-1]["text"].lower())
+
+    def test_the_message_date_is_kept_across_an_inbox_replay(self):
+        from swarmly.telegram.channel import ChannelEvent
+        from swarmly.telegram.inbox import _event_data, event_from
+        with TemporaryDirectory() as tmp:
+            channel, _store, _ad = make_test_channel(tmp)
+            user = SimpleNamespace(id=ADMIN_ID, username="admin", is_bot=False)
+            message = SimpleNamespace(
+                text="@HermesBot yes", from_user=user,
+                chat=SimpleNamespace(id=GROUP), message_id=68,
+                is_topic_message=True, message_thread_id=307,
+                date=datetime.datetime.fromtimestamp(NOW, datetime.timezone.utc))
+            ev = channel.event_from_aiogram(message)
+            rebuilt = event_from(_event_data(ev), ChannelEvent)
+            self.assertEqual(getattr(rebuilt, "message_at", None), NOW)
+
+    def test_an_unresolved_topic_coordinator_is_refused_not_the_global_coordinator(self):
+        """Security review 2: no resolved topic coordinator means refuse (no global fallback)."""
+        with TemporaryDirectory() as tmp:
+            channel, store, _ad = make_test_channel(
+                tmp, reply="Closing.\nOWED CLOSE: #513 @Reasonix — done")
+            row = progress("#513", "Reasonix", topic="tg-307")
+            store.save_all([row])
+            channel.routing_coordinator = lambda chat, thread: ""
+            channel._topic_coordinator = lambda event: ""
+            channel.is_coordinator = lambda now=None: True
+            run(channel.handle_event(peer_event("@HermesBot tidy #513", message_id=17)))
+            saved = store.load(include_gone=True)[0]
+            self.assertTrue(saved.is_open)
+            self.assertIn("refused", channel._test_sender.sent[-1]["text"].lower())
+
     def test_both_issue_examples_clear_in_one_reply_without_any_admin_command(self):
         with TemporaryDirectory() as tmp:
             channel, store, _ad = make_test_channel(
@@ -320,7 +391,7 @@ class TestCoordinatorClosingLine(unittest.TestCase):
             store.save_all(rows)
             admin = admin_event(
                 "@HermesBot Please do file issues on these identified problems and close "
-                "anything that should not be owed", message_id=88)
+                "anything that should not be owed", message_id=88, date=NOW + 60)
             channel._test_clock["t"] = NOW + 60
             run(channel.handle_event(admin))
             self.assertEqual([r.id for r in store.open_rows(now=NOW + 60)], [])

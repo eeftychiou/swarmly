@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import datetime
 import html
 import inspect
 import json
@@ -766,6 +767,48 @@ def is_terminal_peer_ack(text: str) -> bool:
     return any(re.search(pat, lowered) for pat in ack_patterns)
 
 
+def _message_date(value: Any) -> Optional[float]:
+    """A Telegram message date as UTC epoch seconds, or None when it names none."""
+    if value is None:
+        return None
+    if isinstance(value, datetime.datetime):
+        stamp = value if value.tzinfo is not None else value.replace(tzinfo=datetime.timezone.utc)
+        try:
+            return float(stamp.timestamp())
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            stamp = datetime.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=datetime.timezone.utc)
+        try:
+            return float(stamp.timestamp())
+        except (OverflowError, OSError, ValueError):
+            return None
+    return None
+
+
+def _event_message_at(event: Any) -> Optional[float]:
+    """The event's own message date: its carried ``message_at``, else ``raw.date``."""
+    carried = getattr(event, "message_at", None)
+    if carried is not None:
+        stamp = _message_date(carried)
+        if stamp is not None:
+            return stamp
+    raw = getattr(event, "raw", None)
+    if raw is not None:
+        date = getattr(raw, "date", None)
+        if date is None and isinstance(raw, dict):
+            date = raw.get("date")
+        return _message_date(date)
+    return None
+
+
 @dataclass
 class ChannelEvent:
     """A normalised inbound message — everything the routing rules need, nothing else."""
@@ -794,6 +837,9 @@ class ChannelEvent:
     reassembled: bool = False              # #29: the split parts of one reply, joined already
     from_model: bool = False               # a peer's post behind MODEL_MARK: a model's words
     real_ingress: bool = False             # set by event_from_aiogram: a Telegram update
+    #: The Telegram message's own posted time (UTC epoch seconds), carried across replays so
+    #: time-based gates use when the admin wrote, never when the transport processed it.
+    message_at: Optional[float] = None
     general_status_turn: bool = False      # the @coordinator status turn in General (#815; read-only is prompted, not enforced)
     handoff_relay: bool = False            # replayed from a peer's handoff-queue; never carries admin authority
     roster_rechecked: bool = False         # #852: replayed once after a topic-roster catch-up wait
@@ -11920,6 +11966,11 @@ class AgentChannel:
         if event is None or event.author_is_bot or getattr(event, "from_model", False) \
                 or event.self_task or event.thread_id is None:
             return
+        # A synthetic event is not the admin's word; a replayed event is only when its
+        # original Telegram message date came with it.
+        if not getattr(event, "real_ingress", False) \
+                and getattr(event, "message_at", None) is None:
+            return
         try:
             if not self._is_admin_event(event):
                 return
@@ -11931,7 +11982,11 @@ class AgentChannel:
             return
         if not key:
             return
-        moment = float(self._clock())
+        moment = _event_message_at(event)
+        if moment is None:
+            if not getattr(event, "real_ingress", False):
+                return                             # a replay that lost its date proves nothing
+            moment = float(self._clock())
         self._admin_topic_msgs[str(key)] = {
             "at": moment,
             "message_id": event.message_id,
@@ -11993,12 +12048,9 @@ class AgentChannel:
                 target = str(self._topic_coordinator(probe) or "").strip()
             except Exception:                      # noqa: BLE001 - unknown is no authority
                 target = ""
-        if target:
-            return target.lstrip("@").lower() == me
-        try:
-            return bool(self.is_coordinator())
-        except Exception:                          # noqa: BLE001
-            return False
+        if not target:
+            return False                           # no resolved topic coordinator: refuse
+        return target.lstrip("@").lower() == me
 
     def _owed_topic_scope(self, chat_id: int, thread_id: Optional[int]
                           ) -> Tuple[str, str, Set[Tuple[str, str]], Set[str]]:
@@ -12160,6 +12212,7 @@ class AgentChannel:
             return "\n".join([part for part in (body, *notes) if part]).strip()
         open_rows = [row for row in rows if row.is_open]
         closed: List[Any] = []
+        closed_meta: List[Tuple[Any, str, str]] = []
         latest_admin = self._latest_admin_topic_message(chat_id, thread_id)
 
         def say_refused(why: str) -> None:
@@ -12236,9 +12289,7 @@ class AgentChannel:
                         row.closed_by += f" ({admin_msg})"
                     row.updated_at = moment
                     closed.append(row)
-                    notes.append(f"✅ Owed row closed: {row.debtor} owed {row.owes} — {reason}")
-                    logger.info("owed: %s closed %s by %s: %s%s", me, row.id, me, reason,
-                                f" ({admin_msg})" if admin_msg else "")
+                    closed_meta.append((row, reason, admin_msg))
             else:
                 name = line.question
                 candidates: List[Any] = []
@@ -12249,7 +12300,10 @@ class AgentChannel:
                     if placed is True:
                         candidates.append(row)
                     elif placed is None and item_of(row.item) in linked_labels:
-                        candidates.append(row)
+                        row_repo = self._owed_row_repo_for_close(row)
+                        if row_repo and (row_repo in topic_repos
+                                         or (row_repo, item_of(row.item)) in linked):
+                            candidates.append(row)
                 if not candidates:
                     say_refused(f"no open owed question {name!r} in this topic")
                     continue
@@ -12268,10 +12322,7 @@ class AgentChannel:
                     row.closed_by = f"closed by {me}: {line.reason} ({admin_msg})"
                     row.updated_at = moment
                     closed.append(row)
-                    notes.append(f"✅ Owed row closed: {row.debtor} owed {row.owes} — "
-                                 f"{line.reason}")
-                    logger.info("owed: %s closed %s by %s: %s (%s)", me, row.id, me,
-                                line.reason, admin_msg)
+                    closed_meta.append((row, line.reason, admin_msg))
         if closed:
             try:
                 store.save_all(closed)
@@ -12279,6 +12330,10 @@ class AgentChannel:
                 logger.warning("owed: could not save the coordinator closes", exc_info=True)
                 notes.append("⚠️ OWED CLOSE could not be saved")
             else:
+                for row, reason, admin_msg in closed_meta:
+                    notes.append(f"✅ Owed row closed: {row.debtor} owed {row.owes} — {reason}")
+                    logger.info("owed: %s closed %s by %s: %s%s", me, row.id, me, reason,
+                                f" ({admin_msg})" if admin_msg else "")
                 if any(row.kind == "admin" for row in closed):
                     try:
                         await self._sync_admin_owed_card(now=moment)
@@ -31941,6 +31996,7 @@ class AgentChannel:
                 text = defuse_model_text(text)
         return ChannelEvent(
             text=text, from_model=from_model, real_ingress=True,
+            message_at=_message_date(getattr(message, "date", None)),
             chat_id=int(getattr(getattr(message, "chat", None), "id", 0)),
             author_id=getattr(author, "id", None),
             author_username=getattr(author, "username", None),

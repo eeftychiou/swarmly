@@ -725,7 +725,8 @@ OWED CLOSE: question <name> — <reason>
 Only the topic's coordinator may use the line, and only for rows in that topic: item rows are
 matched by their repository or place as well as `#N`, so closing Presshub #513 cannot touch
 Swarmly #513. An admin question closes only after a real admin message in that topic posted
-after the row was opened — a bot's message never counts; when the admin answers in ordinary
+after the row was opened (by the message's own Telegram date, not when the transport
+processed it; a replay that lost its date never counts) — a bot's message never counts; when the admin answers in ordinary
 words the coordinator closes the row in the same turn, and if the answer is unclear it asks
 again and the row stays open. Rows that still need an admin action stay open until the admin
 confirms. Closing a row is never an approval, and each close records who closed it, the reason,
