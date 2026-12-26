@@ -116,10 +116,15 @@ folder replaces the project worktree). A clean worktree is removed on every bot 
 machine note; a dirty one is kept and reported.
 
 ## Set a project's home topic
-- Keywords: home topic, project home, projects, monitoring wakes, round reports
+- Keywords: home topic, project home, topics button, project topics, monitoring wakes, round reports
 - Commands: `/project home <key>`
 Inside a bound project topic, admin-only: `/project home webapp` makes this topic the
-project's home topic. Monitoring wakes land there; a round report goes to the topic linked to
+project's home topic. A pinned **Topics** button appears here (and is added to existing home
+topics on the next beat): tap it to see this project's open topics in place, one button per
+topic that opens it, showing the title, short state (`needs you`, `working`, `waiting`,
+`idle`, `finished`), open issue numbers and last activity, with needs-you first and then most
+recently active. The list is paged, archived topics are behind `Archived (N)`, and only the
+admin's taps change the message; the dashboard's project view shows the same states. Monitoring wakes land there; a round report goes to the topic linked to
 its tracking issue when one is linked, and to the home topic otherwise. Without a home topic
 they fall back to General. GitHub events on any linked issue or PR (comments, reviews,
 mentions, assignments, closes, CI) go to that linked topic; a closed link still routes while

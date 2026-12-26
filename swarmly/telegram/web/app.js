@@ -144,6 +144,17 @@ function topicCard(topic) {
   const closed = topic.status === "closed";
   top.append(el("span", "badge " + (archived || closed ? "paused" : (topic.stalled ? "stuck" : "idle")),
     archived ? "archived" : (closed ? "closed" : (topic.stalled ? "stalled" : "open"))));
+  if (topic.state) {
+    const stateClass = topic.state === "needs you" ? "due"
+      : (topic.state === "working" ? "working"
+        : (topic.state === "waiting" ? "due"
+          : (topic.state === "finished" ? "idle" : "idle")));
+    top.append(el("span", "badge " + stateClass, topic.state));
+  }
+  if ((topic.open_issues || []).length)
+    top.append(el("span", "sub", "open " + topic.open_issues.join(", ")));
+  else if (topic.state === "finished")
+    top.append(el("span", "sub", "no open issues"));
   if (topic.stale) top.append(el("span", "badge stuck", "stale"));
   if (topic.active_work) top.append(el("span", "sub", "active work"));
   if (topic.updated !== null && topic.updated !== undefined)

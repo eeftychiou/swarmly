@@ -51,6 +51,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 from swarmly.state import keys as K
 from swarmly.telegram import topic_filter
+from swarmly.telegram import topics_button as topics_btn
 from swarmly.state.records import Profile, RecordError, Topic, as_dict
 from swarmly.telegram.drift import RESET_AT as DRIFT_RESET_AT
 from swarmly.telegram.projects import (normalize_topic_pair, parse_topic_members,
@@ -807,6 +808,59 @@ def binding_cards(agents: Mapping[str, Any] = (), *, thread: Any,
     return out
 
 
+def _topic_id_sets(values: Any) -> Tuple[set, set]:
+    """Normalise ``{81}`` / ``{(chat, 81)}`` / ``{"tg-81"}`` into id and pair sets."""
+    ids, pairs = set(), set()
+    if values is None:
+        return ids, pairs
+    if isinstance(values, Mapping):
+        if "topic_id" in values or "thread_id" in values:
+            candidates: Any = [values]
+        else:
+            candidates = list(values.values())
+    elif isinstance(values, (str, bytes)):
+        candidates = [values]
+    else:
+        try:
+            candidates = list(values)
+        except TypeError:
+            candidates = [values]
+    for value in candidates:
+        if isinstance(value, Mapping):
+            try:
+                tid = int(value.get("topic_id") or value.get("thread_id"))
+            except (TypeError, ValueError):
+                continue
+            ids.add(tid)
+            try:
+                chat = int(value.get("chat_id"))
+                pairs.add((chat, tid))
+            except (TypeError, ValueError):
+                pass
+        elif isinstance(value, (tuple, list)) and len(value) >= 2:
+            try:
+                chat, tid = int(value[0]), int(value[1])
+            except (TypeError, ValueError):
+                continue
+            ids.add(tid)
+            pairs.add((chat, tid))
+        elif isinstance(value, str) and value.strip().lower().startswith("tg-"):
+            try:
+                ids.add(int(value.strip()[3:]))
+            except ValueError:
+                continue
+        elif isinstance(value, (set, frozenset)):
+            more_ids, more_pairs = _topic_id_sets(value)
+            ids |= more_ids
+            pairs |= more_pairs
+        else:
+            try:
+                ids.add(int(value))
+            except (TypeError, ValueError):
+                continue
+    return ids, pairs
+
+
 def topic_cards(*, now: float, topics: Sequence[Any] = (),
                 sessions: Optional[Mapping[Any, Mapping[str, Any]]] = None,
                 profiles: Optional[Mapping[str, Mapping[str, Any]]] = None,
@@ -815,7 +869,10 @@ def topic_cards(*, now: float, topics: Sequence[Any] = (),
                 filters: Optional[Any] = None,
                 projects: Optional[Sequence[Mapping[str, Any]]] = None,
                 home_chat_id: Optional[int] = None,
-                owed: Sequence[Any] = ()) -> List[Dict[str, Any]]:
+                owed: Sequence[Any] = (),
+                needs_admin: Any = None,
+                running: Any = None,
+                keep_finished: bool = False) -> List[Dict[str, Any]]:
     """One card per topic the filters keep, most recently active first (#332, #438).
 
     The default view is the admin's: open topics that still have something to do. A closed
@@ -886,6 +943,29 @@ def topic_cards(*, now: float, topics: Sequence[Any] = (),
             link.get("role") == "work" and link.get("status") == "open"
             and bool(link.get("assignees")) for link in links)
         active_work = bool(owing or open_assigned)
+        admin_ids, admin_pairs = _topic_id_sets(needs_admin)
+        running_ids, running_pairs = _topic_id_sets(running)
+        try:
+            tid_int = int(thread) if thread is not None else None
+        except (TypeError, ValueError):
+            tid_int = None
+        try:
+            chat_int = int(data.get("chat_id")) if data.get("chat_id") is not None else None
+        except (TypeError, ValueError):
+            chat_int = None
+        admin_flag = bool(
+            (tid_int is not None and tid_int in admin_ids)
+            or (chat_int is not None and tid_int is not None
+                and (chat_int, tid_int) in admin_pairs))
+        running_flag = bool(
+            (tid_int is not None and tid_int in running_ids)
+            or (chat_int is not None and tid_int is not None
+                and (chat_int, tid_int) in running_pairs))
+        state_info = topics_btn.derive_state(
+            data, owed_rows=owed, admin_needed=admin_flag, running=running_flag,
+            now=moment, chat_id=chat_int, thread_id=tid_int,
+            home_chat_id=home_chat_id,
+            fallback_activity=(moment - float(age) if age is not None else None))
         cards.append({
             "topic": str(data.get("title") or "").strip() or None,
             "status": status,
@@ -902,10 +982,14 @@ def topic_cards(*, now: float, topics: Sequence[Any] = (),
             "stalled": any(link.get("stalled") for link in links),
             "links": links,
             "bindings": bindings,
+            "state": state_info["state"],
+            "open_issues": list(state_info["open_issues"]),
         })
     # Most recently active first; a topic that never said goes last, and never becomes a zero.
     cards.sort(key=lambda card: card["updated"] if card["updated"] is not None
                else float("inf"))
+    if keep_finished and chosen.default_view:
+        return cards
     return list(topic_filter.select_cards(cards, chosen))
 
 
@@ -915,7 +999,9 @@ def registry_panel(*, now: float, store: Any = None,
                    filters: Optional[Any] = None,
                    projects: Optional[Sequence[Mapping[str, Any]]] = None,
                    home_chat_id: Optional[int] = None,
-                   owed: Sequence[Any] = ()) -> Dict[str, Any]:
+                   owed: Sequence[Any] = (),
+                   needs_admin: Any = None,
+                   running: Any = None) -> Dict[str, Any]:
     """The Topics panel from the store's registry -- the same records ``/topics`` reads.
 
     A store that is not started, or not yet ``ready``, is reported as such: an empty panel
@@ -953,7 +1039,8 @@ def registry_panel(*, now: float, store: Any = None,
     chosen = topic_filter.DEFAULT if filters is None else filters
     cards = topic_cards(now=now, topics=topics, sessions=sessions, profiles=profiles,
                         drift=drift, stall_seconds=stall_seconds, filters=chosen,
-                        projects=projects, home_chat_id=home_chat_id, owed=owed)
+                        projects=projects, home_chat_id=home_chat_id, owed=owed,
+                        needs_admin=needs_admin, running=running)
 
     def _topic_hidden(raw: Any) -> bool:
         data = as_dict(raw)
@@ -979,6 +1066,15 @@ def registry_panel(*, now: float, store: Any = None,
         # #596: projects first, their topics inside; anything unmatched lands in Other /
         # unassigned once. A project with no visible topic keeps its section (and its count
         # says zero) -- an empty section is information, an absent project is not.
+        # #1022: the project view is the same open-topic list as the Telegram Topics button
+        # (finished topics included, archived still hidden), with the same short states.
+        group_cards = cards
+        if chosen.default_view:
+            group_cards = topic_cards(
+                now=now, topics=topics, sessions=sessions, profiles=profiles,
+                drift=drift, stall_seconds=stall_seconds, filters=chosen,
+                projects=projects, home_chat_id=home_chat_id, owed=owed,
+                needs_admin=needs_admin, running=running, keep_finished=True)
         groups: List[Dict[str, Any]] = []
         by_key: Dict[str, Dict[str, Any]] = {}
         for project in projects:
@@ -987,12 +1083,18 @@ def registry_panel(*, now: float, store: Any = None,
             groups.append(group)
             by_key[group["key"]] = group
         unassigned: List[Dict[str, Any]] = []
-        for card in cards:
+        for card in group_cards:
             group = by_key.get(str(card.get("project") or ""))
             (group["topics"] if group is not None else unassigned).append(card)
         for group in groups:
+            # #1022: the project view has the Topics button's order: needs-you first,
+            # then most recently active (the stable sort keeps the existing recency order).
+            group["topics"].sort(
+                key=lambda card: 0 if card.get("state") == topics_btn.NEEDS_YOU else 1)
             group["count"] = len(group["topics"])
             group["stale"] = sum(1 for card in group["topics"] if card.get("stale"))
+        unassigned.sort(
+            key=lambda card: 0 if card.get("state") == topics_btn.NEEDS_YOU else 1)
         panel["projects"] = groups
         panel["unassigned"] = unassigned
     return panel

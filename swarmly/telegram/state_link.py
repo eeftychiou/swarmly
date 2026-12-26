@@ -739,7 +739,8 @@ class StateLink:
                     ("_refresh_archive_cards", "archive card results"),
                     ("_retry_archive_sync_tick", "topic archive sync"),
                     ("_process_home_action_requests", "home archive requests"),
-                    ("_archive_scan_tick", "archive scan")):
+                    ("_archive_scan_tick", "archive scan"),
+                    ("_refresh_topics_buttons", "topics buttons")):
                 hook = getattr(self.channel, hook_name, None)
                 if not callable(hook):
                     continue
@@ -749,7 +750,8 @@ class StateLink:
                                      "_route_requests_tick", "_sync_home_cards",
                                      "_refresh_approval_cards", "_refresh_archive_cards",
                                      "_retry_archive_sync_tick",
-                                     "_process_home_action_requests", "_archive_scan_tick"):
+                                     "_process_home_action_requests", "_archive_scan_tick",
+                                     "_refresh_topics_buttons"):
                         got = await hook(now=moment)
                     else:
                         got = await hook()
