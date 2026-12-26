@@ -315,7 +315,8 @@ class RegistryShadow:
         if link.get("role") != "work":
             return name if link.get("added_by") != "legacy" else str(link.get("title") or name)
         who = ", ".join(f"{a.get('agent')} {a.get('as')}" for a in link.get("assignees") or [])
-        return f"{name} {link.get('phase')}" + (f" [{who}]" if who else "")
+        phase = topic_filter.display_phase(link)
+        return f"{name} {phase}" + (f" [{who}]" if who else "")
     def describe(self, store: Optional["StateStore"], *, show_all: bool = False,
                  filters: Optional["Filters"] = None) -> str:
         """``/topics``: the **open** topics, plus how many closed ones are left out (#435).

@@ -715,14 +715,16 @@ def link_cards(links: Sequence[Any] = (), *, now: float,
             "type": topic_filter.item_type(data),
         }
         if card["role"] == "work":
-            phase = str(data.get("phase") or "").strip() or None
+            stored_phase = str(data.get("phase") or "").strip() or None
+            phase = topic_filter.display_phase(data) or None
             status = str(data.get("status") or "").strip() or None
             age = _since(data.get("phase_at"), moment)
             card.update({
                 "status": status,
                 "phase": phase,
+                "stored_phase": stored_phase,
                 "phase_age": age,
-                "stalled": bool(status != "closed" and phase not in DONE_PHASES
+                "stalled": bool(status != "closed" and stored_phase not in DONE_PHASES
                                 and age is not None and age >= float(stall_seconds)),
                 "assignees": [{
                     "agent": str(as_dict(a).get("agent") or "").strip() or None,

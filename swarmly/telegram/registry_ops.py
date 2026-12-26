@@ -17,7 +17,7 @@ from swarmly.state.approvals import is_approved, parse_github_item
 from swarmly.state.links import (SUBJECT_CAP, AssignLine, LinkLine, PhaseLine,
                                  SubjectLine, clean_subject, parse_ref)
 from swarmly.state.records import (PHASES, Assignment, Binding, Change, Link, RecordError,
-                                   Topic, now_iso)
+                                   Topic, clean_reason, now_iso)
 
 if TYPE_CHECKING:  # pragma: no cover
     from swarmly.state.store import StateStore
@@ -103,7 +103,8 @@ class RegistryOps:
                 elif isinstance(line, AssignLine):
                     done.append(self._assign(topic, line, by))
                 elif isinstance(line, PhaseLine):
-                    done.append(self._phase(topic, line.ref, line.phase, by))
+                    done.append(self._phase(topic, line.ref, line.phase, by,
+                                            getattr(line, "reason", "")))
                 elif isinstance(line, SubjectLine):
                     done.append(self._subject(topic, line, by))
             except (RecordError, ValueError) as exc:
@@ -244,24 +245,35 @@ class RegistryOps:
         link.updated_by, link.updated_at = by, stamp
         return f"{agent} on {link.id} as {line.role}"
 
-    def _phase(self, topic: Topic, ref: str, phase: str, by: str) -> str:
+    def _phase(self, topic: Topic, ref: str, phase: str, by: str, reason: str = "") -> str:
         if phase not in PHASES:
             raise ValueError(f"unknown phase {phase!r}; expected one of: "
                              f"{', '.join(PHASES)}")
         link = self._work(topic, ref)
         self._require_link_approval(link)
+        text = clean_reason(reason) if phase == "blocked" and str(reason or "").strip() else ""
         if link.phase == phase:
+            if text and link.blocked_on != text:
+                link.blocked_on = text
+                link.updated_by, link.updated_at = by, self._stamp()
+                return f"{link.id} {phase} — {text}"
             return f"{link.id} already {phase}"
         stamp = self._stamp()
         topic.history.append(Change(at=stamp, field="phase", old=link.phase, to=phase, by=by,
                                     link=link.id))
         link.phase, link.phase_at = phase, stamp
+        if phase == "blocked":
+            if text:
+                link.blocked_on = text
+        else:
+            link.blocked_on = None
         if phase == "done" and link.status == "open":
             topic.history.append(Change(at=stamp, field="status", old="open", to="closed",
                                         by=by, link=link.id))
             link.status = "closed"
         link.updated_by, link.updated_at = by, stamp
-        return f"{link.id} {phase}"
+        return f"{link.id} {phase}" + (f" — {link.blocked_on}" if phase == "blocked"
+                                        and link.blocked_on else "")
 
     def link_agent(self, topic: Topic, alias: str, by: str, *, role: str = "") -> str:
         """Link an agent to the topic, with a binding from its published profile."""

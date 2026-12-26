@@ -95,8 +95,50 @@ def item_state(link: Mapping[str, Any]) -> str:
 
 
 def item_stage(link: Mapping[str, Any]) -> str:
-    """The item's phase, lowercased; empty when it has none."""
-    return str(dict(link or {}).get("phase") or "").strip().lower()
+    """The item's stored phase, lowercased; empty when it has none.
+
+    Card JSON carries ``stored_phase`` beside the shown ``phase`` when the two differ
+    (an unassigned item reads "not started" but is still a development item for filters).
+    """
+    data = dict(link or {})
+    return str(data.get("stored_phase") or data.get("phase") or "").strip().lower()
+
+
+def is_held(link: Mapping[str, Any]) -> bool:
+    """Whether a work item is held: phase ``blocked`` or a recorded ``blocked_on`` reason."""
+    data = dict(link or {})
+    if str(data.get("phase") or "").strip().lower() == "blocked":
+        return True
+    return bool(str(data.get("blocked_on") or "").strip())
+
+
+def assignees_of(link: Mapping[str, Any]) -> List[str]:
+    """The non-empty agent names assigned to a work item."""
+    data = dict(link or {})
+    out: List[str] = []
+    for item in data.get("assignees") or ():
+        if isinstance(item, Mapping):
+            name = str(item.get("agent") or "").strip()
+        else:
+            name = str(item or "").strip()
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
+def display_phase(link: Mapping[str, Any]) -> str:
+    """The phase a work item is shown with: "not started" until someone is assigned (#1036).
+
+    A new work link is stored with phase ``development`` before any agent holds it, so
+    reading that phase aloud said work was under way when nobody had it. Code derives the
+    label here; the stored phase and the stage filter stay unchanged.
+    """
+    data = dict(link or {})
+    phase = str(data.get("phase") or "").strip()
+    role = str(data.get("role") or "work").strip().lower()
+    if role == "work" and phase.lower() == "development" and not assignees_of(data):
+        return "not started"
+    return phase
 
 
 @dataclass(frozen=True)
@@ -222,6 +264,7 @@ class Filters:
                 str(ld.get("id") or ""),
                 str(ld.get("kind") or ""),
                 str(ld.get("phase") or ""),
+                str(ld.get("stored_phase") or ""),
             ])
             for assignee in ld.get("assignees") or ():
                 if isinstance(assignee, Mapping):

@@ -1613,8 +1613,11 @@ class StateLink:
                 rows.append({"kind": "assign", "agent": str(line.agent),
                              "ref": str(line.ref), "role": str(line.role)})
             elif isinstance(line, PhaseLine):
-                rows.append({"kind": "phase", "ref": str(line.ref),
-                             "phase": str(line.phase)})
+                row = {"kind": "phase", "ref": str(line.ref),
+                       "phase": str(line.phase)}
+                if str(getattr(line, "reason", "") or "").strip():
+                    row["reason"] = str(line.reason)
+                rows.append(row)
             elif isinstance(line, SubjectLine):
                 rows.append({"kind": "subject", "text": str(line.text)})
         return rows
@@ -1661,14 +1664,20 @@ class StateLink:
                     continue
                 lines.append(AssignLine(agent, ref, role))
             elif kind == "phase":
+                from swarmly.state.records import clean_reason
                 ref = str(row.get("ref") or "").strip()
                 phase = str(row.get("phase") or "").strip().lower()
+                reason = str(row.get("reason") or "").strip()
                 if not ref or any(ch.isspace() for ch in ref) \
                         or phase not in PHASES:
                     malformed.append((f"PHASE: {ref} {phase}",
                                       f"unknown phase {phase!r}" if ref else "malformed PHASE"))
                     continue
-                lines.append(PhaseLine(ref, phase))
+                if reason and phase != "blocked":
+                    malformed.append((f"PHASE: {ref} {phase}",
+                                      f"malformed PHASE: {phase!r} takes no reason"))
+                    continue
+                lines.append(PhaseLine(ref, phase, clean_reason(reason) if reason else ""))
             elif kind == "subject":
                 text = clean_subject(row.get("text"))
                 if not text or len(text) > SUBJECT_CAP:
@@ -1821,6 +1830,12 @@ class StateLink:
                                       if item not in done_items]
         if ok:
             self._settle_owed_items(settled_items)
+            settle_start = getattr(self.channel, "owed_settle_start_rows", None)
+            if callable(settle_start):
+                try:
+                    settle_start()
+                except Exception:              # noqa: BLE001 - the write stands
+                    logger.warning("owed: could not settle start rows", exc_info=True)
         if ok and (done_items or refused_done_items):
             await self._prune_handover_notes()
         return ok

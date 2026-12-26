@@ -22,7 +22,7 @@ import re
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
-from swarmly.state.records import LINK_ROLES, PHASES
+from swarmly.state.records import LINK_ROLES, PHASES, clean_reason
 
 _GH = re.compile(r"^https?://github\.com/([^/\s]+/[^/\s]+)/(issues|pull)/(\d+)\b", re.I)
 _GL = re.compile(r"^https?://[^/\s]*gitlab[^/\s]*/(.+?)/-/(issues|merge_requests)/(\d+)\b", re.I)
@@ -98,6 +98,9 @@ class AssignLine:
 class PhaseLine:
     ref: str
     phase: str
+    #: The one-line reason a ``blocked`` phase gives (stored on the work link as
+    #: ``blocked_on``); ignored for other phases.
+    reason: str = ""
 
 
 #: A topic's main subject is one short sentence (#1019).
@@ -124,7 +127,7 @@ _LINK_LINE = re.compile(r"^[ \t]*LINK:[ \t]*(\S+)(?:[ \t]+as[ \t]+(\w+))?"
                         r"(?:[ \t]*[—–-]+[ \t]*([^\n]+?))?[ \t]*$", re.M)
 _ASSIGN_LINE = re.compile(r"^[ \t]*ASSIGN:[ \t]*@?([\w.-]+)[ \t]+(\S+)[ \t]+as[ \t]+([\w-]+)"
                           r"[ \t]*$", re.M)
-_PHASE_LINE = re.compile(r"^[ \t]*PHASE:[ \t]*(\S+)[ \t]+(\w+)[ \t]*$", re.M)
+_PHASE_LINE = re.compile(r"^[ \t]*PHASE:[ \t]*(\S+)[ \t]+(\w+)(?:[ \t]+(.*?))?[ \t]*$", re.M)
 _SUBJECT_LINE = re.compile(r"^[ \t]*SUBJECT:[ \t]*(.*?)[ \t]*$", re.M)
 _FENCE = re.compile(r"```.*?(?:```|\Z)", re.S)
 
@@ -141,7 +144,8 @@ def describe_line(line: object) -> str:
     if isinstance(line, AssignLine):
         return f"ASSIGN: @{str(line.agent).lstrip('@')} {line.ref} as {line.role}"
     if isinstance(line, PhaseLine):
-        return f"PHASE: {line.ref} {line.phase}"
+        text = f"PHASE: {line.ref} {line.phase}"
+        return f"{text} — {line.reason}" if line.reason else text
     if isinstance(line, SubjectLine):
         return f"SUBJECT: {line.text}"
     return str(line)
@@ -195,7 +199,14 @@ def parse_lines_with_refusals(text: str) -> Tuple[List[object], List[Tuple[str, 
                 refused.append((line, f"unknown phase {phase!r}; expected one of: "
                                       f"{', '.join(PHASES)}"))
                 continue
-            lines.append(PhaseLine(match.group(1), phase))
+            rest = (match.group(3) or "").strip()
+            reason = ""
+            if rest:
+                if phase != "blocked":
+                    refused.append((line, f"malformed {_PHASE_SYNTAX}"))
+                    continue
+                reason = clean_reason(re.sub(r"^[\u2014\u2013:-]+\s*", "", rest))
+            lines.append(PhaseLine(match.group(1), phase, reason))
         elif line.startswith("SUBJECT:"):
             match = _SUBJECT_LINE.match(line)
             if match is None or match.end() != len(line):
