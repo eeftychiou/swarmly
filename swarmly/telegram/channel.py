@@ -23962,6 +23962,7 @@ class AgentChannel:
     async def _project_archive_after(self, call: _ProjectCall) -> str:
         """``/project archive-after <key> [<closed-hours> <inactive-days>]`` (#1021)."""
         event, args, store = call.event, call.args, call.store
+        from swarmly.state import keys as K
         from swarmly.state.records import now_iso
         usage = "/project archive-after <key> [<closed-hours> <inactive-days>]"
         if len(args) not in (2, 4):
