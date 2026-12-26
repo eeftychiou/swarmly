@@ -679,6 +679,7 @@ them in the registry and does not post them:
 LINK: <ref> [as work|reference|tracking] [— title]
 ASSIGN: @bot <ref|L1> as <role>
 PHASE: <ref|L1> <phase>
+SUBJECT: <one short sentence>          # topic coordinator or admin: the topic's main subject
 ```
 
 The admin does the same with `/topic #N`, `/link`, `/unlink` and `/phase`; `/topics` and the
@@ -927,6 +928,10 @@ cross-role rules so every turn's prompt stays compact:
   - `ASSIGN: @<bot> <ref|L1> as <role>` — assign a linked item to an agent.
   - `PHASE: <ref|L1> <phase>` — update item phase (`research`, `design`, `development`,
     `review`, `qa`, `done`, `blocked`).
+  - `SUBJECT: <one short sentence>` — the topic coordinator (or the admin) sets the topic's
+    main subject; kept as untrusted data unless the admin wrote it.
+  - `DETAILS: <topic id>` — home coordinator only: return that topic's stored details in home
+    without waking the topic.
   - `WAIT ci [owner/repo]#<n> head <sha> [check <name>]` — wait on CI (`from` is
     forbidden). `check py3.11` names the job in the row and its alert; without it the alert
     names the head alone. A CI-only row stays quiet for `CI_WAIT_MINUTES` (60) and then raises

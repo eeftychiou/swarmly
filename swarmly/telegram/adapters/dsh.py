@@ -397,12 +397,19 @@ class DshAdapter(ReasonixAdapter):
             meta["session_id"] = str(session)
         totals: Dict[str, int] = {}
         steps = 0
+        last_step: Dict[str, int] = {}
         for event in events:
             if event.get("type") == "status" and event.get("phase") == "step_end":
                 steps += 1
-                for key, value in usage_tokens(event).items():
+                step_usage = usage_tokens(event)
+                last_step = step_usage
+                for key, value in step_usage.items():
                     totals[key] = totals.get(key, 0) + value
         meta.update(totals)
+        input_keys = ("tokens_fresh_in", "tokens_cache_read", "tokens_cache_write")
+        if any(isinstance(last_step.get(key), int) for key in input_keys):
+            meta["last_input_tokens"] = sum(last_step.get(key, 0) for key in input_keys
+                                            if isinstance(last_step.get(key), int))
         if steps:
             meta["num_turns"] = steps
         return meta
@@ -436,12 +443,19 @@ class DshAdapter(ReasonixAdapter):
             meta["session_id"] = str(session)
         totals: Dict[str, int] = {}
         steps = 0
+        last_step: Dict[str, int] = {}
         for event in events:
             if event.get("type") == "status" and event.get("phase") == "step_end":
                 steps += 1
-                for key, value in usage_tokens(event).items():
+                step_usage = usage_tokens(event)
+                last_step = step_usage
+                for key, value in step_usage.items():
                     totals[key] = totals.get(key, 0) + value
         meta.update(totals)
+        input_keys = ("tokens_fresh_in", "tokens_cache_read", "tokens_cache_write")
+        if any(isinstance(last_step.get(key), int) for key in input_keys):
+            meta["last_input_tokens"] = sum(last_step.get(key, 0) for key in input_keys
+                                            if isinstance(last_step.get(key), int))
         if steps:
             meta["num_turns"] = steps
         reason = final.get("reason")

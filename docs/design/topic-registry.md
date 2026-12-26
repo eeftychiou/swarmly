@@ -97,6 +97,8 @@ Two records exist: the **agent profile**, one per bot in the swarm, holding its 
 | `topic_id` | integer | yes | transport | Telegram forum thread id; the key. |
 | `chat_id` | integer | yes | transport | The Telegram group the topic lives in. |
 | `title` | string | yes | transport | Topic name as shown in Telegram. |
+| `subject` | string | no | transport (from the issue at open, the topic coordinator's `SUBJECT:` line, or the admin's `/topic subject`) | One short sentence about the topic's main subject; source `github`/`coordinator` is shown as untrusted data. |
+| `subject_source` | enum `github`, `coordinator`, `admin` | with `subject` | transport | Who set the main subject. |
 | `status` | enum `open`, `closed` | yes | transport | Closed topics route nothing; their sessions are retired. |
 | `opened_by` | string | yes | transport | `admin`, or the alias of the coordinator that opened it. |
 | `opened_at` / `closed_at` | ISO-8601 UTC | yes / no | transport | When it opened; when it closed (null while open). |
@@ -116,6 +118,7 @@ A link with `role: work` is a **work item**: a piece of work the swarm assigns a
 | `ref` | string | yes | transport | How to reach it: a full URL (GitHub, GitLab, Drive), a path (`local`), or a short id (`topic`, e.g. `T-10134-1`). Replaces the GitHub-only `url`. |
 | `title` | string | no | transport | Human label, needed when `ref` is not self-explanatory. |
 | `issue` | string | for a PR link | transport | The GitHub issue URL a PR closes or is part of (`Closes`/`Part of`). A move carries only the PRs whose issue moves. |
+| `changed_files` | list of string | no | transport | Paths a merged PR changed, read from GitHub at merge time and used by home's `DETAILS:` view (#1019). |
 | `role` | enum `tracking`, `work`, `reference` | yes | transport | How the item relates to the topic: `tracking` the round or umbrella item; `work` an item worked here; `reference` input material (spec, dataset, prior PR). It does **not** say how far the work has got: that is `phase`. |
 | `status` | enum `open`, `closed`, `abandoned` | for `work` | lease holder | Whether the item is still live. `closed` comes from the provider (merged, issue closed) or the coordinator; `abandoned` only from the coordinator or the admin. |
 | `phase` | enum `research`, `design`, `development`, `review`, `qa`, `done`, `blocked` | for `work` | lease holder | Where the work on this item stands. |
@@ -171,7 +174,7 @@ The phase tells the coordinator what kind of agent the item needs next (`researc
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `at` | ISO-8601 UTC | When it changed. |
-| `field` | enum `role`, `model`, `effort` | What changed. |
+| `field` | enum `role`, `model`, `effort`, `status`, `phase`, `assignees`, `subject` | What changed. |
 | `from` / `to` | string | Old and new value. |
 | `by` | string | `admin`, the coordinator's alias, or `transport` (for example the lease moving). |
 

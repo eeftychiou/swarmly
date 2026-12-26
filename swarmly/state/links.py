@@ -10,8 +10,10 @@ The coordinator changes a topic's links with lines in its replies, recorded by t
 * ``LINK: <ref> [as work|reference|tracking] [— title]``
 * ``ASSIGN: @bot <ref|L1> as <role>``
 * ``PHASE: <ref|L1> <phase>``
+* ``SUBJECT: <one short sentence>``
 
-and the admin does the same with ``/link @bot``, ``/unlink @bot`` and ``/phase <ref> <phase>``.
+and the admin does the same with ``/link @bot``, ``/unlink @bot``, ``/phase <ref> <phase>``
+and ``/topic subject <one short sentence>``.
 """
 
 from __future__ import annotations
@@ -98,6 +100,24 @@ class PhaseLine:
     phase: str
 
 
+#: A topic's main subject is one short sentence (#1019).
+SUBJECT_CAP = 240
+
+
+@dataclass(frozen=True)
+class SubjectLine:
+    text: str
+
+
+def clean_subject(value: object, limit: int = SUBJECT_CAP) -> str:
+    """One short subject sentence: collapsed whitespace, no leading ``#N`` item number."""
+    text = " ".join(str(value or "").split())
+    text = re.sub(r"^#\d+[ \t]*[—–:-]*[ \t]*", "", text)
+    if limit > 0 and len(text) > limit:
+        text = text[:max(0, limit - 1)].rstrip() + "…"
+    return text
+
+
 # Upper case only, one line each ([ \t], never \s, which would run into the next line): a
 # reply that says "Link: <url>" in passing, or a bullet after a LINK line, is prose.
 _LINK_LINE = re.compile(r"^[ \t]*LINK:[ \t]*(\S+)(?:[ \t]+as[ \t]+(\w+))?"
@@ -105,6 +125,7 @@ _LINK_LINE = re.compile(r"^[ \t]*LINK:[ \t]*(\S+)(?:[ \t]+as[ \t]+(\w+))?"
 _ASSIGN_LINE = re.compile(r"^[ \t]*ASSIGN:[ \t]*@?([\w.-]+)[ \t]+(\S+)[ \t]+as[ \t]+([\w-]+)"
                           r"[ \t]*$", re.M)
 _PHASE_LINE = re.compile(r"^[ \t]*PHASE:[ \t]*(\S+)[ \t]+(\w+)[ \t]*$", re.M)
+_SUBJECT_LINE = re.compile(r"^[ \t]*SUBJECT:[ \t]*(.*?)[ \t]*$", re.M)
 _FENCE = re.compile(r"```.*?(?:```|\Z)", re.S)
 
 
@@ -121,12 +142,15 @@ def describe_line(line: object) -> str:
         return f"ASSIGN: @{str(line.agent).lstrip('@')} {line.ref} as {line.role}"
     if isinstance(line, PhaseLine):
         return f"PHASE: {line.ref} {line.phase}"
+    if isinstance(line, SubjectLine):
+        return f"SUBJECT: {line.text}"
     return str(line)
 
 
 _LINK_SYNTAX = "LINK: <ref> [as work|tracking|reference] [— title]"
 _ASSIGN_SYNTAX = "ASSIGN: @<bot> <ref|L1> as <role>"
 _PHASE_SYNTAX = "PHASE: <ref|L1> <phase>"
+_SUBJECT_SYNTAX = "SUBJECT: <one short sentence>"
 
 
 def parse_lines_with_refusals(text: str) -> Tuple[List[object], List[Tuple[str, str]]]:
@@ -172,6 +196,19 @@ def parse_lines_with_refusals(text: str) -> Tuple[List[object], List[Tuple[str, 
                                       f"{', '.join(PHASES)}"))
                 continue
             lines.append(PhaseLine(match.group(1), phase))
+        elif line.startswith("SUBJECT:"):
+            match = _SUBJECT_LINE.match(line)
+            if match is None or match.end() != len(line):
+                refused.append((line, f"malformed {_SUBJECT_SYNTAX}"))
+                continue
+            subject = clean_subject(match.group(1))
+            if not subject:
+                refused.append((line, f"malformed {_SUBJECT_SYNTAX}"))
+                continue
+            if len(subject) > SUBJECT_CAP:
+                refused.append((line, f"subject is longer than {SUBJECT_CAP} characters"))
+                continue
+            lines.append(SubjectLine(subject))
     return lines, refused
 
 
@@ -179,3 +216,18 @@ def parse_lines(text: str) -> List[object]:
     """The LINK/ASSIGN/PHASE lines of a reply, in order. Malformed ones are skipped, and so
     is anything in a fenced code block (an example the bot is explaining)."""
     return parse_lines_with_refusals(text)[0]
+
+def strip_subject_lines(text: str) -> str:
+    """*text* without its upper-case ``SUBJECT:`` lines (outside fences)."""
+    body = str(text or "")
+    out: List[str] = []
+    fenced = False
+    for line in body.splitlines(keepends=True):
+        if line.strip().startswith("```"):
+            fenced = not fenced
+            out.append(line)
+            continue
+        if not fenced and re.match(r"^[ \t]*SUBJECT:", line):
+            continue
+        out.append(line)
+    return "".join(out).strip()

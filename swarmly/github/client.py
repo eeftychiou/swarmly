@@ -521,6 +521,17 @@ class GitHubClient:
             logger.warning("failed to parse pr_view json: %s", exc)
             return None
 
+    def pr_changed_files(self, repo: str, number: int) -> Optional[List[str]]:
+        """The paths a pull request changed, paginated (#1019); None when unreadable."""
+        code, out, err = self._run(
+            ["api", f"repos/{repo}/pulls/{int(number)}/files", "--paginate",
+             "--jq", ".[].filename"], timeout=30.0)
+        if code != 0:
+            logger.warning("pr_changed_files(%s, %s) failed (code %d): %s", repo, number,
+                           code, err.strip())
+            return None
+        return [line.strip() for line in out.splitlines() if line.strip()]
+
     def pr_checks(self, repo: str, number: int) -> Optional[PRChecks]:
         """The check runs of a pull request's current head, or ``None`` when the number is
         not a pull request; raises :class:`GitHubError` when gh itself cannot answer.

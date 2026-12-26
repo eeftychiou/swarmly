@@ -153,6 +153,12 @@ class TopicTableTests(HomeCase):
             await self.seed_topics(home.state_link.store, phase="review",
                                    assignee="Codex")
             store = home.state_link.store
+            # #1019: fullness is measured against the model's real limit; seed a known one.
+            await store.write(K.agent("Hermes", "profile"), {
+                "alias": "Hermes", "handle": "HermesBot", "runtime": "claude",
+                "default_model": "claude-sonnet-4-5", "default_effort": "default",
+                "capabilities": [],
+            })
             # 12 minutes of activity, and an owed QA row for the topic.
             rec = store.read(K.topic(TOPIC))
             rec["last_activity"] = time.strftime(
