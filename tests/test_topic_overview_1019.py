@@ -390,8 +390,8 @@ class TopicOverviewTests(OverviewCase):
                      for line in table.splitlines() if line.startswith("- «")}
             self.assertIn("Topic 58", lines)
             self.assertIn("Topic 59", lines)
-            self.assertIn("#558 development", lines["Topic 58"])
-            self.assertIn("#559 development", lines["Topic 59"])
+            self.assertIn("#558 not started", lines["Topic 58"])
+            self.assertIn("#559 not started", lines["Topic 59"])
             old_lines = [line for name, line in lines.items()
                          if name not in ("Topic 58", "Topic 59")]
             self.assertTrue(old_lines, lines)

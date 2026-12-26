@@ -141,6 +141,10 @@ def item_of(value: Any) -> str:
 _CLOSING_REF = re.compile(
     r"(?<![\w/])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*#(\d+)\b", re.I)
 
+#: ``key_extra`` of the row opened when an approved issue is linked to an existing topic
+#: (#1036): the topic's coordinator owes "assign or hold #N" until a fact closes it.
+START_KEY = "start"
+
 #: The kinds of row bound to one item: a merge, a close or ``PHASE: #N done`` settles every
 #: one of them (#603, #622, #1012) -- progress, the review/QA verdicts, the merge, the fix,
 #: CI and the hand-offs. Only ``admin`` (a question) and ``self`` (a plan step) are not.
@@ -607,6 +611,23 @@ def progress_rows(*, items: Iterable[Mapping[str, Any]], at: Optional[float] = N
                         owes=f"progress on #{key}", opened_by="the round item is open",
                         deadline=deadline, created_at=moment, updated_at=moment))
     return rows
+
+
+def start_row(*, item: str, debtor: str, topic: str = "", opened_by: str = "",
+              at: Optional[float] = None) -> Row:
+    """The row a routed item opens in its topic: its coordinator owes "assign or hold #N".
+
+    It is a ``progress`` row with its own key so it never collides with the developer's
+    progress row for the same item, and the item's close/merge/done facts settle it like
+    any other progress row.
+    """
+    moment = time.time() if at is None else float(at)
+    label = str(item or "").strip()
+    return Row(kind="progress", item=label, debtor=debtor,
+               owes=f"assign or hold {label}" if label else "assign or hold the work",
+               topic=topic, key_extra=START_KEY, observed="unassigned",
+               opened_by=opened_by or f"{label or 'the item'} routed to a topic",
+               created_at=moment, updated_at=moment)
 
 
 def admin_row(*, question: str, item: str = "", topic: str = "", asked_by: str = "",

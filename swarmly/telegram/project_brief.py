@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any, List, Optional, Sequence, Tuple
 
 from swarmly.state import keys as K
+from swarmly.telegram import topic_filter
 from swarmly.telegram.owed import item_of
 from swarmly.telegram.projects import (project_members, project_state,
                                        resolve_member_names)
@@ -161,7 +162,10 @@ def _items(store: Any, threads: Sequence[Tuple[int, int]]) -> Tuple[List[str], s
             if not item or item in numbered:
                 continue
             numbered.add(item)
-            label = "tracking" if role == "tracking" else str(link.get("phase") or "work")
+            if role == "tracking":
+                label = "tracking"
+            else:
+                label = topic_filter.display_phase(link) or "work"
             lines.append(f"{item} ({label})")
     return lines, numbered
 

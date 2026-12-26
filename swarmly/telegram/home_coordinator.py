@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from swarmly.state import keys as K
 from swarmly.telegram.projects import (parse_store_topics, parse_topic_members)
+from swarmly.telegram import topic_filter
 from swarmly.telegram.owed import item_of
 
 #: A waiting issue waits this long for a valid ROUTE line before code opens a new topic.
@@ -297,7 +298,7 @@ def _topic_items(record: Dict[str, Any]) -> Tuple[List[str], List[str]]:
             continue
         if item not in items:
             items.append(item)
-        phase = str(link.get("phase") or "work").strip()
+        phase = topic_filter.display_phase(link) or "work"
         names = [str(a.get("agent") or "").strip()
                  for a in link.get("assignees") or () if isinstance(a, dict)]
         names = [name for name in names if name]
@@ -309,7 +310,6 @@ def _topic_items(record: Dict[str, Any]) -> Tuple[List[str], List[str]]:
 def _short_link_title(link: Dict[str, Any], limit: int = 48) -> Tuple[str, str]:
     """(``#N`` item, short safe title without the leading item number)."""
     from swarmly.github.monitor_text import safe_title
-    from swarmly.telegram.owed import item_of
     raw = str(link.get("title") or "").strip()
     item = item_of(raw) or item_of(link.get("ref")) or ""
     title = raw
@@ -751,7 +751,7 @@ def render_topic_details(channel: Any, project: Any, thread: int, *,
             continue
         item, short = _short_link_title(link)
         role = str(link.get("role") or "").strip()
-        phase = str(link.get("phase") or "").strip()
+        phase = topic_filter.display_phase(link)
         status = str(link.get("status") or "").strip() or (
             "open" if role != "work" else "")
         bits = [bit for bit in (role, phase, status) if bit]

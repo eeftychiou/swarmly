@@ -738,7 +738,7 @@ class RoutingAndGitHubTests(unittest.TestCase):
         link = self.link_with_topics()
         note = link.registry_note(-100, 66)
         self.assertIn("LINK:", note)
-        self.assertIn("L2 #40 development", note)
+        self.assertIn("L2 #40 not started", note)
         self.assertEqual(link.registry_note(-100, None), "")
         flow = LinkFlowTests()
         other = flow.link(holder=False)

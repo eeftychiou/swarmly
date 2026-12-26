@@ -10031,6 +10031,12 @@ class AgentChannel:
             self.owed_sweep(now=moment)
         except Exception:                          # noqa: BLE001 - a beat must not fail on it
             logger.warning("owed: sweep failed this beat", exc_info=True)
+        # #1036: a routed item's "assign or hold" row closes on the topic's own facts before
+        # anything wakes on it.
+        try:
+            self.owed_settle_start_rows(now=moment)
+        except Exception:                          # noqa: BLE001 - a beat must not fail on it
+            logger.warning("owed: start-row settle failed this beat", exc_info=True)
         # Round 5.5 (#163): and a row whose fact changed wakes its debtor, once, right after
         # the sweep -- so the beat that learns of a change is the beat that acts on it.
         try:
@@ -12598,7 +12604,7 @@ class AgentChannel:
     def owed_move_item(self, items: Iterable[str], source_thread_id: int,
                        target_thread_id: int) -> int:
         """Move open owed rows for *items* from *source_thread_id* to *target_thread_id* (#949)."""
-        from swarmly.telegram.owed import item_of
+        from swarmly.telegram.owed import START_KEY, item_of
         labels = {item_of(i) for i in items if item_of(i)}
         if not labels:
             return 0
@@ -12607,9 +12613,22 @@ class AgentChannel:
             return 0
         src_topic = f"tg-{int(source_thread_id)}"
         tgt_topic = f"tg-{int(target_thread_id)}"
+        target_coord = ""
+        try:
+            home = int(self.config.identity.home_channel_id or 0)
+            if home:
+                target_coord = str(self.routing_coordinator(
+                    home, int(target_thread_id)) or "").strip().lower()
+        except Exception:                          # noqa: BLE001 - unknown keeps the row's place
+            target_coord = ""
         changed = []
         for row in store.load():
             if row.state == "open" and row.topic == src_topic and item_of(row.item) in labels:
+                if str(row.key_extra or "") == START_KEY and target_coord \
+                        and str(row.debtor or "").strip().lower() != target_coord:
+                    # The new topic's coordinator has its own start row (or will open one);
+                    # leaving this one in the source topic lets the settle close it there.
+                    continue
                 row.topic = tgt_topic
                 changed.append(row)
         if changed:
@@ -14159,8 +14178,334 @@ class AgentChannel:
         return (int(home), None) if home else None
 
     @staticmethod
-    def _owed_wake_note(wake: Any) -> str:
+    def _work_link_for_item(record: Any, item: str, repo: str = ""
+                            ) -> Optional[Dict[str, Any]]:
+        """The work link in *record* for *item* (``#N``), by ref or title, or None.
+
+        When *repo* is known, a GitHub link for the same number in another repo is not a
+        match; the title/ref fallback is only for links that carry no GitHub repo.
+        """
+        from swarmly.telegram.owed import item_of
+        wanted = str(item or "").strip()
+        if not isinstance(record, dict) or not wanted:
+            return None
+        number = wanted.lstrip("#")
+        want_repo = str(repo or "").strip().lower()
+        fallback = None
+        for link in record.get("links") or ():
+            if not isinstance(link, dict) or link.get("role") != "work":
+                continue
+            found = _GH_ITEM_URL.match(str(link.get("ref") or ""))
+            if found is not None:
+                if found.group(2) != number:
+                    continue
+                if want_repo and found.group(1).lower() != want_repo:
+                    continue
+                return link
+            if not want_repo and (item_of(link.get("ref")) == wanted
+                                  or item_of(link.get("title")) == wanted):
+                fallback = fallback or link
+        return fallback
+
+    @staticmethod
+    def _work_link_needs_owner(link: Any) -> bool:
+        """Whether this open work link still has no owner and is not held (#1036)."""
+        from swarmly.telegram import topic_filter
+        if not isinstance(link, dict):
+            return False
+        if str(link.get("role") or "work") != "work":
+            return False
+        if str(link.get("status") or "open").strip().lower() != "open":
+            return False
+        if str(link.get("phase") or "").strip().lower() == "done":
+            return False
+        if topic_filter.is_held(link):
+            return False
+        return not topic_filter.assignees_of(link)
+
+    async def _note_start_owed(self, *, target_chat: int, target_tid: int, number: int,
+                               title: str, ref: str, by: str = "", reason: str = ""
+                               ) -> Optional[Any]:
+        """Open the coordinator's "assign or hold #N" row before waiting is cleared (#1036).
+
+        Returns the newly written row so a failed link can drop it; None when the item is
+        already owned/held or the row was already open.
+        """
+        from swarmly.state import keys as K
+        from swarmly.telegram.owed import start_row
+        store = self.state_link.store
+        if store is None or not getattr(store, "ready", False) or int(number or 0) <= 0:
+            return None
+        if not target_tid:
+            return None
+        try:
+            await store.refresh()
+        except Exception:                          # noqa: BLE001 - best effort
+            pass
+        record = store.read(K.topic(int(target_tid)))
+        parsed_ref = self._parse_issue_ref(str(ref or ""))
+        start_repo = str(parsed_ref[0]) if parsed_ref is not None else ""
+        existing = (self._work_link_for_item(record, f"#{int(number)}", start_repo)
+                    if isinstance(record, dict) else None)
+        if existing is not None and not self._work_link_needs_owner(existing):
+            return None
+        try:
+            coord = str(self.routing_coordinator(int(target_chat), int(target_tid)) or "").strip()
+        except Exception:                          # noqa: BLE001 - fall back to this bot
+            coord = ""
+        if not coord:
+            coord = str(self.config.identity.alias or "").strip()
+        if not coord:
+            return None
+        token = self._topic_token(int(target_chat), int(target_tid))
+        if not token:
+            return None
+        name = ""
+        try:
+            name = str(self.topics.name(int(target_chat), int(target_tid)) or "").strip()
+        except Exception:                          # noqa: BLE001
+            name = ""
+        if not name and isinstance(record, dict):
+            name = str(record.get("title") or "").strip()
+        if not name:
+            name = self._issue_topic_title(int(number), title)
+        try:
+            self.topics.remember(int(target_chat), int(target_tid), name)
+        except Exception:                          # noqa: BLE001 - memory is a cache
+            pass
+        repo_tag = f" repo={parsed_ref[0]}" if parsed_ref is not None else ""
+        owed = self.owed_store()
+        row = start_row(
+            item=f"#{int(number)}", debtor=coord, topic=token,
+            opened_by=(f"#{int(number)} routed to topic {int(target_tid)}"
+                       + (f": {reason}" if reason else "") + repo_tag),
+            at=time.time())
+        try:
+            if any(seen.id == row.id and seen.is_open for seen in owed.load()):
+                return None
+        except Exception:                          # noqa: BLE001 - opening may still work
+            pass
+        try:
+            observe = getattr(owed, "observe", None)
+            rows = observe([row]) if callable(observe) else [row]
+            owed.save_all(rows)
+        except Exception as exc:                   # noqa: BLE001 - the beat retries later
+            logger.warning("owed: could not open the start row for #%s: %s", number, exc)
+            return None
+        return row
+
+    async def _drop_start_owed(self, row: Any) -> None:
+        """Close a start row whose link did not land, so it cannot wake anyone."""
+        if row is None:
+            return
+        try:
+            row.state, row.closed_by = "closed", "the link did not land"
+            row.updated_at = time.time()
+            self.owed_store().save_all([row])
+        except Exception:                          # noqa: BLE001 - best effort
+            logger.warning("owed: could not drop the start row %s",
+                           getattr(row, "id", "?"), exc_info=True)
+
+    def _start_work_brief(self, row: Any) -> str:
+        """The brief for the one wake turn a routed item's coordinator owes (#1036)."""
+        from swarmly.state import keys as K
+        store = self._message_store()
+        target = self._place_target(str(getattr(row, "topic", "") or ""))
+        if store is None or target is None or target[1] is None:
+            return ""
+        chat, tid = int(target[0]), int(target[1])
+        try:
+            record = store.read(K.topic(tid))
+        except Exception:                          # noqa: BLE001 - fall back to the text
+            record = None
+        if not isinstance(record, dict):
+            return ""
+        from swarmly.github.monitor_text import safe_title
+        item = str(getattr(row, "item", "") or "").strip()
+        row_repo = ""
+        try:
+            row_repo = self._owed_row_repo(row)
+        except Exception:                          # noqa: BLE001 - unknown keeps the fallback
+            row_repo = ""
+        link = self._work_link_for_item(record, item, row_repo)
+        if not isinstance(link, dict):
+            return ""
+        ref = str(link.get("ref") or "").strip()
+        title = str(link.get("title") or "").strip() or item
+        try:
+            number = int(item.lstrip("#"))
+        except (TypeError, ValueError):
+            number = 0
+        parsed = self._issue_of_link(link)
+        kind = ("pr" if (str(link.get("kind") or "").lower() == "pr"
+                         or "/pull/" in ref.lower()) else "issue")
+        project = self._project_owning_topic(chat, tid)
+        pkey = str(getattr(project, "key", "") or "")
+        repo = (str(parsed[0]) if parsed is not None
+                else str(getattr(project, "repo", "") or ""))
+        item_word = "PR" if kind == "pr" else "issue"
+        plain = self._issue_topic_plain_title(number, title) if number else title
+        plain = safe_title(plain, limit=80) if plain else ""
+        lines = [
+            f"Approved {item_word} #{number} was routed to this topic"
+            + (f": {plain}." if plain else "."),
+            f"Project: {safe_title(pkey, limit=80)}"
+            + (f" ({safe_title(repo, limit=80)})" if repo else "") + ".",
+            f"Link: {ref}",
+            f"You owe an owner for #{number}: assign or hold #{number} "
+            f"(assign with `ASSIGN: @<bot> {ref} as developer`, or hold with "
+            f"`PHASE: {ref} blocked — <reason>`). The transport closes this row when the "
+            "item is assigned, held, closed, or unapproved; no later turn polls it.",
+        ]
+        return "\n".join(line for line in lines if line.strip())
+
+    def _start_row_close_fact(self, row: Any, registry: Any, approvals_mod: Any,
+                              topic_filter: Any) -> Optional[str]:
+        """The fact that closes a start row, or None while the item still needs an owner."""
+        from swarmly.state import keys as K
+        target = self._place_target(str(getattr(row, "topic", "") or ""))
+        if target is None or target[1] is None:
+            return None                            # a token this bot cannot place: keep it
+        tid = int(target[1])
+        try:
+            record = registry.read(K.topic(tid))
+        except Exception:                          # noqa: BLE001 - unknown keeps the row
+            return None
+        if not isinstance(record, dict):
+            return "the topic record is gone"
+        if str(record.get("status") or "open").strip().lower() != "open" \
+                or record.get("archived"):
+            return "the topic is closed"
+        item = str(getattr(row, "item", "") or "").strip()
+        row_repo = ""
+        try:
+            row_repo = self._owed_row_repo(row)
+        except Exception:                      # noqa: BLE001 - unknown keeps the row
+            row_repo = ""
+        link = self._work_link_for_item(record, item, row_repo)
+        if not isinstance(link, dict):
+            number = int(item.lstrip("#")) if item.lstrip("#").isdigit() else 0
+            if row_repo and number:
+                try:
+                    if approvals_mod.is_waiting(registry, row_repo, number):
+                        return None            # the link is still in flight; waiting holds it
+                except Exception:              # noqa: BLE001 - unknown keeps the row
+                    return None
+            return "the item is no longer linked here"
+        status = str(link.get("status") or "open").strip().lower()
+        phase = str(link.get("phase") or "").strip().lower()
+        if status in ("closed", "abandoned") or phase == "done":
+            return f"{item} is closed"
+        names = topic_filter.assignees_of(link)
+        if names:
+            return f"{item} is assigned to {', '.join(names)}"
+        if topic_filter.is_held(link):
+            why = str(link.get("blocked_on") or "").strip() or "blocked"
+            return f"{item} is held: {why}"
+        found = self._issue_of_link(link)
+        if found is not None:
+            repo, number = found
+            try:
+                approved = approvals_mod.is_approved(registry, repo, number)
+            except Exception:                      # noqa: BLE001 - unreadable fails closed
+                approved = False
+            if not approved:
+                return f"{item} is not approved any more"
+        return None
+
+    def owed_settle_start_rows(self, *, now: Optional[float] = None) -> List[str]:
+        """Close routed items' "assign or hold" rows on facts, without a model turn (#1036).
+
+        The fact is read from the topic's own work link: assigned, held with a reason, closed
+        or done, unapproved, or no longer linked there. A row whose topic token cannot be
+        placed is kept (unknown never closes).
+        """
+        from swarmly.state import approvals as approvals_mod
+        from swarmly.telegram import topic_filter
+        from swarmly.telegram.owed import START_KEY
+        moment = time.time() if now is None else float(now)
+        if self.held():
+            return []
+        registry = getattr(getattr(self, "state_link", None), "store", None)
+        if registry is None or not getattr(registry, "ready", False):
+            return []
+        owed = self.owed_store()
+        try:
+            rows = owed.load(include_gone=True)
+        except Exception:                          # noqa: BLE001 - a tick must survive
+            logger.warning("owed: the start rows could not be read", exc_info=True)
+            return []
+        me = str(getattr(self.config.identity, "alias", "") or "").strip().lower()
+        coordinating: Optional[bool] = None
+        closed: List[Any] = []
+        for row in rows:
+            if not row.is_open or str(getattr(row, "key_extra", "")) != START_KEY:
+                continue
+            if str(row.debtor or "").strip().lower() != me:
+                if coordinating is None:
+                    coordinating = bool(self.is_coordinator(now=moment))
+                if not coordinating:
+                    continue                       # only the coordinator settles peers' rows
+            reason = self._start_row_close_fact(row, registry, approvals_mod, topic_filter)
+            if reason is None:
+                continue
+            row.state, row.closed_by, row.updated_at = "closed", reason, moment
+            closed.append(row)
+        if not closed:
+            return []
+        try:
+            owed.save_all(closed)
+        except Exception:                          # noqa: BLE001 - the next beat retries
+            logger.warning("owed: could not close start rows", exc_info=True)
+            return []
+        done = [f"closed {row.id} ({row.closed_by})" for row in closed]
+        logger.info("owed: %s", "; ".join(done[:8]))
+        return done
+
+    def _open_work_report_note(self, chat_id: int, thread_id: Optional[int]) -> str:
+        """A line naming open, unheld work in a topic that reports itself finished (#1036)."""
+        from swarmly.github.monitor_text import safe_title
+        from swarmly.state import keys as K
+        from swarmly.telegram import topic_filter
+        from swarmly.telegram.topic_open import defuse_mentions
+        if thread_id is None:
+            return ""
+        store = self._message_store()
+        if store is None:
+            return ""
+        try:
+            record = store.read(K.topic(int(thread_id)))
+        except Exception:                          # noqa: BLE001 - a report still posts
+            return ""
+        if not isinstance(record, dict):
+            return ""
+        open_items: List[str] = []
+        for link in record.get("links") or ():
+            if not isinstance(link, dict) or link.get("role") != "work":
+                continue
+            status = str(link.get("status") or "open").strip().lower()
+            phase = str(link.get("phase") or "").strip().lower()
+            if status in ("closed", "abandoned") or phase == "done":
+                continue
+            if topic_filter.is_held(link):
+                continue
+            label = str(link.get("title") or "").strip()
+            item_num = ""
+            found = self._issue_of_link(link)
+            if found is not None:
+                item_num = f"#{found[1]}"
+            if item_num and item_num not in label:
+                label = (item_num + " " + label).strip()
+            label = defuse_mentions(safe_title(label or item_num or "work item", limit=80))
+            shown = topic_filter.display_phase(link) or "open"
+            open_items.append(f"{label} ({shown})")
+        if not open_items:
+            return ""
+        return "⚠️ Still open in this topic: " + "; ".join(open_items)
+
+    def _owed_wake_note(self, wake: Any, row: Any = None) -> str:
         """The brief a wake turn starts with: the news, in one line, and what it asks for."""
+        from swarmly.telegram.owed import START_KEY
         from swarmly.telegram.owed_wake import MAX_WAKES
         if str(wake.row).startswith("self:"):
             return (f"Your declared next plan step is due now: {wake.text}. Continue it once. "
@@ -14169,6 +14514,12 @@ class AgentChannel:
             return (f"Owed-row escalation: {wake.text}. Nobody acted on it and it is still "
                     f"open; tell the admin in one short line. This is the last notice for "
                     f"this row.")
+        if row is not None and str(getattr(row, "key_extra", "")) == START_KEY \
+                and (int(getattr(row, "wakes", 0) or 0) == 0
+                     or bool(getattr(wake, "adopted", False))):
+            brief = self._start_work_brief(row)
+            if brief:
+                return brief
         return (f"Owed-row wake: {wake.text}. Act on it, or say in one line why you cannot. Do "
                 f"not answer with a status line. (Row {wake.row}; after {MAX_WAKES} wake-ups "
                 f"with no news the admin is told instead, and the row stops asking.)")
@@ -14401,7 +14752,8 @@ class AgentChannel:
                         fired.add(key)
                     continue
                 budget.spend(round_key, now=moment)
-            self._run_owed_task(self._owed_wake_note(wake), key[0], key[1],
+            self._run_owed_task(self._owed_wake_note(wake, by_id.get(wake.row)),
+                                key[0], key[1],
                                 self.topics.name(key[0], key[1]))
             fired.add(key)
             turned += 1
@@ -20174,7 +20526,14 @@ class AgentChannel:
         elapsed = self._clock() - started
         suffix = f"\n\n({elapsed:.0f}s)" if elapsed >= 60 else ""
         reply_to_message_id = event.message_id if event.replies_to_bot else None
+        report_extra = ""
+        if report is not None:
+            report_extra = self._open_work_report_note(event.chat_id, event.thread_id)
+            if report_extra:
+                report = f"{report}\n\n{report_extra}"
         shown = strip_report_marker(body) if report is not None else body
+        if report_extra:
+            shown = f"{shown}\n\n{report_extra}".strip()
         status_turn = self._is_status_turn(event)
         barred = None if status_turn else self.token_barred(event.chat_id, event.thread_id)
         if barred is not None:
@@ -20207,8 +20566,10 @@ class AgentChannel:
                 # gets the transport's own line pointing at the summary, and the summary stays
                 # in the topic it is about. The same line is all a transport-only General gets.
                 name = self.topics.name(event.chat_id, event.thread_id) or "the topic"
-                await self.send(f"↩ «{name}» reported back: {link}".rstrip(": "),
-                                chat_id=origin[0], thread_id=origin[1])
+                await self.send(
+                    (f"↩ «{name}» reported back: {link}".rstrip(": ")
+                     + (f"\n{report_extra}" if report_extra else "")),
+                    chat_id=origin[0], thread_id=origin[1])
             else:
                 # A summary for people: its @mentions would start turns for every bot it names.
                 await self.send(f"{defuse_mentions(report)}\n\n↩ from {link}".rstrip(),
@@ -27888,22 +28249,34 @@ class AgentChannel:
                     project=str(getattr(project, "key", "") or card.project),
                     by=by, manual=False)
             return "That topic is closed or deleted; the issue is waiting for a topic."
+        link_title = self._issue_topic_title(number, title)
+        reason = "the admin chose this topic"
         if existing == target_tid:
+            await self._note_start_owed(
+                target_chat=int(home), target_tid=int(target_tid), number=int(number),
+                title=link_title, ref=ref, by=by, reason=reason)
             await self.state_link.clear_waiting(repo, number)
             await self._finish_topic_pick(card, f"✅ Using «{target_title}».")
             await self._refresh_approval_cards()
             return f"Using «{target_title}»."
         if existing is not None:
             ok, msg, _info = await self.state_link.move_work_item(
-                int(existing), target_tid, ref, by=by,
-                reason="the admin chose this topic")
+                int(existing), target_tid, ref, by=by, reason=reason)
             if not ok:
                 return msg
+            target_link = self._work_link_in_topic(int(target_tid), ref)
+            if self._work_link_needs_owner(target_link):
+                await self._note_start_owed(
+                    target_chat=int(home), target_tid=int(target_tid), number=int(number),
+                    title=link_title, ref=ref, by=by, reason=reason)
         else:
+            start_row = await self._note_start_owed(
+                target_chat=int(home), target_tid=int(target_tid), number=int(number),
+                title=link_title, ref=ref, by=by, reason=reason)
             ok, msg = await self.state_link.link_work_item(
-                target_tid, ref, title=self._issue_topic_title(number, title), by=by,
-                reason="the admin chose this topic")
+                target_tid, ref, title=link_title, by=by, reason=reason)
             if not ok:
+                await self._drop_start_owed(start_row)
                 return msg
         await self.state_link.clear_waiting(repo, number)
         await self._finish_topic_pick(card, f"✅ #{number} is now worked in «{target_title}».")
@@ -30366,6 +30739,16 @@ class AgentChannel:
                 await self._edit_topic_card(card, f"⚠️ {msg}")
                 await self._sync_card_inbox_link(card)
             return msg
+        target_link = self._work_link_in_topic(int(card.target_thread_id), card.ref)
+        if self._work_link_needs_owner(target_link):
+            parsed_move = self._parse_issue_ref(str(card.ref or ""))
+            move_number = int(parsed_move[1]) if parsed_move is not None else 0
+            if move_number:
+                await self._note_start_owed(
+                    target_chat=int(card.target_chat_id or card.chat_id),
+                    target_tid=int(card.target_thread_id), number=move_number,
+                    title=str(card.title or card.ref or ""), ref=str(card.ref or ""),
+                    by=by, reason="the admin moved the work here")
         card.state = cards_mod.HANDLED
         try:
             card.opened_by = int(user_id)
@@ -31821,10 +32204,14 @@ class AgentChannel:
                 return "reask"
             target_title = safe_title(self._topic_title(home_chat, target))
             reason = why or "the home coordinator chose it"
+            link_title = self._issue_topic_title(number, title)
+            start_row = await self._note_start_owed(
+                target_chat=int(home_chat), target_tid=int(target), number=int(number),
+                title=link_title, ref=ref, by=by, reason=reason)
             ok, msg = await self.state_link.link_work_item(
-                target, ref, title=self._issue_topic_title(number, title), by=by,
-                reason=reason)
+                target, ref, title=link_title, by=by, reason=reason)
             if not ok:
+                await self._drop_start_owed(start_row)
                 if not approvals_mod.is_approved(store, repo, number):
                     await approvals_mod.clear_waiting(store, repo, number)
                     await self._clear_route_state(store, repo, number)
@@ -32510,6 +32897,13 @@ class AgentChannel:
             loop_ok, why = await self._record_loop_exchange(store, repo, number, kind, event)
             if not loop_ok:
                 return False, why
+        if kind == hm.REPORT and str(status or "").strip().lower() == hm.REPORT_DONE \
+                and work is not None:
+            # #1036: a topic reporting finished while it still holds open, unheld work names
+            # those items on the posted report; this starts no extra turn.
+            note = self._open_work_report_note(int(work[0]), work[1])
+            if note:
+                text = (str(text or "").strip() + "\n" + note).strip() if text else note
         message_id = uuid.uuid4().hex[:16]
         key = K.message(sender, message_id)
         record = {

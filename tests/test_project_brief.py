@@ -223,7 +223,7 @@ class AcceptanceTests(BriefCase):
         self.assertIn("Reasonix (coordinator)", note)
         self.assertIn("Hermes (reviewer)", note)
         self.assertIn("#651 (tracking)", note)
-        self.assertIn("#645 (development)", note)
+        self.assertIn("#645 (not started)", note)
         self.assertIn("DeepSeek owes a progress report for #645", note)
         self.assertLessEqual(len(note.strip()), 1500)
 
@@ -245,7 +245,7 @@ class AcceptanceTests(BriefCase):
         self.topic(store, [tracking(), work("645"),
                            work("646", status="closed", ident="L3"), reference])
         note = self.note(channel)
-        self.assertIn("#645 (development)", note)
+        self.assertIn("#645 (not started)", note)
         self.assertIn("#651 (tracking)", note)
         self.assertNotIn("#646", note)
         self.assertNotIn("#647", note)
@@ -384,7 +384,7 @@ class AcceptanceTests(BriefCase):
         self.topic(store, [tracking(), work("700", ident="L3")])         # the store changed
         third = self.message()
         changed = channel._project_brief_note(third)
-        self.assertIn("#700 (development)", changed)
+        self.assertIn("#700 (not started)", changed)
         channel._project_brief_turn_ran(third)
         self.assertEqual(self.note(channel), "")
 
@@ -478,13 +478,13 @@ class RenderTests(unittest.TestCase):
         return project_brief.plan_pointer(brief)
 
     def test_plan_pointer_names_each_tracking_issue_in_order(self):
-        brief = self.brief(open_items=("#651 (tracking)", "#700 (development)",
+        brief = self.brief(open_items=("#651 (tracking)", "#700 (not started)",
                                        "#652 (tracking)"))
         self.assertEqual(self.plan_pointer(brief),
                          "Read the plan in #651, #652 before acting.")
 
     def test_plan_pointer_is_empty_without_a_tracking_issue(self):
-        self.assertEqual(self.plan_pointer(self.brief(open_items=("#700 (development)",))), "")
+        self.assertEqual(self.plan_pointer(self.brief(open_items=("#700 (not started)",))), "")
         self.assertEqual(self.plan_pointer(self.brief(open_items=())), "")
 
 

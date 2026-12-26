@@ -50,7 +50,8 @@ whole discussion). `/drift@bot` shows rule violations recorded for the bot and i
 - Commands: `/state`, `/topics`
 `/state@bot` shows the shared state store as this bot sees it: revision, lease holder,
 snapshot, agreement and owed rows. `/topics@bot [all]` lists the topic registry with links,
-phases and sessions; filters include `type=issue|pr|other|none`, `state=open|closed` and
+phases and sessions; an open development item with no assignee reads `not started`; filters
+include `type=issue|pr|other|none`, `state=open|closed` and
 `stage=research|design|development|review|qa|done|blocked`, for example
 `/topics stage=review`.
 
@@ -298,7 +299,12 @@ five-new-topics hourly limit applies. With no valid ROUTE in 10 minutes code ope
 topic itself (the approval card then says so), and a late answer changes nothing; if the
 chosen topic closes first the issue goes back to waiting and home is asked again. Once the
 topic is chosen the card shows it as a link with the reason and a Move button; the reason is
-stored on the issue's link. A bot that creates an issue adds
+stored on the issue's link. Linking an approved issue to an existing topic opens one owed row
+for that topic's coordinator (`assign or hold #N`) and starts one coordinator turn there with
+the issue's brief after any turn already running; code closes the row when the item is
+assigned, held with a reason (`PHASE: <ref> blocked — <reason>`), closed or unapproved. When a
+topic reports itself finished while it still links open, unheld work, its posted report names
+that work and the row stays open. A bot that creates an issue adds
 `FILED: #N` to its reply; code records the origin topic only after checking a swarm GitHub
 account created the issue, and home gets it as a hint only — a claim in the issue text gives
 no hint. Home's session restarts after 30 minutes without a message, 15 turns or 60,000 input

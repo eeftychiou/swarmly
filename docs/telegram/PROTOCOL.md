@@ -678,7 +678,7 @@ them in the registry and does not post them:
 ```
 LINK: <ref> [as work|reference|tracking] [— title]
 ASSIGN: @bot <ref|L1> as <role>
-PHASE: <ref|L1> <phase>
+PHASE: <ref|L1> <phase> [— <reason>]   # reason only with blocked; stored as blocked_on
 SUBJECT: <one short sentence>          # topic coordinator or admin: the topic's main subject
 ```
 
@@ -708,6 +708,21 @@ and only that: a PR opened from an item moves it to `review`, a merge — or an 
 `done` / `closed`, and a PR closed without a merge only marks the link `closed` and keeps its
 phase. Green checks plus an approval promoting an item to `qa` is **not** implemented yet; that
 stays the coordinator's `PHASE:` line.
+
+**Routed work starts with an assign-or-hold row (#1036).** Linking an approved issue to an
+existing topic — a `ROUTE: ... to <topic id>` answer, or the admin's pick of a topic on a card —
+opens one owed `progress` row in that topic for its coordinator (`assign or hold #N`) before
+the `waiting` mark is cleared. The row's one wake starts one coordinator turn in that topic
+with the issue's brief; a turn already running or queued there holds the wake so it follows
+it, and the row survives a restart or a coordinator change (the coordinator's progress-row
+adoption applies). Code closes the row on the topic's own facts, without a model turn: the
+item is assigned, held (`PHASE: <ref> blocked — <reason>`, stored on the link as `blocked_on`),
+closed/done, or no longer approved. An item already held or unapproved before its wake starts
+no turn. Until someone is assigned, an open `development` work item is shown as `not started`
+in `/topics`, the home topic table and details, and the dashboard; its stored phase and the
+stage filter stay `development`. When a topic reports itself finished (`REPORT: #N done`, or a
+`REPORT_BACK:` summary) while it still links an open, unheld work item, the transport adds a
+line naming that item to the posted report; the row stays open and no extra turn starts.
 
 **`PHASE: #N done` settles the item's owed rows (#603, #1012).** An authorized `PHASE: #N done` —
 the coordinator's line, applied by the lease holder, or the admin's `/phase #N done` — closes
@@ -927,7 +942,8 @@ cross-role rules so every turn's prompt stays compact:
   - `LINK: <ref> [as work|reference|tracking] [— title]` — register a topic link (§11.3).
   - `ASSIGN: @<bot> <ref|L1> as <role>` — assign a linked item to an agent.
   - `PHASE: <ref|L1> <phase>` — update item phase (`research`, `design`, `development`,
-    `review`, `qa`, `done`, `blocked`).
+    `review`, `qa`, `done`, `blocked`). With `blocked`, an optional `— <reason>` is recorded
+    on the work item as `blocked_on`.
   - `SUBJECT: <one short sentence>` — the topic coordinator (or the admin) sets the topic's
     main subject; kept as untrusted data unless the admin wrote it.
   - `DETAILS: <topic id>` — home coordinator only: return that topic's stored details in home
