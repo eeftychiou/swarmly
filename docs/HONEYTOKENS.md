@@ -157,8 +157,9 @@ again on the same token. `swarmly-telegram honeytokens list` shows those retired
   bot cannot lift its own quarantine even while it holds the swarm lease or writes directly
   to the bus. Relaying the same signed record is harmless and lets a bot that was offline
   adopt the release when its store refreshes. The elected bot's release card carries the
-  same two-tap ✅ Approve button as an approval card: its press releases the event and signs
-  the admin release record. The admin's typed `/unquarantine@<bot> <code>` and
+  same one-tap ✅ Approve button as an approval card, with a 15 second Undo before it takes
+  effect: the release is signed and the event released only when the window ends, and Undo
+  inside it signs nothing. The admin's typed `/unquarantine@<bot> <code>` and
   `/approve release <event> [code]` lines take the same signing path; a `/approve` release
   never opens a request, it records the release directly.
 

@@ -619,6 +619,7 @@ class TestSignedReleases(unittest.TestCase):
 
     def test_the_release_card_approve_button_mints_the_signed_record(self):
         from swarmly.telegram import admin_release
+        from swarmly.telegram import approval_card as ac
         from swarmly.telegram import control_press as cp
         from tests.test_control_center import FakeBot
         from tests.test_quarantine import _bot
@@ -651,15 +652,13 @@ class TestSignedReleases(unittest.TestCase):
             self.assertTrue(callback)
             asked = {}
             first = run(ch.handle_control_press(
-                cp.Press(user_id=ADMIN_ID, data=callback, at=time.time()),
+                cp.Press(user_id=ADMIN_ID, data=callback, at=1000.0),
                 observed=asked))
-            self.assertEqual(asked.get("verdict"), cp.CONFIRM)
-            done = {}
-            reply = run(ch.handle_control_press(
-                cp.Press(user_id=ADMIN_ID, data=f"ctl:confirm:{asked['code']}",
-                         at=time.time()), observed=done))
-            self.assertEqual(done.get("verdict"), cp.RUN)
-            self.assertIn("Released", reply)
+            self.assertEqual(asked.get("verdict"), cp.RUN, first)
+            self.assertIn("Takes effect in 15 seconds", first)
+            self.assertNotIn(EVENT, getattr(ch.state_link, "quarantine_releases", {}))
+            window = ch._test_clock["t"] + ac.UNDO_SECONDS + 1.0
+            run(ch._approvals_tick(now=window))
             record = ch.state_link.quarantine_releases[EVENT]
             self.assertTrue(admin_release.verify_release(record, EVENT, public,
                                                          alias="codex"))
@@ -724,16 +723,13 @@ class TestSignedReleases(unittest.TestCase):
         card(ch)
         request = self.release_approval_card(ch)
         approve_press = cp.Press(user_id=ADMIN_ID, data=ac.callback_data(request),
-                                 at=time.time())
+                                 at=1000.0)
         asked = {}
         run(ch.handle_control_press(approve_press, observed=asked))
-        self.assertEqual(asked.get("verdict"), cp.CONFIRM)
-        done = {}
-        reply = run(ch.handle_control_press(
-            cp.Press(user_id=ADMIN_ID, data=f"ctl:confirm:{asked['code']}",
-                     at=time.time()), observed=done))
-        self.assertEqual(done.get("verdict"), cp.RUN, reply)
-        self.assertIn("Released", reply)
+        self.assertEqual(asked.get("verdict"), cp.RUN)
+        window = ch._test_clock["t"] + ac.UNDO_SECONDS + 1.0
+        run(ch._approvals_tick(now=window))
+        self.assertIn(EVENT, ch.state_link.quarantine_releases)
         record = dict(ch.state_link.quarantine_releases[EVENT])
         self.assertNotIn("codex", ch._quarantine_view())
         again = {}
@@ -755,17 +751,13 @@ class TestSignedReleases(unittest.TestCase):
         approve_press = cp.Press(user_id=ADMIN_ID, data=ac.callback_data(request),
                                  at=time.time())
         asked = {}
-        run(ch.handle_control_press(approve_press, observed=asked))
-        self.assertEqual(asked.get("verdict"), cp.CONFIRM)
-        done = {}
-        refused = run(ch.handle_control_press(
-            cp.Press(user_id=ADMIN_ID, data=f"ctl:confirm:{asked['code']}",
-                     at=time.time()), observed=done))
-        self.assertEqual(done.get("verdict"), cp.REFUSED, refused)
+        refused = run(ch.handle_control_press(approve_press, observed=asked))
+        self.assertEqual(asked.get("verdict"), cp.REFUSED, refused)
         self.assertIn("no longer valid", refused)
         self.assertIn("codex", ch._quarantine_view())
         self.assertNotIn(EVENT, ch.state_link.quarantine_releases)
         self.assertNotIn("approved_at", ch._approval_cards[request.key].extra)
+        self.assertNotIn("approve_pending", ch._approval_cards[request.key].extra)
 
     def test_option_b_omits_approve_button_and_refuses_armed_confirm_when_unsigned(self):
         from swarmly.telegram import approval_card as ac
@@ -811,6 +803,8 @@ class TestSignedReleases(unittest.TestCase):
         from tests.test_telegram_channel import ADMIN_ID
         private, public = admin_release.generate_keypair()
         ch = self.signed_channel(public, private)
+        from tests.test_control_center import FakeBot
+        ch.bot = FakeBot(shared_pin=True)
         quarantined(ch, "codex")
         card(ch)
         req = self.release_approval_card(ch)
@@ -818,16 +812,20 @@ class TestSignedReleases(unittest.TestCase):
             return False
         ch.state_link.write_quarantine_release = fail_write
         asked = {}
-        run(ch.handle_control_press(
-            cp.Press(user_id=ADMIN_ID, data=ac.callback_data(req), at=time.time()),
+        first = run(ch.handle_control_press(
+            cp.Press(user_id=ADMIN_ID, data=ac.callback_data(req), at=1000.0),
             observed=asked))
-        done = {}
-        reply = run(ch.handle_control_press(
-            cp.Press(user_id=ADMIN_ID, data=f"ctl:confirm:{asked['code']}", at=time.time()),
-            observed=done))
-        self.assertEqual(done.get("verdict"), cp.REFUSED, reply)
+        self.assertEqual(asked.get("verdict"), cp.RUN, first)
+        self.assertIn("Takes effect in 15 seconds", first)
+        window = ch._test_clock["t"] + ac.UNDO_SECONDS + 1.0
+        run(ch._approvals_tick(now=window))
         self.assertIn("codex", ch._quarantine_view())
         self.assertIsNone(ch._quarantine_cards[EVENT].get("used"))
+        self.assertNotIn(EVENT, getattr(ch.state_link, "quarantine_releases", {}))
+        # The failure leaves the card open again, not stuck pending or approved.
+        self.assertNotIn("approve_pending", ch._approval_cards[req.key].extra)
+        self.assertNotIn("approved_at", ch._approval_cards[req.key].extra)
+        self.assertIn("did not take effect", ch.bot.edits[-1]["text"])
 
     def test_typed_unquarantine_rate_limits_and_locks_after_misses(self):
         ch = channel()

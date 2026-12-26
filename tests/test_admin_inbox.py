@@ -215,13 +215,17 @@ class AdminInboxTests(unittest.TestCase):
         self.assertNotIn("reply_markup", link_msgs[0])
         self.assertIn("/42/", link_msgs[0]["text"])
 
-        # Approve (2 taps) -> card edited in its topic, inbox link deleted
+        # #1025: one tap opens the Undo window; the link stays until it takes effect.
         asked = {}
         run(ch.handle_control_press(
             cp.Press(user_id=ADMIN_ID, data=ac.callback_data(req), at=1000.0), observed=asked))
-        run(ch.handle_control_press(
-            cp.Press(user_id=ADMIN_ID, data=f"ctl:confirm:{asked['code']}", at=1001.0)))
+        self.assertEqual(asked.get("verdict"), cp.RUN)
         self.assertTrue(ch.bot.edits)
+        self.assertEqual(deleted, [])
+        self.assertTrue(ch._inbox_links)
+        # When the window ends the card is approved and the inbox link is deleted.
+        run(ch._approvals_tick(now=1000.0 + ac.UNDO_SECONDS + 1.0))
+        self.assertTrue(ch._approvals)
         self.assertTrue(deleted)
         self.assertEqual(ch._inbox_links, {})
 

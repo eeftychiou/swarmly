@@ -105,6 +105,8 @@ ACTION_TIERS: Dict[str, Tier] = {
     "approval": Tier.RELEASE,
     # #758: dismissing the approval card is the admin's own card action too.
     "approval_dismiss": Tier.RELEASE,
+    # #1025: undoing a pending one-tap approval is the admin's own card action too.
+    "approval_undo": Tier.RELEASE,
 }
 
 _TIER_ALIASES = {"project.monitoring": "project.monitor",

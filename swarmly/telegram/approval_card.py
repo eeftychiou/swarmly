@@ -8,15 +8,15 @@ is needed, plus the short head for the record.
 Why protected-path merges are two-step: the bots' gates (review, Security, QA, CI) verify the
 change, and the admin's sign-off on the exact head sha is recorded independently -- no bot can
 approve a protected path alone. The card carries one decision pair, ✅ Approve and ✖️ Dismiss;
-the View PR link is only there to open the PR for inspection. Approval stays two-tap (the
-first tap arms the confirmation and the second tap confirms the head the admin saw -- a
-typed confirm before the first tap is refused), and once armed the confirmation stays valid
-while the head is unchanged, across restarts, rather than timing out (#674, #758, #760).
+the View PR link is only there to open the PR for inspection. One tap on Approve is enough:
+the card changes in place to "Approved. Takes effect in 15 seconds" with one Undo button, and
+nothing is recorded until the window ends. Undo returns the card to open; a moved head, a
+dismissal or a restart is re-checked before an approval is recorded (#1025).
 
 Pure rendering and bookkeeping: the channel posts the card, `PressPolicy` decides the press,
 and `governance` stores the approval -- all three use this module's values. A quarantine
 release (#676) is a second request kind on the same card/button path: its press signs the
-admin release record instead of recording a governance approval.
+admin release record instead of recording a governance approval once the Undo window ends.
 """
 
 from __future__ import annotations
@@ -41,6 +41,16 @@ OPEN_LABEL = VIEW_LABEL
 
 #: The callback action for dismissing one card without approving it (#758).
 DISMISS_ACTION = "approval_dismiss"
+
+#: The callback action for taking back a one-tap approval inside its Undo window (#1025).
+UNDO_ACTION = "approval_undo"
+UNDO_LABEL = "↩️ Undo"
+
+#: How long a one-tap approval waits before it is recorded or signed (#1025).
+UNDO_SECONDS = 15.0
+
+#: The words the card shows while the Undo window is open (#1025).
+PENDING_TEXT = "Approved. Takes effect in 15 seconds"
 
 #: A quarantine-release approval card (#676): the same Approve/Dismiss button path as a
 #: protected-path card, but its press mints the admin-signed release record instead of a
@@ -154,8 +164,8 @@ def render(request: Request, *, allow_approve: bool = True) -> str:
     if request.kind == RELEASE_KIND:
         names = ", ".join(f"`{alias}`" for alias in request.aliases) or "the quarantined bots"
         action_line = (
-            f"{APPROVE_LABEL} asks a second tap to confirm; {DISMISS_LABEL} closes the card "
-            "without releasing."
+            f"{APPROVE_LABEL} approves this release; Undo is available for "
+            f"{int(UNDO_SECONDS)} seconds. {DISMISS_LABEL} closes the card without releasing."
             if allow_approve else
             f"No admin signing key is configured for button release; {DISMISS_LABEL} closes "
             "the card without releasing.")
@@ -183,8 +193,9 @@ def render(request: Request, *, allow_approve: bool = True) -> str:
     record = f"Commit `{request.short}` on `{branch}`" if branch \
         else f"Commit `{request.short}`"
     lines.append(record + (f" — asked by {request.asked_by}" if request.asked_by else "") + ".")
-    lines.append(f"{APPROVE_LABEL} asks a second tap to confirm; {DISMISS_LABEL} closes the "
-                 "card without approving.")
+    lines.append(f"{APPROVE_LABEL} approves this commit; Undo is available for "
+                 f"{int(UNDO_SECONDS)} seconds. {DISMISS_LABEL} closes the card without "
+                 "approving.")
     if request.number:
         lines.append("🔗 View PR only opens the PR on GitHub to inspect it; it records "
                      "nothing.")
@@ -228,12 +239,23 @@ def parse_dismiss_callback(data: str) -> Optional[str]:
     return text[len(prefix):] or None if text.startswith(prefix) else None
 
 
-def confirm_code(card_key: str) -> str:
-    """The durable confirm code for one card, the same across a restart while it is live.
+def undo_callback_data(request: Request) -> str:
+    """``ctl:approval_undo:<16-hex key>`` for the Undo button (#1025)."""
+    return f"ctl:{UNDO_ACTION}:{callback_key(request.repo, request.head)}"
 
-    A normal control's second-tap code lives for seconds in memory; the approval card's
-    request lives for hours and across restarts, so its second tap is bound to the card key
-    instead of a minted code (#758). Only a live, unapproved, undismissed card registers it.
+
+def parse_undo_callback(data: str) -> Optional[str]:
+    """The card key an undo callback names, or None when it is not one."""
+    prefix = f"ctl:{UNDO_ACTION}:"
+    text = str(data or "")
+    return text[len(prefix):] or None if text.startswith(prefix) else None
+
+
+def confirm_code(card_key: str) -> str:
+    """Legacy durable confirm code from the old two-tap approval card (#758, replaced #1025).
+
+    Kept so an upgrade can refuse a stale typed confirm rather than parsing it as a control
+    code; one-tap cards do not register it.
     """
     return f"ap{str(card_key or '').strip().lower()}"
 
@@ -272,17 +294,20 @@ def request_from_report(data: Any) -> Optional[Request]:
 
 def keyboard(request: Request, *, stale: bool = False,
              approved: bool = False, dismissed: bool = False,
-             allow_approve: bool = True
+             pending: bool = False, allow_approve: bool = True
              ) -> List[List[Dict[str, str]]]:
-    """The card's buttons: the Approve/Dismiss decision row and a secondary View PR link.
+    """The card's buttons: the decision row and a secondary View PR link.
 
-    Approve and Dismiss are the two decisions; the URL link to the PR sits on its own row
-    below them so it does not read as a second choice (#758). A stale, approved or dismissed
-    card loses both decision buttons but keeps the View PR link when there is one. A
-    local-only request (no PR yet) has no link to open.
+    Open cards offer Approve and Dismiss; a card whose one-tap approval is waiting out its
+    Undo window offers one Undo button instead (#1025). The URL link to the PR sits on its
+    own row below them so it does not read as a second choice (#758). A stale, approved or
+    dismissed card loses its decision buttons but keeps the View PR link when there is one.
+    A local-only request (no PR yet) has no link to open.
     """
     rows: List[List[Dict[str, str]]] = []
-    if not (stale or approved or dismissed):
+    if pending and not (stale or approved or dismissed):
+        rows.append([{"text": UNDO_LABEL, "callback_data": undo_callback_data(request)}])
+    elif not (stale or approved or dismissed):
         row: List[Dict[str, str]] = []
         if allow_approve:
             row.append({"text": APPROVE_LABEL, "callback_data": callback_data(request)})
