@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
 from swarmly.telegram import approval_card as ac
+from swarmly.telegram import channel as channel_mod
 from swarmly.telegram import control_press as cp
 
 from tests.aio import run
@@ -349,6 +352,170 @@ class ReleaseCardTests(unittest.TestCase):
             self.assertTrue(admin_release.verify_release(record, EVENT, public,
                                                          alias="codex"))
             self.assertNotIn("codex", ch._quarantine_view())
+
+
+
+
+class LegacyRestartMigrationTests(OneTapCase):
+    def test_tap_again_message_survives_a_restart_before_migration(self):
+        with TemporaryDirectory() as tmp:
+            config = make_config(control={"chat_id": GROUP, "topic_id": 307})
+            config.source_path = Path(tmp) / "config.yaml"
+            config.state.dir = tmp
+            probe = self.channel(config)
+            path = probe._approval_cards_path()
+            card = ac.Card(
+                request=request(), chat_id=GROUP, thread_id=307, message_id=501,
+                posted_at=1000.0,
+                extra={"confirm_armed": True, "confirm_message_id": 777})
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"cards": [ac.card_to_dict(card)]}),
+                            encoding="utf-8")
+
+            first = self.channel(config)
+            first.bot = None
+            run(first._approvals_tick(now=1010.0))
+
+            class Bot(FakeBot):
+                def __init__(self):
+                    super().__init__(shared_pin=True)
+                    self.deleted = []
+
+                async def delete_message(self, **kw):
+                    self.deleted.append((int(kw["chat_id"]),
+                                         int(kw["message_id"])))
+                    return True
+
+            second = self.channel(config)
+            second.bot = Bot()
+            run(second._approvals_tick(now=1020.0))
+            self.assertIn((GROUP, 777), second.bot.deleted)
+
+
+class RebootClockTests(OneTapCase):
+    def test_host_reboot_does_not_delay_a_pending_approval(self):
+        with TemporaryDirectory() as tmp:
+            config = make_config(control={"chat_id": GROUP, "topic_id": 307})
+            config.source_path = Path(tmp) / "config.yaml"
+            config.state.dir = tmp
+            channel = self.channel(config)
+            channel._clock = lambda: 5000.0
+            channel._wall = lambda: 1_800_000_000.0
+            req = request()
+            run(channel._post_approval_card(req, now=5000.0))
+            self.approve(channel, req, at=5000.0)
+
+            restarted = self.channel(config)
+            restarted._clock = lambda: 100.0
+            restarted._wall = lambda: 1_800_000_010.0
+            restarted.bot = FakeBot(shared_pin=True)
+            run(restarted._approvals_tick(now=105.0))
+            self.assertIn("eeftychiou/swarmly#671", restarted._approvals)
+            self.assertEqual(len(restarted._wakes), 1)
+
+
+class TimerAndRaceTests(unittest.IsolatedAsyncioTestCase):
+    def channel(self, *, clock=None):
+        config = make_config(control={"chat_id": GROUP, "topic_id": 307})
+        kwargs = {"clock": clock} if clock is not None else {}
+        channel = make_channel(config, **kwargs)
+        channel.bot = FakeBot(shared_pin=True)
+        channel.control_round = lambda: None
+        channel._wakes = []
+
+        async def record_wake(card, req, head, recorded):
+            channel._wakes.append((req.repo, req.number, head))
+        channel._wake_for_card_approval = record_wake
+        return channel
+
+    async def test_undo_pressed_while_the_approval_is_being_applied_is_refused(self):
+        channel = self.channel()
+        req = request()
+        await channel._post_approval_card(req, now=1000.0)
+        asked = {}
+        reply = await channel.handle_control_press(
+            cp.Press(user_id=ADMIN_ID, data=ac.callback_data(req), at=1000.0),
+            observed=asked)
+        self.assertNotEqual(asked.get("verdict"), cp.REFUSED, reply)
+        entered, release = asyncio.Event(), asyncio.Event()
+        original = channel._write_approval_change
+
+        async def gated(mutator):
+            entered.set()
+            await release.wait()
+            return await original(mutator)
+
+        channel._write_approval_change = gated
+        apply_task = asyncio.create_task(
+            channel._apply_pending_approval(req.key, now=1015.0))
+        await entered.wait()
+        undone = {}
+        undo_reply = await channel.handle_control_press(
+            cp.Press(user_id=ADMIN_ID, data=UNDO_PREFIX + req.key, at=1016.0),
+            observed=undone)
+        self.assertEqual(undone.get("verdict"), cp.REFUSED, undo_reply)
+        self.assertIn("approve_pending", channel._approval_cards[req.key].extra)
+        dismissed = {}
+        dismiss_reply = await channel.handle_control_press(
+            cp.Press(user_id=ADMIN_ID, data=ac.dismiss_callback_data(req), at=1016.0),
+            observed=dismissed)
+        self.assertEqual(dismissed.get("verdict"), cp.REFUSED, dismiss_reply)
+        release.set()
+        await apply_task
+        self.assertIn("eeftychiou/swarmly#671", channel._approvals)
+        self.assertEqual(len(channel._wakes), 1)
+        self.assertNotIn("approve_pending", channel._approval_cards[req.key].extra)
+
+    async def test_the_real_timer_task_applies_after_the_window(self):
+        channel = self.channel(clock=time.monotonic)
+        req = request()
+        await channel._post_approval_card(req)
+        with mock.patch.object(ac, "UNDO_SECONDS", 0.02):
+            asked = {}
+            reply = await channel.handle_control_press(
+                cp.Press(user_id=ADMIN_ID, data=ac.callback_data(req), at=0.0),
+                observed=asked)
+            self.assertNotEqual(asked.get("verdict"), cp.REFUSED, reply)
+            self.assertIn(PENDING_TEXT, reply)
+            self.assertEqual(channel._approvals, {})
+            for _ in range(300):
+                if "eeftychiou/swarmly#671" in channel._approvals:
+                    break
+                await asyncio.sleep(0.01)
+        self.assertIn("eeftychiou/swarmly#671", channel._approvals)
+        self.assertEqual(len(channel._wakes), 1)
+
+    async def test_an_early_timer_wake_does_not_drop_the_timer(self):
+        clock = {"t": 1000.0}
+        channel = self.channel(clock=lambda: clock["t"])
+        req = request()
+        await channel._post_approval_card(req, now=1000.0)
+        real_sleep = asyncio.sleep
+        calls = {"n": 0}
+
+        async def early_sleep(delay):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                await real_sleep(0)                  # woke before the deadline
+            else:
+                clock["t"] = 1000.02
+                await real_sleep(0)
+
+        with mock.patch.object(ac, "UNDO_SECONDS", 0.02), \
+                mock.patch.object(channel_mod.asyncio, "sleep",
+                                  side_effect=early_sleep):
+            asked = {}
+            reply = await channel.handle_control_press(
+                cp.Press(user_id=ADMIN_ID, data=ac.callback_data(req), at=1000.0),
+                observed=asked)
+            self.assertNotEqual(asked.get("verdict"), cp.REFUSED, reply)
+            self.assertIn(PENDING_TEXT, reply)
+            for _ in range(20):
+                if "eeftychiou/swarmly#671" in channel._approvals:
+                    break
+                await real_sleep(0)
+        self.assertIn("eeftychiou/swarmly#671", channel._approvals)
+        self.assertGreaterEqual(calls["n"], 2)
 
 
 if __name__ == "__main__":      # pragma: no cover

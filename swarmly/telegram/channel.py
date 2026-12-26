@@ -1422,7 +1422,14 @@ class AgentChannel:
         # old "Tap again" messages are removed as soon as the bot is connected.
         self._legacy_approval_keys: set = set()
         for key, card in list(self._approval_cards.items()):
-            if card.extra.pop("confirm_armed", None):
+            legacy = bool(card.extra.pop("confirm_armed", None))
+            if card.extra.get("legacy_tap_again") or any(
+                    field in card.extra for field in
+                    ("confirm_message_id", "tap_again_message_id",
+                     "confirm_message_ids", "tap_again_message_ids")):
+                legacy = True
+            if legacy:
+                card.extra["legacy_tap_again"] = True
                 self._legacy_approval_keys.add(key)
         if self._legacy_approval_keys:
             self._save_approval_cards()
@@ -21409,18 +21416,31 @@ class AgentChannel:
         return posted
 
     async def _migrate_legacy_approval_cards(self) -> None:
-        """#1025 upgrade: old two-tap cards go back to open; their Tap again notes are removed."""
+        """#1025 upgrade: old two-tap cards go back to open; their Tap again notes are removed.
+
+        The cleanup is restart-safe: the card keeps a ``legacy_tap_again`` marker and any
+        message ids still to delete until a connected bot removes them, so a restart between
+        load and migration does not leave the old notes behind.
+        """
         keys = set(self.__dict__.get("_legacy_approval_keys") or ())
+        keys |= {key for key, card in self._approval_cards.items()
+                 if card.extra.get("legacy_tap_again")}
         if not keys:
             return
         bot = getattr(self, "bot", None)
         changed = False
-        for key in list(keys):
-            self._legacy_approval_keys.discard(key)
+        for key in sorted(keys):
             card = self._approval_cards.get(key)
             if card is None:
+                self._legacy_approval_keys.discard(key)
+                changed = True
                 continue
             ids: List[int] = []
+            persisted = card.extra.get("legacy_tap_again_ids")
+            if isinstance(persisted, (list, tuple)):
+                for item in persisted:
+                    if isinstance(item, int) and not isinstance(item, bool):
+                        ids.append(int(item))
             for field_name in ("confirm_message_id", "tap_again_message_id",
                                "tap_again_message_ids", "confirm_message",
                                "confirm_message_ids", "confirm_messages",
@@ -21429,25 +21449,45 @@ class AgentChannel:
                 if isinstance(value, (list, tuple)):
                     for item in value:
                         if isinstance(item, int) and not isinstance(item, bool):
-                            ids.append(item)
+                            ids.append(int(item))
                         elif isinstance(item, dict) \
                                 and isinstance(item.get("message_id"), int) \
                                 and not isinstance(item.get("message_id"), bool):
                             ids.append(int(item["message_id"]))
                 elif isinstance(value, int) and not isinstance(value, bool):
-                    ids.append(value)
+                    ids.append(int(value))
+            ids = list(dict.fromkeys(ids))
             self._clear_approval_pending(card)
             card.extra.pop("confirm_armed", None)
-            if bot is not None and card.chat_id and ids \
-                    and callable(getattr(bot, "delete_message", None)):
+            card.extra["legacy_tap_again"] = True
+            can_delete = (bot is not None and card.chat_id and ids
+                          and callable(getattr(bot, "delete_message", None)))
+            if ids and not can_delete:
+                card.extra["legacy_tap_again_ids"] = ids
+                changed = True
+                continue
+            remaining: List[int] = []
+            if can_delete:
                 for mid in ids:
                     try:
                         await bot.delete_message(chat_id=int(card.chat_id),
                                                  message_id=int(mid))
-                    except Exception:                  # noqa: BLE001 - the card is still open
+                    except Exception:                  # noqa: BLE001 - retry next beat
+                        remaining.append(int(mid))
                         logger.debug("approval cards: could not remove legacy Tap again "
                                      "message %s", mid, exc_info=True)
-            if not card.stale and not getattr(card, "dismissed", False) \
+            if remaining:
+                card.extra["legacy_tap_again_ids"] = remaining
+                changed = True
+                continue
+            card.extra.pop("legacy_tap_again_ids", None)
+            if bot is None:
+                changed = True
+                continue                          # refresh the card once a bot is connected
+            card.extra.pop("legacy_tap_again", None)
+            self._legacy_approval_keys.discard(key)
+            if card.chat_id and card.message_id \
+                    and not card.stale and not getattr(card, "dismissed", False) \
                     and not card.extra.get("approved_at"):
                 await self._edit_approval_card(
                     card, approval_mod.render(card.request),
@@ -21612,6 +21652,35 @@ class AgentChannel:
             return max(mono, value)
         return mono
 
+    def _approval_is_applying(self, key: str) -> bool:
+        applying = self.__dict__.get("_approval_applying")
+        return isinstance(applying, set) and str(key or "").strip() in applying
+
+    def _repair_approval_pending_clock(self, card: Any) -> None:
+        """Rebuild a pending deadline from wall time after a host reboot resets monotonic (#1025)."""
+        pending = self._approval_pending(card)
+        if pending is None:
+            return
+        try:
+            boot = float(pending.get("boot"))
+            apply_at_wall = float(pending.get("apply_at_wall"))
+        except (TypeError, ValueError):
+            return
+        try:
+            now_mono = float(self._clock())
+            now_wall = float(self._wall())
+        except (TypeError, ValueError):
+            return
+        if abs((now_wall - now_mono) - boot) <= 60.0:
+            return
+        remaining = apply_at_wall - now_wall
+        remaining = min(max(0.0, remaining), float(approval_mod.UNDO_SECONDS))
+        pending["at"] = now_mono
+        pending["apply_at"] = now_mono + remaining
+        pending["boot"] = now_wall - now_mono
+        pending["apply_at_wall"] = now_wall + remaining
+        self._save_approval_cards()
+
     def _cancel_approval_timer(self, key: str) -> None:
         timers = self.__dict__.get("_approval_timers")
         if not isinstance(timers, dict):
@@ -21637,25 +21706,38 @@ class AgentChannel:
         pending = self._approval_pending(card)
         if pending is None or not self._approval_card_live(card):
             return
+        self._repair_approval_pending_clock(card)
         timers = self.__dict__.setdefault("_approval_timers", {})
         existing = timers.get(card.key)
         if existing is not None and not existing.done():
-            return
+            try:
+                current = asyncio.current_task()
+            except RuntimeError:
+                current = None
+            if current is not existing:
+                return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        try:
-            apply_at = float(pending.get("apply_at") or 0.0)
-        except (TypeError, ValueError):
-            apply_at = 0.0
-        delay = max(0.0, apply_at - float(self._clock()))
         key = card.key
 
         async def wait_and_apply() -> None:
             try:
-                if delay > 0:
-                    await asyncio.sleep(delay)
+                while True:
+                    current = self._approval_cards.get(key)
+                    pending_now = self._approval_pending(current) \
+                        if current is not None else None
+                    if pending_now is None:
+                        return
+                    try:
+                        due = float(pending_now.get("apply_at") or 0.0)
+                    except (TypeError, ValueError):
+                        due = 0.0
+                    remaining = due - float(self._clock())
+                    if remaining <= 0:
+                        break
+                    await asyncio.sleep(remaining)
                 await self._apply_pending_approval(key)
             except asyncio.CancelledError:
                 raise
@@ -21864,6 +21946,8 @@ class AgentChannel:
         now = self._approval_press_now(at)
         pending = self._approval_pending(card)
         if pending is not None:
+            self._repair_approval_pending_clock(card)
+            pending = self._approval_pending(card) or {}
             try:
                 apply_at = float(pending.get("apply_at") or 0.0)
             except (TypeError, ValueError):
@@ -21883,9 +21967,14 @@ class AgentChannel:
                 self._schedule_approval_timer(card)
                 return f"✅ {approval_mod.PENDING_TEXT}. Press Undo to cancel."
         card.extra.pop("confirm_armed", None)
+        clock_now = float(self._clock())
+        wall_now = float(self._wall())
+        apply_at = now + float(approval_mod.UNDO_SECONDS)
         card.extra["approve_pending"] = {
             "at": now,
-            "apply_at": now + float(approval_mod.UNDO_SECONDS),
+            "apply_at": apply_at,
+            "boot": wall_now - clock_now,
+            "apply_at_wall": wall_now + (apply_at - clock_now),
             "by": str(presser or ""),
             "head": str(request.head or "").lower(),
         }
@@ -21908,6 +21997,8 @@ class AgentChannel:
             pending = self._approval_pending(card)
             if pending is None:
                 continue
+            self._repair_approval_pending_clock(card)
+            pending = self._approval_pending(card) or {}
             try:
                 apply_at = float(pending.get("apply_at") or 0.0)
             except (TypeError, ValueError):
@@ -21929,6 +22020,8 @@ class AgentChannel:
         pending = self._approval_pending(card)
         if pending is None:
             return None
+        self._repair_approval_pending_clock(card)
+        pending = self._approval_pending(card) or {}
         moment = self._approval_clock_now(now)
         try:
             apply_at = float(pending.get("apply_at") or 0.0)
@@ -22012,11 +22105,16 @@ class AgentChannel:
                                   at: float = 0.0) -> str:
         """#1025: take back a pending one-tap approval; nothing was recorded."""
         key = str(key or "").strip()
+        if self._approval_is_applying(key):
+            raise ControlRefused(
+                "That approval is already taking effect; Undo is no longer available.")
         card = self._approval_cards.get(key)
         if card is None:
             raise ControlRefused(self._approval_refusal(key))
         pending = self._approval_pending(card)
         if pending is not None:
+            self._repair_approval_pending_clock(card)
+            pending = self._approval_pending(card) or {}
             try:
                 apply_at = float(pending.get("apply_at") or 0.0)
             except (TypeError, ValueError):
@@ -22046,6 +22144,10 @@ class AgentChannel:
 
     async def _dismiss_card(self, key: str, *, presser: str = "") -> str:
         """Close a live card without approving it (#758)."""
+        key = str(key or "").strip()
+        if self._approval_is_applying(key):
+            raise ControlRefused(
+                "That approval is already taking effect; it can no longer be dismissed.")
         said = self._approval_refusal(key)
         if said:
             raise ControlRefused(said)
