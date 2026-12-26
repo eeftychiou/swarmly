@@ -18,6 +18,7 @@ from swarmly.github.client import PR as PRView
 from swarmly.github.watch import GitHubPollOutcome, GitHubWatcher
 from swarmly.telegram import approval_card as ac
 from swarmly.telegram import control_press as cp
+from swarmly.telegram import drift as dr
 from tests.aio import run
 from tests.test_approval_card_channel import flat
 from tests.test_control_center import FakeBot
@@ -201,13 +202,99 @@ class ConflictWakeAndCardTests(ConflictCase):
             labels = [b[0] for b in flat(channel.bot.edits[-1]["reply_markup"])]
             self.assertNotIn(ac.APPROVE_LABEL, labels)
 
-            # A conflict that clears on the same head edits the card back to approvable.
+            # A transient UNKNOWN after a known conflict must not clear the conflict flag or
+            # re-offer Approve (security review of #1030).
+            self.poll(watcher, project, [pr_row(mergeable="UNKNOWN")])
+            self.assertTrue(self.cards_for_pr(channel)[0].request.conflict)
+            asked = {}
+            run(channel.handle_control_press(
+                cp.Press(user_id=ADMIN_ID, data=ac.callback_data(cards[0].request), at=1006.0),
+                observed=asked))
+            self.assertEqual(asked.get("verdict"), cp.REFUSED)
+            self.assertEqual(channel._approvals, {})
+
+            # A conflict that clears on the same head (MERGEABLE) edits the card back to
+            # approvable.
             self.poll(watcher, project, [pr_row(mergeable="MERGEABLE")])
             self.assertFalse(self.cards_for_pr(channel)[0].request.conflict)
             self.assertTrue(channel.bot.edits)
             labels = [b[0] for b in flat(channel.bot.edits[-1]["reply_markup"])]
             self.assertIn(ac.APPROVE_LABEL, labels)
             self.assertEqual(len(channel._wakes), 1)       # no extra wake on a resolved head
+
+    def test_a_drift_replay_cannot_re_offer_approve_on_a_conflict_card(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            channel.drift = dr.DriftLedger(Path(tmp) / "drift.json", clock=lambda: 1000.0)
+            watcher, project = self.watcher(tmp, channel,
+                                            [pr_row(mergeable="CONFLICTING")])
+            self.poll(watcher, project, [pr_row(mergeable="CONFLICTING")])
+            card = self.cards_for_pr(channel)[0]
+            self.assertTrue(card.request.conflict)
+            dr.append_inbox(
+                str(channel.drift.path), "merge_gate_refused", "gh pr merge 1024",
+                data={"repo": REPO, "branch": "reasonix/1019-topic-overview",
+                      "head": HEAD, "number": PR,
+                      "title": "Home coordinator: routeable topic overview (#1019)",
+                      "author": "Reasonix", "files": ["docs/ROLES.md"]})
+            posted = run(channel._approvals_tick(now=1001.0))
+            self.assertEqual(posted, 1)                 # positive control: the row replayed
+            self.assertTrue(card.request.conflict)
+            labels = [b["text"] for row in ac.keyboard(card.request) for b in row
+                      if "text" in b]
+            self.assertNotIn(ac.APPROVE_LABEL, labels)
+            if channel.bot.edits:
+                shown = [b[0] for b in flat(channel.bot.edits[-1]["reply_markup"])]
+                self.assertNotIn(ac.APPROVE_LABEL, shown)
+            asked = {}
+            run(channel.handle_control_press(
+                cp.Press(user_id=ADMIN_ID, data=ac.callback_data(card.request), at=1002.0),
+                observed=asked))
+            self.assertEqual(asked.get("verdict"), cp.REFUSED)
+            self.assertEqual(channel._approvals, {})
+
+    def test_topic_for_text_fallback_is_repo_scoped_for_the_conflict_wake(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            channel.state_link.topic_for_refs = lambda refs, repo=None, **kw: None
+            seen = []
+
+            def finder(text, repo=None):
+                seen.append((text, repo))
+                return (GROUP, TOPIC) if repo == REPO else None
+
+            channel.topic_for_text = finder
+            watcher, project = self.watcher(tmp, channel,
+                                            [pr_row(mergeable="CONFLICTING")])
+            self.poll(watcher, project, [pr_row(mergeable="CONFLICTING")])
+            self.assertTrue(seen)
+            self.assertEqual({repo for _text, repo in seen}, {REPO})
+            self.assertEqual([text for text, _repo in seen], [f"{REPO}#{PR}"] * len(seen))
+            self.assertEqual(len(channel._wakes), 1)
+
+    def test_a_merged_pr_fetched_without_a_view_is_not_a_conflict_wake(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            merged = PRView(number=PR, title="Home coordinator", body="Closes #1019",
+                            author="Reasonix", state="MERGED",
+                            head_ref="reasonix/1019-topic-overview", head=HEAD,
+                            files=("docs/ROLES.md",), mergeable="CONFLICTING",
+                            url=f"https://github.com/{REPO}/pull/{PR}")
+            channel._gh_client = SimpleNamespace(pr_view=lambda repo, number: merged)
+            woke = run(channel._conflict_wake_check(REPO, PR, view=None, now=1000.0))
+            self.assertFalse(woke)
+            self.assertEqual(channel._wakes, [])
+
+    def test_a_conflict_card_is_not_listed_as_a_live_approval(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            watcher, project = self.watcher(tmp, channel,
+                                            [pr_row(mergeable="CONFLICTING")])
+            self.poll(watcher, project, [pr_row(mergeable="CONFLICTING")])
+            lines = channel._approval_waiting_lines(now=1000.0)
+            self.assertEqual(len(lines), 1)
+            self.assertIn("conflict card", lines[0])
+            self.assertNotIn("live card", lines[0])
 
 
     def test_a_peer_topic_coordinator_gets_the_wake_queued_for_its_own_beat(self):

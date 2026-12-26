@@ -21344,7 +21344,7 @@ class AgentChannel:
                 finder = getattr(self, "topic_for_text", None)
                 if callable(finder):
                     try:
-                        found = finder(f"{repo}#{number}")
+                        found = finder(f"{repo}#{number}", repo=repo)
                         if isinstance(found, tuple) and len(found) == 2:
                             place = (int(found[0]), found[1])
                     except Exception:          # noqa: BLE001 - a card, not the lookup
@@ -21361,7 +21361,7 @@ class AgentChannel:
         if existing is not None and getattr(existing, "dismissed", False):
             return existing
         return await self._post_approval_card(request, now=moment, report_at=moment,
-                                              place=place)
+                                              place=place, mergeable=mergeable)
 
     def _spawn_approval_check(self, repo: str, number: int, chat_id: int,
                               thread_id: Optional[int]) -> None:
@@ -21525,13 +21525,17 @@ class AgentChannel:
     async def _post_approval_card(self, request: approval_mod.Request, *,
                                   now: Optional[float] = None,
                                   report_at: Optional[float] = None,
-                                  place: Optional[Tuple[int, Optional[int]]] = None
+                                  place: Optional[Tuple[int, Optional[int]]] = None,
+                                  mergeable: str = ""
                                   ) -> Optional[approval_mod.Card]:
         """Post, or update in place, the one card for the commit *request* binds.
 
         *report_at* is when the report was written (the drift row's own time). It is what tells
         a fresh push of the same commit from the beat replaying a report that is already on the
         ledger: only a report newer than the moment the card went stale revives it (#674 review).
+        *mergeable* is GitHub's mergeability for the head when it was read: a known conflict is
+        sticky unless a fresh read says ``MERGEABLE`` (#1028 security review). A request built
+        without that fact (a drift replay) never clears a conflict card.
         """
         if not isinstance(request, approval_mod.Request) or not request.bound():
             return None
@@ -21540,6 +21544,12 @@ class AgentChannel:
                     else float(request.at or moment))
         cards = self._approval_cards
         existing = cards.get(request.key)
+        state = str(mergeable or "").strip().upper()
+        if state == "CONFLICTING" and not request.conflict:
+            request = dataclasses.replace(request, conflict=True)
+        if existing is not None and getattr(existing.request, "conflict", False) \
+                and state != "MERGEABLE" and not request.conflict:
+            request = dataclasses.replace(request, conflict=True)
         if existing is not None:
             if getattr(existing, "dismissed", False):
                 dismissed_at = float(existing.extra.get("dismissed_at") or 0.0)
@@ -22437,7 +22447,8 @@ class AgentChannel:
             where = (f"{request.repo}#{request.number}" if request.number
                      else f"{request.repo} `{request.branch or '?'}`")
             state = ("dismissed" if getattr(card, "dismissed", False)
-                     else "stale" if card.stale else "live")
+                     else "stale" if card.stale
+                     else "conflict" if getattr(request, "conflict", False) else "live")
             moved = ""
             if card.stale and card.extra.get("moved_to"):
                 moved = f", head moved to {str(card.extra['moved_to'])[:7]}"
@@ -22816,6 +22827,8 @@ class AgentChannel:
             meta = self._approval_pr_meta(fetched)
         mergeable = str(meta.get("mergeable") or "").strip().upper()
         head = str(meta.get("head") or "").strip()
+        if str(meta.get("state") or "").upper() in ("CLOSED", "MERGED"):
+            return False
         if mergeable != "CONFLICTING" or not head:
             return False
         place = self._approval_pr_topic_for(repo, number)
@@ -22935,7 +22948,7 @@ class AgentChannel:
         finder = getattr(self, "topic_for_text", None)
         if callable(finder):
             try:
-                found = finder(f"{repo_s}#{number_i}")
+                found = finder(f"{repo_s}#{number_i}", repo=repo_s)
             except Exception:                      # noqa: BLE001 - a wake, not the lookup
                 found = None
             if isinstance(found, tuple) and len(found) == 2 \
