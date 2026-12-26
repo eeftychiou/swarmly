@@ -405,7 +405,8 @@ class TestHomeMonitoringPrRouting(unittest.TestCase):
         fields = seen_cmds[0][json_idx + 1].split(",")
         self.assertEqual(
             fields,
-            ["number", "body", "headRefOid", "headRefName", "author", "title", "files", "url"],
+            ["number", "body", "headRefOid", "headRefName", "author", "title", "files", "url",
+             "mergeable"],
         )
         self.assertNotIn("authorAssociation", fields)
 

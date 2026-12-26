@@ -1,0 +1,312 @@
+"""#1028 slice 1: a conflicting PR wakes its topic coordinator and its card says so.
+
+Replays the real case: #1023 merged at 13:05 CET, and #1024 (open in its own topic, with an
+approval card for its protected-path files) started to conflict with main. GitHub first
+reported ``UNKNOWN`` for the head and later ``CONFLICTING``; the coordinator was never told.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import mock
+
+import unittest
+
+from swarmly.github.client import PR as PRView
+from swarmly.github.watch import GitHubPollOutcome, GitHubWatcher
+from swarmly.telegram import approval_card as ac
+from swarmly.telegram import control_press as cp
+from tests.aio import run
+from tests.test_approval_card_channel import flat
+from tests.test_control_center import FakeBot
+from tests.test_telegram_channel import ADMIN_ID, GROUP, make_channel, make_config
+from tests.test_transport_enforcement import Recording
+
+REPO = "eeftychiou/swarmly"
+PR = 1024
+TOPIC = 160622
+HEAD = "0143ec0bc3af50ba13b6f3cf909c003e2519f40c"
+NEW = "30561b6a320d48e0298f80c8a9069b5575b2e0cb"
+
+
+def pr_row(head=HEAD, mergeable="MERGEABLE", *, number=PR):
+    """One ``open_prs`` row after #1023 merged: only #1024 is still open."""
+    return {
+        "number": number,
+        "headRefOid": head,
+        "body": "Closes #1019",
+        "title": "Home coordinator: routeable topic overview (#1019)",
+        "author": {"login": "Reasonix"},
+        "headRefName": "reasonix/1019-topic-overview",
+        "url": f"https://github.com/{REPO}/pull/{number}",
+        "files": [{"path": "docs/ROLES.md"}],
+        "mergeable": mergeable,
+    }
+
+
+class ConflictCase(unittest.TestCase):
+    def channel(self, tmp, adapter=None):
+        config = make_config(agent={"role": "coordinator"},
+                             control={"chat_id": GROUP, "topic_id": TOPIC},
+                             github={"login": "bot", "poll_minutes": 5})
+        config.source_path = Path(tmp) / "config.yaml"
+        config.state.dir = tmp
+        channel = make_channel(config, adapter=adapter)
+        channel.bot = FakeBot(shared_pin=True)
+        channel.control_round = lambda: None
+        channel.is_coordinator = lambda *args, **kwargs: True
+        channel.state_link.topic_for_refs = lambda refs, repo=None, **kw: (
+            (GROUP, TOPIC) if any(str(PR) in str(r) for r in refs) else None)
+        if adapter is None:
+            channel._wakes = []
+
+            async def record_wake(text, chat_id, thread_id, **kwargs):
+                channel._wakes.append((text, chat_id, thread_id))
+                return SimpleNamespace(ok=True, text="")
+
+            channel.run_transport_turn = record_wake
+        return channel
+
+    def watcher(self, tmp, channel, rows):
+        client = mock.MagicMock()
+        client.open_prs.side_effect = lambda repo, limit=30: [dict(row) for row in rows]
+        client.pr_diff.return_value = ""
+        client.pr_view.return_value = rows[0] if rows else None
+        watcher = GitHubWatcher(channel.config, client=client,
+                                state_path=Path(tmp) / "gh.json", channel=channel)
+        project = SimpleNamespace(repo=REPO, key="swarmly")
+        return watcher, project
+
+    def poll(self, watcher, project, rows):
+        client = watcher.client
+        client.open_prs.side_effect = lambda repo, limit=30: [dict(row) for row in rows]
+        client.pr_view.return_value = rows[0] if rows else None
+        run(watcher._check_new_prs(project, None, GitHubPollOutcome()))
+
+    def cards_for_pr(self, channel):
+        return [card for card in channel._approval_cards.values()
+                if card.request.number == PR]
+
+
+class ConflictWakeAndCardTests(ConflictCase):
+    def test_1024_conflicting_after_1023_merged_wakes_once_and_posts_a_conflict_card(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            watcher, project = self.watcher(tmp, channel, [pr_row()])
+
+            # Before #1023 merged: #1024 is mergeable and its card asks for approval.
+            self.poll(watcher, project, [pr_row(mergeable="MERGEABLE")])
+            cards = self.cards_for_pr(channel)
+            self.assertEqual(len(cards), 1)
+            card = cards[0]
+            self.assertFalse(getattr(card.request, "conflict", False))
+            labels = [b[0] for b in flat(channel.bot.sent[-1]["reply_markup"])]
+            self.assertIn(ac.APPROVE_LABEL, labels)
+            self.assertEqual(channel._wakes, [])
+
+            # #1023 merged; GitHub still reports UNKNOWN for #1024's head for a while.
+            self.poll(watcher, project, [pr_row(mergeable="UNKNOWN")])
+            self.assertEqual(channel._wakes, [])
+            self.assertEqual(len(channel.bot.sent), 1)     # not treated as clean, no re-post
+
+            # Now GitHub reports the conflict: one wake to the linked topic, card updated.
+            self.poll(watcher, project, [pr_row(mergeable="CONFLICTING")])
+            self.assertEqual(len(channel._wakes), 1)
+            text, chat_id, thread_id = channel._wakes[0]
+            self.assertEqual((chat_id, thread_id), (GROUP, TOPIC))
+            self.assertIn(f"{REPO}#{PR}", text)
+            self.assertIn(HEAD, text)
+            self.assertIn("conflict", text.lower())
+            self.assertIn("developer", text.lower())
+            self.assertIn("reviewers", text.lower())
+            self.assertIn("new head", text.lower())
+            self.assertEqual(len(channel.bot.sent), 1)     # edited in place, not re-posted
+            self.assertTrue(channel.bot.edits)
+            shown = channel.bot.edits[-1]["text"]
+            self.assertIn("conflict", shown.lower())
+            labels = [b[0] for b in flat(channel.bot.edits[-1]["reply_markup"])]
+            self.assertNotIn(ac.APPROVE_LABEL, labels)
+            self.assertIn(ac.DISMISS_LABEL, labels)
+            self.assertNotIn("Approve asks", shown)
+            self.assertNotIn("Tap Approve", shown)
+
+            # The same conflicting head on later polls wakes nobody again.
+            self.poll(watcher, project, [pr_row(mergeable="CONFLICTING")])
+            self.poll(watcher, project, [pr_row(mergeable="CONFLICTING")])
+            self.assertEqual(len(channel._wakes), 1)
+
+            # A press of the old Approve callback is refused; nothing reaches the gate.
+            asked = {}
+            reply = run(channel.handle_control_press(
+                cp.Press(user_id=ADMIN_ID, data=ac.callback_data(card.request), at=1000.0),
+                observed=asked))
+            self.assertEqual(asked.get("verdict"), cp.REFUSED)
+            self.assertEqual(asked.get("reason"), cp.ACTION_REFUSED)
+            self.assertIn("conflict", reply.lower())
+            self.assertEqual(channel._approvals, {})
+
+            # The updated head gets its own live card, with Approve offered again.
+            self.poll(watcher, project, [pr_row(head=NEW, mergeable="MERGEABLE")])
+            cards = self.cards_for_pr(channel)
+            fresh = [c for c in cards if c.request.head == NEW]
+            self.assertEqual(len(fresh), 1)
+            self.assertFalse(fresh[0].request.conflict)
+            self.assertTrue(card.stale)
+            self.assertEqual(len(channel.bot.sent), 2)
+            labels = [b[0] for b in flat(channel.bot.sent[-1]["reply_markup"])]
+            self.assertIn(ac.APPROVE_LABEL, labels)
+            self.assertIn("Superseded", channel.bot.edits[-1]["text"])
+
+    def test_a_conflicting_new_head_wakes_again_once_and_stays_without_approve(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            watcher, project = self.watcher(tmp, channel, [pr_row(mergeable="CONFLICTING")])
+
+            self.poll(watcher, project, [pr_row(mergeable="CONFLICTING")])
+            self.assertEqual(len(channel._wakes), 1)
+            self.assertEqual(len(self.cards_for_pr(channel)), 1)
+
+            # A force-push to a new head that still conflicts: one more wake for that head.
+            self.poll(watcher, project, [pr_row(head=NEW, mergeable="CONFLICTING")])
+            self.assertEqual(len(channel._wakes), 2)
+            self.assertIn(NEW, channel._wakes[-1][0])
+            cards = self.cards_for_pr(channel)
+            self.assertEqual(len(cards), 2)
+            fresh = [c for c in cards if c.request.head == NEW][0]
+            self.assertTrue(fresh.request.conflict)
+            labels = [b[0] for b in flat(channel.bot.sent[-1]["reply_markup"])]
+            self.assertNotIn(ac.APPROVE_LABEL, labels)
+
+            self.poll(watcher, project, [pr_row(head=NEW, mergeable="CONFLICTING")])
+            self.assertEqual(len(channel._wakes), 2)
+
+    def test_unknown_is_retried_until_conflict_is_known_then_clears_on_same_head(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            watcher, project = self.watcher(tmp, channel, [pr_row(mergeable="UNKNOWN")])
+
+            # GitHub has not computed mergeability yet: no wake, and the poll must retry.
+            self.poll(watcher, project, [pr_row(mergeable="UNKNOWN")])
+            self.assertEqual(channel._wakes, [])
+            self.assertEqual(len(self.cards_for_pr(channel)), 1)
+
+            # The conflict becomes known: one wake, and the live card stops asking approval.
+            self.poll(watcher, project, [pr_row(mergeable="CONFLICTING")])
+            cards = self.cards_for_pr(channel)
+            self.assertEqual(len(cards), 1)
+            self.assertTrue(cards[0].request.conflict)
+            self.assertEqual(len(channel._wakes), 1)
+            labels = [b[0] for b in flat(channel.bot.edits[-1]["reply_markup"])]
+            self.assertNotIn(ac.APPROVE_LABEL, labels)
+
+            # A conflict that clears on the same head edits the card back to approvable.
+            self.poll(watcher, project, [pr_row(mergeable="MERGEABLE")])
+            self.assertFalse(self.cards_for_pr(channel)[0].request.conflict)
+            self.assertTrue(channel.bot.edits)
+            labels = [b[0] for b in flat(channel.bot.edits[-1]["reply_markup"])]
+            self.assertIn(ac.APPROVE_LABEL, labels)
+            self.assertEqual(len(channel._wakes), 1)       # no extra wake on a resolved head
+
+
+    def test_a_peer_topic_coordinator_gets_the_wake_queued_for_its_own_beat(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            channel.config.peer_roles = {"Antigravity": "coordinator"}
+            channel._wakes = []
+            queued = []
+
+            async def queue(target, text, chat_id, thread_id, **kwargs):
+                queued.append((target, text, chat_id, thread_id, kwargs))
+                return True
+
+            channel._queue_transport_event = queue
+            watcher, project = self.watcher(tmp, channel,
+                                            [pr_row(mergeable="CONFLICTING")])
+            self.poll(watcher, project, [pr_row(mergeable="CONFLICTING")])
+            self.assertEqual(len(queued), 1)
+            target, text, chat_id, thread_id, _kwargs = queued[0]
+            self.assertEqual(target, "Antigravity")
+            self.assertEqual((chat_id, thread_id), (GROUP, TOPIC))
+            self.assertIn(f"{REPO}#{PR}", text)
+            self.assertIn(HEAD, text)
+            self.assertEqual(channel._wakes, [])
+            self.poll(watcher, project, [pr_row(mergeable="CONFLICTING")])
+            self.assertEqual(len(queued), 1)
+
+    def test_the_wake_runs_one_coordinator_turn_in_the_linked_topic(self):
+        with TemporaryDirectory() as tmp:
+            adapter = Recording("on it")
+            channel = self.channel(tmp, adapter=adapter)
+            watcher, project = self.watcher(tmp, channel,
+                                            [pr_row(mergeable="CONFLICTING")])
+            self.poll(watcher, project, [pr_row(mergeable="CONFLICTING")])
+            self.assertEqual(len(adapter.prompts), 1, adapter.prompts)
+            prompt = adapter.prompts[0]
+            self.assertIn(f"Conflicting PR: {REPO}#{PR}", prompt)
+            self.assertIn(HEAD, prompt)
+            self.assertIn("developer", prompt.lower())
+            self.assertIn("reviewers", prompt.lower())
+            self.assertIn("new head", prompt.lower())
+            # The same head on the next poll starts no second turn.
+            self.poll(watcher, project, [pr_row(mergeable="CONFLICTING")])
+            self.assertEqual(len(adapter.prompts), 1, adapter.prompts)
+
+
+class ConflictCardUnitTests(unittest.TestCase):
+    def request(self, **kw):
+        data = dict(repo=REPO, head=HEAD, branch="reasonix/1019-topic-overview",
+                    number=PR, title="Home coordinator: routeable topic overview (#1019)",
+                    author="Reasonix", files=("docs/ROLES.md",), conflict=True)
+        data.update(kw)
+        return ac.Request(**data)
+
+    def test_conflict_card_text_buttons_live_and_round_trip(self):
+        req = self.request()
+        text = ac.render(req)
+        self.assertIn("conflict", text.lower())
+        self.assertIn("Approve is not offered", text)
+        self.assertNotIn("Approval needed", text)
+        self.assertNotIn("Approve asks", text)
+        labels = [b["text"] for row in ac.keyboard(req) for b in row if "text" in b]
+        self.assertNotIn(ac.APPROVE_LABEL, labels)
+        self.assertIn(ac.DISMISS_LABEL, labels)
+        self.assertTrue(ac.request_from_dict(ac.request_to_dict(req)).conflict)
+        again = ac.card_from_dict(ac.card_to_dict(ac.Card(request=req)))
+        self.assertTrue(again.request.conflict)
+        channel = make_channel(make_config())
+        self.assertFalse(channel._approval_card_live(ac.Card(request=req)))
+
+    def test_a_conflict_card_without_a_deliverable_button_posts_no_approve_line(self):
+        req = self.request()
+        channel = make_channel(make_config())
+        channel.bot = None
+        run(channel._post_approval_card(req))
+        fallback = channel._test_sender.sent[-1]["text"]
+        self.assertIn("no approval is needed", fallback.lower())
+        self.assertNotIn("/approve ", fallback)
+        self.assertEqual(channel.pending_approvals_summary(), [])
+
+    def test_a_pr_view_object_marks_the_card_conflicting_and_the_fetch_path_wakes(self):
+        with TemporaryDirectory() as tmp:
+            channel = ConflictCase().channel(tmp)
+            view = PRView(number=PR, title="Home coordinator: routeable topic overview (#1019)",
+                          body="Closes #1019", author="Reasonix", state="OPEN",
+                          head_ref="reasonix/1019-topic-overview", head=HEAD,
+                          files=("docs/ROLES.md",), mergeable="CONFLICTING",
+                          url=f"https://github.com/{REPO}/pull/{PR}")
+            channel._gh_client = SimpleNamespace(pr_view=lambda repo, number: view)
+            card = run(channel._approval_check_pr(REPO, PR, place=(GROUP, TOPIC),
+                                                 now=1000.0))
+            self.assertIsNotNone(card)
+            self.assertTrue(card.request.conflict)
+            labels = [b[0] for b in flat(channel.bot.sent[-1]["reply_markup"])]
+            self.assertNotIn(ac.APPROVE_LABEL, labels)
+            woke = run(channel._conflict_wake_check(REPO, PR, view=None, now=1000.0))
+            self.assertTrue(woke)
+            self.assertEqual(len(channel._wakes), 1)
+
+
+if __name__ == "__main__":      # pragma: no cover
+    unittest.main()

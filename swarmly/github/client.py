@@ -618,11 +618,12 @@ class GitHubClient:
             if isinstance(data, list) else None
 
     def open_prs(self, repo: str, limit: int = 30) -> Optional[List[Dict[str, Any]]]:
-        """Open pull requests with number, body, head, branch, author, files and url, or None."""
+        """Open pull requests with number, body, head, branch, author, files, mergeable and url,
+        or None."""
         code, out, err = self._run(["pr", "list", "--repo", repo, "--state", "open",
                                     "--limit", str(int(limit)), "--json",
                                     "number,body,headRefOid,headRefName,author,title,"
-                                    "files,url"])
+                                    "files,url,mergeable"])
         if code != 0:
             logger.warning("open_prs(%s) failed (code %d): %s", repo, code, err.strip())
             return None
