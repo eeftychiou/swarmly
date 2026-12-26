@@ -1414,6 +1414,25 @@ class AgentChannel:
         # #674: the approval cards this bot posted, keyed by the commit they bind. Kept beside
         # the other state so a restart edits the live card instead of posting a second one.
         self._approval_cards: Dict[str, approval_mod.Card] = self._load_approval_cards()
+        # #1025: the one-tap approval Undo window. Timers are per card and kept out of
+        # `_self_tasks` so a test waiting for announcements never waits 15 seconds on one.
+        self._approval_timers: Dict[str, asyncio.Task] = {}
+        self._approval_applying: set = set()
+        # Old two-tap cards armed at upgrade go back to open (never auto-approved), and their
+        # old "Tap again" messages are removed as soon as the bot is connected.
+        self._legacy_approval_keys: set = set()
+        for key, card in list(self._approval_cards.items()):
+            legacy = bool(card.extra.pop("confirm_armed", None))
+            if card.extra.get("legacy_tap_again") or any(
+                    field in card.extra for field in
+                    ("confirm_message_id", "tap_again_message_id",
+                     "confirm_message_ids", "tap_again_message_ids")):
+                legacy = True
+            if legacy:
+                card.extra["legacy_tap_again"] = True
+                self._legacy_approval_keys.add(key)
+        if self._legacy_approval_keys:
+            self._save_approval_cards()
         # #815: the admin-opened topic cards (NEW_TOPIC suggestions and General request
         # choices), keyed by their short card id, kept across restarts beside the other state.
         self._topic_cards: Dict[str, cards_mod.Card] = self._load_topic_cards()
@@ -6850,7 +6869,8 @@ class AgentChannel:
                 "kind": kind_s,
                 "binding": safe_title(binding),
                 "short_head": short_head,
-                "status": "confirming" if (getattr(card, "extra", None) or {}).get("confirm_armed") else "open",
+                "status": "pending" if isinstance((getattr(card, "extra", None) or {}).get(
+                    "approve_pending"), dict) else "open",
                 "posted_at": float(getattr(card, "posted_at", 0.0) or 0.0),
                 "message_id": int(mid) if isinstance(mid, int) and not isinstance(mid, bool) else None,
                 "summary": safe_title(summary),
@@ -9086,19 +9106,16 @@ class AgentChannel:
         if existing is not None:
             return existing
         policy = PressPolicy(admin_id=self.config.identity.admin_user_id,
-                             # The approval card's buttons (#674/#758) are pressable, but
-                             # they are not in `control_actions()`: no pin, page or CONTROL
-                             # note may carry them, so the only way to press is the card.
+                             # The approval card's buttons (#674/#758/#1025) are pressable,
+                             # but they are not in `control_actions()`: no pin, page or
+                             # CONTROL note may carry them, so the only way to press is the
+                             # card.
                              available=self.control_actions() + (
-                                 approval_mod.ACTION, approval_mod.DISMISS_ACTION),
+                                 approval_mod.ACTION, approval_mod.DISMISS_ACTION,
+                                 approval_mod.UNDO_ACTION),
                              alias=self.config.identity.alias,
                              code=lambda: secrets.token_hex(2))
         self._control_policy = policy
-        for card in self._approval_cards.values():
-            if self._approval_card_live(card) and card.extra.get("confirm_armed"):
-                policy.remember(approval_mod.confirm_code(card.key),
-                                approval_mod.ACTION, card.key,
-                                actor=str(self.config.identity.admin_user_id or 0))
         return policy
 
     @staticmethod
@@ -9163,7 +9180,8 @@ class AgentChannel:
             card_key = str(decision.target or "").strip()
             owned_card = (self._approval_cards.get(card_key)
                           if decision.action in (approval_mod.ACTION,
-                                                 approval_mod.DISMISS_ACTION)
+                                                 approval_mod.DISMISS_ACTION,
+                                                 approval_mod.UNDO_ACTION)
                           else None)
             if (decision.action != "bot.resume"
                     and (self._freeze_ref in SECURITY_FREEZE_REFS
@@ -9214,38 +9232,11 @@ class AgentChannel:
                     return refuse(press_mod.NOT_COORDINATOR,
                                   f"{stale} coordinates now: press the dashboard in its message.",
                                   action=decision.action, target=decision.target)
-            if (decision.verdict == press_mod.CONFIRM
-                    and decision.action == approval_mod.ACTION):
-                # #674: a card that is gone, already approved, dismissed or superseded must
-                # not mint a second tap. The admin check above already ran, so a stranger
-                # still learns nothing about which cards exist.
-                said = self._approval_refusal(decision.target)
-                if said:
-                    if decision.code:
-                        self.control_policy().drop(decision.code)
-                    return refuse(press_mod.ACTION_REFUSED, said,
-                                  action=decision.action, target=decision.target)
-                # #758: the approval confirmation stays valid while the card is live, across
-                # restarts -- a card-bound durable code, not a short-lived minted one.
-                if decision.code:
-                    self.control_policy().drop(decision.code)
-                card = self._approval_cards.get(str(decision.target or "").strip())
-                if card is not None:
-                    # The durable code is armed by this first tap only; a typed confirm
-                    # before it has nothing to match (#760). Persist the flag so a restart
-                    # between the taps keeps the second tap valid.
-                    decision.code = approval_mod.confirm_code(card.key)
-                    card.extra["confirm_armed"] = True
-                    self._save_approval_cards()
-                    self.control_policy().remember(
-                        decision.code, approval_mod.ACTION, card.key,
-                        actor=str(press.user_id))
-                decision.text = self._approval_confirm_text(decision)
             if decision.verdict == press_mod.RUN:
                 answer = await self._run_control(decision.action, decision.target,
                                                  presser=str(press.user_id),
                                                  value=decision.value, via=via,
-                                                 pending=asked)
+                                                 pending=asked, at=float(press.at or 0.0))
                 if answer:
                     decision.text = answer
                 record(press_mod.RUN, action=decision.action, target=decision.target)
@@ -9256,10 +9247,8 @@ class AgentChannel:
                        code=decision.code)
                 # The policy minted a code; without a button for it the second tap is not
                 # deliverable, and nothing that stops or changes can be carried out (#153).
-                # An approval card's second tap stays under the card (#674).
-                await self._offer_confirm(
-                    decision, place=self._approval_place_for(decision.target)
-                    if decision.action == approval_mod.ACTION else None)
+                # Other controls' second tap stays in the control topic.
+                await self._offer_confirm(decision)
             # A swarm-wide control posts its own ``target=*`` note (which already names the
             # pressing bot), so a second, local note would double every press on the bus. That
             # note carries *via* itself (``_run_control``), so a page's press is marked on it
@@ -9680,7 +9669,8 @@ class AgentChannel:
 
     async def _run_control(self, action: str, target: str, *, presser: str = "",
                            value: str = "", via: str = "",
-                           pending: Optional[Dict[str, Any]] = None) -> Optional[str]:
+                           pending: Optional[Dict[str, Any]] = None,
+                           at: float = 0.0) -> Optional[str]:
         """Carry out one wired control, here and -- for a swarm-wide one -- everywhere else.
 
         Returns the words to answer the presser with when the control is one that *reports*
@@ -9706,11 +9696,13 @@ class AgentChannel:
         if action == "topic.new":
             return await self._topic_new_from_control(value)
         if action == approval_mod.ACTION:
-            # #674: the card's second tap. The card key is the target, and only the commit it
-            # binds is approved -- never a branch, a PR number or the current head.
-            return await self._approve_card(target, presser=presser)
+            # #674/#1025: one tap starts the Undo window for the exact commit the card binds;
+            # nothing is recorded until the window ends.
+            return await self._start_approval_card(target, presser=presser, at=at)
         if action == approval_mod.DISMISS_ACTION:
             return await self._dismiss_card(target, presser=presser)
+        if action == approval_mod.UNDO_ACTION:
+            return await self._undo_approval_card(target, presser=presser, at=at)
         if action == "swarm.hold":
             return self._hold_control("hold")
         if action == "swarm.release":
@@ -18215,7 +18207,7 @@ class AgentChannel:
             self._save_quarantine()
             if old_card is not None and not old_card.stale and old_card.message_id != message_id:
                 old_card.stale = True
-                old_card.extra.pop("confirm_armed", None)
+                self._clear_approval_pending(old_card)
                 self._sync_approval_confirm(old_card)
                 await self._retire_inbox_message(
                     old_card.chat_id, old_card.message_id,
@@ -18304,7 +18296,7 @@ class AgentChannel:
             old_card = self._approval_cards.get(old_req.key)
             if old_card is not None and not old_card.stale:
                 old_card.stale = True
-                old_card.extra.pop("confirm_armed", None)
+                self._clear_approval_pending(old_card)
                 self._sync_approval_confirm(old_card)
                 self._save_approval_cards()
                 self._spawn_retire_task(self._retire_inbox_message(
@@ -18457,7 +18449,7 @@ class AgentChannel:
             if not card.extra.get("approved_at"):
                 card.extra["approved_at"] = time.strftime(
                     "%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            card.extra.pop("confirm_armed", None)
+            self._clear_approval_pending(card)
             self._sync_approval_confirm(card)
             self._save_approval_cards()
         entry = self._quarantine_cards.get(event)
@@ -21389,6 +21381,7 @@ class AgentChannel:
         same commit edits in place, any other commit marks the old card stale (#674).
         """
         moment = self.presence_clock() if now is None else float(now)
+        await self._migrate_legacy_approval_cards()
         try:
             self.drift.fold_inbox()
         except Exception:                          # noqa: BLE001 - the rows are already saved
@@ -21417,7 +21410,96 @@ class AgentChannel:
             except Exception:                      # noqa: BLE001 - one row, not the beat
                 logger.warning("approval cards: could not post for %r", row.data,
                                exc_info=True)
+        # #1025: a one-tap approval whose Undo window ended is recorded now, after any new
+        # head report above has had its chance to mark the old card stale and cancel it.
+        await self._apply_due_approvals(now=moment)
         return posted
+
+    async def _migrate_legacy_approval_cards(self) -> None:
+        """#1025 upgrade: old two-tap cards go back to open; their Tap again notes are removed.
+
+        The cleanup is restart-safe: the card keeps a ``legacy_tap_again`` marker and any
+        message ids still to delete until a connected bot removes them, so a restart between
+        load and migration does not leave the old notes behind.
+        """
+        keys = set(self.__dict__.get("_legacy_approval_keys") or ())
+        keys |= {key for key, card in self._approval_cards.items()
+                 if card.extra.get("legacy_tap_again")}
+        if not keys:
+            return
+        bot = getattr(self, "bot", None)
+        changed = False
+        for key in sorted(keys):
+            card = self._approval_cards.get(key)
+            if card is None:
+                self._legacy_approval_keys.discard(key)
+                changed = True
+                continue
+            ids: List[int] = []
+            persisted = card.extra.get("legacy_tap_again_ids")
+            if isinstance(persisted, (list, tuple)):
+                for item in persisted:
+                    if isinstance(item, int) and not isinstance(item, bool):
+                        ids.append(int(item))
+            for field_name in ("confirm_message_id", "tap_again_message_id",
+                               "tap_again_message_ids", "confirm_message",
+                               "confirm_message_ids", "confirm_messages",
+                               "tap_again_messages", "legacy_confirm_messages"):
+                value = card.extra.pop(field_name, None)
+                if isinstance(value, (list, tuple)):
+                    for item in value:
+                        if isinstance(item, int) and not isinstance(item, bool):
+                            ids.append(int(item))
+                        elif isinstance(item, dict) \
+                                and isinstance(item.get("message_id"), int) \
+                                and not isinstance(item.get("message_id"), bool):
+                            ids.append(int(item["message_id"]))
+                elif isinstance(value, int) and not isinstance(value, bool):
+                    ids.append(int(value))
+            ids = list(dict.fromkeys(ids))
+            self._clear_approval_pending(card)
+            card.extra.pop("confirm_armed", None)
+            card.extra["legacy_tap_again"] = True
+            can_delete = (bot is not None and card.chat_id and ids
+                          and callable(getattr(bot, "delete_message", None)))
+            if ids and not can_delete:
+                card.extra["legacy_tap_again_ids"] = ids
+                changed = True
+                continue
+            remaining: List[int] = []
+            if can_delete:
+                for mid in ids:
+                    try:
+                        await bot.delete_message(chat_id=int(card.chat_id),
+                                                 message_id=int(mid))
+                    except Exception as exc:           # noqa: BLE001 - retry next beat
+                        text = str(exc).lower()
+                        if "not found" in text or "message_id_invalid" in text:
+                            # A crash after the delete and before this save leaves the id
+                            # behind; Telegram saying it is gone means the cleanup succeeded.
+                            continue
+                        remaining.append(int(mid))
+                        logger.debug("approval cards: could not remove legacy Tap again "
+                                     "message %s", mid, exc_info=True)
+            if remaining:
+                card.extra["legacy_tap_again_ids"] = remaining
+                changed = True
+                continue
+            card.extra.pop("legacy_tap_again_ids", None)
+            if bot is None:
+                changed = True
+                continue                          # refresh the card once a bot is connected
+            card.extra.pop("legacy_tap_again", None)
+            self._legacy_approval_keys.discard(key)
+            if card.chat_id and card.message_id \
+                    and not card.stale and not getattr(card, "dismissed", False) \
+                    and not card.extra.get("approved_at"):
+                await self._edit_approval_card(
+                    card, approval_mod.render(card.request),
+                    self._approval_keyboard(card, pending=False))
+            changed = True
+        if changed:
+            self._save_approval_cards()
 
     @staticmethod
     def _same_approval_request(one: approval_mod.Request,
@@ -21456,7 +21538,7 @@ class AgentChannel:
                 # live card again (the same head, so the same card object).
                 existing.dismissed = False
                 existing.extra.pop("dismissed_at", None)
-                existing.extra.pop("confirm_armed", None)
+                self._clear_approval_pending(existing)
                 await self._refresh_approval_card(existing, request, force=True)
                 self._sync_approval_confirm(existing)
                 self._save_approval_cards()
@@ -21472,7 +21554,7 @@ class AgentChannel:
                 existing.stale = False
                 existing.extra.pop("moved_to", None)
                 existing.extra.pop("stale_at", None)
-                existing.extra.pop("confirm_armed", None)
+                self._clear_approval_pending(existing)
                 for other in list(cards.values()):
                     if other is existing or other.stale or getattr(other, "dismissed", False):
                         continue
@@ -21525,19 +21607,173 @@ class AgentChannel:
         return not (card.stale or getattr(card, "dismissed", False)
                     or card.extra.get("approved_at"))
 
-    def _sync_approval_confirm(self, card: Any) -> None:
-        """Keep this card's durable second-tap code in the press policy in step with it.
+    @staticmethod
+    def _approval_pending(card: Any) -> Optional[Dict[str, Any]]:
+        pending = getattr(card, "extra", None) if card is not None else None
+        found = (pending or {}).get("approve_pending") if isinstance(pending, dict) else None
+        return found if isinstance(found, dict) else None
 
-        Only a live card whose first tap armed the confirmation is registered (#760); a
-        typed confirm before the first tap has no pending code to match.
+    def _approval_allow_approve(self, request: Any) -> bool:
+        return bool(self._can_publish_signed_release()) \
+            if request.kind == approval_mod.RELEASE_KIND else True
+
+    def _approval_keyboard(self, card: Any, *, stale: Optional[bool] = None,
+                           approved: Optional[bool] = None,
+                           dismissed: Optional[bool] = None,
+                           pending: Optional[bool] = None) -> List[List[Dict[str, Any]]]:
+        request = card.request
+        return approval_mod.keyboard(
+            request,
+            stale=card.stale if stale is None else stale,
+            approved=bool(card.extra.get("approved_at")) if approved is None else approved,
+            dismissed=card.dismissed if dismissed is None else dismissed,
+            pending=(self._approval_pending(card) is not None) if pending is None else pending,
+            allow_approve=self._approval_allow_approve(request))
+
+    def _approval_clock_now(self, now: Optional[float] = None) -> float:
+        """Wall/test time when it suits the channel's own clock, else that clock (#1025).
+
+        The card timers run on ``self._clock()`` (monotonic in production, the test clock in
+        tests). A heartbeat passes wall time in ``now``, so a supplied value far from the
+        channel clock is ignored rather than comparing two unrelated epochs.
         """
-        policy = self.control_policy()
-        code = approval_mod.confirm_code(card.key)
-        if self._approval_card_live(card) and card.extra.get("confirm_armed"):
-            policy.remember(code, approval_mod.ACTION, card.key,
-                            actor=str(self.config.identity.admin_user_id or 0))
+        mono = float(self._clock())
+        if now is None:
+            return mono
+        try:
+            value = float(now)
+        except (TypeError, ValueError):
+            return mono
+        return value if abs(value - mono) < 30 * 86400.0 else mono
+
+    def _approval_press_now(self, at: float = 0.0) -> float:
+        """The press's moment when it matches the channel clock, else that clock (#1025)."""
+        mono = float(self._clock())
+        try:
+            value = float(at or 0.0)
+        except (TypeError, ValueError):
+            value = 0.0
+        if value and abs(value - mono) < 30 * 86400.0:
+            return max(mono, value)
+        return mono
+
+    def _approval_is_applying(self, key: str) -> bool:
+        applying = self.__dict__.get("_approval_applying")
+        return isinstance(applying, set) and str(key or "").strip() in applying
+
+    def _repair_approval_pending_clock(self, card: Any) -> None:
+        """Rebuild a pending deadline from wall time after a host reboot resets monotonic (#1025)."""
+        pending = self._approval_pending(card)
+        if pending is None:
+            return
+        try:
+            boot = float(pending.get("boot"))
+            apply_at_wall = float(pending.get("apply_at_wall"))
+        except (TypeError, ValueError):
+            return
+        try:
+            now_mono = float(self._clock())
+            now_wall = float(self._wall())
+        except (TypeError, ValueError):
+            return
+        if abs((now_wall - now_mono) - boot) <= 60.0:
+            return
+        remaining = apply_at_wall - now_wall
+        remaining = min(max(0.0, remaining), float(approval_mod.UNDO_SECONDS))
+        pending["at"] = now_mono
+        pending["apply_at"] = now_mono + remaining
+        pending["boot"] = now_wall - now_mono
+        pending["apply_at_wall"] = now_wall + remaining
+        self._save_approval_cards()
+
+    def _cancel_approval_timer(self, key: str) -> None:
+        timers = self.__dict__.get("_approval_timers")
+        if not isinstance(timers, dict):
+            return
+        task = timers.pop(str(key or ""), None)
+        if task is None or task.done():
+            return
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:
+            current = None
+        if task is not current:
+            task.cancel()
+
+    def _clear_approval_pending(self, card: Any) -> Optional[Dict[str, Any]]:
+        """Drop a card's pending one-tap approval and its timer; returns what was pending."""
+        self._cancel_approval_timer(card.key)
+        card.extra.pop("confirm_armed", None)
+        return card.extra.pop("approve_pending", None)
+
+    def _schedule_approval_timer(self, card: Any) -> None:
+        """Wake at the end of a card's Undo window, if a loop is running (#1025)."""
+        pending = self._approval_pending(card)
+        if pending is None or not self._approval_card_live(card):
+            return
+        self._repair_approval_pending_clock(card)
+        timers = self.__dict__.setdefault("_approval_timers", {})
+        existing = timers.get(card.key)
+        if existing is not None and not existing.done():
+            try:
+                current = asyncio.current_task()
+            except RuntimeError:
+                current = None
+            if current is not existing:
+                return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        key = card.key
+
+        async def wait_and_apply() -> None:
+            try:
+                while True:
+                    current = self._approval_cards.get(key)
+                    pending_now = self._approval_pending(current) \
+                        if current is not None else None
+                    if pending_now is None:
+                        return
+                    try:
+                        due = float(pending_now.get("apply_at") or 0.0)
+                    except (TypeError, ValueError):
+                        due = 0.0
+                    remaining = due - float(self._clock())
+                    if remaining <= 0:
+                        break
+                    await asyncio.sleep(remaining)
+                await self._apply_pending_approval(key)
+            except asyncio.CancelledError:
+                raise
+            except Exception:                          # noqa: BLE001 - a timer never crashes the bot
+                logger.warning("approval cards: could not apply the pending approval %s",
+                               key, exc_info=True)
+
+        task = loop.create_task(wait_and_apply())
+        timers[key] = task
+
+        def _done(finished: asyncio.Task) -> None:
+            if timers.get(key) is finished:
+                timers.pop(key, None)
+
+        task.add_done_callback(_done)
+
+    def _resume_approval_timers(self) -> None:
+        for card in list(self._approval_cards.values()):
+            if self._approval_pending(card) is not None:
+                self._schedule_approval_timer(card)
+
+    def _sync_approval_confirm(self, card: Any) -> None:
+        """Keep a card's pending-approval timer in step with its persisted state (#1025).
+
+        The name is kept from the old durable second-tap code so callers that kept a card in
+        step still do the right thing: pending cards have a timer, every other card does not.
+        """
+        if self._approval_pending(card) is not None and self._approval_card_live(card):
+            self._schedule_approval_timer(card)
         else:
-            policy.drop(code)
+            self._cancel_approval_timer(card.key)
 
     async def _refresh_approval_card(self, card: approval_mod.Card,
                                      request: approval_mod.Request, *,
@@ -21548,14 +21784,17 @@ class AgentChannel:
         card.request = request
         text = approval_mod.render(request)
         approved_at = str(card.extra.get("approved_at") or "")
-        if approved_at:
+        pending = self._approval_pending(card)
+        if pending is not None:
+            text += f"\n\n✅ {approval_mod.PENDING_TEXT}."
+        elif approved_at:
             text += f"\n\n✅ Approved by the admin at {approved_at}."
         elif card.dismissed:
             text += ("\n\n✖️ Dismissed by the admin; this card no longer accepts approval.")
         await self._edit_approval_card(
-            card, text, approval_mod.keyboard(request, stale=card.stale,
-                                              approved=bool(approved_at),
-                                              dismissed=card.dismissed))
+            card, text, self._approval_keyboard(
+                card, stale=card.stale, approved=bool(approved_at),
+                dismissed=card.dismissed, pending=pending is not None))
         self._sync_approval_confirm(card)
         self._save_approval_cards()
         await self._sync_approval_inbox_link(card)
@@ -21625,7 +21864,7 @@ class AgentChannel:
         card.stale = True
         card.extra["stale_at"] = self._clock() if now is None else float(now)
         card.extra["moved_to"] = str(moved_to or "")
-        card.extra.pop("confirm_armed", None)
+        self._clear_approval_pending(card)
         short = str(moved_to or "")[:7]
         text = (approval_mod.render(card.request)
                 + f"\n\n⚠️ Superseded: the head moved to `{short}`. This card can no longer "
@@ -21638,7 +21877,7 @@ class AgentChannel:
                 pointer_text=f"🔐 Approval card superseded (`{short}`).")
         else:
             await self._edit_approval_card(card, text,
-                                           approval_mod.keyboard(card.request, stale=True))
+                                           self._approval_keyboard(card, stale=True))
         self._sync_approval_confirm(card)
         self._save_approval_cards()
         await self._sync_approval_inbox_link(card)
@@ -21657,11 +21896,12 @@ class AgentChannel:
                 continue
             for field_name in ("approved_at", "approved_by", "approved_head"):
                 card.extra.pop(field_name, None)
+            self._clear_approval_pending(card)
             changed = True
             if not card.stale and not getattr(card, "dismissed", False):
                 await self._edit_approval_card(
                     card, approval_mod.render(card.request),
-                    approval_mod.keyboard(card.request))
+                    self._approval_keyboard(card, pending=False))
             self._sync_approval_confirm(card)
         if changed:
             self._save_approval_cards()
@@ -21669,7 +21909,7 @@ class AgentChannel:
                 await self._sync_approval_inbox_link(card)
 
     def _approval_refusal(self, key: str) -> str:
-        """Why this card cannot be pressed, or "" -- the one rule both taps share."""
+        """Why this card cannot be pressed, or "" -- the rule every press shares."""
         card = self._approval_cards.get(str(key or "").strip())
         if card is None:
             return ("That approval card is no longer live. Ask the bot that posted it for a "
@@ -21686,24 +21926,240 @@ class AgentChannel:
             return f"That commit is already approved (`{card.request.short}`)."
         return ""
 
-    def _approval_confirm_text(self, decision: Any) -> str:
-        """The second-tap words name the card, so a press is never approved by mistake."""
-        card = self._approval_cards.get(str(getattr(decision, "target", "") or "").strip())
+    async def _start_approval_card(self, key: str, *, presser: str = "",
+                                   at: float = 0.0) -> str:
+        """#1025: one tap on Approve starts the Undo window; nothing is recorded yet."""
+        key = str(key or "").strip()
+        said = self._approval_refusal(key)
+        if said:
+            raise ControlRefused(said)
+        card = self._approval_cards[key]
+        request = card.request
+        if not request.bound():
+            raise ControlRefused("That card carries nothing to approve; ask for a fresh one.")
+        if request.kind == approval_mod.RELEASE_KIND:
+            if not self._can_publish_signed_release():
+                handle = (str(self.config.identity.name or "").lstrip("@")
+                          or str(self.config.identity.alias or "bot"))
+                raise ControlRefused(
+                    f"⛔ No admin signing key is configured for button release; "
+                    f"type `/unquarantine@{handle} <code>` instead.")
+            event = str(request.event or request.head or "").strip()
+            if self._find_release_card_event(event, now=time.time()) is None:
+                raise ControlRefused(
+                    "That release card is no longer valid, has expired, or was already used.")
+        now = self._approval_press_now(at)
+        pending = self._approval_pending(card)
+        if pending is not None:
+            self._repair_approval_pending_clock(card)
+            pending = self._approval_pending(card) or {}
+            try:
+                apply_at = float(pending.get("apply_at") or 0.0)
+            except (TypeError, ValueError):
+                apply_at = 0.0
+            if now >= apply_at:
+                reply = await self._apply_pending_approval(key, now=now)
+                if reply:
+                    return reply
+                said = self._approval_refusal(key)
+                if said:
+                    raise ControlRefused(said)
+                still = self._approval_cards.get(key)
+                if still is not None and self._approval_pending(still) is not None:
+                    return f"✅ {approval_mod.PENDING_TEXT}. Press Undo to cancel."
+            else:
+                self._save_approval_cards()
+                self._schedule_approval_timer(card)
+                return f"✅ {approval_mod.PENDING_TEXT}. Press Undo to cancel."
+        card.extra.pop("confirm_armed", None)
+        clock_now = float(self._clock())
+        wall_now = float(self._wall())
+        apply_at = now + float(approval_mod.UNDO_SECONDS)
+        card.extra["approve_pending"] = {
+            "at": now,
+            "apply_at": apply_at,
+            "boot": wall_now - clock_now,
+            "apply_at_wall": wall_now + (apply_at - clock_now),
+            "by": str(presser or ""),
+            "head": str(request.head or "").lower(),
+        }
+        self._save_approval_cards()
+        text = (approval_mod.render(request)
+                + f"\n\n✅ {approval_mod.PENDING_TEXT}.")
+        await self._edit_approval_card(
+            card, text, self._approval_keyboard(card, pending=True))
+        self._schedule_approval_timer(card)
+        await self._sync_approval_inbox_link(card)
+        logger.info("approval: card %s pending for %ss by %s", request.binding,
+                    int(approval_mod.UNDO_SECONDS), presser or "unknown")
+        return f"✅ {approval_mod.PENDING_TEXT}. Press Undo to cancel."
+
+    async def _apply_due_approvals(self, *, now: Optional[float] = None) -> int:
+        """Apply every pending approval whose Undo window has ended (#1025)."""
+        moment = self._approval_clock_now(now)
+        applied = 0
+        for card in list(self._approval_cards.values()):
+            pending = self._approval_pending(card)
+            if pending is None:
+                continue
+            self._repair_approval_pending_clock(card)
+            pending = self._approval_pending(card) or {}
+            try:
+                apply_at = float(pending.get("apply_at") or 0.0)
+            except (TypeError, ValueError):
+                apply_at = 0.0
+            if moment < apply_at:
+                self._schedule_approval_timer(card)
+                continue
+            if await self._apply_pending_approval(card.key, now=moment):
+                applied += 1
+        return applied
+
+    async def _apply_pending_approval(self, key: str, *,
+                                      now: Optional[float] = None) -> Optional[str]:
+        """Record (or sign) one card's approval once its Undo window has ended (#1025)."""
+        key = str(key or "").strip()
+        card = self._approval_cards.get(key)
         if card is None:
-            return str(getattr(decision, "text", "") or "")
-        return (f"Tap again to approve {approval_mod.summary(card.request)}. "
-                f"Or answer `{press_mod.PREFIX}confirm:{decision.code}`. "
-                "This confirmation stays valid while the head is unchanged.")
+            return None
+        pending = self._approval_pending(card)
+        if pending is None:
+            return None
+        self._repair_approval_pending_clock(card)
+        pending = self._approval_pending(card) or {}
+        moment = self._approval_clock_now(now)
+        try:
+            apply_at = float(pending.get("apply_at") or 0.0)
+        except (TypeError, ValueError):
+            apply_at = 0.0
+        if moment < apply_at:
+            self._schedule_approval_timer(card)
+            return None
+        applying = self.__dict__.setdefault("_approval_applying", set())
+        if key in applying:
+            return None
+        applying.add(key)
+        self._cancel_approval_timer(key)
+        try:
+            blocked = ""
+            if (self._freeze_ref in SECURITY_FREEZE_REFS
+                    or self._is_quarantined(self.config.identity.alias)):
+                blocked = "⛔ This bot is quarantined and cannot act on approval cards."
+            elif self._frozen:
+                blocked = "⛔ This bot is frozen and cannot act on approval cards."
+            if blocked:
+                self._clear_approval_pending(card)
+                if not card.stale and not card.dismissed \
+                        and not card.extra.get("approved_at"):
+                    text = (approval_mod.render(card.request)
+                            + f"\n\n⚠️ The approval did not take effect: {blocked}")
+                    await self._edit_approval_card(
+                        card, text, self._approval_keyboard(card, pending=False))
+                self._save_approval_cards()
+                await self._sync_approval_inbox_link(card)
+                logger.info("approval: card %s not applied: %s", key, blocked)
+                return blocked
+            expected_head = str(pending.get("head") or "").lower()
+            head_now = str(card.request.head or "").lower()
+            if expected_head and head_now != expected_head:
+                card.stale = True
+                card.extra["stale_at"] = moment
+                card.extra["moved_to"] = head_now
+                self._clear_approval_pending(card)
+                self._save_approval_cards()
+                text = (approval_mod.render(card.request)
+                        + f"\n\n⚠️ Superseded: the head moved to `{head_now[:7]}`. This card "
+                          "can no longer approve; press the fresh card above.")
+                await self._edit_approval_card(
+                    card, text, self._approval_keyboard(card, stale=True))
+                await self._sync_approval_inbox_link(card)
+                return "⚠️ The head moved; nothing was recorded."
+            said = self._approval_refusal(key)
+            if said:
+                self._clear_approval_pending(card)
+                self._save_approval_cards()
+                logger.info("approval: card %s not applied: %s", key, said)
+                return said
+            presser = str(pending.get("by") or "")
+            try:
+                reply = await self._approve_card(key, presser=presser)
+                if self._approval_pending(card) is not None:
+                    self._clear_approval_pending(card)
+                    self._save_approval_cards()
+                return reply
+            except ControlRefused as exc:
+                reason = str(exc)
+            except Exception as exc:                   # noqa: BLE001 - never lose the card state
+                logger.warning("approval: card %s did not apply", key, exc_info=True)
+                reason = f"the approval failed: {exc}"
+            self._clear_approval_pending(card)
+            if not card.stale and not card.dismissed \
+                    and not card.extra.get("approved_at"):
+                text = (approval_mod.render(card.request)
+                        + f"\n\n⚠️ The approval did not take effect: {reason}")
+                await self._edit_approval_card(
+                    card, text, self._approval_keyboard(card, pending=False))
+            self._save_approval_cards()
+            await self._sync_approval_inbox_link(card)
+            logger.info("approval: card %s did not apply: %s", key, reason)
+            return reason
+        finally:
+            applying.discard(key)
+
+    async def _undo_approval_card(self, key: str, *, presser: str = "",
+                                  at: float = 0.0) -> str:
+        """#1025: take back a pending one-tap approval; nothing was recorded."""
+        key = str(key or "").strip()
+        if self._approval_is_applying(key):
+            raise ControlRefused(
+                "That approval is already taking effect; Undo is no longer available.")
+        card = self._approval_cards.get(key)
+        if card is None:
+            raise ControlRefused(self._approval_refusal(key))
+        pending = self._approval_pending(card)
+        if pending is not None:
+            self._repair_approval_pending_clock(card)
+            pending = self._approval_pending(card) or {}
+            try:
+                apply_at = float(pending.get("apply_at") or 0.0)
+            except (TypeError, ValueError):
+                apply_at = 0.0
+            now = self._approval_press_now(at)
+            if now >= apply_at:
+                await self._apply_pending_approval(key, now=now)
+                card = self._approval_cards.get(key)
+                if card is None:
+                    raise ControlRefused(self._approval_refusal(key))
+                pending = self._approval_pending(card)
+        said = self._approval_refusal(key)
+        if said:
+            raise ControlRefused(said)
+        if pending is None:
+            return "Nothing to undo; this approval card is already open."
+        self._clear_approval_pending(card)
+        self._save_approval_cards()
+        await self._edit_approval_card(
+            card, approval_mod.render(card.request),
+            self._approval_keyboard(card, pending=False))
+        await self._sync_approval_inbox_link(card)
+        logger.info("approval: undone %s by %s", card.request.binding,
+                    presser or "unknown")
+        return (f"↩️ Undone {approval_mod.summary(card.request)}. "
+                "Nothing was recorded.")
 
     async def _dismiss_card(self, key: str, *, presser: str = "") -> str:
         """Close a live card without approving it (#758)."""
+        key = str(key or "").strip()
+        if self._approval_is_applying(key):
+            raise ControlRefused(
+                "That approval is already taking effect; it can no longer be dismissed.")
         said = self._approval_refusal(key)
         if said:
             raise ControlRefused(said)
         card = self._approval_cards[str(key).strip()]
         card.dismissed = True
         card.extra["dismissed_at"] = self._clock()
-        card.extra.pop("confirm_armed", None)
+        self._clear_approval_pending(card)
         text = (approval_mod.render(card.request)
                 + "\n\n✖️ Dismissed by the admin; this card no longer accepts approval.")
         if self._is_admin_inbox(card.chat_id, card.thread_id):
@@ -21715,7 +22171,7 @@ class AgentChannel:
                 pointer_text=f"✖️ Approval dismissed (`{card.request.short}`).")
         else:
             await self._edit_approval_card(
-                card, text, approval_mod.keyboard(card.request, dismissed=True))
+                card, text, self._approval_keyboard(card, dismissed=True))
         self._sync_approval_confirm(card)
         self._save_approval_cards()
         await self._sync_approval_inbox_link(card)
@@ -21726,7 +22182,7 @@ class AgentChannel:
 
     async def _approve_release_card(self, card: approval_mod.Card, *,
                                     presser: str = "") -> str:
-        """A quarantine release card's second tap: sign and publish before releasing (#676, #808)."""
+        """A quarantine release card's approval: sign and publish before releasing (#676, #808)."""
         from swarmly.state.records import now_iso
         if not self._can_publish_signed_release():
             handle = (str(self.config.identity.name or "").lstrip("@")
@@ -21751,7 +22207,7 @@ class AgentChannel:
         card.extra.update({"approved_at": stamp, "approved_by": presser,
                            "released_event": event,
                            "signed_release": True})
-        card.extra.pop("confirm_armed", None)
+        self._clear_approval_pending(card)
         text = (approval_mod.render(request)
                 + f"\n\n✅ Released {', '.join(released) or 'the quarantine'} at {stamp}.")
         if self._is_admin_inbox(card.chat_id, card.thread_id):
@@ -21763,7 +22219,7 @@ class AgentChannel:
                 pointer_text=f"✅ Released {', '.join(released) or 'the quarantine'}.")
         else:
             await self._edit_approval_card(card, text,
-                                           approval_mod.keyboard(request, approved=True))
+                                           self._approval_keyboard(card, approved=True))
         self._sync_approval_confirm(card)
         self._save_approval_cards()
         await self._sync_approval_inbox_link(card)
@@ -21831,7 +22287,7 @@ class AgentChannel:
             logger.warning("approval: the audit line did not go out", exc_info=True)
         card.extra.update({"approved_at": entry["approved_at"],
                            "approved_by": entry["approved_by"], "approved_head": head})
-        card.extra.pop("confirm_armed", None)
+        self._clear_approval_pending(card)
         text = (approval_mod.render(request)
                 + f"\n\n✅ Approved by the admin at {entry['approved_at']}.")
         if self._is_admin_inbox(card.chat_id, card.thread_id):
@@ -21843,7 +22299,7 @@ class AgentChannel:
                 pointer_text=f"✅ Approved `{card.request.short}`.")
         else:
             await self._edit_approval_card(card, text,
-                                           approval_mod.keyboard(request, approved=True))
+                                           self._approval_keyboard(card, approved=True))
         self._sync_approval_confirm(card)
         self._save_approval_cards()
         await self._sync_approval_inbox_link(card)
@@ -21927,7 +22383,7 @@ class AgentChannel:
                 card.stale = True
                 card.extra["stale_at"] = self._clock()
                 card.extra["closed_reason"] = str(state)
-                card.extra.pop("confirm_armed", None)
+                self._clear_approval_pending(card)
                 self._sync_approval_confirm(card)
                 removed.append(card)
                 self._approval_cards.pop(key, None)
@@ -22275,12 +22731,12 @@ class AgentChannel:
                 continue
             card.extra.update({"approved_at": stamp, "approved_head": head,
                                "typed": True})
-            card.extra.pop("confirm_armed", None)
+            self._clear_approval_pending(card)
             text = (approval_mod.render(request)
                     + f"\n\n✅ Approved by the admin (typed) at {stamp}.")
             if not self._is_admin_inbox(card.chat_id, card.thread_id):
                 await self._edit_approval_card(
-                    card, text, approval_mod.keyboard(request, approved=True))
+                    card, text, self._approval_keyboard(card, approved=True))
             self._sync_approval_confirm(card)
             self._save_approval_cards()
             await self._sync_approval_inbox_link(card)
@@ -25473,12 +25929,12 @@ class AgentChannel:
                 card.stale = True
                 card.extra["stale_at"] = self._clock()
                 card.extra["closed_reason"] = str(state)
-                card.extra.pop("confirm_armed", None)
+                self._clear_approval_pending(card)
                 self._sync_approval_confirm(card)
                 text = (approval_mod.render(card.request)
                         + f"\n\n✅ This pull request is {state}; no approval is needed.")
                 await self._edit_approval_card(
-                    card, text, approval_mod.keyboard(card.request, stale=True))
+                    card, text, self._approval_keyboard(card, stale=True))
                 self._save_approval_cards()
         if not live:
             await self._retire_inbox_link(action, "✅ Done.")
@@ -25875,7 +26331,7 @@ class AgentChannel:
                 continue
             card.stale = True
             card.extra["stale_at"] = moment
-            card.extra.pop("confirm_armed", None)
+            self._clear_approval_pending(card)
             self._sync_approval_confirm(card)
             if card.message_id is not None:
                 await self._retire_inbox_message(
@@ -31992,6 +32448,12 @@ class AgentChannel:
         except Exception:                          # noqa: BLE001 - a load must not fail on it
             logger.warning("owed: could not clear the private-chat rows on load", exc_info=True)
         await self._restore_freeze_state()
+        # #1025: old armed approval cards go back to open and pending Undo windows resume.
+        try:
+            await self._migrate_legacy_approval_cards()
+        except Exception:                          # noqa: BLE001 - startup must not fail
+            logger.warning("approval cards: legacy migration failed", exc_info=True)
+        self._resume_approval_timers()
         if self.replies is not None:
             self.replies.recover()
             self._reply_task = asyncio.create_task(self._reply_tick())

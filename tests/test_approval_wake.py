@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -332,16 +333,17 @@ class CardApprovalWakeTests(WakeCase):
             channel._post_approval_card(req, place=place))
 
     def tap_card(self, channel, req):
+        """One tap on Approve, then let the 15 second Undo window end."""
         async def go():
             asked = {}
             reply = await channel.handle_control_press(
                 cp.Press(user_id=ADMIN_ID, data=ac.callback_data(req), at=1000.0),
                 observed=asked)
-            if asked.get("code"):
-                reply = await channel.handle_control_press(
-                    cp.Press(user_id=ADMIN_ID, data="ctl:confirm:" + asked["code"],
-                             at=1001.0),
-                    observed=asked)
+            if asked.get("verdict") == cp.RUN:
+                final = await channel._apply_pending_approval(
+                    req.key, now=1000.0 + ac.UNDO_SECONDS + 1.0)
+                if final:
+                    reply = final
             pending = [t for t in channel._self_tasks if not t.done()]
             if pending:
                 await asyncio.gather(*pending)
@@ -446,28 +448,27 @@ class CardApprovalWakeTests(WakeCase):
         self.assertTrue(any("Approved eeftychiou/swarmly#547" in said
                             for said in self.sent(channel)), self.sent(channel))
 
-    def test_a_double_confirm_press_starts_one_turn(self):
+    def test_a_repeated_approve_tap_inside_the_window_starts_one_turn(self):
         channel = self.coordinator_channel()
         req = self.request()
         self.post_card(channel, req)
 
         async def go():
             asked = {}
-            await channel.handle_control_press(
+            first = await channel.handle_control_press(
                 cp.Press(user_id=ADMIN_ID, data=ac.callback_data(req), at=1000.0),
                 observed=asked)
-            code = "ctl:confirm:" + asked["code"]
-            first = {}
-            await channel.handle_control_press(
-                cp.Press(user_id=ADMIN_ID, data=code, at=1001.0), observed=first)
-            second = {}
-            await channel.handle_control_press(
-                cp.Press(user_id=ADMIN_ID, data=code, at=1002.0), observed=second)
+            again = {}
+            second = await channel.handle_control_press(
+                cp.Press(user_id=ADMIN_ID, data=ac.callback_data(req), at=1001.0),
+                observed=again)
+            self.assertEqual(asked.get("verdict"), cp.RUN, first)
+            self.assertEqual(again.get("verdict"), cp.RUN, second)
+            self.assertEqual(channel._wakes, [])
+            await channel._apply_due_approvals(now=1000.0 + ac.UNDO_SECONDS + 1.0)
             pending = [t for t in channel._self_tasks if not t.done()]
             if pending:
                 await asyncio.gather(*pending)
-            self.assertEqual(first.get("verdict"), cp.RUN, first)
-            self.assertEqual(second.get("verdict"), cp.REFUSED, second)
 
         self.loop.run_until_complete(go())
         self.assertEqual(len(channel._wakes), 1)
@@ -501,6 +502,9 @@ class CardApprovalWakeTests(WakeCase):
         req = ac.release_request("evt-1003", ["Reasonix"])
         card = ac.Card(request=req, chat_id=GROUP, thread_id=TOPIC, posted_at=1.0)
         channel._approval_cards[req.key] = card
+        channel._quarantine_cards["evt-1003"] = {
+            "code_hash": channel._code_hash("123456"), "alias": "Reasonix",
+            "at": time.time(), "message_id": 1}
 
         async def released(card, *, presser=""):
             return "✅ Released evt-1003."

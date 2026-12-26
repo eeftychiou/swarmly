@@ -196,14 +196,18 @@ both sections does not count. QA posts the same design and edge-case results and
 or `QA: fail` (on its own line at the head); the security reviewer posts `Security: pass` or
 `Security: block` where required; each ends with `— <alias>` alone on the last line. The coordinator merges only when the gates
 pass at the real head and CI is green. A PR touching protected paths also needs the
-admin's approval of the exact head: tap Approve on the approval card (two taps), or use
-the fallback `/approve owner/repo#N <head-sha>`; `/approve list` shows waiting cards and
-recorded approvals, and `/approve revoke owner/repo#N` removes an approval. Approving a
-PR's head by card or by `/approve` wakes the topic's coordinator once to run the merge
-gate; approving the same head again (a double tap or a repeated `/approve`) starts no
-second turn, a release card or a local-only commit starts none, and with the Admin inbox
-bound the turn runs in the PR's own topic, never in the inbox. A moved head
-invalidates the approval and the gate verdicts anchored to it.
+admin's approval of the exact head: tap Approve on the approval card once, or use the
+fallback `/approve owner/repo#N <head-sha>`; `/approve list` shows waiting cards and
+recorded approvals, and `/approve revoke owner/repo#N` removes an approval. One tap on
+Approve changes the card in place to "Approved. Takes effect in 15 seconds" with one Undo
+button: nothing is recorded, signed or woken while the window is open, and Undo returns the
+card to open with nothing recorded. When the window ends the approval is recorded for that
+exact head and wakes the topic's coordinator once to run the merge gate; a moved head,
+dismissal or restart inside the window records nothing (a restart resumes the pending
+approval once). A repeated Approve tap does nothing more and shows no error, a release card
+or a local-only commit starts no merge turn, and with the Admin inbox bound the turn runs
+in the PR's own topic, never in the inbox. A moved head invalidates the approval and the
+gate verdicts anchored to it.
 
 Only the admin approves a GitHub item's work, by an approval card or a clear admin request in
 Telegram. A new tracking issue with no approved parent appears on the approval card too, and

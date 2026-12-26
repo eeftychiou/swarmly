@@ -948,7 +948,7 @@ cross-role rules so every turn's prompt stays compact:
     the coordinator role; see [ROLES.md](../ROLES.md)).
 
 
-### Approval cards for protected paths (issues #674, #758)
+### Approval cards for protected paths (issues #674, #758, #1025)
 
 A protected-path push is refused inside the offline `gh`/`git` wrapper, which cannot ask the
 admin a question. It reports the refusal on the drift inbox with structured detail (`repo`,
@@ -962,14 +962,21 @@ card carries:
 
 - the card reads without a commit id: repo#PR and PR title, author, the protected files, who
   asked, and the head **short** (7) for the record only;
-- **why this is two-step.** The bots' gates verify the change (review, Security where
-  required, QA, CI); the admin's sign-off on the exact head sha is recorded independently, so
-  no bot can approve a protected path alone and no bot gate stands in for the admin's
-  approval. The card says this, and the Approve press is admin-only and two-tap: the first
-  tap arms the confirmation for that card, and only then does the second tap write exactly
-  the governance entry `/approve` writes, for the full head the card binds, and post an
-  audit line naming the presser, time and full head. A typed confirm before the first tap
-  is refused;
+- **why the admin signs off separately.** The bots' gates verify the change (review,
+  Security where required, QA, CI); the admin's sign-off on the exact head sha is recorded
+  independently, so no bot can approve a protected path alone and no bot gate stands in for
+  the admin's approval. The card says this, and the Approve press is admin-only and one tap:
+  the card changes in place to "Approved. Takes effect in 15 seconds" with one Undo button.
+  During those 15 seconds nothing is written to `governance/approvals`, no `APPROVAL` note
+  goes out, no release is signed and no merge turn starts. When the window ends the card's
+  state and head are checked again; only then is exactly the governance entry `/approve`
+  writes recorded for the full head the card binds, with an audit line naming the presser,
+  time and full head (or, on a release card, the signed release published and the event
+  released). Undo inside the window returns the card to its open state with Approve and
+  Dismiss, records nothing, and Approve works again. A moved head or a dismissal inside the
+  window records nothing and the card says why. Repeated Approve taps inside the window do
+  nothing more and show no error. A bot restart inside the window keeps the pending approval
+  and applies it once when the window ends, never twice;
 - **the merge turn is woken once.** A PR-bound card's approval starts the topic
   coordinator's merge-gate turn exactly once, the same turn a typed `/approve` starts. The
   turn runs in the PR's own work topic; with the Admin inbox bound it runs in the topic
@@ -981,17 +988,18 @@ card carries:
   the card for the same head, starts no second turn; a release card or a card for a commit
   without a PR starts no merge turn;
 - the card carries **one decision pair** on its first row: `✅ Approve` and `✖️ Dismiss`;
+  while the Undo window is open the decision row is one `↩️ Undo` button instead;
   `🔗 View PR on GitHub` is a secondary URL link on its own row below them, only there to
   open the PR for inspection -- it records nothing, and a local-only push has prose and the
   decision pair without a dead link;
-- **no time limit while the head is unchanged.** The card lives in the bot's persisted card
-  file, so it is still actionable after a restart or a long delay. Once armed by the first
-  tap, Approve's confirmation stays valid across restarts and hours as well: it is bound to
-  the card (its durable code), not a short-lived control code. It is invalidated only when
-  the head moves, the card is superseded, the admin presses `✖️ Dismiss`, or the commit is
-  approved (a `revoke` makes a live card live again, and the next Approve tap arms a fresh
-  confirmation);
-- `✖️ Dismiss` closes the card without approving it (admin-only, one tap); its buttons are
+- **no time limit on the open card while the head is unchanged.** The card and its pending
+  approval window live in the bot's persisted card file, so they survive a restart or a long
+  delay. The pending approval is invalidated only when the head moves, the card is
+  superseded, the admin presses `✖️ Dismiss`, the window is undone, or the commit is
+  approved (a `revoke` makes a live card live again, and the next Approve tap starts a fresh
+  15 second window);
+- `✖️ Dismiss` closes the card without approving it (admin-only, one tap); if the approval
+  is still inside its Undo window it cancels the pending approval as well. Its buttons are
   removed and presses are refused until a genuinely newer push of the commit posts a fresh
   card;
 - the card key is `repo@full-head`, so the same commit pushed again edits the card in place,
@@ -999,7 +1007,9 @@ card carries:
   fresh card follows" and posts the fresh card;
 - if the button message cannot be delivered, the transport posts the literal
   `/approve owner/repo#N <short-sha>` line; `/approve list` shows each waiting card's short
-  head and age (marking a stale or dismissed one).
+  head and age (marking a stale or dismissed one);
+- **upgrade from the old armed card.** Cards already waiting for a confirmation go back to
+  open and their old "Tap again" messages are removed; they are never approved automatically.
 
 `/approve` stays typed for scripting and keeps writing the same store; it is the fallback,
 never the request. A repeated `/approve` for an already-recorded head (including a head a
@@ -1019,8 +1029,10 @@ actions, each as one short message linking to the full card in the topic it belo
   entry shows only the items still open.
 - **Deleted when done.** The inbox entry is deleted after Approve, Choose topic (once the
   choice is made), Dismiss, a typed approval/dismissal, or when the item is closed, merged,
-  handled elsewhere or replaced by a newer card/commit. If Telegram refuses the delete, the
-  message is edited to show it is done and the delete is retried until it succeeds.
+  handled elsewhere or replaced by a newer card/commit; for a protected-path approval it
+  stays while the 15 second Undo window is open and clears once the approval takes effect.
+  If Telegram refuses the delete, the message is edited to show it is done and the delete
+  is retried until it succeeds.
 - **No topic of its own.** A card with no topic (such as a quarantine release of a frozen
   bot) stays in the Admin inbox as a full card and is deleted once acted on.
 - **Admin owed rows.** There is no permanent "Admin owed" summary card. Each open admin owed

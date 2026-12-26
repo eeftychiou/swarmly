@@ -183,13 +183,17 @@ CONTROLS: Tuple[Control, ...] = (
             typed="pause|resume|offline <target|*> daily HH:MM|once UTC [until ...] "
                   "[max_runs N]"),
     Control("schedule.cancel", "Cancel schedule", page_only=True, typed="schedule id"),
-    # #674: the approval card's own button. Its target is the card key, and the press records
-    # the same governance entry `/approve` writes for the commit the card binds.
-    Control("approval", "approve this commit", confirm=True, card_only=True,
-            note="records the admin's approval for exactly the commit on that card"),
+    # #674/#1025: the approval card's own button. Its target is the card key, one tap starts
+    # a 15 second Undo window and records the same governance entry `/approve` writes for the
+    # exact commit the card binds once the window ends.
+    Control("approval", "approve this commit", card_only=True,
+            note="records the admin's approval for the commit on that card after 15 seconds"),
     # #758: the other half of the card's decision pair -- close it without approving.
     Control("approval_dismiss", "dismiss this approval request", card_only=True,
             note="closes the card without approving it"),
+    # #1025: take back a one-tap approval before its Undo window ends.
+    Control("approval_undo", "undo this approval", card_only=True,
+            note="cancels the pending approval before it takes effect"),
 )
 
 _CONTROLS = {control.action: control for control in CONTROLS}
@@ -414,10 +418,11 @@ MENU_COVERAGE: Tuple[Coverage, ...] = (
         "Topics panel marks a role that differs from its project.")),
     Coverage("approve", why=(
         "the card's Approve button is the request (#674): it names the PR and binds the "
-        "exact commit, and its second tap writes the same entry `/approve` does. The card "
-        "also asks for Dismiss; its View PR link only opens the PR for inspection. The card "
-        "is posted in the bot's topic, not on this page, so the controls are card-only; "
-        "/approve stays typed for scripting and when no button can be delivered.")),
+        "exact commit, and one tap starts a 15 second Undo window before the same entry "
+        "`/approve` writes is recorded (#1025). The card also asks for Dismiss; its View PR "
+        "link only opens the PR for inspection. The card is posted in the bot's topic, not "
+        "on this page, so the controls are card-only; `/approve` stays typed for scripting "
+        "and when no button can be delivered.")),
     Coverage("project", actions=("project.rules", "project.memory"), why=(
         "/project new/bind/unbind act on the Telegram topic they are typed in (a dashboard "
         "page never carries raw topic thread ids), and new/remove/import manage swarm-wide "
