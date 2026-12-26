@@ -6848,7 +6848,7 @@ class AgentChannel:
             if getattr(card, "stale", False):
                 continue
             req = getattr(card, "request", None)
-            if req is None:
+            if req is None or getattr(req, "conflict", False):
                 continue
             mid = getattr(card, "message_id", None)
             token = hashlib.sha256(f"{alias}:{key}:{mid}".encode("utf-8")).hexdigest()[:12]
@@ -9206,6 +9206,13 @@ class AgentChannel:
                         self.control_policy().drop(decision.code)
                     return refuse(press_mod.ACTION_REFUSED, said,
                                   action=decision.action, target=decision.target)
+                if decision.action == approval_mod.ACTION:
+                    said = self._approval_conflict_refusal(card_key)
+                    if said:
+                        if decision.code:
+                            self.control_policy().drop(decision.code)
+                        return refuse(press_mod.ACTION_REFUSED, said,
+                                      action=decision.action, target=decision.target)
                 if (decision.action == approval_mod.ACTION
                         and owned_card.request.kind == approval_mod.RELEASE_KIND
                         and not self._can_publish_signed_release()):
@@ -21210,6 +21217,32 @@ class AgentChannel:
         self._approval_pr_cache[key] = (float(moment), dict(found))
         return found
 
+    async def _approval_mergeable_for(self, repo: str, number: int, head: str, *,
+                                      now: Optional[float] = None,
+                                      client: Any = None,
+                                      refresh: bool = False) -> str:
+        """GitHub's mergeable state for one PR head, briefly cached like the view (#1028).
+
+        Empty when the read fails, the PR is closed/merged, or the view is for another head:
+        callers must treat that as unknown, never as clean. *refresh* bypasses the cache so a
+        conflicting card is only cleared by a fresh, uncached ``MERGEABLE`` read.
+        """
+        moment = self._clock() if now is None else float(now)
+        key = f"{str(repo).strip().lower()}#{int(number)}@{str(head or '').lower()}"
+        cache = self.__dict__.setdefault("_approval_mergeable_cache", {})
+        cached = None if refresh else cache.get(key)
+        if cached is not None and moment - float(cached[0]) < 30.0:
+            return str(cached[1])
+        reader = client if client is not None else self._github_client()
+        view = await asyncio.to_thread(reader.pr_view, str(repo), int(number))
+        meta = self._approval_pr_meta(view)
+        state = ""
+        if meta and str(meta.get("state") or "").upper() not in ("CLOSED", "MERGED") \
+                and str(meta.get("head") or "").lower() == str(head or "").lower():
+            state = str(meta.get("mergeable") or "").strip().upper()
+        cache[key] = (moment, state)
+        return state
+
     async def _approval_request_from(self, data: Any, *,
                                      now: Optional[float] = None) -> Optional[approval_mod.Request]:
         """The card's request from a drift report, enriched with its pull request."""
@@ -21262,7 +21295,8 @@ class AgentChannel:
                     "title": str(view.get("title") or ""),
                     "author": str(author or ""),
                     "branch": str(view.get("headRefName") or view.get("branch") or ""),
-                    "state": str(state or ""), "url": str(view.get("url") or "")}
+                    "state": str(state or ""), "url": str(view.get("url") or ""),
+                    "mergeable": str(view.get("mergeable") or "").strip().upper()}
         raw_files = getattr(view, "files", None)
         files = ([str(f) for f in raw_files if f]
                  if isinstance(raw_files, (list, tuple, set)) else None)
@@ -21271,7 +21305,8 @@ class AgentChannel:
                 "author": str(getattr(view, "author", "") or ""),
                 "branch": str(getattr(view, "head_ref", "") or ""),
                 "state": str(getattr(view, "state", "") or ""),
-                "url": str(getattr(view, "url", "") or "")}
+                "url": str(getattr(view, "url", "") or ""),
+                "mergeable": str(getattr(view, "mergeable", "") or "").strip().upper()}
 
     async def _approval_check_pr(self, repo: str, number: int, *,
                                  view: Any = None,
@@ -21303,15 +21338,22 @@ class AgentChannel:
             return None
         moment = self._clock() if now is None else float(now)
         meta = self._approval_pr_meta(view)
+        view_fresh = bool(view is not None and meta.get("head") and meta.get("files") is not None)
         if not meta.get("head") or meta.get("files") is None:
             cache_key = f"{repo.lower()}#{number}"
-            cached = self._approval_view_cache.get(cache_key)
+            has_conflict_card = any(
+                str(card.request.repo).lower() == repo.lower()
+                and int(card.request.number or 0) == number
+                and getattr(card.request, "conflict", False)
+                for card in self._approval_cards.values())
+            cached = None if has_conflict_card else self._approval_view_cache.get(cache_key)
             if cached is not None and moment - float(cached[0]) < 30.0:
                 fetched = cached[1]
             else:
                 reader = client if client is not None else self._github_client()
                 fetched = await asyncio.to_thread(reader.pr_view, repo, number)
                 self._approval_view_cache[cache_key] = (moment, fetched)
+                view_fresh = True
             meta = self._approval_pr_meta(fetched)
         head = str(meta.get("head") or "").strip()
         if not head or str(meta.get("state") or "").upper() in ("CLOSED", "MERGED"):
@@ -21335,22 +21377,30 @@ class AgentChannel:
                 finder = getattr(self, "topic_for_text", None)
                 if callable(finder):
                     try:
-                        found = finder(f"{repo}#{number}")
+                        found = finder(f"{repo}#{number}", repo=repo)
                         if isinstance(found, tuple) and len(found) == 2:
                             place = (int(found[0]), found[1])
                     except Exception:          # noqa: BLE001 - a card, not the lookup
                         place = None
+        mergeable = str(meta.get("mergeable") or "").strip().upper()
         request = approval_mod.Request(
             repo=repo, head=head, branch=str(meta.get("branch") or ""),
             files=tuple(hit), number=number, title=str(meta.get("title") or ""),
-            author=str(meta.get("author") or ""), asked_by=asked_by, at=moment)
+            author=str(meta.get("author") or ""), asked_by=asked_by, at=moment,
+            conflict=mergeable == "CONFLICTING")
         if not request.bound():
             return None
         existing = self._approval_cards.get(request.key)
         if existing is not None and getattr(existing, "dismissed", False):
             return existing
+        if mergeable not in ("CONFLICTING", "MERGEABLE"):
+            # #1028 security re-check: fail closed while GitHub says UNKNOWN (or says
+            # nothing): a fresh/stale card waits for a later poll, and an existing live card
+            # is left as it was (a known conflict stays sticky).
+            return existing if existing is not None and not existing.stale else None
         return await self._post_approval_card(request, now=moment, report_at=moment,
-                                              place=place)
+                                              place=place, mergeable=mergeable,
+                                              mergeable_fresh=view_fresh)
 
     def _spawn_approval_check(self, repo: str, number: int, chat_id: int,
                               thread_id: Optional[int]) -> None:
@@ -21399,13 +21449,37 @@ class AgentChannel:
                 continue                           # too old to still be a live push
             try:
                 request = await self._approval_request_from(row.data, now=moment)
-                if request is not None and request.kind != approval_mod.RELEASE_KIND \
+                if request is None:
+                    continue
+                if request.kind != approval_mod.RELEASE_KIND \
                         and request.number and request.repo \
                         and self._approval_pr_state(request.repo, request.number) \
                         in ("merged", "closed"):
                     continue                       # #920: no fresh card for a dead PR
-                if request is not None and await self._post_approval_card(
-                        request, now=moment, report_at=float(getattr(row, "at", 0.0) or 0.0)):
+                mergeable = ""
+                existing = self._approval_cards.get(request.key)
+                needs_fresh = bool(
+                    existing is not None
+                    and getattr(existing.request, "conflict", False))
+                if request.kind != approval_mod.RELEASE_KIND \
+                        and request.number and request.repo:
+                    try:
+                        mergeable = await self._approval_mergeable_for(
+                            request.repo, request.number, request.head, now=moment,
+                            refresh=needs_fresh)
+                    except Exception:          # noqa: BLE001 - fail closed; retry next beat
+                        logger.warning("approval cards: could not read mergeability for "
+                                       "%s#%s", request.repo, request.number, exc_info=True)
+                        mergeable = ""
+                    if mergeable not in ("CONFLICTING", "MERGEABLE"):
+                        # #1028 security re-check: a fresh PR card must not offer Approve
+                        # while mergeability is unknown; the row stays for the next beat.
+                        if existing is None or existing.stale \
+                                or getattr(existing, "dismissed", False):
+                            continue
+                if await self._post_approval_card(
+                        request, now=moment, report_at=float(getattr(row, "at", 0.0) or 0.0),
+                        mergeable=mergeable, mergeable_fresh=needs_fresh):
                     posted += 1
             except Exception:                      # noqa: BLE001 - one row, not the beat
                 logger.warning("approval cards: could not post for %r", row.data,
@@ -21514,13 +21588,18 @@ class AgentChannel:
     async def _post_approval_card(self, request: approval_mod.Request, *,
                                   now: Optional[float] = None,
                                   report_at: Optional[float] = None,
-                                  place: Optional[Tuple[int, Optional[int]]] = None
+                                  place: Optional[Tuple[int, Optional[int]]] = None,
+                                  mergeable: str = "",
+                                  mergeable_fresh: bool = False
                                   ) -> Optional[approval_mod.Card]:
         """Post, or update in place, the one card for the commit *request* binds.
 
         *report_at* is when the report was written (the drift row's own time). It is what tells
         a fresh push of the same commit from the beat replaying a report that is already on the
         ledger: only a report newer than the moment the card went stale revives it (#674 review).
+        *mergeable* is GitHub's mergeability for the head when it was read: a known conflict is
+        sticky unless a fresh, uncached read says ``MERGEABLE`` (#1028 security review). A cached
+        read or a request built without that fact never clears a conflict card.
         """
         if not isinstance(request, approval_mod.Request) or not request.bound():
             return None
@@ -21529,6 +21608,13 @@ class AgentChannel:
                     else float(request.at or moment))
         cards = self._approval_cards
         existing = cards.get(request.key)
+        state = str(mergeable or "").strip().upper()
+        if state == "CONFLICTING" and not request.conflict:
+            request = dataclasses.replace(request, conflict=True)
+        if existing is not None and getattr(existing.request, "conflict", False) \
+                and not request.conflict \
+                and not (state == "MERGEABLE" and mergeable_fresh):
+            request = dataclasses.replace(request, conflict=True)
         if existing is not None:
             if getattr(existing, "dismissed", False):
                 dismissed_at = float(existing.extra.get("dismissed_at") or 0.0)
@@ -21605,7 +21691,8 @@ class AgentChannel:
     def _approval_card_live(card: Any) -> bool:
         """Whether *card* can still be approved (head unchanged, not approved/dismissed)."""
         return not (card.stale or getattr(card, "dismissed", False)
-                    or card.extra.get("approved_at"))
+                    or card.extra.get("approved_at")
+                    or getattr(card.request, "conflict", False))
 
     @staticmethod
     def _approval_pending(card: Any) -> Optional[Dict[str, Any]]:
@@ -21782,6 +21869,8 @@ class AgentChannel:
         if request == card.request and not force:
             return
         card.request = request
+        if getattr(request, "conflict", False):
+            self._clear_approval_pending(card)
         text = approval_mod.render(request)
         approved_at = str(card.extra.get("approved_at") or "")
         pending = self._approval_pending(card)
@@ -21829,9 +21918,14 @@ class AgentChannel:
         """#674 criterion 6: no button means the literal `/approve` line, said out loud."""
         line = approval_mod.fallback_line(card.request)
         card.extra["fallback"] = True
-        text = (approval_mod.render(card.request)
-                + "\n\n⚠️ The Approve button could not be delivered. To approve without it, "
-                  "paste:\n" + f"`{line}`")
+        if getattr(card.request, "conflict", False):
+            text = (approval_mod.render(card.request)
+                    + "\n\n⚠️ The card could not be delivered with buttons; no approval is "
+                      "needed for a conflicting head.")
+        else:
+            text = (approval_mod.render(card.request)
+                    + "\n\n⚠️ The Approve button could not be delivered. To approve without "
+                      "it, paste:\n" + f"`{line}`")
         try:
             # Not ``notice``: an ephemeral notice is swept, and a fallback approval line must
             # outlive the sweep -- it is the admin's only way to approve from the chat.
@@ -21926,11 +22020,22 @@ class AgentChannel:
             return f"That commit is already approved (`{card.request.short}`)."
         return ""
 
+    def _approval_conflict_refusal(self, key: str) -> str:
+        """Why a conflicting head cannot be approved (#1028), or "" when it is not one."""
+        card = self._approval_cards.get(str(key or "").strip())
+        if card is not None and getattr(card.request, "conflict", False):
+            return ("This PR head conflicts with the base branch, so it cannot be approved; "
+                    "update the PR and the card for the new head will accept approval.")
+        return ""
+
     async def _start_approval_card(self, key: str, *, presser: str = "",
                                    at: float = 0.0) -> str:
         """#1025: one tap on Approve starts the Undo window; nothing is recorded yet."""
         key = str(key or "").strip()
         said = self._approval_refusal(key)
+        if said:
+            raise ControlRefused(said)
+        said = self._approval_conflict_refusal(key)
         if said:
             raise ControlRefused(said)
         card = self._approval_cards[key]
@@ -22074,7 +22179,7 @@ class AgentChannel:
                     card, text, self._approval_keyboard(card, stale=True))
                 await self._sync_approval_inbox_link(card)
                 return "⚠️ The head moved; nothing was recorded."
-            said = self._approval_refusal(key)
+            said = self._approval_refusal(key) or self._approval_conflict_refusal(key)
             if said:
                 self._clear_approval_pending(card)
                 self._save_approval_cards()
@@ -22233,6 +22338,9 @@ class AgentChannel:
         from swarmly.telegram import governance as gov
 
         said = self._approval_refusal(key)
+        if said:
+            raise ControlRefused(said)
+        said = self._approval_conflict_refusal(key)
         if said:
             raise ControlRefused(said)
         card = self._approval_cards[str(key).strip()]
@@ -22404,7 +22512,8 @@ class AgentChannel:
             where = (f"{request.repo}#{request.number}" if request.number
                      else f"{request.repo} `{request.branch or '?'}`")
             state = ("dismissed" if getattr(card, "dismissed", False)
-                     else "stale" if card.stale else "live")
+                     else "stale" if card.stale
+                     else "conflict" if getattr(request, "conflict", False) else "live")
             moved = ""
             if card.stale and card.extra.get("moved_to"):
                 moved = f", head moved to {str(card.extra['moved_to'])[:7]}"
@@ -22708,6 +22817,135 @@ class AgentChannel:
                 "Run the merge gate on this head and merge the PR if review, QA and CI pass; "
                 "if a gate is still missing, say what is missing and wait.")
 
+    def _conflict_wake_text(self, repo: str, number: int, head: str, *,
+                            title: str = "") -> str:
+        """The coordinator's one conflict brief for a PR head (#1028)."""
+        from swarmly.github.monitor_text import safe_title
+        name = safe_title(str(title or "").strip())[:80]
+        where = f"{repo}#{number}" + (f' "{name}"' if name else "")
+        return (f"Conflicting PR: {where} at {head} now conflicts with the base branch after "
+                "a merge. Ask the developer to update the PR (rebase or merge the base branch) "
+                "and push; then ask the reviewers to check the new head.")
+
+    def _conflict_wake_seen_path(self) -> Optional[Path]:
+        return _state_file(self.config, "conflict-wakes")
+
+    def _conflict_wakes_read(self, *, now: float) -> Dict[str, float]:
+        path = self._conflict_wake_seen_path()
+        if path is None:
+            raw = self.__dict__.get("_conflict_wakes") or {}
+            return {str(k): float(v) for k, v in raw.items()
+                    if now - float(v) < 7 * 86400.0}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        out: Dict[str, float] = {}
+        for key, at in data.items():
+            try:
+                stamp = float(at)
+            except (TypeError, ValueError):
+                continue
+            if now - stamp < 7 * 86400.0:
+                out[str(key)] = stamp
+        return out
+
+    def _conflict_wake_seen(self, key: str, *, now: Optional[float] = None) -> bool:
+        moment = self._clock() if now is None else float(now)
+        return str(key) in self._conflict_wakes_read(now=moment)
+
+    def _mark_conflict_wake(self, key: str, *, now: Optional[float] = None) -> None:
+        moment = self._clock() if now is None else float(now)
+        seen = self._conflict_wakes_read(now=moment)
+        seen[str(key)] = moment
+        path = self._conflict_wake_seen_path()
+        if path is None:
+            self.__dict__["_conflict_wakes"] = seen
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(seen, sort_keys=True), encoding="utf-8")
+        except OSError:
+            self.__dict__["_conflict_wakes"] = seen
+
+    async def _conflict_wake_check(self, repo: str, number: int, *, view: Any = None,
+                                   now: Optional[float] = None,
+                                   client: Any = None) -> bool:
+        """Wake a PR's topic coordinator once per head when GitHub says it conflicts (#1028).
+
+        ``UNKNOWN`` is retried on the next poll, never recorded as clean. The same head wakes
+        once; a newer head is a new wake. Returns whether a wake was started or queued.
+        """
+        repo = str(repo or "").strip()
+        try:
+            number = int(number)
+        except (TypeError, ValueError):
+            return False
+        if not repo or number <= 0:
+            return False
+        meta = self._approval_pr_meta(view)
+        if view is None:
+            reader = client if client is not None else self._github_client()
+            fetched = await asyncio.to_thread(reader.pr_view, repo, number)
+            meta = self._approval_pr_meta(fetched)
+        mergeable = str(meta.get("mergeable") or "").strip().upper()
+        head = str(meta.get("head") or "").strip()
+        if str(meta.get("state") or "").upper() in ("CLOSED", "MERGED"):
+            return False
+        if mergeable != "CONFLICTING" or not head:
+            return False
+        place = self._approval_pr_topic_for(repo, number)
+        if place is None:
+            logger.info("conflict wake: %s#%s has no linked work topic; not waking",
+                        repo, number)
+            return False
+        chat_id, thread_id = int(place[0]), place[1]
+        event = ChannelEvent(
+            text="", chat_id=chat_id, thread_id=thread_id,
+            author_id=self.config.identity.admin_user_id, author_username="admin")
+        if self._direct_chat(event) or not self._work_topic((chat_id, thread_id)):
+            return False
+        target = self._approval_wake_target(event)
+        if not target:
+            return False
+        key = f"conflict:{repo.lower()}#{number}@{head.lower()}"
+        moment = self._clock() if now is None else float(now)
+        if self._conflict_wake_seen(key, now=moment):
+            return False
+        text = self._conflict_wake_text(repo, number, head,
+                                        title=str(meta.get("title") or ""))
+        me = str(self.config.identity.alias or "").strip().lower()
+        if target.strip().lstrip("@").lower() != me:
+            # #981: a coordinator other than this poller gets the wake through its own beat.
+            project = self._project_owning_topic(chat_id, thread_id)
+            queued = await self._queue_transport_event(
+                target, text, chat_id, thread_id,
+                project=str(getattr(project, "key", "") or ""),
+                project_repo=str(getattr(project, "repo", "") or ""))
+            if not queued:
+                logger.warning("conflict wake: could not queue for coordinator %s", target)
+                return False
+            self._mark_conflict_wake(key, now=moment)
+            logger.info("conflict wake: queued for %s on %s#%s at %s",
+                        target, repo, number, head[:7])
+            return True
+        try:
+            reply = await self.run_transport_turn(text, chat_id, thread_id)
+        except Exception:                          # noqa: BLE001 - a poll survives one PR
+            logger.warning("conflict wake: turn for %s#%s failed", repo, number,
+                           exc_info=True)
+            return False
+        if not getattr(reply, "ok", True):
+            logger.warning("conflict wake: turn for %s#%s did not complete: %s",
+                           repo, number, getattr(reply, "error", "") or "no reason given")
+            return False
+        self._mark_conflict_wake(key, now=moment)
+        logger.info("conflict wake: woke the topic coordinator for %s#%s at %s",
+                    repo, number, head[:7])
+        return True
+
     async def _sync_typed_approval_cards(self, repo: str, number: int, sha: str) -> None:
         """A typed `/approve owner/repo#N <sha>` closes the matching card and its inbox link."""
         from swarmly.state.records import now_iso
@@ -22775,7 +23013,7 @@ class AgentChannel:
         finder = getattr(self, "topic_for_text", None)
         if callable(finder):
             try:
-                found = finder(f"{repo_s}#{number_i}")
+                found = finder(f"{repo_s}#{number_i}", repo=repo_s)
             except Exception:                      # noqa: BLE001 - a wake, not the lookup
                 found = None
             if isinstance(found, tuple) and len(found) == 2 \
@@ -25937,7 +26175,9 @@ class AgentChannel:
                     card, text, self._approval_keyboard(card, stale=True))
                 self._save_approval_cards()
         if not live:
-            await self._retire_inbox_link(action, "✅ Done.")
+            await self._retire_inbox_link(
+                action, "⏹ Conflicting head; no approval needed."
+                if getattr(card.request, "conflict", False) else "✅ Done.")
             return
         url = inbox_links.message_link(card.chat_id, card.thread_id, card.message_id)
         text = inbox_links.approval_action_text(card.request, url)

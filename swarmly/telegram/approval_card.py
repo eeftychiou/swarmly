@@ -78,6 +78,9 @@ class Request:
     #: Quarantine event id / aliases for a release card (empty on a protected-path card).
     event: str = ""
     aliases: Tuple[str, ...] = ()
+    #: True when GitHub reports the PR head conflicts with its base branch (#1028). The card
+    #: then says so and offers no Approve button; the updated head gets its own card.
+    conflict: bool = False
 
     @property
     def binding(self) -> str:
@@ -181,7 +184,8 @@ def render(request: Request, *, allow_approve: bool = True) -> str:
     branch = safe_title(request.branch) if request.branch else ""
     where = (f"{request.repo}#{request.number}" if request.number
              else f"{request.repo} branch `{branch or '?'}`")
-    lines = [f"🔐 Approval needed — {where}"]
+    lines = [f"⚠️ Conflict — {where}" if request.conflict
+             else f"🔐 Approval needed — {where}"]
     title = safe_title((request.title or request.subject or "").strip())
     if title:
         author = safe_title(request.author) if request.author else ""
@@ -193,9 +197,15 @@ def render(request: Request, *, allow_approve: bool = True) -> str:
     record = f"Commit `{request.short}` on `{branch}`" if branch \
         else f"Commit `{request.short}`"
     lines.append(record + (f" — asked by {request.asked_by}" if request.asked_by else "") + ".")
-    lines.append(f"{APPROVE_LABEL} approves this commit; Undo is available for "
-                 f"{int(UNDO_SECONDS)} seconds. {DISMISS_LABEL} closes the card without "
-                 "approving.")
+    if request.conflict:
+        lines.append("⚠️ This head conflicts with the base branch. Update the PR (rebase or "
+                     "merge the base branch) and push; the updated head gets its own card. "
+                     f"Approve is not offered for a conflicting head. {DISMISS_LABEL} closes "
+                     "this card.")
+    else:
+        lines.append(f"{APPROVE_LABEL} approves this commit; Undo is available for "
+                     f"{int(UNDO_SECONDS)} seconds. {DISMISS_LABEL} closes the card without "
+                     "approving.")
     if request.number:
         lines.append("🔗 View PR only opens the PR on GitHub to inspect it; it records "
                      "nothing.")
@@ -309,7 +319,7 @@ def keyboard(request: Request, *, stale: bool = False,
         rows.append([{"text": UNDO_LABEL, "callback_data": undo_callback_data(request)}])
     elif not (stale or approved or dismissed):
         row: List[Dict[str, str]] = []
-        if allow_approve:
+        if allow_approve and not request.conflict:
             row.append({"text": APPROVE_LABEL, "callback_data": callback_data(request)})
         row.append({"text": DISMISS_LABEL, "callback_data": dismiss_callback_data(request)})
         rows.append(row)
@@ -349,7 +359,8 @@ def request_from_dict(row: Any) -> Optional[Request]:
             title=str(row.get("title") or ""), author=str(row.get("author") or ""),
             asked_by=str(row.get("asked_by") or ""), at=float(row.get("at") or 0.0),
             kind=str(row.get("kind") or ""), event=str(row.get("event") or ""),
-            aliases=tuple(str(a) for a in (row.get("aliases") or ())))
+            aliases=tuple(str(a) for a in (row.get("aliases") or ())),
+            conflict=bool(row.get("conflict")))
     except (TypeError, ValueError):
         return None
 

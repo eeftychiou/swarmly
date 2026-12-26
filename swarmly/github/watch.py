@@ -2967,6 +2967,15 @@ class GitHubWatcher:
                     except Exception:                 # noqa: BLE001 - a card never fails the poll
                         logger.warning("PR approval card for %s#%s failed", repo, number,
                                        exc_info=True)
+                conflict_hook = getattr(self.channel, "_conflict_wake_check", None)
+                if callable(conflict_hook):
+                    try:
+                        result = conflict_hook(repo, number, view=pr, client=self.client)
+                        if inspect.isawaitable(result):
+                            await result
+                    except Exception:                 # noqa: BLE001 - a wake never fails the poll
+                        logger.warning("PR conflict check for %s#%s failed", repo, number,
+                                       exc_info=True)
             key = f"check:{_ci_key(repo, number)}"
             if not head or self.ci_state.reported_result(key) == head:
                 continue

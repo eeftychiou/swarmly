@@ -152,7 +152,7 @@ class TestGitHubClient(unittest.TestCase):
         args = run.call_args[0][0]
         self.assertEqual(args[:4], ["pr", "list", "--repo", "o/r"])
         fields = args[args.index("--json") + 1]
-        for name in ("headRefOid", "headRefName", "author", "files", "url"):
+        for name in ("headRefOid", "headRefName", "author", "files", "url", "mergeable"):
             self.assertIn(name, fields)
 
     def test_client_notifications_parses_json(self):

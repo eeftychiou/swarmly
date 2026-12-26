@@ -540,6 +540,10 @@ class DriftReportTests(unittest.TestCase):
             channel._approval_pr = lambda repo, head: {
                 "number": PR, "title": "667: a pending QA pass is not a QA pass",
                 "author": "DeepSeek", "branch": "deepseek/671-gate", "head": ""}
+            channel._gh_client = SimpleNamespace(pr_view=lambda repo, number: {
+                "number": PR, "state": "OPEN", "headRefOid": HEAD,
+                "files": [{"path": "swarmly/telegram/roles/qa-tester.md"}],
+                "mergeable": "MERGEABLE"})
             dr.append_inbox(
                 str(channel.drift.path), "protected_path_unapproved", "push refused",
                 data={"repo": "eeftychiou/swarmly", "branch": "main", "head": HEAD,
@@ -561,6 +565,11 @@ class DriftReportTests(unittest.TestCase):
             channel._approval_pr = lambda repo, head: {
                 "number": PR, "title": "a protected change", "author": "DeepSeek",
                 "branch": "deepseek/671-gate", "head": ""}
+            heads = iter((HEAD, NEW))
+            channel._gh_client = SimpleNamespace(pr_view=lambda repo, number: {
+                "number": PR, "state": "OPEN", "headRefOid": next(heads),
+                "files": [{"path": "swarmly/telegram/roles/qa-tester.md"}],
+                "mergeable": "MERGEABLE"})
             rows = [
                 channel.drift.make("protected_path_unapproved", "push A", at=900.0,
                                    data={"repo": "eeftychiou/swarmly", "branch": "b",
@@ -605,6 +614,7 @@ class ProactiveCardTests(unittest.TestCase):
         return {"number": PR, "title": title, "author": {"login": "DeepSeek"},
                 "state": state, "headRefOid": head, "headRefName": "deepseek/671-gate",
                 "files": [{"path": path} for path in files],
+                "mergeable": "MERGEABLE",
                 "url": f"https://github.com/eeftychiou/swarmly/pull/{PR}"}
 
     def test_an_open_protected_pr_gets_one_card_without_a_refused_merge(self):
@@ -614,7 +624,7 @@ class ProactiveCardTests(unittest.TestCase):
             client = mock.MagicMock()
             row = {"number": PR, "headRefOid": HEAD, "body": "Closes #757",
                    "title": "docs: hand-over wording", "author": {"login": "DeepSeek"},
-                   "headRefName": "deepseek/671-gate",
+                   "headRefName": "deepseek/671-gate", "mergeable": "MERGEABLE",
                    "url": f"https://github.com/eeftychiou/swarmly/pull/{PR}",
                    "files": [{"path": "docs/ROLES.md"}]}
             client.open_prs.return_value = [row]
@@ -911,7 +921,7 @@ class ProactiveCardTests(unittest.TestCase):
             view = PRView(
                 number=PR, title="project instructions", body="", author="DeepSeek",
                 state="OPEN", head_ref="deepseek/932-agents-md", head=HEAD,
-                files=("agents.md",))
+                files=("agents.md",), mergeable="MERGEABLE")
             channel._gh_client = SimpleNamespace(pr_view=lambda repo, number: view)
             run(channel._approval_check_pr("eeftychiou/swarmly", PR, place=(GROUP, 307)))
             self.assertEqual(len(channel.bot.sent), 1)
@@ -1125,6 +1135,9 @@ class MergeReportTests(unittest.TestCase):
 
             channel = self.channel()
             channel.drift = dr.DriftLedger(Path(tmp) / "drift.json", clock=lambda: 1000.0)
+            channel._gh_client = SimpleNamespace(pr_view=lambda repo, number: {
+                "number": 547, "state": "OPEN", "headRefOid": HEAD,
+                "files": [{"path": "AGENTS.md"}], "mergeable": "MERGEABLE"})
             row = channel.drift.make("merge_gate_refused", "gh pr merge 547", at=950.0,
                                      data=report)
             channel.drift.rows.append(row)
@@ -1184,6 +1197,9 @@ class MergeReportTests(unittest.TestCase):
 
             channel = self.channel()
             channel.drift = dr.DriftLedger(ledger, clock=lambda: 1000.0)
+            channel._gh_client = SimpleNamespace(pr_view=lambda repo, number: {
+                "number": 547, "state": "OPEN", "headRefOid": HEAD,
+                "files": [{"path": "AGENTS.md"}], "mergeable": "MERGEABLE"})
             run(channel._approvals_tick(now=1000.0))
             self.assertEqual(len(channel.bot.sent), 1)
             card = channel._approval_cards[request(head=HEAD, number=547).key]

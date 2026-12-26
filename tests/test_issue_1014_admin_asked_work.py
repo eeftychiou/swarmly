@@ -393,6 +393,7 @@ class AdminRequestApprovalTests(unittest.IsolatedAsyncioTestCase):
                 REPO, 561,
                 view={"head": head, "files": ["AGENTS.md"], "state": "OPEN",
                       "title": "Protected change", "author": "test-bot",
+                      "mergeable": "MERGEABLE",
                       "branch": "reasonix/561", "url": f"https://github.com/{REPO}/pull/561"},
                 place=(GROUP, TOPIC))
             self.assertIsNotNone(card, "a protected-path PR needs its own approval card")
