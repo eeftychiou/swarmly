@@ -188,10 +188,10 @@ class ConflictWakeAndCardTests(ConflictCase):
             channel = self.channel(tmp)
             watcher, project = self.watcher(tmp, channel, [pr_row(mergeable="UNKNOWN")])
 
-            # GitHub has not computed mergeability yet: no wake, and the poll must retry.
+            # GitHub has not computed mergeability yet: no wake, no approvable card, retry.
             self.poll(watcher, project, [pr_row(mergeable="UNKNOWN")])
             self.assertEqual(channel._wakes, [])
-            self.assertEqual(len(self.cards_for_pr(channel)), 1)
+            self.assertEqual(self.cards_for_pr(channel), [])
 
             # The conflict becomes known: one wake, and the live card stops asking approval.
             self.poll(watcher, project, [pr_row(mergeable="CONFLICTING")])
@@ -199,7 +199,7 @@ class ConflictWakeAndCardTests(ConflictCase):
             self.assertEqual(len(cards), 1)
             self.assertTrue(cards[0].request.conflict)
             self.assertEqual(len(channel._wakes), 1)
-            labels = [b[0] for b in flat(channel.bot.edits[-1]["reply_markup"])]
+            labels = [b[0] for b in flat(channel.bot.sent[-1]["reply_markup"])]
             self.assertNotIn(ac.APPROVE_LABEL, labels)
 
             # A transient UNKNOWN after a known conflict must not clear the conflict flag or
@@ -252,6 +252,83 @@ class ConflictWakeAndCardTests(ConflictCase):
                 observed=asked))
             self.assertEqual(asked.get("verdict"), cp.REFUSED)
             self.assertEqual(channel._approvals, {})
+
+    def test_a_fresh_drift_card_for_a_conflicting_pr_does_not_offer_approve(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            channel.drift = dr.DriftLedger(Path(tmp) / "drift.json", clock=lambda: 1000.0)
+            view = {"number": PR, "title": "Home coordinator (#1019)",
+                    "author": {"login": "Reasonix"}, "state": "OPEN",
+                    "headRefOid": HEAD, "headRefName": "reasonix/1019-topic-overview",
+                    "files": [{"path": "docs/ROLES.md"}], "mergeable": "CONFLICTING"}
+            channel._gh_client = SimpleNamespace(pr_view=lambda repo, number: dict(view))
+            dr.append_inbox(
+                str(channel.drift.path), "merge_gate_refused", "gh pr merge 1024",
+                data={"repo": REPO, "branch": "reasonix/1019-topic-overview",
+                      "head": HEAD, "number": PR,
+                      "title": "Home coordinator (#1019)", "author": "Reasonix",
+                      "files": ["docs/ROLES.md"]})
+            posted = run(channel._approvals_tick(now=1001.0))
+            self.assertEqual(posted, 1)
+            card = self.cards_for_pr(channel)[0]
+            self.assertTrue(card.request.conflict)
+            labels = [b["text"] for row in ac.keyboard(card.request) for b in row
+                      if "text" in b]
+            self.assertNotIn(ac.APPROVE_LABEL, labels)
+            asked = {}
+            run(channel.handle_control_press(
+                cp.Press(user_id=ADMIN_ID, data=ac.callback_data(card.request), at=1002.0),
+                observed=asked))
+            self.assertEqual(asked.get("verdict"), cp.REFUSED)
+            self.assertEqual(channel._approvals, {})
+
+    def test_a_fresh_drift_pr_card_waits_for_known_mergeability(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            channel.drift = dr.DriftLedger(Path(tmp) / "drift.json", clock=lambda: 1000.0)
+            state = {"mergeable": "UNKNOWN"}
+
+            def view(repo, number):
+                return {"number": PR, "title": "Home coordinator (#1019)",
+                        "author": {"login": "Reasonix"}, "state": "OPEN",
+                        "headRefOid": HEAD, "headRefName": "reasonix/1019-topic-overview",
+                        "files": [{"path": "docs/ROLES.md"}],
+                        "mergeable": state["mergeable"]}
+
+            channel._gh_client = SimpleNamespace(pr_view=view)
+            dr.append_inbox(
+                str(channel.drift.path), "merge_gate_refused", "gh pr merge 1024",
+                data={"repo": REPO, "branch": "reasonix/1019-topic-overview",
+                      "head": HEAD, "number": PR,
+                      "title": "Home coordinator (#1019)", "author": "Reasonix",
+                      "files": ["docs/ROLES.md"]})
+            # Fail closed: no approvable card while GitHub says UNKNOWN.
+            self.assertEqual(run(channel._approvals_tick(now=1001.0)), 0)
+            self.assertEqual(self.cards_for_pr(channel), [])
+            # Once known conflicting, the same row posts the conflict card.
+            state["mergeable"] = "CONFLICTING"
+            self.assertEqual(run(channel._approvals_tick(now=1061.0)), 1)
+            card = self.cards_for_pr(channel)[0]
+            self.assertTrue(card.request.conflict)
+
+    def test_mergeability_read_is_bound_to_the_requested_head_and_open_state(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            state = {"view": {"headRefOid": NEW, "state": "OPEN",
+                              "mergeable": "MERGEABLE"}}
+            channel._gh_client = SimpleNamespace(
+                pr_view=lambda repo, number: dict(state["view"]))
+            # A view for another head says nothing about HEAD.
+            self.assertEqual(
+                run(channel._approval_mergeable_for(REPO, PR, HEAD, now=1000.0)), "")
+            self.assertEqual(
+                run(channel._approval_mergeable_for(REPO, PR, NEW, now=1000.0)),
+                "MERGEABLE")
+            state["view"] = {"headRefOid": NEW, "state": "MERGED",
+                             "mergeable": "MERGEABLE"}
+            channel._approval_mergeable_cache.clear()
+            self.assertEqual(
+                run(channel._approval_mergeable_for(REPO, PR, NEW, now=1001.0)), "")
 
     def test_topic_for_text_fallback_is_repo_scoped_for_the_conflict_wake(self):
         with TemporaryDirectory() as tmp:

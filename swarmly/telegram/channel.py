@@ -21217,6 +21217,30 @@ class AgentChannel:
         self._approval_pr_cache[key] = (float(moment), dict(found))
         return found
 
+    async def _approval_mergeable_for(self, repo: str, number: int, head: str, *,
+                                      now: Optional[float] = None,
+                                      client: Any = None) -> str:
+        """GitHub's mergeable state for one PR head, briefly cached like the view (#1028).
+
+        Empty when the read fails, the PR is closed/merged, or the view is for another head:
+        callers must treat that as unknown, never as clean.
+        """
+        moment = self._clock() if now is None else float(now)
+        key = f"{str(repo).strip().lower()}#{int(number)}@{str(head or '').lower()}"
+        cache = self.__dict__.setdefault("_approval_mergeable_cache", {})
+        cached = cache.get(key)
+        if cached is not None and moment - float(cached[0]) < 30.0:
+            return str(cached[1])
+        reader = client if client is not None else self._github_client()
+        view = await asyncio.to_thread(reader.pr_view, str(repo), int(number))
+        meta = self._approval_pr_meta(view)
+        state = ""
+        if meta and str(meta.get("state") or "").upper() not in ("CLOSED", "MERGED") \
+                and str(meta.get("head") or "").lower() == str(head or "").lower():
+            state = str(meta.get("mergeable") or "").strip().upper()
+        cache[key] = (moment, state)
+        return state
+
     async def _approval_request_from(self, data: Any, *,
                                      now: Optional[float] = None) -> Optional[approval_mod.Request]:
         """The card's request from a drift report, enriched with its pull request."""
@@ -21360,6 +21384,11 @@ class AgentChannel:
         existing = self._approval_cards.get(request.key)
         if existing is not None and getattr(existing, "dismissed", False):
             return existing
+        if mergeable not in ("CONFLICTING", "MERGEABLE"):
+            # #1028 security re-check: fail closed while GitHub says UNKNOWN (or says
+            # nothing): a fresh/stale card waits for a later poll, and an existing live card
+            # is left as it was (a known conflict stays sticky).
+            return existing if existing is not None and not existing.stale else None
         return await self._post_approval_card(request, now=moment, report_at=moment,
                                               place=place, mergeable=mergeable)
 
@@ -21410,13 +21439,33 @@ class AgentChannel:
                 continue                           # too old to still be a live push
             try:
                 request = await self._approval_request_from(row.data, now=moment)
-                if request is not None and request.kind != approval_mod.RELEASE_KIND \
+                if request is None:
+                    continue
+                if request.kind != approval_mod.RELEASE_KIND \
                         and request.number and request.repo \
                         and self._approval_pr_state(request.repo, request.number) \
                         in ("merged", "closed"):
                     continue                       # #920: no fresh card for a dead PR
-                if request is not None and await self._post_approval_card(
-                        request, now=moment, report_at=float(getattr(row, "at", 0.0) or 0.0)):
+                mergeable = ""
+                if request.kind != approval_mod.RELEASE_KIND \
+                        and request.number and request.repo:
+                    try:
+                        mergeable = await self._approval_mergeable_for(
+                            request.repo, request.number, request.head, now=moment)
+                    except Exception:          # noqa: BLE001 - fail closed; retry next beat
+                        logger.warning("approval cards: could not read mergeability for "
+                                       "%s#%s", request.repo, request.number, exc_info=True)
+                        mergeable = ""
+                    if mergeable not in ("CONFLICTING", "MERGEABLE"):
+                        # #1028 security re-check: a fresh PR card must not offer Approve
+                        # while mergeability is unknown; the row stays for the next beat.
+                        existing = self._approval_cards.get(request.key)
+                        if existing is None or existing.stale \
+                                or getattr(existing, "dismissed", False):
+                            continue
+                if await self._post_approval_card(
+                        request, now=moment, report_at=float(getattr(row, "at", 0.0) or 0.0),
+                        mergeable=mergeable):
                     posted += 1
             except Exception:                      # noqa: BLE001 - one row, not the beat
                 logger.warning("approval cards: could not post for %r", row.data,
