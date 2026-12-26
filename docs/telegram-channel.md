@@ -1903,11 +1903,18 @@ work and stays). A `PHASE: #N done` — the coordinator's line, or the admin's `
 every row naming that item at once (progress, review/QA verdicts, merge, hand-off, CI, fix),
 even when `#N` is a PR that is not a linked work item, without waiting for the discussion's
 other items. A PR named by an owed row settles its rows when it merges or closes, linked or
-only named, and a merged PR settles the issues its closing keywords close. And the admin's
-`/owed close` in a discussion is the decision the stall ladder's last rung asks for, scoped so it cannot wipe live work: bare it closes only the discussion's own
-rows (never an item's), `/owed close #N` closes that item's rows, and `/owed close --all` the
-whole discussion; a named debtor (or `@alias`) narrows any of them, and each reply says what it
-closed. A sweep on
+only named, and a merged PR settles the issues its closing keywords close. The topic's
+coordinator manages the owed list with an explicit line in its reply, giving a reason:
+`OWED CLOSE: #N @<debtor> — <reason>` or `OWED CLOSE: question <name> — <reason>`. Only the
+topic's coordinator may use it, only for rows in that topic (matched by repository/place too),
+and an admin question closes only after an admin message in that topic posted after the row
+opened. Closing never changes an item's phase or counts as an approval; each close records who
+closed it, why, and the admin message it relied on. Reminders and notices send the coordinator
+to the row (close finished work or ask the admin in plain words), never asking the admin for a
+command. The admin's `/owed close` remains a manual fallback, scoped so it cannot wipe live
+work: bare it closes only the discussion's own rows (never an item's), `/owed close #N` closes
+that item's rows, and `/owed close --all` the whole discussion; a named debtor (or `@alias`)
+narrows any of them, and each reply says what it closed. A sweep on
 the heartbeat tick reads the round's items and opens the rest, each bound to the fact that
 opened it: a new head (CI owes a result, the reviewer and QA owe verdicts on **that** head), a
 fix-first or QA fail (the developer owes a new head), CI green with a merge verdict and a QA
@@ -1922,8 +1929,10 @@ Rows live in this bot's state (`.agents/state/owed/`, one file per row) and are 
 documents under `.agents/owed/<alias>/`, so a successor coordinator inherits what is still
 open; only a row that actually changed is written, so a beat without news costs no bus commit.
 `/owed@<bot>` lists the open rows, most overdue first, and says `cannot read the table` rather
-than "nothing is owed" when a row file is unreadable. Nothing here reads a bot's prose: a
-question to the admin is observed as a round item waiting on the admin, not as a sentence.
+than "nothing is owed" when a row file is unreadable. Closing from prose is still not a thing:
+the one explicit exception is the coordinator's `OWED CLOSE:` control line (#1017), parsed as a
+line with a reason, never inferred from a bot saying "done"; a question to the admin is observed
+as a round item waiting on the admin, not as a sentence.
 
 **Waking on news (#163).** A row wakes the bot that owes it only when the value observed for it
 differs from the value that last woke anyone (`Row.woken`), and the wake carries the delta —

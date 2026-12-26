@@ -35,9 +35,15 @@ online. The coordinator answers it; while no coordinator is recorded, every bot 
 - Keywords: usage, cost, tokens, spent, round, owed, handoffs, drift, violations
 - Commands: `/usage`, `/round`, `/owed`, `/drift`
 `/usage@bot` shows what this bot spent today (`/usage@bot all` lists every bot).
-`/round@bot` shows what the open round waits on. `/owed@bot` shows open owed rows; inside a
-topic, bare `/owed close` clears that discussion's rows and `/owed close #N` clears item
-rows. `/drift@bot` shows rule violations recorded for the bot and its drift score.
+`/round@bot` shows what the open round waits on. `/owed@bot` shows open owed rows. The
+topic's coordinator manages the owed list itself: in its reply it closes a finished or
+answered row with a reason — `OWED CLOSE: #N @<debtor> — <reason>` for an item row, or
+`OWED CLOSE: question <name> — <reason>` for a question to the admin — without changing the
+item's phase or counting as an approval. An admin question closes only after the admin has
+written in that topic since it was asked; the admin does not need to send a command. The
+admin can still close rows by hand inside a topic as a fallback: bare `/owed close` clears
+that discussion's rows and `/owed close #N` clears item rows (`/owed close --all` clears the
+whole discussion). `/drift@bot` shows rule violations recorded for the bot and its drift score.
 
 ## Inspect the state store and topic registry
 - Keywords: state store, registry, topics list, links, work items, sessions

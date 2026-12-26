@@ -13,8 +13,13 @@ ones the way it inherits WAKE state (#81) and the round state (#86).
 **Identity is the settlement rule.** A row's id is ``<kind>:<item>[@<head>]:<debtor>``, so
 re-observing the same fact updates ``observed`` instead of opening a second row, and the fact
 that answers a debt closes exactly the rows whose id it completes. There is deliberately **no**
-code path that closes a row from prose: a bot saying "done" is not a fact, and everything in
-this module works on facts.
+code path that closes a row from free prose: a bot saying "done" is not a fact, and everything
+in this module works on facts. The one explicit exception is the **coordinator's closing line**
+(``OWED CLOSE: ... — <reason>``, #1017): the coordinator owns the owed list, so it may close a
+named row in its own topic with a reason. That is parsed here as a control line, not inferred
+from prose, and the channel still enforces that only the topic's coordinator may use it and
+that an admin question is closed only after an admin message in that topic posted after the
+row was opened.
 
 **Missing is not empty.** A row file that cannot be read is reported as ``unreadable`` and left
 alone, never treated as "no debt": an empty table would tell a coordinator that nothing is owed
@@ -630,6 +635,132 @@ def self_step_row(*, debtor: str, step: str, topic: str = "", at: Optional[float
     return Row(kind="self", item="", debtor=debtor, owes=step, topic=topic, key_extra=digest,
                opened_by="coordinator declared next step", observed="due",
                created_at=moment, updated_at=moment)
+
+
+# -- the coordinator's closing line (#1017) ------------------------------------------------
+
+#: A coordinator closes named owed rows in its own topic with one line in its reply, giving
+#: a reason: ``OWED CLOSE: #513 @Reasonix — slices merged`` or
+#: ``OWED CLOSE: question owed-rows-999 — admin answered: file the issues``. The reason is
+#: separated from the row's name by an em/en dash, ``--`` or ``|`` (with spaces around it).
+_OWED_CLOSE_MARKER = "OWED CLOSE:"
+_OWED_CLOSE_REASON = re.compile(r"^(?P<target>.+?)\s+(?:[—–]|--|\|)\s+(?P<reason>.+?)$")
+_OWED_CLOSE_REF = re.compile(
+    r"^(?:(?P<repo>[\w.-]+/[\w.-]+))?#(?P<number>\d+)$")
+_OWED_CLOSE_DEBTOR = re.compile(r"^@?([\w.-]+)$")
+
+
+@dataclass(frozen=True)
+class OwedCloseLine:
+    """One parsed ``OWED CLOSE:`` line: what row it names, and why it is being closed."""
+
+    kind: str                       # "item" or "question"
+    reason: str
+    item: str = ""                  # "#N" for an item line
+    repo: str = ""                  # "owner/repo" when the line names the repository
+    debtor: str = ""                # bot alias for an item line
+    question: str = ""              # the question's name for a question line
+    raw: str = ""                   # the line as written, for logs/refusals
+
+
+def _close_line_ref(token: str) -> Optional[Tuple[str, str]]:
+    """``(repo, "#N")`` for an item token, or None when the token is not an item ref."""
+    found = _OWED_CLOSE_REF.match(str(token or "").strip())
+    if found is None:
+        return None
+    return (str(found.group("repo") or "").strip().lower(),
+            f"#{int(found.group('number'))}")
+
+
+def parse_owed_close_lines(text: Any) -> Tuple[str, List[OwedCloseLine], List[str]]:
+    """Split a reply into ``(body, lines, refusals)``, removing ``OWED CLOSE:`` lines.
+
+    A line is stripped in every case -- a refused one is never posted as prose -- and the
+    reason a line was refused is returned for the caller to say back to the sender. Lines in
+    a fenced code block are examples and left alone, like the registry's LINK/ASSIGN/PHASE
+    lines. The line syntax is deliberately small:
+
+    * ``OWED CLOSE: #N @<debtor> — <reason>`` (or ``owner/repo#N`` to name the repository)
+    * ``OWED CLOSE: question <name> — <reason>`` (a bare name is accepted as a question)
+    """
+    body_text = str(text or "")
+    kept: List[str] = []
+    lines: List[OwedCloseLine] = []
+    refusals: List[str] = []
+    fenced = False
+    for raw in body_text.splitlines():
+        stripped = raw.strip()
+        if stripped.startswith("```"):
+            fenced = not fenced
+            kept.append(raw)
+            continue
+        if fenced or not stripped.upper().startswith(_OWED_CLOSE_MARKER):
+            kept.append(raw)
+            continue
+        # A control line is removed in every case; malformed ones are refused below.
+        rest = stripped[len(_OWED_CLOSE_MARKER):].strip()
+        matched = _OWED_CLOSE_REASON.match(rest)
+        if matched is None:
+            refusals.append("malformed OWED CLOSE (expected: OWED CLOSE: <#N @bot|question "
+                            "name> — <reason>)")
+            continue
+        target = matched.group("target").strip()
+        reason = matched.group("reason").strip()
+        if not target or not reason:
+            refusals.append("malformed OWED CLOSE (a row name and a reason are required)")
+            continue
+        words = target.split()
+        first = words[0]
+        ref = _close_line_ref(first)
+        if first.lower() in ("question", "answer"):
+            name = target[len(first):].strip()
+            if not name:
+                refusals.append("OWED CLOSE question needs a name: OWED CLOSE: question "
+                                "<name> — <reason>")
+                continue
+            lines.append(OwedCloseLine(kind="question", reason=reason, question=name,
+                                       raw=stripped))
+            continue
+        if ref is not None:
+            repo, item = ref
+            if len(words) != 2:
+                refusals.append("OWED CLOSE for an item needs one debtor: OWED CLOSE: "
+                                f"{first} @<debtor> — <reason>")
+                continue
+            debtor = _OWED_CLOSE_DEBTOR.match(words[1])
+            if debtor is None:
+                refusals.append(f"OWED CLOSE has an unusable debtor {words[1]!r}")
+                continue
+            lines.append(OwedCloseLine(kind="item", reason=reason, item=item, repo=repo,
+                                       debtor=debtor.group(1), raw=stripped))
+            continue
+        # No #N token: treat the target as the question's name (with or without "question").
+        if any(token.startswith("#") or "#" in token for token in words):
+            refusals.append(f"OWED CLOSE does not understand the item {first!r} (write #N "
+                            "or owner/repo#N)")
+            continue
+        lines.append(OwedCloseLine(kind="question", reason=reason, question=target,
+                                   raw=stripped))
+    return "\n".join(kept).strip(), lines, refusals
+
+
+def question_matches(row: Row, name: Any) -> bool:
+    """Whether *name* names the question *row* (an admin row), loosely but not vaguely.
+
+    The coordinator may name the question as the coordinator asked it (the row's ``owes``
+    text, e.g. "on owed-rows-999", or its opened_by text). A name of one word or more must
+    appear as a whole token in one of those, case-insensitively; a name that appears in no
+    part of the row is not a match.
+    """
+    wanted = str(name or "").strip().lower()
+    if not wanted:
+        return False
+    if str(row.kind or "").lower() != "admin":
+        return False
+    haystacks = [str(row.owes or ""), str(getattr(row, "opened_by", "") or ""),
+                 str(row.item or "")]
+    pattern = re.compile(r"(?<![\w-])" + re.escape(wanted) + r"(?![\w-])", re.I)
+    return any(pattern.search(text) for text in haystacks)
 
 
 # -- closing rows on facts ---------------------------------------------------------------
