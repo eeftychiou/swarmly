@@ -153,6 +153,10 @@ class TopicsButtonCase(HomeCase):
 
 class TopicsButtonCreationTests(TopicsButtonCase):
     def test_project_home_posts_and_pins_a_topics_button(self):
+        self.topic_members[(None, TOPIC)] = {
+            "Hermes": {"roles": ["coordinator"]},
+            "Codex": {"roles": ["developer"]},
+        }
         home = self.make_channel("Hermes", adapter=TokenScripted())
         self.start(home)
 
@@ -194,6 +198,80 @@ class TopicsButtonCreationTests(TopicsButtonCase):
             board = await self._board(home, thread_id=HOME)
             self.assertIsNotNone(board, "an existing home topic got no Topics button")
             self.assertTrue(home.bot.pins, "the existing home topic button was not pinned")
+
+        run(go())
+
+
+class TopicsCoordinatorTests(TopicsButtonCase):
+    def test_only_the_home_topic_coordinator_posts_and_handles_the_button(self):
+        # Hermes is the swarm coordinator and lease holder, but the home topic's roster
+        # names Codex as its coordinator: only Codex may own the pinned Topics button.
+        home = self.make_channel("Hermes", adapter=TokenScripted())
+        codex = self.make_channel("Codex", adapter=TokenScripted())
+        self.start(home, codex)
+
+        async def go():
+            store = home.state_link.store
+            await store.claim_lease(10 ** 6)
+            await self.seed_project(store)
+            rec = dict(store.read(K.project("app")) or {})
+            mapping = dict(rec.get("topic_members") or {})
+            mapping[str(HOME)] = {
+                "Hermes": {"roles": ["developer"]},
+                "Codex": {"roles": ["coordinator"]},
+            }
+            rec["topic_members"] = mapping
+            await store.write(K.project("app"), rec)
+            now = self.clock()
+            topics = (
+                (HOME, "Home", now),
+                (TOPIC, "Login fixes", now - 60),
+            )
+            for tid, title, stamp in topics:
+                await store.write(K.topic(tid), Topic(
+                    topic_id=tid, chat_id=GROUP, title=title, status="open",
+                    opened_by="admin", opened_at=STAMP,
+                    last_activity=iso(stamp),
+                    links=([work(12)] if tid == TOPIC else []),
+                ).to_dict())
+            await store.refresh()
+            for ch in (home, codex):
+                ch.bot = BoardBot()
+                await ch.state_link.store.refresh()
+                ch._rebuild_router()
+                for tid, title, _stamp in topics:
+                    ch.topics.remember(GROUP, tid, title)
+            self.assertEqual(home.routing_coordinator(GROUP, HOME), "Codex")
+            self.assertTrue(home.is_coordinator())
+            self.assertTrue(home._answers_for_swarm())
+            # The swarm coordinator's beat must not post or pin its own button.
+            await home.state_link.beat(now=now)
+            await self.drain(home)
+            self.assertEqual(
+                [m for m in home.bot.sent if m.get("message_thread_id") == HOME], [],
+                "the non-home coordinator posted a Topics button")
+            self.assertEqual(home.bot.pins, [],
+                             "the non-home coordinator pinned a Topics button")
+            # The home-topic coordinator's beat posts and pins the one button.
+            await codex.state_link.beat(now=now)
+            await self.drain(codex)
+            board = await self._board(codex, thread_id=HOME)
+            self.assertIsNotNone(board, "the home-topic coordinator posted no Topics button")
+            self.assertTrue(codex.bot.pins)
+            data = next(data for label, data, _ in buttons(board["reply_markup"])
+                        if "topics" in str(label).lower())
+            # A tap on a non-owner bot changes nothing.
+            before_sent, before_edits = len(home.bot.sent), len(codex.bot.edited)
+            answers = await self._press(home, data)
+            self.assertEqual(len(home.bot.sent), before_sent)
+            self.assertEqual(len(codex.bot.edited), before_edits)
+            self.assertTrue(answers and "does not manage" in answers[-1].lower(), answers)
+            # The home-topic coordinator edits its own pinned message in place.
+            await self._press(codex, data)
+            self.assertEqual(codex.bot.edited[-1].get("message_id"),
+                             board.get("message_id"))
+            self.assertIn("Login fixes",
+                          str(codex.bot.edited[-1].get("text") or ""))
 
         run(go())
 

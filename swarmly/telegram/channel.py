@@ -28057,8 +28057,11 @@ class AgentChannel:
             route = str(self.routing_coordinator(int(chat_id), thread_id) or "").strip()
         except Exception:                          # noqa: BLE001 - unknown routing
             route = ""
-        if route and route.lstrip("@").lower() == me:
-            return True
+        if route:
+            # A known routing answer is authoritative: when it names another bot, this bot
+            # must not pin a second Topics button just because it holds the swarm lease or
+            # coordinator role (one home topic has exactly one home coordinator).
+            return route.lstrip("@").lower() == me
         try:
             if callable(getattr(self, "is_coordinator", None)) and self.is_coordinator():
                 return True
@@ -28069,7 +28072,7 @@ class AgentChannel:
                 return True
         except Exception:                          # noqa: BLE001
             pass
-        return not route
+        return True
 
     def _topics_project_ids(self, project: Any) -> List[int]:
         try:
