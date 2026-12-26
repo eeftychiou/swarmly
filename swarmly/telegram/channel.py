@@ -21472,7 +21472,12 @@ class AgentChannel:
                     try:
                         await bot.delete_message(chat_id=int(card.chat_id),
                                                  message_id=int(mid))
-                    except Exception:                  # noqa: BLE001 - retry next beat
+                    except Exception as exc:           # noqa: BLE001 - retry next beat
+                        text = str(exc).lower()
+                        if "not found" in text or "message_id_invalid" in text:
+                            # A crash after the delete and before this save leaves the id
+                            # behind; Telegram saying it is gone means the cleanup succeeded.
+                            continue
                         remaining.append(int(mid))
                         logger.debug("approval cards: could not remove legacy Tap again "
                                      "message %s", mid, exc_info=True)

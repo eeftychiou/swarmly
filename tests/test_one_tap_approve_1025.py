@@ -391,6 +391,39 @@ class LegacyRestartMigrationTests(OneTapCase):
             run(second._approvals_tick(now=1020.0))
             self.assertIn((GROUP, 777), second.bot.deleted)
 
+    def test_crash_after_deleting_a_tap_again_message_clears_the_marker(self):
+        with TemporaryDirectory() as tmp:
+            config = make_config(control={"chat_id": GROUP, "topic_id": 307})
+            config.source_path = Path(tmp) / "config.yaml"
+            config.state.dir = tmp
+            probe = self.channel(config)
+            path = probe._approval_cards_path()
+            card = ac.Card(
+                request=request(), chat_id=GROUP, thread_id=307, message_id=501,
+                posted_at=1000.0,
+                extra={"legacy_tap_again": True, "legacy_tap_again_ids": [777]})
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"cards": [ac.card_to_dict(card)]}),
+                            encoding="utf-8")
+
+            class Bot(FakeBot):
+                def __init__(self):
+                    super().__init__(shared_pin=True)
+                    self.deleted = []
+
+                async def delete_message(self, **kw):
+                    # The message was already deleted before the crash that lost our progress.
+                    raise RuntimeError("Bad Request: message to delete not found")
+
+            channel = self.channel(config)
+            channel.bot = Bot()
+            run(channel._approvals_tick(now=1020.0))
+            saved = json.loads(path.read_text(encoding="utf-8"))["cards"][0]
+            self.assertNotIn("legacy_tap_again", saved["extra"])
+            self.assertNotIn("legacy_tap_again_ids", saved["extra"])
+            self.assertIn(ac.APPROVE_LABEL,
+                          [b[0] for b in flat(channel.bot.edits[-1]["reply_markup"])])
+
 
 class RebootClockTests(OneTapCase):
     def test_host_reboot_does_not_delay_a_pending_approval(self):
