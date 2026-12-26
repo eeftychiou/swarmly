@@ -330,6 +330,93 @@ class ConflictWakeAndCardTests(ConflictCase):
             self.assertEqual(
                 run(channel._approval_mergeable_for(REPO, PR, NEW, now=1001.0)), "")
 
+    def test_a_cached_mergeable_read_cannot_clear_a_watcher_set_conflict(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            channel.drift = dr.DriftLedger(Path(tmp) / "drift.json", clock=lambda: 1000.0)
+            mergeable = {"state": "MERGEABLE"}
+
+            def view(repo, number):
+                return {"number": PR, "title": "Home coordinator (#1019)",
+                        "author": {"login": "Reasonix"}, "state": "OPEN",
+                        "headRefOid": HEAD, "headRefName": "reasonix/1019-topic-overview",
+                        "files": [{"path": "docs/ROLES.md"}],
+                        "mergeable": mergeable["state"]}
+
+            channel._gh_client = SimpleNamespace(pr_view=view)
+            dr.append_inbox(
+                str(channel.drift.path), "merge_gate_refused", "gh pr merge 1024",
+                data={"repo": REPO, "branch": "reasonix/1019-topic-overview",
+                      "head": HEAD, "number": PR,
+                      "title": "Home coordinator (#1019)", "author": "Reasonix",
+                      "files": ["docs/ROLES.md"]})
+            self.assertEqual(run(channel._approvals_tick(now=1000.0)), 1)
+            card = self.cards_for_pr(channel)[0]
+            self.assertFalse(card.request.conflict)
+            watcher, project = self.watcher(tmp, channel,
+                                            [pr_row(mergeable="MERGEABLE")])
+            self.poll(watcher, project, [pr_row(mergeable="CONFLICTING")])
+            self.assertTrue(card.request.conflict)
+            # GitHub now reports CONFLICTING, but the tick's cache still holds MERGEABLE.
+            mergeable["state"] = "CONFLICTING"
+            run(channel._approvals_tick(now=1010.0))
+            self.assertTrue(card.request.conflict)
+            labels = [b["text"] for row in ac.keyboard(card.request) for b in row
+                      if "text" in b]
+            self.assertNotIn(ac.APPROVE_LABEL, labels)
+            asked = {}
+            run(channel.handle_control_press(
+                cp.Press(user_id=ADMIN_ID, data=ac.callback_data(card.request), at=1011.0),
+                observed=asked))
+            self.assertEqual(asked.get("verdict"), cp.REFUSED)
+            self.assertEqual(channel._approvals, {})
+
+    def test_a_cached_view_mergeable_cannot_clear_a_conflict_on_a_fresh_check(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            state = {"mergeable": "MERGEABLE"}
+
+            def view(repo, number):
+                return {"number": PR, "title": "Home coordinator (#1019)",
+                        "author": {"login": "Reasonix"}, "state": "OPEN",
+                        "headRefOid": HEAD, "headRefName": "reasonix/1019-topic-overview",
+                        "files": [{"path": "docs/ROLES.md"}],
+                        "mergeable": state["mergeable"]}
+
+            channel._gh_client = SimpleNamespace(pr_view=view)
+            run(channel._approval_check_pr(REPO, PR, place=(GROUP, TOPIC), now=1000.0))
+            card = self.cards_for_pr(channel)[0]
+            self.assertFalse(card.request.conflict)
+            watcher, project = self.watcher(tmp, channel,
+                                            [pr_row(mergeable="CONFLICTING")])
+            self.poll(watcher, project, [pr_row(mergeable="CONFLICTING")])
+            self.assertTrue(card.request.conflict)
+            state["mergeable"] = "CONFLICTING"
+            run(channel._approval_check_pr(REPO, PR, place=(GROUP, TOPIC), now=1010.0))
+            self.assertTrue(card.request.conflict)
+            # A fresh, uncached MERGEABLE may clear it (the conflict-card cache is bypassed).
+            state["mergeable"] = "MERGEABLE"
+            run(channel._approval_check_pr(REPO, PR, place=(GROUP, TOPIC), now=1015.0))
+            self.assertFalse(card.request.conflict)
+
+    def test_post_card_needs_a_fresh_mergeable_flag_to_clear_a_conflict(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            data = dict(repo=REPO, head=HEAD, branch="reasonix/1019-topic-overview",
+                        number=PR, title="Home coordinator (#1019)", author="Reasonix",
+                        files=("docs/ROLES.md",))
+            card = run(channel._post_approval_card(ac.Request(**data, conflict=True),
+                                                   now=1000.0))
+            self.assertTrue(card.request.conflict)
+            # A cached MERGEABLE (not fresh) cannot clear the conflict.
+            run(channel._post_approval_card(ac.Request(**data), now=1001.0,
+                                            mergeable="MERGEABLE", mergeable_fresh=False))
+            self.assertTrue(card.request.conflict)
+            # Only a fresh uncached MERGEABLE may.
+            run(channel._post_approval_card(ac.Request(**data), now=1002.0,
+                                            mergeable="MERGEABLE", mergeable_fresh=True))
+            self.assertFalse(card.request.conflict)
+
     def test_topic_for_text_fallback_is_repo_scoped_for_the_conflict_wake(self):
         with TemporaryDirectory() as tmp:
             channel = self.channel(tmp)

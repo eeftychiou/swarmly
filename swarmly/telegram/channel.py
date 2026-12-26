@@ -21219,16 +21219,18 @@ class AgentChannel:
 
     async def _approval_mergeable_for(self, repo: str, number: int, head: str, *,
                                       now: Optional[float] = None,
-                                      client: Any = None) -> str:
+                                      client: Any = None,
+                                      refresh: bool = False) -> str:
         """GitHub's mergeable state for one PR head, briefly cached like the view (#1028).
 
         Empty when the read fails, the PR is closed/merged, or the view is for another head:
-        callers must treat that as unknown, never as clean.
+        callers must treat that as unknown, never as clean. *refresh* bypasses the cache so a
+        conflicting card is only cleared by a fresh, uncached ``MERGEABLE`` read.
         """
         moment = self._clock() if now is None else float(now)
         key = f"{str(repo).strip().lower()}#{int(number)}@{str(head or '').lower()}"
         cache = self.__dict__.setdefault("_approval_mergeable_cache", {})
-        cached = cache.get(key)
+        cached = None if refresh else cache.get(key)
         if cached is not None and moment - float(cached[0]) < 30.0:
             return str(cached[1])
         reader = client if client is not None else self._github_client()
@@ -21336,15 +21338,22 @@ class AgentChannel:
             return None
         moment = self._clock() if now is None else float(now)
         meta = self._approval_pr_meta(view)
+        view_fresh = bool(view is not None and meta.get("head") and meta.get("files") is not None)
         if not meta.get("head") or meta.get("files") is None:
             cache_key = f"{repo.lower()}#{number}"
-            cached = self._approval_view_cache.get(cache_key)
+            has_conflict_card = any(
+                str(card.request.repo).lower() == repo.lower()
+                and int(card.request.number or 0) == number
+                and getattr(card.request, "conflict", False)
+                for card in self._approval_cards.values())
+            cached = None if has_conflict_card else self._approval_view_cache.get(cache_key)
             if cached is not None and moment - float(cached[0]) < 30.0:
                 fetched = cached[1]
             else:
                 reader = client if client is not None else self._github_client()
                 fetched = await asyncio.to_thread(reader.pr_view, repo, number)
                 self._approval_view_cache[cache_key] = (moment, fetched)
+                view_fresh = True
             meta = self._approval_pr_meta(fetched)
         head = str(meta.get("head") or "").strip()
         if not head or str(meta.get("state") or "").upper() in ("CLOSED", "MERGED"):
@@ -21390,7 +21399,8 @@ class AgentChannel:
             # is left as it was (a known conflict stays sticky).
             return existing if existing is not None and not existing.stale else None
         return await self._post_approval_card(request, now=moment, report_at=moment,
-                                              place=place, mergeable=mergeable)
+                                              place=place, mergeable=mergeable,
+                                              mergeable_fresh=view_fresh)
 
     def _spawn_approval_check(self, repo: str, number: int, chat_id: int,
                               thread_id: Optional[int]) -> None:
@@ -21447,11 +21457,16 @@ class AgentChannel:
                         in ("merged", "closed"):
                     continue                       # #920: no fresh card for a dead PR
                 mergeable = ""
+                existing = self._approval_cards.get(request.key)
+                needs_fresh = bool(
+                    existing is not None
+                    and getattr(existing.request, "conflict", False))
                 if request.kind != approval_mod.RELEASE_KIND \
                         and request.number and request.repo:
                     try:
                         mergeable = await self._approval_mergeable_for(
-                            request.repo, request.number, request.head, now=moment)
+                            request.repo, request.number, request.head, now=moment,
+                            refresh=needs_fresh)
                     except Exception:          # noqa: BLE001 - fail closed; retry next beat
                         logger.warning("approval cards: could not read mergeability for "
                                        "%s#%s", request.repo, request.number, exc_info=True)
@@ -21459,13 +21474,12 @@ class AgentChannel:
                     if mergeable not in ("CONFLICTING", "MERGEABLE"):
                         # #1028 security re-check: a fresh PR card must not offer Approve
                         # while mergeability is unknown; the row stays for the next beat.
-                        existing = self._approval_cards.get(request.key)
                         if existing is None or existing.stale \
                                 or getattr(existing, "dismissed", False):
                             continue
                 if await self._post_approval_card(
                         request, now=moment, report_at=float(getattr(row, "at", 0.0) or 0.0),
-                        mergeable=mergeable):
+                        mergeable=mergeable, mergeable_fresh=needs_fresh):
                     posted += 1
             except Exception:                      # noqa: BLE001 - one row, not the beat
                 logger.warning("approval cards: could not post for %r", row.data,
@@ -21575,7 +21589,8 @@ class AgentChannel:
                                   now: Optional[float] = None,
                                   report_at: Optional[float] = None,
                                   place: Optional[Tuple[int, Optional[int]]] = None,
-                                  mergeable: str = ""
+                                  mergeable: str = "",
+                                  mergeable_fresh: bool = False
                                   ) -> Optional[approval_mod.Card]:
         """Post, or update in place, the one card for the commit *request* binds.
 
@@ -21583,8 +21598,8 @@ class AgentChannel:
         a fresh push of the same commit from the beat replaying a report that is already on the
         ledger: only a report newer than the moment the card went stale revives it (#674 review).
         *mergeable* is GitHub's mergeability for the head when it was read: a known conflict is
-        sticky unless a fresh read says ``MERGEABLE`` (#1028 security review). A request built
-        without that fact (a drift replay) never clears a conflict card.
+        sticky unless a fresh, uncached read says ``MERGEABLE`` (#1028 security review). A cached
+        read or a request built without that fact never clears a conflict card.
         """
         if not isinstance(request, approval_mod.Request) or not request.bound():
             return None
@@ -21597,7 +21612,8 @@ class AgentChannel:
         if state == "CONFLICTING" and not request.conflict:
             request = dataclasses.replace(request, conflict=True)
         if existing is not None and getattr(existing.request, "conflict", False) \
-                and state != "MERGEABLE" and not request.conflict:
+                and not request.conflict \
+                and not (state == "MERGEABLE" and mergeable_fresh):
             request = dataclasses.replace(request, conflict=True)
         if existing is not None:
             if getattr(existing, "dismissed", False):
