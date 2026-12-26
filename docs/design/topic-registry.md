@@ -175,7 +175,7 @@ The phase tells the coordinator what kind of agent the item needs next (`researc
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `at` | ISO-8601 UTC | When it changed. |
-| `field` | enum `role`, `model`, `effort`, `status`, `phase`, `assignees`, `subject` | What changed. |
+| `field` | enum `role`, `model`, `effort`, `status`, `phase`, `assignees`, `subject`, `archived` | What changed. |
 | `from` / `to` | string | Old and new value. |
 | `by` | string | `admin`, the coordinator's alias, or `transport` (for example the lease moving). |
 

@@ -30,7 +30,7 @@ PHASES = ("research", "design", "development", "review", "qa", "done", "blocked"
 EFFORTS = ("low", "medium", "high", "xhigh", "max", "default")
 MODEL_SOURCES = ("profile", "topic")
 CHANGE_FIELDS = ("role", "model", "effort", "status", "phase", "assignees",
-                 "subject")
+                 "subject", "archived")
 ROTATION_REASONS = ("drift", "turns", "age", "admin")
 SCHEDULE_ACTIONS = ("bot.pause", "bot.resume", "bot.offline")
 SCHEDULE_ON_MISS = ("skip_notify",)
@@ -249,6 +249,11 @@ class Topic(Record):
     keep: bool = False
     #: Archived topic record: excluded from default and ``state=closed`` views until ``all`` (#597).
     archived: bool = False
+    #: When/why/by the topic was archived, and whether Telegram still has to agree (#1021).
+    archived_at: Optional[str] = None
+    archived_by: str = ""
+    archive_reason: str = ""
+    archive_pending: bool = False
 
     NESTED: ClassVar[Dict[str, Any]] = {"links": (Link, "list"), "agents": (Binding, "map"),
               "history": (Change, "list")}
@@ -261,6 +266,11 @@ class Topic(Record):
                              or "\r" in self.subject):
             raise RecordError(f"topic {self.topic_id}: subject must be one line of at most "
                               "240 characters")
+        if self.archive_reason and (len(self.archive_reason) > REASON_CAP
+                                    or "\n" in self.archive_reason
+                                    or "\r" in self.archive_reason):
+            raise RecordError(f"topic {self.topic_id}: archive reason must be one line "
+                              f"of at most {REASON_CAP} characters")
         seen = set()
         for link in self.links:
             if link.id in seen:

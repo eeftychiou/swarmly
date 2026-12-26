@@ -261,7 +261,7 @@ The brief lists only the project’s own topics and links, skipping closed and a
 
 - **Projects panel:** “New project” (name, optional repo), a member and role editor, state (active, paused, archived), monitoring switch, home-coordination switch, home topic.
 - **Topics panel:** grouped by project, as #596 built. The “Other / unassigned” group is renamed **Orphan topics**. Each topic card shows its kind, project and agents, marking roles that differ from the project.
-- **Archive** stays reversible, as agreed on #593: a topic’s `archived` flag is separate from `open`/`closed`, and nothing is ever hard-deleted.
+- **Archive** stays reversible, as agreed on #593: a topic’s `archived` flag is separate from `open`/`closed`, and nothing is ever hard-deleted. A topic is archived by the admin (`/topic archive <id> [— reason]`), the home coordinator’s `ARCHIVE: <topic id> — <reason>` line, or the daily home check; archiving closes it in Telegram, keeps its messages, records and folder, and `/cleanup` never deletes it. Archived topics leave the topic list, `/topics`, the dashboard and the home overview until restored by the Undo button on the one summary card, `/topic restore <id>`, `RESTORE: <topic id>`, an admin message in the topic, or a reopened linked issue. Code re-checks every limit when carrying it out: never the home topic, Admin inbox, Swarm pulse, another project, a topic with open work, an open owed row, an unanswered question or a running turn. Defaults: a topic whose linked work is all done and quiet for 24 hours is closed; one with no linked work and quiet for 7 days is inactive; open work is never archived (the coordinator asks its owner after 7 quiet days). Both waiting times are project settings (`archive_closed_hours`, `archive_inactive_days`), changed by `/project archive-after <key> <closed-hours> <inactive-days>` or the dashboard’s **Archive after** control. If Telegram refuses the close/reopen the record keeps a pending sync flag, the admin is told once and the beat retries it.
 - Each command that changes a setting gets its dashboard twin in the same slice.
 
 ### Cleanup
@@ -282,6 +282,8 @@ The brief lists only the project’s own topics and links, skipping closed and a
 | `/project pause`, `resume`, `archive`, `remove` | admin | As today. |
 | `/project list` | anyone | Projects with repo, folder, members, topics, state, monitoring. |
 | `/topic new <title> [project] [coordinator @bot]` | admin | Open a topic, optionally bound and with a chosen coordinator. Counts against the hourly cap. |
+| `/topic archive <id> [— reason]`, `/topic restore <id>` | admin | Archive a topic (reversible; Telegram closed, records and folder kept) or restore it (#1021). |
+| `/project archive-after <key> [<closed-hours> <inactive-days>]` | admin | Show or change the project’s archive waiting times (defaults 24 h / 7 d). |
 | `/topic assign <bot> <role>[,...]` | admin | Add an agent to this project topic, and to the project if new. |
 | `/topic unassign <bot>` | admin | Remove an agent from this topic only. |
 | `/topic subject <sentence>` | admin | Change a topic's main subject (starts from the issue at open; the topic coordinator's `SUBJECT:` line also updates it). |

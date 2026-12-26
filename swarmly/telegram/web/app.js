@@ -226,6 +226,10 @@ function projectGroup(project, pageState) {
     parts.push("coordination " + (project.home_coordination ? "on" : "off"));
   }
   if (project.home_topic) parts.push("home " + project.home_topic);
+  if (project.archive_closed_hours !== undefined && project.archive_closed_hours !== null) {
+    parts.push("archive " + project.archive_closed_hours + "h/" +
+               project.archive_inactive_days + "d");
+  }
   head.append(el("span", "sub", parts.join(" · ")));
   box.append(head);
   const body = el("div", "project-topics");

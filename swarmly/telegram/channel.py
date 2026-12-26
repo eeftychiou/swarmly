@@ -103,6 +103,7 @@ from swarmly.telegram import guide as guide_mod
 from swarmly.telegram import project_brief
 from swarmly.telegram import project_memory as pm
 from swarmly.telegram import home_coordinator as hc
+from swarmly.telegram import topic_archive as ta
 from swarmly.telegram import role_rules
 from swarmly.telegram import usage as usage_mod
 from swarmly.telegram.pulsebus import PulseBus, notes_from
@@ -121,6 +122,9 @@ from swarmly.telegram.projects import (
     orphan_scratch_dir,
     parse_store_topics,
     parse_topic_members,
+    archive_after_problem,
+    project_archive_closed_hours,
+    project_archive_inactive_days,
     project_assigns,
     project_fallback_topic,
     project_home_coordination,
@@ -891,6 +895,9 @@ PROJECT_ACTIONS: Dict[str, ProjectAction] = {
                                        "_project_home_coordination"),
     "home_coordination": ProjectAction("/project home_coordination <key> on|off",
                                        "_project_home_coordination", alias=True),
+    "archive-after": ProjectAction(
+        "/project archive-after <key> [<closed-hours> <inactive-days>]",
+        "_project_archive_after"),
     "rules": ProjectAction("/project rules <key> [<text>|clear]", "_project_rules"),
     "memory": ProjectAction("/project memory <key> [show <n>|restore <n>]",
                             "_project_memory"),
@@ -4561,6 +4568,8 @@ class AgentChannel:
             return "the topic registry is not readable yet"       # never guess: keep it
         from swarmly.state import keys as K
         record = store.read(K.topic(thread_id))
+        if isinstance(record, dict) and record.get("archived"):
+            return "archived (restore it first)"
         for link in (record.get("links") if isinstance(record, dict) else None) or []:
             if not isinstance(link, dict) or link.get("role") != "work":
                 continue
@@ -4581,6 +4590,16 @@ class AgentChannel:
 
     async def cleanup_delete_topic(self, chat_id: int, thread_id: int) -> bool:
         """Delete one forum topic with all its messages (any age: that is deleteForumTopic)."""
+        store = self._message_store()
+        if store is not None:
+            from swarmly.state import keys as K
+            try:
+                record = store.read(K.topic(int(thread_id))) or {}
+            except Exception:                          # noqa: BLE001
+                record = {}
+            if isinstance(record, dict) and record.get("archived"):
+                logger.info("cleanup: topic %s is archived; not deleted", thread_id)
+                return False
         if self.bot is None:
             logger.warning("cannot delete topic %s: no Telegram bot attached", thread_id)
             return False
@@ -7983,7 +8002,7 @@ class AgentChannel:
             # reading it (a dashboard Pause, pressed for the coordinator, froze every peer).
             target = str(sender or "").strip().lower()
         if note.action in ("project.monitor", "project.home_coordination",
-                           "project.rules", "project.memory"):
+                           "project.archive_after", "project.rules", "project.memory"):
             if target in ("", "*", me.lower()):
                 return f"for {note.target}: not a project"
         elif target not in ("*", me.lower()):
@@ -8073,19 +8092,26 @@ class AgentChannel:
             # posts only a short audit note; a note never overwrites the record (the typed
             # command writes it directly too).
             return f"accepted: {action} -- audit only; the record was written directly"
-        if action in ("project.monitor", "project.home_coordination"):
-            # #827 / #980: a project switch from the desk/page. Only the coordinator writes
-            # the shared record (the switch is swarm-wide, not per bot).
+        if action in ("project.monitor", "project.home_coordination",
+                      "project.archive_after"):
+            # #827 / #980 / #1021: a project setting from the desk/page. Only the coordinator
+            # writes the shared record (the setting is swarm-wide, not per bot).
             if not (self.is_coordinator() or self._answers_for_swarm()):
                 return (f"ignored: {self.config.identity.alias} is not the coordinator")
             try:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
                 return f"failed: {action} needs the transport's event loop"
-            setter = (self._monitor_project_set if action == "project.monitor"
-                      else self._home_coordination_set)
+            if action == "project.monitor":
+                setter = self._monitor_project_set
+            elif action == "project.home_coordination":
+                setter = self._home_coordination_set
+            else:
+                setter = self._archive_after_set
+            raw = str(value or "").strip()
             task = loop.create_task(setter(
-                str(target or "").strip(), str(value or "").strip().lower()))
+                str(target or "").strip(), raw if action == "project.archive_after"
+                else raw.lower()))
             self._self_tasks.add(task)
             self._self_tasks = {t for t in self._self_tasks if not t.done()}
             return f"accepted: {action}"
@@ -8347,8 +8373,8 @@ class AgentChannel:
                 "swarm.lease", "swarm.failback",
                 "swarm.hold", "swarm.release", "swarm.admit", "swarm.remove",
                 "item.nudge", "topic.new", "project.monitor",
-                "project.home_coordination", "project.rules", "project.memory",
-                "schedule.add", "schedule.cancel")
+                "project.home_coordination", "project.archive_after", "project.rules",
+                "project.memory", "schedule.add", "schedule.cancel")
 
     #: The controls that only *report*, read off the one table in
     #: :mod:`swarmly.telegram.control`: they change nothing, so they need no second tap and
@@ -9697,6 +9723,8 @@ class AgentChannel:
             return await self._monitor_project_set(target, value)
         if action == "project.home_coordination":
             return await self._home_coordination_set(target, value)
+        if action == "project.archive_after":
+            return await self._archive_after_set(target, value)
         if action == "project.rules":
             return await self._project_rules_set(
                 target, self._decode_rules_control_value(value))
@@ -15869,6 +15897,7 @@ class AgentChannel:
         if await self._scan_group_decoy(event):
             self.stats.ignored += 1
             return None
+        await self._maybe_restore_archived_on_admin_message(event)
         # A message in a topic shows it is there again (a closed topic can be reopened).
         self._dead_topics.discard((event.chat_id, event.thread_id))
         # #851: while the shared state store is loading, the registry cannot route yet
@@ -16857,6 +16886,16 @@ class AgentChannel:
         if topic_subject_reply is not None:
             self.stats.handled += 1
             return await self.send(topic_subject_reply, reply_to_message_id=event.message_id,
+                                   chat_id=event.chat_id, thread_id=event.thread_id,
+                                   allow_when_frozen=True)
+
+        # /topic archive|restore: the admin archives or restores a topic (#1021).
+        topic_archive_reply = await self._handle_topic_archive(event)
+        if topic_archive_reply == "":
+            return None
+        if topic_archive_reply is not None:
+            self.stats.handled += 1
+            return await self.send(topic_archive_reply, reply_to_message_id=event.message_id,
                                    chat_id=event.chat_id, thread_id=event.thread_id,
                                    allow_when_frozen=True)
 
@@ -19722,6 +19761,8 @@ class AgentChannel:
                     await self._process_filed_reply_text(event, reply.text)
                     await self._process_route_reply_text(event, reply.text)
                     await self._process_detail_reply_text(event, reply.text)
+                    # #1021: the home coordinator archives or restores topics.
+                    await self._process_archive_reply_text(event, reply.text)
                     # #982: the coordinator's INSTRUCT/HANDOVER/REPORT lines.
                     await self._process_message_reply_text(
                         event.chat_id, event.thread_id, event, reply.text)
@@ -20055,13 +20096,16 @@ class AgentChannel:
         raw_reply = drop_stray_silence(reply.text or "").strip()
         route_or_filed = bool(hc.parse_route_lines(reply.text or "")
                               or hc.parse_filed_lines(reply.text or "")
-                              or hc.parse_detail_lines(reply.text or ""))
+                              or hc.parse_detail_lines(reply.text or "")
+                              or ta.parse_archive_lines(reply.text or "")
+                              or ta.parse_restore_lines(reply.text or ""))
         acted = ((event.author_is_bot and bool(raw_reply)
                   and not is_silent_reply(raw_reply)
                   and NO_REPLY not in (reply.text or "").upper())
                  or route_or_filed)
         body = hc.strip_detail_lines(hc.strip_filed_lines(
             hc.strip_route_lines(reply.text or "")))
+        body = ta.strip_restore_lines(ta.strip_archive_lines(body))
         from swarmly.state.links import strip_subject_lines
         body = strip_subject_lines(body)
         body = self.apply_wake_lines(body, event)
@@ -20419,7 +20463,8 @@ class AgentChannel:
             return "⛔ only the admin can move items between topics" \
                 if speaks and not event.author_is_bot else ""
         args = command_args(event.text or "")
-        if args and args[0].lower() in ("new", "assign", "unassign", "link", "subject"):
+        if args and args[0].lower() in ("new", "assign", "unassign", "link", "subject",
+                                        "archive", "restore"):
             return None
         refs = issue_refs(" ".join(args))
         if event.thread_id is None or not refs \
@@ -23914,6 +23959,123 @@ class AgentChannel:
                 ref=self._alias_ref()), line))
         return reply
 
+    async def _project_archive_after(self, call: _ProjectCall) -> str:
+        """``/project archive-after <key> [<closed-hours> <inactive-days>]`` (#1021)."""
+        event, args, store = call.event, call.args, call.store
+        from swarmly.state.records import now_iso
+        usage = "/project archive-after <key> [<closed-hours> <inactive-days>]"
+        if len(args) not in (2, 4):
+            return f"Usage: {usage}"
+        pkey = str(args[1] or "").strip()
+        if not _PROJECT_KEY_RE.fullmatch(pkey):
+            return f"Unknown project '{pkey}'."
+        if len(args) == 2:
+            record = None
+            try:
+                record = store.read(K.project(pkey)) if store is not None else None
+            except Exception:                      # noqa: BLE001
+                record = None
+            project = (self.effective_projects().get(pkey)
+                       or self.config.projects.get(pkey))
+            if record is None and project is None:
+                return f"Unknown project '{pkey}'."
+            source = record if isinstance(record, dict) else project
+            hours = project_archive_closed_hours(source)
+            days = project_archive_inactive_days(source)
+            return (f"Archive after for '{pkey}': closed after {hours:g} h, "
+                    f"inactive after {days:g} d.")
+        problem = archive_after_problem(" ".join(str(a) for a in args[2:4]))
+        if problem:
+            return problem
+        hours, days = (float(args[2]), float(args[3]))
+
+        def build(current: Optional[Dict[str, Any]]
+                  ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            if current is None:
+                project = (self.effective_projects().get(pkey)
+                           or self.config.projects.get(pkey))
+                if project is None:
+                    return False, None, f"Unknown project '{pkey}'."
+                base = project_to_record(
+                    project, updated_by=self.config.identity.alias,
+                    updated_at=now_iso(),
+                    home_chat_id=self.config.identity.home_channel_id)
+            else:
+                base = dict(current)
+            if (project_archive_closed_hours(base) == hours
+                    and project_archive_inactive_days(base) == days):
+                return False, None, (
+                    f"Archive after for '{pkey}' is already {hours:g} h / {days:g} d.")
+            base["archive_closed_hours"] = hours
+            base["archive_inactive_days"] = days
+            base["updated_by"] = self.config.identity.alias
+            base["updated_at"] = now_iso()
+            return True, base, (
+                f"Archive after for '{pkey}': closed after {hours:g} h, "
+                f"inactive after {days:g} d.")
+
+        ok, reply = await self._project_cas_write(store, pkey, build)
+        if ok:
+            author = str(event.author_id or "0")
+            line = press_mod.PressPolicy.log_line(
+                "project.archive_after", pkey, author, time.time(),
+                done=True, value=f"{hours:g} {days:g}")
+            self._notice_soon(format_message(Envelope(
+                type=MessageType.NOTE, to="*", intent="CONTROL",
+                ref=self._alias_ref()), line))
+        return reply
+
+    async def _archive_after_set(self, target: str, value: str) -> str:
+        """Set one project's archive waiting times from the dashboard CONTROL (#1021)."""
+        from urllib.parse import unquote
+        key = str(target or "").strip().lstrip("@")
+        raw = unquote(str(value or "")).strip()
+        problem = archive_after_problem(raw)
+        if problem or not key:
+            return ("Usage: /project archive-after <key> <closed-hours> <inactive-days>"
+                    if not key else problem)
+        hours, days = (float(x) for x in raw.split())
+        store = self.state_link.store
+        if not self.state_link.enabled or store is None or not store.ready:
+            return "State store is not ready yet; try again in a moment."
+        projects = self.effective_projects()
+        wanted = key.lower()
+        matches = [proj for p, proj in projects.items()
+                   if wanted in {p.lower(), str(proj.repo or "").lower(),
+                                 str(proj.repo or "").split("/")[-1].lower()}]
+        if not matches:
+            return f"Unknown project '{key}'."
+        if len(matches) > 1:
+            return f"'{key}' names more than one project; pass the project key."
+        project = matches[0]
+        pkey = project.key
+
+        def build(current: Optional[Dict[str, Any]]
+                  ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            from swarmly.state.records import now_iso
+            if current is None:
+                base = project_to_record(
+                    project, updated_by=self.config.identity.alias,
+                    updated_at=now_iso(),
+                    home_chat_id=self.config.identity.home_channel_id)
+            else:
+                base = dict(current)
+            if (project_archive_closed_hours(base) == hours
+                    and project_archive_inactive_days(base) == days):
+                return False, None, (
+                    f"Archive after for '{pkey}': closed after {hours:g} h, "
+                    f"inactive after {days:g} d.")
+            base["archive_closed_hours"] = hours
+            base["archive_inactive_days"] = days
+            base["updated_by"] = self.config.identity.alias
+            base["updated_at"] = now_iso()
+            return True, base, (
+                f"Archive after for '{pkey}': closed after {hours:g} h, "
+                f"inactive after {days:g} d.")
+
+        _ok, reply = await self._project_cas_write(store, pkey, build)
+        return reply
+
     async def _home_coordination_set(self, target: str, value: str) -> str:
         """Set one project's home coordination on/off in the store (#980 dashboard control)."""
         key = str(target or "").strip().lstrip("@")
@@ -26014,6 +26176,8 @@ class AgentChannel:
             return cards_mod.render_duplicates(card)
         if card.kind == cards_mod.TOPIC_PICK:
             return cards_mod.render_topic_pick(card)
+        if card.kind == cards_mod.ARCHIVED:
+            return cards_mod.render_archive_summary(card)
         if card.kind == cards_mod.GENERAL:
             return cards_mod.render_general(card)
         if card.kind == cards_mod.MONITOR:
@@ -26407,6 +26571,10 @@ class AgentChannel:
                 logger.info("approval card %s item %s dismissed by %s",
                             card.id, index, user_id)
                 return f"✖️ Dismissed {item_number}.".strip()
+            if card.kind == cards_mod.ARCHIVED:
+                if action != "undo":
+                    return "That action is not for this card."
+                return await self._undo_archive_card(card, choice, user_id)
             if action == "dismiss":
                 if card.kind == cards_mod.GENERAL:
                     return "This card has no dismiss button."
@@ -26594,7 +26762,7 @@ class AgentChannel:
                 if place is None or place[1] is not None:
                     continue
                 data = store.read(key) or {}
-                if data.get("status") == "closed":
+                if data.get("status") == "closed" or data.get("archived"):
                     continue
                 bound = (router.project_for(home, place[0], include_disabled=True)
                          if router is not None and home else None)
@@ -27104,6 +27272,1027 @@ class AgentChannel:
         await self._send_topic_card(move_card, self._topic_card_text(move_card))
         self._save_topic_cards()
         return f"Move #{number}: choose the target topic."
+
+    # -- topic archive (#1021) -----------------------------------------------------------
+    def _topic_turn_running(self, chat_id: int, thread_id: int) -> bool:
+        place = (int(chat_id), int(thread_id))
+        for turn, key in (getattr(self, "_turn_keys", {}) or {}).items():
+            if not key or key[0] != place[0] or key[1] != place[1]:
+                continue
+            try:
+                if not turn.done():
+                    return True
+            except Exception:                          # noqa: BLE001
+                return True
+        lock = self._turn_locks.get(place)
+        return bool(lock is not None and lock.locked())
+
+    def _project_key_for_thread(self, chat_id: int, thread_id: int) -> str:
+        try:
+            router = getattr(self, "router", None)
+            project = (router.project_for(int(chat_id), int(thread_id),
+                                          include_disabled=True)
+                       if router is not None else None)
+            if project is not None:
+                return str(getattr(project, "key", "") or "")
+        except Exception:                              # noqa: BLE001
+            pass
+        for key, project in self.effective_projects().items():
+            try:
+                if int(thread_id) in set(hc.project_topic_ids(self, project)):
+                    return str(key)
+            except Exception:                          # noqa: BLE001
+                continue
+        return ""
+
+    def _topic_archive_activity(self, record: Dict[str, Any], chat_id: int,
+                                thread_id: int) -> Optional[float]:
+        stamp = hc._parse_iso(record.get("last_activity"))
+        if stamp is None:
+            try:
+                stamp = self.topics.last_seen(int(chat_id), int(thread_id))
+            except Exception:                          # noqa: BLE001
+                stamp = None
+        return float(stamp) if isinstance(stamp, (int, float)) else None
+
+    def _topic_open_work_reason(self, record: Dict[str, Any]) -> str:
+        for link in record.get("links") or ():
+            if not isinstance(link, dict) or link.get("role") != "work":
+                continue
+            status = str(link.get("status") or "open").strip().lower()
+            phase = str(link.get("phase") or "").strip().lower()
+            if status not in ("closed", "abandoned", "merged") and phase != "done":
+                label = link.get("title") or link.get("ref") or link.get("id") or ""
+                return f"open work item {link.get('id', '?')} {label}".strip()
+        return ""
+
+    def _topic_linked_github(self, record: Dict[str, Any]) -> List[Tuple[str, int]]:
+        out: List[Tuple[str, int]] = []
+        pattern = re.compile(
+            r"^https?://github\.com/([^/\s]+/[^/\s]+)/(?:issues|pull)/(\d+)", re.I)
+        for link in record.get("links") or ():
+            if not isinstance(link, dict):
+                continue
+            found = pattern.match(str(link.get("ref") or "").strip())
+            if found:
+                item = (found.group(1).lower(), int(found.group(2)))
+                if item not in out:
+                    out.append(item)
+        return out
+
+    def _topic_open_owed_row(self, record: Dict[str, Any], chat_id: int,
+                             thread_id: int) -> Optional[Any]:
+        try:
+            rows = list(self.state_link.owed_from_store())
+        except Exception:                              # noqa: BLE001
+            return None
+        from swarmly.telegram.owed import item_of
+        token = str(self._topic_token(chat_id, thread_id) or "")
+        places = {token, f"tg-{int(thread_id)}"}
+        places.discard("")
+        items = set()
+        for link in record.get("links") or ():
+            if not isinstance(link, dict):
+                continue
+            for raw in (link.get("title"), link.get("ref")):
+                item = item_of(raw)
+                if item:
+                    items.add(item)
+        for row in rows:
+            if not getattr(row, "is_open", False):
+                continue
+            row_topic = str(getattr(row, "topic", "") or "").strip()
+            row_item = str(getattr(row, "item", "") or "").strip()
+            if row_topic in places or (row_item and row_item in items):
+                return row
+        return None
+
+    def _topic_unanswered_question(self, record: Dict[str, Any]) -> str:
+        store = self._message_store()
+        if store is None:
+            return ""
+        from swarmly.state import keys as K
+        for repo, number in self._topic_linked_github(record):
+            try:
+                report = store.read(K.issue_report(repo, number))
+            except Exception:                          # noqa: BLE001
+                report = None
+            if isinstance(report, dict) \
+                    and str(report.get("status") or "").strip().lower() == "question":
+                return f"an unanswered question on #{number}"
+        return ""
+
+    def _topic_archive_problem(self, thread_id: int, project: Any, *,
+                               chat_id: Optional[int] = None,
+                               ignore_open_work: bool = False) -> str:
+        """Why *thread_id* cannot be archived now ('': it may). Checks every limit."""
+        store = self._message_store()
+        if store is None:
+            return "the state store is not ready"
+        from swarmly.state import keys as K
+        chat = int(chat_id if chat_id is not None else
+                   (self.config.identity.home_channel_id or 0))
+        tid = int(thread_id)
+        try:
+            raw = store.read(K.topic(tid))
+        except Exception:                              # noqa: BLE001
+            raw = None
+        if not isinstance(raw, dict):
+            return f"topic {tid} is not known"
+        if bool(raw.get("archived")) \
+                or str(raw.get("status") or "open").strip().lower() == "archived":
+            return f"topic {tid} is already archived"
+        if project is None:
+            return f"topic {tid} is not in a project"
+        pkey = str(getattr(project, "key", "") or "")
+        home_thread = project_home_topic(project)
+        if (home_thread is not None and tid == int(home_thread)) \
+                or self._is_home_topic(chat, tid):
+            return f"topic {tid} is the home topic"
+        if self._is_admin_inbox(chat, tid):
+            return f"topic {tid} is the Admin inbox"
+        if self._is_pulse(chat, tid) \
+                or str(raw.get("title") or "").strip() == PULSE_TOPIC_NAME:
+            return f"topic {tid} is Swarm pulse"
+        allowed = set()
+        try:
+            allowed = set(int(x) for x in hc.project_topic_ids(self, project))
+        except Exception:                              # noqa: BLE001
+            allowed = set()
+        if tid not in allowed:
+            other = self._project_key_for_thread(chat, tid)
+            if other and other != pkey:
+                return f"topic {tid} belongs to another project ({other})"
+            return f"topic {tid} is not in project '{pkey}'"
+        if str(raw.get("status") or "open").strip().lower() != "open":
+            return f"topic {tid} is closed or gone"
+        if not ignore_open_work:
+            work = self._topic_open_work_reason(raw)
+            if work:
+                return f"topic {tid} has open work ({work})"
+        row = self._topic_open_owed_row(raw, chat, tid)
+        if row is not None:
+            detail = str(getattr(row, "owes", "") or "")
+            if str(getattr(row, "kind", "") or "").lower() == "admin" \
+                    or str(getattr(row, "opened_by", "") or "").lower().startswith("question"):
+                detail = ("question: " + detail).strip()
+            return f"topic {tid} has an open owed row ({detail})"
+        question = self._topic_unanswered_question(raw)
+        if question:
+            return f"topic {tid} has {question}"
+        if self._topic_turn_running(chat, tid):
+            return f"a turn is running in topic {tid}"
+        return ""
+
+    async def _telegram_close_topic(self, chat_id: int, thread_id: int
+                                    ) -> Tuple[bool, str]:
+        fn = getattr(self.bot, "close_forum_topic", None) if self.bot is not None else None
+        if not callable(fn):
+            return True, ""
+        try:
+            await fn(chat_id=int(chat_id), message_thread_id=int(thread_id))
+            return True, ""
+        except Exception as exc:                       # noqa: BLE001
+            text = str(exc).lower()
+            if any(marker in text for marker in (
+                    "topic_closed", "already closed", "topic_deleted",
+                    "message thread not found", "topic_id_invalid")):
+                return True, ""
+            logger.warning("archive: could not close topic %s in chat %s: %s",
+                           thread_id, chat_id, exc)
+            return False, str(exc) or exc.__class__.__name__
+
+    async def _telegram_reopen_topic(self, chat_id: int, thread_id: int
+                                     ) -> Tuple[bool, str]:
+        fn = getattr(self.bot, "reopen_forum_topic", None) if self.bot is not None else None
+        if not callable(fn):
+            return True, ""
+        try:
+            await fn(chat_id=int(chat_id), message_thread_id=int(thread_id))
+            return True, ""
+        except Exception as exc:                       # noqa: BLE001
+            text = str(exc).lower()
+            if any(marker in text for marker in (
+                    "topic_not_modified", "already open", "topic_deleted",
+                    "message thread not found", "topic_id_invalid")):
+                return True, ""
+            logger.warning("archive: could not reopen topic %s in chat %s: %s",
+                           thread_id, chat_id, exc)
+            return False, str(exc) or exc.__class__.__name__
+
+    async def _set_archive_pending(self, thread_id: int, pending: bool) -> None:
+        store = self._message_store()
+        if store is None or not getattr(store, "holds_lease", lambda: False)():
+            return
+        from swarmly.state import keys as K
+        from swarmly.state.records import RecordError, Topic
+        async with self.state_link.topic_lock:
+            await store.refresh()
+            raw = store.read(K.topic(int(thread_id)))
+            if not isinstance(raw, dict):
+                return
+            try:
+                topic = Topic.from_dict(raw)
+            except RecordError:
+                return
+            if topic.archive_pending == bool(pending):
+                return
+            topic.archive_pending = bool(pending)
+            try:
+                await self.state_link._ops(int(thread_id)).save(int(thread_id), topic)
+            except Exception:                          # noqa: BLE001
+                logger.debug("archive: could not clear pending sync for %s",
+                             thread_id, exc_info=True)
+
+    async def _report_archive_sync_problem(self, thread_id: int, *, archived: bool,
+                                           error: str, project: Any = None) -> None:
+        now = self._message_clock()
+        seen = self.__dict__.setdefault("_archive_sync_reported", {})
+        last = seen.get(int(thread_id))
+        if isinstance(last, (int, float)) and now - float(last) < 3600:
+            return
+        seen[int(thread_id)] = now
+        home = int(self.config.identity.home_channel_id or 0)
+        thread = None
+        if project is not None:
+            thread = self._home_location(project)[1] if self._home_location(project) else None
+        if thread is None:
+            thread = self._home_location(self._project_owning_topic(
+                home, int(thread_id))) if home else None
+            thread = thread[1] if thread else None
+        action = "closed" if archived else "reopened"
+        note = (f"⚠️ Topic {int(thread_id)} is {'archived' if archived else 'restored'} "
+                f"in the records, but Telegram could not be {action} ({error}); "
+                "it will be retried.")
+        try:
+            await self.send(note, chat_id=home or None, thread_id=thread,
+                            notice=True, address_peers=False)
+        except Exception:                              # noqa: BLE001 - report is best effort
+            logger.warning("archive: could not report the Telegram sync problem for %s",
+                           thread_id, exc_info=True)
+
+    async def _topic_dirty_folder_note(self, thread_id: int, chat_id: int,
+                                       project: Any) -> str:
+        """Report uncommitted/unpushed work in a topic's folder; never remove it."""
+        if project is None or not getattr(project, "cwd", ""):
+            return ""
+        try:
+            base = Path(project.cwd).expanduser()
+            path = topic_worktree_path(base, self._worktree_name(int(chat_id),
+                                                                 int(thread_id)))
+            if not path.exists() or _is_link(path):
+                return ""
+            trouble = await asyncio.to_thread(worktree_folder_problem, path,
+                                              self._sandbox_git())
+            if not trouble:
+                trouble = await asyncio.to_thread(scratch_folder_problem, path,
+                                                  self._sandbox_git())
+        except Exception:                              # noqa: BLE001 - never block archive
+            return ""
+        if not trouble:
+            return ""
+        shown = self._cleanup_display_path(path, base)
+        return f"Worktree {shown} kept: {trouble}."
+
+    async def archive_topic(self, thread_id: int, *, by: str, reason: str,
+                            project: Any, chat_id: Optional[int] = None
+                            ) -> Tuple[bool, str, str]:
+        """Archive one topic after re-checking every limit; reversible (#1021)."""
+        store = self._message_store()
+        if store is None or not getattr(store, "holds_lease", lambda: False)():
+            return False, "the lease holder must archive topics", ""
+        from swarmly.state import keys as K
+        from swarmly.state.records import (Change, RecordError, Topic, clean_reason,
+                                           now_iso)
+        reason_text = clean_reason(reason)
+        if not reason_text:
+            return False, "archiving needs a reason", ""
+        chat = int(chat_id if chat_id is not None else
+                   (self.config.identity.home_channel_id or 0))
+        actor = str(by or "home coordinator").strip() or "home coordinator"
+        async with self.state_link.topic_lock:
+            try:
+                await store.refresh()
+            except Exception:                          # noqa: BLE001
+                pass
+            problem = self._topic_archive_problem(thread_id, project, chat_id=chat)
+            if problem:
+                return False, problem, ""
+            try:
+                raw = store.read(K.topic(int(thread_id)))
+                topic = Topic.from_dict(raw)
+            except (RecordError, TypeError, ValueError) as exc:
+                return False, f"topic {int(thread_id)} cannot be read: {exc}", ""
+            stamp = now_iso(self._message_clock)
+            topic.archived = True
+            topic.archived_at = stamp
+            topic.archived_by = actor
+            topic.archive_reason = reason_text
+            topic.archive_pending = True
+            topic.history.append(Change(at=stamp, field="archived", old=False, to=True,
+                                        by=actor))
+            saved = await self.state_link._ops(int(thread_id)).save(int(thread_id), topic)
+            if not saved:
+                return False, "could not save the archived topic record", ""
+        closed, error = await self._telegram_close_topic(chat, int(thread_id))
+        if closed:
+            await self._set_archive_pending(int(thread_id), False)
+        else:
+            await self._report_archive_sync_problem(
+                int(thread_id), archived=True, error=error, project=project)
+        note = await self._topic_dirty_folder_note(int(thread_id), chat, project)
+        message = f"archived topic {int(thread_id)} ({reason_text})"
+        if note:
+            message += " " + note
+        return True, message, note
+
+    async def restore_archived_topic(self, thread_id: int, *, by: str, reason: str = "",
+                                     project: Any = None, chat_id: Optional[int] = None
+                                     ) -> Tuple[bool, str]:
+        """Restore an archived topic (record now, Telegram reopen retried if needed)."""
+        store = self._message_store()
+        if store is None or not getattr(store, "holds_lease", lambda: False)():
+            return False, "the lease holder must restore topics"
+        from swarmly.state import keys as K
+        from swarmly.state.records import Change, RecordError, Topic, clean_reason, now_iso
+        chat = int(chat_id if chat_id is not None else
+                   (self.config.identity.home_channel_id or 0))
+        actor = str(by or "admin").strip() or "admin"
+        async with self.state_link.topic_lock:
+            try:
+                await store.refresh()
+            except Exception:                          # noqa: BLE001
+                pass
+            raw = store.read(K.topic(int(thread_id)))
+            if not isinstance(raw, dict):
+                return False, f"topic {int(thread_id)} is not known"
+            if project is not None:
+                allowed = set()
+                try:
+                    allowed = set(int(x) for x in hc.project_topic_ids(self, project))
+                except Exception:                      # noqa: BLE001
+                    allowed = set()
+                if int(thread_id) not in allowed:
+                    other = self._project_key_for_thread(chat, int(thread_id))
+                    if other and other != str(getattr(project, "key", "") or ""):
+                        return False, f"topic {int(thread_id)} belongs to another project"
+                    return False, f"topic {int(thread_id)} is not in this project"
+            try:
+                topic = Topic.from_dict(raw)
+            except RecordError as exc:
+                return False, f"topic {int(thread_id)} cannot be read: {exc}"
+            if not topic.archived:
+                return False, f"topic {int(thread_id)} is not archived"
+            stamp = now_iso(self._message_clock)
+            old_reason = topic.archive_reason
+            topic.archived = False
+            topic.archived_at = None
+            topic.archived_by = ""
+            topic.archive_reason = ""
+            topic.archive_pending = True
+            topic.history.append(Change(at=stamp, field="archived", old=True, to=False,
+                                        by=actor))
+            saved = await self.state_link._ops(int(thread_id)).save(int(thread_id), topic)
+            if not saved:
+                return False, "could not save the restored topic record"
+        reopened, error = await self._telegram_reopen_topic(chat, int(thread_id))
+        if reopened:
+            await self._set_archive_pending(int(thread_id), False)
+        else:
+            await self._report_archive_sync_problem(
+                int(thread_id), archived=False, error=error, project=project)
+        await self._mark_archive_cards_restored(int(thread_id))
+        try:
+            self.state_link._closed.discard(int(thread_id))
+        except Exception:                              # noqa: BLE001
+            pass
+        self._dead_topics.discard((int(chat), int(thread_id)))
+        return True, f"restored topic {int(thread_id)}" + (
+            f" ({clean_reason(reason)})" if clean_reason(reason) else "")
+
+    async def _retry_archive_sync_tick(self, *, now: Optional[float] = None) -> int:
+        """Retry a pending Telegram close/reopen for archived/restored topics (#1021)."""
+        store = self._message_store()
+        if store is None or not getattr(store, "holds_lease", lambda: False)():
+            return 0
+        from swarmly.state import keys as K
+        from swarmly.state.records import RecordError, Topic
+        chat = int(self.config.identity.home_channel_id or 0)
+        cleared = 0
+        try:
+            keys = [key for key in store.keys("topic/") if K.topic_of(key)
+                    and K.topic_of(key)[1] is None]
+        except Exception:                              # noqa: BLE001
+            return 0
+        for key in keys:
+            data = store.read(key) or {}
+            if not isinstance(data, dict) or not data.get("archive_pending"):
+                continue
+            tid = int(K.topic_of(key)[0])
+            project = self._project_owning_topic(chat, tid) if chat else None
+            try:
+                topic = Topic.from_dict(data)
+            except RecordError:
+                continue
+            if topic.archived:
+                ok, error = await self._telegram_close_topic(chat, tid)
+            else:
+                ok, error = await self._telegram_reopen_topic(chat, tid)
+            if ok:
+                await self._set_archive_pending(tid, False)
+                cleared += 1
+            else:
+                await self._report_archive_sync_problem(
+                    tid, archived=bool(topic.archived), error=error, project=project)
+        return cleared
+
+    async def _refresh_archive_cards(self, *, now: Optional[float] = None) -> int:
+        """Keep archive summary cards true when topics are restored elsewhere (#1021)."""
+        cards = [card for card in getattr(self, "_topic_cards", {}).values()
+                 if card.kind == cards_mod.ARCHIVED]
+        if not cards:
+            return 0
+        store = self._message_store()
+        if store is None:
+            return 0
+        from swarmly.state import keys as K
+        changed = 0
+        for card in cards:
+            dirty = False
+            states = dict(card.item_states or {})
+            results = card.item_results or {}
+            for index, raw in enumerate(card.items or ()):
+                key = str(index)
+                info = results.get(key) if isinstance(results.get(key), dict) else {}
+                tid = info.get("topic_id")
+                if tid is None:
+                    continue
+                row = store.read(K.topic(int(tid))) or {}
+                now_state = "archived" if bool((row or {}).get("archived")) else "restored"
+                if str(states.get(key) or "archived") != now_state:
+                    states[key] = now_state
+                    dirty = True
+            if not dirty:
+                continue
+            card.item_states = states
+            if all(str(states.get(str(i)) or "") == "restored"
+                   for i in range(len(card.items or ()))):
+                card.state = cards_mod.HANDLED
+            self._save_topic_cards()
+            await self._edit_topic_card(card, self._topic_card_text(card))
+            changed += 1
+        return changed
+
+    async def _mark_archive_cards_restored(self, thread_id: int) -> None:
+        cards = [card for card in getattr(self, "_topic_cards", {}).values()
+                 if card.kind == cards_mod.ARCHIVED]
+        if not cards:
+            return
+        changed = 0
+        for card in cards:
+            dirty = False
+            states = dict(card.item_states or {})
+            results = card.item_results or {}
+            for index, raw in enumerate(card.items or ()):
+                key = str(index)
+                info = results.get(key) if isinstance(results.get(key), dict) else {}
+                if info.get("topic_id") is not None \
+                        and int(info.get("topic_id")) == int(thread_id):
+                    if str(states.get(key) or "") != "restored":
+                        states[key] = "restored"
+                        dirty = True
+            if not dirty:
+                continue
+            card.item_states = states
+            if all(str(states.get(str(i)) or "") == "restored"
+                   for i in range(len(card.items or ()))):
+                card.state = cards_mod.HANDLED
+            self._save_topic_cards()
+            await self._edit_topic_card(card, self._topic_card_text(card))
+            changed += 1
+        return changed
+
+    async def _post_archive_summary(self, entries: Sequence[Dict[str, Any]], *,
+                                    chat_id: int, thread_id: Optional[int],
+                                    title: str = "Archived topics") -> Optional[Any]:
+        if not entries:
+            return None
+        results: Dict[str, Dict[str, Any]] = {}
+        items: List[str] = []
+        states: Dict[str, str] = {}
+        home = int(self.config.identity.home_channel_id or 0)
+        for index, entry in enumerate(entries):
+            tid = int(entry.get("topic_id"))
+            item_title = str(entry.get("title") or f"topic {tid}")
+            items.append(item_title)
+            results[str(index)] = {
+                "topic_id": tid, "title": item_title,
+                "reason": str(entry.get("reason") or ""),
+                "link": topic_link(home or chat_id, tid),
+            }
+            states[str(index)] = "archived"
+        card = cards_mod.Card(
+            id=cards_mod.new_id(), kind=cards_mod.ARCHIVED,
+            chat_id=int(chat_id), thread_id=thread_id,
+            title=title, items=items, item_states=states, item_results=results,
+            created_at=self._clock(),
+        )
+        while card.id in self._topic_cards:
+            card.id = cards_mod.new_id()
+        self._topic_cards[card.id] = card
+        self._save_topic_cards()
+        sent = await self._send_topic_card(card, self._topic_card_text(card))
+        self._save_topic_cards()
+        return sent
+
+    async def _undo_archive_card(self, card: cards_mod.Card, choice: str,
+                                 user_id: Any) -> str:
+        try:
+            index = int(choice)
+        except (TypeError, ValueError):
+            return "That topic is not on this card."
+        results = card.item_results or {}
+        info = results.get(str(index))
+        if not isinstance(info, dict) or info.get("topic_id") is None:
+            return "That topic is not on this card."
+        if str((card.item_states or {}).get(str(index)) or "") == "restored":
+            return "That topic was already restored."
+        tid = int(info.get("topic_id"))
+        project = self._project_owning_topic(
+            int(self.config.identity.home_channel_id or 0), tid)
+        if project is None:
+            project = self.effective_projects().get(str(card.project or ""))
+        by = f"admin:{user_id}" if user_id is not None else "admin"
+        ok, msg = await self.restore_archived_topic(
+            tid, by=by, reason="Undo on the archive summary",
+            project=project, chat_id=int(card.chat_id))
+        if not ok:
+            return msg
+        states = dict(card.item_states or {})
+        states[str(index)] = "restored"
+        card.item_states = states
+        if all(str(states.get(str(i)) or "") == "restored"
+               for i in range(len(card.items or ()))):
+            card.state = cards_mod.HANDLED
+        self._save_topic_cards()
+        await self._edit_topic_card(card, self._topic_card_text(card))
+        return msg
+
+    async def _archive_scan_tick(self, *, now: Optional[float] = None) -> int:
+        """Once a day per project, ask home to archive the qualifying topics (#1021)."""
+        store = self._message_store()
+        if store is None:
+            return 0
+        from swarmly.state import keys as K
+        moment = self._message_clock() if now is None else float(now)
+        me = str(self.config.identity.alias or "").strip()
+        me_norm = K.norm(me)
+        scans = self.__dict__.get("_archive_scans")
+        if not isinstance(scans, dict):
+            scans = load_state(_state_file(self.config, "archive-scan"), "archive scans")
+            scans = dict(scans) if isinstance(scans, dict) else {}
+            self.__dict__["_archive_scans"] = scans
+        path = _state_file(self.config, "archive-scan")
+        chat = int(self.config.identity.home_channel_id or 0)
+        if not chat:
+            return 0
+        asked = 0
+        for pkey, project in self.effective_projects().items():
+            if not getattr(project, "enabled", True) \
+                    or not project_home_coordination(project):
+                continue
+            home_thread = self._home_location(project)[1] if self._home_location(project) \
+                else None
+            if home_thread is None:
+                continue
+            try:
+                coordinator = str(self.routing_coordinator(chat, int(home_thread)) or "")
+            except Exception:                          # noqa: BLE001
+                coordinator = ""
+            if K.norm(coordinator) != me_norm:
+                continue
+            last = scans.get(str(pkey))
+            if isinstance(last, (int, float)) and not isinstance(last, bool) \
+                    and moment - float(last) < 86400.0:
+                continue
+            closed_hours = project_archive_closed_hours(project)
+            inactive_days = project_archive_inactive_days(project)
+            candidates: List[Dict[str, Any]] = []
+            quiet_open: List[Dict[str, Any]] = []
+            try:
+                bound = list(hc.project_topic_ids(self, project))
+            except Exception:                          # noqa: BLE001
+                bound = []
+            for tid in bound:
+                if int(tid) == int(home_thread):
+                    continue
+                raw = store.read(K.topic(int(tid))) or {}
+                if not isinstance(raw, dict) or raw.get("archived"):
+                    continue
+                if str(raw.get("status") or "open").strip().lower() != "open":
+                    continue
+                work_links = [link for link in raw.get("links") or ()
+                              if isinstance(link, dict) and link.get("role") == "work"]
+                open_work = self._topic_open_work_reason(raw)
+                stamp = self._topic_archive_activity(raw, chat, int(tid))
+                quiet = max(0.0, moment - float(stamp)) if stamp is not None else 0.0
+                if open_work:
+                    if quiet < inactive_days * 86400.0:
+                        continue
+                    if self._topic_archive_problem(int(tid), project, chat_id=chat,
+                                                   ignore_open_work=True):
+                        continue
+                    quiet_open.append({
+                        "topic_id": int(tid),
+                        "title": str(raw.get("title") or f"topic {tid}"),
+                        "work": open_work, "quiet_days": quiet / 86400.0,
+                    })
+                    continue
+                if self._topic_archive_problem(int(tid), project, chat_id=chat):
+                    continue
+                if stamp is None:
+                    continue
+                if work_links:
+                    threshold = closed_hours * 3600.0
+                    if quiet < threshold:
+                        continue
+                    kind = "closed"
+                else:
+                    threshold = inactive_days * 86400.0
+                    if quiet < threshold:
+                        continue
+                    kind = "inactive"
+                candidates.append({
+                    "topic_id": int(tid),
+                    "title": str(raw.get("title") or f"topic {tid}"),
+                    "kind": kind, "quiet_hours": quiet / 3600.0,
+                    "quiet_days": quiet / 86400.0,
+                })
+            if not candidates and not quiet_open:
+                continue
+            scans[str(pkey)] = moment
+            if path is not None:
+                save_state(path, scans, "archive scans")
+            lines = []
+            for cand in candidates:
+                title = safe_title(cand["title"])
+                if cand["kind"] == "closed":
+                    lines.append(
+                        f"- topic {cand['topic_id']} «{title}» — all linked work is done; "
+                        f"quiet {cand['quiet_days']:.1f} d (closed threshold {closed_hours:g} h)")
+                else:
+                    lines.append(
+                        f"- topic {cand['topic_id']} «{title}» — no linked work; quiet "
+                        f"{cand['quiet_days']:.1f} d (inactive threshold {inactive_days:g} d)")
+            quiet_lines = []
+            for cand in quiet_open:
+                title = safe_title(cand["title"])
+                quiet_lines.append(
+                    f"- topic {cand['topic_id']} «{title}» — {safe_title(cand['work'])}; "
+                    f"quiet {cand['quiet_days']:.1f} d")
+            prompt = (
+                "[Topic archive check. Code found topics of project "
+                f"'{pkey}' that look closed or inactive. Reply with one line per topic you "
+                "want to archive: `ARCHIVE: <topic id> — <reason>` (a short reason is "
+                "required), or NO_REPLY to leave them open. Code checks every topic again: "
+                "never the home topic, Admin inbox, Swarm pulse, another project, a topic "
+                "with open work, an open owed row, an unanswered question or a running "
+                "turn.]")
+            if lines:
+                prompt += ("\n\nTopics that qualify:\n" + "\n".join(lines))
+            if quiet_lines:
+                prompt += ("\n\nTopics with open work that have gone quiet (never archive "
+                           "these; ask their owner what is happening):\n"
+                           + "\n".join(quiet_lines))
+            try:
+                result = await self.run_transport_turn(
+                    prompt, chat, int(home_thread), project=pkey,
+                    project_repo=str(getattr(project, "repo", "") or ""))
+                if getattr(result, "ok", False):
+                    asked += 1
+            except Exception:                          # noqa: BLE001 - retry next day
+                logger.warning("archive: home scan turn failed for %s", pkey, exc_info=True)
+        return asked
+
+    async def _process_archive_reply_text(self, event: Any, text: str) -> int:
+        """Apply the home coordinator's ARCHIVE/RESTORE lines (#1021)."""
+        archive_lines, archive_refused = ta.parse_archive_lines_with_refusals(text or "")
+        restore_lines, restore_refused = ta.parse_restore_lines_with_refusals(text or "")
+        if not archive_lines and not restore_lines and not archive_refused \
+                and not restore_refused:
+            return 0
+        if event is None or getattr(event, "thread_id", None) is None:
+            return 0
+        try:
+            if not self._is_home_topic(event.chat_id, event.thread_id):
+                return 0
+        except Exception:                              # noqa: BLE001 - not home
+            return 0
+        store = self._message_store()
+        if store is None:
+            return 0
+        from swarmly.state import keys as K
+        project = self._project_owning_topic(event.chat_id, event.thread_id)
+        if project is None or not getattr(project, "enabled", True):
+            return 0
+        me = str(self.config.identity.alias or "").strip()
+        try:
+            coordinator = str(self.routing_coordinator(event.chat_id, event.thread_id) or "")
+        except Exception:                              # noqa: BLE001
+            coordinator = ""
+        if K.norm(coordinator) != K.norm(me):
+            return 0
+        if not getattr(store, "holds_lease", lambda: False)():
+            actions = ([{"kind": "restore", "topic_id": int(line.topic_id),
+                         "reason": line.reason} for line in restore_lines]
+                       + [{"kind": "archive", "topic_id": int(line.topic_id),
+                           "reason": line.reason} for line in archive_lines])
+            for raw_line, why in (archive_refused + restore_refused):
+                await self._report_archive_refusal(raw_line, why, event)
+            if not actions:
+                return 0
+            import uuid as _uuid
+            rid = _uuid.uuid4().hex[:12]
+            payload = {
+                "id": rid, "at": self._message_clock(),
+                "chat": int(event.chat_id), "home_thread": int(event.thread_id),
+                "project": str(getattr(project, "key", "") or ""),
+                "by": me, "actions": actions,
+            }
+            try:
+                result = await store.write(K.home_action(me, rid), payload)
+                if getattr(result, "applied", False):
+                    return len(actions)
+            except Exception:                          # noqa: BLE001 - report and stop
+                logger.warning("archive: could not queue the home request", exc_info=True)
+            await self._report_archive_refusal(
+                "ARCHIVE", "the lease holder could not be asked", event)
+            return 0
+        applied = 0
+        archived_entries: List[Dict[str, Any]] = []
+        for raw_line, why in (archive_refused + restore_refused):
+            await self._report_archive_refusal(raw_line, why, event)
+        for line in restore_lines:
+            ok, msg = await self.restore_archived_topic(
+                int(line.topic_id), by=me, reason=line.reason or "restored by home",
+                project=project, chat_id=int(event.chat_id))
+            if ok:
+                applied += 1
+            else:
+                await self._report_archive_refusal(
+                    f"RESTORE: {line.topic_id}", msg, event)
+        for line in archive_lines:
+            ok, msg, _note = await self.archive_topic(
+                int(line.topic_id), by=me, reason=line.reason, project=project,
+                chat_id=int(event.chat_id))
+            if not ok:
+                await self._report_archive_refusal(
+                    f"ARCHIVE: {line.topic_id}", msg, event)
+                continue
+            applied += 1
+            child = store.read(K.topic(int(line.topic_id))) or {}
+            archived_entries.append({
+                "topic_id": int(line.topic_id),
+                "title": str(child.get("title") or f"topic {line.topic_id}"),
+                "reason": line.reason,
+            })
+        if archived_entries:
+            await self._post_archive_summary(
+                archived_entries, chat_id=int(event.chat_id),
+                thread_id=event.thread_id)
+        return applied
+
+    async def _report_archive_refusal(self, line: str, reason: str,
+                                      event: Any = None) -> None:
+        chat_id = int(getattr(event, "chat_id", 0) or
+                      (self.config.identity.home_channel_id or 0))
+        thread_id = getattr(event, "thread_id", None)
+        try:
+            await self.send(
+                f"⚠️ Cannot archive {line} — {reason}.",
+                chat_id=chat_id or None, thread_id=thread_id, notice=True,
+                address_peers=False)
+        except Exception:                              # noqa: BLE001 - never fail a turn
+            logger.warning("archive: could not report the refusal", exc_info=True)
+
+    async def _handle_topic_archive(self, event: ChannelEvent) -> Optional[str]:
+        """``/topic archive <id> [— reason]`` / ``/topic restore <id>`` (admin, #1021)."""
+        parsed = parse_command(event.text or "")
+        if not parsed or parsed[0] != "topic":
+            return None
+        match = re.match(
+            r"^\s*(?:\[[^\]\n]{1,40}\]\s*)?/topic(?:@[A-Za-z0-9_]+)?\s+"
+            r"(archive|restore)(?:\s+(.*))?$", event.text or "", re.I | re.S)
+        if match is None:
+            return None
+        action = match.group(1).lower()
+        target = parsed[1]
+        mine = target is not None and target.lstrip("@").lower() == \
+            self.config.identity.name.lstrip("@").lower()
+        speaks = mine or (target is None and (self.is_coordinator()
+                                              or self._answers_for_swarm()))
+        if target and not mine:
+            return ""
+        if event.author_is_bot:
+            return ""
+        if not speaks:
+            return ""
+        if not self._is_admin_event(event):
+            return f"⛔ only the admin can {action} a topic"
+        rest = (match.group(2) or "").strip()
+        found = re.match(
+            r"^#?(\d+)\s*(?:(?:—|–|--|-|\||:)\s*)?(.*)$", rest, re.S)
+        if found is None:
+            return (f"Usage: /topic {action} <topic id>"
+                    + (" [— reason]" if action == "archive" else ""))
+        tid = int(found.group(1))
+        reason = " ".join((found.group(2) or "").split())
+        store = self._message_store()
+        if store is None:
+            return "The state store is not ready yet; try again in a moment."
+        home = int(self.config.identity.home_channel_id or 0)
+        from swarmly.state import keys as K
+        chat = int(event.chat_id)
+        project = None
+        if event.thread_id is not None:
+            project = self._project_owning_topic(chat, event.thread_id)
+        if project is None:
+            pkey = self._project_key_for_thread(home or chat, tid)
+            project = self.effective_projects().get(pkey) if pkey else None
+        if project is None:
+            return f"Topic {tid} is not in a project."
+        if action == "archive":
+            ok, msg, note = await self.archive_topic(
+                tid, by=f"admin:{event.author_id}" if event.author_id is not None
+                else "admin", reason=reason or "archived by admin",
+                project=project, chat_id=home or chat)
+            if not ok:
+                return f"⚠️ Cannot archive topic {tid} — {msg}."
+            raw = store.read(K.topic(tid)) or {}
+            home_thread = project_home_topic(project)
+            await self._post_archive_summary(
+                [{"topic_id": tid, "title": str(raw.get("title") or f"topic {tid}"),
+                  "reason": reason or "archived by admin"}],
+                chat_id=home or chat, thread_id=home_thread if home_thread is not None
+                else event.thread_id)
+            return f"Archived topic {tid}: {safe_title(raw.get('title') or '')}." + (
+                f" {note}" if note else "")
+        ok, msg = await self.restore_archived_topic(
+            tid, by=f"admin:{event.author_id}" if event.author_id is not None else "admin",
+            reason=reason or "restored by admin", project=project, chat_id=home or chat)
+        if not ok:
+            return f"⚠️ Cannot restore topic {tid} — {msg}."
+        return f"Restored topic {tid}."
+
+    async def _process_home_action_requests(self, *, now: Optional[float] = None) -> int:
+        """Lease holder applies a non-holder home coordinator's archive/restore request (#1021)."""
+        store = self._message_store()
+        if store is None or not getattr(store, "ready", False):
+            return 0
+        from swarmly.state import keys as K
+        me = K.norm(self.config.identity.alias)
+        try:
+            raw_ack = store.read(K.HOME_ACTION_ACKS)
+        except Exception:                              # noqa: BLE001
+            raw_ack = None
+        done = ({str(k): v for k, v in (raw_ack.get("done") or {}).items()}
+                if isinstance(raw_ack, dict) else {})
+        try:
+            keys = [key for key in store.keys(K.HOME_ACTION_PREFIX)
+                    if K.home_action_of(key)]
+        except Exception:                              # noqa: BLE001
+            keys = []
+        if not getattr(store, "holds_lease", lambda: False)():
+            for key in keys:
+                alias, _rid = K.home_action_of(key) or ("", "")
+                if alias != me or key not in done:
+                    continue
+                try:
+                    await store.write(key, None)
+                except Exception:                      # noqa: BLE001
+                    pass
+            return 0
+        rows = []
+        for key in keys:
+            if key in done:
+                continue
+            value = store.read(key)
+            if isinstance(value, dict):
+                rows.append((str(value.get("at") or ""), key, value))
+        rows.sort(key=lambda row: (row[0], row[1]))
+        applied = 0
+        for _at, key, value in rows:
+            alias, _rid = K.home_action_of(key) or ("", "")
+            try:
+                chat = int(value.get("chat") or 0)
+                home_thread = int(value.get("home_thread"))
+            except (TypeError, ValueError):
+                chat, home_thread = 0, 0
+            home = int(self.config.identity.home_channel_id or 0)
+            try:
+                coord = str(self.routing_coordinator(chat, home_thread) or "")
+            except Exception:                          # noqa: BLE001
+                coord = ""
+            if not alias or chat != home or not home_thread \
+                    or K.norm(coord) != K.norm(alias):
+                logger.warning("archive: ignoring home request %s from non-coordinator %s",
+                               key, alias)
+                done[key] = self._message_clock()
+                await self._write_home_action_acks(store, done)
+                continue
+            pkey = str(value.get("project") or "")
+            project = self._project_owning_topic(chat, home_thread)
+            if project is None or (pkey and pkey != str(project.key or "")) \
+                    or not getattr(project, "enabled", True):
+                logger.warning("archive: ignoring home request %s for a foreign project %s",
+                               key, pkey)
+                done[key] = self._message_clock()
+                await self._write_home_action_acks(store, done)
+                continue
+            event_like = types.SimpleNamespace(chat_id=chat, thread_id=home_thread)
+            archived_entries: List[Dict[str, Any]] = []
+            actions = value.get("actions")
+            for act in actions if isinstance(actions, list) else ():
+                if not isinstance(act, dict):
+                    continue
+                kind = str(act.get("kind") or "")
+                try:
+                    tid = int(act.get("topic_id"))
+                except (TypeError, ValueError):
+                    continue
+                reason = str(act.get("reason") or "")
+                by = str(value.get("by") or alias)
+                if kind == "archive":
+                    ok, msg, _note = await self.archive_topic(
+                        tid, by=by, reason=reason, project=project, chat_id=chat)
+                    if ok:
+                        applied += 1
+                        child = store.read(K.topic(tid)) or {}
+                        archived_entries.append({
+                            "topic_id": tid,
+                            "title": str(child.get("title") or f"topic {tid}"),
+                            "reason": reason,
+                        })
+                    else:
+                        await self._report_archive_refusal(
+                            f"ARCHIVE: {tid}", msg, event_like)
+                elif kind == "restore":
+                    ok, msg = await self.restore_archived_topic(
+                        tid, by=by, reason=reason or "restored by home",
+                        project=project, chat_id=chat)
+                    if ok:
+                        applied += 1
+                    else:
+                        await self._report_archive_refusal(
+                            f"RESTORE: {tid}", msg, event_like)
+            if archived_entries:
+                await self._post_archive_summary(
+                    archived_entries, chat_id=chat, thread_id=home_thread)
+            done[key] = self._message_clock()
+            await self._write_home_action_acks(store, done)
+        return applied
+
+    async def _write_home_action_acks(self, store: Any, done: Dict[str, Any]) -> None:
+        from swarmly.state import keys as K
+        try:
+            pruned = {key: at for key, at in done.items()
+                      if store.read(key) is not None}
+            await store.write(K.HOME_ACTION_ACKS, {"done": pruned})
+        except Exception:                              # noqa: BLE001 - retried next beat
+            logger.debug("archive: could not write home action acks", exc_info=True)
+
+    async def _maybe_restore_archived_on_admin_message(self, event: Any) -> bool:
+        """An admin message in an archived topic restores it before normal handling (#1021)."""
+        if event is None or getattr(event, "author_is_bot", False) \
+                or getattr(event, "self_task", False) \
+                or getattr(event, "thread_id", None) is None:
+            return False
+        try:
+            if not self._is_admin_event(event):
+                return False
+        except Exception:                              # noqa: BLE001
+            return False
+        store = self._message_store()
+        if store is None:
+            return False
+        from swarmly.state import keys as K
+        tid = int(event.thread_id)
+        try:
+            raw = store.read(K.topic(tid))
+        except Exception:                              # noqa: BLE001
+            return False
+        if not isinstance(raw, dict) or not raw.get("archived"):
+            return False
+        project = self._project_owning_topic(event.chat_id, tid)
+        by = f"admin:{getattr(event, 'author_id', '') or '0'}"
+        ok, msg = await self.restore_archived_topic(
+            tid, by=by, reason="admin message in the archived topic",
+            project=project, chat_id=int(event.chat_id))
+        if ok:
+            self.topics.touch(int(event.chat_id), tid)
+            return True
+        logger.warning("archive: admin message could not restore topic %s: %s", tid, msg)
+        return False
 
     def _home_coord_holder_ready(self) -> bool:
         """Whether this bot holds the store lease and coordinator authority (#988)."""

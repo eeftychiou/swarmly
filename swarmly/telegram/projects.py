@@ -751,6 +751,8 @@ def project_to_record(
         "monitoring": project_monitoring(project),
         "home_coordination": project_home_coordination(project),
         "home_topic": project_home_topic(project),
+        "archive_closed_hours": project_archive_closed_hours(project),
+        "archive_inactive_days": project_archive_inactive_days(project),
         "rules": project_rules(project),
         "updated_by": str(updated_by or "").strip(),
         "updated_at": str(updated_at or "").strip(),
@@ -822,6 +824,56 @@ def project_home_topic(record: Any) -> Optional[int]:
     if pairs and pairs[0][1] > 0:
         return int(pairs[0][1])
     return None
+
+
+#: #1021 proposed defaults for topic archiving (admin-changeable project settings).
+DEFAULT_ARCHIVE_CLOSED_HOURS = 24.0
+DEFAULT_ARCHIVE_INACTIVE_DAYS = 7.0
+MAX_ARCHIVE_CLOSED_HOURS = 24.0 * 365 * 5
+MAX_ARCHIVE_INACTIVE_DAYS = 365.0 * 5
+
+
+def _archive_number(record: Any, field: str, default: float, maximum: float) -> float:
+    raw = record.get(field) if isinstance(record, Mapping) else getattr(record, field, None)
+    if raw is None or raw == "":
+        return float(default)
+    if isinstance(raw, bool):
+        return float(default)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return float(default)
+    if value != value or value < 0 or value > maximum:
+        return float(default)
+    return value
+
+
+def project_archive_closed_hours(record: Any) -> float:
+    """Hours of quiet after all linked work is done before a topic is closed-eligible."""
+    return _archive_number(record, "archive_closed_hours",
+                           DEFAULT_ARCHIVE_CLOSED_HOURS, MAX_ARCHIVE_CLOSED_HOURS)
+
+
+def project_archive_inactive_days(record: Any) -> float:
+    """Days of quiet with no linked work before a topic is inactive-eligible."""
+    return _archive_number(record, "archive_inactive_days",
+                           DEFAULT_ARCHIVE_INACTIVE_DAYS, MAX_ARCHIVE_INACTIVE_DAYS)
+
+
+def archive_after_problem(raw: str) -> str:
+    """Why a typed ``<closed-hours> <inactive-days>`` value is invalid, or ''."""
+    words = str(raw or "").split()
+    if len(words) != 2:
+        return "Usage: /project archive-after <key> <closed-hours> <inactive-days>"
+    try:
+        hours, days = float(words[0]), float(words[1])
+    except ValueError:
+        return "Both waiting times must be numbers."
+    if hours != hours or days != days or hours < 0 or days < 0:
+        return "Both waiting times must be 0 or more."
+    if hours > MAX_ARCHIVE_CLOSED_HOURS or days > MAX_ARCHIVE_INACTIVE_DAYS:
+        return "Those waiting times are too large."
+    return ""
 
 
 def project_fallback_topic(project: Any,
@@ -1047,6 +1099,8 @@ def effective_project_views(
             "monitoring": project_monitoring(project),
             "home_coordination": project_home_coordination(project),
             "home_topic": project_home_topic(project),
+            "archive_closed_hours": project_archive_closed_hours(project),
+            "archive_inactive_days": project_archive_inactive_days(project),
             "rules": project_rules(project),
             "topics": [(cid, int(tid)) for cid, tid in project.topics],
         })
@@ -1147,6 +1201,14 @@ def merge_projects(
                                    else project_home_coordination(local)),
                 home_topic=(project_home_topic(rec) if "home_topic" in rec
                             else project_home_topic(local)),
+                archive_closed_hours=(
+                    project_archive_closed_hours(rec)
+                    if "archive_closed_hours" in rec
+                    else project_archive_closed_hours(local)),
+                archive_inactive_days=(
+                    project_archive_inactive_days(rec)
+                    if "archive_inactive_days" in rec
+                    else project_archive_inactive_days(local)),
                 rules=(project_rules(rec) if "rules" in rec
                        else project_rules(local)),
                 _worktrees_explicit=wt_explicit,
@@ -1174,6 +1236,8 @@ def merge_projects(
             monitoring=project_monitoring(local),
             home_coordination=project_home_coordination(local),
             home_topic=project_home_topic(local),
+            archive_closed_hours=project_archive_closed_hours(local),
+            archive_inactive_days=project_archive_inactive_days(local),
             rules=project_rules(local),
             _worktrees_explicit=local._worktrees_explicit,
         )

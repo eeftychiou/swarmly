@@ -1380,6 +1380,9 @@ class ProjectSettings:
     home_coordination: bool = False
     #: The project's home topic (thread id in the home group), or None.
     home_topic: Optional[int] = None
+    #: #1021: when the home coordinator may archive a finished/inactive topic.
+    archive_closed_hours: float = 24.0
+    archive_inactive_days: float = 7.0
     #: #984: the admin's rules for this project (up to 2,000 characters), word for word.
     rules: str = ""
     #: Issue #31: this project's topics get this reply budget instead of ``limits.reply_chars``.
@@ -1959,6 +1962,20 @@ class AgentConfig:
                     if "home_coordination" in pval and pval["home_coordination"] is not None
                     else False
                 )
+                archive_closed_hours = _parse_float(
+                    f"projects.{pkey}.archive_closed_hours",
+                    pval.get("archive_closed_hours"), 24.0)
+                archive_inactive_days = _parse_float(
+                    f"projects.{pkey}.archive_inactive_days",
+                    pval.get("archive_inactive_days"), 7.0)
+                if archive_closed_hours < 0:
+                    raise ConfigError(
+                        f"projects.{pkey}.archive_closed_hours must be 0 or more "
+                        f"(got {archive_closed_hours!r})")
+                if archive_inactive_days < 0:
+                    raise ConfigError(
+                        f"projects.{pkey}.archive_inactive_days must be 0 or more "
+                        f"(got {archive_inactive_days!r})")
                 state = str(pval.get("state") or "").strip().lower()
                 if state and state not in PROJECT_STATES:
                     raise ConfigError(
@@ -2007,6 +2024,8 @@ class AgentConfig:
                     enabled=bool(enabled),
                     state=state,
                     home_coordination=bool(home_coordination),
+                    archive_closed_hours=archive_closed_hours,
+                    archive_inactive_days=archive_inactive_days,
                     members=_project_members(pkey, pval.get("members")),
                     setup=_project_setup(pkey, pval.get("setup")),
                     _worktrees_explicit=worktrees_explicit,

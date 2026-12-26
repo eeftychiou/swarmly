@@ -518,6 +518,9 @@ class Cleanup:
             return f"{self._me()}: topic {thread_id} is protected; it is never deleted."
         known = {t.thread_id: t for t in self.host.cleanup_topics()}
         topic = known.get(thread_id) or TopicInfo(thread_id=thread_id, chat_id=chat_id)
+        if topic.open_reason and str(topic.open_reason).lower().startswith("archived"):
+            return (f"{self._me()}: topic {thread_id} is archived; it is kept until restored "
+                    "and never deleted by /cleanup.")
         return await self._delete_topics(chat_id, [topic], [])
 
     async def _delete_topics(self, chat_id: int, topics: Sequence[TopicInfo],

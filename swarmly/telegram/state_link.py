@@ -735,7 +735,11 @@ class StateLink:
                     ("_cleanup_delivered_messages", "message cleanup"),
                     ("_route_requests_tick", "route requests"),
                     ("_sync_home_cards", "home cards"),
-                    ("_refresh_approval_cards", "approval card results")):
+                    ("_refresh_approval_cards", "approval card results"),
+                    ("_refresh_archive_cards", "archive card results"),
+                    ("_retry_archive_sync_tick", "topic archive sync"),
+                    ("_process_home_action_requests", "home archive requests"),
+                    ("_archive_scan_tick", "archive scan")):
                 hook = getattr(self.channel, hook_name, None)
                 if not callable(hook):
                     continue
@@ -743,7 +747,9 @@ class StateLink:
                     if hook_name in ("_deliver_approval_wakes", "_deliver_home_messages",
                                      "_check_handover_deadlines",
                                      "_route_requests_tick", "_sync_home_cards",
-                                     "_refresh_approval_cards"):
+                                     "_refresh_approval_cards", "_refresh_archive_cards",
+                                     "_retry_archive_sync_tick",
+                                     "_process_home_action_requests", "_archive_scan_tick"):
                         got = await hook(now=moment)
                     else:
                         got = await hook()
@@ -2317,6 +2323,8 @@ class StateLink:
         for topic_id, data in self._topic_records():
             if data.get("status") == "closed" or int(topic_id) in gone:
                 continue
+            if data.get("archived") and not want_closed:
+                continue
             for link in data.get("links") or []:
                 if link.get("added_by") == "legacy" or link.get("provider") != "github":
                     continue
@@ -2328,10 +2336,14 @@ class StateLink:
                     continue
                 if found.group(2) not in wanted:
                     continue
-                if (link.get("status") == "closed") != want_closed:
-                    continue
-                if want_closed and link.get("role") != "work":
-                    continue                         # only a work link can be reopened (#886)
+                archived = bool(data.get("archived"))
+                if archived and want_closed:
+                    pass                             # any linked open issue brings it back
+                else:
+                    if (link.get("status") == "closed") != want_closed:
+                        continue
+                    if want_closed and link.get("role") != "work":
+                        continue                     # only a work link can be reopened (#886)
                 matched.add(found.group(1).lower())
                 score = rank.get(link.get("role"), 3)
                 recent = (str(link.get("added_at") or ""), int(topic_id))
@@ -2444,6 +2456,16 @@ class StateLink:
                 return False
             stamp = now_iso(self.clock)
             changed = False
+            restored = bool(topic.archived)
+            if restored:
+                topic.archived = False
+                topic.archived_at = None
+                topic.archived_by = ""
+                topic.archive_reason = ""
+                topic.archive_pending = True
+                topic.history.append(Change(at=stamp, field="archived", old=True, to=False,
+                                            by="github"))
+                changed = True
             for link in topic.links:
                 if link.role != "work" or link.status != "closed":
                     continue
@@ -2465,10 +2487,44 @@ class StateLink:
                 return False
             result = await store.write(K.topic(int(thread_id)),
                                        Topic.from_dict(topic.to_dict()).to_dict())
-            if result.applied:
-                logger.info("registry: topic %s link to %s#%s reopened (still open on GitHub)",
-                            thread_id, repo, number)
-            return bool(result.applied)
+            applied = bool(result.applied)
+        if not applied:
+            return False
+        logger.info("registry: topic %s link to %s#%s reopened (still open on GitHub)",
+                    thread_id, repo, number)
+        if restored:
+            home = int(self.channel.config.identity.home_channel_id or 0)
+            reopen_fn = getattr(self.channel, "_telegram_reopen_topic", None)
+            reopened, error = True, ""
+            if callable(reopen_fn) and home:
+                try:
+                    answer = await reopen_fn(home, int(thread_id))
+                    if isinstance(answer, tuple):
+                        reopened, error = bool(answer[0]), str(answer[1] or "")
+                    else:
+                        reopened = bool(answer)
+                except Exception as exc:               # noqa: BLE001 - record is restored
+                    reopened, error = False, str(exc)
+            if reopened:
+                try:
+                    await self.channel._set_archive_pending(int(thread_id), False)
+                except Exception:                      # noqa: BLE001 - pending retries
+                    pass
+            else:
+                report = getattr(self.channel, "_report_archive_sync_problem", None)
+                if callable(report):
+                    try:
+                        await report(int(thread_id), archived=False,
+                                     error=error or "could not reopen the Telegram topic")
+                    except Exception:                  # noqa: BLE001
+                        pass
+            mark = getattr(self.channel, "_mark_archive_cards_restored", None)
+            if callable(mark):
+                try:
+                    await mark(int(thread_id))
+                except Exception:                      # noqa: BLE001
+                    pass
+        return True
 
     async def record_close_decision(self, thread_id: Optional[int], repo: str,
                                     number: int, *, items: Any = (),
@@ -2492,7 +2548,8 @@ class StateLink:
         async with self.topic_lock:
             await store.refresh()
             current = store.read(K.topic(int(thread_id)))
-            if not current or current.get("status") == "closed":
+            if not current or current.get("status") == "closed" \
+                    or current.get("archived"):
                 return False
             try:
                 topic = Topic.from_dict(current)
@@ -2703,7 +2760,8 @@ class StateLink:
         for tid, data in self._topic_records():
             if exclude_thread_id is not None and int(tid) == int(exclude_thread_id):
                 continue
-            if data.get("status") == "closed" or int(tid) in gone:
+            if data.get("status") == "closed" or data.get("archived") \
+                    or int(tid) in gone:
                 continue
             if my_project is not None and router is not None:
                 other_proj = router.project_for(home, int(tid), include_disabled=True)
@@ -2760,7 +2818,8 @@ class StateLink:
         async with self.topic_lock:
             await store.refresh()
             current = store.read(K.topic(int(thread_id)))
-            if not current or current.get("status") == "closed":
+            if not current or current.get("status") == "closed" \
+                    or current.get("archived"):
                 return False
             try:
                 topic = Topic.from_dict(current)
@@ -2819,7 +2878,8 @@ class StateLink:
         if store is None:
             return []
         data = store.read(K.topic(int(thread_id)))
-        if not isinstance(data, dict) or data.get("status") == "closed":
+        if not isinstance(data, dict) or data.get("status") == "closed" \
+                or data.get("archived"):
             return []
         items: List[Dict[str, str]] = []
         for link in data.get("links") or []:
@@ -2856,7 +2916,8 @@ class StateLink:
         for tid, data in self._topic_records():
             if int(tid) == int(source_thread_id):
                 continue
-            if data.get("status") == "closed" or int(tid) in gone:
+            if data.get("status") == "closed" or data.get("archived") \
+                    or int(tid) in gone:
                 continue
             if inbox_tid is not None and int(tid) == int(inbox_tid):
                 continue
@@ -2888,7 +2949,8 @@ class StateLink:
         gone = self._gone | self._closed
         groups: Dict[Any, Dict[str, Any]] = {}
         for tid, data in self._topic_records():
-            if data.get("status") == "closed" or int(tid) in gone:
+            if data.get("status") == "closed" or data.get("archived") \
+                    or int(tid) in gone:
                 continue
             for link in data.get("links") or []:
                 if not isinstance(link, dict) or link.get("role") != "work" \
@@ -2938,6 +3000,7 @@ class StateLink:
             gone = self._gone | self._closed
             keep_raw = store.read(K.topic(int(keep_thread_id)))
             if not isinstance(keep_raw, dict) or keep_raw.get("status") == "closed" \
+                    or keep_raw.get("archived") \
                     or int(keep_thread_id) in gone:
                 return False, "Facts changed: the chosen topic is closed or gone."
             try:
@@ -2956,6 +3019,7 @@ class StateLink:
             others = 0
             for tid, data in self._topic_records():
                 if int(tid) == int(keep_thread_id) or data.get("status") == "closed" \
+                        or data.get("archived") \
                         or int(tid) in gone:
                     continue
                 try:
@@ -3179,8 +3243,11 @@ class StateLink:
             src_raw = store.read(K.topic(int(source_thread_id)))
             if not isinstance(src_raw, dict):
                 return False, "Facts changed: source topic record no longer exists.", {}
+            if isinstance(src_raw, dict) and src_raw.get("archived"):
+                return False, "Source topic is archived; restore it first.", {}
             tgt_raw = store.read(K.topic(int(target_thread_id)))
-            if isinstance(tgt_raw, dict) and tgt_raw.get("status") == "closed":
+            if isinstance(tgt_raw, dict) and (tgt_raw.get("status") == "closed"
+                                              or tgt_raw.get("archived")):
                 return False, "Target topic is closed.", {}
             try:
                 src_topic = Topic.from_dict(src_raw)
@@ -3557,6 +3624,8 @@ class StateLink:
         wanted: Dict[str, Tuple[str, int, List[Tuple[int, Any]]]] = {}
         for topic_id, data in self._topic_records():
             if data.get("status") == "closed" or int(topic_id) in self._gone:
+                continue
+            if data.get("archived"):
                 continue
             for link in data.get("links") or []:
                 if link.get("provider") != "github" or link.get("role") != "work" \
