@@ -734,14 +734,16 @@ class StateLink:
                     ("_prune_handover_notes", "handover notes"),
                     ("_cleanup_delivered_messages", "message cleanup"),
                     ("_route_requests_tick", "route requests"),
-                    ("_sync_home_cards", "home cards")):
+                    ("_sync_home_cards", "home cards"),
+                    ("_refresh_approval_cards", "approval card results")):
                 hook = getattr(self.channel, hook_name, None)
                 if not callable(hook):
                     continue
                 try:
                     if hook_name in ("_deliver_approval_wakes", "_deliver_home_messages",
                                      "_check_handover_deadlines",
-                                     "_route_requests_tick", "_sync_home_cards"):
+                                     "_route_requests_tick", "_sync_home_cards",
+                                     "_refresh_approval_cards"):
                         got = await hook(now=moment)
                     else:
                         got = await hook()
@@ -3085,13 +3087,14 @@ class StateLink:
         return False
 
     async def link_work_item(self, thread_id: int, ref: str, *,
-                             title: str = "", by: str = "admin") -> Tuple[bool, str]:
+                             title: str = "", by: str = "admin",
+                             reason: str = "") -> Tuple[bool, str]:
         """Link *ref* as open work in *thread_id* (admin approval and duplicate checks apply)."""
         store = self.store
         if store is None or not getattr(store, "ready", False) or not store.holds_lease():
             return False, "Store is not ready or this bot does not hold the lease."
         from swarmly.state.links import LinkLine
-        from swarmly.state.records import RecordError
+        from swarmly.state.records import RecordError, clean_reason
         home = int(self.channel.config.identity.home_channel_id or 0)
         name = (self.channel.topics.name(home, int(thread_id))
                 if getattr(self.channel, "topics", None) and home else "") or ""
@@ -3108,6 +3111,14 @@ class StateLink:
             done = ops.apply(topic, [work_line], by)
             if done and str(done[0]).startswith("refused"):
                 return False, str(done[0]).split(":", 1)[-1].strip()
+            reason_text = clean_reason(reason)
+            if reason_text:
+                link = next((item for item in topic.links if item.role == "work" and (
+                    item.ref == ref or (self._github_item_key(item.ref) is not None
+                                        and self._github_item_key(item.ref)
+                                        == self._github_item_key(ref)))), None)
+                if link is not None:
+                    link.reason = reason_text
             try:
                 saved = await ops.save(int(thread_id), topic)
             except (RecordError, ValueError) as exc:
@@ -3121,6 +3132,7 @@ class StateLink:
     async def move_work_item(
         self, source_thread_id: int, target_thread_id: int, ref: str, *,
         by: str = "admin", expected_phase: str = "", _locked: bool = False,
+        reason: str = "",
     ) -> Tuple[bool, str, Dict[str, Any]]:
         """Atomically move *ref* (and its PRs/owed rows) from *source* to *target* (#949).
 
@@ -3148,7 +3160,9 @@ class StateLink:
                 return (False,
                         f"Cannot move between different projects ({src_proj.key} vs {tgt_proj.key}).",
                         {})
-        from swarmly.state.records import Assignment, Change, Link, RecordError, Topic, now_iso
+        from swarmly.state.records import (Assignment, Change, Link, RecordError, Topic,
+                                           clean_reason, now_iso)
+        reason_text = clean_reason(reason)
         target_key = self._github_item_key(ref)
         target_norm = str(ref or "").strip()
 
@@ -3231,6 +3245,7 @@ class StateLink:
                     for a in item.assignees
                 ]
                 item_key = self._github_item_key(item.ref)
+                moved_reason = reason_text or str(getattr(item, "reason", "") or "")
                 existing_tgt = next(
                     (tl for tl in tgt_topic.links
                      if (self._github_item_key(tl.ref) == item_key if item_key
@@ -3247,13 +3262,16 @@ class StateLink:
                         existing_tgt.title = item.title
                     if getattr(item, "issue", ""):
                         existing_tgt.issue = item.issue
+                    if moved_reason:
+                        existing_tgt.reason = moved_reason
                     existing_tgt.updated_by = by
                     existing_tgt.updated_at = stamp
                 else:
                     new_link = Link(
                         id=tgt_topic.next_link_id(), provider=item.provider, kind=item.kind,
                         ref=item.ref, role="work", title=item.title,
-                        issue=getattr(item, "issue", ""), status="open",
+                        issue=getattr(item, "issue", ""), reason=moved_reason,
+                        status="open",
                         phase=item.phase or "development", phase_at=item.phase_at or stamp,
                         assignees=copied_assignees, added_by=by, added_at=stamp,
                         updated_by=by, updated_at=stamp,
@@ -3268,6 +3286,7 @@ class StateLink:
                 item.status = None
                 item.phase = None
                 item.phase_at = None
+                item.reason = ""
                 item.assignees = []
                 item.updated_by = by
                 item.updated_at = stamp
