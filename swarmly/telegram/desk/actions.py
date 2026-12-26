@@ -38,9 +38,10 @@ from swarmly.telegram import control_press as press_mod
 from swarmly.telegram import project_memory as pm
 from swarmly.telegram import role_rules
 from swarmly.telegram.authority import Principal, PrincipalKind
-from swarmly.telegram.projects import (project_key_for, project_members,
-                                       project_rules, read_store_projects,
-                                       repo_owner_name, repo_readable)
+from swarmly.telegram.projects import (archive_after_problem, project_key_for,
+                                       project_members, project_rules,
+                                       read_store_projects, repo_owner_name,
+                                       repo_readable)
 from swarmly.telegram.snapshot import Snapshot
 
 logger = logging.getLogger("swarmly.telegram.desk.actions")
@@ -790,11 +791,17 @@ class DeskActions:
             if problem:
                 return self._answer(problem, refused=press_mod.ACTION_REFUSED,
                                     action=action, target=target)
-        if action in ("project.monitor", "project.home_coordination"):
+        if action in ("project.monitor", "project.home_coordination",
+                      "project.archive_after"):
             if not target or target.strip().lower() == "self":
                 return self._answer("that control needs a project; pick one from its card",
                                     refused=press_mod.TARGET, action=action, target=target)
-            if value not in ("on", "off"):
+            if action == "project.archive_after":
+                problem = archive_after_problem(value)
+                if problem:
+                    return self._answer(problem, refused=press_mod.ACTION_REFUSED,
+                                        action=action, target=target)
+            elif value not in ("on", "off"):
                 usage = ("Usage: /monitor@<bot> <project> on|off"
                          if action == "project.monitor"
                          else "Usage: /project home-coordination <key> on|off")

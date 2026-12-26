@@ -682,6 +682,8 @@ def _public_project(project: Mapping[str, Any]) -> Dict[str, Any]:
         "monitoring": bool(project.get("monitoring", True)),
         "home_coordination": bool(project.get("home_coordination", False)),
         "home_topic": ("set" if project.get("home_topic") is not None else None),
+        "archive_closed_hours": project.get("archive_closed_hours"),
+        "archive_inactive_days": project.get("archive_inactive_days"),
     }
 
 

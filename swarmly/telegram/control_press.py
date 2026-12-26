@@ -117,7 +117,8 @@ MAX_VALUE_CHARS = 32
 
 #: Controls whose note value is free text rather than a picked token: the value is
 #: percent-encoded so a title can hold spaces, and may be longer than a picker's value.
-LONG_VALUE_ACTIONS = ("topic.new", "schedule.add", "schedule.cancel")
+LONG_VALUE_ACTIONS = ("topic.new", "schedule.add", "schedule.cancel",
+                      "project.archive_after")
 LONG_VALUE_CHARS = 512
 
 

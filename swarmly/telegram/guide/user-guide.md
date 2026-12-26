@@ -138,7 +138,7 @@ brings an archived project back. Remove deletes the project record from the stor
 topics become orphans and old folders stay for `/cleanup`.
 
 ## Open and manage topics
-- Keywords: new topic, topic new, topic assign, topic unassign, project topic, work topic
+- Keywords: new topic, topic new, topic assign, topic unassign, project topic, work topic, archive topic, restore topic, archived, undo archive, inactive topic, archive after
 - Commands: `/topic new <title> [project] [coordinator @bot]`, `/topic assign <bot> <role>[,<role>...]`, `/topic unassign <bot>`
 Admin-only. `/topic new Standup webapp` opens a topic named "Standup" bound to the active
 project `webapp` (omit the project for an orphan topic); it posts a first message naming
@@ -159,6 +159,8 @@ as work` is refused because another topic holds it, a **Move here** / **Link as 
 / **Leave it there** card is posted in the requesting topic (with one link in Admin inbox when bound).
 If an older record still holds two open work links for one issue, the lease holder lists them
 on one card and the admin picks the topic that keeps each.
+
+Admin-only, or the project's home coordinator with `ARCHIVE: <topic id> — <reason>`; restore with `RESTORE: <topic id>`. Archiving closes the topic in Telegram but deletes nothing: its messages, records and folder stay, and `/cleanup` never deletes an archived topic. Archived topics leave `/topics`, the dashboard and the home overview; the home topic gets one summary message with an **Undo** button per archived topic. A topic is restored by Undo, `/topic restore <id>`, `RESTORE: <topic id>`, an admin message in it, or a reopened linked issue. Code refuses archiving the home topic, Admin inbox, Swarm pulse, another project's topic, a topic with open work, an open owed row, an unanswered question or a running turn. The home coordinator looks once a day and only when code finds a topic that qualifies: by default a topic whose linked work is all done and quiet for 24 hours (closed), or one with no linked work and quiet for 7 days (inactive); both waiting times are project settings changed with `/project archive-after <key> <closed-hours> <inactive-days>` (or the dashboard's **Archive after** control). A topic with open work is never archived; after 7 quiet days the coordinator asks its owner what is happening. If Telegram refuses the close/reopen, the admin is told and the transport retries.
 
 ## Show and change roles; coordinator and succession
 - Keywords: role, roles, coordinator, member order, succession, assign role, acting coordinator
@@ -419,7 +421,7 @@ Admin-only, in the shared state store (so it needs `state.backend: telegram` and
 - Keywords: cleanup, clean up, delete topics, folder cleanup, scratch, worktrees, preview
 - Commands: `/cleanup`, `/cleanup preview`, `/cleanup topic <id>`, `/cleanup general`, `/cleanup keep`, `/cleanup unkeep`
 Admin-only; the coordinator answers a bare `/cleanup`. It deletes finished topics (not
-Swarm pulse, `limits.cleanup_keep` topics, open work or topics active in the last hour),
+Swarm pulse, `limits.cleanup_keep` or archived topics, open work or topics active in the last hour),
 lists orphan scratch folders and project worktrees with sizes, removes old scratch folders
 and unbound/deleted/archived worktrees, and reports dirty, unpushed or symlinked/junctioned
 folders it kept. `/cleanup preview` lists without deleting; `/cleanup topic <id>` deletes

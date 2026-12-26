@@ -39,6 +39,8 @@ MOVE_PICK = "move_pick"
 DUPLICATES = "duplicates"
 #: #980: an approved item waiting for a topic: pick an existing topic or open a new one.
 TOPIC_PICK = "topic_pick"
+#: #1021: one home message listing the topics archived in a run, with Undo per topic.
+ARCHIVED = "archived"
 
 #: Per-item states that mean the item no longer needs a decision (and has no button).
 FINISHED_ITEM_STATES = ("approved", "dismissed", "closed", "merged")
@@ -65,6 +67,7 @@ LINK_REF_LABEL = "Link as reference"
 LEAVE_THERE_LABEL = "Leave it there"
 MOVE_CONFIRM_LABEL = "Confirm move"
 MOVE_LABEL = "Move"
+UNDO_LABEL = "Undo"
 CANCEL_LABEL = "Cancel"
 KEEP_LABEL = "Keep in"
 #: The button label for a project choice on a General card.
@@ -152,7 +155,7 @@ def new_id() -> str:
 def callback_data(action: str, card_id: str, choice: str = "") -> str:
     """The callback data for one card button, always inside Telegram's 64-byte budget."""
     if action in ("pick", "mv_item", "mv_tgt", "approve", "dismiss", "dup",
-                  "choose", "tpick", "move") and choice != "":
+                  "choose", "tpick", "move", "undo") and choice != "":
         return f"{PREFIX}{action}:{card_id}:{choice}"
     return f"{PREFIX}{action}:{card_id}"
 
@@ -169,7 +172,7 @@ def parse_callback(data: str) -> Optional[Tuple[str, str, str]]:
         return parts[0], parts[1], ""
     if len(parts) == 3 and parts[0] in (
             "pick", "mv_item", "mv_tgt", "approve", "dismiss", "dup",
-            "choose", "tpick", "move") and parts[1] and parts[2]:
+            "choose", "tpick", "move", "undo") and parts[1] and parts[2]:
         return parts[0], parts[1], parts[2]
     if len(parts) == 2 and parts[0] in ("triage", "ignore") and parts[1]:
         return parts[0], parts[1], ""
@@ -268,6 +271,37 @@ def render_duplicates(card: Card) -> str:
     if card.state == OPEN:
         lines.append("Each tap keeps that topic and leaves the other links as references.")
     return "\n".join(lines)
+
+
+def render_archive_summary(card: Card) -> str:
+    """The #1021 card: what the home coordinator archived and why, with Undo per topic."""
+    from swarmly.github.monitor_text import safe_title
+    results = getattr(card, "item_results", None) or {}
+    lines: List[str] = []
+    archived = 0
+    for index, raw in enumerate(card.items or ()):
+        key = str(index)
+        info = results.get(key) if isinstance(results.get(key), dict) else {}
+        tid = info.get("topic_id") or raw or index
+        title = safe_title(str(info.get("title") or raw or f"topic {tid}"))
+        state = str((card.item_states or {}).get(key) or "archived")
+        if state == "restored":
+            lines.append(f"- «{title}» (topic {tid}) — restored.")
+            continue
+        archived += 1
+        reason = safe_title(str(info.get("reason") or "").strip(), limit=240)
+        line = f"- «{title}» (topic {tid}) — archived"
+        if reason:
+            line += f": {reason}"
+        line += "."
+        lines.append(line)
+    head = card.title or "Archived topics"
+    if archived:
+        head += f" ({archived})"
+    if not lines:
+        lines.append("- none")
+    lines.append("Tap Undo to restore a topic; nothing was deleted.")
+    return head + "\n" + "\n".join(lines)
 
 
 def render_general(card: Card) -> str:
@@ -406,6 +440,20 @@ def keyboard(card: Card) -> List[List[Dict[str, Any]]]:
         return rows
     if not card.is_open:
         return []
+    if card.kind == ARCHIVED:
+        rows: List[List[Dict[str, Any]]] = []
+        results = getattr(card, "item_results", None) or {}
+        for index, raw in enumerate(card.items or ()):
+            key = str(index)
+            if str((card.item_states or {}).get(key) or "") == "restored":
+                continue
+            info = results.get(key) if isinstance(results.get(key), dict) else {}
+            tid = info.get("topic_id") or raw or key
+            rows.append([{
+                "text": f"{UNDO_LABEL} #{tid}",
+                "callback_data": callback_data("undo", card.id, key),
+            }])
+        return rows
     if card.kind == GENERAL:
         rows = [[{"text": key, "callback_data": callback_data("pick", card.id, str(i))}]
                 for i, key in enumerate(card.projects)]
@@ -548,7 +596,7 @@ def card_from_dict(row: Any) -> Optional[Card]:
         kind = str(row.get("kind") or "").strip()
         if not card_id or kind not in (
                 SUGGESTION, GENERAL, MONITOR, BACKLOG, APPROVAL, CHOICE, OWED, MOVE,
-                MOVE_PICK, DUPLICATES, TOPIC_PICK):
+                MOVE_PICK, DUPLICATES, TOPIC_PICK, ARCHIVED):
             return None
         chat_id = int(row.get("chat_id") or 0)
         if not chat_id:

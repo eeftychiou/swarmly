@@ -932,6 +932,10 @@ cross-role rules so every turn's prompt stays compact:
     main subject; kept as untrusted data unless the admin wrote it.
   - `DETAILS: <topic id>` — home coordinator only: return that topic's stored details in home
     without waking the topic.
+  - `ARCHIVE: <topic id> — <reason>` — home coordinator only: archive a finished or inactive
+    topic of its own project (reversible; code re-checks every limit; one summary message with
+    an Undo button per topic).
+  - `RESTORE: <topic id>` — home coordinator only: restore an archived topic of its project.
   - `WAIT ci [owner/repo]#<n> head <sha> [check <name>]` — wait on CI (`from` is
     forbidden). `check py3.11` names the job in the row and its alert; without it the alert
     names the head alone. A CI-only row stays quiet for `CI_WAIT_MINUTES` (60) and then raises

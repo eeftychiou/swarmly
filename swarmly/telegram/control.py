@@ -169,6 +169,10 @@ CONTROLS: Tuple[Control, ...] = (
     Control("project.home_coordination", "Home coordination", page_only=True,
             typed="on|off", confirm=True, one_tap_values=("off",),
             note="lets the home coordinator route approved issues and code open or reuse topics"),
+    # #1021: when the home coordinator may archive a closed/inactive topic.
+    Control("project.archive_after", "Archive after", page_only=True,
+            typed="<closed-hours> <inactive-days>", confirm=True,
+            note="sets the quiet waiting times before a topic may be archived"),
     # #984: the admin's rules (up to 2,000 characters), loaded word for word in home.
     Control("project.rules", "Rules", page_only=True, typed="<text> | clear",
             note="sets the admin's rules for this project, loaded word for word in home"),

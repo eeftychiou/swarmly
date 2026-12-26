@@ -77,6 +77,8 @@ FILED_PREFIX = "filed/"
 HOME_CARD_PREFIX = "home-card/"
 HOME_CARD_SUPERSEDED_PREFIX = "home-card-superseded/"
 HOME_CARD_ISSUED_PREFIX = "home-card-issued/"
+HOME_ACTION_PREFIX = "home-action/"
+HOME_ACTION_ACKS = "home-action-acks"
 
 _TOPIC = re.compile(r"^topic/(-?\d+)$")
 _TOPIC_COORDINATOR = re.compile(r"^topic/(-?\d+)/coordinator\Z")
@@ -110,6 +112,7 @@ _ROUTE_ANSWER = re.compile(r"^route-answer/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d
 _ROUTE_ASK = re.compile(r"^route-ask/([A-Za-z0-9_.-]+)/([A-Za-z0-9_-]{1,64})\Z")
 _FILED = re.compile(r"^filed/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\Z")
 _HOME_CARD = re.compile(r"^home-card/([A-Za-z0-9_-]{1,64})\Z")
+_HOME_ACTION = re.compile(r"^home-action/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)\Z")
 _HOME_CARD_SUPERSEDED = re.compile(
     r"^home-card-superseded/([A-Za-z0-9_.-]+)/([A-Za-z0-9_-]{1,64})\Z")
 _HOME_CARD_ISSUED = re.compile(
@@ -363,6 +366,16 @@ def home_card(card_id: str) -> str:
     return f"{HOME_CARD_PREFIX}{str(card_id or '').strip()}"
 
 
+def home_action(alias: str, action_id: str) -> str:
+    """A non-holder home coordinator's archive/restore request: owned by that bot."""
+    return f"{HOME_ACTION_PREFIX}{norm(alias)}/{str(action_id or '').strip()}"
+
+
+def home_action_of(key: str) -> Optional[Tuple[str, str]]:
+    found = _HOME_ACTION.match(str(key or ""))
+    return (found.group(1).lower(), found.group(2)) if found else None
+
+
 def home_card_of(key: str) -> Optional[str]:
     found = _HOME_CARD.match(str(key or ""))
     return found.group(1) if found else None
@@ -459,11 +472,12 @@ def owner(key: str) -> str:
             or _ROUTE_ANSWER.match(key) or _FILED.match(key) \
             or _HOME_CARD.match(key):
         return ANYONE
-    if key in (OWED, ADMIN_INBOX, REQUEST_ACKS) or _TOPIC.match(key) \
+    if key in (OWED, ADMIN_INBOX, REQUEST_ACKS, HOME_ACTION_ACKS) or _TOPIC.match(key) \
             or _SCHEDULE.match(key) or _TOPIC_STANDIN.match(key) \
             or _TRANSPORT.match(key) or _ROUTE.match(key):
         return HOLDER
-    for pattern, group in ((_REQUEST, 1), (_ROUTE_ASK, 1), (_HOME_CARD_SUPERSEDED, 1),
+    for pattern, group in ((_REQUEST, 1), (_ROUTE_ASK, 1), (_HOME_ACTION, 1),
+                           (_HOME_CARD_SUPERSEDED, 1),
                            (_HOME_CARD_ISSUED, 1), (_APPROVAL_WAKE, 1),
                            (_APPROVAL_WAKE_REQUEST, 1), (_TOPIC_AGENT, 2), (_MESSAGE, 1),
                            (_RECEIPT, 1), (_AGENT, 1), (_PROBE, 1)):
