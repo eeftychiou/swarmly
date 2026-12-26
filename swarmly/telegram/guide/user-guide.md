@@ -213,8 +213,11 @@ exact head and wakes the topic's coordinator once to run the merge gate; a moved
 dismissal or restart inside the window records nothing (a restart resumes the pending
 approval once). A repeated Approve tap does nothing more and shows no error, a release card
 or a local-only commit starts no merge turn, and with the Admin inbox bound the turn runs
-in the PR's own topic, never in the inbox. A moved head invalidates the approval and the
-gate verdicts anchored to it.
+in the PR's own topic, never in the inbox. Approval cards go to the PR's linked work topic,
+never Swarm pulse, whichever message named the PR; if no merge turn can start (no linked
+work topic, or nobody coordinates it) the approval is still recorded and the card says why
+and what is needed. A moved head invalidates the approval and the gate verdicts anchored to
+it.
 
 Only the admin approves a GitHub item's work, by an approval card or a clear admin request in
 Telegram. A new tracking issue with no approved parent appears on the approval card too, and

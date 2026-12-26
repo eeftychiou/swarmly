@@ -952,17 +952,21 @@ cross-role rules so every turn's prompt stays compact:
     the coordinator role; see [ROLES.md](../ROLES.md)).
 
 
-### Approval cards for protected paths (issues #674, #758, #1025)
+### Approval cards for protected paths (issues #674, #758, #1025, #1026)
 
 A protected-path push is refused inside the offline `gh`/`git` wrapper, which cannot ask the
 admin a question. It reports the refusal on the drift inbox with structured detail (`repo`,
 `branch`, the exact offending head, the files, the subject, who pushed); the transport's beat
-posts **one card** in the reporting bot's topic. The same card also posts as soon as an open
-PR touching a protected path is seen with its head known (a GitHub poll, or a bot naming or
-linking the PR in a topic — a `github.com/.../pull/N` URL, an `owner/repo#N` ref such as the
-coordinator's `LINK:` line uses, or a bare `#N` in a project-bound topic, #1001), so a
-coordinator that correctly waits for approval does not need a refused merge first (#774). The
-card carries:
+posts **one card**. The same card also posts as soon as an open PR touching a protected path
+is seen with its head known (a GitHub poll, or a bot naming or linking the PR in a topic — a
+`github.com/.../pull/N` URL, an `owner/repo#N` ref such as the coordinator's `LINK:` line
+uses, or a bare `#N` in a project-bound topic, #1001), so a coordinator that correctly waits
+for approval does not need a refused merge first (#774). The card goes to the PR's linked
+work topic, whichever message triggered the check (a heartbeat in Swarm pulse, a mention
+elsewhere, a poll), never to Swarm pulse; with no linked work topic it uses the no-topic
+fallback (the bot's own work/control topic, else the Admin inbox when bound), never Swarm
+pulse. A card already in Swarm pulse at upgrade still works there: its approval starts the
+merge turn in the PR's linked work topic. The card carries:
 
 - the card reads without a commit id: repo#PR and PR title, author, the protected files, who
   asked, and the head **short** (7) for the record only;
@@ -983,14 +987,16 @@ card carries:
   and applies it once when the window ends, never twice;
 - **the merge turn is woken once.** A PR-bound card's approval starts the topic
   coordinator's merge-gate turn exactly once, the same turn a typed `/approve` starts. The
-  turn runs in the PR's own work topic; with the Admin inbox bound it runs in the topic
-  named by the card's origin link, never in the inbox (where no model turns run). A bot
-  that is not the topic's coordinator writes a wake request in its own keyspace; the
-  coordinator claims the turn once in its own keyspace on its next beat, re-validating the
-  recorded approval, its home-channel PR work topic and project binding before running, so
-  a peer can neither suppress nor replay the wake. A double tap, or `/approve` typed after
-  the card for the same head, starts no second turn; a release card or a card for a commit
-  without a PR starts no merge turn;
+  turn runs in the PR's linked work topic wherever the card was posted; with the Admin
+  inbox bound it runs in the topic named by the card's origin link, never in the inbox or
+  Swarm pulse (where no model turns run). A bot that is not the topic's coordinator writes
+  a wake request in its own keyspace; the coordinator claims the turn once in its own
+  keyspace on its next beat, re-validating the recorded approval, its home-channel PR work
+  topic and project binding before running, so a peer can neither suppress nor replay the
+  wake. If no merge turn can start (no linked work topic, or nobody coordinates the work
+  topic), the approval is still recorded and the card says why and what is needed. A double
+  tap, or `/approve` typed after the card for the same head, starts no second turn; a
+  release card or a card for a commit without a PR starts no merge turn;
 - the card carries **one decision pair** on its first row: `✅ Approve` and `✖️ Dismiss`;
   while the Undo window is open the decision row is one `↩️ Undo` button instead;
   `🔗 View PR on GitHub` is a secondary URL link on its own row below them, only there to

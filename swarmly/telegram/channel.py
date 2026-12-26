@@ -21412,25 +21412,7 @@ class AgentChannel:
             return None
         if gov.has_approval(self._approvals, head, pr_repo=repo, pr_number=number):
             return None
-        if place is None:
-            link = getattr(self.state_link, "topic_for_refs", None)
-            if callable(link):
-                try:
-                    found = link([f"#{number}"], repo=repo)
-                    if isinstance(found, tuple) and len(found) == 2 \
-                            and self._work_topic((int(found[0]), found[1])):
-                        place = (int(found[0]), found[1])
-                except Exception:              # noqa: BLE001 - a card, not the lookup
-                    place = None
-            if place is None:
-                finder = getattr(self, "topic_for_text", None)
-                if callable(finder):
-                    try:
-                        found = finder(f"{repo}#{number}", repo=repo)
-                        if isinstance(found, tuple) and len(found) == 2:
-                            place = (int(found[0]), found[1])
-                    except Exception:          # noqa: BLE001 - a card, not the lookup
-                        place = None
+        place = self._approval_card_place(repo, number, place)
         mergeable = str(meta.get("mergeable") or "").strip().upper()
         request = approval_mod.Request(
             repo=repo, head=head, branch=str(meta.get("branch") or ""),
@@ -21708,10 +21690,19 @@ class AgentChannel:
                 continue
             if self._same_approval_request(card.request, request):
                 await self._stale_card(card, request.head, now=moment)
-        origin_chat, origin_thread = place if place is not None else self._approval_place()
         inbox_tid = self._admin_inbox_topic()
         home = int(self.config.identity.home_channel_id or 0)
         in_inbox = bool(inbox_tid and home)
+        origin = self._approval_card_place(request.repo, request.number, place)
+        if origin is None:
+            origin = self._approval_place()
+        origin_chat, origin_thread = origin
+        if origin_chat and origin_thread is not None \
+                and (self._is_pulse(int(origin_chat), origin_thread)
+                     or self._is_admin_inbox(int(origin_chat), origin_thread)):
+            # #1026: a card never goes to Swarm pulse; an Admin inbox place (or fallback)
+            # is a card with no topic of its own, handled below as a full inbox card.
+            origin_chat, origin_thread = home, (int(inbox_tid) if in_inbox else None)
         has_topic = bool(origin_chat) and origin_thread is not None \
             and not (in_inbox and int(origin_thread) == int(inbox_tid))
         extra: Dict[str, Any] = {}
@@ -22445,15 +22436,24 @@ class AgentChannel:
         card.extra.update({"approved_at": entry["approved_at"],
                            "approved_by": entry["approved_by"], "approved_head": head})
         self._clear_approval_pending(card)
+        warning = self._approval_wake_plan(card, request)[3]
         text = (approval_mod.render(request)
                 + f"\n\n✅ Approved by the admin at {entry['approved_at']}.")
+        if warning:
+            text += f"\n\n⚠️ {warning}"
         if self._is_admin_inbox(card.chat_id, card.thread_id):
-            await self._retire_inbox_message(
-                card.chat_id, card.message_id,
-                f"✅ Approved `{card.request.short}` at {entry['approved_at']}.",
-                pointer_chat_id=card.extra.get("origin_chat_id"),
-                pointer_message_id=card.extra.get("pointer_message_id"),
-                pointer_text=f"✅ Approved `{card.request.short}`.")
+            if warning:
+                # #1026: the card must tell the admin what is missing, so it stays in the
+                # inbox with the warning until they act on it.
+                await self._edit_approval_card(
+                    card, text, self._approval_keyboard(card, approved=True))
+            else:
+                await self._retire_inbox_message(
+                    card.chat_id, card.message_id,
+                    f"✅ Approved `{card.request.short}` at {entry['approved_at']}.",
+                    pointer_chat_id=card.extra.get("origin_chat_id"),
+                    pointer_message_id=card.extra.get("pointer_message_id"),
+                    pointer_text=f"✅ Approved `{card.request.short}`.")
         else:
             await self._edit_approval_card(card, text,
                                            self._approval_keyboard(card, approved=True))
@@ -22463,8 +22463,21 @@ class AgentChannel:
         recorded = self._approvals.get(key_pr)
         if not isinstance(recorded, dict):
             recorded = entry
-        await self._wake_for_card_approval(card, request, head, recorded)
-        return f"✅ Approved {approval_mod.summary(request)}. The merge gate can read it now."
+        wake_warning = await self._wake_for_card_approval(card, request, head, recorded)
+        if isinstance(wake_warning, str) and wake_warning and wake_warning != warning:
+            warning = wake_warning
+            if not self._is_admin_inbox(card.chat_id, card.thread_id):
+                shown = (approval_mod.render(request)
+                         + f"\n\n✅ Approved by the admin at {entry['approved_at']}."
+                         + f"\n\n⚠️ {warning}")
+                await self._edit_approval_card(card, shown,
+                                               self._approval_keyboard(card, approved=True))
+                self._save_approval_cards()
+                await self._sync_approval_inbox_link(card)
+        reply = f"✅ Approved {approval_mod.summary(request)}. The merge gate can read it now."
+        if warning:
+            reply += f"\n⚠️ {warning}"
+        return reply
 
     @staticmethod
     def _age_seconds(seconds: float) -> str:
@@ -23076,8 +23089,38 @@ class AgentChannel:
             return None
         return self._approval_pr_topic_for(request.repo, request.number)
 
+    def _approval_card_place(self, repo: str, number: Any,
+                             place: Optional[Tuple[int, Optional[int]]] = None
+                             ) -> Optional[Tuple[int, Optional[int]]]:
+        """Where a protected-path card belongs: the PR's linked work topic first (#1026).
+
+        Whichever message triggered the check (a heartbeat in Swarm pulse, a mention in
+        another topic, a poll), the card goes to the PR's linked work topic. With no linked
+        topic the triggering place is kept when it is a work topic; otherwise None lets the
+        caller use the existing fallback for cards without a topic. Never Swarm pulse.
+        """
+        linked = self._approval_pr_topic_for(repo, number)
+        if linked is not None:
+            return linked
+        if place is not None:
+            try:
+                candidate = (int(place[0]), place[1])
+            except (TypeError, ValueError, IndexError):
+                candidate = None
+            if candidate is not None and self._work_topic(candidate):
+                return candidate
+        return None
+
     def _approval_wake_place(self, card: Any) -> Optional[Tuple[int, Optional[int]]]:
-        """Where a card approval's merge turn runs: the PR's work topic, never Admin inbox."""
+        """Where a card approval's merge turn runs: the PR's linked work topic (#1026).
+
+        Wherever the card was posted (including a legacy card in Swarm pulse), the turn
+        runs in the PR's linked work topic; without one, the card's own work topic is used,
+        never Admin inbox or Swarm pulse.
+        """
+        linked = self._approval_pr_topic(card.request)
+        if linked is not None:
+            return linked
         place: Optional[Tuple[int, Optional[int]]] = None
         origin_chat = card.extra.get("origin_chat_id")
         origin_thread = card.extra.get("origin_thread_id")
@@ -23087,7 +23130,7 @@ class AgentChannel:
             except (TypeError, ValueError):
                 place = None
         elif self._is_admin_inbox(card.chat_id, card.thread_id):
-            place = self._approval_pr_topic(card.request)
+            place = None
         elif card.chat_id:
             place = (int(card.chat_id), card.thread_id)
         if place is None or not self._work_topic(place):
@@ -23215,39 +23258,82 @@ class AgentChannel:
                 return True
         return False
 
-    async def _wake_for_card_approval(self, card: Any, request: Any,
-                                      head: str, recorded: Dict[str, Any]) -> None:
-        """#1003: a PR-bound card approval starts its topic coordinator's merge turn once."""
+    def _approval_wake_missing_text(self, request: Any) -> str:
+        """What the card says when a PR-bound approval cannot start a merge turn (#1026)."""
+        linked = self._approval_pr_topic(request)
+        number_txt = f"#{int(request.number)}" if request.number \
+            else f"`{request.branch or '?'}`"
+        if linked is None:
+            return (
+                "No merge turn was started: this PR is not linked to a work topic. Link it "
+                f"to its work topic (in that topic, `/link {number_txt}` or "
+                f"`/topic {number_txt}`) and ask its coordinator to run the merge gate.")
+        return (
+            "No merge turn was started: the PR's linked work topic is not a project work "
+            f"topic this bot can wake for `{request.repo}`. Bind that topic to the project "
+            "or re-link the PR to its project work topic, then ask its coordinator to run "
+            "the merge gate.")
+
+    def _approval_wake_plan(self, card: Any, request: Any
+                            ) -> Tuple[Optional[Tuple[int, Optional[int]]], str,
+                                       Optional[ChannelEvent], str]:
+        """Resolve the merge turn's place and target, or the warning for the card (#1026)."""
         if request.kind == approval_mod.RELEASE_KIND or not request.number \
                 or not request.repo:
-            return
-        recorded_head = str(recorded.get("head") or head).strip().lower()
-        approved_at = str(recorded.get("approved_at") or "")
+            return None, "", None, ""
         place = self._approval_wake_place(card)
         if place is None or not self._approval_wake_place_allowed(
                 request.repo, request.number, place[0], place[1]):
-            logger.info("approval wake: card %s has no bound work topic; not waking",
-                        request.short)
-            return
+            return None, "", None, self._approval_wake_missing_text(request)
         chat_id, thread_id = int(place[0]), place[1]
         event = ChannelEvent(
             text="", chat_id=chat_id, thread_id=thread_id,
             author_id=self.config.identity.admin_user_id, author_username="admin")
         if self._direct_chat(event):
-            return
+            return None, "", None, (
+                "No merge turn was started: that PR work topic is a private chat.")
         target = self._approval_wake_target(event)
         if not target:
-            return
+            project = self._project_owning_topic(chat_id, thread_id)
+            where = f"project {getattr(project, 'key', '')}".strip() \
+                if project is not None else "that work topic"
+            return None, "", None, (
+                f"No merge turn was started: nobody coordinates {where} right now. "
+                "Assign a coordinator (or let its lease run), then ask it to run the "
+                "merge gate.")
+        return place, target, event, ""
+
+    async def _wake_for_card_approval(self, card: Any, request: Any,
+                                      head: str, recorded: Dict[str, Any]) -> str:
+        """#1003/#1026: a PR-bound card approval starts its topic coordinator's merge turn once.
+
+        Returns the warning text when no merge turn could be started (the card must tell the
+        admin what is missing), else "".
+        """
+        place, target, event, warning = self._approval_wake_plan(card, request)
+        if warning:
+            logger.info("approval wake: card %s: %s", request.short, warning)
+            return warning
+        if place is None or event is None or not target:
+            return ""
+        recorded_head = str(recorded.get("head") or head).strip().lower()
+        approved_at = str(recorded.get("approved_at") or "")
+        chat_id, thread_id = int(place[0]), place[1]
         me = str(self.config.identity.alias or "").strip().lstrip("@").lower()
         if target.strip().lstrip("@").lower() != me:
-            await self._request_approval_wake(
+            asked = await self._request_approval_wake(
                 request.repo, int(request.number), recorded_head, approved_at,
                 target=target, chat_id=chat_id, thread_id=thread_id)
-            return
+            if not asked:
+                return (
+                    f"No merge turn could be started: the wake for {target} could not be "
+                    f"recorded. Ask {target} to run the merge gate on this approval.")
+            return ""
         if await self._claim_approval_wake(request.repo, int(request.number),
                                            recorded_head, approved_at):
             self._wake_for_approval(event, request.repo, int(request.number),
                                     recorded_head)
+        return ""
 
     async def _write_approval_change(
         self,
