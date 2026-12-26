@@ -227,7 +227,7 @@ def strip_subject_lines(text: str) -> str:
             fenced = not fenced
             out.append(line)
             continue
-        if not fenced and re.match(r"^[ \t]*SUBJECT:", line, re.I):
+        if not fenced and re.match(r"^[ \t]*SUBJECT:", line):
             continue
         out.append(line)
     return "".join(out).strip()

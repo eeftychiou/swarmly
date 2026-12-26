@@ -122,7 +122,8 @@ class RegistryOps:
             raise ValueError("SUBJECT needs one short sentence")
         if len(text) > SUBJECT_CAP:
             raise ValueError(f"subject is longer than {SUBJECT_CAP} characters")
-        source = "admin" if str(by or "").strip().lower().startswith("admin") \
+        by_text = str(by or "").strip().lower()
+        source = "admin" if by_text == "admin" or by_text.startswith("admin:") \
             else "coordinator"
         old = topic.subject
         if old == text and topic.subject_source == source:

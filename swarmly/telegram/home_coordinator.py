@@ -42,13 +42,13 @@ SUBJECT_DISPLAY = 90
 #: Known model context windows (tokens), matched case-insensitively. A model not listed is
 #: unknown: the overview says "session unknown" rather than guessing (#1019).
 MODEL_CONTEXT_LIMITS: Tuple[Tuple[re.Pattern, int], ...] = (
-    (re.compile(r"\[1m\]"), 1_000_000),                         # Claude 1M variants
-    (re.compile(r"^(?:claude-|opus(?:plan)?(?:\b|\[)|sonnet(?:\b|\[)|haiku(?:\b|\[)|best\b)"),
-     200_000),
-    (re.compile(r"^(?:deepseek-chat|deepseek-reasoner|deepseek-flash|deepseek-v4)"),
+    (re.compile(r"\[1m\]", re.I), 1_000_000),                   # Claude 1M variants
+    (re.compile(r"^(?:claude-|opus(?:plan)?(?:\b|\[)|sonnet(?:\b|\[)|haiku(?:\b|\[)|best\b)",
+                re.I), 200_000),
+    (re.compile(r"^(?:deepseek-chat|deepseek-reasoner|deepseek-flash|deepseek-v4)", re.I),
      128_000),
-    (re.compile(r"^(?:gpt-5|codex-)"), 400_000),
-    (re.compile(r"gemini[- ]3\.[18]"), 1_000_000),
+    (re.compile(r"^(?:gpt-5|codex-)", re.I), 400_000),
+    (re.compile(r"gemini[- ]3\.[18]", re.I), 1_000_000),
 )
 
 _FENCE = re.compile(r"```.*?(?:```|\Z)", re.S)
@@ -538,6 +538,7 @@ def _topic_facts(channel: Any, project: Any, home: Any, thread: int,
         "active": _active_text(channel, home, thread, record, now),
         "session": session,
         "pct": pct,
+        "active_stamp": active_stamp,
         "recent": recent,
         "blocked": blocked,
         "full": bool(items) or recent,
@@ -580,7 +581,8 @@ def _short_topic_line(thread: int, facts: Dict[str, Any]) -> str:
 
 
 def _topic_rows(channel: Any, project: Any, *,
-                now: Optional[float] = None) -> List[Tuple[int, str, bool]]:
+                now: Optional[float] = None
+                ) -> List[Tuple[int, str, bool, Optional[float]]]:
     identity = getattr(getattr(channel, "config", None), "identity", None)
     home = getattr(identity, "home_channel_id", None)
     moment = now
@@ -593,7 +595,7 @@ def _topic_rows(channel: Any, project: Any, *,
                 moment = time.time()
         else:
             moment = time.time()
-    rows: List[Tuple[int, str, bool]] = []
+    rows: List[Tuple[int, str, bool, Optional[float]]] = []
     for thread in _project_topic_ids(channel, project, home):
         record = _topic_open(channel, thread)
         if record is None:
@@ -602,13 +604,14 @@ def _topic_rows(channel: Any, project: Any, *,
         full = bool(facts["full"])
         line = (_full_topic_line(thread, facts) if full
                 else _short_topic_line(thread, facts))
-        rows.append((thread, line, full))
+        rows.append((thread, line, full, facts.get("active_stamp")))
     return rows
 
 
 def topic_lines(channel: Any, project: Any, *, now: Optional[float] = None) -> List[str]:
     """One rendered line per open topic of *project*, built from the store on each call."""
-    return [line for _thread, line, _full in _topic_rows(channel, project, now=now)]
+    return [line for _thread, line, _full, _stamp
+            in _topic_rows(channel, project, now=now)]
 
 
 def render_topic_table(channel: Any, project: Any, *,
@@ -619,18 +622,16 @@ def render_topic_table(channel: Any, project: Any, *,
     if not rows:
         return header + "\nno open topics."
     cap = OVERVIEW_CAP
-    selected: List[Tuple[str, bool]] = []
-    used = len(header)
-    for _thread, line, full in rows:
-        cost = 3 + len(line)                       # "\n- " + line
-        if used + cost > cap:
-            break
-        selected.append((line, full))
-        used += cost
-    dropped = len(rows) - len(selected)
-    short_count = sum(1 for _line, full in selected if not full)
+    selected = list(range(len(rows)))
 
-    def note_for(short_n: int, dropped_n: int) -> str:
+    def row_cost(index: int) -> int:
+        return 3 + len(rows[index][1])             # "\n- " + line
+
+    used = len(header) + sum(row_cost(index) for index in selected)
+
+    def note_for() -> str:
+        short_n = sum(1 for index in selected if not rows[index][2])
+        dropped_n = len(rows) - len(selected)
         bits = []
         if short_n:
             bits.append(f"{short_n} older topic(s) shown as a short line")
@@ -638,15 +639,19 @@ def render_topic_table(channel: Any, project: Any, *,
             bits.append(f"{dropped_n} older topic(s) not shown")
         return ("Topic overview shortened: " + "; ".join(bits) + ".") if bits else ""
 
-    note = note_for(short_count, dropped)
-    while note and used + 1 + len(note) > cap and selected:
-        line, full = selected.pop()
-        used -= 3 + len(line)
-        if not full:
-            short_count -= 1
-        dropped += 1
-        note = note_for(short_count, dropped)
-    lines = [f"- {line}" for line, _full in selected]
+    note = note_for()
+    while selected and used + (1 + len(note) if note else 0) > cap:
+        # Prefer dropping old idle short lines; only when none are left drop the oldest
+        # full line by activity, so active/recent topics at the tail are kept (#1024 review).
+        idle = [index for index in selected if not rows[index][2]]
+        pool = idle or selected
+        victim = min(pool, key=lambda index: (
+            rows[index][3] if isinstance(rows[index][3], (int, float))
+            else float("-inf"), index))
+        selected.remove(victim)
+        used -= row_cost(victim)
+        note = note_for()
+    lines = [f"- {rows[index][1]}" for index in selected]
     if note:
         lines.append(note)
     return header + "\n" + "\n".join(lines)
@@ -674,6 +679,7 @@ def _linked_items(record: Dict[str, Any]) -> List[Tuple[str, int]]:
 
 def _topic_questions(channel: Any, record: Dict[str, Any], home: Any,
                      thread: int) -> List[str]:
+    from swarmly.github.monitor_text import safe_excerpt, safe_title
     items = _topic_items(record)[1]
     linked = _linked_items(record)
     out: List[str] = []
@@ -699,7 +705,9 @@ def _topic_questions(channel: Any, record: Dict[str, Any], home: Any,
             text = opened.split(":", 1)[1].strip()
         else:
             text = owes
-        line = f"{row_item}: {text}" if row_item else text
+        text = safe_excerpt(text, limit=240)
+        item_safe = safe_title(row_item, limit=32)
+        line = f"{item_safe}: {text}" if item_safe else text
         if line and line not in out:
             out.append(line)
     store = getattr(getattr(channel, "state_link", None), "store", None)
@@ -713,7 +721,8 @@ def _topic_questions(channel: Any, record: Dict[str, Any], home: Any,
                 continue
             if str(report.get("status") or "").strip().lower() != "question":
                 continue
-            text = f"#{number}: " + str(report.get("text") or "").strip()
+            text = f"#{number}: " + safe_excerpt(
+                str(report.get("text") or ""), limit=240)
             if text not in out:
                 out.append(text)
     return out
@@ -872,7 +881,7 @@ def route_candidates(channel: Any, project: Any, *, issue_title: str = "",
             reasons.append("filed from this topic")
         for number in _tracking_numbers(record):
             if re.search(rf"#{number}\b", issue_text) \
-                    or f"/issues/{number}" in issue_text:
+                    or re.search(rf"/issues/{number}(?!\d)", issue_text, re.I):
                 reasons.append(f"same tracking issue #{number}")
                 break
         topic_text = [str(record.get("subject") or "")]

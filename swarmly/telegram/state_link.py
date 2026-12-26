@@ -1726,7 +1726,8 @@ class StateLink:
                     topic, lines, ops.repo_for(topic)
                     or self.registry._repo(thread_id) or "")
                 from swarmly.state.links import SubjectLine, describe_line
-                admin_source = str(by or "").strip().lower().startswith("admin:")
+                by_text = str(by or "").strip().lower()
+                admin_source = by_text == "admin" or by_text.startswith("admin:")
                 coordinators = ({K.norm(x) for x in
                                  self._topic_coordinator_aliases(chat_id, thread_id)}
                                 if not admin_source else set())
@@ -2042,8 +2043,10 @@ class StateLink:
                 actor = str(value.get("by") or alias).strip()
                 from swarmly.state.links import SubjectLine
                 only_subject = bool(lines) and all(isinstance(l, SubjectLine) for l in lines)
+                actor_low = actor.lower()
+                actor_admin = actor_low == "admin" or actor_low.startswith("admin:")
                 if not actor or len(actor) > 64 or any(ch.isspace() for ch in actor) \
-                        or (actor.lower().startswith("admin:") and not only_subject):
+                        or (actor_admin and not only_subject):
                     actor = alias
                 handles = [str(h) for h in value.get("handles") or () if str(h)]
                 ok = await self._apply_topic_lines(chat, topic, lines, handles, actor,
