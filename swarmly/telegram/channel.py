@@ -96,6 +96,7 @@ from swarmly.telegram import control as control_mod
 from swarmly.telegram.control_center import ControlCenter
 from swarmly.telegram.control_press import PressPolicy
 from swarmly.telegram import control_press as press_mod
+from swarmly.telegram.group_pacer import PRIORITY_HIGH, GroupPacer
 from swarmly.telegram import schedule_runner as schedule_mod
 from swarmly.telegram import schedule_commands as schedule_cmds
 from swarmly.telegram import snapshot as snapshot_mod
@@ -1059,13 +1060,17 @@ class AgentChannel:
         self._consecutive_agent_messages = 0
         self._loop_notice_sent = False
 
-        # pacing state
+        # pacing state: one shared pacer counts every group post (replies, cards, edits,
+        # pins and the state store) against the group window (#1038 slice 3)
         self._last_send = float("-inf")
-        self._sent_timestamps: List[float] = []
         self._send_lock = asyncio.Lock()
         self._topic_send_locks: Dict[Any, asyncio.Lock] = {}   # parallel topics: per topic
         self._topic_paces: Dict[Any, Dict[str, Any]] = {}
-        self._flood_until = float("-inf")     # Telegram's flood wait (429) holds every topic
+        self._group_pacer = GroupPacer(
+            clock=lambda: self._clock(),
+            sleep=lambda seconds: self._sleep(seconds),
+            limit=GROUP_MESSAGES_PER_MINUTE,
+            gap=lambda: GROUP_MIN_GAP_SECONDS if self._turn_slots is not None else 0.0)
         self.last_sent_message_id: Optional[int] = None
         self.last_first_message_id: Optional[int] = None   # part 1 of the latest send()
         # Telegram messages this bot took a turn on: a bus mirror of one is not run twice.
@@ -4091,8 +4096,9 @@ class AgentChannel:
         edit = getattr(self.bot, "edit_message_text", None)
         if message_id is not None and edit is not None:
             try:
-                await edit(text=body, chat_id=int(chat_id), message_id=int(message_id),
-                           parse_mode=None, disable_web_page_preview=True)
+                await self._paced_bot_call(
+                    edit, text=body, chat_id=int(chat_id), message_id=int(message_id),
+                    parse_mode=None, disable_web_page_preview=True)
                 return
             except Exception as exc:                       # noqa: BLE001 - fall back to a post
                 if "message is not modified" in str(exc).lower():
@@ -7337,7 +7343,9 @@ class AgentChannel:
                                # #480: a card the dashboard replaced is swept like any other
                                # post of this bot's in Swarm pulse; the current one is kept.
                                note=lambda message_id: self.note_pulse_post(
-                                   int(chat_id), message_id, thread))
+                                   int(chat_id), message_id, thread),
+                               call=lambda method, **kwargs: self._paced_bot_call(
+                                   method, **kwargs))
         self._control_center = centre
         return centre
 
@@ -8598,10 +8606,11 @@ class AgentChannel:
         if not chat_id:
             raise ControlRefused(f"{label}: this bot has nowhere to post the picker")
         with _api_kind("control"):
-            sent = await bot.send_message(**self._control_post(
-                chat_id, thread_id,
-                text=control_mod.picker_text(action, self.config.identity.alias, target),
-                disable_web_page_preview=True, reply_markup=markup))
+            sent = await self._paced_bot_call(
+                bot.send_message, **self._control_post(
+                    chat_id, thread_id,
+                    text=control_mod.picker_text(action, self.config.identity.alias, target),
+                    disable_web_page_preview=True, reply_markup=markup))
         self._note_control_post(chat_id, thread_id, sent)
         return f"{label}: {len(choices)} choice(s) offered"
 
@@ -8670,9 +8679,10 @@ class AgentChannel:
             markup = {"inline_keyboard": rows}
         try:
             with _api_kind("control"):
-                sent = await bot.send_message(**self._control_post(
-                    chat_id, thread_id, text=decision.text, disable_web_page_preview=True,
-                    reply_markup=markup))
+                sent = await self._paced_bot_call(
+                    bot.send_message, **self._control_post(
+                        chat_id, thread_id, text=decision.text, disable_web_page_preview=True,
+                        reply_markup=markup))
         except Exception:                      # noqa: BLE001 - the answer still stands
             logger.warning("control centre: could not post the confirm button", exc_info=True)
         else:
@@ -10202,9 +10212,10 @@ class AgentChannel:
         if ref is not None and edit is not None:
             try:
                 with _api_kind("pulse"):
-                    await edit(text=Redactor.from_config(self.config).text(line), chat_id=chat,
-                               message_id=ref[2], parse_mode=None,
-                               disable_web_page_preview=True)
+                    await self._paced_bot_call(
+                        edit, text=Redactor.from_config(self.config).text(line), chat_id=chat,
+                        message_id=ref[2], parse_mode=None,
+                        disable_web_page_preview=True)
                 return "edited"
             except Exception as exc:                   # noqa: BLE001 - replaced below
                 if "not modified" in str(exc).lower():
@@ -18561,7 +18572,7 @@ class AgentChannel:
                     }
                     if inbox_tid:
                         send_kw["message_thread_id"] = int(inbox_tid)
-                    sent_msg = await bot.send_message(**send_kw)
+                    sent_msg = await self._paced_bot_call(bot.send_message, **send_kw)
                     got = getattr(sent_msg, "message_id", None)
                     message_id = int(got) if isinstance(got, int) else None
                     delivered = True
@@ -22305,7 +22316,7 @@ class AgentChannel:
         if card.thread_id is not None:
             kwargs["message_thread_id"] = int(card.thread_id)
         try:
-            sent = await bot.send_message(**kwargs)
+            sent = await self._paced_bot_call(bot.send_message, **kwargs)
         except Exception:                          # noqa: BLE001 - degrade, never go silent
             logger.warning("approval cards: the card for %s could not be sent",
                            card.request.binding, exc_info=True)
@@ -22342,11 +22353,12 @@ class AgentChannel:
         if bot is None or not card.message_id or not card.chat_id:
             return False
         try:
-            await bot.edit_message_text(chat_id=int(card.chat_id),
-                                        message_id=int(card.message_id),
-                                        text=self.format_outgoing(text),
-                                        reply_markup=self._markup(rows),
-                                        disable_web_page_preview=True)
+            await self._paced_bot_call(
+                bot.edit_message_text, chat_id=int(card.chat_id),
+                message_id=int(card.message_id),
+                text=self.format_outgoing(text),
+                reply_markup=self._markup(rows),
+                disable_web_page_preview=True)
         except Exception:                          # noqa: BLE001 - the card still stands
             logger.warning("approval cards: could not edit %s", card.message_id,
                            exc_info=True)
@@ -26432,7 +26444,7 @@ class AgentChannel:
             }
             try:
                 with _api_kind("other"):
-                    sent = await bot.send_message(**kwargs)
+                    sent = await self._paced_bot_call(bot.send_message, **kwargs)
             except Exception:                      # noqa: BLE001 - a link is best effort
                 logger.warning("admin inbox: could not post a link", exc_info=True)
                 return None
@@ -26462,7 +26474,8 @@ class AgentChannel:
             return "gone"
         if callable(getattr(bot, "edit_message_reply_markup", None)):
             try:
-                await bot.edit_message_reply_markup(
+                await self._paced_bot_call(
+                    bot.edit_message_reply_markup,
                     chat_id=int(chat), message_id=int(mid), reply_markup=None)
             except Exception:                      # noqa: BLE001
                 pass
@@ -26476,7 +26489,8 @@ class AgentChannel:
         done_text = str(rec.get("done_text") or "✅ Done.")
         if callable(getattr(bot, "edit_message_text", None)):
             try:
-                await bot.edit_message_text(
+                await self._paced_bot_call(
+                    bot.edit_message_text,
                     chat_id=int(chat), message_id=int(mid),
                     text=self.format_outgoing(done_text),
                     disable_web_page_preview=True)
@@ -26540,7 +26554,8 @@ class AgentChannel:
             if bot is not None and rec.get("message_id") is not None \
                     and callable(getattr(bot, "edit_message_text", None)):
                 try:
-                    await bot.edit_message_text(
+                    await self._paced_bot_call(
+                        bot.edit_message_text,
                         chat_id=int(rec["inbox_chat_id"]),
                         message_id=int(rec["message_id"]),
                         text=self.format_outgoing(body),
@@ -26820,7 +26835,8 @@ class AgentChannel:
         if bot is not None and chat_id and message_id is not None:
             if callable(getattr(bot, "edit_message_reply_markup", None)):
                 try:
-                    await bot.edit_message_reply_markup(
+                    await self._paced_bot_call(
+                        bot.edit_message_reply_markup,
                         chat_id=int(chat_id), message_id=int(message_id), reply_markup=None)
                 except Exception:                  # noqa: BLE001
                     pass
@@ -26833,7 +26849,8 @@ class AgentChannel:
                     deleted = False
             if not deleted and callable(getattr(bot, "edit_message_text", None)):
                 try:
-                    await bot.edit_message_text(
+                    await self._paced_bot_call(
+                        bot.edit_message_text,
                         chat_id=int(chat_id), message_id=int(message_id),
                         text=self.format_outgoing(collapsed_text),
                         reply_markup=None, disable_web_page_preview=True)
@@ -26854,7 +26871,8 @@ class AgentChannel:
         if (bot is not None and pointer_chat_id and pointer_message_id is not None
                 and pointer_text and callable(getattr(bot, "edit_message_text", None))):
             try:
-                await bot.edit_message_text(
+                await self._paced_bot_call(
+                    bot.edit_message_text,
                     chat_id=int(pointer_chat_id), message_id=int(pointer_message_id),
                     text=self.format_outgoing(pointer_text),
                     disable_web_page_preview=True)
@@ -27054,7 +27072,8 @@ class AgentChannel:
                     pass
             if callable(getattr(bot, "edit_message_text", None)):
                 try:
-                    await bot.edit_message_text(
+                    await self._paced_bot_call(
+                        bot.edit_message_text,
                         chat_id=int(msg_chat), message_id=int(msg_id),
                         text=self.format_outgoing("✅ Done."),
                         disable_web_page_preview=True)
@@ -27379,7 +27398,7 @@ class AgentChannel:
                 kwargs["message_thread_id"] = int(card.thread_id)
             try:
                 with _api_kind("other"):
-                    sent = await bot.send_message(**kwargs)
+                    sent = await self._paced_bot_call(bot.send_message, **kwargs)
             except Exception:                       # noqa: BLE001 - the words still go out
                 logger.warning("topic cards: could not post card %s", card.id, exc_info=True)
             else:
@@ -27403,7 +27422,8 @@ class AgentChannel:
             return
         try:
             with _api_kind("other"):
-                await bot.edit_message_text(
+                await self._paced_bot_call(
+                    bot.edit_message_text,
                     chat_id=int(card.chat_id), message_id=int(card.message_id),
                     text=self.format_outgoing(text),
                     reply_markup=self._markup(cards_mod.keyboard(card)),
@@ -27498,7 +27518,7 @@ class AgentChannel:
             if thread_id is not None:
                 kwargs["message_thread_id"] = int(thread_id)
             try:
-                sent = await bot.send_message(**kwargs)
+                sent = await self._paced_bot_call(bot.send_message, **kwargs)
                 mid = getattr(sent, "message_id", None)
                 return int(mid) if isinstance(mid, int) else None
             except Exception:                      # noqa: BLE001
@@ -28837,11 +28857,14 @@ class AgentChannel:
         if not callable(pin):
             return
         try:
-            await pin(chat_id=int(chat_id), message_id=int(message_id),
-                      disable_notification=True)
+            await self._paced_bot_call(pin, priority=PRIORITY_HIGH,
+                                       chat_id=int(chat_id), message_id=int(message_id),
+                                       disable_notification=True)
         except TypeError:
             try:
-                await pin(chat_id=int(chat_id), message_id=int(message_id))
+                await self._paced_bot_call(
+                    pin, priority=PRIORITY_HIGH,
+                    chat_id=int(chat_id), message_id=int(message_id))
             except Exception as exc:               # noqa: BLE001 - unpinned still exists
                 logger.warning("topics button: did not pin: %s", exc)
         except Exception as exc:                   # noqa: BLE001 - unpinned still exists
@@ -28858,8 +28881,9 @@ class AgentChannel:
             unpin = getattr(self.bot, "unpin_chat_message", None)
             if callable(unpin) and old.get("message_id"):
                 try:
-                    await unpin(chat_id=int(old["chat_id"]),
-                                message_id=int(old["message_id"]))
+                    await self._paced_bot_call(
+                        unpin, chat_id=int(old["chat_id"]),
+                        message_id=int(old["message_id"]))
                 except Exception:                  # noqa: BLE001 - best effort
                     logger.debug("topics button: could not unpin old message", exc_info=True)
         kwargs: Dict[str, Any] = {
@@ -28870,7 +28894,7 @@ class AgentChannel:
             "disable_web_page_preview": True,
         }
         try:
-            sent = await self.bot.send_message(**kwargs)
+            sent = await self._paced_bot_call(self.bot.send_message, **kwargs)
         except Exception:                          # noqa: BLE001 - a beat must not fail
             logger.warning("topics button: could not post the Topics message", exc_info=True)
             return ""
@@ -28898,7 +28922,8 @@ class AgentChannel:
         if not chat_id or not message_id:
             return ""
         try:
-            await self.bot.edit_message_text(
+            await self._paced_bot_call(
+                self.bot.edit_message_text,
                 chat_id=chat_id, message_id=message_id,
                 text=self.format_outgoing(text),
                 reply_markup=self._markup(rows),
@@ -33993,9 +34018,12 @@ class AgentChannel:
         return lock
 
     async def _pace(self, topic: Any = None) -> None:
-        """Keep sends apart. With parallel topics, ``min_seconds_between_messages`` and
-        ``max_messages_per_minute`` apply to each topic, and the whole group stays under
-        Telegram's ceiling of about 20 messages a minute."""
+        """Keep sends apart before a reply takes its shared group slot.
+
+        With parallel topics ``min_seconds_between_messages`` applies per topic; otherwise it
+        applies to the bot's own replies. The shared window itself (group cap, minimum gap and
+        flood holds across replies, cards, edits, pins and the state store) is the pacer's.
+        """
         if self._turn_slots is not None:
             await self._pace_topic(topic)
             return
@@ -34004,60 +34032,55 @@ class AgentChannel:
         gap = limit - (now - self._last_send)
         if gap > 0:
             await self._sleep(gap)
-        self._sent_timestamps = [t for t in self._sent_timestamps if self._clock() - t < 60]
-        max_rate = getattr(self.config.limits, "max_messages_per_minute", None) or self.config.limits.max_group_messages_per_minute
-        if len(self._sent_timestamps) >= max_rate:
-            await self._sleep(60 - (self._clock() - self._sent_timestamps[0]) + 0.1)
-            # Forget only what aged out: the rest of the window still counts.
-            self._sent_timestamps = [t for t in self._sent_timestamps if self._clock() - t < 60]
-        self._last_send = self._clock()
-        self._sent_timestamps.append(self._last_send)
+
+    def _stamp_outbound(self, topic: Any) -> None:
+        """Stamp the topic's and the bot-wide pacing clocks when a send takes its slot."""
+        now = self._clock()
+        state = self._topic_pace(topic)
+        state["last"] = now
+        state["stamps"].append(now)
+        self._last_send = now
+        if len(self._topic_paces) > _PACE_STATE_LIMIT:
+            self._prune_topic_paces()
 
     async def _pace_topic(self, topic: Any) -> None:
         state = self._topic_pace(topic)
-        gap = self.config.limits.min_seconds_between_messages - (self._clock() - state["last"])
-        if gap > 0:
-            await self._sleep(gap)
         max_rate = (getattr(self.config.limits, "max_messages_per_minute", None)
                     or self.config.limits.max_group_messages_per_minute)
         while True:         # no await between the last check and the stamps below
             now = self._clock()
             state["stamps"] = [t for t in state["stamps"] if now - t < 60]
-            self._sent_timestamps = [t for t in self._sent_timestamps if now - t < 60]
             waits = []
+            gap = self.config.limits.min_seconds_between_messages - (now - state["last"])
+            if gap > 0:
+                waits.append(gap)
             if len(state["stamps"]) >= max_rate:
                 waits.append(60 - (now - state["stamps"][0]) + 0.1)
-            if len(self._sent_timestamps) >= GROUP_MESSAGES_PER_MINUTE:
-                waits.append(60 - (now - self._sent_timestamps[0]) + 0.1)
-            if self._sent_timestamps and now - self._sent_timestamps[-1] < GROUP_MIN_GAP_SECONDS:
-                waits.append(GROUP_MIN_GAP_SECONDS - (now - self._sent_timestamps[-1]))
-            if self._flood_until > now:
-                waits.append(self._flood_until - now)
             if not waits:
                 break
             await self._sleep(max(waits))
-        state["last"] = self._last_send = self._clock()
-        state["stamps"].append(state["last"])
-        self._sent_timestamps.append(state["last"])
-        if len(self._topic_paces) > _PACE_STATE_LIMIT:
-            self._prune_topic_paces()
 
-    async def _pace_group(self) -> None:
-        """Wait for, and take, a slot under the group's gap and cap only (a retry)."""
-        while True:         # no await between the last check and the stamp below
-            now = self._clock()
-            self._sent_timestamps = [t for t in self._sent_timestamps if now - t < 60]
-            waits = []
-            if len(self._sent_timestamps) >= GROUP_MESSAGES_PER_MINUTE:
-                waits.append(60 - (now - self._sent_timestamps[0]) + 0.1)
-            if self._sent_timestamps and now - self._sent_timestamps[-1] < GROUP_MIN_GAP_SECONDS:
-                waits.append(GROUP_MIN_GAP_SECONDS - (now - self._sent_timestamps[-1]))
-            if self._flood_until > now:
-                waits.append(self._flood_until - now)
-            if not waits:
-                break
-            await self._sleep(max(waits))
-        self._sent_timestamps.append(self._clock())
+    async def _paced_bot_call(self, method: Any, *, priority: int = PRIORITY_HIGH,
+                              topic: Any = None, **kwargs: Any) -> Any:
+        """One bot API call under the shared group pacer, waiting out any flood control."""
+        waited = 0.0
+        while True:
+            await self._group_pacer.acquire(priority)
+            if topic is not None:
+                self._stamp_outbound(topic)
+            try:
+                return await method(**kwargs)
+            except Exception as exc:               # noqa: BLE001 - flood handled here
+                retry = getattr(exc, "retry_after", None)
+                if not isinstance(retry, (int, float)) or isinstance(retry, bool):
+                    raise
+                wait = min(float(retry) + 1.0, 60.0)
+                if waited + wait > FLOOD_WAIT_BUDGET_SECONDS:
+                    raise RuntimeError("send failed repeatedly under Telegram flood "
+                                       "control") from exc
+                waited += wait
+                self._group_pacer.note_flood(wait)
+                logger.warning("flood control: waiting %.1fs (%.0fs so far)", wait, waited)
 
     def _prune_topic_paces(self) -> None:
         """Forget the pacing state of topics idle for over a minute. Their send locks stay:
@@ -34619,6 +34642,8 @@ class AgentChannel:
         if on_attempt is not None:
             on_attempt()  # persisted immediately before the first possible network send
         if self._sender is not None:
+            await self._group_pacer.acquire(PRIORITY_HIGH)
+            self._stamp_outbound((destination, thread_id))
             result = await _maybe_await(self._sender(payload, reply_to_message_id))
         elif self.bot is not None:
             try:
@@ -34731,36 +34756,24 @@ class AgentChannel:
     async def _post(self, payload: str, reply_to_message_id: Optional[int],
                     entities: Optional[List[Dict[str, Any]]], plain: bool, destination: int,
                     thread_id: Optional[int], silent: bool) -> Any:
-        from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
-        waited = 0.0
-        while True:
-            try:
-                return await self.bot.send_message(
-                    chat_id=destination,
-                    text=payload,
-                    parse_mode=None if plain else "HTML",
-                    reply_to_message_id=reply_to_message_id,
-                    disable_web_page_preview=True,
-                    entities=entities or None,
-                    message_thread_id=thread_id,
-                    disable_notification=silent or None,
-                )
-            except TelegramBadRequest as exc:
-                if thread_id is not None and _is_topic_gone(exc):
-                    raise TopicGone() from exc
-                raise
-            except TelegramRetryAfter as exc:
-                wait = min(float(exc.retry_after) + 1.0, 60.0)
-                if waited + wait > FLOOD_WAIT_BUDGET_SECONDS:
-                    raise RuntimeError("send failed repeatedly under Telegram flood "
-                                       "control") from exc
-                waited += wait
-                # Telegram's flood wait covers the whole bot: hold the other topics too.
-                self._flood_until = max(self._flood_until, self._clock() + wait)
-                logger.warning("flood control: waiting %.1fs (%.0fs so far)", wait, waited)
-                await self._sleep(wait)
-                if self._turn_slots is not None:
-                    await self._pace_group()    # the retry is a post too: gap and cap
+        from aiogram.exceptions import TelegramBadRequest
+        try:
+            return await self._paced_bot_call(
+                self.bot.send_message, priority=PRIORITY_HIGH,
+                topic=(destination, thread_id),
+                chat_id=destination,
+                text=payload,
+                parse_mode=None if plain else "HTML",
+                reply_to_message_id=reply_to_message_id,
+                disable_web_page_preview=True,
+                entities=entities or None,
+                message_thread_id=thread_id,
+                disable_notification=silent or None,
+            )
+        except TelegramBadRequest as exc:
+            if thread_id is not None and _is_topic_gone(exc):
+                raise TopicGone() from exc
+            raise
 
     def running_model_and_effort(self) -> Tuple[Optional[str], Optional[str]]:
         """The model and effort this bot's next turn really runs at.

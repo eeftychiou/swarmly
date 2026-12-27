@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 
 from swarmly.state import keys as K
 from swarmly.state.telegram_store import Pinned, Posted, TelegramIO, TelegramStore
+from swarmly.telegram.group_pacer import PRIORITY_BULK, PRIORITY_HIGH
 
 if TYPE_CHECKING:  # pragma: no cover
     from swarmly.telegram.channel import AgentChannel, ChannelEvent
@@ -129,17 +130,40 @@ class ChannelIO(TelegramIO):
         chat = int(self.channel.config.identity.home_channel_id or 0)
         return chat, await self.channel._ensure_pulse_topic()
 
-    async def _call(self, method: Any, **kwargs: Any) -> Any:
-        """One Bot API call, waiting out Telegram's flood control (``retry_after``)."""
+    def _pacer(self) -> Any:
+        return getattr(self.channel, "_group_pacer", None)
+
+    @staticmethod
+    def _priority(text: str) -> int:
+        """Lease writes go first; every other state post is bulk traffic (#1038)."""
+        try:
+            from swarmly.telegram.wire import parse_message
+            envelope, _body = parse_message(text or "")
+            ref = str(envelope.ref or "")
+        except Exception:                              # noqa: BLE001 - unknown is bulk
+            ref = ""
+        return PRIORITY_HIGH if ref == "lease" or ref.startswith("lease/") else PRIORITY_BULK
+
+    async def _call(self, method: Any, *, priority: int = PRIORITY_BULK,
+                    **kwargs: Any) -> Any:
+        """One Bot API call under the shared pacer, waiting out flood control."""
+        pacer = self._pacer()
         for attempt in range(RETRIES + 1):
+            if pacer is not None:
+                await pacer.acquire(priority)
             try:
                 return await method(**kwargs)
             except Exception as exc:                   # noqa: BLE001 - re-raised below
                 wait = getattr(exc, "retry_after", None)
-                if not isinstance(wait, (int, float)) or attempt == RETRIES:
+                if not isinstance(wait, (int, float)) or isinstance(wait, bool) \
+                        or attempt == RETRIES:
                     raise
+                wait_s = float(wait) + 0.5
                 logger.info("state: Telegram asks to wait %ss", wait)
-                await asyncio.sleep(float(wait) + 0.5)
+                if pacer is not None:
+                    pacer.note_flood(wait_s)
+                else:
+                    await asyncio.sleep(wait_s)
         raise RuntimeError("unreachable")
 
     async def _pulse_place(self) -> Any:
@@ -150,11 +174,12 @@ class ChannelIO(TelegramIO):
             raise RuntimeError("no Swarm pulse topic yet; the coordinator opens one")
         return chat, topic
 
-    async def _post(self, method: Any, chat: int, topic: int, **kwargs: Any) -> Any:
+    async def _post(self, method: Any, chat: int, topic: int, *,
+                    priority: int = PRIORITY_BULK, **kwargs: Any) -> Any:
         try:
             with _api_kind("state"):
-                return await self._call(method, chat_id=chat, message_thread_id=topic,
-                                        **kwargs)
+                return await self._call(method, priority=priority,
+                                        chat_id=chat, message_thread_id=topic, **kwargs)
         except Exception as exc:                       # noqa: BLE001 - re-raised
             if "thread not found" in str(exc).lower():
                 gone = getattr(self.channel, "pulse_topic_gone", None)
@@ -165,7 +190,8 @@ class ChannelIO(TelegramIO):
     async def post_line(self, text: str) -> Posted:
         self._write_guard()
         chat, topic = await self._pulse_place()
-        sent = await self._post(self.channel.bot.send_message, chat, topic, text=text,
+        sent = await self._post(self.channel.bot.send_message, chat, topic,
+                                priority=self._priority(text), text=text,
                                 disable_notification=True, disable_web_page_preview=True,
                                 parse_mode=None)
         _note_pulse(self.channel, chat, int(sent.message_id), topic)
@@ -176,6 +202,7 @@ class ChannelIO(TelegramIO):
         from aiogram.types import BufferedInputFile
         chat, topic = await self._pulse_place()
         sent = await self._post(self.channel.bot.send_document, chat, topic,
+                                priority=self._priority(caption),
                                 document=BufferedInputFile(data, name), caption=caption,
                                 disable_notification=True, parse_mode=None)
         # Kept while it is the pinned snapshot; swept once a newer one replaces it.
@@ -186,14 +213,16 @@ class ChannelIO(TelegramIO):
         self._write_guard()
         chat, _ = await self._place()
         with _api_kind("state"):
-            await self.channel.bot.pin_chat_message(chat_id=chat, message_id=message_id,
-                                                    disable_notification=True)
+            await self._call(self.channel.bot.pin_chat_message, priority=PRIORITY_BULK,
+                             chat_id=chat, message_id=message_id,
+                             disable_notification=True)
 
     async def unpin(self, message_id: int) -> None:
         self._write_guard()
         chat, _ = await self._place()
         with _api_kind("state"):
-            await self.channel.bot.unpin_chat_message(chat_id=chat, message_id=message_id)
+            await self._call(self.channel.bot.unpin_chat_message, priority=PRIORITY_BULK,
+                             chat_id=chat, message_id=message_id)
 
     async def pinned(self) -> Optional[Pinned]:
         chat, _ = await self._place()
