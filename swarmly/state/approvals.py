@@ -906,61 +906,105 @@ def is_denied(store: Any, repo: str, number: int) -> bool:
     return _record_decision(approval_record(store, repo, number)) is False
 
 
+async def record_approvals(store: Any, requests: Sequence[Dict[str, Any]]
+                           ) -> List[bool]:
+    """Record several approvals in one batched store write (#1038), per-item results.
+
+    Each request names ``repo``, ``number`` and optionally ``by``, ``source``, ``at``,
+    ``inherited_from`` and ``from_message``; the result at each index is what
+    :func:`record_approval` would return for that item, and CAS conflicts fall back to
+    reading the stored decision as before.
+    """
+    if not requests:
+        return []
+    if store is None or not getattr(store, "ready", False):
+        return [False] * len(requests)
+    try:
+        await store.refresh()
+    except Exception:                              # noqa: BLE001 - fail closed
+        return [False] * len(requests)
+    results: List[Optional[bool]] = [None] * len(requests)
+    pending: List[Tuple[int, str, Dict[str, Any]]] = []
+    for index, request in enumerate(requests):
+        repo_s = str(request.get("repo") or "").strip()
+        try:
+            num = int(request.get("number"))
+        except (TypeError, ValueError):
+            results[index] = False
+            continue
+        if not repo_s or "/" not in repo_s or num <= 0:
+            results[index] = False
+            continue
+        source_raw = request.get("source", "admin-message")
+        source = "admin-message" if source_raw is None else str(source_raw)
+        key = K.approval(repo_s, num)
+        try:
+            existing = store.read(key)
+        except Exception:                          # noqa: BLE001 - fail closed
+            results[index] = False
+            continue
+        decision = _record_decision(existing)
+        if decision is True:
+            results[index] = True
+            continue
+        if decision is False and source in _AUTOMATIC_SOURCES:
+            results[index] = False
+            continue
+        record: Dict[str, Any] = {
+            "approved": True,
+            "repo": repo_s.lower(),
+            "number": num,
+            "by": str(request.get("by") or ""),
+            "source": source,
+        }
+        if request.get("at"):
+            record["at"] = str(request["at"])
+        if request.get("inherited_from"):
+            record["inherited_from"] = str(request["inherited_from"])
+        if request.get("from_message"):
+            record["from_message"] = dict(request["from_message"])
+        pending.append((index, key, record))
+    failed: List[Tuple[int, str, Dict[str, Any]]] = []
+    if pending:
+        try:
+            written = await store.write_many([(key, record)
+                                              for _index, key, record in pending])
+        except Exception:                          # noqa: BLE001 - approval write never fatal
+            logger.warning("approvals: could not record %d approval(s)", len(pending),
+                           exc_info=True)
+            written = []
+        if written:
+            for (index, _key, _record), result in zip(pending, written):
+                results[index] = bool(getattr(result, "applied", False))
+            failed = [item for item, result in zip(pending, written)
+                      if not getattr(result, "applied", False)]
+        else:
+            for index, _key, _record in pending:
+                results[index] = False
+            failed = []
+        if failed:
+            try:
+                await store.refresh()
+            except Exception:                      # noqa: BLE001
+                pass
+            for index, key, _record in failed:
+                try:
+                    results[index] = _record_decision(store.read(key)) is True
+                except Exception:                  # noqa: BLE001 - unreadable fails closed
+                    results[index] = False
+    return [bool(result) for result in results]
+
+
 async def record_approval(store: Any, repo: str, number: int, *, by: str = "",
                           source: str = "admin-message", at: str = "",
                           inherited_from: str = "",
                           from_message: Optional[Dict[str, Any]] = None) -> bool:
     """Record the admin's approval for ``repo#number``; True when it is now approved."""
-    if store is None or not getattr(store, "ready", False):
-        return False
-    repo_s = str(repo or "").strip()
-    try:
-        num = int(number)
-    except (TypeError, ValueError):
-        return False
-    if not repo_s or "/" not in repo_s or num <= 0:
-        return False
-    key = K.approval(repo_s, num)
-    try:
-        await store.refresh()
-        existing = store.read(key)
-    except Exception:                              # noqa: BLE001 - fail closed
-        return False
-    decision = _record_decision(existing)
-    if decision is True:
-        return True
-    if decision is False and source in _AUTOMATIC_SOURCES:
-        return False
-    record = {
-        "approved": True,
-        "repo": repo_s.lower(),
-        "number": num,
-        "by": str(by or ""),
-        "source": str(source or ""),
-    }
-    if at:
-        record["at"] = str(at)
-    if inherited_from:
-        record["inherited_from"] = str(inherited_from)
-    if from_message:
-        record["from_message"] = dict(from_message)
-    try:
-        result = await store.write(key, record)
-    except Exception:                              # noqa: BLE001 - approval write never fatal
-        logger.warning("approvals: could not record approval for %s#%s", repo_s, num,
-                       exc_info=True)
-        return False
-    if result.applied:
-        return True
-    try:
-        await store.refresh()
-    except Exception:                              # noqa: BLE001
-        pass
-    try:
-        existing = store.read(key)
-    except Exception:                              # noqa: BLE001 - unreadable fails closed
-        return False
-    return _record_decision(existing) is True
+    outcomes = await record_approvals(store, [{
+        "repo": repo, "number": number, "by": by, "source": source, "at": at,
+        "inherited_from": inherited_from, "from_message": from_message,
+    }])
+    return bool(outcomes and outcomes[0])
 
 
 async def record_denial(store: Any, repo: str, number: int, *, by: str = "",

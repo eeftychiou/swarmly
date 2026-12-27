@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import TYPE_CHECKING, Any, Callable, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 from swarmly.state import keys as K
 from swarmly.state.approvals import is_approved, parse_github_item
@@ -310,14 +310,13 @@ class RegistryOps:
             link.assignees = [a for a in link.assignees if K.norm(a.agent) != K.norm(alias)]
         return f"{alias} unlinked"
 
-    async def save(self, thread: int, topic: Topic) -> bool:
+    @staticmethod
+    def _save_data(topic: Topic) -> Dict[str, Any]:
         # A full round trip validates every nested record, not just the topic's own fields:
         # a bad link written here would make the record unreadable for everyone after.
-        data = Topic.from_dict(topic.to_dict()).to_dict()
-        result = await self.store.write(K.topic(thread), data)
-        if not result.applied:
-            logger.info("registry: topic/%s not written: %s", thread, result.reason)
-            return False
+        return Topic.from_dict(topic.to_dict()).to_dict()
+
+    async def _clear_waiting_for_topic(self, topic: Topic) -> None:
         # #980: an open work link satisfies an approved item's waiting-for-topic mark.
         from swarmly.state import approvals as approvals_mod
         for link in topic.links:
@@ -326,4 +325,29 @@ class RegistryOps:
             item = parse_github_item(link.ref)
             if item is not None:
                 await approvals_mod.clear_waiting(self.store, item[0], item[1])
+
+    async def save(self, thread: int, topic: Topic) -> bool:
+        data = self._save_data(topic)
+        result = await self.store.write(K.topic(thread), data)
+        if not result.applied:
+            logger.info("registry: topic/%s not written: %s", thread, result.reason)
+            return False
+        await self._clear_waiting_for_topic(topic)
         return True
+
+    async def save_many(self, topics: List[Tuple[int, Topic]]) -> List[bool]:
+        """Save several topic records together as one batched store write (#1038)."""
+        if not topics:
+            return []
+        items = [(K.topic(int(thread)), self._save_data(topic))
+                 for thread, topic in topics]
+        results = await self.store.write_many(items)
+        saved: List[bool] = []
+        for (thread, topic), result in zip(topics, results):
+            if not result.applied:
+                logger.info("registry: topic/%s not written: %s", thread, result.reason)
+                saved.append(False)
+                continue
+            saved.append(True)
+            await self._clear_waiting_for_topic(topic)
+        return saved

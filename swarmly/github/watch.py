@@ -2059,6 +2059,52 @@ class GitHubWatcher:
                            repo, number, exc_info=True)
             return False
 
+    async def _record_inherited_approvals(self, project: Any,
+                                          raws: List[Dict[str, Any]]) -> int:
+        """Record inherited approvals for a set of new items in one batched write (#1038)."""
+        from swarmly.state import approvals as approvals_mod
+        channel = self.channel
+        store = getattr(getattr(channel, "state_link", None), "store", None) \
+            if channel is not None else None
+        if store is None or not getattr(store, "ready", False) or not raws:
+            return 0
+        repo = str(getattr(project, "repo", "") or "").strip()
+        if not repo:
+            return 0
+        swarm_logins = set(self._swarm_logins())
+        try:
+            await approvals_mod.ensure_legacy_approvals(store)
+        except Exception:                              # noqa: BLE001 - never fail a poll
+            logger.warning("approvals: legacy snapshot failed", exc_info=True)
+        requests: List[Dict[str, Any]] = []
+        for raw in raws:
+            try:
+                number = int(raw.get("number"))
+            except (TypeError, ValueError):
+                continue
+            if number <= 0:
+                continue
+            login = approvals_mod.author_login(raw)
+            parent = approvals_mod.inherits_approval(
+                store, repo, number, body=raw.get("body") or "", author=login,
+                swarm_logins=swarm_logins)
+            if parent is None:
+                continue
+            requests.append({
+                "repo": repo, "number": number, "by": f"github:{login}",
+                "source": "inherited", "at": _utc(),
+                "inherited_from": f"{repo.lower()}#{parent}",
+            })
+        if not requests:
+            return 0
+        try:
+            outcomes = await approvals_mod.record_approvals(store, requests)
+        except Exception:                              # noqa: BLE001 - never fail a poll
+            logger.warning("approvals: could not record inherited approvals",
+                           exc_info=True)
+            return 0
+        return sum(1 for ok in outcomes if ok)
+
     _PART_OF_NUM = re.compile(r"(?i)\bpart\s+of:?\s+#(\d+)\b")
     _BRANCH_ISSUE = re.compile(r"(?:^|/)(\d+)(?:-|_|$)")
 
@@ -2330,8 +2376,8 @@ class GitHubWatcher:
         # #967: swarm-authored children inherit an approved parent's approval through Part of
         # / Closes, decided by the author login (never a body signature). Record it before
         # any new item is triaged so a coordinator linking it is not refused.
-        for _detail, raw in issue_details + pr_details:
-            await self._record_inherited_approval(project, raw)
+        await self._record_inherited_approvals(
+            project, [raw for _detail, raw in issue_details + pr_details])
         baseline = self.state.monitor_baseline.get(pkey)
         if baseline is None:
             self.state.monitor_baseline[pkey] = {
