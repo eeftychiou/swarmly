@@ -21,13 +21,13 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Type
 
 from swarmly.state import keys as K
 from swarmly.telegram import snapshot as snapshot_mod
 from swarmly.telegram import topic_filter
-from swarmly.state.records import (AgentInTopic, Binding, Link, Profile, RecordError,
-                                   Topic, now_iso)
+from swarmly.state.records import (AgentInTopic, Binding, Link, Profile, Record, RecordError,
+                                   Topic, now_iso, same_modulo_new_defaults)
 
 if TYPE_CHECKING:  # pragma: no cover
     from swarmly.state.store import StateStore
@@ -163,18 +163,20 @@ class RegistryShadow:
         """Write what changed, in one batch (§1b); returns the keys written."""
         await store.refresh()
         changes: Dict[str, Dict[str, Any]] = {}
-        self._changed(store, K.agent(self.alias, "profile"), self.profile().to_dict(), changes)
+        self._changed(store, K.agent(self.alias, "profile"), self.profile().to_dict(), changes,
+                      Profile)
         counted: Dict[str, tuple] = {}
         for thread, _name, context, _seen in self._topics():
             key = K.topic_agent(thread, self.alias)
-            self._changed(store, key, self._agent_in_topic(store, thread, context), changes)
+            self._changed(store, key, self._agent_in_topic(store, thread, context), changes,
+                          AgentInTopic)
             pending = self.turns.get(context or str(thread), 0)
             if pending:
                 counted[key] = (context or str(thread), pending)
         if store.holds_lease():
             for thread, name, context, seen in self._topics():
                 self._changed(store, K.topic(thread),
-                              self._topic(store, thread, name, context, seen), changes)
+                              self._topic(store, thread, name, context, seen), changes, Topic)
         if not changes:
             return []
         written = []
@@ -190,9 +192,15 @@ class RegistryShadow:
 
     @staticmethod
     def _changed(store: "StateStore", key: str, value: Optional[Dict[str, Any]],
-                 changes: Dict[str, Dict[str, Any]]) -> None:
-        if value is not None and store.read(key) != value:
-            changes[key] = value
+                 changes: Dict[str, Dict[str, Any]], record_cls: Type[Record]) -> None:
+        if value is None:
+            return
+        current = store.read(key)
+        if current == value:
+            return
+        if current is not None and same_modulo_new_defaults(record_cls, current, value):
+            return
+        changes[key] = value
 
     def profile(self) -> Profile:
         config = self.channel.config
