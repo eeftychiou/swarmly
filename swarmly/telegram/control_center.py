@@ -117,8 +117,12 @@ class ControlCenter:
                  cards: Optional[Callable[[], Optional[Dict[str, int]]]] = None,
                  record: Optional[Callable[[int], Awaitable[Any]]] = None,
                  me_alias: str = "",
-                 note: Optional[Callable[[int], Any]] = None):
+                 note: Optional[Callable[[int], Any]] = None,
+                 call: Optional[Callable[..., Awaitable[Any]]] = None):
         self.bot = bot
+        #: Optional paced-call wrapper (``call(method, **kwargs)``) so every edit and pin
+        #: counts under the transport's shared group pacer (#1038).
+        self._call_wrapper = call
         #: This bot's own @username, so a pin it did not send is recognised as a failover's.
         self.me_username = str(me_username or "").lstrip("@").strip()
         self.chat_id = int(chat_id)
@@ -235,11 +239,16 @@ class ControlCenter:
             return {"inline_keyboard": rows}
         return InlineKeyboardMarkup(inline_keyboard=rows)
 
+    async def _paced(self, method: Any, **kwargs: Any) -> Any:
+        if self._call_wrapper is not None:
+            return await self._call_wrapper(method, **kwargs)
+        return await method(**kwargs)
+
     async def _create(self, text: str) -> Refreshed:
-        sent = await self.bot.send_message(chat_id=self.chat_id, text=text,
-                                           message_thread_id=self.thread_id,
-                                           disable_web_page_preview=True,
-                                           reply_markup=self.reply_markup())
+        sent = await self._paced(self.bot.send_message, chat_id=self.chat_id, text=text,
+                                 message_thread_id=self.thread_id,
+                                 disable_web_page_preview=True,
+                                 reply_markup=self.reply_markup())
         message_id = getattr(sent, "message_id", None)
         self.message_id = message_id
         self.last_text = text
@@ -267,7 +276,8 @@ class ControlCenter:
         try:
             # A pin is per chat: Telegram pins the message where it lives, so the topic does
             # not need naming here.
-            await pin(chat_id=self.chat_id, message_id=message_id, disable_notification=True)
+            await self._paced(pin, chat_id=self.chat_id, message_id=message_id,
+                              disable_notification=True)
         except Exception as exc:                       # noqa: BLE001 - an unpinned dashboard
             logger.warning("control center: the dashboard did not pin: %s", exc)
 
@@ -285,7 +295,7 @@ class ControlCenter:
         if unpin is None:
             return
         try:
-            await unpin(chat_id=self.chat_id, message_id=message_id)
+            await self._paced(unpin, chat_id=self.chat_id, message_id=message_id)
             logger.info("control center: retired the previous dashboard (%s)", message_id)
         except Exception as exc:                       # noqa: BLE001 - the press check covers it
             logger.warning("control center: could not retire the previous dashboard: %s", exc)
@@ -293,9 +303,10 @@ class ControlCenter:
     async def _edit(self, text: str, *, taken: bool = False) -> Refreshed:
         assert self.message_id is not None
         try:
-            await self.bot.edit_message_text(chat_id=self.chat_id, message_id=self.message_id,
-                                             text=text, disable_web_page_preview=True,
-                                             reply_markup=self.reply_markup())
+            await self._paced(self.bot.edit_message_text, chat_id=self.chat_id,
+                              message_id=self.message_id, text=text,
+                              disable_web_page_preview=True,
+                              reply_markup=self.reply_markup())
         except Exception as exc:                       # noqa: BLE001 - see the branches
             if _not_modified(exc):
                 self.last_text = text

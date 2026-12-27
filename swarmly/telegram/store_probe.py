@@ -209,6 +209,12 @@ class StoreProbe:
             state.results_event.clear()
             await state.results_event.wait()
 
+    async def _paced_call(self, method: Any, **kwargs: Any) -> Any:
+        paced = getattr(self.channel, "_paced_bot_call", None)
+        if callable(paced):
+            return await paced(method, **kwargs)
+        return await method(**kwargs)
+
     async def _post_file(self, state: Run, n: int) -> Tuple[int, str]:
         bot = self.channel.bot
         chat, topic = await self._place()
@@ -219,17 +225,17 @@ class StoreProbe:
         from aiogram.types import BufferedInputFile
         caption = format_message(Envelope(type=MessageType.NOTE, to="*", intent=INTENT,
                                           ref=state.run), f"step=snapshot n={n} sha={sha}")
-        sent = await bot.send_document(chat_id=chat, message_thread_id=topic,
-                                       document=BufferedInputFile(data,
-                                                                  f"probe-{state.run}-{n}.json"),
-                                       caption=caption, disable_notification=True)
+        sent = await self._paced_call(
+            bot.send_document, chat_id=chat, message_thread_id=topic,
+            document=BufferedInputFile(data, f"probe-{state.run}-{n}.json"),
+            caption=caption, disable_notification=True)
         # #480: a document posted straight through the bot never passes a send path, so it was
         # never recorded and never swept -- a /storetest left its files in Swarm pulse for good.
         note = getattr(self.channel, "note_pulse_post", None)
         if callable(note):
             note(chat, int(sent.message_id), topic)
-        await bot.pin_chat_message(chat_id=chat, message_id=sent.message_id,
-                                   disable_notification=True)
+        await self._paced_call(bot.pin_chat_message, chat_id=chat,
+                               message_id=sent.message_id, disable_notification=True)
         return sent.message_id, sha
 
     async def _pin_snapshot(self, state: Run) -> None:
@@ -247,7 +253,8 @@ class StoreProbe:
             return
         try:
             chat, _topic = await self._place()
-            await self.channel.bot.unpin_chat_message(chat_id=chat, message_id=state.pin_id)
+            await self._paced_call(self.channel.bot.unpin_chat_message, chat_id=chat,
+                                   message_id=state.pin_id)
         except Exception:                              # noqa: BLE001 - the admin can unpin
             logger.warning("store test %s: the probe file could not be unpinned", state.run,
                            exc_info=True)
