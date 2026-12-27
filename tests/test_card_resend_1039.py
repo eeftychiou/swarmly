@@ -9,12 +9,14 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from swarmly.state import approvals as approvals_mod
+from swarmly.state import keys as K
 from swarmly.telegram import admin_inbox as inbox_links
 from swarmly.telegram import topic_cards as cards_mod
 from tests.aio import run
 from tests.test_state_store import Clock as StoreClock, FakeGroup
 from tests.test_swarm_projects import _make_store_channel
 from tests.test_telegram_channel import GROUP
+from tests.test_topic_cards import flatten
 
 REPO = "o/r"
 HOME = GROUP
@@ -36,9 +38,15 @@ class CardBot:
         self.deleted = []
         self.next_id = 500
         self.flood_cards = 0
+        self.card_gate = None
 
     async def send_message(self, **kwargs):
         await asyncio.sleep(0)
+        if kwargs.get("reply_markup") is not None and self.card_gate is not None:
+            started, release = self.card_gate
+            self.card_gate = None
+            started.set()
+            await release.wait()
         if kwargs.get("reply_markup") is not None and self.flood_cards > 0:
             self.flood_cards -= 1
             from aiogram.exceptions import TelegramRetryAfter
@@ -195,6 +203,65 @@ class CardResendTests(unittest.TestCase):
         self.assertIsNone(dismissed.message_id)
         self.assertEqual([m for m in self.bot.sent
                           if m["reply_markup"] is not None], [])
+
+    def test_a_beat_during_an_in_flight_card_send_does_not_duplicate_it(self):
+        async def go():
+            await self.channel.state_link.store.start()
+            started, release = asyncio.Event(), asyncio.Event()
+            self.bot.card_gate = (started, release)
+            card = self._approval_card("in-flight-card")
+            sending = asyncio.ensure_future(self._create(card))
+            await started.wait()
+            await self.channel.state_link.beat()
+            release.set()
+            await sending
+            return card
+        card = run(go())
+        cards = [m for m in self.bot.sent if m["reply_markup"] is not None]
+        self.assertEqual(len(cards), 1)
+        self.assertEqual(card.message_id, cards[0]["id"])
+
+    def test_a_partially_decided_multi_item_card_is_posted_for_open_items_only(self):
+        async def go():
+            await self.channel.state_link.store.start()
+            card = self._approval_card("multi-card")
+            card.items = ["#12 Fix login (issue)", "#13 Second item (issue)"]
+            self.channel._topic_cards[card.id] = card
+            self.channel._save_topic_cards()
+            self.assertTrue(await self.channel.state_link.approve_item(
+                REPO, 12, by="admin:1", source="card"))
+            await self.channel.state_link.beat()
+            return card
+        card = run(go())
+        self.assertIsNotNone(card.message_id)
+        cards = [m for m in self.bot.sent if m["reply_markup"] is not None]
+        self.assertEqual(len(cards), 1)
+        labels = [label for label, _data in flatten(cards[0]["reply_markup"])]
+        self.assertTrue(any("#13" in str(label) for label in labels), labels)
+        self.assertFalse(any("#12" in str(label) for label in labels), labels)
+
+    def test_a_superseded_home_card_is_not_reposted_and_is_retired(self):
+        async def go():
+            store = self.channel.state_link.store
+            await store.start()
+            card = self._approval_card("superseded-card")
+            card.home_coordination = True
+            card.owner = "Hermes"
+            self.channel._topic_cards[card.id] = card
+            self.channel._save_topic_cards()
+            await store.write(K.home_card(card.id), {
+                "id": card.id, "project": "app", "repo": REPO,
+                "chat_id": GROUP, "thread_id": TOPIC, "title": card.title,
+                "items": list(card.items), "state": "superseded",
+                "owner": "Hermes", "created_at": 1.0, "updated_at": 2.0,
+            })
+            await store.refresh()
+            await self.channel.state_link.beat()
+            return card
+        card = run(go())
+        self.assertEqual([m for m in self.bot.sent if m["reply_markup"] is not None], [])
+        self.assertFalse(card.is_open)
+        self.assertEqual(card.state, cards_mod.HANDLED)
 
     def test_every_card_kind_without_a_message_id_is_posted_with_buttons_on_the_beat(self):
         async def go():

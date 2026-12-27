@@ -1451,6 +1451,8 @@ class AgentChannel:
         # choices), keyed by their short card id, kept across restarts beside the other state.
         self._topic_cards: Dict[str, cards_mod.Card] = self._load_topic_cards()
         self._topic_card_lock = asyncio.Lock()
+        #: #1039: cards whose post is in flight; the beat skips them so it cannot duplicate.
+        self._posting_topic_cards: Set[str] = set()
         self._admin_inbox_thread_id: Optional[int] = self._load_admin_inbox()
         self._admin_owed_card_id: Optional[str] = next(
             (cid for cid, c in self._topic_cards.items()
@@ -27264,14 +27266,11 @@ class AgentChannel:
                 continue
             if not getattr(card, "home_coordination", False):
                 continue
-            rec = self._home_card_record(card.id)
-            if not isinstance(rec, dict):
-                continue
-            state = str(rec.get("state") or "open")
-            if state == "open":
+            if not self._card_superseded(card):
                 continue
             card.state = cards_mod.HANDLED
             self._save_topic_cards()
+            await self._retire_card_fallback(card)
             await self._sync_card_inbox_link(card)
 
     async def _sync_admin_inbox(self, *, now: Optional[float] = None,
@@ -27382,6 +27381,33 @@ class AgentChannel:
             return cards_mod.render_move_pick(card)
         return cards_mod.render_suggestion(card, self.config.identity.alias)
 
+    @contextlib.contextmanager
+    def _card_posting(self, card_id: str):
+        """Mark one card's post in flight so the beat will not also post it (#1039)."""
+        added = card_id not in self._posting_topic_cards
+        if added:
+            self._posting_topic_cards.add(card_id)
+        try:
+            yield
+        finally:
+            if added:
+                self._posting_topic_cards.discard(card_id)
+
+    def _card_superseded(self, card: cards_mod.Card) -> bool:
+        """Whether the shared store says a home_coordination card was superseded (#1039)."""
+        rec = self._home_card_record(card.id)
+        if isinstance(rec, dict) and str(rec.get("state") or "open").strip().lower() != "open":
+            return True
+        project = (self.effective_projects().get(str(card.project or ""))
+                   if card.project else None)
+        if project is None:
+            return False
+        home_thread = project_home_topic(project)
+        if home_thread is None:
+            return False
+        return self._card_superseded_marker(card, project, int(card.chat_id),
+                                            int(home_thread))
+
     async def _post_topic_card(self, card: cards_mod.Card, text: str) -> Optional[int]:
         """Try to post *card* with its buttons under the shared pacer; None when refused."""
         rows = cards_mod.keyboard(card)
@@ -27432,7 +27458,7 @@ class AgentChannel:
                 try:
                     await self._paced_bot_call(
                         edit, chat_id=chat, message_id=int(fallback),
-                        text=self.format_outgoing("↳ Replaced by the card above."),
+                        text=self.format_outgoing("↳ Replaced by a newer card."),
                         reply_markup=None, disable_web_page_preview=True)
                     done = True
                 except Exception:                   # noqa: BLE001 - a cosmetic cleanup
@@ -27444,30 +27470,31 @@ class AgentChannel:
 
     async def _send_topic_card(self, card: cards_mod.Card, text: str) -> Optional[int]:
         """Post a card with its buttons; on failure keep it for the beat and post a fallback."""
-        message_id = await self._post_topic_card(card, text)
-        if message_id is not None:
-            card.message_id = message_id
-            self._save_topic_cards()
-            await self._retire_card_fallback(card)
-            return message_id
-        tail = ("(The buttons could not be delivered; the admin can still approve items by "
-                "naming them in a message.)" if card.kind == cards_mod.APPROVAL
-                else "(The buttons could not be delivered; the admin can still ask for a "
-                     "topic with the command.)")
-        try:
-            sent = await self.send(
-                text + "\n\n" + tail,
-                chat_id=card.chat_id, thread_id=card.thread_id, notice=True,
-                address_peers=False, return_message_id=True)
-        except Exception:                           # noqa: BLE001 - the card still waits
-            logger.warning("topic cards: the text-only fallback for card %s failed",
-                           card.id, exc_info=True)
-            return None
-        fallback = sent if isinstance(sent, int) and not isinstance(sent, bool) else None
-        if fallback is not None:
-            card.fallback_message_id = int(fallback)
-            self._save_topic_cards()
-        return fallback
+        with self._card_posting(card.id):
+            message_id = await self._post_topic_card(card, text)
+            if message_id is not None:
+                card.message_id = message_id
+                self._save_topic_cards()
+                await self._retire_card_fallback(card)
+                return message_id
+            tail = ("(The buttons could not be delivered; the admin can still approve items "
+                    "by naming them in a message.)" if card.kind == cards_mod.APPROVAL
+                    else "(The buttons could not be delivered; the admin can still ask for a "
+                         "topic with the command.)")
+            try:
+                sent = await self.send(
+                    text + "\n\n" + tail,
+                    chat_id=card.chat_id, thread_id=card.thread_id, notice=True,
+                    address_peers=False, return_message_id=True)
+            except Exception:                       # noqa: BLE001 - the card still waits
+                logger.warning("topic cards: the text-only fallback for card %s failed",
+                               card.id, exc_info=True)
+                return None
+            fallback = sent if isinstance(sent, int) and not isinstance(sent, bool) else None
+            if fallback is not None:
+                card.fallback_message_id = int(fallback)
+                self._save_topic_cards()
+            return fallback
 
     async def _resend_unposted_cards(self, *, now: Optional[float] = None) -> int:
         """Post open cards that still have no message_id, once per beat, with buttons (#1039)."""
@@ -27476,28 +27503,37 @@ class AgentChannel:
             return 0
         resent = 0
         for card in list(self._topic_cards.values()):
-            if not card.is_open or card.message_id is not None:
+            if not card.is_open or card.message_id is not None \
+                    or card.id in self._posting_topic_cards:
                 continue
-            if card.kind == cards_mod.APPROVAL:
-                if self._absorb_typed_item_decisions(card):
-                    self._save_topic_cards()
-                open_items = self._card_open_items(card, check_store=True,
-                                                   check_github=False)
-                if not card.is_open or not open_items:
-                    if card.is_open:
+            with self._card_posting(card.id):
+                if card.kind == cards_mod.APPROVAL:
+                    if getattr(card, "home_coordination", False) \
+                            and self._card_superseded(card):
                         card.state = cards_mod.HANDLED
-                    self._save_topic_cards()
-                    await self._sync_card_inbox_link(card)
+                        self._save_topic_cards()
+                        await self._retire_card_fallback(card)
+                        await self._sync_card_inbox_link(card)
+                        continue
+                    if self._absorb_typed_item_decisions(card):
+                        self._save_topic_cards()
+                    open_items = self._card_open_items(card, check_store=True,
+                                                       check_github=False)
+                    if not card.is_open or not open_items:
+                        if card.is_open:
+                            card.state = cards_mod.HANDLED
+                        self._save_topic_cards()
+                        await self._sync_card_inbox_link(card)
+                        continue
+                message_id = await self._post_topic_card(card, self._topic_card_text(card))
+                if message_id is None:
                     continue
-            message_id = await self._post_topic_card(card, self._topic_card_text(card))
-            if message_id is None:
-                continue
-            card.message_id = message_id
-            self._save_topic_cards()
-            await self._retire_card_fallback(card)
-            await self._sync_card_inbox_link(card)
-            self._save_topic_cards()
-            resent += 1
+                card.message_id = message_id
+                self._save_topic_cards()
+                await self._retire_card_fallback(card)
+                await self._sync_card_inbox_link(card)
+                self._save_topic_cards()
+                resent += 1
         return resent
 
     async def _edit_topic_card(self, card: cards_mod.Card, text: str) -> None:
