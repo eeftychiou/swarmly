@@ -5,7 +5,7 @@ import unittest
 from types import SimpleNamespace
 
 from swarmly.state import keys as K
-from swarmly.state.records import Topic
+from swarmly.state.records import Binding, Link, Topic, same_modulo_new_defaults
 from swarmly.state.store import MemoryLog, MemoryStore
 from swarmly.telegram.registry_shadow import RegistryShadow, session_of
 from swarmly.telegram.topics import TopicMap
@@ -106,6 +106,100 @@ class RegistryShadowTests(unittest.TestCase):
         first, second = asyncio.run(go())
         self.assertTrue(first)
         self.assertEqual(second, [])
+
+    def test_an_upgrade_rewrites_no_topic_that_only_lacks_new_default_fields(self):
+        """#1038: a restart over 50 stored records from an earlier release writes none."""
+        claude = channel_for("Claudebot", self.clock)
+        threads = list(range(200, 250))
+        for thread in threads:
+            seen(claude, thread, f"Topic {thread}")
+        a = self.store("Claudebot")
+
+        async def go():
+            await a.claim_lease(10 ** 6)
+            await RegistryShadow(claude, clock=self.clock).sync(a)
+            for thread in threads:
+                key = K.topic(thread)
+                old = dict(a.read(key))
+                for name in ("subject", "subject_source", "keep", "archived",
+                             "archived_at", "archived_by", "archive_reason",
+                             "archive_pending"):
+                    old.pop(name, None)
+                await a.write(key, old)
+            return await RegistryShadow(claude, clock=self.clock).sync(a)  # the restart
+        self.assertEqual(asyncio.run(go()), [])
+
+    def test_a_record_that_really_changed_is_written_with_the_new_fields(self):
+        """The default-only skip defers the new fields to the next real change (#1038)."""
+        claude = channel_for("Claudebot", self.clock)
+        seen(claude, 7, "old title")
+        a = self.store("Claudebot")
+
+        async def go():
+            await a.claim_lease(10 ** 6)
+            await RegistryShadow(claude, clock=self.clock).sync(a)
+            key = K.topic(7)
+            old = dict(a.read(key))
+            for name in ("keep", "archived", "archive_pending"):
+                old.pop(name, None)
+            await a.write(key, old)
+            seen(claude, 7, "new title")
+            return await RegistryShadow(claude, clock=self.clock).sync(a)
+        written = asyncio.run(go())
+        self.assertIn(K.topic(7), written)
+        stored = a.read(K.topic(7))
+        self.assertEqual(stored["title"], "new title")
+        self.assertEqual((stored["keep"], stored["archived"], stored["archive_pending"]),
+                         (False, False, False))
+
+    def test_an_agent_record_lacking_a_new_default_field_is_not_rewritten(self):
+        """#1038: the same skip holds for topic/<id>/agent/<alias> records."""
+        bot = channel_for("DeepSeek", self.clock)
+        seen(bot, 7, "t")
+        context = bot.topics.context(HOME, 7)
+        b = self.store("DeepSeek")
+        shadow = RegistryShadow(bot, clock=self.clock)
+
+        async def go():
+            bot.adapter.threads[context] = "T1"
+            shadow.turn_done(context, 7)
+            await shadow.sync(b)
+            key = K.topic_agent(7, "DeepSeek")
+            old = dict(b.read(key))
+            for name in ("rotations", "last_activity", "handover"):
+                old.pop(name, None)
+            await b.write(key, old)
+            return await RegistryShadow(bot, clock=self.clock).sync(b)
+        self.assertEqual(asyncio.run(go()), [])
+
+    def test_default_only_differences_are_ignored_only_at_the_default(self):
+        """A field missing from the stored record is skipped only at its default (#1038)."""
+        topic = Topic(topic_id=7, chat_id=HOME, title="t", status="open",
+                      opened_by="admin", opened_at="2026-01-01T00:00:00Z",
+                      links=[Link(id="L1", provider="github", kind="issue", ref="o/r#1",
+                                  role="tracking", added_by="admin",
+                                  added_at="2026-01-01T00:00:00Z")],
+                      agents={"Claudebot": Binding(role="coordinator", runtime="codex",
+                                                   model="m", effort="high",
+                                                   linked_by="transport",
+                                                   linked_at="2026-01-01T00:00:00Z")})
+        fresh = topic.to_dict()
+        stored = {k: v for k, v in fresh.items()
+                  if k not in ("keep", "archived", "archive_pending")}
+        stored["links"] = [{k: v for k, v in fresh["links"][0].items() if k != "reason"}]
+        stored["agents"] = {"Claudebot": {k: v for k, v in
+                                          fresh["agents"]["Claudebot"].items()
+                                          if k != "model_source"}}
+        self.assertTrue(same_modulo_new_defaults(Topic, stored, fresh))
+        self.assertFalse(same_modulo_new_defaults(
+            Topic, stored, dict(fresh, keep=True)), "a non-default new value is a change")
+        stale_link = dict(stored["links"][0], title="old")
+        self.assertFalse(same_modulo_new_defaults(
+            Topic, dict(stored, links=[stale_link]), fresh),
+            "a nested real change is a change")
+        self.assertFalse(same_modulo_new_defaults(Topic, {"topic_id": 7}, fresh),
+                         "a malformed stored record is rewritten")
+        self.assertFalse(same_modulo_new_defaults(Topic, None, fresh))
 
     def test_a_new_session_counts_a_rotation(self):
         bot = channel_for("DeepSeek", self.clock)

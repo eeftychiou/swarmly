@@ -119,6 +119,20 @@ class Record:
         return record
 
 
+def same_modulo_new_defaults(cls: Type[Record], stored: Any, fresh: Any) -> bool:
+    """Whether *stored* loads and serialises to *fresh*, i.e. it differs only by new defaults.
+
+    A record written before a release added a field has no entry for it; loading it fills the
+    defaults and serialising emits them, so the normalised form equals the newer build's
+    record when nothing really changed (#1038). Nested records take their defaults the same
+    way. A malformed stored record is never equal, so the next sync rewrites it.
+    """
+    try:
+        return cls.from_dict(stored).to_dict() == fresh
+    except RecordError:
+        return False
+
+
 @dataclass
 class Assignment(Record):
     agent: str
