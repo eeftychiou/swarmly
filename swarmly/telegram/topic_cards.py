@@ -122,6 +122,9 @@ class Card:
     target_title: str = ""
     #: #950: origin-topic pointer message id when the card was routed to Admin inbox.
     pointer_message_id: Optional[int] = None
+    #: #1039: the text-only fallback posted when the buttons could not be sent; retired once
+    #: the card itself is posted.
+    fallback_message_id: Optional[int] = None
     #: #949: atomic item-move card fields.
     ref: str = ""
     move_stage: str = ""
@@ -573,6 +576,7 @@ def card_to_dict(card: Card) -> Dict[str, Any]:
         "target_thread_id": card.target_thread_id,
         "target_title": card.target_title,
         "pointer_message_id": card.pointer_message_id,
+        "fallback_message_id": card.fallback_message_id,
         "ref": card.ref,
         "move_stage": card.move_stage,
         "move_choices": list(card.move_choices),
@@ -650,6 +654,8 @@ def card_from_dict(row: Any) -> Optional[Card]:
             target_title=str(row.get("target_title") or ""),
             pointer_message_id=(int(row["pointer_message_id"])
                                 if row.get("pointer_message_id") is not None else None),
+            fallback_message_id=(int(row["fallback_message_id"])
+                                 if row.get("fallback_message_id") is not None else None),
             ref=str(row.get("ref") or ""),
             move_stage=str(row.get("move_stage") or ""),
             move_choices=[str(c) for c in (row.get("move_choices") or ()) if str(c)],
