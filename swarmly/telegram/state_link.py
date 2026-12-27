@@ -1181,7 +1181,8 @@ class StateLink:
         swarm = self._swarm_config_logins()
         if not swarm:
             return []
-        out: List[Tuple[str, int]] = []
+        requests: List[Dict[str, Any]] = []
+        pairs: List[Tuple[str, int]] = []
         for repo, number in items:
             if approvals_mod.is_denied(store, repo, number):
                 continue
@@ -1195,13 +1196,17 @@ class StateLink:
                 author=meta.get("author") or "", swarm_logins=swarm)
             if parent is None:
                 continue
-            ok = await approvals_mod.record_approval(
-                store, repo, number, by=f"github:{meta.get('author') or ''}",
-                source="inherited", at=now_iso(self.clock),
-                inherited_from=f"{repo.lower()}#{int(parent)}")
-            if ok:
-                out.append((repo, number))
-        return out
+            pairs.append((repo, number))
+            requests.append({
+                "repo": repo, "number": number,
+                "by": f"github:{meta.get('author') or ''}",
+                "source": "inherited", "at": now_iso(self.clock),
+                "inherited_from": f"{repo.lower()}#{int(parent)}",
+            })
+        if not requests:
+            return []
+        outcomes = await approvals_mod.record_approvals(store, requests)
+        return [pair for pair, ok in zip(pairs, outcomes) if ok]
 
     def _admin_work_request_event(self, event: Any) -> bool:
         """Whether *event* is a real admin Telegram message in a topic (rule 1, #1014)."""
@@ -1303,7 +1308,8 @@ class StateLink:
             "message_id": getattr(event, "message_id", None),
             "author_id": author_id,
         }
-        out: List[Tuple[str, int]] = []
+        pairs: List[Tuple[str, int]] = []
+        requests: List[Dict[str, Any]] = []
         for repo_i, number in items:
             if str(repo_i).lower() != str(repo).lower():
                 continue
@@ -1324,12 +1330,16 @@ class StateLink:
                 continue
             if created > end + self.TURN_CREATED_SKEW_SECONDS:
                 continue
-            ok = await approvals_mod.record_approval(
-                store, repo_i, number, by=by, source="admin-topic-request",
-                at=now_iso(self.clock), from_message=from_message)
-            if ok:
-                out.append((repo_i, number))
-        return out
+            pairs.append((repo_i, number))
+            requests.append({
+                "repo": repo_i, "number": number, "by": by,
+                "source": "admin-topic-request", "at": now_iso(self.clock),
+                "from_message": from_message,
+            })
+        if not requests:
+            return []
+        outcomes = await approvals_mod.record_approvals(store, requests)
+        return [pair for pair, ok in zip(pairs, outcomes) if ok]
 
     async def ensure_legacy_approvals(self) -> bool:
         """Snapshot pre-upgrade work/tracking links once (#971 point 3)."""
@@ -1357,6 +1367,24 @@ class StateLink:
             logger.warning("registry: could not record approval for %s#%s", repo, number,
                            exc_info=True)
             return False
+
+    async def approve_items(self, items: List[Tuple[str, int]], *, by: str = "",
+                            source: str = "card") -> List[bool]:
+        """Record the admin's approval for several GitHub items in one batched write."""
+        from swarmly.state import approvals as approvals_mod
+        from swarmly.state.records import now_iso
+        store = self.store
+        if store is None or not getattr(store, "ready", False):
+            return [False] * len(items)
+        try:
+            return await approvals_mod.record_approvals(store, [
+                {"repo": repo, "number": number, "by": by, "source": source,
+                 "at": now_iso(self.clock)}
+                for repo, number in items])
+        except Exception:                          # noqa: BLE001 - approval write never fatal
+            logger.warning("registry: could not record approvals for %d item(s)",
+                           len(items), exc_info=True)
+            return [False] * len(items)
 
     async def deny_item(self, repo: str, number: int, *, by: str = "",
                         source: str = "card") -> bool:
@@ -1424,12 +1452,13 @@ class StateLink:
         except Exception:                          # noqa: BLE001
             logger.warning("registry: could not parse admin approval refs", exc_info=True)
             return []
+        from swarmly.state.records import now_iso
         by = f"admin:{author_id}" if author_id is not None else "admin"
-        approved = []
-        for repo, number in refs:
-            if await self.approve_item(repo, number, by=by, source=source):
-                approved.append((repo, number))
-        return approved
+        at = now_iso(self.clock)
+        outcomes = await approvals_mod.record_approvals(store, [
+            {"repo": repo, "number": number, "by": by, "source": source, "at": at}
+            for repo, number in refs])
+        return [(repo, number) for (repo, number), ok in zip(refs, outcomes) if ok]
 
     async def note_admin_unapprovals(self, text: str, chat_id: int,
                                      thread_id: Optional[int],

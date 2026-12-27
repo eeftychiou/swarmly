@@ -119,6 +119,41 @@ class ArchiveCase(HomeCase):
         await home.handle_event(self._admin("check topics", message_id=900))
         await self.drain(home)
 
+    def _rate_limit(self, home, *, limit=20, window=60.0):
+        """A fake Telegram that refuses the 21st group message in a minute (#1038)."""
+        counts = {"sent": 0, "refused": 0}
+        events = []
+
+        def allow():
+            now = float(self.group.clock())
+            while events and now - events[0] >= window:
+                events.pop(0)
+            if len(events) >= limit:
+                counts["refused"] += 1
+                raise RuntimeError("Too Many Requests: retry after 30")
+            events.append(now)
+            counts["sent"] += 1
+
+        io = home.state_link.store.io
+        post_line, post_file = io.post_line, io.post_file
+        send_message = home.bot.send_message
+
+        async def limited_line(text):
+            allow()
+            return await post_line(text)
+
+        async def limited_file(name, data, caption):
+            allow()
+            return await post_file(name, data, caption)
+
+        async def limited_send(**kwargs):
+            allow()
+            return await send_message(**kwargs)
+
+        io.post_line, io.post_file = limited_line, limited_file
+        home.bot.send_message = limited_send
+        return counts
+
 
 class ArchiveTests(ArchiveCase):
     def test_daily_scan_archives_finished_topics_in_one_message(self):
@@ -182,6 +217,40 @@ class ArchiveTests(ArchiveCase):
             await self.drain(home)
             self.assertEqual(len(adapter.seen), seen, "home was asked twice in one day")
 
+        run(go())
+
+    def test_archiving_18_topics_stays_under_the_group_message_limit(self):
+        """#1038: archiving a set of 18 topics stays under Telegram's 20-a-minute limit."""
+        adapter = TokenScripted()
+        home = self.make_channel("Hermes", adapter=adapter)
+        self.start(home)
+
+        async def go():
+            tids = list(range(601, 619))
+            topics = [(HOME, "Home", [], _iso(self.clock()), False)]
+            topics += [(tid, f"Old topic {tid}", [], _iso(self.clock() - 3 * 86400), False)
+                       for tid in tids]
+            await self._ready(home, project_topics=tids, topics=tuple(topics))
+            limit = self._rate_limit(home)
+            home._adapter.replies = ["\n".join(
+                f"ARCHIVE: {tid} — finished" for tid in tids)]
+            failures = []
+            try:
+                await home.handle_event(self._admin("archive the old topics",
+                                                    message_id=901))
+                await self.drain(home)
+            except Exception as exc:                 # noqa: BLE001 - a refusal is the finding
+                failures.append(str(exc))
+            self.assertEqual(failures, [], "Telegram refused a message over the limit")
+            for tid in tids:
+                raw = await self._topic(home, tid)
+                self.assertTrue(raw.get("archived"), f"topic {tid} was not archived")
+                self.assertFalse(raw.get("archive_pending", False))
+            self.assertEqual(sorted(kw.get("message_thread_id") for kw in home.closes),
+                             tids)
+            self.assertEqual(limit["refused"], 0,
+                             "Telegram refused a message over the group limit")
+            self.assertLessEqual(limit["sent"], 20)
         run(go())
 
     def test_undo_restores_the_topic_everywhere(self):

@@ -657,6 +657,47 @@ class TelegramStoreTests(unittest.TestCase):
             self.assertEqual(b.read("topic/7"), big)
         run(go())
 
+    def test_approvals_for_a_set_of_items_go_in_one_message(self):
+        """#1038: a set of new items' approval records goes out as one STATE message."""
+        from swarmly.state import approvals as approvals_mod
+
+        async def go():
+            a, b = self.store("Claudebot"), self.store("DeepSeek")
+            await a.start()
+            await b.start()
+            first = next(self.group.ids)
+            items = [{"repo": "o/r", "number": 100 + i, "by": "admin:1",
+                      "source": "card"} for i in range(12)]
+            outcomes = await approvals_mod.record_approvals(a, items)
+            used = next(self.group.ids) - first - 1
+            self.assertEqual(outcomes, [True] * 12)
+            self.assertEqual(used, 1, "twelve approvals used one message per record")
+            await b.refresh()
+            for i in range(12):
+                self.assertTrue(approvals_mod.is_approved(b, "o/r", 100 + i))
+        run(go())
+
+    def test_large_records_written_together_go_in_one_multi_op_state_file(self):
+        """#1038: 40 changed 5 KB records go out in one or two STATE files, not one each."""
+        async def go():
+            a, b = self.store("Claudebot"), self.store("DeepSeek")
+            await a.start()
+            await b.start()
+            await a.claim_lease(10 ** 6)
+            items = [(K.topic(100 + i), {"title": f"Topic {i}", "pad": "x" * 5000})
+                     for i in range(40)]
+            first = next(self.group.ids)
+            results = await a.write_many(items)
+            used = next(self.group.ids) - first - 1
+            self.assertTrue(all(r.applied for r in results))
+            self.assertLessEqual(used, 2, "40 large records used one message per record")
+            self.assertTrue(self.group.files, "the batch did not go out as a STATE file")
+            await b.refresh()
+            for key, value in items:
+                self.assertEqual(b.read(key), value)
+            self.assertEqual(b.state_hash(), a.state_hash())
+        run(go())
+
     def test_the_snapshot_is_the_newest_pin_and_a_rejoining_bot_reads_it(self):
         async def go():
             self.group.pins.append(1)                         # the dashboard, pinned long ago
@@ -924,7 +965,12 @@ class TelegramStoreTests(unittest.TestCase):
             big = [(K.agent("Claudebot", f"y{i}"), {"pad": "z" * 900}) for i in range(8)]
             first = next(self.group.ids)
             self.assertTrue(all(r.applied for r in await a.write_many(big)))
-            self.assertGreater(next(self.group.ids) - first - 1, 1, "split under the limit")
+            used = next(self.group.ids) - first - 1
+            self.assertEqual(used, 1, "eight large writes, one STATE file (#1038)")
+            caption, data = self.group.files[max(self.group.files)]
+            self.assertIn("intent=STATE", caption)
+            self.assertEqual(len(json.loads(data.decode("utf-8"))), 8,
+                             "the STATE file carries every op of the batch")
             await b.refresh()
             self.assertEqual(a.state_hash(), b.state_hash())
         run(go())

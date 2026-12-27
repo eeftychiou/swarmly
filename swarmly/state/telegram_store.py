@@ -172,14 +172,11 @@ class TelegramStore(StateStore):
         return (await self._append_many([wire]))[0]
 
     async def _append_many(self, wires: List[Dict[str, Any]]) -> List[Tuple[int, float]]:
-        """As few messages as fit: lines of up to SLOTS ops under MAX_LINE_CHARS; a single
-        op too big for a line goes as a file."""
+        """As few messages as fit: one line per group of up to SLOTS ops that fits under
+        MAX_LINE_CHARS, else one STATE file carrying the group's list of ops (#1038)."""
         out: List[Tuple[int, float]] = []
-        chunk: List[Dict[str, Any]] = []
-
-        async def flush() -> None:
-            if not chunk:
-                return
+        for start in range(0, len(wires), SLOTS):
+            chunk = wires[start:start + SLOTS]
             payload: Any = chunk[0] if len(chunk) == 1 else list(chunk)
             ref = chunk[0]["k"] if len(chunk) == 1 else "batch"
             body = json.dumps(payload, separators=(",", ":"), sort_keys=True)
@@ -194,17 +191,6 @@ class TelegramStore(StateStore):
                 raise StoreError(f"the write did not reach Telegram: {exc}") from exc
             out.extend((int(posted.message_id) * SLOTS + i, float(posted.date))
                        for i in range(len(chunk)))
-            chunk.clear()
-
-        size = 0
-        for wire in wires:
-            length = len(json.dumps(wire, separators=(",", ":"))) + 1
-            if chunk and (len(chunk) >= SLOTS or size + length > MAX_LINE_CHARS - 200):
-                await flush()
-                size = 0
-            chunk.append(wire)
-            size += length
-        await flush()
         return out
 
     # -- the snapshot ----------------------------------------------------------------------

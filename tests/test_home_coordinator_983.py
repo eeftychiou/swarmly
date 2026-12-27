@@ -193,6 +193,38 @@ class TopicTableTests(HomeCase):
 
 
 class RouteTests(HomeCase):
+    def test_route_requests_for_a_set_of_new_items_go_in_one_message(self):
+        """#1038: a set of newly approved items' route requests is one batched write."""
+        adapter = TokenScripted()
+        home = self.make_channel("Hermes", adapter=adapter)
+        self.start(home)
+
+        async def go():
+            store = home.state_link.store
+            await store.claim_lease(10 ** 6)
+            await self.seed_project(store)
+            await store.refresh()
+            numbers = list(range(101, 106))
+            for number in numbers:
+                await approvals_mod.mark_waiting(
+                    store, REPO, number, ref=f"https://github.com/{REPO}/issues/{number}",
+                    kind="issue", title=f"Issue {number}", project="app",
+                    by="admin:1", at="2026-12-25T00:00:00Z")
+                await approvals_mod.record_approval(
+                    store, REPO, number, by="admin:1", source="card")
+            await store.refresh()
+            home._rebuild_router()
+            first = next(self.group.ids)
+            opened = await home._recover_waiting_issues()
+            used = next(self.group.ids) - first - 1
+            self.assertEqual(opened, 0)
+            self.assertEqual(used, 1, "five route requests used one message per record")
+            for number in numbers:
+                req = store.read(K.route(REPO, number))
+                self.assertIsInstance(req, dict)
+                self.assertEqual(req.get("number"), number)
+        run(go())
+
     def test_home_route_to_existing_topic_links_the_issue_and_clears_waiting(self):
         adapter = TokenScripted(
             f"ROUTE: #{ISSUE} to {TOPIC} | back to the reported topic")

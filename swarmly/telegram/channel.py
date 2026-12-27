@@ -29353,53 +29353,132 @@ class AgentChannel:
                             project: Any, chat_id: Optional[int] = None
                             ) -> Tuple[bool, str, str]:
         """Archive one topic after re-checking every limit; reversible (#1021)."""
+        return (await self._archive_topics(
+            [(int(thread_id), reason)], by=by, project=project, chat_id=chat_id))[0]
+
+    async def _archive_topics(self, targets: Sequence[Tuple[int, str]], *, by: str,
+                              project: Any, chat_id: Optional[int] = None
+                              ) -> List[Tuple[bool, str, str]]:
+        """Archive a set of topics, writing their records in one batched store write.
+
+        Each topic's record is checked and saved together (#1038), so archiving 18 topics
+        posts one STATE file for the records instead of one message per record; the Telegram
+        closes run after and the pending flags are cleared together in one more batch.
+        """
+        if not targets:
+            return []
         store = self._message_store()
         if store is None or not getattr(store, "holds_lease", lambda: False)():
-            return False, "the lease holder must archive topics", ""
+            return [(False, "the lease holder must archive topics", "") for _ in targets]
         from swarmly.state import keys as K
         from swarmly.state.records import (Change, RecordError, Topic, clean_reason,
                                            now_iso)
-        reason_text = clean_reason(reason)
-        if not reason_text:
-            return False, "archiving needs a reason", ""
         chat = int(chat_id if chat_id is not None else
                    (self.config.identity.home_channel_id or 0))
         actor = str(by or "home coordinator").strip() or "home coordinator"
+        results: List[Optional[Tuple[bool, str, str]]] = [None] * len(targets)
+        planned: List[Tuple[int, int, Topic, str]] = []
+        seen: Dict[int, int] = {}
         async with self.state_link.topic_lock:
             try:
                 await store.refresh()
             except Exception:                          # noqa: BLE001
                 pass
-            problem = self._topic_archive_problem(thread_id, project, chat_id=chat)
-            if problem:
-                return False, problem, ""
-            try:
-                raw = store.read(K.topic(int(thread_id)))
-                topic = Topic.from_dict(raw)
-            except (RecordError, TypeError, ValueError) as exc:
-                return False, f"topic {int(thread_id)} cannot be read: {exc}", ""
             stamp = now_iso(self._message_clock)
-            topic.archived = True
-            topic.archived_at = stamp
-            topic.archived_by = actor
-            topic.archive_reason = reason_text
-            topic.archive_pending = True
-            topic.history.append(Change(at=stamp, field="archived", old=False, to=True,
-                                        by=actor))
-            saved = await self.state_link._ops(int(thread_id)).save(int(thread_id), topic)
-            if not saved:
-                return False, "could not save the archived topic record", ""
-        closed, error = await self._telegram_close_topic(chat, int(thread_id))
-        if closed:
-            await self._set_archive_pending(int(thread_id), False)
-        else:
-            await self._report_archive_sync_problem(
-                int(thread_id), archived=True, error=error, project=project)
-        note = await self._topic_dirty_folder_note(int(thread_id), chat, project)
-        message = f"archived topic {int(thread_id)} ({reason_text})"
-        if note:
-            message += " " + note
-        return True, message, note
+            for index, (thread_id, reason) in enumerate(targets):
+                tid = int(thread_id)
+                reason_text = clean_reason(reason)
+                if not reason_text:
+                    results[index] = (False, "archiving needs a reason", "")
+                    continue
+                if tid in seen:
+                    earlier = results[seen[tid]]
+                    results[index] = earlier if earlier is not None and not earlier[0] \
+                        else (False, f"topic {tid} is already archived", "")
+                    continue
+                seen[tid] = index
+                problem = self._topic_archive_problem(tid, project, chat_id=chat)
+                if problem:
+                    results[index] = (False, problem, "")
+                    continue
+                try:
+                    raw = store.read(K.topic(tid))
+                    topic = Topic.from_dict(raw)
+                except (RecordError, TypeError, ValueError) as exc:
+                    results[index] = (False, f"topic {tid} cannot be read: {exc}", "")
+                    continue
+                topic.archived = True
+                topic.archived_at = stamp
+                topic.archived_by = actor
+                topic.archive_reason = reason_text
+                topic.archive_pending = True
+                topic.history.append(Change(at=stamp, field="archived", old=False,
+                                            to=True, by=actor))
+                planned.append((index, tid, topic, reason_text))
+            if planned:
+                saved = await self.state_link._ops(int(planned[0][1])).save_many(
+                    [(tid, topic) for _index, tid, topic, _reason in planned])
+                for (index, _tid, _topic, _reason), ok in zip(planned, saved):
+                    if not ok:
+                        results[index] = (False, "could not save the archived topic record",
+                                          "")
+        closed_tids: List[int] = []
+        for index, tid, _topic, reason_text in planned:
+            if results[index] is not None:
+                continue
+            closed, error = await self._telegram_close_topic(chat, tid)
+            if closed:
+                closed_tids.append(tid)
+            else:
+                await self._report_archive_sync_problem(
+                    tid, archived=True, error=error, project=project)
+            note = await self._topic_dirty_folder_note(tid, chat, project)
+            message = f"archived topic {tid} ({reason_text})"
+            if note:
+                message += " " + note
+            results[index] = (True, message, note)
+        if closed_tids:
+            await self._clear_archive_pending_many(closed_tids)
+        return [result if result is not None
+                else (False, "could not save the archived topic record", "")
+                for result in results]
+
+    async def _clear_archive_pending_many(self, thread_ids: Sequence[int]) -> None:
+        """Clear ``archive_pending`` for several topics in one batched store write (#1038)."""
+        if not thread_ids:
+            return
+        store = self._message_store()
+        if store is None or not getattr(store, "holds_lease", lambda: False)():
+            return
+        from swarmly.state import keys as K
+        from swarmly.state.records import RecordError, Topic
+        async with self.state_link.topic_lock:
+            try:
+                await store.refresh()
+            except Exception:                          # noqa: BLE001
+                pass
+            items: List[Tuple[int, Topic]] = []
+            for thread_id in thread_ids:
+                tid = int(thread_id)
+                raw = store.read(K.topic(tid))
+                if not isinstance(raw, dict):
+                    continue
+                try:
+                    topic = Topic.from_dict(raw)
+                except RecordError:
+                    continue
+                if not topic.archive_pending:
+                    continue
+                topic.archive_pending = False
+                items.append((tid, topic))
+            if not items:
+                return
+            try:
+                await self.state_link._ops(items[0][0]).save_many(items)
+            except Exception:                          # noqa: BLE001
+                logger.debug("archive: could not clear pending sync for %s",
+                             ", ".join(str(tid) for tid, _topic in items),
+                             exc_info=True)
 
     async def restore_archived_topic(self, thread_id: int, *, by: str, reason: str = "",
                                      project: Any = None, chat_id: Optional[int] = None
@@ -29840,21 +29919,22 @@ class AgentChannel:
             else:
                 await self._report_archive_refusal(
                     f"RESTORE: {line.topic_id}", msg, event)
-        for line in archive_lines:
-            ok, msg, _note = await self.archive_topic(
-                int(line.topic_id), by=me, reason=line.reason, project=project,
-                chat_id=int(event.chat_id))
-            if not ok:
-                await self._report_archive_refusal(
-                    f"ARCHIVE: {line.topic_id}", msg, event)
-                continue
-            applied += 1
-            child = store.read(K.topic(int(line.topic_id))) or {}
-            archived_entries.append({
-                "topic_id": int(line.topic_id),
-                "title": str(child.get("title") or f"topic {line.topic_id}"),
-                "reason": line.reason,
-            })
+        if archive_lines:
+            outcomes = await self._archive_topics(
+                [(int(line.topic_id), line.reason) for line in archive_lines],
+                by=me, project=project, chat_id=int(event.chat_id))
+            for line, (ok, msg, _note) in zip(archive_lines, outcomes):
+                if not ok:
+                    await self._report_archive_refusal(
+                        f"ARCHIVE: {line.topic_id}", msg, event)
+                    continue
+                applied += 1
+                child = store.read(K.topic(int(line.topic_id))) or {}
+                archived_entries.append({
+                    "topic_id": int(line.topic_id),
+                    "title": str(child.get("title") or f"topic {line.topic_id}"),
+                    "reason": line.reason,
+                })
         if archived_entries:
             await self._post_archive_summary(
                 archived_entries, chat_id=int(event.chat_id),
@@ -30013,6 +30093,29 @@ class AgentChannel:
                 continue
             event_like = types.SimpleNamespace(chat_id=chat, thread_id=home_thread)
             archived_entries: List[Dict[str, Any]] = []
+            pending_archive: List[Tuple[int, str]] = []
+
+            async def flush_archives() -> None:
+                nonlocal applied
+                if not pending_archive:
+                    return
+                batch = list(pending_archive)
+                pending_archive.clear()
+                outcomes = await self._archive_topics(
+                    batch, by=alias, project=project, chat_id=chat)
+                for (tid, reason), (ok, msg, _note) in zip(batch, outcomes):
+                    if ok:
+                        applied += 1
+                        child = store.read(K.topic(tid)) or {}
+                        archived_entries.append({
+                            "topic_id": tid,
+                            "title": str(child.get("title") or f"topic {tid}"),
+                            "reason": reason,
+                        })
+                    else:
+                        await self._report_archive_refusal(
+                            f"ARCHIVE: {tid}", msg, event_like)
+
             actions = value.get("actions")
             for act in actions if isinstance(actions, list) else ():
                 if not isinstance(act, dict):
@@ -30025,20 +30128,9 @@ class AgentChannel:
                 reason = str(act.get("reason") or "")
                 by = alias
                 if kind == "archive":
-                    ok, msg, _note = await self.archive_topic(
-                        tid, by=by, reason=reason, project=project, chat_id=chat)
-                    if ok:
-                        applied += 1
-                        child = store.read(K.topic(tid)) or {}
-                        archived_entries.append({
-                            "topic_id": tid,
-                            "title": str(child.get("title") or f"topic {tid}"),
-                            "reason": reason,
-                        })
-                    else:
-                        await self._report_archive_refusal(
-                            f"ARCHIVE: {tid}", msg, event_like)
+                    pending_archive.append((tid, reason))
                 elif kind == "restore":
+                    await flush_archives()
                     ok, msg = await self.restore_archived_topic(
                         tid, by=by, reason=reason or "restored by home",
                         project=project, chat_id=chat)
@@ -30047,6 +30139,7 @@ class AgentChannel:
                     else:
                         await self._report_archive_refusal(
                             f"RESTORE: {tid}", msg, event_like)
+            await flush_archives()
             if archived_entries:
                 await self._post_archive_summary(
                     archived_entries, chat_id=chat, thread_id=home_thread)
@@ -30126,6 +30219,7 @@ class AgentChannel:
         # Serialize with card presses: a beat must not open a second (orphan) topic
         # while an Approve press is creating the first one (#988 review).
         async with self._topic_card_lock:
+            pending_routes: List[Tuple[str, Dict[str, Any]]] = []
             for repo, number, record in approvals_mod.waiting_items(store):
                 kind = str(record.get("kind") or "issue")
                 # Derive the item from the key (repo#number), never trust record["ref"].
@@ -30178,12 +30272,7 @@ class AgentChannel:
                         "requested_at": now, "deadline": now + hc.ROUTE_TIMEOUT_SECONDS,
                         "at": now_iso(lambda: now),
                     }
-                    try:
-                        await store.write(req_key, req)
-                    except Exception:              # noqa: BLE001
-                        logger.warning("route: could not request a route for %s#%s",
-                                       repo, number, exc_info=True)
-                        continue
+                    pending_routes.append((req_key, req))
                     continue
                 answer = store.read(K.route_answer(repo, number))
                 if isinstance(answer, dict):
@@ -30244,6 +30333,17 @@ class AgentChannel:
                     elif not approvals_mod.is_approved(store, repo, number):
                         await approvals_mod.clear_waiting(store, repo, number)
                         await self._clear_route_state(store, repo, number)
+            if pending_routes:
+                try:
+                    results = await store.write_many(pending_routes)
+                except Exception:                  # noqa: BLE001
+                    logger.warning("route: could not request %d route(s)",
+                                   len(pending_routes), exc_info=True)
+                else:
+                    for (key, _req), result in zip(pending_routes, results):
+                        if not getattr(result, "applied", False):
+                            logger.warning("route: could not request %s: %s", key,
+                                           getattr(result, "reason", ""))
             return opened
 
     @staticmethod
@@ -30276,24 +30376,29 @@ class AgentChannel:
         store = getattr(self.state_link, "store", None)
         has_store = bool(store is not None and getattr(store, "ready", False))
         done: List[Dict[str, Any]] = []
-        for item in items:
-            if approved:
-                fn = getattr(self.state_link, "approve_item", None)
-                if not has_store:
-                    done.append(item)      # state store absent: the card still acts
-                    continue
-                ok = await fn(item["repo"], item["number"], by=by, source="card") \
-                    if callable(fn) else False
-                if ok:
-                    done.append(item)
-            else:
-                if not has_store:
-                    done.append(item)
-                    continue
-                fn = getattr(self.state_link, "deny_item", None)
+        if approved:
+            if not has_store:
+                return list(items)         # state store absent: the card still acts
+            batch = getattr(self.state_link, "approve_items", None)
+            if callable(batch):
+                outcomes = await batch(
+                    [(item["repo"], item["number"]) for item in items],
+                    by=by, source="card")
+                return [item for item, ok in zip(items, outcomes) if ok]
+            fn = getattr(self.state_link, "approve_item", None)
+            for item in items:
                 if callable(fn) and await fn(item["repo"], item["number"],
                                              by=by, source="card"):
                     done.append(item)
+            return done
+        for item in items:
+            if not has_store:
+                done.append(item)
+                continue
+            fn = getattr(self.state_link, "deny_item", None)
+            if callable(fn) and await fn(item["repo"], item["number"],
+                                         by=by, source="card"):
+                done.append(item)
         return done
 
     async def _wake_approved_items(self, card: cards_mod.Card,
@@ -31814,7 +31919,7 @@ class AgentChannel:
             return 0
         from swarmly.state import keys as K
         from swarmly.state.records import now_iso
-        recorded = 0
+        writes: Dict[str, Dict[str, Any]] = {}
         for ref in refs:
             issue = self._resolve_message_issue(ref, event)
             if issue is None:
@@ -31836,14 +31941,16 @@ class AgentChannel:
                 "title": title, "by": str(self.config.identity.alias or ""),
                 "issue_author": author, "at": now_iso(self._message_clock),
             }
-            try:
-                res = await store.write(K.filed(repo, number), record)
-                if getattr(res, "applied", res):
-                    recorded += 1
-            except Exception:                          # noqa: BLE001
-                logger.warning("filed: could not record origin of %s#%s", repo, number,
-                               exc_info=True)
-        return recorded
+            writes[K.filed(repo, number)] = record
+        if not writes:
+            return 0
+        try:
+            results = await store.write_many(list(writes.items()))
+        except Exception:                              # noqa: BLE001
+            logger.warning("filed: could not record %d origin(s)", len(writes),
+                           exc_info=True)
+            return 0
+        return sum(1 for res in results if getattr(res, "applied", res))
 
     def _origin_hint(self, store: Any, project: Any, repo: str, number: int, *,
                      author_verified: bool = False) -> str:
