@@ -443,6 +443,19 @@ class TestColonWait1050(unittest.TestCase):
         self.assertEqual([row.item for row in rows], ["#11"])
         self.assertEqual(reasons, [])
 
+    def test_colon_combines_with_signature_and_range(self):
+        body, rows, reasons = wl.extract_waits(
+            "Checking.\nWAIT: admin approval of #11–#13 — Reasonix",
+            topic="tg-1", at=1000.0)
+        self.assertEqual(reasons, [])
+        self.assertEqual([row.item for row in rows], ["#11", "#12", "#13"])
+        self.assertEqual({row.owes for row in rows}, {"approval"})
+        self.assertNotIn("Reasonix", body)
+        self.assertNotIn("WAIT", body)
+        ci = wl.parse_line("WAIT:ci #11 head abc1234 — Reasonix", topic="tg-1", at=1000.0)
+        self.assertEqual((ci.kind, ci.item, ci.head, ci.debtor, ci.owes),
+                         ("ci", "#11", "abc1234", ow.CI, "a result"))
+
     def test_protocol_says_both_forms_are_accepted(self):
         from pathlib import Path
         doc = (Path(__file__).resolve().parent.parent
