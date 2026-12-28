@@ -424,6 +424,9 @@ class InheritanceTests(unittest.IsolatedAsyncioTestCase):
                     self.issues = []
                     self.prs = []
 
+                def outside_voices(self, repo, number):
+                    return {"author": "", "comments": [], "body": ""}
+
                 def open_issues(self, repo, limit=100):
                     return list(self.issues)
 

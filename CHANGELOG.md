@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **Outside comments never become work without the admin.** New items that rest on a comment by
+  an outside account go to the approval card instead of inheriting approval, the `gh` wrapper
+  withholds such comments unless the admin asked for one, and verdicts count only from accounts
+  with access to the repository. See `docs/PROJECTS.md`.
 - **git works in a dsh turn with a role.** dsh's shell drops every `GIT_CONFIG_KEY_<n>` (its
   filter matches `KEY`) but keeps `GIT_CONFIG_COUNT`, so with the role guard's
   `core.hooksPath` every git command there failed with "missing config key

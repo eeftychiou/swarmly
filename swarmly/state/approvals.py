@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import logging
 import re
+from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from swarmly.state import keys as K
@@ -1069,6 +1070,92 @@ def parent_refs(body: Any) -> List[int]:
         if num > 0 and num not in seen:
             seen.append(num)
     return seen
+
+
+#: How many referenced items one new issue is checked against. More than this is held.
+OUTSIDE_REF_CAP = 20
+
+
+def referenced_items(body: Any, repo: str) -> List[int]:
+    """Every issue/PR of *repo* that *body* mentions, as ``#N``, ``owner/name#N`` or a URL."""
+    name = re.escape(str(repo or ""))
+    found = re.findall(rf"(?i)(?:(?<![\w/&-])|(?<![\w/.-]){name})#(\d+)\b"
+                       rf"|github\.com/{name}/(?:issues|pull)/(\d+)\b", str(body or ""))
+    out: List[int] = []
+    for plain, linked in found:
+        number = int(plain or linked)
+        if number > 0 and number not in out:
+            out.append(number)
+    return out
+
+
+def admin_approved_at(store: Any, repo: str, number: int) -> str:
+    """When the admin approved ``repo#number`` in person, following inherited approvals up to
+    the item the admin did approve. ``""`` when that is unknown (a pre-#971 snapshot)."""
+    for _hop in range(5):
+        record = approval_record(store, repo, number)
+        if not isinstance(record, dict) or _record_decision(record) is not True:
+            return ""
+        source = str(record.get("source") or "")
+        if source != "inherited":
+            return str(record.get("at") or "") if source not in ("", "legacy") else ""
+        parent = parse_github_item(record.get("inherited_from"))
+        if parent is None:
+            return ""
+        repo, number = parent
+    return ""
+
+
+def _after(stamp: str, moment: str) -> bool:
+    """Whether ISO time *stamp* is later than *moment*; True when either cannot be read."""
+    try:
+        first, second = (datetime.fromisoformat(str(t).strip().replace("Z", "+00:00"))
+                         for t in (stamp, moment))
+        return first > second
+    except (TypeError, ValueError):                # unreadable, or one without a time zone
+        return True
+
+
+def outside_sources(client: Any, store: Any, repo: str, number: int, *, body: Any,
+                    parents: Sequence[int] = (), covered: str = "") -> Optional[str]:
+    """Why ``repo#number`` may rest on outside text, or None when it does not.
+
+    An issue a bot files never gets approval on its own when an outside account commented on
+    it, on an item it mentions, or on an item its parents mention: whether that idea may enter
+    the work is the admin's decision, made on that issue's own card. Comments last changed
+    before *covered*, the time the admin approved the parent, do not count: the admin decided
+    with them on the page. Blocking calls to GitHub;
+    anything unreadable is a reason too, so the caller fails closed.
+    """
+    reader = getattr(client, "outside_voices", None)
+    if not callable(reader):
+        return "GitHub could not be read for outside comments"
+    own = int(number)
+    first = [int(p) for p in parents if int(p) != own]
+    queue = [own, *first]
+    queue += [n for n in referenced_items(body, repo) if n not in queue]
+    at = 0
+    while at < len(queue):
+        if at >= OUTSIDE_REF_CAP:
+            return f"it refers to more than {OUTSIDE_REF_CAP} items"
+        item = queue[at]
+        at += 1
+        try:
+            said = reader(repo, item)
+            names = sorted({who for who, at in said["comments"] if _after(at, covered)})
+            author = str(said["author"] or "")
+            text = said.get("body") or ""
+        except Exception:                          # noqa: BLE001 - unreadable fails closed
+            logger.debug("approvals: could not read outside comments on %s#%s", repo, item,
+                         exc_info=True)
+            return f"#{item} could not be read for outside comments"
+        if names:
+            return f"outside comment on #{item} by {', '.join(names[:3])}"
+        if author and not is_approved(store, repo, item):
+            return f"#{item} was opened by an outside account ({author}) and is not approved"
+        if item in first:
+            queue += [n for n in referenced_items(text, repo) if n not in queue]
+    return None
 
 
 def author_login(raw: Any) -> str:

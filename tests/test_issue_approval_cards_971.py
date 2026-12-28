@@ -61,6 +61,9 @@ class Client:
     def issues_with_label(self, repo, label, state="all"):
         return []
 
+    def outside_voices(self, repo, number):
+        return {"author": "", "comments": [], "body": ""}
+
     def issue_comments(self, repo, since=None):
         return list(self.comments)
 

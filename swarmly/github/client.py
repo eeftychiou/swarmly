@@ -759,6 +759,44 @@ class GitHubClient:
             logger.warning("failed to parse issues json: %s", exc)
             raise GitHubError(f"gh issue list --label {label}: unreadable answer ({exc})") from exc
 
+    def outside_voices(self, repo: str, number: int) -> Dict[str, Any]:
+        """Who from outside wrote on ``repo#number``: ``{"author": login or "", "comments":
+        [(login, last changed)], "body": text}``.
+
+        Outside is GitHub's author association (``swarmly.telegram.outside``), and comments
+        cover the conversation plus, on a pull request, its reviews and inline comments.
+        Raises :class:`GitHubError` when gh cannot answer, so an empty answer always means
+        nobody outside wrote there.
+        """
+        from swarmly.telegram import outside
+
+        def read(path: str) -> List[Any]:
+            code, out, err = self._run(["api", "--paginate", path], timeout=60.0)
+            docs = outside.documents(out) if code == 0 else None
+            if docs is None:
+                raise GitHubError(f"gh api {path} failed (exit {code}): {err.strip()[:300]}")
+            return docs
+
+        base = f"repos/{repo}"
+        item = read(f"{base}/issues/{int(number)}")[0]
+        if not isinstance(item, dict):
+            raise GitHubError(f"{repo}#{number}: unreadable answer")
+        paths = [f"{base}/issues/{int(number)}/comments?per_page=100"]
+        if item.get("pull_request"):
+            paths += [f"{base}/pulls/{int(number)}/reviews?per_page=100",
+                      f"{base}/pulls/{int(number)}/comments?per_page=100"]
+        said: List[Tuple[str, str]] = []
+        for path in paths:
+            for page in read(path):
+                for row in page if isinstance(page, list) else [page]:
+                    if outside.is_outside(row):
+                        at = row.get("updated_at") or row.get("submitted_at") or \
+                            row.get("created_at") if isinstance(row, dict) else ""
+                        said.append((outside.login(row) or "an unknown account", str(at or "")))
+        return {"author": (outside.login(item) or "an unknown account")
+                if outside.is_outside(item) else "",
+                "comments": said, "body": str(item.get("body") or "")}
+
     def issue_comments(self, repo: str, since: Optional[str] = None,
                        limit: int = 100) -> List[RepoComment]:
         """Conversation comments on every issue and pull request of *repo* (#875).

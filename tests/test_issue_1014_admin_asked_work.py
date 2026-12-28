@@ -67,6 +67,7 @@ class FakeGitHub:
 
     def __init__(self):
         self.items = {}
+        self.outside = {}             # number -> [(login, last changed)]
         self.issues = []
         self.prs = []
 
@@ -100,6 +101,11 @@ class FakeGitHub:
 
     def issue_comments(self, repo, since=None):
         return []
+
+    def outside_voices(self, repo, number):
+        row = self.items.get((str(repo).lower(), int(number))) or {}
+        return {"author": "", "comments": list(self.outside.get(int(number), [])),
+                "body": row.get("body", "")}
 
     def issue_view(self, repo, number):
         return None

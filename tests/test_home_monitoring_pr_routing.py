@@ -30,6 +30,9 @@ class _FakeClient:
     def open_issues(self, repo, limit=100):
         return list(self.issues)
 
+    def outside_voices(self, repo, number):
+        return {"author": "", "comments": [], "body": ""}
+
     def open_prs(self, repo, limit=30):
         return list(self.prs)
 

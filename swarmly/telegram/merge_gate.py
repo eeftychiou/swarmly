@@ -50,8 +50,10 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 try:
     from . import governance as gov
+    from . import outside
 except ImportError:
     import governance as gov
+    import outside
 
 _PR_URL_RE = re.compile(r"https?://[^/]+/([^/]+/[^/]+)/pull/(\d+)")
 
@@ -472,6 +474,17 @@ def eligibility_record(head: str, bots: Mapping[str, Sequence[str]]) -> str:
                           "at": time.time()}, sort_keys=True)
     return (f"{ELIGIBLE_MARKER} {payload} {ELIGIBLE_END}\n"
             f"Eligibility snapshot for `{str(head)[:7]}`: {len(bots)} role-holder(s).")
+
+
+def inside_comments(comments: Any) -> List[Dict[str, Any]]:
+    """*comments* without those GitHub marks as written by an outside account.
+
+    A verdict's signature is only text, so on a public repository anyone could sign as a
+    reviewer. ``gh pr view`` always reports the author association; a hand-built view without
+    one is judged on its text as before.
+    """
+    return [c for c in comments or [] if isinstance(c, dict)
+            and (outside.association(c) is None or not outside.is_outside(c))]
 
 
 def _counted_verdict(body: str, head: str, authors: set) -> bool:
@@ -1136,6 +1149,7 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
             return None            # gh reports an unreadable PR itself when the merge runs
         return ("the merge gate cannot tell which pull request this merges; "
                 "run `gh pr merge <number>`")
+    view = {**view, "comments": inside_comments(view.get("comments"))}
     approvals = gov.load_approvals(env.get("SWARMLY_APPROVALS_FILE"))
     quarantined = load_quarantine_aliases(env.get("SWARMLY_QUARANTINE_FILE"))
     protected_paths = gov.parse_protected_paths_env(env.get("SWARMLY_PROTECTED_PATHS"))

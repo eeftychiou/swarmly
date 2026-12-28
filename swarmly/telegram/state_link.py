@@ -23,7 +23,7 @@ import io
 import logging
 import re
 import time
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from swarmly.state import keys as K
 from swarmly.state.telegram_store import Pinned, Posted, TelegramIO, TelegramStore
@@ -1198,6 +1198,25 @@ class StateLink:
                 add(token)
         return out
 
+    async def _outside_hold(self, repo: str, number: int, body: str,
+                            parents: Sequence[int], *, covered: str = "") -> str:
+        """Why this new item needs the admin's own approval: outside text behind it, or ""."""
+        from swarmly.state import approvals as approvals_mod
+        client = getattr(self.channel, "_gh_client", None)
+        if client is None:
+            maker = getattr(self.channel, "_github_client", None)
+            try:
+                client = maker() if callable(maker) else None
+            except Exception:                      # noqa: BLE001 - fail closed below
+                client = None
+        why = await asyncio.to_thread(
+            approvals_mod.outside_sources, client, self.store, repo, number,
+            body=body, parents=list(parents), covered=covered)
+        if why:
+            logger.info("approvals: %s#%s waits for the admin's own approval: %s",
+                        repo, number, why)
+        return why or ""
+
     async def _ensure_inherited_approvals(self, topic: Any, lines: list,
                                           default_repo: str) -> List[Tuple[str, int]]:
         """Record inherited approval for referenced GitHub items with an approved parent."""
@@ -1226,6 +1245,10 @@ class StateLink:
                 store, repo, number, body=meta.get("body") or "",
                 author=meta.get("author") or "", swarm_logins=swarm)
             if parent is None:
+                continue
+            if await self._outside_hold(repo, number, meta.get("body") or "", [parent],
+                                        covered=approvals_mod.admin_approved_at(
+                                            store, repo, parent)):
                 continue
             pairs.append((repo, number))
             requests.append({
@@ -1360,6 +1383,9 @@ class StateLink:
             if created < start - self.TURN_CREATED_SKEW_SECONDS:
                 continue
             if created > end + self.TURN_CREATED_SKEW_SECONDS:
+                continue
+            if await self._outside_hold(repo_i, number, meta.get("body") or "",
+                                        approvals_mod.parent_refs(meta.get("body") or "")):
                 continue
             pairs.append((repo_i, number))
             requests.append({

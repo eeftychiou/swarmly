@@ -234,6 +234,21 @@ and an optional `home_topic`. GitHub polling is per project:
   or review request on an item linked to a topic posts one **information only** notice in that
   topic; on an unlinked item it posts in the project's home topic (General when there is
   none). None of them runs a model turn.
+- **Outside comments never become work without the admin.** An outside account is one GitHub
+  does not report as owner, member or collaborator of the repository; names and signatures in
+  the text never count.
+  - *New work:* an issue or PR a bot files gets no automatic approval (inheritance or #1014)
+    when an outside account commented on it, on an item it mentions, or on an item its parent
+    mentions. It goes to the approval card, which says why. Outside comments last changed before
+    the admin approved the parent do not hold it; under #1014 every one does, because asking
+    the swarm to look at a comment is not approving its ideas. A thread that cannot be read
+    holds the item.
+  - *Reading:* the `gh` wrapper withholds outside comments from issue, PR and API output and
+    says how many there were. When the admin asks for one to be read, the bot runs that command
+    with `SWARMLY_READ_OUTSIDE=1`; each use is recorded in the drift ledger. If the authors
+    cannot be read, the output is not shown. Like the rest of the role guard this stops drift,
+    it is not a sandbox.
+  - *Merging:* a review, QA or security verdict counts only from an inside account.
 - **Pre-upgrade queue:** events that were waiting under `limits.monitor_turns_per_hour` before
   this flow are posted as approval cards on the next poll, never as an "assign" wake. The
   `limits.monitor_turns_per_hour` setting (default 4, live `/monitor_turns@bot <n>` and

@@ -739,6 +739,7 @@ class GitHubWatcher:
         self.state = NotificationState.load(self.state_path)
         self.ci_state = CIWatchState.load(self.ci_state_path)
         self._router: Optional[ProjectRouter] = None
+        self._outside_held: Dict[Tuple[str, int], str] = {}
         #: #827: the watcher's clock (None reads ``time.time`` live; tests may set a lambda
         #: to advance it for the hourly cap).
         self._clock: Optional[Callable[[], float]] = None
@@ -2047,7 +2048,9 @@ class GitHubWatcher:
         parent = approvals_mod.inherits_approval(
             store, repo, number, body=raw.get("body") or "", author=login,
             swarm_logins=swarm_logins, parents=parents)
-        if parent is None:
+        if parent is None or approvals_mod.is_approved(store, repo, number):
+            return False
+        if await self._outside_hold(store, repo, number, raw.get("body") or "", parent):
             return False
         key = f"{repo.lower()}#{parent}"
         try:
@@ -2058,6 +2061,28 @@ class GitHubWatcher:
             logger.warning("approvals: could not record inherited approval for %s#%s",
                            repo, number, exc_info=True)
             return False
+
+    async def _outside_hold(self, store: Any, repo: str, number: int, body: str,
+                            parent: int) -> bool:
+        """Whether outside text stands behind this item, so only the admin's card approves it.
+
+        A hold is remembered until a restart, so it costs one check: the card the item gets
+        instead decides it. An unreadable item is tried again next poll.
+        """
+        from swarmly.state import approvals as approvals_mod
+        key = (repo.lower(), int(number))
+        if key in self._outside_held:
+            return True
+        why = await self._gh(approvals_mod.outside_sources, self.client, store, repo, number,
+                             body=body, parents=[parent],
+                             covered=approvals_mod.admin_approved_at(store, repo, parent))
+        if not why:
+            return False
+        if "could not be read" not in why:
+            self._outside_held[key] = why
+        logger.info("approvals: %s#%s does not inherit approval from #%s: %s",
+                    repo, number, parent, why)
+        return True
 
     async def _record_inherited_approvals(self, project: Any,
                                           raws: List[Dict[str, Any]]) -> int:
@@ -2088,7 +2113,9 @@ class GitHubWatcher:
             parent = approvals_mod.inherits_approval(
                 store, repo, number, body=raw.get("body") or "", author=login,
                 swarm_logins=swarm_logins)
-            if parent is None:
+            if parent is None or approvals_mod.is_approved(store, repo, number):
+                continue
+            if await self._outside_hold(store, repo, number, raw.get("body") or "", parent):
                 continue
             requests.append({
                 "repo": repo, "number": number, "by": f"github:{login}",
@@ -2219,8 +2246,15 @@ class GitHubWatcher:
 
     def _approval_card_text(self, project: Any, events: List[str]) -> str:
         repo = str(getattr(project, "repo", "") or "")
+        held = []
+        for event in events:
+            found = re.match(r"#(\d+)\b", event)
+            why = self._outside_held.get((repo.lower(), int(found.group(1)))) if found else ""
+            if why:
+                held.append(f"⚠️ #{found.group(1)} did not inherit its parent's approval: "
+                            f"{safe_title(why)}.\n")
         return (f"{len(events)} new GitHub item(s) in {project.key} ({repo}) need the "
-                f"admin's approval:\n{fenced_titles(events)}\n"
+                f"admin's approval:\n{fenced_titles(events)}\n{''.join(held)}"
                 "Nothing is linked or assigned until the admin taps Approve.")
 
     def _has_tracking_label(self, issue: Dict[str, Any]) -> bool:
