@@ -401,3 +401,50 @@ class TestSignatureAndRanges1049(unittest.TestCase):
                 row = wl.parse_line(line, at=1000.0)
                 self.assertEqual((row.kind, row.item, row.debtor, row.head, row.owes),
                                  expected)
+
+
+class TestColonWait1050(unittest.TestCase):
+    """#1050: ``WAIT: <kind>`` is a WAIT line, with or without a space after the colon."""
+
+    def test_colon_opens_the_same_wait_as_space(self):
+        spaced = wl.parse_line("WAIT admin approval of #11", topic="tg-1", at=1000.0)
+        colon = wl.parse_line("WAIT: admin approval of #11", topic="tg-1", at=1000.0)
+        self.assertEqual((colon.kind, colon.item, colon.debtor, colon.owes, colon.id),
+                         (spaced.kind, spaced.item, spaced.debtor, spaced.owes, spaced.id))
+        body, rows, reasons = wl.extract_waits(
+            "Checking.\nWAIT: admin approval of #11", topic="tg-1", at=1000.0)
+        self.assertEqual(reasons, [])
+        self.assertEqual(len(rows), 1)
+        self.assertNotIn("WAIT", body)
+
+    def test_colon_without_space_parses_ci(self):
+        row = wl.parse_line("WAIT:ci #11 head abc1234", topic="tg-1", at=1000.0)
+        self.assertEqual((row.kind, row.item, row.head, row.debtor),
+                         ("ci", "#11", "abc1234", ow.CI))
+
+    def test_an_invalid_colon_line_gives_one_visible_refusal(self):
+        for line, reason in (("WAIT: banana #11", "does not know 'banana'"),
+                             ("WAIT:", "needs a kind")):
+            with self.subTest(line=line):
+                body, rows, reasons = wl.extract_waits(
+                    f"Checking.\n{line}", topic="tg-1", at=1000.0)
+                self.assertEqual(rows, [])
+                self.assertEqual(len(reasons), 1)
+                self.assertIn(reason, reasons[0])
+                self.assertNotIn("WAIT", body)
+                self.assertIn("Checking.", body)
+
+    def test_waiting_prose_stays_prose(self):
+        text = "WAITING for the bus to come back."
+        self.assertEqual(wl.extract_waits(text, at=1000.0), (text, [], []))
+        body, rows, reasons = wl.extract_waits(
+            "WAITING for the bus.\nWAIT: progress #11 from Reasonix", at=1000.0)
+        self.assertIn("WAITING for the bus.", body)
+        self.assertEqual([row.item for row in rows], ["#11"])
+        self.assertEqual(reasons, [])
+
+    def test_protocol_says_both_forms_are_accepted(self):
+        from pathlib import Path
+        doc = (Path(__file__).resolve().parent.parent
+               / "docs" / "telegram" / "PROTOCOL.md").read_text(encoding="utf-8")
+        self.assertIn("`WAIT: <kind>", doc)
