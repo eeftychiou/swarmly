@@ -752,6 +752,18 @@ running stops that turn instead of queueing behind it. A peer's turn start also 
 item's approval through the build start check from #1067, so a refusal that arrives while the
 hand-off is queued still stops it. No model turn and no timer is added.
 
+**Home checks who already builds an item (#1062).** Approving an item on its card looks up
+the #1067 build record (and a #1057 held hand-off, an open hand-off row or an open PR link for
+the item) in the same project, matched by repo and number; another project's same number does
+not count. If one exists in an open project topic, the item is linked as work there and no new
+topic is opened, and the card says where. When home is asked for a `ROUTE:` line, its prompt
+states next to the item who already has it, in which topic and since when, and offers that
+topic as the default (with `ROUTE: #N to <id>`); with no earlier work a new topic is opened as
+before. If the item is routed to another topic after all, the earlier build record, held
+hand-off and hand-off rows are closed and the first developer gets one stop notice in its
+topic. An assignment for an item the same bot already builds elsewhere starts no second turn
+(the #1067 start check says where the work is).
+
 **`PHASE: #N done` settles the item's owed rows (#603, #1012).** An authorized `PHASE: #N done` —
 the coordinator's line, applied by the lease holder, or the admin's `/phase #N done` — closes
 every row that names that item at once (progress, review/QA verdicts, merge, hand-off, CI,
