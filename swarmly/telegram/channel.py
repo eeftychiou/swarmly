@@ -1402,6 +1402,8 @@ class AgentChannel:
         self._stop_generation = 0              # bumped by /stop: queued messages from before it are dropped
         self._stop_topic_generation: Dict[Any, int] = {}   # the same, for /stop in one topic
         self._turn_keys: Dict[Any, Any] = {}               # turn in flight -> its topic
+        #: #1067: running turns that claimed a build record -> the items they claimed.
+        self._turn_builds: Dict[Any, List[Tuple[str, int]]] = {}
         self._current_turn: Optional[asyncio.Future] = None     # the turn started last
         self._turns: set = set()                               # every turn in flight
         self._stopping_turns: set = set()
@@ -8369,6 +8371,22 @@ class AgentChannel:
         except RuntimeError:
             pass
 
+    async def sync_build_turns(self, *, refresh: bool = False) -> int:
+        """#1067: stop running turns whose recorded item is now another bot's or ended."""
+        from swarmly.telegram import builds as builds_mod
+        if not getattr(self, "_turn_builds", None):
+            return 0
+        if refresh:
+            store = getattr(getattr(self, "state_link", None), "store", None)
+            if store is not None and getattr(store, "ready", False):
+                try:
+                    await store.refresh()
+                except Exception:                  # noqa: BLE001 - the next check sees it
+                    logger.warning("build: could not refresh before stopping a turn",
+                                   exc_info=True)
+                    return 0
+        return builds_mod.sync_turns(self)
+
     def _stop_every_turn(self) -> str:
         """Stop this bot's turns and queued messages: what ``/stop all`` does, from a button.
 
@@ -9993,6 +10011,12 @@ class AgentChannel:
         # Round 5.5 (#161): a turn whose CLI has gone silent past the kill limit is stopped
         # here, through the /stop path. Liveness only -- this never starts a turn.
         await self.check_stuck_turns(now=moment)
+        if getattr(self, "_turn_builds", None):
+            # #1067: a build record reassigned or ended stops the old developer's turn here.
+            try:
+                await self.sync_build_turns(refresh=True)
+            except Exception:                      # noqa: BLE001 - a beat never fails on it
+                logger.warning("build: could not check running turns on the beat", exc_info=True)
         # #674: a protected push the guard refused is a report on the drift ledger; the beat
         # turns it into one card with an Approve button in this bot's topic.
         try:
@@ -16417,6 +16441,12 @@ class AgentChannel:
         A message accepted for a turn is kept in the inbox until this returns, so a restart
         that cuts a turn (or a queued message, or a reply not yet posted) runs it again.
         """
+        if getattr(self, "_turn_builds", None):
+            # #1067: a reassignment or an ended build record stops this bot's running turn.
+            try:
+                await self.sync_build_turns(refresh=True)
+            except Exception:                      # noqa: BLE001 - liveness of a turn, never fatal
+                logger.warning("build: could not check running turns", exc_info=True)
         if getattr(getattr(event, "raw", None), "pinned_message", None) is not None:
             await self._on_store_pin(event)
         if event.author_is_bot and self._record_release_card(
@@ -18008,6 +18038,10 @@ class AgentChannel:
                 held = True
             if self._peer_turns_capped(event):
                 return await self._paused(event)
+            from swarmly.telegram import builds as builds_mod
+            if not await builds_mod.start_gate(self, event):
+                self.stats.ignored += 1
+                return None
             if not orphan_topic:
                 incoming = await self._with_git_state(
                     incoming, str(workdir) if workdir is not None else None)
@@ -20226,6 +20260,9 @@ class AgentChannel:
         self._remember_work_place(event.chat_id, event.thread_id)  # where peer-back goes
         adapter.lease_term = self._turn_term()
         turn = asyncio.ensure_future(adapter.respond(incoming))
+        build_items = getattr(event, "_build_items", None)
+        if build_items:
+            self._turn_builds[turn] = list(build_items)
         self._current_turn = turn
         self._turns.add(turn)
         self._turn_keys[turn] = (event.chat_id, event.thread_id)
@@ -20255,7 +20292,10 @@ class AgentChannel:
                                "retrying in %ss", event.message_id, reply.error, delay)
                 self._turns.discard(turn)
                 self._turn_keys.pop(turn, None)
+                carried_builds = self._turn_builds.pop(turn, None)
                 turn = asyncio.ensure_future(self._respond_later(adapter, incoming, delay))
+                if carried_builds:
+                    self._turn_builds[turn] = carried_builds
                 self._current_turn = turn
                 self._turns.add(turn)
                 self._turn_keys[turn] = (event.chat_id, event.thread_id)
@@ -20332,6 +20372,7 @@ class AgentChannel:
             adapter.lease_term = 0
             self._turns.discard(turn)
             self._turn_keys.pop(turn, None)
+            self._turn_builds.pop(turn, None)
             self._busy_since.pop(busy_topic, None)
             self._note_state(busy=False)
             if self._current_turn is turn:

@@ -724,6 +724,20 @@ stage filter stay `development`. When a topic reports itself finished (`REPORT: 
 `REPORT_BACK:` summary) while it still links an open, unheld work item, the transport adds a
 line naming that item to the posted report; the row stays open and no extra turn starts.
 
+**One build per item (#1067).** Before a developer turn starts on an item, code claims
+`build/<repo>#<n>` in the shared store with the bot, the chat/topic and the time. A second
+start on that item makes no turn and sends the coordinator one line naming the builder, its
+topic and any open pull request; review, QA and design work on the same item is not blocked,
+and a different item of one tracking issue is its own record. An open pull request for the
+item stops another bot's build but not fixes by its author (its branch's bot prefix, else the
+record's bot). A record left by an offline or frozen bot is taken over. A reassignment (an
+accepted `ASSIGN: ... as developer` or the registry assignment changing to a new developer)
+moves the record, tells the old developer to stop and stops its running turn; `/unlink @bot`
+and a phase of `blocked` or `done` end the record, as do a closed item and a merged or closed
+pull request (the GitHub reconcile ends it). One store write per start and one per end; the
+coordinator's registry note and `/topics` show the record, also for an item with no accepted
+`LINK:` line.
+
 **`PHASE: #N done` settles the item's owed rows (#603, #1012).** An authorized `PHASE: #N done` —
 the coordinator's line, applied by the lease holder, or the admin's `/phase #N done` — closes
 every row that names that item at once (progress, review/QA verdicts, merge, hand-off, CI,

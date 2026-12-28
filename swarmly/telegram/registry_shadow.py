@@ -357,6 +357,8 @@ class RegistryShadow:
             if status != "open" or archived:
                 closed += 1
             records.append((place[0], status, archived, data))
+        from swarmly.telegram import builds as builds_mod
+        building = self._building_by_topic(store)
         lines, hidden = [], 0
         working = self._working_by_topic()
         for thread, status, archived, data in records:
@@ -379,9 +381,11 @@ class RegistryShadow:
                                       place[0])
             links = ", ".join(self._link_text(link) for link in data.get("links") or [])
             busy = working.get(f"tg-{place[0]}") or []
+            b_text = ", ".join(building.get(place[0]) or [])
             lines.append(f"• {data.get('title')} ({place[0]})"
                          + ("" if is_open else (" archived" if archived else " closed"))
                          + (f" — {links}" if links else "")
+                         + (f" — building: {b_text}" if b_text else "")
                          + (f" — working: {', '.join(busy)}" if busy else "")
                          + ("".join(f"\n    {a}" for a in agents)))
         suffix = ""
@@ -409,6 +413,25 @@ class RegistryShadow:
                 return "Topic registry: no open topics." + suffix
             return "Topic registry: empty so far (the lease holder fills it on its beat)."
         return f"Topic registry:\n" + "\n".join(lines) + suffix
+
+    def _building_by_topic(self, store: Any) -> Dict[int, List[str]]:
+        """Topic id -> the build records shown for it, even with no LINK line (#1067)."""
+        from swarmly.telegram import builds as builds_mod
+        out: Dict[int, List[str]] = {}
+        if store is None or not getattr(store, "ready", False):
+            return out
+        for key in store.keys(K.BUILD_PREFIX):
+            if K.build_of(key) is None:
+                continue
+            rec = store.read(key)
+            if not isinstance(rec, dict) or rec.get("topic") is None:
+                continue
+            try:
+                out.setdefault(int(rec["topic"]), []).append(
+                    builds_mod.describe_record(rec))
+            except (TypeError, ValueError):
+                continue
+        return out
 
     def _working_by_topic(self) -> Dict[str, List[str]]:
         """Topic token -> the bots running a turn there now, from every bot's pulse (#488).
