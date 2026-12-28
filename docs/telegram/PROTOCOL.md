@@ -741,7 +741,7 @@ coordinator's registry note and `/topics` show the record, also for an item with
 **A reply's registry lines are decided before its hand-offs (#1057).** The coordinator's
 `LINK:`/`ASSIGN:`/`PHASE:` lines are awaited and applied before its reply is posted, mirrored or
 opens owed rows. A hand-off for an item whose `LINK:` or `ASSIGN:` was refused (for any
-reason) is held in `held-handoff/<id>` in the shared store, stripped from the posted reply and
+reason) is held in `held-handoff/<alias>/<id>` in the shared store (owned by the authoring bot), stripped from the posted reply and
 the mirror, so it starts no peer turn and opens no owed row; the coordinator gets one transport
 notice naming the held hand-off, its item and the refusal reason. Once the item is approved and
 assigned to that peer, the authoring coordinator (or the lease holder) posts the held hand-off

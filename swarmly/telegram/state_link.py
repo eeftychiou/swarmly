@@ -745,14 +745,13 @@ class StateLink:
             await store.refresh()
             self.refresh_quarantine()
             await self.ensure_legacy_approvals()
-            if store.holds_lease():
-                from swarmly.telegram import handoff_holds as holds_mod
-                try:
-                    sent = await holds_mod.deliver_ready(self.channel, store)
-                    if sent:
-                        done.append(f"held hand-offs: {sent}")
-                except Exception:                  # noqa: BLE001 - a beat never fails on it
-                    logger.warning("held hand-offs: delivery check failed", exc_info=True)
+            from swarmly.telegram import handoff_holds as holds_mod
+            try:
+                sent = await holds_mod.deliver_ready(self.channel, store)
+                if sent:
+                    done.append(f"held hand-offs: {sent}")
+            except Exception:                      # noqa: BLE001 - a beat never fails on it
+                logger.warning("held hand-offs: delivery check failed", exc_info=True)
             if self.sync_approvals(store):
                 done.append("approvals")
             if self.sync_admin_inbox(store):

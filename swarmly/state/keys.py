@@ -28,7 +28,7 @@ key                        only writer
 ``approval-wake-request/<alias>/<repo>#<n>@<head>`` that agent's own transport (card owner asks the coordinator, #1003)
 ``approval-legacy``         any bot recording the pre-upgrade link snapshot (#971)
 ``build/<repo>#<n>``        any bot recording who is building an item (#1067)
-``held-handoff/<id>``        any bot recording a hand-off held for a refused line (#1057)
+``held-handoff/<alias>/<id>`` the authoring bot's held hand-off for a refused line (#1057)
 ``waiting/<repo>#<n>``      any bot recording an approved item waiting for a topic (#980)
 ``message/<alias>/<id>``    that agent's own transport (a home/topic message, #982)
 ``receipt/<alias>/<id>``    that agent's own transport (delivery receipt, #982)
@@ -103,7 +103,8 @@ _APPROVAL_WAKE_REQUEST = re.compile(
     r"^approval-wake-request/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)@([0-9a-f]{7,40})\Z")
 _WAITING = re.compile(r"^waiting/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)$")
 _BUILD = re.compile(r"^build/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\Z")
-_HELD_HANDOFF = re.compile(r"^held-handoff/([A-Za-z0-9_.-]{1,64})\Z")
+_HELD_HANDOFF = re.compile(
+    r"^held-handoff/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]{1,64})\Z")
 _REQUEST = re.compile(r"^request/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
 _SCHEDULE = re.compile(r"^schedule/([A-Za-z0-9_.-]{1,64})\Z")
 _TRANSPORT = re.compile(r"^transport/([A-Za-z0-9_.-]{1,64})\Z")
@@ -238,15 +239,16 @@ def build_of(key: str) -> Optional[Tuple[str, int]]:
     return (found.group(1).lower(), int(found.group(2))) if found else None
 
 
-def held_handoff(hold_id: str) -> str:
-    """A hand-off held for a refused LINK/ASSIGN line (#1057), any bot may claim."""
-    return f"{HELD_HANDOFF_PREFIX}{str(hold_id or '').strip()}"
+def held_handoff(alias: str, hold_id: str) -> str:
+    """An authoring bot's held hand-off for a refused line (#1057)."""
+    return (f"{HELD_HANDOFF_PREFIX}{norm(alias)}/"
+            f"{str(hold_id or '').strip()}")
 
 
-def held_handoff_of(key: str) -> Optional[str]:
-    """The id for a ``held-handoff/<id>`` key, else None."""
+def held_handoff_of(key: str) -> Optional[Tuple[str, str]]:
+    """``(alias, id)`` for a ``held-handoff/<alias>/<id>`` key, else None."""
     found = _HELD_HANDOFF.match(str(key or ""))
-    return found.group(1) if found else None
+    return (found.group(1).lower(), found.group(2)) if found else None
 
 
 def request(alias: str, request_id: str) -> str:
@@ -495,7 +497,6 @@ def owner(key: str) -> str:
             or _LEASE_KEY.match(key) or _QUARANTINE.match(key) \
             or _QUARANTINE_RELEASE.match(key) or _APPROVAL.match(key) \
             or _WAITING.match(key) or _BUILD.match(key) \
-            or _HELD_HANDOFF.match(key) \
             or _TOPIC_COORDINATOR.match(key) \
             or _HANDOVER.match(key) or _HANDOVER_REQUEST.match(key) \
             or _LOOP.match(key) or _REPORT.match(key) \
@@ -506,7 +507,8 @@ def owner(key: str) -> str:
             or _SCHEDULE.match(key) or _TOPIC_STANDIN.match(key) \
             or _TRANSPORT.match(key) or _ROUTE.match(key):
         return HOLDER
-    for pattern, group in ((_REQUEST, 1), (_ROUTE_ASK, 1), (_HOME_ACTION, 1),
+    for pattern, group in ((_REQUEST, 1), (_HELD_HANDOFF, 1), (_ROUTE_ASK, 1),
+                           (_HOME_ACTION, 1),
                            (_HOME_CARD_SUPERSEDED, 1),
                            (_HOME_CARD_ISSUED, 1), (_APPROVAL_WAKE, 1),
                            (_APPROVAL_WAKE_REQUEST, 1), (_TOPIC_AGENT, 2), (_MESSAGE, 1),

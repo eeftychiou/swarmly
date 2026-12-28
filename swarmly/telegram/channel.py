@@ -506,7 +506,7 @@ def _default_gitbus_read(root: Path, ref: Optional[str] = None) -> List[Any]:
 
 _BANNER_AND_MENTIONS = re.compile(r"^(?:\s*(?:\[[^\]\n]{1,40}\]|@\w+)[:,]?)+\s*")
 _NOTICE_PREFIXES = ("⚠️", "↪", "❌", "🟢", "✅", "👀", "⏳", "♻️", "🧊", "▶", "🍯", "ℹ️",
-                    "🔎", "📨", "[system]", "[status]")
+                    "🔎", "📨", "⏹", "[system]", "[status]")
 #: The silent-end fallback (#497), after the alias. A peer on 0.13.1 or older sends it with no
 #: notice prefix, so it is also recognised by its words.
 _SILENT_END_NOTICE = "finished the turn without a reply; the request was not answered."
@@ -8412,13 +8412,30 @@ class AgentChannel:
         if not running:
             return False
         text = str(getattr(event, "text", "") or "")
+        prose = machine_prose(text).strip()
+        if not prose:
+            return False
+        # Transport notices (held-handoff/stopped/refusal lines) are not holds; matching
+        # "Held hand-off" or "Stopped ..." here would cancel unrelated running builds.
+        if prose.startswith(("⚠️", "⏹", "⛔", "▶", "⏸", "♻️", "🔎")) \
+                or is_notice_prose(prose):
+            return False
+        low = prose.lower()
+        if "held hand-off" in low or "stop building" in low \
+                or low.startswith("stopped "):
+            return False
         from swarmly.state.links import PhaseLine, parse_lines
         lines = parse_lines(text)
         blocked = any(isinstance(line, PhaseLine) and str(line.phase).lower() == "blocked"
                       for line in lines)
-        if not (blocked or re.search(
-                r"(?i)\b(?:hold|holding|held|stop|abort)\b|\bdo(?:n't| not) "
-                r"(?:start|build|continue)\b", text)):
+        if not (blocked
+                or re.search(r"(?i)(?:^|[.!?]\s+)(?:please\s+)?(?:hold|holding)"
+                             r"(?:\s+(?:off|on|the|this|that|#|until|for)|[.!?]?$)",
+                             prose)
+                or re.search(r"(?i)(?:^|[.!?]\s+)(?:please\s+)?(?:stop|abort|wait)\b",
+                             prose)
+                or re.search(r"(?i)\bdo(?:n't| not) (?:start|build|continue)\b",
+                             prose)):
             return False
         who = self._alias_for(event)
         if not self._coordinator_author(event, who):

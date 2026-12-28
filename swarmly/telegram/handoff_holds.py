@@ -136,9 +136,14 @@ def refused_entries(channel: Any, decision: Dict[str, Any], thread_id: Optional[
     lines = list(decision.get("lines") or [])
     done = list(decision.get("done") or [])
     pending = bool(decision.get("pending_request"))
-    for line, said in zip(lines, done[:len(lines)] if done else []):
-        if not pending and not (isinstance(said, str) and said.startswith("refused:")):
-            continue
+    pairs: List[Tuple[Any, str]] = []
+    if pending:
+        pairs = [(line, "") for line in lines]
+    else:
+        for line, said in zip(lines, done[:len(lines)] if done else []):
+            if isinstance(said, str) and said.startswith("refused:"):
+                pairs.append((line, said))
+    for line, said in pairs:
         reason = ("awaiting the lease holder's decision" if pending
                   else said[len("refused:"):].strip())
         ref = str(getattr(line, "ref", "") or "")
@@ -262,7 +267,8 @@ async def after_reply(channel: Any, event: Any, text: str,
             "at": _wall(channel), "message_id": getattr(event, "message_id", None),
         }
         try:
-            result = await store.write(K.held_handoff(hold_id), record)
+            result = await store.write(
+                K.held_handoff(channel.config.identity.alias, hold_id), record)
             if not getattr(result, "applied", False):
                 logger.warning("held hand-offs: could not store hold %s", hold_id)
         except Exception:                          # noqa: BLE001 - never fail the reply
@@ -286,12 +292,15 @@ async def _stop_refused_turns(channel: Any, store: Any, event: Any,
             targets.add(str(entry["agent"]))
     if not targets:
         return
+    seen: Set[Tuple[str, int]] = set()
     for entry in entries:
         repo = str(entry.get("repo") or "").lower()
         number = entry.get("number")
         if not repo or number is None:
             continue
         key = K.build(repo, int(number))
+        if (repo, int(number)) in seen:
+            continue
         rec = store.read(key)
         if not isinstance(rec, dict):
             continue
@@ -304,6 +313,7 @@ async def _stop_refused_turns(channel: Any, store: Any, event: Any,
                                         reason="refused: " + reason)
         if not ended:
             continue
+        seen.add((repo, int(number)))
         handle = _handle_for(channel, str(rec.get("agent") or ""))
         chat = rec.get("chat") or event.chat_id
         thread = rec.get("topic") if rec.get("topic") is not None else event.thread_id
@@ -312,7 +322,6 @@ async def _stop_refused_turns(channel: Any, store: Any, event: Any,
         lead = builds._lead(channel)
         await _notice(channel, event.chat_id, event.thread_id,
                       f"⚠️ {lead}Stopped {handle} on {label}: {reason}.")
-        break                                  # one record per refused item
 
 
 def _assigned_to(channel: Any, store: Any, record: Dict[str, Any]) -> bool:
@@ -348,21 +357,8 @@ def _assigned_to(channel: Any, store: Any, record: Dict[str, Any]) -> bool:
 
 
 def _may_deliver(channel: Any, store: Any, record: Dict[str, Any]) -> bool:
-    """The authoring coordinator (or the lease holder) posts a held hand-off, never a peer."""
-    if _norm(channel.config.identity.alias) == _norm(record.get("by")):
-        return True
-    try:
-        if store.holds_lease():
-            return True
-    except Exception:                              # noqa: BLE001
-        pass
-    fn = getattr(channel, "is_coordinator", None)
-    if callable(fn):
-        try:
-            return bool(fn())
-        except Exception:                          # noqa: BLE001
-            return False
-    return False
+    """Only the bot that authored the hold (its key owner) may post and delete it."""
+    return _norm(channel.config.identity.alias) == _norm(record.get("by"))
 
 
 async def deliver_ready(channel: Any, store: Any) -> int:
@@ -372,9 +368,19 @@ async def deliver_ready(channel: Any, store: Any) -> int:
     if not all(callable(getattr(store, name, None)) for name in ("keys", "read", "write")):
         return 0
     delivered = 0
+    me = _norm(channel.config.identity.alias)
+    try:
+        await store.refresh()
+    except Exception:                              # noqa: BLE001 - local view still works
+        logger.debug("held hand-offs: refresh failed", exc_info=True)
     for key in list(store.keys(K.HELD_HANDOFF_PREFIX)):
-        if K.held_handoff_of(key) is None:
+        parsed = K.held_handoff_of(key)
+        if parsed is None or _norm(parsed[0]) != me:
             continue
+        # Capture the version before reading: the delete is a compare-and-set, so two
+        # eligible deliverers (or a restart) cannot both post the same hold.
+        version_fn = getattr(store, "version", None)
+        base = version_fn(key) if callable(version_fn) else None
         record = store.read(key)
         if not isinstance(record, dict):
             continue
@@ -383,7 +389,13 @@ async def deliver_ready(channel: Any, store: Any) -> int:
         if not _assigned_to(channel, store, record):
             continue
         try:
-            result = await store.write(key, None)
+            result = await store.write(key, None, base=base, confirm=True)
+        except TypeError:                          # a store double without confirm/base
+            try:
+                result = await store.write(key, None)
+            except Exception:                      # noqa: BLE001 - next beat retries
+                logger.warning("held hand-offs: could not claim %s", key, exc_info=True)
+                continue
         except Exception:                          # noqa: BLE001 - next beat retries
             logger.warning("held hand-offs: could not claim %s", key, exc_info=True)
             continue
