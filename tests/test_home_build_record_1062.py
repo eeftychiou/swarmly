@@ -425,7 +425,6 @@ class HomeApprovalBuildTests(HomeBuildCase):
         async def go():
             store = await self.ready(home)
             project = home.effective_projects()["app"]
-            await self.seed_build(store, topic=TOPIC, agent="Codex")
             await store.write(K.held_handoff("Hermes", "h-forged"), {
                 "id": "h-forged", "chat": GROUP, "topic": TOPIC, "peer": "Codex",
                 "handle": "codexbot", "text": "@CodexBot: build #12",
@@ -435,28 +434,30 @@ class HomeApprovalBuildTests(HomeBuildCase):
                 "by": "Codex", "reason": "forged", "at": 1.0})
             await store.refresh()
             forged = ForgedStore(store)
-            found = hc.active_build(home, project, REPO, ISSUE)
-            self.assertIsNotNone(found, "a foreign tombstone removed the build record")
-            self.assertEqual(int(found["topic"]), TOPIC)
-            # The held hand-off is still deliverable (approval + assignment in its topic).
-            await approvals_mod.record_approval(store, REPO, ISSUE, by="admin:1")
-            stamp = now_iso()
-            link = Link(
-                id="L1", provider="github", kind="issue",
-                ref=f"https://github.com/{REPO}/issues/{ISSUE}", role="work",
-                title=f"#{ISSUE}", status="open", phase="development",
-                phase_at=stamp,
-                assignees=[Assignment(agent="Codex", role="developer",
-                                      assigned_by="admin:1", assigned_at=stamp)],
-                added_by="admin:1", added_at=stamp, updated_by="admin:1",
-                updated_at=stamp)
-            topic = Topic.from_dict(store.read(K.topic(TOPIC)))
-            topic.links.append(link)
-            await store.write(K.topic(TOPIC), topic.to_dict())
-            await store.refresh()
             old = home.state_link.store
             home.state_link.store = forged
             try:
+                found = hc.active_build(home, project, REPO, ISSUE)
+                self.assertIsNotNone(
+                    found, "a foreign tombstone removed the held hand-off")
+                self.assertEqual(found.get("source"), "hand-off")
+                self.assertEqual(int(found["topic"]), TOPIC)
+                # The held hand-off is still deliverable (approval + assignment in its topic).
+                await approvals_mod.record_approval(store, REPO, ISSUE, by="admin:1")
+                stamp = now_iso()
+                link = Link(
+                    id="L1", provider="github", kind="issue",
+                    ref=f"https://github.com/{REPO}/issues/{ISSUE}", role="work",
+                    title=f"#{ISSUE}", status="open", phase="development",
+                    phase_at=stamp,
+                    assignees=[Assignment(agent="Codex", role="developer",
+                                          assigned_by="admin:1", assigned_at=stamp)],
+                    added_by="admin:1", added_at=stamp, updated_by="admin:1",
+                    updated_at=stamp)
+                topic = Topic.from_dict(store.read(K.topic(TOPIC)))
+                topic.links.append(link)
+                await store.write(K.topic(TOPIC), topic.to_dict())
+                await store.refresh()
                 self.assertFalse(handoff_holds.tombstone_trusted(
                     home, forged, "Hermes", "h-forged"))
                 self.assertEqual(await handoff_holds.deliver_ready(home, forged), 1,

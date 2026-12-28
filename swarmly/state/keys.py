@@ -256,7 +256,7 @@ def held_handoff_of(key: str) -> Optional[Tuple[str, str]]:
 
 
 def held_closed(alias: str, hold_id: str) -> str:
-    """A tombstone closing another bot's held hand-off (#1062); anyone may write it."""
+    """A tombstone closing another bot's held hand-off (#1062); the lease holder writes it."""
     return f"{HELD_CLOSED_PREFIX}{norm(alias)}/{str(hold_id or '').strip()}"
 
 
