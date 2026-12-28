@@ -154,6 +154,40 @@ ITEM_CLOSE_KINDS = ("progress", "verdict", "handoff", "handover", "merge", "ci",
 #: that names the item, not only the work it owed, its hand-offs and its CI.
 MERGE_CLOSES_KINDS = ITEM_CLOSE_KINDS
 
+#: What makes an admin row a wait *for approval of the item it names* (#1048): the question
+#: in its ``owes``/``opened_by`` text asks for approval (``WAIT admin approval of #N``,
+#: ``WAIT answer on approval of #N``). A different question about the same item does not match.
+_APPROVAL_WAIT_TEXT = re.compile(r"\bapprov\w*", re.I)
+
+
+def is_approval_wait(row: Any) -> bool:
+    """Whether *row* is a wait on the admin for approval of the item it names (#1048).
+
+    Only an ``admin`` row that names an item and whose question asks for approval counts;
+    "a different question about the same item" stays an ordinary admin row (#1048 item 3).
+    """
+    if str(getattr(row, "kind", "") or "").lower() != "admin":
+        return False
+    if not item_of(getattr(row, "item", "")):
+        return False
+    text = f"{getattr(row, 'owes', '') or ''} {getattr(row, 'opened_by', '') or ''}"
+    return bool(_APPROVAL_WAIT_TEXT.search(text))
+
+
+def _row_repo(row: Any) -> str:
+    """The repo a WAIT row records, lower case (lazy import: wait_line imports owed)."""
+    from swarmly.telegram.wait_line import row_repo
+    return str(row_repo(row) or "").strip().lower()
+
+
+def _approval_wait_repo_matches(row: Any, fact: "Fact") -> bool:
+    """Whether *fact*'s repo (when it names one) agrees with the approval wait's own (#1048)."""
+    wanted = str(getattr(fact, "repo", "") or "").strip().lower()
+    if not wanted:
+        return True
+    recorded = _row_repo(row)
+    return bool(recorded) and recorded == wanted
+
 
 _REVERT_REF = re.compile(r"\breverts\s+(?:([\w.-]+/[\w.-]+))?#(\d+)\b", re.I)
 
@@ -631,22 +665,25 @@ def start_row(*, item: str, debtor: str, topic: str = "", opened_by: str = "",
 
 
 def admin_row(*, question: str, item: str = "", topic: str = "", asked_by: str = "",
-              at: Optional[float] = None, deadline: float = 0.0) -> Row:
+              at: Optional[float] = None, deadline: float = 0.0, repo: str = "") -> Row:
     """A question addressed to the admin: the admin owes an answer. A reminder, never an action.
 
     Only a question in a topic this transport polls is observable -- there is no DM polling --
-    so that topic, not a private message, is the trigger.
+    so that topic, not a private message, is the trigger. *repo* names the item's repository
+    when known, so an approval wait can be settled by repository as well as number (#1048).
     """
     moment = time.time() if at is None else float(at)
     text = str(question or "").strip()
     # Every question is its own debt: without this, one admin row swallows the next question
     # the moment it is observed (#173 review).
     digest = hashlib.sha1(text.encode("utf-8")).hexdigest()[:7] if text else ""
+    opened_by = f"question: {text[:120]}" if text else "a question to the admin"
+    if str(repo or "").strip():
+        opened_by += f" repo={str(repo).strip().lower()}"
     return Row(kind="admin", item=item, debtor=ADMIN, owes="an answer",
                key_extra=f"{topic or '-'}#q{digest}" if digest else "",
-               waiting_on=_alias(asked_by), opened_by=f"question: {text[:120]}" if text
-               else "a question to the admin", topic=topic, deadline=deadline,
-               created_at=moment, updated_at=moment)
+               waiting_on=_alias(asked_by), opened_by=opened_by, topic=topic,
+               deadline=deadline, created_at=moment, updated_at=moment)
 
 
 def self_step_row(*, debtor: str, step: str, topic: str = "", at: Optional[float] = None) -> Row:
@@ -791,8 +828,10 @@ class Fact:
     """Something that happened, which may answer one or more rows. Never prose.
 
     ``kind`` is one of ``ci``, ``merge``, ``head``, ``verdict``, ``reply``, ``close``,
-    ``finished``, ``item_done``, ``dismiss``, ``dismiss_item``, ``dismiss_all``; a fact about
-    an item carries its ``item``, and the facts bound to one carry the ``head`` they are about.
+    ``finished``, ``item_done``, ``dismiss``, ``dismiss_item``, ``dismiss_all``,
+    ``approval``; a fact about an item carries its ``item``, and the facts bound to one carry
+    the ``head`` they are about. ``approval`` also carries the item's ``repo`` so the same
+    number in another project is not settled (#1048).
     ``finished``, ``dismiss`` and ``dismiss_all`` are about a discussion: their ``item`` is its
     place (the topic token, or the digest of an untokened one), and a ``finished`` carries
     ``at``, when the discussion's work finished. ``item_done`` and ``dismiss_item`` name one
@@ -808,11 +847,12 @@ class Fact:
     verdict: str = ""             # for a verdict fact: "merge", "pass", "fix-first", ...
     note: str = ""
     at: float = 0.0               # for a finished fact: when the discussion's work finished
+    repo: str = ""                # for an approval fact: the item's owner/repo
 
     def __post_init__(self) -> None:
         if self.kind not in ("ci", "merge", "head", "verdict", "reply", "close",
                              "finished", "item_done", "dismiss", "dismiss_item",
-                             "dismiss_all"):
+                             "dismiss_all", "approval"):
             raise OwedError(f"unknown fact {self.kind!r}")
 
 
@@ -843,8 +883,11 @@ def closes(row: Row, fact: Fact) -> Optional[str]:
     if fact.kind == "item_done":
         # #603/#1012: an authorized PHASE: #N done ends that item's own work -- every row
         # that names #N (progress, review/QA verdicts, merge, hand-offs, CI, fix) -- and
-        # nothing else in the discussion.
+        # nothing else in the discussion. An approval wait is moot too (#1048), but a
+        # different admin question on the item is not.
         if same_item and row.kind in ITEM_CLOSE_KINDS:
+            return f"{item} done"
+        if same_item and is_approval_wait(row) and _approval_wait_repo_matches(row, fact):
             return f"{item} done"
         return None
     if fact.kind == "dismiss_item":
@@ -861,8 +904,10 @@ def closes(row: Row, fact: Fact) -> Optional[str]:
         # The merge answers every debt bound to that item: the result, the verdicts, the fix
         # and the merge itself.
         # A hand-off is bound to the item it names (#428): the peer it asked for an answer owes
-        # nothing once that work has landed.
+        # nothing once that work has landed. An approval wait is moot too (#1048).
         if same_item and row.kind in ITEM_CLOSE_KINDS:
+            return f"merged ({head or item})" if head else "merged"
+        if same_item and is_approval_wait(row) and _approval_wait_repo_matches(row, fact):
             return f"merged ({head or item})" if head else "merged"
         return None
     if fact.kind == "head":
@@ -909,7 +954,21 @@ def closes(row: Row, fact: Fact) -> Optional[str]:
     if fact.kind == "close":
         if same_item and row.kind in ITEM_CLOSE_KINDS:
             return f"{item} closed"
+        if same_item and is_approval_wait(row) and _approval_wait_repo_matches(row, fact):
+            return f"{item} closed"
         return None
+    if fact.kind == "approval":
+        # #1048: a stored approval answers the admin's approval wait for that item, in any
+        # topic and whoever wrote it. The repository and number must both match, and only a
+        # question that asks for approval is answered; another question about the same item
+        # stays open.
+        if not (same_item and is_approval_wait(row)):
+            return None
+        wanted = str(fact.repo or "").strip().lower()
+        recorded = _row_repo(row)
+        if not wanted or not recorded or recorded != wanted:
+            return None
+        return f"{item} approved by the admin"
     here = (item or "").lower()
     in_place = bool(here) and here in (str(row.topic or "").lower(),
                                        str(row.key_extra or "").lower())

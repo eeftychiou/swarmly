@@ -755,6 +755,17 @@ one debtor's, `/owed close #N @bot`), and `/owed close --all` closes the whole d
 rows that carry its place plus those of the work items its registry links. Each reply names
 what it closed.
 
+**An approval closes the waits for that approval (#1048).** A stored admin approval of an item
+closes the open `WAIT` rows that ask the admin to approve that same item and repository
+(`row_repo`), whichever bot wrote them and in whichever topic they were opened — whether the
+approval came from a monitoring card, a typed approval, the protected-path card or `/approve`,
+a GitHub inherited approval, or a link-time inherited approval. An admin row asking a different
+question about the same item stays open, and closing or merging the item ends only its approval
+waits. The closed row's Admin inbox link is removed; the beat also closes waits already left
+open on approved items (reading the stored approval, with no GitHub call, model turn or new
+timer). A new `WAIT` asking for approval of an item already approved is not opened, and the
+bot's reply says the item is already approved.
+
 ### 11.4 General and Swarm pulse are transport-only
 
 When General is transport-only (a bot on the topic registry, or the retired
