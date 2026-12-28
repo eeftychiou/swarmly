@@ -465,6 +465,32 @@ class HomeApprovalBuildTests(HomeBuildCase):
                 home.state_link.store = old
 
         run(go())
+    def test_a_coordinator_without_the_lease_can_close_its_own_hold(self):
+        home = self.make_channel("Hermes", adapter=TokenScripted())
+        self.start(home)
+
+        async def go():
+            store = await self.ready(home)
+            await store.release_lease()
+            await store.refresh()
+            self.assertFalse(store.holds_lease())
+            await store.write(K.held_handoff("Hermes", "own1"), {
+                "id": "own1", "chat": GROUP, "topic": TOPIC, "peer": "Codex",
+                "handle": "codexbot", "text": "@CodexBot: build #12",
+                "repo": REPO, "number": ISSUE, "ref": f"#{ISSUE}",
+                "reason": "held", "by": "Hermes", "at": SINCE})
+            project = home.effective_projects()["app"]
+            builder = {"topic": TOPIC, "chat": GROUP, "agent": "Codex",
+                       "handle": "codexbot", "since": SINCE, "source": "hand-off"}
+            await home._close_earlier_build(project, REPO, ISSUE, builder, 82,
+                                            reason="closed by its own coordinator")
+            await store.refresh()
+            self.assertIsNone(store.read(K.held_handoff("Hermes", "own1")),
+                              "a non-holder coordinator could not close its own hold")
+            self.assertIsNone(store.read(K.held_closed("Hermes", "own1")),
+                              "closing its own hold needed a tombstone")
+
+        run(go())
 
 class AssignmentBuildCase(BuildRecordCase):
     def test_assigning_the_same_bot_elsewhere_starts_no_second_turn(self):
