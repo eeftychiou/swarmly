@@ -372,6 +372,29 @@ class HomeApprovalBuildTests(HomeBuildCase):
 
         run(go())
 
+    def test_only_the_lease_holder_can_write_a_held_closed_tombstone(self):
+        home = self.make_channel("Hermes", adapter=TokenScripted())
+        self.start(home)
+
+        async def go():
+            store = await self.ready(home)
+            codex = TelegramStore("Codex", FakeIO(self.group, "Codex"),
+                                  clock=self.clock)
+            codex.CONFIRM_SECONDS = 0.0
+            self.group.stores["Codex"] = codex
+            await codex.start()
+            denied = await codex.write(K.held_closed("Hermes", "h1"), {
+                "by": "Codex", "reason": "forged", "at": 1.0})
+            self.assertFalse(denied.applied,
+                             "a non-holder bot wrote a held-closed tombstone")
+            await store.refresh()
+            self.assertIsNone(store.read(K.held_closed("Hermes", "h1")))
+            allowed = await store.write(K.held_closed("Hermes", "h1"), {
+                "by": "Hermes", "reason": "routed", "at": 1.0})
+            self.assertTrue(allowed.applied,
+                            "the lease holder could not write the tombstone")
+
+        run(go())
 
 class AssignmentBuildCase(BuildRecordCase):
     def test_assigning_the_same_bot_elsewhere_starts_no_second_turn(self):

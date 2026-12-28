@@ -762,8 +762,8 @@ topic as the default (with `ROUTE: #N to <id>`); with no earlier work a new topi
 before. If the item is routed to another topic after all, the earlier build record, held
 hand-off and hand-off rows are closed and the first developer gets one stop notice in its
 topic; another bot's per-alias hold is closed with a shared `held-closed/<alias>/<id>`
-tombstone that both the active-builder check and delivery obey (a held hand-off only delivers
-when the item is approved and assigned in its own topic). An assignment for an item the same
+tombstone, written only by the lease holder, that both the active-builder check and delivery
+obey (a held hand-off only delivers when the item is approved and assigned in its own topic). An assignment for an item the same
 bot already builds elsewhere starts no second turn (the #1067 start check says where the work
 is).
 

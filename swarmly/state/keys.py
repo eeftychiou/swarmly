@@ -29,7 +29,7 @@ key                        only writer
 ``approval-legacy``         any bot recording the pre-upgrade link snapshot (#971)
 ``build/<repo>#<n>``        any bot recording who is building an item (#1067)
 ``held-handoff/<alias>/<id>`` the authoring bot's held hand-off for a refused line (#1057)
-``held-closed/<alias>/<id>``  any bot marking another bot's held hand-off closed (#1062)
+``held-closed/<alias>/<id>``  the lease holder closing another bot's held hand-off (#1062)
 ``waiting/<repo>#<n>``      any bot recording an approved item waiting for a topic (#980)
 ``message/<alias>/<id>``    that agent's own transport (a home/topic message, #982)
 ``receipt/<alias>/<id>``    that agent's own transport (delivery receipt, #982)
@@ -506,7 +506,6 @@ def owner(key: str) -> str:
             or _LEASE_KEY.match(key) or _QUARANTINE.match(key) \
             or _QUARANTINE_RELEASE.match(key) or _APPROVAL.match(key) \
             or _WAITING.match(key) or _BUILD.match(key) \
-            or _HELD_CLOSED.match(key) \
             or _TOPIC_COORDINATOR.match(key) \
             or _HANDOVER.match(key) or _HANDOVER_REQUEST.match(key) \
             or _LOOP.match(key) or _REPORT.match(key) \
@@ -515,7 +514,8 @@ def owner(key: str) -> str:
         return ANYONE
     if key in (OWED, ADMIN_INBOX, REQUEST_ACKS, HOME_ACTION_ACKS) or _TOPIC.match(key) \
             or _SCHEDULE.match(key) or _TOPIC_STANDIN.match(key) \
-            or _TRANSPORT.match(key) or _ROUTE.match(key):
+            or _TRANSPORT.match(key) or _ROUTE.match(key) \
+            or _HELD_CLOSED.match(key):
         return HOLDER
     for pattern, group in ((_REQUEST, 1), (_HELD_HANDOFF, 1), (_ROUTE_ASK, 1),
                            (_HOME_ACTION, 1),
