@@ -423,6 +423,10 @@ class StateLink:
         self.refresh_quarantine()
         if took:
             self.sync_projects(self.store)
+            # #1067: a moved/ended build record stops this bot's running build turn.
+            hook = getattr(self.channel, "sync_build_turns", None)
+            if callable(hook) and getattr(self.channel, "_turn_builds", None):
+                self._spawn(hook(refresh=True))
             if intent == "SNAPSHOT":
                 # #962: take the snapshot file this line carries, or re-read the repaired
                 # pin; a cacheless reader heals even while another pin hides it.
@@ -1908,6 +1912,9 @@ class StateLink:
                                     thread_id, "; ".join(done))
                         await self._carry_done_to_tracking(
                             thread_id, self._done_links(topic, start), by)
+                        from swarmly.telegram import builds as builds_mod
+                        await builds_mod.after_lines(self.channel, store, chat_id,
+                                                     thread_id, lines, done, topic, by=by)
                 elif malformed:
                     logger.warning("registry: topic %s reported malformed line(s)",
                                    thread_id)
@@ -3689,10 +3696,14 @@ class StateLink:
         data = store.read(K.topic(thread_id)) or {}
         items = [self.registry._link_text(link) for link in data.get("links") or []
                  if link.get("added_by") != "legacy"]
-        if not items:
+        from swarmly.telegram import builds as builds_mod
+        building = [builds_mod.describe_record(rec) for rec in
+                    builds_mod.records_in_topic(store, chat_id, thread_id)]
+        facts = items + [f"building {text}" for text in building]
+        if not facts:
             return ""
         return ("[Recorded by the transport for this topic -- these facts win over anything a "
-                "handover says: " + "; ".join(items[:12]) + ".]")
+                "handover says: " + "; ".join(facts[:12]) + ".]")
 
     def registry_note(self, chat_id: int, thread_id: Optional[int]) -> str:
         """The coordinator's per-turn hint (the store lease holder, in a topic): how to record
@@ -3705,7 +3716,15 @@ class StateLink:
         data = store.read(K.topic(thread_id)) or {}
         items = [self.registry._link_text(link) for link in data.get("links") or []
                  if link.get("added_by") != "legacy"]
-        known = ("Recorded here: " + "; ".join(items[:8]) + ".") if items else \
+        from swarmly.telegram import builds as builds_mod
+        building = [builds_mod.describe_record(rec) for rec in
+                    builds_mod.records_in_topic(store, chat_id, thread_id)]
+        parts = []
+        if items:
+            parts.append("Recorded here: " + "; ".join(items[:8]))
+        if building:
+            parts.append("Building: " + "; ".join(building[:8]))
+        known = (". ".join(parts) + ".") if parts else \
             "Nothing is recorded for this topic yet."
         return ("\n\n[Topic registry, from the transport: record this topic's work with lines "
                 "of their own -- `LINK: <#N|url> [as work|tracking|reference] [— title]`, "
@@ -3757,6 +3776,7 @@ class StateLink:
         order = sorted(wanted, key=lambda ref: (self._github_checked.get(ref, float("-inf")),
                                                 ref))
         by_topic: Dict[int, Dict[Any, Any]] = {}
+        item_states: Dict[Tuple[str, int], str] = {}
         files_by_ref: Dict[str, List[str]] = {}
         list_files = getattr(client, "pr_changed_files", None)
         for ref in order[:self.GITHUB_MAX_ITEMS]:
@@ -3788,6 +3808,16 @@ class StateLink:
                     if answer is None or link.status != "open":
                         continue
                     state, is_pr = answer
+                    own_item = self._github_item_key(link.ref)
+                    if own_item is not None:
+                        item_states[(str(own_item[0]).lower(), int(own_item[1]))] = \
+                            str(state or "").lower()
+                    if is_pr and getattr(link, "issue", ""):
+                        parent_item = self._github_item_key(link.issue)
+                        if parent_item is not None and str(state or "").lower() in (
+                                "merged", "closed"):
+                            item_states[(str(parent_item[0]).lower(),
+                                         int(parent_item[1]))] = str(state or "").lower()
                     relabelled = bool(is_pr and link.kind != "pr")
                     if relabelled:
                         link.kind = "pr"                # linked by its short ref: it is a PR
@@ -3822,6 +3852,9 @@ class StateLink:
                                                Topic.from_dict(topic.to_dict()).to_dict())
                     if result.applied:
                         moved += changed
+        from swarmly.telegram import builds as builds_mod
+        if item_states or store.keys(K.BUILD_PREFIX):
+            await builds_mod.settle_github(self.channel, store, client, item_states)
         if moved:
             prune = getattr(self.channel, "_prune_handover_notes", None)
             if callable(prune):
@@ -3964,6 +3997,15 @@ class StateLink:
         except (RecordError, ValueError) as exc:
             return f"Not changed: {exc}"
         if saved:
+            from swarmly.telegram import builds as builds_mod
+            if command == "unlink" and args:
+                await builds_mod.hand_back(self.channel, store, agent=args[0].lstrip("@"),
+                                           chat_id=event.chat_id,
+                                           thread_id=int(event.thread_id))
+            elif command == "phase" and len(args) == 2:
+                await builds_mod.end_for_ref(self.channel, store, event.chat_id,
+                                             event.thread_id, topic, args[0],
+                                             args[1].lower())
             done_items = self._done_items(topic, start)
             self._settle_owed_items(done_items)
             if done_items:

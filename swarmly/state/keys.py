@@ -27,6 +27,7 @@ key                        only writer
 ``approval-wake/<alias>/<repo>#<n>@<head>`` that agent's own transport (one merge-wake claim, #1003)
 ``approval-wake-request/<alias>/<repo>#<n>@<head>`` that agent's own transport (card owner asks the coordinator, #1003)
 ``approval-legacy``         any bot recording the pre-upgrade link snapshot (#971)
+``build/<repo>#<n>``        any bot recording who is building an item (#1067)
 ``waiting/<repo>#<n>``      any bot recording an approved item waiting for a topic (#980)
 ``message/<alias>/<id>``    that agent's own transport (a home/topic message, #982)
 ``receipt/<alias>/<id>``    that agent's own transport (delivery receipt, #982)
@@ -58,6 +59,7 @@ APPROVAL_PREFIX = "approval/"
 APPROVAL_WAKE_PREFIX = "approval-wake/"
 APPROVAL_WAKE_REQUEST_PREFIX = "approval-wake-request/"
 APPROVAL_LEGACY = "approval-legacy"
+BUILD_PREFIX = "build/"
 WAITING_PREFIX = "waiting/"
 ADMIN_INBOX = "admin_inbox"
 REQUEST_PREFIX = "request/"
@@ -98,6 +100,7 @@ _APPROVAL_WAKE = re.compile(
 _APPROVAL_WAKE_REQUEST = re.compile(
     r"^approval-wake-request/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)@([0-9a-f]{7,40})\Z")
 _WAITING = re.compile(r"^waiting/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)$")
+_BUILD = re.compile(r"^build/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\Z")
 _REQUEST = re.compile(r"^request/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
 _SCHEDULE = re.compile(r"^schedule/([A-Za-z0-9_.-]{1,64})\Z")
 _TRANSPORT = re.compile(r"^transport/([A-Za-z0-9_.-]{1,64})\Z")
@@ -218,6 +221,17 @@ def waiting(repo: str, number: int) -> str:
 def waiting_of(key: str) -> Optional[Tuple[str, int]]:
     """``(repo, number)`` for a ``waiting/<repo>#<n>`` key, else None."""
     found = _WAITING.match(str(key or ""))
+    return (found.group(1).lower(), int(found.group(2))) if found else None
+
+
+def build(repo: str, number: int) -> str:
+    """Who is building an item (#1067): ``build/owner/repo#N``, any bot may claim."""
+    return f"{BUILD_PREFIX}{str(repo or '').strip().lower()}#{int(number)}"
+
+
+def build_of(key: str) -> Optional[Tuple[str, int]]:
+    """``(repo, number)`` for a ``build/<repo>#<n>`` key, else None."""
+    found = _BUILD.match(str(key or ""))
     return (found.group(1).lower(), int(found.group(2))) if found else None
 
 
@@ -466,7 +480,8 @@ def owner(key: str) -> str:
             or _ACCOUNT.match(key) or _PRICE.match(key) \
             or _LEASE_KEY.match(key) or _QUARANTINE.match(key) \
             or _QUARANTINE_RELEASE.match(key) or _APPROVAL.match(key) \
-            or _WAITING.match(key) or _TOPIC_COORDINATOR.match(key) \
+            or _WAITING.match(key) or _BUILD.match(key) \
+            or _TOPIC_COORDINATOR.match(key) \
             or _HANDOVER.match(key) or _HANDOVER_REQUEST.match(key) \
             or _LOOP.match(key) or _REPORT.match(key) \
             or _ROUTE_ANSWER.match(key) or _FILED.match(key) \
