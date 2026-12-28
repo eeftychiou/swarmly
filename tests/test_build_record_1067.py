@@ -216,6 +216,19 @@ class CoreBuildRecordTests(BuildRecordCase):
             notice = " ".join(self.sent_texts("Hermes"))
             self.assertIn(str(T1), notice)
 
+    def test_build_since_uses_the_wall_clock_not_the_monotonic_turn_clock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.start_swarm(tmp)
+            hermes = self.channels["Hermes"]
+            hermes._clock = lambda: 42.0
+            hermes._wall = lambda: 1_800_000_000.0
+            hermes.presence_clock = lambda: 1_800_000_000.0
+            self.handoff("Hermes", f"@HermesBot: build {ITEM}.", T1, 101)
+            record = self.build_record()
+            self.assertIsNotNone(record, "no build record was written")
+            self.assertEqual(record.get("since"), 1_800_000_000.0,
+                             "since recorded the monotonic turn clock, not wall time")
+
     def test_two_starts_at_nearly_the_same_moment_end_with_one_build(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.start_swarm(tmp)
@@ -250,9 +263,17 @@ class CoreBuildRecordTests(BuildRecordCase):
             self.assertIn(record.get("agent"), ("Hermes", "Codex"))
             self.assertIn(int(record.get("topic")), (T1, T2))
 
+    def _linked_pr(self):
+        stamp = now_iso()
+        return Link(id="L2", provider="github", kind="pr", ref=PR_REF, role="work",
+                    title="Fix #1067", issue=REF, status="open", phase="review",
+                    phase_at=stamp, added_by="Claudebot", added_at=stamp,
+                    updated_by="Claudebot", updated_at=stamp)
+
     def test_open_pr_stops_another_bot_but_not_fixes_by_its_author(self):
         with tempfile.TemporaryDirectory() as tmp:
-            self.start_swarm(tmp)
+            self.start_swarm(tmp, topics=((T1, "Build 1067", (self._linked_pr(),)),
+                                          (T2, "Other work", ())))
             pr = {"number": 55, "url": PR_REF, "title": "Fix #1067",
                   "body": "Closes #1067", "headRefName": "hermes/1067-build",
                   "author": {"login": "efty-swarm-bot"}, "state": "OPEN"}
@@ -269,10 +290,25 @@ class CoreBuildRecordTests(BuildRecordCase):
 
             self.handoff("Hermes", f"@HermesBot: fix {ITEM} on the PR.", T1, 102)
             self.assertEqual(len(self.adapters["Hermes"].prompts), 1,
-                             "the PR's author was stopped from fixing its own PR")
+                             "a linked PR stopped its own author from fixing it")
             record = self.build_record()
             self.assertIsNotNone(record, "no build record for the PR author")
             self.assertEqual(record.get("agent"), "Hermes")
+
+    def test_same_topic_start_still_checks_an_open_pr_by_another_bot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.start_swarm(tmp)
+            self.handoff("Hermes", f"@HermesBot: build {ITEM}.", T1, 101)
+            self.adapters["Hermes"].gate = None
+            pr = {"number": 55, "url": PR_REF, "title": "Fix #1067",
+                  "body": "Closes #1067", "headRefName": "codex/1067-fix",
+                  "author": {"login": "efty-swarm-bot"}, "state": "OPEN"}
+            self.channels["Hermes"]._gh_client = FakeGitHub(prs=[pr])
+            self.handoff("Hermes", f"@HermesBot: build {ITEM} again.", T1, 102)
+            self.assertEqual(len(self.adapters["Hermes"].prompts), 1,
+                             "the same-topic path skipped the open-PR check")
+            notice = " ".join(self.sent_texts("Hermes"))
+            self.assertIn("55", notice)
 
     def test_a_frozen_bot_record_can_be_taken_over(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -398,6 +434,25 @@ class ReassignmentAndEndTests(BuildRecordCase):
             self.assertEqual(len(self.adapters["Hermes"].prompts), 1)
             self.handoff("Codex", f"@CodexBot: build {ITEM}.", T1, 103)
             self.assertEqual(len(self.adapters["Codex"].prompts), 1)
+
+    def test_an_assign_by_handle_stores_the_alias(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            channels, store = self.start_swarm(
+                tmp, topics=((T1, "Build 1067", (work_link(assignees=()),)),))
+            coord = channels["Claudebot"]
+            self.handoff("Hermes", f"@HermesBot: build {ITEM}.", T1, 101)
+
+            async def assign():
+                coord.state_link.note_reply(
+                    GROUP, T1, "ASSIGN: @CodexBot #1067 as developer")
+                await self.drain(coord.state_link)
+            run(assign())
+            for ch in channels.values():
+                run(ch.state_link.store.refresh())
+            record = self.build_record()
+            self.assertIsNotNone(record, "the handle assign did not move the record")
+            self.assertEqual(record.get("agent"), "Codex",
+                             "the handle was stored instead of the bot's alias")
 
     def test_a_handed_back_phase_ends_the_build_record(self):
         with tempfile.TemporaryDirectory() as tmp:

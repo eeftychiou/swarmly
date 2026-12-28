@@ -286,10 +286,10 @@ def github_client(channel: Any) -> Any:
 async def _open_prs(channel: Any, store: Any, repo: str, number: int,
                     record: Optional[Dict[str, Any]] = None,
                     client: Any = None) -> List[Dict[str, Any]]:
-    """Open PRs for ``repo#number``: from the registry and, when usable, GitHub."""
-    found: List[Dict[str, Any]] = []
-    seen: Set[int] = set()
-    want_ref = f"https://github.com/{repo.lower()}/issues/{int(number)}"
+    """Open PRs for ``repo#number``: registry stubs merged with GitHub's PR metadata."""
+    by_number: Dict[int, Dict[str, Any]] = {}
+    order: List[int] = []
+    extras: List[Dict[str, Any]] = []
     for key in store.keys("topic/"):
         place = K.topic_of(key)
         if place is None or place[1] is not None:
@@ -313,11 +313,13 @@ async def _open_prs(channel: Any, store: Any, repo: str, number: int,
                 continue
             match = _PR_URL.search(ref)
             pr_num = int(match.group(1)) if match else 0
-            if pr_num and pr_num in seen:
+            if pr_num <= 0:
+                extras.append({"number": 0, "url": ref, "body": "", "headRefName": ""})
                 continue
-            if pr_num:
-                seen.add(pr_num)
-            found.append({"number": pr_num, "url": ref, "body": "", "headRefName": ""})
+            if pr_num not in by_number:
+                by_number[pr_num] = {"number": pr_num, "url": ref, "body": "",
+                                     "headRefName": ""}
+                order.append(pr_num)
     reader = client if client is not None else github_client(channel)
     rows = None
     if reader is not None and hasattr(reader, "open_prs"):
@@ -335,10 +337,14 @@ async def _open_prs(channel: Any, store: Any, repo: str, number: int,
             continue
         if pr_num <= 0 or pr_num == int(number) or not _pr_matches(row, number):
             continue
-        if pr_num in seen:
-            continue
-        seen.add(pr_num)
-        found.append(dict(row))
+        if pr_num in by_number:
+            # GitHub's full row wins over the registry stub, which has no branch/author.
+            by_number[pr_num] = {**by_number[pr_num], **dict(row)}
+        else:
+            by_number[pr_num] = dict(row)
+            order.append(pr_num)
+    found = [by_number[pr_num] for pr_num in order]
+    found.extend(extras)
     if not found and record and record.get("pr"):
         url = str(record["pr"])
         match = _PR_URL.search(url)
@@ -350,6 +356,49 @@ async def _open_prs(channel: Any, store: Any, repo: str, number: int,
 
 def _label(repo: str, number: int) -> str:
     return f"{repo}#{number}"
+
+
+def _wall_now(channel: Any) -> float:
+    fn = getattr(channel, "_wall", None)
+    if callable(fn):
+        try:
+            return float(fn())
+        except Exception:                          # noqa: BLE001 - fall back to time.time
+            pass
+    return time.time()
+
+
+def _alias_for(channel: Any, name: str) -> str:
+    """Resolve a handle/username to the bot's canonical alias (or return *name*)."""
+    raw = str(name or "").strip().lstrip("@")
+    if not raw:
+        return ""
+    state_link = getattr(channel, "state_link", None)
+    resolver = getattr(state_link, "agent_for_handle", None)
+    if callable(resolver):
+        try:
+            alias = resolver(raw)
+            if alias:
+                return str(alias)
+        except Exception:                          # noqa: BLE001 - try the config
+            pass
+    config = getattr(channel, "config", None)
+    fn = getattr(config, "peer_alias_for", None)
+    if callable(fn):
+        for candidate in (raw, raw.lower()):
+            try:
+                alias = fn(candidate)
+                if alias:
+                    return str(alias)
+            except Exception:                      # noqa: BLE001
+                pass
+    identity = getattr(config, "identity", None)
+    if identity is not None and _norm(raw) in {_norm(identity.alias), _norm(identity.name)}:
+        return str(identity.alias)
+    for alias, target in (getattr(config, "peers", {}) or {}).items():
+        if _norm(raw) in {_norm(alias), _norm(target)}:
+            return str(alias)
+    return raw
 
 
 def _display_name(channel: Any, who: str) -> str:
@@ -601,7 +650,7 @@ async def _claim(channel: Any, event: Any, store: Any, repo: str, number: int, *
         "repo": repo.lower(), "number": int(number), "agent": me,
         "chat": int(event.chat_id),
         "topic": int(event.thread_id) if event.thread_id is not None else None,
-        "since": float(channel._clock()), "claim": uuid.uuid4().hex[:12],
+        "since": _wall_now(channel), "claim": uuid.uuid4().hex[:12],
     }
     for pr in prs or ():
         if _is_me(pr_author(pr, channel), channel) and pr.get("url"):
@@ -647,8 +696,6 @@ async def _claim_one(channel: Any, event: Any, store: Any, repo: str, number: in
     prs = await _open_prs(channel, store, repo, number, record=rec, client=client)
     same_topic = bool(isinstance(rec, dict) and event.thread_id is not None
                       and rec.get("topic") == int(event.thread_id))
-    if isinstance(rec, dict) and _norm(rec.get("agent")) == me_norm and same_topic:
-        return True, ""
     blocking = [pr for pr in prs
                 if not _is_me(pr_author(pr, channel,
                                         fallback=str((rec or {}).get("agent") or "")),
@@ -657,6 +704,8 @@ async def _claim_one(channel: Any, event: Any, store: Any, repo: str, number: in
         return False, block_line(channel, repo, number,
                                  rec=rec if isinstance(rec, dict) else None,
                                  prs=blocking)
+    if isinstance(rec, dict) and _norm(rec.get("agent")) == me_norm and same_topic:
+        return True, ""
     if isinstance(rec, dict):
         owner = _norm(rec.get("agent"))
         if owner == me_norm:
@@ -779,14 +828,14 @@ async def after_lines(channel: Any, store: Any, chat_id: Any, thread_id: Optiona
             rec = store.read(K.build(*item))
             if not isinstance(rec, dict):
                 continue
-            new_agent = str(line.agent or "").strip().lstrip("@")
+            new_agent = _alias_for(channel, str(line.agent or ""))
             if _norm(rec.get("agent")) == _norm(new_agent):
                 continue
             await _tell_stop(channel, rec, item[0], item[1], new_agent=new_agent)
             value = {
                 "repo": item[0], "number": int(item[1]), "agent": new_agent,
                 "chat": int(chat_id), "topic": int(thread_id) if thread_id is not None else None,
-                "since": float(channel._clock()), "claim": uuid.uuid4().hex[:12],
+                "since": _wall_now(channel), "claim": uuid.uuid4().hex[:12],
             }
             if rec.get("pr"):
                 value["pr"] = str(rec["pr"])
