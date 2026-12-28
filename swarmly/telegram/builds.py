@@ -689,6 +689,14 @@ async def _claim_one(channel: Any, event: Any, store: Any, repo: str, number: in
     me = str(channel.config.identity.alias or "")
     me_norm = _norm(me)
     key = K.build(repo, number)
+    from swarmly.state import approvals as approvals_mod
+    try:
+        approved = approvals_mod.is_approved(store, repo, int(number))
+    except Exception:                              # noqa: BLE001 - unknown fails closed
+        approved = False
+    if not approved:
+        return False, (f"⚠️ {_lead(channel)}{_label(repo, number)} not started: "
+                       f"not approved by the admin.")
     rec = store.read(key)
     client = github_client(channel)
     if isinstance(rec, dict):

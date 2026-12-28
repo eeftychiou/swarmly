@@ -745,6 +745,13 @@ class StateLink:
             await store.refresh()
             self.refresh_quarantine()
             await self.ensure_legacy_approvals()
+            from swarmly.telegram import handoff_holds as holds_mod
+            try:
+                sent = await holds_mod.deliver_ready(self.channel, store)
+                if sent:
+                    done.append(f"held hand-offs: {sent}")
+            except Exception:                      # noqa: BLE001 - a beat never fails on it
+                logger.warning("held hand-offs: delivery check failed", exc_info=True)
             if self.sync_approvals(store):
                 done.append("approvals")
             if self.sync_admin_inbox(store):
@@ -1411,6 +1418,18 @@ class StateLink:
         except Exception:                          # noqa: BLE001 - approval stays recorded
             logger.warning("registry: could not close approval waits", exc_info=True)
 
+    async def _deliver_held_handoffs(self) -> int:
+        """#1057: deliver held hand-offs whose item is now approved and assigned."""
+        store = self.store
+        if store is None or not getattr(store, "ready", False):
+            return 0
+        from swarmly.telegram import handoff_holds
+        try:
+            return await handoff_holds.deliver_ready(self.channel, store)
+        except Exception:                          # noqa: BLE001 - retried on the beat
+            logger.warning("held hand-offs: delivery failed", exc_info=True)
+            return 0
+
     async def approve_item(self, repo: str, number: int, *, by: str = "",
                            source: str = "admin-message",
                            inherited_from: str = "") -> bool:
@@ -1430,6 +1449,7 @@ class StateLink:
             return False
         if ok:
             await self._settle_approval_waits([(repo, number)])
+            await self._deliver_held_handoffs()
         return ok
 
     async def approve_items(self, items: List[Tuple[str, int]], *, by: str = "",
@@ -1452,6 +1472,7 @@ class StateLink:
         done = [pair for pair, ok in zip(items, outcomes) if ok]
         if done:
             await self._settle_approval_waits(done)
+            await self._deliver_held_handoffs()
         return outcomes
 
     async def deny_item(self, repo: str, number: int, *, by: str = "",
@@ -1529,6 +1550,7 @@ class StateLink:
         done = [(repo, number) for (repo, number), ok in zip(refs, outcomes) if ok]
         if done:
             await self._settle_approval_waits(done)
+            await self._deliver_held_handoffs()
         return done
 
     async def note_admin_unapprovals(self, text: str, chat_id: int,
@@ -1557,12 +1579,9 @@ class StateLink:
                 denied.append((repo, number))
         return denied
 
-    def note_reply(self, chat_id: int, thread_id: Optional[int], text: str,
-                   named: Optional[list] = None) -> None:
-        """The coordinator's reply in a topic: record its LINK/ASSIGN/PHASE lines (the lease
-        holder only -- it alone writes topic records). The peers it names (``named``: their
-        Telegram handles) are linked too: the coordinator's mention is how an agent joins a
-        topic. Refused lines are reported back, never dropped quietly (#719)."""
+    def _prepared_lines(self, chat_id: int, thread_id: Optional[int], text: str,
+                        named: Optional[list]):
+        """Parsed reply lines, peer handles and malformed refusals for one reply."""
         from swarmly.state.links import AssignLine, parse_lines_with_refusals
         lines, refused = parse_lines_with_refusals(text) if text else ([], [])
         handles = list(named or [])
@@ -1578,9 +1597,66 @@ class StateLink:
             if refused:
                 refused = [(line, why) for line, why in refused
                            if not line.strip().upper().startswith("ASSIGN:")]
+        return lines, handles, refused
+
+    def note_reply(self, chat_id: int, thread_id: Optional[int], text: str,
+                   named: Optional[list] = None) -> None:
+        """The coordinator's reply in a topic: record its LINK/ASSIGN/PHASE lines (the lease
+        holder only -- it alone writes topic records). The peers it names (``named``: their
+        Telegram handles) are linked too: the coordinator's mention is how an agent joins a
+        topic. Refused lines are reported back, never dropped quietly (#719)."""
+        lines, handles, refused = self._prepared_lines(chat_id, thread_id, text, named)
         self._record_in_topic(chat_id, thread_id, lines, handles,
                               K.norm(self.channel.config.identity.alias),
                               refused=refused)
+
+    async def apply_reply_lines(self, chat_id: int, thread_id: Optional[int], text: str,
+                                named: Optional[list] = None) -> Dict[str, Any]:
+        """Decide a reply's LINK/ASSIGN/PHASE lines before its hand-offs are delivered (#1057).
+
+        Returns what the decision was so the caller can hold a hand-off for a refused line:
+        ``lines``, ``done``, ``refusals``, ``refused_syntax``, ``applied``,
+        ``pending_request`` and ``default_repo``.
+        """
+        lines, handles, refused = self._prepared_lines(chat_id, thread_id, text, named)
+        out: Dict[str, Any] = {
+            "lines": lines, "handles": handles, "done": [],
+            "refusals": [], "refused_syntax": list(refused),
+            "applied": False, "pending_request": False,
+            "default_repo": self._topic_project_repo(chat_id, thread_id) or "",
+        }
+        store = self.store
+        if store is None or not getattr(store, "ready", False) or thread_id is None:
+            return out
+        if int(chat_id) != int(self.channel.config.identity.home_channel_id or 0):
+            return out
+        if not (lines or handles or refused):
+            return out
+        if handles and not lines and not refused:
+            data = store.read(K.topic(thread_id))
+            have: Set[str] = set()
+            for alias in (data or {}).get("agents") or {}:
+                have |= self._handles_of(alias)
+            fresh = False
+            for handle in handles:
+                alias = self.agent_for_handle(handle)
+                if alias and K.norm(alias) not in have \
+                        and self._bare(handle) not in have:
+                    fresh = True
+                    break
+            if not fresh:
+                return out
+        by = K.norm(self.channel.config.identity.alias)
+        if not store.holds_lease():
+            if self._may_coordinate_topic(chat_id, thread_id):
+                await self._write_request(chat_id, int(thread_id), lines,
+                                          list(handles or ()), by, refused)
+                out["pending_request"] = bool(lines or refused)
+            return out
+        await self._apply_topic_lines(chat_id, int(thread_id), lines,
+                                      list(handles or ()), by, refused,
+                                      wake=True, out=out)
+        return out
 
     def note_admin_mentions(self, chat_id: int, thread_id: Optional[int],
                             named: list, author_id: Optional[int]) -> None:
@@ -1824,7 +1900,8 @@ class StateLink:
     async def _apply_topic_lines(self, chat_id: int, thread_id: Optional[int],
                                  lines: list, handles: list, by: str,
                                  malformed: Optional[List[Tuple[str, str]]] = None, *,
-                                 wake: bool = True) -> bool:
+                                 wake: bool = True,
+                                 out: Optional[Dict[str, Any]] = None) -> bool:
         """Apply LINK/ASSIGN/PHASE lines to one topic record and report refusals/cards."""
         store = self.store
         if store is None or not store.ready or thread_id is None:
@@ -1863,6 +1940,9 @@ class StateLink:
                     lines = kept
                 start = len(topic.history)
                 done = ops.apply(topic, lines, by)
+                if out is not None:
+                    out["lines"] = list(lines)
+                    out["done"] = list(done[:len(lines)])
                 refused_done_items = self._refused_phase_done_items(topic, lines, done)
                 raw_refusals = self._line_refusals(lines, done)
                 for line, said in zip(lines, done):
@@ -1889,6 +1969,8 @@ class StateLink:
                                     marker, f"is open work in «{safe_title(title_s)}»")
                         raw_refusals[idx] = (r_line, r_why)
                 refusals += raw_refusals
+                if out is not None:
+                    out["refusals"] = list(refusals)
                 agents: List[str] = []
                 if handles:
                     have: Set[str] = set()
@@ -1915,11 +1997,19 @@ class StateLink:
                         from swarmly.telegram import builds as builds_mod
                         await builds_mod.after_lines(self.channel, store, chat_id,
                                                      thread_id, lines, done, topic, by=by)
+                        from swarmly.telegram import handoff_holds as holds_mod
+                        try:
+                            await holds_mod.deliver_ready(self.channel, store)
+                        except Exception:          # noqa: BLE001 - delivery retried on the beat
+                            logger.warning("held hand-offs: delivery check failed",
+                                           exc_info=True)
                 elif malformed:
                     logger.warning("registry: topic %s reported malformed line(s)",
                                    thread_id)
         except Exception:                          # noqa: BLE001 - shadow: never fatal
             logger.warning("registry: the reply's lines were not recorded", exc_info=True)
+            if out is not None:
+                out["applied"] = False
             return False
         await self._report_refusals(chat_id, thread_id, refusals, wake=wake)
         post_move = getattr(self.channel, "_post_move_refusal_card", None)
@@ -1941,6 +2031,8 @@ class StateLink:
                     logger.warning("owed: could not settle start rows", exc_info=True)
         if ok and (done_items or refused_done_items):
             await self._prune_handover_notes()
+        if out is not None:
+            out["applied"] = bool(ok)
         return ok
 
     def _record_in_topic(self, chat_id: int, thread_id: Optional[int], lines: list,

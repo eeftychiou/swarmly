@@ -506,7 +506,7 @@ def _default_gitbus_read(root: Path, ref: Optional[str] = None) -> List[Any]:
 
 _BANNER_AND_MENTIONS = re.compile(r"^(?:\s*(?:\[[^\]\n]{1,40}\]|@\w+)[:,]?)+\s*")
 _NOTICE_PREFIXES = ("⚠️", "↪", "❌", "🟢", "✅", "👀", "⏳", "♻️", "🧊", "▶", "🍯", "ℹ️",
-                    "🔎", "📨", "[system]", "[status]")
+                    "🔎", "📨", "⏹", "[system]", "[status]")
 #: The silent-end fallback (#497), after the alias. A peer on 0.13.1 or older sends it with no
 #: notice prefix, so it is also recognised by its words.
 _SILENT_END_NOTICE = "finished the turn without a reply; the request was not answered."
@@ -8370,6 +8370,88 @@ class AgentChannel:
                 text, chat_id=chat_id, thread_id=thread_id, silent=True, notice=True, allow_when_frozen=True)))
         except RuntimeError:
             pass
+
+    def _coordinator_author(self, event: Any, who: str) -> bool:
+        """Whether *who* is this topic's coordinator (or the lease holder) (#1057)."""
+        want = K.norm(str(who or "").strip().lstrip("@"))
+        if not want:
+            return False
+        me = K.norm(self.config.identity.alias)
+        if want == me:
+            return False
+        candidates: List[Any] = []
+        route = getattr(self, "routing_coordinator", None)
+        if callable(route):
+            try:
+                candidates.append(route(event.chat_id, event.thread_id))
+            except Exception:                      # noqa: BLE001
+                pass
+        for name in ("current_coordinator", "named_coordinator"):
+            fn = getattr(self, name, None)
+            if callable(fn):
+                try:
+                    candidates.append(fn())
+                except Exception:                  # noqa: BLE001
+                    pass
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        if store is not None and getattr(store, "ready", False):
+            try:
+                candidates.append(store.holder())
+            except Exception:                      # noqa: BLE001
+                pass
+        return want in {K.norm(str(c or "").strip().lstrip("@")) for c in candidates if c}
+
+    async def _stop_build_for_hold(self, event: Any) -> bool:
+        """#1057: a coordinator hold while a build turn runs stops the turn (not queued)."""
+        mapping = getattr(self, "_turn_builds", None)
+        if not mapping or not getattr(event, "author_is_bot", False):
+            return False
+        key = (event.chat_id, event.thread_id)
+        running = [task for task in list(mapping)
+                   if not task.done() and self._turn_keys.get(task) == key]
+        if not running:
+            return False
+        text = str(getattr(event, "text", "") or "")
+        prose = machine_prose(text).strip()
+        if not prose:
+            return False
+        # Transport notices (held-handoff/stopped/refusal lines) are not holds; matching
+        # "Held hand-off" or "Stopped ..." here would cancel unrelated running builds.
+        if prose.startswith(("⚠️", "⏹", "⛔", "▶", "⏸", "♻️", "🔎")) \
+                or is_notice_prose(prose):
+            return False
+        low = prose.lower()
+        if "held hand-off" in low or "stop building" in low \
+                or low.startswith("stopped "):
+            return False
+        from swarmly.state.links import PhaseLine, parse_lines
+        lines = parse_lines(text)
+        blocked = any(isinstance(line, PhaseLine) and str(line.phase).lower() == "blocked"
+                      for line in lines)
+        if not (blocked
+                or re.search(r"(?i)(?:^|[.!?]\s+)(?:please\s+)?(?:hold|holding)"
+                             r"(?:\s+(?:off|on|the|this|that|#|until|for)|[.!?]?$)",
+                             prose)
+                or re.search(r"(?i)(?:^|[.!?]\s+)(?:please\s+)?(?:stop|abort|wait)\b",
+                             prose)
+                or re.search(r"(?i)\bdo(?:n't| not) (?:start|build|continue)\b",
+                             prose)):
+            return False
+        who = self._alias_for(event)
+        if not self._coordinator_author(event, who):
+            return False
+        for task in running:
+            self._stopping_turns.add(task)
+            task.cancel()
+        self.stats.stopped += len(running)
+        logger.info("build: %s stopped its build turn on a hold from %s",
+                    self.config.identity.alias, who or "the coordinator")
+        await self.send(
+            f"⏹ {self.config.identity.alias} stopped its build turn: hold from "
+            f"{who or 'the coordinator'}.",
+            chat_id=event.chat_id, thread_id=event.thread_id,
+            silent=True, notice=True, allow_when_frozen=True)
+        return True
 
     async def sync_build_turns(self, *, refresh: bool = False) -> int:
         """#1067: stop running turns whose recorded item is now another bot's or ended."""
@@ -16447,6 +16529,11 @@ class AgentChannel:
                 await self.sync_build_turns(refresh=True)
             except Exception:                      # noqa: BLE001 - liveness of a turn, never fatal
                 logger.warning("build: could not check running turns", exc_info=True)
+            try:
+                if await self._stop_build_for_hold(event):
+                    return None
+            except Exception:                      # noqa: BLE001 - a hold check never kills routing
+                logger.warning("build: hold check failed", exc_info=True)
         if getattr(getattr(event, "raw", None), "pinned_message", None) is not None:
             await self._on_store_pin(event)
         if event.author_is_bot and self._record_release_card(
@@ -20327,9 +20414,22 @@ class AgentChannel:
                             logger.warning(
                                 "approvals: could not check issues filed in this turn",
                                 exc_info=True)
-                    # Phase 5: the coordinator's LINK/ASSIGN/PHASE lines (holder only).
-                    self.state_link.note_reply(event.chat_id, event.thread_id, reply.text,
-                                               self._peer_handles_named(reply.text))
+                    # Phase 5: the coordinator's LINK/ASSIGN/PHASE lines are decided
+                    # before the reply's hand-offs reach peers (#1057).
+                    applier = getattr(self.state_link, "apply_reply_lines", None)
+                    if callable(applier):
+                        decision = await applier(
+                            event.chat_id, event.thread_id, reply.text,
+                            self._peer_handles_named(reply.text)) or {}
+                        from swarmly.telegram import handoff_holds
+                        filtered = await handoff_holds.after_reply(
+                            self, event, reply.text, decision)
+                        if filtered != reply.text:
+                            reply.text = filtered
+                    else:
+                        self.state_link.note_reply(
+                            event.chat_id, event.thread_id, reply.text,
+                            self._peer_handles_named(reply.text))
                     # #983: the FILED origin hint and the home coordinator's ROUTE lines.
                     await self._process_filed_reply_text(event, reply.text)
                     await self._process_route_reply_text(event, reply.text)

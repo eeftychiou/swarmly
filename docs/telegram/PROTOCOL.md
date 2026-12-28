@@ -738,6 +738,20 @@ pull request (the GitHub reconcile ends it). One store write per start and one p
 coordinator's registry note and `/topics` show the record, also for an item with no accepted
 `LINK:` line.
 
+**A reply's registry lines are decided before its hand-offs (#1057).** The coordinator's
+`LINK:`/`ASSIGN:`/`PHASE:` lines are awaited and applied before its reply is posted, mirrored or
+opens owed rows. A hand-off for an item whose `LINK:` or `ASSIGN:` was refused (for any
+reason) is held in `held-handoff/<alias>/<id>` in the shared store (owned by the authoring bot), stripped from the posted reply and
+the mirror, so it starts no peer turn and opens no owed row; the coordinator gets one transport
+notice naming the held hand-off, its item and the refusal reason. Once the item is approved and
+assigned to that peer, the authoring coordinator (or the lease holder) posts the held hand-off
+once and deletes the hold; no coordinator line is needed again. A refusal for a peer that was
+already building also ends its build record and tells it and the coordinator to stop (work
+already done stays in the worktree), and a coordinator's hold in a topic while a build turn is
+running stops that turn instead of queueing behind it. A peer's turn start also re-checks the
+item's approval through the build start check from #1067, so a refusal that arrives while the
+hand-off is queued still stops it. No model turn and no timer is added.
+
 **`PHASE: #N done` settles the item's owed rows (#603, #1012).** An authorized `PHASE: #N done` —
 the coordinator's line, applied by the lease holder, or the admin's `/phase #N done` — closes
 every row that names that item at once (progress, review/QA verdicts, merge, hand-off, CI,

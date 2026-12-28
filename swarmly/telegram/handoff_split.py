@@ -134,37 +134,41 @@ def is_multi_recipient(text: str, handles: Iterable[str]) -> bool:
     return len(requests(text, handles)) >= 2
 
 
+def handoff_blocks_indexed(text: str) -> List[Tuple[str, str, List[int]]]:
+    """``(handle, block, line indices)`` for each hand-off in a reply (#1057)."""
+    lines = str(text or "").splitlines()
+    blocks: List[Tuple[str, List[str], List[int]]] = []
+    index = 0
+    taking = False
+    while index < len(lines):
+        line = lines[index]
+        here = index
+        index += 1
+        found = _HANDLE.search(line) if _OPENING_HANDLE.match(line) else None
+        if found is not None:
+            blocks.append((_norm(found.group(1)), [line], [here]))
+            taking = bool(_HANDLE_ALONE.match(line))
+            if taking:
+                while index < len(lines) and not lines[index].strip():
+                    index += 1
+            continue
+        if taking and line.strip():
+            blocks[-1][1].append(line)
+            blocks[-1][2].append(here)
+        elif taking:
+            taking = False
+    return [(handle, "\n".join(block).strip(), indices)
+            for handle, block, indices in blocks]
+
+
 def handoff_blocks(text: str) -> List[Tuple[str, str]]:
     """``(handle, block)`` for each hand-off in a reply, in the order they are written.
 
     A line (bullet or not) that opens with an ``@handle`` is a hand-off for that handle, and a
     line that is *only* a handle is a heading: its ask is the next paragraph, blank lines and
-    all (review of #425 on #427: ``"@CodexBot:\\n\\nPlease review #424."`` is how a model
-    writes it, and keeping only the bare handle dropped the instruction). One peer's block ends
-    where the next begins, so a reply that hands #424 to one bot and #430 to another gives each
-    of them its own -- which is the item each one's row records (#429 review).
-    """
-    lines = str(text or "").splitlines()
-    blocks: List[Tuple[str, List[str]]] = []
-    index = 0
-    taking = False              # a handle-alone block runs on through its paragraph
-    while index < len(lines):
-        line = lines[index]
-        index += 1
-        found = _HANDLE.search(line) if _OPENING_HANDLE.match(line) else None
-        if found is not None:
-            block = [line]
-            blocks.append((_norm(found.group(1)), block))
-            taking = bool(_HANDLE_ALONE.match(line))
-            if taking:
-                while index < len(lines) and not lines[index].strip():
-                    index += 1      # the ask is the next paragraph, after any blank line
-            continue
-        if taking and line.strip():
-            blocks[-1][1].append(line)
-        elif taking:
-            taking = False          # the paragraph ended: the rest is not the hand-off
-    return [(handle, "\n".join(block).strip()) for handle, block in blocks]
+    all. One peer's block ends where the next begins."""
+    return [(handle, block)
+            for handle, block, _indices in handoff_blocks_indexed(text)]
 
 
 def handoff_lines(text: str) -> str:
