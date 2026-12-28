@@ -963,6 +963,9 @@ cross-role rules so every turn's prompt stays compact:
   - `WAIT answer <question> from admin` — wait on an admin answer.
     (Replaces retired `WAKE` timers (#165). Do not declare `WAIT ci #<n> head <sha>` on a
     deliberately red head.)
+  - Both the plain `WAIT` form and the colon form (`WAIT: <kind> …`) are accepted, with or
+    without a space after the colon (`WAIT:ci #11 head <sha>` works too). A malformed line
+    after `WAIT:` gets the usual visible refusal; `WAITING for the bus` stays prose (#1050).
   - `NEXT_STEP: <action>` — record a durable coordinator `self` row (§8).
   - `ROLE: @<bot> <role> [<reason>]` — coordinator-only runtime role assignment (cannot move
     the coordinator role; see [ROLES.md](../ROLES.md)).
