@@ -152,6 +152,7 @@ class BuildRecordCase(unittest.TestCase):
             from swarmly.state import approvals as approvals_mod
             for number in (1067, 1068):
                 await approvals_mod.record_approval(store, REPO, number, by="admin:1")
+            await approvals_mod.record_approval(store, "other/repo", 1067, by="admin:1")
             for tid, title, links in topics:
                 await store.write(K.topic(tid), topic_record(tid, title, links))
             for ch in channels.values():
