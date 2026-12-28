@@ -203,6 +203,66 @@ def _peer_matches(peer: str, handle: str, entry: Dict[str, Any]) -> bool:
     return bool(names & {agent})
 
 
+def tombstone_trusted(channel: Any, store: Any, alias: str, hold_id: str) -> bool:
+    """Whether a ``held-closed`` tombstone was written by the lease holder/a coordinator (#1062).
+
+    The key is also HOLDER-owned in ``keys.py``, so a foreign write is refused by the fold; this
+    second check makes readers ignore a tombstone whose recorded writer is not trusted (for
+    example one carried in an older snapshot or written under an earlier ownership rule).
+    """
+    key = K.held_closed(alias, hold_id)
+    try:
+        value = store.read(key)
+    except Exception:                              # noqa: BLE001
+        return False
+    if value is None:
+        return False
+    entry = None
+    log = getattr(store, "log", None)
+    getter = getattr(log, "get", None)
+    if callable(getter):
+        try:
+            entry = getter(key)
+        except Exception:                          # noqa: BLE001
+            entry = None
+    writer = _norm(getattr(entry, "writer", "") or "")
+    if not writer:
+        return False
+    if isinstance(value, dict) and value.get("by")             and _norm(value.get("by")) != writer:
+        return False
+    try:
+        holder = _norm(store.holder() or "")
+    except Exception:                              # noqa: BLE001
+        holder = ""
+    if holder and writer == holder:
+        return True
+    me = _norm(getattr(getattr(channel, "config", None), "identity", None).alias
+               if getattr(getattr(channel, "config", None), "identity", None) else "")
+    if writer == me:
+        try:
+            if callable(getattr(channel, "is_coordinator", None)) \
+                    and channel.is_coordinator():
+                return True
+        except Exception:                          # noqa: BLE001
+            pass
+        role = str(getattr(getattr(getattr(channel, "config", None), "identity", None),
+                           "role", "") or "").strip().lower()
+        if role == "coordinator":
+            return True
+    config = getattr(channel, "config", None)
+    membership = getattr(getattr(channel, "membership", None), "state", None)
+    named = _norm(getattr(membership, "coordinator", "") or "")
+    if named and writer == named:
+        return True
+    for alias, value in (getattr(config, "peer_roles", {}) or {}).items():
+        if str(value or "").strip().lower() != "coordinator":
+            continue
+        target = (getattr(config, "peers", {}) or {}).get(alias, "")
+        if writer in {_norm(alias), _norm(target)}:
+            return True
+    return False
+
+
 def _drop_lines(text: str, indices: Set[int]) -> str:
     if not indices:
         return text
@@ -384,11 +444,8 @@ async def deliver_ready(channel: Any, store: Any) -> int:
         parsed = K.held_handoff_of(key)
         if parsed is None or _norm(parsed[0]) != me:
             continue
-        try:
-            if store.read(K.held_closed(parsed[0], parsed[1])) is not None:
-                continue                           # routed elsewhere: closed (#1062)
-        except Exception:                          # noqa: BLE001 - unreadable keeps it held
-            pass
+        if tombstone_trusted(channel, store, parsed[0], parsed[1]):
+            continue                               # routed elsewhere: closed (#1062)
         # Capture the version before reading: the delete is a compare-and-set, so two
         # eligible deliverers (or a restart) cannot both post the same hold.
         version_fn = getattr(store, "version", None)

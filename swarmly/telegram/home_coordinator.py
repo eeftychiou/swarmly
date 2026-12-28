@@ -989,11 +989,9 @@ def active_build(channel: Any, project: Any, repo: str, number: int
         parsed_hold = K.held_handoff_of(key)
         if parsed_hold is None:
             continue
-        try:
-            if store.read(K.held_closed(parsed_hold[0], parsed_hold[1])) is not None:
-                continue
-        except Exception:                          # noqa: BLE001
-            pass
+        from swarmly.telegram import handoff_holds
+        if handoff_holds.tombstone_trusted(channel, store, parsed_hold[0], parsed_hold[1]):
+            continue
         value = store.read(key)
         if not isinstance(value, dict):
             continue

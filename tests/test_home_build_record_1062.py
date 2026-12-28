@@ -395,6 +395,76 @@ class HomeApprovalBuildTests(HomeBuildCase):
                             "the lease holder could not write the tombstone")
 
         run(go())
+    def test_a_foreign_bots_tombstone_is_ignored_by_readers(self):
+        home = self.make_channel("Hermes", adapter=TokenScripted())
+        self.start(home)
+
+        class ForgedLog:
+            def __init__(self, real):
+                self.real = real
+
+            def get(self, key):
+                if key.startswith("held-closed/"):
+                    return SimpleNamespace(writer="Codex", value={"by": "Codex"},
+                                           term=0, pos=1)
+                return self.real.get(key)
+
+        class ForgedStore:
+            def __init__(self, real):
+                self.real = real
+                self.log = ForgedLog(real.log)
+
+            def __getattr__(self, name):
+                return getattr(self.real, name)
+
+            def read(self, key):
+                if key == K.held_closed("Hermes", "h-forged"):
+                    return {"by": "Codex", "reason": "forged", "at": 1.0}
+                return self.real.read(key)
+
+        async def go():
+            store = await self.ready(home)
+            project = home.effective_projects()["app"]
+            await self.seed_build(store, topic=TOPIC, agent="Codex")
+            await store.write(K.held_handoff("Hermes", "h-forged"), {
+                "id": "h-forged", "chat": GROUP, "topic": TOPIC, "peer": "Codex",
+                "handle": "codexbot", "text": "@CodexBot: build #12",
+                "repo": REPO, "number": ISSUE, "ref": f"#{ISSUE}",
+                "reason": "held", "by": "Hermes", "at": SINCE})
+            await store.write(K.held_closed("Hermes", "h-forged"), {
+                "by": "Codex", "reason": "forged", "at": 1.0})
+            await store.refresh()
+            forged = ForgedStore(store)
+            found = hc.active_build(home, project, REPO, ISSUE)
+            self.assertIsNotNone(found, "a foreign tombstone removed the build record")
+            self.assertEqual(int(found["topic"]), TOPIC)
+            # The held hand-off is still deliverable (approval + assignment in its topic).
+            await approvals_mod.record_approval(store, REPO, ISSUE, by="admin:1")
+            stamp = now_iso()
+            link = Link(
+                id="L1", provider="github", kind="issue",
+                ref=f"https://github.com/{REPO}/issues/{ISSUE}", role="work",
+                title=f"#{ISSUE}", status="open", phase="development",
+                phase_at=stamp,
+                assignees=[Assignment(agent="Codex", role="developer",
+                                      assigned_by="admin:1", assigned_at=stamp)],
+                added_by="admin:1", added_at=stamp, updated_by="admin:1",
+                updated_at=stamp)
+            topic = Topic.from_dict(store.read(K.topic(TOPIC)))
+            topic.links.append(link)
+            await store.write(K.topic(TOPIC), topic.to_dict())
+            await store.refresh()
+            old = home.state_link.store
+            home.state_link.store = forged
+            try:
+                self.assertFalse(handoff_holds.tombstone_trusted(
+                    home, forged, "Hermes", "h-forged"))
+                self.assertEqual(await handoff_holds.deliver_ready(home, forged), 1,
+                                 "a foreign tombstone suppressed delivery")
+            finally:
+                home.state_link.store = old
+
+        run(go())
 
 class AssignmentBuildCase(BuildRecordCase):
     def test_assigning_the_same_bot_elsewhere_starts_no_second_turn(self):
