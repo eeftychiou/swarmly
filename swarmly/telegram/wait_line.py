@@ -90,30 +90,62 @@ def _from(words: Sequence[str]) -> str:
     return ""
 
 
-#: ``owner/name#N`` (or ``#owner/name#N``): an item that names its own repo (#520).
-_REPO_ITEM = re.compile(r"^#?([\w.-]+/[\w.-]+)#(\d+)[.,;:]?$")
+#: A trailing signature: ``— Reasonix``, ``– @Reasonix`` or ``-- Reasonix`` (#1049). The
+#: alias is one word, so a dash in the middle of a question (``keep A — or B?``) is not it.
+_SIGNATURE_DASHES = ("—", "–", "--")
+_ALIAS_WORD = re.compile(r"^@?[A-Za-z][\w.-]*$")
 
 
-def _item(words: Sequence[str]) -> str:
-    """The first ``#N``/``owner/repo#N`` token, as rows write it (``#173``)."""
-    for word in words:
-        found = _REPO_ITEM.match(word)
-        if found:
-            return "#" + found.group(2)
-        if word.startswith("#"):
-            return "#" + word.lstrip("#").split("#")[-1]
-    return ""
+def _strip_signature(words: List[str]) -> List[str]:
+    """The line without a trailing ``— <alias>`` signature (#1049)."""
+    if (len(words) >= 2 and words[-2] in _SIGNATURE_DASHES
+            and _ALIAS_WORD.match(words[-1])):
+        return words[:-2]
+    return words
 
 
-def _item_repo(words: Sequence[str]) -> str:
-    """The repo an ``owner/name#N`` item names, or "" for a bare ``#N``."""
-    for word in words:
-        found = _REPO_ITEM.match(word)
-        if found:
-            return found.group(1)
-        if word.startswith("#"):
-            return ""
-    return ""
+#: Every item a line names -- ``#11``, ``owner/repo#11`` or a range ``#11–#14`` (#1049).
+_ITEM_SCAN = re.compile(
+    r"(?<![\w./-])(?:(?P<repo>#?[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?"
+    r"#(?P<num>\d+)(?:\s*[–—-]\s*#?(?P<end>\d+))?")
+#: One item token as the phrase reader sees it (including range/list punctuation).
+_ITEM_WORD = re.compile(
+    r"^#?(?:[A-Za-z0-9_.-]+/)?#\d+(?:[–—-]#?\d+)?[.,;:]?$")
+
+#: A range longer than this is refused instead of opening a row per number.
+_MAX_ITEMS = 50
+
+
+def _items(words: Sequence[str]) -> List[Tuple[str, str]]:
+    """Every ``(item, repo)`` the line names: ranges and lists expand to one per item (#1049).
+
+    The repo is the one written on the item (``owner/repo#11``) or "" for a bare ``#N``.
+    Raises :class:`WaitError` for a backwards or absurdly long range, never dropping items.
+    """
+    found: List[Tuple[str, str]] = []
+    seen = set()
+    for match in _ITEM_SCAN.finditer(" ".join(words)):
+        repo = (match.group("repo") or "").lstrip("#")
+        start = int(match.group("num"))
+        end = match.group("end")
+        if end is None:
+            numbers = [start]
+        else:
+            stop = int(end)
+            if stop < start:
+                raise WaitError(f"WAIT range #{start}–#{stop} runs backwards: "
+                                f"write it low to high")
+            if stop - start + 1 > _MAX_ITEMS:
+                raise WaitError(f"WAIT range #{start}–#{stop} names "
+                                f"{stop - start + 1} items: split it into shorter ranges")
+            numbers = list(range(start, stop + 1))
+        for number in numbers:
+            key = (f"#{number}", repo.lower())
+            if key in seen:
+                continue
+            seen.add(key)
+            found.append((f"#{number}", repo))
+    return found
 
 
 #: Where a row's repo is written: ``opened_by`` ends with it, and the owed check reads it back.
@@ -127,14 +159,23 @@ def row_repo(row: Any) -> str:
     return said[at + len(REPO_TAG):].split()[0].strip() if at >= 0 else ""
 
 
+#: Words left dangling at the end once the item tokens are removed (``approval of #11``).
+_DANGLING = {"of", "for", "on", "at", "to", "in", "about", "with", "by", "and", "or",
+             "the", "a", "an"}
+
+
 def _owes(kind: str, words: Sequence[str], head: str, item: str) -> str:
     """What the row says is owed, in the bot's own words when it gave any."""
-    said = " ".join(word for word in words[2:]
-                    if word.lower() not in ("head", "from") and word not in (head, _from(words))
-                    and not word.startswith("#") and not _REPO_ITEM.match(word))
-    said = said.strip(" ,.;:")
+    phrase = _ITEM_SCAN.sub(" ", " ".join(words[2:]))
+    debtor = _from(words)
+    kept = [word for word in phrase.split()
+            if word.lower() not in ("head", "from")
+            and word not in (head, debtor) and not _ITEM_WORD.match(word)]
+    while kept and kept[-1].lower().strip(" ,.;:") in _DANGLING:
+        kept.pop()
+    said = " ".join(kept).strip(" ,.;:—–-")
     if said and said.lower() not in ("on", "at"):
-        return said if said.lower().startswith(("on ", "at ")) else f"on {said}"
+        return said
     return {
         "review": "a review verdict", "qa": "a QA verdict", "ci": "a result",
         "merge": "a merge", "progress": "progress", "handoff": "an answer",
@@ -153,12 +194,102 @@ def _question_key(owes: str) -> str:
     return hashlib.sha1(owes.encode("utf-8")).hexdigest()[:7]
 
 
+def parse_lines(line: str, *, topic: str = "", place: str = "",
+                at: Optional[float] = None,
+                unable: Optional[Mapping[str, str]] = None,
+                repo: str = "", repos: Sequence[str] = (),
+                disabled_repos: Sequence[str] = ()) -> List[Row]:
+    """Every row one ``WAIT`` line becomes, refusing it with :class:`WaitError` if it cannot.
+
+    A trailing signature is dropped first, and a line naming a list or range of items opens
+    one row per item -- never only the last one (#1049). The rest of the arguments are those
+    of :func:`parse_line`, which is the single-row view of this function.
+    """
+    moment = time.time() if at is None else float(at)
+    words = _strip_signature(_words(line))
+    if not words or words[0].upper() != WAIT_MARKER:
+        raise WaitError("not a WAIT line")
+    if len(words) < 2:
+        raise WaitError("WAIT needs a kind: WAIT review #133 head 38f1977 from Reasonix")
+    kind = words[1].strip().lower()
+    if kind not in KINDS:
+        raise WaitError(f"WAIT does not know {kind!r}: use one of "
+                        f"{', '.join(sorted(KINDS))}")
+    head = _head(words)
+    debtor = _from(words)
+    items = _items(words)
+    item = items[0][0] if items else ""
+    if kind in HEAD_BOUND_KINDS and not head:
+        raise WaitError(f"WAIT {kind} needs the head it is about: WAIT {kind} "
+                        f"{item or '#N'} head <sha>")
+    if KINDS[kind] in ("verdict", "merge", "progress", "handoff") and not debtor:
+        raise WaitError(f"WAIT {kind} needs the bot that owes it: WAIT {kind} "
+                        f"{item or '#N'} from <alias>")
+    if KINDS[kind] == "ci" and debtor:
+        raise WaitError("WAIT ci is owed by the transport, not a bot: drop "
+                        f"'from {debtor}'")
+    cannot = str((unable or {}).get(str(debtor or "").strip().lower(), "") or "").strip()
+    if debtor and cannot:
+        raise DebtorCannotAct(debtor.lstrip("@"), cannot)
+    row_kind = KINDS[kind]
+    check = ""
+    if row_kind == "ci":
+        check = _check(words)
+        if any(word.lower() == "check" for word in words) and not check:
+            raise WaitError("WAIT ci check needs the check's name: check py3.11")
+        if check and (" " in check or len(check) > 40):
+            raise WaitError("WAIT ci check takes one short name: check py3.11")
+    owes = f"a result on {check}" if check else _owes(kind, words, head, item)
+    if kind in ("review", "qa") and owes not in ("a review verdict", "a QA verdict"):
+        # "a review on <the bot's words>"; the default already says "a review verdict", so
+        # prefixing it again read "a review a review verdict" (25 Oct).
+        if not owes.lower().startswith(("a ", "an ")):
+            owes = (f"a {kind} {owes}" if owes.lower().startswith(("on ", "at "))
+                    else f"a {kind} on {owes}")
+    if row_kind == "handoff":
+        extra = place
+    elif row_kind == "admin":
+        extra = f"{topic or '-'}#q{_question_key(owes)}"
+    else:
+        extra = ""
+    disabled_lower = {str(r).lower() for r in disabled_repos}
+    configured_lower = {str(r).lower() for r in repos}
+    rows: List[Row] = []
+    for each_item, named in (items or [("", "")]):
+        if named and named.lower() in disabled_lower:
+            raise WaitError(f"{named} is not a repo this swarm works in (project is disabled)")
+        if each_item and not named and repo and repo.lower() in disabled_lower:
+            raise WaitError(f"{repo} is not a repo this swarm works in (project is disabled)")
+        if named and repos and named.lower() not in configured_lower:
+            raise WaitError(f"{named} is not a repo this swarm works in: "
+                            f"use one of {', '.join(sorted(repos))}")
+        where = named or repo or (repos[0] if len(repos) == 1 else "")
+        if each_item and not where and len(repos) > 1:
+            raise WaitError(f"{each_item} names no repository here, and this swarm works in "
+                            f"{len(repos)}: write it as owner/name{each_item}, e.g. "
+                            f"WAIT {kind} {sorted(repos)[0]}{each_item} …")
+        try:
+            rows.append(Row(
+                kind=row_kind, item=each_item,
+                debtor=debtor or (CI if row_kind == "ci" else ADMIN),
+                owes=owes, head=head, check=check, topic=topic, key_extra=extra,
+                opened_by=f"WAIT line in {topic or 'a discussion'}"
+                + (f"{REPO_TAG}{where}" if each_item and where else ""),
+                created_at=moment, updated_at=moment))
+        except OwedError as exc:
+            raise WaitError(str(exc)) from exc
+    return rows
+
+
 def parse_line(line: str, *, topic: str = "", place: str = "",
                at: Optional[float] = None,
                unable: Optional[Mapping[str, str]] = None,
                repo: str = "", repos: Sequence[str] = (),
                disabled_repos: Sequence[str] = ()) -> Row:
     """One ``WAIT`` line as a row. Raises :class:`WaitError` with the reason it cannot be one.
+
+    A line naming several items or a range opens one row per item in :func:`parse_lines`;
+    this single-row entry point refuses such a line instead of dropping all but one item.
 
     *unable* maps a bot's alias (lower case) to why it cannot act -- paused, frozen, out of
     quota, down. A row owed by such a bot is a row nothing will deliver, so the line is refused
@@ -172,73 +303,13 @@ def parse_line(line: str, *, topic: str = "", place: str = "",
     told, a bare ``#N`` is refused: a row nothing can place is a row nothing can close, and
     its reminders went on for good (#520).
     """
-    moment = time.time() if at is None else float(at)
-    words = _words(line)
-    if not words or words[0].upper() != WAIT_MARKER:
-        raise WaitError("not a WAIT line")
-    if len(words) < 2:
-        raise WaitError("WAIT needs a kind: WAIT review #133 head 38f1977 from Reasonix")
-    kind = words[1].strip().lower()
-    if kind not in KINDS:
-        raise WaitError(f"WAIT does not know {kind!r}: use one of "
-                        f"{', '.join(sorted(KINDS))}")
-    head = _head(words)
-    debtor = _from(words)
-    item = _item(words)
-    if kind in HEAD_BOUND_KINDS and not head:
-        raise WaitError(f"WAIT {kind} needs the head it is about: WAIT {kind} "
-                        f"{item or '#N'} head <sha>")
-    if KINDS[kind] in ("verdict", "merge", "progress", "handoff") and not debtor:
-        raise WaitError(f"WAIT {kind} needs the bot that owes it: WAIT {kind} "
-                        f"{item or '#N'} from <alias>")
-    if KINDS[kind] == "ci" and debtor:
-        raise WaitError("WAIT ci is owed by the transport, not a bot: drop "
-                        f"'from {debtor}'")
-    cannot = str((unable or {}).get(str(debtor or "").strip().lower(), "") or "").strip()
-    if debtor and cannot:
-        raise DebtorCannotAct(debtor.lstrip("@"), cannot)
-    named = _item_repo(words)
-    disabled_lower = {str(r).lower() for r in disabled_repos}
-    if named and named.lower() in disabled_lower:
-        raise WaitError(f"{named} is not a repo this swarm works in (project is disabled)")
-    if item and not named and repo and repo.lower() in disabled_lower:
-        raise WaitError(f"{repo} is not a repo this swarm works in (project is disabled)")
-    if named and repos and named.lower() not in {str(r).lower() for r in repos}:
-        raise WaitError(f"{named} is not a repo this swarm works in: "
-                        f"use one of {', '.join(sorted(repos))}")
-    where = named or repo or (repos[0] if len(repos) == 1 else "")
-    if item and not where and len(repos) > 1:
-        raise WaitError(f"{item} names no repository here, and this swarm works in "
-                        f"{len(repos)}: write it as owner/name{item}, e.g. "
-                        f"WAIT {kind} {sorted(repos)[0]}{item} …")
-    row_kind = KINDS[kind]
-    check = ""
-    if row_kind == "ci":
-        check = _check(words)
-        if any(word.lower() == "check" for word in words) and not check:
-            raise WaitError("WAIT ci check needs the check's name: check py3.11")
-        if check and (" " in check or len(check) > 40):
-            raise WaitError("WAIT ci check takes one short name: check py3.11")
-    owes = f"a result on {check}" if check else _owes(kind, words, head, item)
-    if row_kind == "handoff":
-        extra = place
-    elif row_kind == "admin":
-        extra = f"{topic or '-'}#q{_question_key(owes)}"
-    else:
-        extra = ""
-    try:
-        return Row(kind=row_kind, item=item, debtor=debtor or (CI if row_kind == "ci" else ADMIN),
-                   # "a review on <the bot's words>"; the default already says "a review
-                   # verdict", so prefixing it again read "a review a review verdict" (25 Oct).
-                   owes=f"a {kind} {owes}" if kind in ("review", "qa")
-                   and owes.lower().startswith(("on ", "at ")) else owes,
-                   head=head, check=check, topic=topic, key_extra=extra,
-                   opened_by=f"WAIT line in {topic or 'a discussion'}"
-                   + (f"{REPO_TAG}{where}" if item and where else ""),
-                   created_at=moment, updated_at=moment)
-    except OwedError as exc:
-        raise WaitError(str(exc)) from exc
-
+    rows = parse_lines(line, topic=topic, place=place, at=at, unable=unable, repo=repo,
+                       repos=repos, disabled_repos=disabled_repos)
+    if len(rows) > 1:
+        named = ", ".join(row.item for row in rows)
+        raise WaitError(f"WAIT line names {len(rows)} items ({named}): "
+                        f"write one WAIT line per item")
+    return rows[0]
 
 def from_wake(spec: Any, *, alias: str, topic: str = "", at: Optional[float] = None) -> Row:
     """A retired ``WAKE`` line as the row that replaces it (#165).
@@ -303,8 +374,8 @@ def extract_waits(text: str, *, topic: str = "", place: str = "",
             kept.append(line)           # "WAITING for the bus" is prose, not a line
             continue
         try:
-            rows.append(parse_line(line, topic=topic, place=place, at=at, unable=unable,
-                                   repo=repo, repos=repos, disabled_repos=disabled_repos))
+            rows.extend(parse_lines(line, topic=topic, place=place, at=at, unable=unable,
+                                    repo=repo, repos=repos, disabled_repos=disabled_repos))
         except WaitError as exc:
             reasons.append(str(exc))
             if isinstance(exc, DebtorCannotAct) and cannot_act is not None:
