@@ -767,6 +767,15 @@ obey (a held hand-off only delivers when the item is approved and assigned in it
 bot already builds elsewhere starts no second turn (the #1067 start check says where the work
 is).
 
+**Typed approvals route, and a skipped `ROUTE:` says why (#1061).** An admin approval typed in
+the home topic marks the item waiting and gets a route request exactly as a card approval does
+(PRs named by URL or `PR #N` keep kind `pr`). A valid `ROUTE:` line from the home coordinator
+for an approved item with no topic is applied even when no route request is open: it records a
+request/waiting mark if needed and routes. A `ROUTE:` line that is skipped is logged and
+reported in the home topic once per repeat window, with a transport brief waking the
+coordinator, naming the reason: not approved, wrong project, already in a topic, or past the
+deadline.
+
 **`PHASE: #N done` settles the item's owed rows (#603, #1012).** An authorized `PHASE: #N done` —
 the coordinator's line, applied by the lease holder, or the admin's `/phase #N done` — closes
 every row that names that item at once (progress, review/QA verdicts, merge, hand-off, CI,
