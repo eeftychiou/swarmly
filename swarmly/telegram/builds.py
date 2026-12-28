@@ -131,10 +131,12 @@ def _role_of(agent: str, link: Dict[str, Any]) -> str:
     return ""
 
 
-def _assigns_me(text: str, me: str) -> List[Any]:
+def _assigns_me(channel: Any, text: str) -> List[Any]:
     from swarmly.state.links import AssignLine, parse_lines
+    me = channel.config.identity.alias
     return [line for line in parse_lines(text or "")
-            if isinstance(line, AssignLine) and _norm(line.agent) == _norm(me)]
+            if isinstance(line, AssignLine)
+            and _norm(_alias_for(channel, line.agent)) == _norm(me)]
 
 
 def _resolve_ref(ref: str, links: List[Dict[str, Any]], default_repo: str
@@ -171,7 +173,7 @@ def build_items_for_turn(channel: Any, event: Any) -> List[Tuple[str, int]]:
     me = channel.config.identity.alias
     default_repo = _default_repo(channel, event)
     links = _topic_links(channel, event.thread_id)
-    assigned = _assigns_me(text, me)
+    assigned = _assigns_me(channel, text)
     roles = {str(line.role or "").lower() for line in assigned}
     if assigned and "developer" not in roles:
         return []                                  # explicitly a reviewer/QA/design assignment
@@ -734,6 +736,9 @@ async def start_gate(channel: Any, event: Any) -> bool:
     store = getattr(link, "store", None)
     if store is None or not getattr(store, "ready", False):
         return True
+    if not all(callable(getattr(store, name, None))
+               for name in ("read", "write", "version")):
+        return True                                # a minimal test double, no build store
     try:
         await store.refresh()
     except Exception:                              # noqa: BLE001 - unreadable store: old path
