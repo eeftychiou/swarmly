@@ -30,6 +30,21 @@ from swarmly.telegram.owed import ADMIN, CI, OwedError, Row
 #: The marker, at the start of a line (case-insensitive), like ``WAKE``.
 WAIT_MARKER = "WAIT"
 
+#: ``WAIT <kind>`` or ``WAIT:<kind>`` -- a colon is accepted like the other control lines
+#: (#1050). ``WAITING for the bus`` is prose, not a line.
+_WAIT_PREFIX = re.compile(r"^WAIT(?:\s+|:)\s*(.*)$", re.IGNORECASE)
+_WAIT_START = re.compile(r"^WAIT(?:\s+|:)", re.IGNORECASE)
+
+
+def _wait_line(line: str) -> str:
+    """The line with a ``WAIT``/``WAIT:`` marker normalised to ``WAIT <rest>`` (#1050)."""
+    stripped = str(line or "").strip()
+    match = _WAIT_PREFIX.match(stripped)
+    if not match:
+        return stripped
+    return f"{WAIT_MARKER} {match.group(1)}".rstrip()
+
+
 #: What a bot may wait on. Each maps to the row kind that models it: a verdict is owed by a
 #: bot on a head, CI by the transport, a merge by the coordinator, progress by an owner, and an
 #: answer by the admin.
@@ -206,7 +221,7 @@ def parse_lines(line: str, *, topic: str = "", place: str = "",
     of :func:`parse_line`, which is the single-row view of this function.
     """
     moment = time.time() if at is None else float(at)
-    words = _strip_signature(_words(line))
+    words = _strip_signature(_words(_wait_line(line)))
     if not words or words[0].upper() != WAIT_MARKER:
         raise WaitError("not a WAIT line")
     if len(words) < 2:
@@ -366,11 +381,7 @@ def extract_waits(text: str, *, topic: str = "", place: str = "",
     reasons: List[str] = []
     kept: List[str] = []
     for line in str(text).splitlines():
-        if not line.strip().upper().startswith(WAIT_MARKER):
-            kept.append(line)
-            continue
-        if line.strip().upper() == WAIT_MARKER or not line.strip().upper()[
-                len(WAIT_MARKER):].startswith((" ", "\t")):
+        if not _WAIT_START.match(line.strip()):
             kept.append(line)           # "WAITING for the bus" is prose, not a line
             continue
         try:
