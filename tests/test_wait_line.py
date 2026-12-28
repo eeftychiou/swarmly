@@ -316,3 +316,88 @@ class TestTheTransportRecordsIt(unittest.TestCase):
             said = channel.apply_wait_lines("Done.\nWAIT progress #166 from Agy", self.event())
         self.assertIn("WAIT not recorded", said)
         self.assertIn("the bus rejected the push", said)
+
+
+class TestSignatureAndRanges1049(unittest.TestCase):
+    """#1049: the trailing signature is dropped, every item of a range is kept, and the
+    stored text stands on its own."""
+
+    def test_a_range_opens_one_wait_per_item_without_the_signature(self):
+        body, rows, reasons = wl.extract_waits(
+            "Checking.\nWAIT admin approval of #11–#14 — Reasonix",
+            topic="tg-1", at=1000.0)
+        self.assertEqual(reasons, [])
+        self.assertEqual([row.item for row in rows], ["#11", "#12", "#13", "#14"])
+        for row in rows:
+            self.assertNotIn("Reasonix", row.owes)
+            self.assertNotIn("—", row.owes)
+            self.assertEqual(row.owes, "approval")
+        self.assertNotIn("WAIT", body)
+
+    def test_lists_open_one_wait_per_item(self):
+        _body, rows, reasons = wl.extract_waits(
+            "WAIT progress #11, #12 from Reasonix", topic="tg-1", at=1000.0)
+        self.assertEqual(reasons, [])
+        self.assertEqual([row.item for row in rows], ["#11", "#12"])
+        self.assertEqual({row.debtor for row in rows}, {"Reasonix"})
+
+    def test_a_spaced_range_keeps_items_and_leaves_no_dash_in_the_text(self):
+        _body, rows, reasons = wl.extract_waits(
+            "WAIT admin approval of #11 – #13", at=1000.0)
+        self.assertEqual(reasons, [])
+        self.assertEqual([row.item for row in rows], ["#11", "#12", "#13"])
+        self.assertEqual({row.owes for row in rows}, {"approval"})
+
+    def test_a_repo_range_sets_the_repo_on_every_row(self):
+        _body, rows, reasons = wl.extract_waits(
+            "WAIT progress owner/repo#11–#12 from Reasonix", at=1000.0)
+        self.assertEqual(reasons, [])
+        self.assertEqual([row.item for row in rows], ["#11", "#12"])
+        self.assertEqual({wl.row_repo(row) for row in rows}, {"owner/repo"})
+
+    def test_a_dash_inside_a_real_question_is_kept(self):
+        row = wl.parse_line("WAIT answer keep A — or B? from admin", at=1000.0)
+        self.assertEqual(row.debtor, ow.ADMIN)
+        self.assertEqual(row.owes, "keep A — or B?")
+
+    def test_parse_line_refuses_a_range_instead_of_dropping_items(self):
+        with self.assertRaises(wl.WaitError) as caught:
+            wl.parse_line("WAIT admin approval of #11–#14 — Reasonix", at=1000.0)
+        self.assertIn("4 items", str(caught.exception))
+        self.assertNotIn("Reasonix", str(caught.exception))
+
+    def test_a_bad_range_is_refused_visibly_not_dropped(self):
+        for line, needle in (("WAIT progress #14–#11 from Reasonix", "runs backwards"),
+                             ("WAIT progress #1–#99 from Reasonix", "99 items")):
+            with self.subTest(line=line):
+                _body, rows, reasons = wl.extract_waits(line, at=1000.0)
+                self.assertEqual(rows, [])
+                self.assertEqual(len(reasons), 1)
+                self.assertIn(needle, reasons[0])
+
+    def test_from_still_sets_the_debtor_and_is_not_blanked_by_a_signature(self):
+        row = wl.parse_line(
+            "WAIT review #133 head 38f1977 from Reasonix — Claudebot", at=1000.0)
+        self.assertEqual(row.debtor, "Reasonix")
+        self.assertEqual(row.owes, "a review verdict")
+        self.assertNotIn("Claudebot", row.owes)
+
+    def test_existing_wait_forms_parse_as_before(self):
+        cases = [
+            ("WAIT review #133 head 38f1977 from Reasonix",
+             ("verdict", "#133", "Reasonix", "38f1977", "a review verdict")),
+            ("WAIT qa #195 head cc57d8a from Antigravity",
+             ("verdict", "#195", "Antigravity", "cc57d8a", "a QA verdict")),
+            ("WAIT ci #173 head 9fb2f21", ("ci", "#173", ow.CI, "9fb2f21", "a result")),
+            ("WAIT merge #173 head b40f3ae from Claudebot",
+             ("merge", "#173", "Claudebot", "b40f3ae", "a merge")),
+            ("WAIT progress #166 from Antigravity",
+             ("progress", "#166", "Antigravity", "", "progress")),
+            ("WAIT answer on the Drive credentials",
+             ("admin", "", ow.ADMIN, "", "on the Drive credentials")),
+        ]
+        for line, expected in cases:
+            with self.subTest(line=line):
+                row = wl.parse_line(line, at=1000.0)
+                self.assertEqual((row.kind, row.item, row.debtor, row.head, row.owes),
+                                 expected)
