@@ -63,11 +63,12 @@ class TypedApprovalRouteCase(HomeCase):
                     out.append(place[0])
         return out
 
-    async def seed_work_link(self, store, number=ISSUE):
+    async def seed_work_link(self, store, number=ISSUE, *, kind="issue",
+                             word="issues"):
         stamp = now_iso()
         link = Link(
-            id=f"L{number}", provider="github", kind="issue",
-            ref=f"https://github.com/{REPO}/issues/{number}", role="work",
+            id=f"L{number}", provider="github", kind=kind,
+            ref=f"https://github.com/{REPO}/{word}/{number}", role="work",
             title=f"#{number}", status="open", phase="development", phase_at=stamp,
             assignees=[Assignment(agent="Codex", role="developer",
                                   assigned_by="admin:1", assigned_at=stamp)],
@@ -152,6 +153,47 @@ class TypedApprovalTests(TypedApprovalRouteCase):
             self.assertEqual(len(home.bot.created), 1, home.bot.created)
             self.assertEqual(len(self.links(home)), 1)
             self.assertFalse(approvals_mod.is_waiting(store, REPO, ISSUE))
+
+        run(go())
+
+    def test_route_with_a_pull_request_url_opens_the_pr_topic(self):
+        adapter = TokenScripted()
+        home = self.make_channel("Hermes", adapter=adapter)
+        self.start(home)
+
+        async def go():
+            store = await self.ready(home)
+            await approvals_mod.record_approval(store, REPO, PR, by="admin:1",
+                                                source="admin-message")
+            await store.refresh()
+            self.assertIsNone(store.read(K.route(REPO, PR)))
+            await self.route_reply(
+                home, adapter,
+                f"ROUTE: https://github.com/{REPO}/pull/{PR} new — Review the PR | PR URL",
+                message_id=21)
+            self.assertEqual(len(home.bot.created), 1, home.bot.created)
+            self.assertEqual(len(self.links(home, "pull", PR)), 1,
+                             "a ROUTE: <pr_url> new line did not open a PR topic")
+            self.assertEqual(self.links(home), [])
+            self.assertFalse(approvals_mod.is_waiting(store, REPO, PR))
+
+        run(go())
+
+    def test_typed_approval_with_no_route_coordinator_requests_no_route(self):
+        adapter = TokenScripted()
+        home = self.make_channel("Hermes", adapter=adapter)
+        self.start(home)
+        home.routing_coordinator = lambda *_a: ""
+
+        async def go():
+            store = await self.ready(home)
+            await self.approve_typed(
+                home, f"Approve #{ISSUE} for review by the swarm", message_id=12)
+            self.assertTrue(approvals_mod.is_approved(store, REPO, ISSUE))
+            self.assertFalse(approvals_mod.is_waiting(store, REPO, ISSUE),
+                             "no route coordinator, yet the item was marked waiting")
+            self.assertIsNone(store.read(K.route(REPO, ISSUE)),
+                              "no route coordinator, yet a route request was recorded")
 
         run(go())
 
@@ -263,6 +305,31 @@ class RouteSkipReportTests(TypedApprovalRouteCase):
             run(go())
         logs = "\n".join(self._skips(captured))
         self.assertIn("past the deadline", logs)
+
+    def test_route_for_a_pr_already_in_a_topic_with_a_bare_hash_is_skipped(self):
+        adapter = TokenScripted()
+        home = self.make_channel("Hermes", adapter=adapter)
+        self.start(home)
+
+        async def go():
+            store = await self.ready(home)
+            await approvals_mod.record_approval(store, REPO, PR, by="admin:1",
+                                                source="admin-message")
+            await self.seed_work_link(store, PR, kind="pr", word="pull")
+            await self.route_reply(
+                home, adapter,
+                f"ROUTE: #{PR} new — Review the PR | already working", message_id=34)
+            self.assertEqual(home.bot.created, [])
+            self.assertEqual(len(self.links(home, "pull", PR)), 1)
+            skipped = [t for t in self.sent_texts(home) if "ROUTE skipped" in t]
+            self.assertEqual(len(skipped), 1, skipped)
+            self.assertIn("already in a topic", skipped[0])
+            await self.drain(home)
+
+        with self.assertLogs("swarmly.telegram", level="WARNING") as captured:
+            run(go())
+        logs = "\n".join(self._skips(captured))
+        self.assertIn("already in a topic", logs)
 
 
 if __name__ == "__main__":

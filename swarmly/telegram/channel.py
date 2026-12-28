@@ -28601,7 +28601,7 @@ class AgentChannel:
             coordinator = str(self.routing_coordinator(event.chat_id, event.thread_id) or "")
         except Exception:                              # noqa: BLE001
             coordinator = ""
-        if coordinator and K.norm(coordinator) != K.norm(me):
+        if K.norm(coordinator) != K.norm(me):
             return
         by = (f"admin:{event.author_id}" if getattr(event, "author_id", None) is not None
               else "admin")
