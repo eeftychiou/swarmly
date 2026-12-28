@@ -938,8 +938,6 @@ def _topic_in_project(channel: Any, project: Any, topic: Any, home: Any) -> Opti
         return tid
     if tid in known:
         return tid
-    if not known:
-        return tid
     return None
 
 
@@ -968,8 +966,12 @@ def active_build(channel: Any, project: Any, repo: str, number: int
     except Exception:                                  # noqa: BLE001
         rec = None
     if isinstance(rec, dict):
-        if str(rec.get("repo") or repo).strip().lower() == repo \
-                and int(rec.get("number") or 0) == num:
+        try:
+            same_item = (str(rec.get("repo") or repo).strip().lower() == repo
+                         and int(rec.get("number") or 0) == num)
+        except (TypeError, ValueError):
+            same_item = False
+        if same_item:
             tid = _topic_in_project(channel, project, rec.get("topic"), home)
             if tid is not None:
                 agent = str(rec.get("agent") or "").strip()
@@ -984,8 +986,14 @@ def active_build(channel: Any, project: Any, repo: str, number: int
     except Exception:                                  # noqa: BLE001
         hold_keys = []
     for key in hold_keys:
-        if K.held_handoff_of(key) is None:
+        parsed_hold = K.held_handoff_of(key)
+        if parsed_hold is None:
             continue
+        try:
+            if store.read(K.held_closed(parsed_hold[0], parsed_hold[1])) is not None:
+                continue
+        except Exception:                          # noqa: BLE001
+            pass
         value = store.read(key)
         if not isinstance(value, dict):
             continue
@@ -1046,25 +1054,56 @@ def active_build(channel: Any, project: Any, repo: str, number: int
             }
     # An open hand-off owed row in a project topic (the pre-#1067 record).
     owed_store = getattr(channel, "owed_store", None)
-    if callable(owed_store):
+    project_repo = str(getattr(project, "repo", "") or "").strip().lower()
+    if callable(owed_store) and (not project_repo or project_repo == repo):
         try:
             rows = owed_store().load()
         except Exception:                              # noqa: BLE001
             rows = []
+        from swarmly.state.approvals import parse_github_item
         from swarmly.telegram.owed import item_of
         label = f"#{num}"
+        placed = []
+        for tid in _project_topic_ids(channel, project, home):
+            token_reader = getattr(channel, "_topic_token", None)
+            token = ""
+            if callable(token_reader) and home is not None:
+                try:
+                    token = str(token_reader(int(home), int(tid)) or "")
+                except Exception:                      # noqa: BLE001
+                    token = ""
+            if token:
+                placed.append((tid, token))
         for row in rows or ():
             if not getattr(row, "is_open", False) or str(getattr(row, "kind", "")) != "handoff":
                 continue
-            if item_of(getattr(row, "item", "")) != label:
+            raw_item = str(getattr(row, "item", "") or "").strip()
+            parsed_item = parse_github_item(raw_item)
+            if parsed_item is not None and (
+                    parsed_item[0].lower() != repo or int(parsed_item[1]) != num):
+                continue
+            if item_of(raw_item) != label:
                 continue
             token = str(getattr(row, "topic", "") or "")
+            if not token:
+                continue
             tid = None
-            found = re.search(r"(?:^|[^0-9])(\d+)$", token)
-            if token.startswith("tg-") and found:
-                tid = _topic_in_project(channel, project, int(found.group(1)), home)
+            for candidate_tid, candidate_token in placed:
+                if token == candidate_token:
+                    tid = candidate_tid
+                    break
             if tid is None:
                 continue
+            place_reader = getattr(channel, "_place_target", None)
+            if callable(place_reader):
+                try:
+                    place = place_reader(token)
+                except Exception:                      # noqa: BLE001
+                    place = None
+                if place is not None and (
+                        int(place[0]) != int(home or 0)
+                        or (place[1] is not None and int(place[1]) != int(tid))):
+                    continue
             agent = str(getattr(row, "debtor", "") or "").strip()
             return {
                 "topic": tid, "chat": home, "agent": agent,

@@ -344,6 +344,13 @@ def _assigned_to(channel: Any, store: Any, record: Dict[str, Any]) -> bool:
         data = store.read(key) or {}
         if str(data.get("status") or "open") == "closed" or data.get("archived"):
             continue
+        record_topic = record.get("topic")
+        if record_topic is not None and int(place[0]) != int(record_topic):
+            continue
+        record_chat = record.get("chat")
+        if record_chat is not None and data.get("chat_id") is not None \
+                and int(data.get("chat_id")) != int(record_chat):
+            continue
         for link in data.get("links") or ():
             if not isinstance(link, dict) or link.get("role") != "work" \
                     or str(link.get("status") or "open") != "open":
@@ -377,6 +384,11 @@ async def deliver_ready(channel: Any, store: Any) -> int:
         parsed = K.held_handoff_of(key)
         if parsed is None or _norm(parsed[0]) != me:
             continue
+        try:
+            if store.read(K.held_closed(parsed[0], parsed[1])) is not None:
+                continue                           # routed elsewhere: closed (#1062)
+        except Exception:                          # noqa: BLE001 - unreadable keeps it held
+            pass
         # Capture the version before reading: the delete is a compare-and-set, so two
         # eligible deliverers (or a restart) cannot both post the same hold.
         version_fn = getattr(store, "version", None)

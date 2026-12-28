@@ -10,9 +10,14 @@ import unittest
 
 from swarmly.state import approvals as approvals_mod
 from swarmly.state import keys as K
-from swarmly.state.records import Topic
+from types import SimpleNamespace
+from swarmly.state.records import Assignment, Link, Topic, now_iso
+from swarmly.state.telegram_store import TelegramStore
+from swarmly.telegram import handoff_holds
 from swarmly.telegram import topic_cards as cards_mod
 from swarmly.telegram import home_coordinator as hc
+from swarmly.telegram.owed import Row
+from tests.test_state_store import FakeIO
 from tests.aio import run
 from tests.test_build_record_1067 import BuildRecordCase, ITEM, T1, T2, event
 from tests.test_home_coordinator_983 import (GROUP, HOME, ISSUE, REPO, TOPIC, HomeCase,
@@ -90,8 +95,22 @@ class HomeApprovalBuildTests(HomeBuildCase):
             await store.refresh()
             buttons = await self.post_card(home)
             approve = _button(buttons, f"Approve #{ISSUE}")
+            calls = []
+            original_send = home.send
+
+            async def capture_send(text, **kw):
+                calls.append((str(text), kw))
+                return await original_send(text, **kw)
+
+            home.send = capture_send
             await home.handle_topic_card_press(approve, ADMIN_ID)
             await self.drain(home)
+            topic_notices = [(text, kw) for text, kw in calls
+                             if kw.get("thread_id") == TOPIC]
+            self.assertTrue(topic_notices, "no notice was sent to the building topic")
+            self.assertTrue(all(kw.get("reroute") is False
+                                for _text, kw in topic_notices),
+                            "a topic notice could reroute to General")
             self.assertEqual(self.links(home), [TOPIC],
                              "the approved item was not linked in the building topic")
             self.assertEqual(home.bot.created, [],
@@ -170,6 +189,7 @@ class HomeApprovalBuildTests(HomeBuildCase):
             self.assertIn("since", prompt)
             self.assertIn("2027-01-15T08:00:00Z", prompt)
             self.assertIn("default", prompt.lower())
+            self.assertNotIn("a new topic is the default", prompt)
             self.assertEqual(self.links(home), [TOPIC])
 
         run(go())
@@ -191,8 +211,22 @@ class HomeApprovalBuildTests(HomeBuildCase):
             await store.refresh()
             await self.seed_topics(store, linked=False, approved=True)
             await self.mark_waiting(store)
+            token = home._topic_token(GROUP, TOPIC)
+            row = Row(kind="handoff", item=f"#{ISSUE}", debtor="Codex",
+                      owes="an answer", waiting_on="Hermes",
+                      opened_by=f"hand-off in {token}", topic=token,
+                      created_at=SINCE, updated_at=SINCE)
+            home.owed_store().save_all([row])
             await store.refresh()
             home._rebuild_router()
+            calls = []
+            original_send = home.send
+
+            async def capture_send(text, **kw):
+                calls.append((str(text), kw))
+                return await original_send(text, **kw)
+
+            home.send = capture_send
             await home.state_link.beat(now=self.clock())
             await self.drain(home)
             self.assertEqual(len(home.bot.created), 1, home.bot.created)
@@ -200,9 +234,141 @@ class HomeApprovalBuildTests(HomeBuildCase):
                               "the earlier build record stayed open after routing elsewhere")
             self.assertIsNone(store.read(K.held_handoff("Hermes", "hold1")),
                               "the earlier held hand-off stayed after routing elsewhere")
+            closed_row = next((r for r in home.owed_store().load()
+                               if r.id == row.id), None)
+            self.assertIsNotNone(closed_row)
+            self.assertFalse(closed_row.is_open,
+                             "the earlier hand-off owed row stayed open")
+            stop_calls = [(text, kw) for text, kw in calls
+                          if kw.get("thread_id") == TOPIC and "stop building" in text]
+            self.assertTrue(stop_calls, "the first developer was not told in its topic")
+            self.assertTrue(all(kw.get("reroute") is False for _text, kw in stop_calls),
+                            "the stop notice could reroute to General")
             told = "\n".join(self.sent_texts(home))
             self.assertIn("Codex", told)
             self.assertIn("stop building", told)
+
+        run(go())
+
+    def test_rerouting_closes_another_bots_held_handoff(self):
+        adapter = TokenScripted(
+            f"ROUTE: #{ISSUE} new — Elsewhere | another topic after all")
+        home = self.make_channel("Hermes", adapter=adapter)
+        self.start(home)
+
+        async def go():
+            store = await self.ready(home)
+            other = TelegramStore("Claudebot", FakeIO(self.group, "Claudebot"),
+                                  clock=self.clock)
+            other.CONFIRM_SECONDS = 0.0
+            self.group.stores["Claudebot"] = other
+            await other.start()
+            await other.write(K.held_handoff("Claudebot", "h-other"), {
+                "id": "h-other", "chat": GROUP, "topic": TOPIC, "peer": "Codex",
+                "handle": "codexbot", "text": "@CodexBot: build #12",
+                "repo": REPO, "number": ISSUE, "ref": f"#{ISSUE}",
+                "reason": "not approved", "by": "Claudebot", "at": SINCE})
+            await store.refresh()
+            self.assertIsNotNone(hc.active_build(
+                home, home.effective_projects()["app"], REPO, ISSUE))
+            await self.seed_topics(store, linked=False, approved=True)
+            await self.mark_waiting(store)
+            await store.refresh()
+            home._rebuild_router()
+            await home.state_link.beat(now=self.clock())
+            await self.drain(home)
+            await store.refresh()
+            self.assertIsNotNone(
+                store.read(K.held_closed("Claudebot", "h-other")),
+                "another coordinator's held hand-off was not closed")
+            self.assertIsNone(hc.active_build(
+                home, home.effective_projects()["app"], REPO, ISSUE),
+                "the closed held hand-off still counts as active work")
+
+        run(go())
+
+    def test_held_handoff_only_delivers_into_its_own_topic(self):
+        home = self.make_channel("Hermes", adapter=TokenScripted())
+        self.start(home)
+
+        async def go():
+            store = await self.ready(home)
+            await self.seed_topics(store, linked=False, approved=True)
+            await approvals_mod.record_approval(store, REPO, ISSUE, by="admin:1")
+            stamp = now_iso()
+            link = Link(
+                id="L1", provider="github", kind="issue",
+                ref=f"https://github.com/{REPO}/issues/{ISSUE}", role="work",
+                title=f"#{ISSUE}", status="open", phase="development",
+                phase_at=stamp,
+                assignees=[Assignment(agent="Codex", role="developer",
+                                      assigned_by="admin:1", assigned_at=stamp)],
+                added_by="admin:1", added_at=stamp, updated_by="admin:1",
+                updated_at=stamp)
+            await store.write(K.topic(82), Topic(
+                topic_id=82, chat_id=GROUP, title="Elsewhere", status="open",
+                opened_by="admin", opened_at=stamp, last_activity=stamp,
+                links=[link]).to_dict())
+            await store.write(K.held_handoff("Hermes", "h-topic"), {
+                "id": "h-topic", "chat": GROUP, "topic": TOPIC, "peer": "Codex",
+                "handle": "codexbot", "text": "@CodexBot: build #12",
+                "repo": REPO, "number": ISSUE, "ref": f"#{ISSUE}",
+                "reason": "held", "by": "Hermes", "at": SINCE})
+            await store.refresh()
+            self.assertEqual(await handoff_holds.deliver_ready(home, store), 0,
+                             "a held hand-off delivered from a newer assignment topic")
+            self.assertIsNotNone(store.read(K.held_handoff("Hermes", "h-topic")))
+            # Assigning in the held topic itself delivers it once.
+            topic = Topic.from_dict(store.read(K.topic(TOPIC)))
+            topic.links.append(link)
+            await store.write(K.topic(TOPIC), topic.to_dict())
+            await store.refresh()
+            self.assertEqual(await handoff_holds.deliver_ready(home, store), 1)
+            self.assertIsNone(store.read(K.held_handoff("Hermes", "h-topic")))
+
+        run(go())
+
+    def test_unknown_project_topic_does_not_leak(self):
+        home = self.make_channel("Hermes", adapter=TokenScripted())
+        self.start(home)
+
+        async def go():
+            store = await self.ready(home)
+            await self.seed_build(store, topic=999, agent="Codex")
+            await store.refresh()
+            ghost = SimpleNamespace(key="ghost", repo=REPO, topics=[])
+            self.assertIsNone(hc.active_build(home, ghost, REPO, ISSUE),
+                              "a topic of no known project was accepted")
+            self.assertIsNone(hc._topic_in_project(home, ghost, 999, GROUP))
+
+        run(go())
+
+    def test_owed_handoff_fallback_matches_repo(self):
+        home = self.make_channel("Hermes", adapter=TokenScripted())
+        self.start(home)
+
+        async def go():
+            store = await self.ready(home)
+            project = home.effective_projects()["app"]
+            token = home._topic_token(GROUP, TOPIC)
+            other_repo = Row(kind="handoff", item="other/repo#12", debtor="Codex",
+                             owes="an answer", waiting_on="Hermes",
+                             opened_by="hand-off", topic=token,
+                             created_at=SINCE, updated_at=SINCE)
+            home.owed_store().save_all([other_repo])
+            await store.refresh()
+            self.assertIsNone(hc.active_build(home, project, REPO, ISSUE),
+                              "another repo's owed hand-off matched this item")
+            good = Row(kind="handoff", item=f"#{ISSUE}", debtor="Codex",
+                       owes="an answer", waiting_on="Hermes",
+                       opened_by="hand-off", topic=token,
+                       created_at=SINCE, updated_at=SINCE)
+            home.owed_store().save_all([good])
+            await store.refresh()
+            found = hc.active_build(home, project, REPO, ISSUE)
+            self.assertIsNotNone(found, "the project's owed hand-off was not found")
+            self.assertEqual(int(found["topic"]), TOPIC)
+            self.assertEqual(found["agent"], "Codex")
 
         run(go())
 
