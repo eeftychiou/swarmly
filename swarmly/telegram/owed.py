@@ -175,9 +175,9 @@ def is_approval_wait(row: Any) -> bool:
 
 
 def _row_repo(row: Any) -> str:
-    """The repo a WAIT row records in its ``opened_by`` (lazy import: wait_line imports owed)."""
+    """The repo a WAIT row records, lower case (lazy import: wait_line imports owed)."""
     from swarmly.telegram.wait_line import row_repo
-    return row_repo(row)
+    return str(row_repo(row) or "").strip().lower()
 
 
 def _approval_wait_repo_matches(row: Any, fact: "Fact") -> bool:

@@ -57,6 +57,13 @@ class ApprovalFactTests(unittest.TestCase):
         fact = ow.Fact(kind="approval", item=f"#{ISSUE}", repo=REPO)
         self.assertIsNone(ow.closes(row, fact))
 
+    def test_a_mixed_case_repo_still_matches_the_approval_and_merge_facts(self):
+        row = approval_wait(repo="Org/App")
+        approval = ow.Fact(kind="approval", item=f"#{ISSUE}", repo="org/app")
+        self.assertIsNotNone(ow.closes(row, approval))
+        merged = ow.Fact(kind="merge", item=f"#{ISSUE}", repo="ORG/APP")
+        self.assertIsNotNone(ow.closes(row, merged))
+
     def test_closing_or_merging_the_item_ends_an_approval_wait_not_a_question(self):
         approval = approval_wait()
         question = approval_wait(text="on the ruling", extra="tg-81#q2")
