@@ -99,7 +99,7 @@ class LocalMergeGateTests(unittest.TestCase):
             "headRefOid": head, "number": number,
             "url": f"https://github.com/eeftychiou/swarmly/pull/{number}",
             "files": [{"path": path} for path in files],
-            "comments": [{"body": body} for body in flat],
+            "comments": [{"authorAssociation": "COLLABORATOR", "body": body} for body in flat],
             "statusCheckRollup": [{"name": "lint", "status": "COMPLETED",
                                    "conclusion": "SUCCESS"}],
             "commits": [{"authors": [{"name": "DeepSeek"}]}],
