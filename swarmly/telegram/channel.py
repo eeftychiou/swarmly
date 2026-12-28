@@ -17361,6 +17361,14 @@ class AgentChannel:
                     except Exception:                  # noqa: BLE001 - never fail routing
                         logger.warning("registry: could not move admin-requested items",
                                        exc_info=True)
+                # #1061: an admin approval typed in the home topic gets a route request,
+                # the same as one approved on its card.
+                if approved:
+                    try:
+                        await self._start_typed_home_routes(approved, event)
+                    except Exception:                  # noqa: BLE001 - never fail approval
+                        logger.warning("approvals: could not route typed home approval",
+                                       exc_info=True)
                 # #1006: a typed approval/unapproval closes or updates the card's inbox link.
                 for open_card in list(self._topic_cards.values()):
                     if open_card.kind == cards_mod.APPROVAL and open_card.is_open:
@@ -28558,6 +28566,153 @@ class AgentChannel:
             existing_work=existing, user_id=user_id)
         return f"Approved; choose the topic for #{number}."
 
+    @staticmethod
+    def _typed_approval_kind(text: str, repo: str, number: int) -> str:
+        """Whether the admin's typed approval names a PR (by URL or words) or an issue (#1061)."""
+        body = str(text or "")
+        repo_re = re.escape(str(repo or "").strip())
+        if re.search(rf"github\.com/{repo_re}/pull/{int(number)}(?!\d)", body, re.I) \
+                or re.search(rf"(?<![\w/])/pull/{int(number)}(?!\d)", body, re.I):
+            return "pr"
+        if re.search(rf"\b(?:PR|pull\s+request)\s*#?\s*{int(number)}(?!\d)", body, re.I):
+            return "pr"
+        return "issue"
+
+    async def _start_typed_home_routes(self, approved: list, event: Any) -> None:
+        """A typed approval in the home topic gets a route request like a card approval (#1061)."""
+        if not approved or event is None or getattr(event, "thread_id", None) is None:
+            return
+        try:
+            if not self._is_home_topic(event.chat_id, event.thread_id):
+                return
+        except Exception:                              # noqa: BLE001
+            return
+        project = self._project_owning_topic(event.chat_id, event.thread_id)
+        if project is None or not getattr(project, "enabled", True) \
+                or not project_home_coordination(project):
+            return
+        store = self._message_store()
+        if store is None:
+            return
+        from swarmly.state import keys as K
+        from swarmly.state import approvals as approvals_mod
+        me = str(self.config.identity.alias or "")
+        try:
+            coordinator = str(self.routing_coordinator(event.chat_id, event.thread_id) or "")
+        except Exception:                              # noqa: BLE001
+            coordinator = ""
+        if K.norm(coordinator) != K.norm(me):
+            return
+        by = (f"admin:{event.author_id}" if getattr(event, "author_id", None) is not None
+              else "admin")
+        home_channel = int(self.config.identity.home_channel_id or 0)
+        waiting_any = False
+        for repo, number in approved:
+            repo_s = str(repo or "").strip().lower()
+            try:
+                num = int(number)
+            except (TypeError, ValueError):
+                continue
+            if not repo_s or num <= 0 \
+                    or repo_s != str(project.repo or "").strip().lower():
+                continue
+            kind = self._typed_approval_kind(getattr(event, "text", ""), repo_s, num)
+            ref = self._issue_ref(repo_s, num, kind)
+            if self.state_link.open_work_topic(ref) is not None:
+                await approvals_mod.clear_waiting(store, repo_s, num)
+                await self._clear_route_state(store, repo_s, num)
+                continue
+            builder = hc.active_build(self, project, repo_s, num)
+            if builder is not None:
+                tid = int(builder.get("topic") or 0)
+                if tid and not self._topic_is_closed_or_gone(home_channel, tid) \
+                        and not self._is_home_topic(home_channel, tid):
+                    link_title = self._issue_topic_title(num, f"#{num}")
+                    agent = str(builder.get("agent") or "a developer").strip()
+                    ok, msg = await self.state_link.link_work_item(
+                        tid, ref, title=link_title, by=by,
+                        reason=f"{agent} is already building it there")
+                    if ok:
+                        await approvals_mod.clear_waiting(store, repo_s, num)
+                        await self._clear_route_state(store, repo_s, num)
+                        await self._refresh_approval_cards()
+                        topic_name = hc._topic_title(
+                            self, home_channel, tid,
+                            store.read(K.topic(tid)) or {})
+                        chat = builder.get("chat") or event.chat_id or home_channel
+                        try:
+                            await self.send(
+                                f"✅ #{num} approved and linked here: {agent} is "
+                                f"already building it.",
+                                chat_id=int(chat), thread_id=tid, silent=True,
+                                notice=True, allow_when_frozen=True, reroute=False)
+                        except Exception:          # noqa: BLE001 - link already stands
+                            logger.debug("approval: could not notice topic %s", tid,
+                                         exc_info=True)
+                        continue
+            await self.state_link.mark_waiting(
+                repo_s, num, ref=ref, kind=kind, title=f"#{num}",
+                project=str(getattr(project, "key", "") or ""), by=by, manual=False)
+            waiting_any = True
+        if waiting_any:
+            try:
+                await self._recover_waiting_issues()
+            except Exception:                          # noqa: BLE001 - beat will retry
+                logger.warning("approvals: could not create route requests", exc_info=True)
+
+    async def _report_route_skip(self, event: Any, item: str, reason: str) -> None:
+        """Log and report one skipped ROUTE line back to the coordinator (#1061)."""
+        line = f"ROUTE: {item}"
+        logger.warning("route: skipped control line in topic %s: %s — %s",
+                       getattr(event, "thread_id", None), line, reason)
+        now = self._message_clock()
+        told = self.__dict__.setdefault("_route_skip_told", {})
+        for stale in [key for key, at in told.items()
+                      if now - float(at or 0) >= 600.0]:
+            told.pop(stale, None)
+        key = (int(event.chat_id), event.thread_id, str(item), str(reason))
+        if key in told:
+            return
+        told[key] = now
+        notice = f"⚠️ ROUTE skipped: {item} — {reason}"
+        try:
+            await self.send(notice, chat_id=event.chat_id,
+                            thread_id=event.thread_id, silent=True, notice=True,
+                            allow_when_frozen=True, address_peers=False, reroute=False)
+        except Exception:                              # noqa: BLE001 - logging stands
+            logger.warning("route: could not post the skip notice", exc_info=True)
+        own = getattr(self, "_run_own_task", None)
+        if callable(own):
+            topics = getattr(self, "topics", None)
+            name = (topics.name(event.chat_id, event.thread_id)
+                    if callable(getattr(topics, "name", None)) else None)
+            brief = ("[Transport notice] The transport skipped your ROUTE line in this "
+                     f"topic: {line} — {reason}. It changed nothing; "
+                     "write the ROUTE line corrected in your next reply.")
+            try:
+                own(brief, event.chat_id, event.thread_id, name)
+            except Exception:                          # noqa: BLE001
+                logger.warning("route: could not wake the coordinator about the skip",
+                               exc_info=True)
+
+    def _resolve_route_item(self, token: str, event: Any = None
+                            ) -> Optional[Tuple[str, int, str, str]]:
+        """``(repo, number, url, kind)`` for a ROUTE ref (issue or pull), else None (#1061)."""
+        from swarmly.state.links import parse_ref
+        raw = str(token or "").strip().strip("<>")
+        if not raw:
+            return None
+        parsed = parse_ref(raw, repo=self._message_default_repo(event) or None)
+        if parsed is None or parsed.provider != "github":
+            return None
+        found = re.match(
+            r"https?://github\.com/([^/\s]+/[^/\s]+)/(issues|pull)/(\d+)",
+            parsed.ref, re.I)
+        if not found:
+            return None
+        kind = "pr" if found.group(2).lower() == "pull" else "issue"
+        return found.group(1).lower(), int(found.group(3)), parsed.ref, kind
+
     async def _approve_item_for_topic(self, card: cards_mod.Card, item: Dict[str, Any],
                                       user_id: Any) -> str:
         project, refusal = self._card_project(card.project)
@@ -33074,7 +33229,11 @@ class AgentChannel:
         return read
 
     async def _process_route_reply_text(self, event: Any, text: str) -> int:
-        """Record the home coordinator's ROUTE lines and apply them when holder (#983)."""
+        """Record the home coordinator's ROUTE lines and apply them when holder (#983/#1061).
+
+        A valid ROUTE for an approved item with no topic is applied even when no request is
+        open; a line that cannot be applied is logged and reported back with the reason.
+        """
         directives = hc.parse_route_lines(text or "")
         if not directives or event is None or getattr(event, "thread_id", None) is None:
             return 0
@@ -33084,6 +33243,7 @@ class AgentChannel:
         if store is None:
             return 0
         from swarmly.state import keys as K
+        from swarmly.state import approvals as approvals_mod
         project = self._project_owning_topic(event.chat_id, event.thread_id)
         if project is None or not getattr(project, "enabled", True):
             return 0
@@ -33097,27 +33257,100 @@ class AgentChannel:
         now = self._message_clock()
         applied = 0
         for directive in directives:
-            issue = self._resolve_message_issue(directive.ref, event)
-            if issue is None:
+            resolved = self._resolve_route_item(directive.ref, event)
+            if resolved is None:
+                await self._report_route_skip(
+                    event, str(directive.ref), "could not resolve the item reference")
                 continue
-            repo, number, _url = issue
+            repo, number, resolved_ref, resolved_kind = resolved
             if str(project.repo or "").strip().lower() != repo:
+                await self._report_route_skip(
+                    event, f"{repo}#{number}",
+                    f"wrong project: this home topic is for {getattr(project, 'repo', '')}, "
+                    f"not {repo}")
                 continue
             req = store.read(K.route(repo, number))
             waiting = store.read(K.waiting(repo, number))
-            if not isinstance(req, dict) or not isinstance(waiting, dict):
+            kind = str((waiting or {} if isinstance(waiting, dict) else {}).get("kind")
+                       or (req or {} if isinstance(req, dict) else {}).get("kind")
+                       or resolved_kind or "issue")
+            ref = self._issue_ref(repo, number, kind)
+            existing = self.state_link.open_work_topic(ref)
+            if existing is not None:
+                tid = existing[0] if isinstance(existing, (tuple, list)) else existing
+                title = ""
+                try:
+                    title = self._topic_title(int(event.chat_id), int(tid)) or ""
+                except Exception:                      # noqa: BLE001
+                    title = ""
+                await approvals_mod.clear_waiting(store, repo, number)
+                await self._clear_route_state(store, repo, number)
+                where = f"topic {tid}" + (f" «{title}»" if title else "")
+                await self._report_route_skip(
+                    event, f"{repo}#{number}", f"already in a topic ({where})")
                 continue
-            try:
-                if int(req.get("home_chat")) != int(event.chat_id) \
-                        or int(req.get("home_thread")) != int(event.thread_id):
+            if not approvals_mod.is_approved(store, repo, number):
+                await approvals_mod.clear_waiting(store, repo, number)
+                await self._clear_route_state(store, repo, number)
+                await self._report_route_skip(
+                    event, f"{repo}#{number}", "not approved by the admin")
+                continue
+            if isinstance(req, dict):
+                try:
+                    if int(req.get("home_chat")) != int(event.chat_id) \
+                            or int(req.get("home_thread")) != int(event.thread_id):
+                        await self._report_route_skip(
+                            event, f"{repo}#{number}",
+                            "the route request belongs to another home topic")
+                        continue
+                    deadline = float(req.get("deadline") or 0.0)
+                except (TypeError, ValueError):
+                    await self._report_route_skip(
+                        event, f"{repo}#{number}", "the route request is malformed")
                     continue
-                deadline = float(req.get("deadline") or 0.0)
-            except (TypeError, ValueError):
-                continue
-            if deadline and now > deadline:
-                logger.info("route: ignored a ROUTE line for %s#%s after its deadline",
-                            repo, number)
-                continue
+                if deadline and now > deadline:
+                    logger.info("route: ignored a ROUTE line for %s#%s after its deadline",
+                                repo, number)
+                    await self._report_route_skip(
+                        event, f"{repo}#{number}", "past the deadline")
+                    continue
+            title = str((waiting.get("title") if isinstance(waiting, dict) else "")
+                        or (req.get("title") if isinstance(req, dict) else "")
+                        or f"#{number}")
+            if not isinstance(req, dict):
+                req = {
+                    "id": uuid.uuid4().hex[:16], "repo": repo,
+                    "number": int(number), "ref": ref, "kind": kind,
+                    "title": title, "project": str(getattr(project, "key", "") or ""),
+                    "home_chat": int(event.chat_id), "home_thread": int(event.thread_id),
+                    "requested_at": now,
+                    "deadline": now + hc.ROUTE_TIMEOUT_SECONDS,
+                    "from_line": True,
+                }
+                try:
+                    written = await store.write(K.route(repo, number), req)
+                    if not getattr(written, "applied", written):
+                        await self._report_route_skip(
+                            event, f"{repo}#{number}",
+                            "could not record the route request")
+                        continue
+                except Exception:                      # noqa: BLE001
+                    logger.warning("route: could not record the request for %s#%s",
+                                   repo, number, exc_info=True)
+                    await self._report_route_skip(
+                        event, f"{repo}#{number}", "could not record the route request")
+                    continue
+            if not isinstance(waiting, dict):
+                await self.state_link.mark_waiting(
+                    repo, number, ref=ref, kind=kind, title=title,
+                    project=str(getattr(project, "key", "") or ""),
+                    by=str(req.get("by") or "home"), manual=False)
+                waiting = {
+                    "repo": repo, "number": int(number), "ref": ref, "kind": kind,
+                    "title": title,
+                    "project": str(getattr(project, "key", "") or ""),
+                    "by": str(req.get("by") or "home"), "manual": False,
+                }
             answer = {
                 "request_id": str(req.get("id") or ""), "repo": repo,
                 "number": int(number), "choice": directive.kind,
@@ -33127,17 +33360,20 @@ class AgentChannel:
             try:
                 res = await store.write(K.route_answer(repo, number), answer)
                 if not getattr(res, "applied", res):
+                    await self._report_route_skip(
+                        event, f"{repo}#{number}",
+                        "could not record the route answer")
                     continue
             except Exception:                          # noqa: BLE001
                 logger.warning("route: could not record answer for %s#%s", repo, number,
                                exc_info=True)
+                await self._report_route_skip(
+                    event, f"{repo}#{number}", "could not record the route answer")
                 continue
             applied += 1
             if store.holds_lease():
                 outcome = await self._apply_route_answer(
-                    project, repo, number, str(req.get("title") or f"#{number}"),
-                    self._issue_ref(repo, number, str(waiting.get("kind") or "issue")),
-                    str(waiting.get("kind") or "issue"), waiting, req, answer,
+                    project, repo, number, title, ref, kind, waiting, req, answer,
                     int(event.chat_id), int(event.thread_id))
                 if outcome == "reask":
                     await self._reask_route(store, repo, number, req, now)

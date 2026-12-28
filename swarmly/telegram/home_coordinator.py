@@ -57,6 +57,9 @@ _ROUTE = re.compile(r"^[ \t]*ROUTE:[ \t]*(\S+)[ \t]+(new|to)[ \t]+(.*?)[ \t]*$",
 _FILED = re.compile(r"^[ \t]*FILED:[ \t]*(\S+)[ \t]*$", re.M)
 _REF = re.compile(
     r"^(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#\d+$"
+    r"|^https?://github\.com/[^/\s]+/[^/\s]+/(?:issues|pull)/\d+$", re.I)
+_ISSUE_REF = re.compile(
+    r"^(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#\d+$"
     r"|^https?://github\.com/[^/\s]+/[^/\s]+/issues/\d+$", re.I)
 _TARGET = re.compile(r"^(\d+)(?:[ \t]*\|[ \t]*(.*))?$")
 _TITLE_CUT = re.compile(r"^[\s—–:-]+")
@@ -123,7 +126,7 @@ def parse_filed_lines(text: str) -> List[str]:
     """The issue refs in ``FILED:`` lines outside code fences, oldest first."""
     body = _without_fences(text)
     return [m.group(1).strip().strip("<>") for m in _FILED.finditer(body)
-            if _REF.match(m.group(1).strip().strip("<>"))]
+            if _ISSUE_REF.match(m.group(1).strip().strip("<>"))]
 
 
 def strip_filed_lines(text: str) -> str:
