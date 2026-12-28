@@ -49,7 +49,9 @@ whole discussion). `/drift@bot` shows rule violations recorded for the bot and i
 - Keywords: state store, registry, topics list, links, work items, sessions
 - Commands: `/state`, `/topics`
 `/state@bot` shows the shared state store as this bot sees it: revision, lease holder,
-snapshot, agreement and owed rows. A hand-off whose `LINK:`/`ASSIGN:` line was refused is held
+snapshot, agreement and owed rows. Approving an item that a developer already has links it in
+that topic instead of opening a second one; routing it elsewhere stops the earlier build.
+A hand-off whose `LINK:`/`ASSIGN:` line was refused is held
 and the coordinator is told why; it is delivered once the item is approved and assigned.
 `/topics@bot [all]` lists the topic registry with links,
 phases and sessions, and `building: #N by <bot> since <time>` for an item a developer is

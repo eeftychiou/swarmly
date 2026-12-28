@@ -903,6 +903,258 @@ def route_candidates(channel: Any, project: Any, *, issue_title: str = "",
     return out
 
 
+# -- existing builder for an item (#1062) --------------------------------------------
+
+def _topic_in_project(channel: Any, project: Any, topic: Any, home: Any) -> Optional[int]:
+    """*topic* as an open topic id of *project*, or None (#1062)."""
+    try:
+        tid = int(topic)
+    except (TypeError, ValueError):
+        return None
+    if tid <= 0 or (home is not None and tid == int(home)):
+        return None
+    store = getattr(getattr(channel, "state_link", None), "store", None)
+    if store is not None and getattr(store, "ready", False):
+        try:
+            record = store.read(K.topic(tid))
+        except Exception:                              # noqa: BLE001
+            record = None
+        if isinstance(record, dict):
+            if str(record.get("status") or "open").strip().lower() != "open" \
+                    or record.get("archived"):
+                return None
+    known = set(_project_topic_ids(channel, project, home))
+    router = getattr(channel, "router", None)
+    owner = None
+    if router is not None and home is not None:
+        try:
+            owner = router.project_for(int(home), tid, include_disabled=True)
+        except Exception:                              # noqa: BLE001
+            owner = None
+    if owner is not None:
+        if str(getattr(owner, "key", "") or "") != str(
+                getattr(project, "key", "") or ""):
+            return None
+        return tid
+    if tid in known:
+        return tid
+    return None
+
+
+def active_build(channel: Any, project: Any, repo: str, number: int
+                 ) -> Optional[Dict[str, Any]]:
+    """Who already has this item in *project* (#1062): the #1067 build record, a held
+    hand-off (#1057), an open hand-off row or an open PR link. ``None`` when nothing does.
+
+    The result is a dict: ``topic``, ``chat``, ``agent``, ``since``, ``source`` and optional
+    ``pr`` / ``handle``.
+    """
+    repo = str(repo or "").strip().lower()
+    try:
+        num = int(number)
+    except (TypeError, ValueError):
+        return None
+    if not repo or num <= 0:
+        return None
+    store = getattr(getattr(channel, "state_link", None), "store", None)
+    if store is None or not getattr(store, "ready", False):
+        return None
+    identity = getattr(getattr(channel, "config", None), "identity", None)
+    home = getattr(identity, "home_channel_id", None)
+    try:
+        rec = store.read(K.build(repo, num))
+    except Exception:                                  # noqa: BLE001
+        rec = None
+    if isinstance(rec, dict):
+        try:
+            same_item = (str(rec.get("repo") or repo).strip().lower() == repo
+                         and int(rec.get("number") or 0) == num)
+        except (TypeError, ValueError):
+            same_item = False
+        if same_item:
+            tid = _topic_in_project(channel, project, rec.get("topic"), home)
+            if tid is not None:
+                agent = str(rec.get("agent") or "").strip()
+                return {
+                    "topic": tid, "chat": rec.get("chat") or home,
+                    "agent": agent, "since": rec.get("since"),
+                    "source": "build", "pr": str(rec.get("pr") or ""),
+                    "handle": _handle_for(channel, agent),
+                }
+    try:
+        hold_keys = list(store.keys(K.HELD_HANDOFF_PREFIX))
+    except Exception:                                  # noqa: BLE001
+        hold_keys = []
+    for key in hold_keys:
+        parsed_hold = K.held_handoff_of(key)
+        if parsed_hold is None:
+            continue
+        from swarmly.telegram import handoff_holds
+        if handoff_holds.tombstone_trusted(channel, store, parsed_hold[0], parsed_hold[1]):
+            continue
+        value = store.read(key)
+        if not isinstance(value, dict):
+            continue
+        try:
+            if str(value.get("repo") or "").strip().lower() != repo \
+                    or int(value.get("number") or 0) != num:
+                continue
+        except (TypeError, ValueError):
+            continue
+        tid = _topic_in_project(channel, project, value.get("topic"), home)
+        if tid is None:
+            continue
+        agent = str(value.get("peer") or value.get("handle") or "").strip()
+        return {
+            "topic": tid, "chat": value.get("chat") or home,
+            "agent": agent, "since": value.get("at"),
+            "source": "hand-off", "pr": "",
+            "handle": str(value.get("handle") or _handle_for(channel, agent)),
+        }
+    # An open pull request linked to the issue in a project topic.
+    try:
+        topic_keys = list(store.keys("topic/"))
+    except Exception:                                  # noqa: BLE001
+        topic_keys = []
+    for key in topic_keys:
+        place = K.topic_of(key)
+        if place is None or place[1] is not None:
+            continue
+        tid = _topic_in_project(channel, project, place[0], home)
+        if tid is None:
+            continue
+        data = store.read(key) or {}
+        for link in data.get("links") or ():
+            if not isinstance(link, dict) or link.get("role") != "work" \
+                    or str(link.get("status") or "open") != "open":
+                continue
+            kind = str(link.get("kind") or "").lower()
+            ref = str(link.get("ref") or "")
+            if kind != "pr" and "/pull/" not in ref:
+                continue
+            issue = str(link.get("issue") or "").strip().lower()
+            parent = None
+            if issue:
+                from swarmly.state.approvals import parse_github_item
+                parsed = parse_github_item(issue)
+                parent = (parsed[0].lower(), int(parsed[1])) if parsed else None
+            if parent != (repo, num):
+                continue
+            agents = [str(row.get("agent") or "").strip()
+                      for row in link.get("assignees") or ()
+                      if isinstance(row, dict) and str(row.get("agent") or "").strip()]
+            agent = agents[0] if agents else ""
+            return {
+                "topic": tid, "chat": data.get("chat_id") or home,
+                "agent": agent, "since": link.get("added_at") or link.get("updated_at"),
+                "source": "pr", "pr": ref,
+                "handle": _handle_for(channel, agent),
+            }
+    # An open hand-off owed row in a project topic (the pre-#1067 record).
+    owed_store = getattr(channel, "owed_store", None)
+    project_repo = str(getattr(project, "repo", "") or "").strip().lower()
+    if callable(owed_store) and (not project_repo or project_repo == repo):
+        try:
+            rows = owed_store().load()
+        except Exception:                              # noqa: BLE001
+            rows = []
+        from swarmly.state.approvals import parse_github_item
+        from swarmly.telegram.owed import item_of
+        label = f"#{num}"
+        placed = []
+        for tid in _project_topic_ids(channel, project, home):
+            token_reader = getattr(channel, "_topic_token", None)
+            token = ""
+            if callable(token_reader) and home is not None:
+                try:
+                    token = str(token_reader(int(home), int(tid)) or "")
+                except Exception:                      # noqa: BLE001
+                    token = ""
+            if token:
+                placed.append((tid, token))
+        for row in rows or ():
+            if not getattr(row, "is_open", False) or str(getattr(row, "kind", "")) != "handoff":
+                continue
+            raw_item = str(getattr(row, "item", "") or "").strip()
+            parsed_item = parse_github_item(raw_item)
+            if parsed_item is not None and (
+                    parsed_item[0].lower() != repo or int(parsed_item[1]) != num):
+                continue
+            if item_of(raw_item) != label:
+                continue
+            token = str(getattr(row, "topic", "") or "")
+            if not token:
+                continue
+            tid = None
+            for candidate_tid, candidate_token in placed:
+                if token == candidate_token:
+                    tid = candidate_tid
+                    break
+            if tid is None:
+                continue
+            place_reader = getattr(channel, "_place_target", None)
+            if callable(place_reader):
+                try:
+                    place = place_reader(token)
+                except Exception:                      # noqa: BLE001
+                    place = None
+                if place is not None and (
+                        int(place[0]) != int(home or 0)
+                        or (place[1] is not None and int(place[1]) != int(tid))):
+                    continue
+            agent = str(getattr(row, "debtor", "") or "").strip()
+            return {
+                "topic": tid, "chat": home, "agent": agent,
+                "since": getattr(row, "created_at", None),
+                "source": "hand-off", "pr": "",
+                "handle": _handle_for(channel, agent),
+            }
+    return None
+
+
+def _handle_for(channel: Any, agent: str) -> str:
+    target = (getattr(getattr(channel, "config", None), "peers", {}) or {}).get(agent)
+    if not target:
+        for alias, value in (getattr(getattr(channel, "config", None), "peers", {}) or {}).items():
+            if K.norm(alias) == K.norm(agent):
+                target = value
+                break
+    if target:
+        return str(target).strip().lstrip("@")
+    return str(agent or "").strip().lstrip("@")
+
+
+def describe_active_build(channel: Any, builder: Dict[str, Any], repo: str = "",
+                          number: int = 0) -> str:
+    """One line naming who has the item, its topic and since when (#1062)."""
+    identity = getattr(getattr(channel, "config", None), "identity", None)
+    home = getattr(identity, "home_channel_id", None)
+    store = getattr(getattr(channel, "state_link", None), "store", None)
+    tid = int(builder.get("topic") or 0)
+    record = {}
+    if store is not None and getattr(store, "ready", False) and tid:
+        try:
+            record = store.read(K.topic(tid)) or {}
+        except Exception:                              # noqa: BLE001
+            record = {}
+    title = _topic_title(channel, home, tid, record if isinstance(record, dict) else {})
+    agent = str(builder.get("agent") or "a bot").strip() or "a bot"
+    stamp = _epoch(builder.get("since"))
+    since = (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(stamp))
+             if stamp else str(builder.get("since") or "unknown"))
+    label = f"#{int(number)}" if number else "this item"
+    source = str(builder.get("source") or "build")
+    if source == "build":
+        what = f"{agent} is already building {label}"
+    elif source == "pr":
+        pr = str(builder.get("pr") or "").strip()
+        tail = f" ({pr.rsplit('/', 1)[-1]})" if pr else ""
+        what = f"{agent or 'a bot'} has an open PR{tail} for {label}"
+    else:
+        what = f"{agent} has an open hand-off for {label}"
+    return f"Existing builder: {what} in topic {tid} «{title}» since {since}."
+
+
 # -- open questions and the new-session briefing -----------------------------------------
 
 def open_questions(channel: Any, project: Any) -> List[str]:

@@ -29,6 +29,7 @@ key                        only writer
 ``approval-legacy``         any bot recording the pre-upgrade link snapshot (#971)
 ``build/<repo>#<n>``        any bot recording who is building an item (#1067)
 ``held-handoff/<alias>/<id>`` the authoring bot's held hand-off for a refused line (#1057)
+``held-closed/<alias>/<id>``  the lease holder closing another bot's held hand-off (#1062)
 ``waiting/<repo>#<n>``      any bot recording an approved item waiting for a topic (#980)
 ``message/<alias>/<id>``    that agent's own transport (a home/topic message, #982)
 ``receipt/<alias>/<id>``    that agent's own transport (delivery receipt, #982)
@@ -62,6 +63,7 @@ APPROVAL_WAKE_REQUEST_PREFIX = "approval-wake-request/"
 APPROVAL_LEGACY = "approval-legacy"
 BUILD_PREFIX = "build/"
 HELD_HANDOFF_PREFIX = "held-handoff/"
+HELD_CLOSED_PREFIX = "held-closed/"
 WAITING_PREFIX = "waiting/"
 ADMIN_INBOX = "admin_inbox"
 REQUEST_PREFIX = "request/"
@@ -105,6 +107,8 @@ _WAITING = re.compile(r"^waiting/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)$")
 _BUILD = re.compile(r"^build/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\Z")
 _HELD_HANDOFF = re.compile(
     r"^held-handoff/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]{1,64})\Z")
+_HELD_CLOSED = re.compile(
+    r"^held-closed/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]{1,64})\Z")
 _REQUEST = re.compile(r"^request/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
 _SCHEDULE = re.compile(r"^schedule/([A-Za-z0-9_.-]{1,64})\Z")
 _TRANSPORT = re.compile(r"^transport/([A-Za-z0-9_.-]{1,64})\Z")
@@ -249,6 +253,11 @@ def held_handoff_of(key: str) -> Optional[Tuple[str, str]]:
     """``(alias, id)`` for a ``held-handoff/<alias>/<id>`` key, else None."""
     found = _HELD_HANDOFF.match(str(key or ""))
     return (found.group(1).lower(), found.group(2)) if found else None
+
+
+def held_closed(alias: str, hold_id: str) -> str:
+    """A tombstone closing another bot's held hand-off (#1062); the lease holder writes it."""
+    return f"{HELD_CLOSED_PREFIX}{norm(alias)}/{str(hold_id or '').strip()}"
 
 
 def request(alias: str, request_id: str) -> str:
@@ -505,7 +514,8 @@ def owner(key: str) -> str:
         return ANYONE
     if key in (OWED, ADMIN_INBOX, REQUEST_ACKS, HOME_ACTION_ACKS) or _TOPIC.match(key) \
             or _SCHEDULE.match(key) or _TOPIC_STANDIN.match(key) \
-            or _TRANSPORT.match(key) or _ROUTE.match(key):
+            or _TRANSPORT.match(key) or _ROUTE.match(key) \
+            or _HELD_CLOSED.match(key):
         return HOLDER
     for pattern, group in ((_REQUEST, 1), (_HELD_HANDOFF, 1), (_ROUTE_ASK, 1),
                            (_HOME_ACTION, 1),
