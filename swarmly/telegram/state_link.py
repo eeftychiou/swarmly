@@ -1237,7 +1237,10 @@ class StateLink:
         if not requests:
             return []
         outcomes = await approvals_mod.record_approvals(store, requests)
-        return [pair for pair, ok in zip(pairs, outcomes) if ok]
+        done = [pair for pair, ok in zip(pairs, outcomes) if ok]
+        if done:
+            await self._settle_approval_waits(done)
+        return done
 
     def _admin_work_request_event(self, event: Any) -> bool:
         """Whether *event* is a real admin Telegram message in a topic (rule 1, #1014)."""
@@ -1370,7 +1373,10 @@ class StateLink:
         if not requests:
             return []
         outcomes = await approvals_mod.record_approvals(store, requests)
-        return [pair for pair, ok in zip(pairs, outcomes) if ok]
+        done = [pair for pair, ok in zip(pairs, outcomes) if ok]
+        if done:
+            await self._settle_approval_waits(done)
+        return done
 
     async def ensure_legacy_approvals(self) -> bool:
         """Snapshot pre-upgrade work/tracking links once (#971 point 3)."""
@@ -1380,6 +1386,26 @@ class StateLink:
         except Exception:                          # noqa: BLE001 - never fatal
             logger.warning("registry: could not snapshot legacy approvals", exc_info=True)
             return False
+
+    async def _settle_approval_waits(self, pairs: Any) -> None:
+        """Close approval waits for approvals just recorded (#1048); best effort."""
+        cleaned: List[Tuple[str, int]] = []
+        for pair in pairs or ():
+            try:
+                repo, number = str(pair[0] or ""), int(pair[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if repo and number > 0:
+                cleaned.append((repo, number))
+        if not cleaned:
+            return
+        settler = getattr(getattr(self, "channel", None), "_settle_approval_waits", None)
+        if not callable(settler):
+            return
+        try:
+            await settler(cleaned)
+        except Exception:                          # noqa: BLE001 - approval stays recorded
+            logger.warning("registry: could not close approval waits", exc_info=True)
 
     async def approve_item(self, repo: str, number: int, *, by: str = "",
                            source: str = "admin-message",
@@ -1391,13 +1417,16 @@ class StateLink:
         if store is None or not getattr(store, "ready", False):
             return False
         try:
-            return await approvals_mod.record_approval(
+            ok = await approvals_mod.record_approval(
                 store, repo, number, by=by, source=source,
                 at=now_iso(self.clock), inherited_from=inherited_from)
         except Exception:                          # noqa: BLE001 - approval write never fatal
             logger.warning("registry: could not record approval for %s#%s", repo, number,
                            exc_info=True)
             return False
+        if ok:
+            await self._settle_approval_waits([(repo, number)])
+        return ok
 
     async def approve_items(self, items: List[Tuple[str, int]], *, by: str = "",
                             source: str = "card") -> List[bool]:
@@ -1408,7 +1437,7 @@ class StateLink:
         if store is None or not getattr(store, "ready", False):
             return [False] * len(items)
         try:
-            return await approvals_mod.record_approvals(store, [
+            outcomes = await approvals_mod.record_approvals(store, [
                 {"repo": repo, "number": number, "by": by, "source": source,
                  "at": now_iso(self.clock)}
                 for repo, number in items])
@@ -1416,6 +1445,10 @@ class StateLink:
             logger.warning("registry: could not record approvals for %d item(s)",
                            len(items), exc_info=True)
             return [False] * len(items)
+        done = [pair for pair, ok in zip(items, outcomes) if ok]
+        if done:
+            await self._settle_approval_waits(done)
+        return outcomes
 
     async def deny_item(self, repo: str, number: int, *, by: str = "",
                         source: str = "card") -> bool:
@@ -1489,7 +1522,10 @@ class StateLink:
         outcomes = await approvals_mod.record_approvals(store, [
             {"repo": repo, "number": number, "by": by, "source": source, "at": at}
             for repo, number in refs])
-        return [(repo, number) for (repo, number), ok in zip(refs, outcomes) if ok]
+        done = [(repo, number) for (repo, number), ok in zip(refs, outcomes) if ok]
+        if done:
+            await self._settle_approval_waits(done)
+        return done
 
     async def note_admin_unapprovals(self, text: str, chat_id: int,
                                      thread_id: Optional[int],

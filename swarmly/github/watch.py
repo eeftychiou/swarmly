@@ -2021,6 +2021,18 @@ class GitHubWatcher:
                   else str(author_raw or ""))
         return self._is_swarm_login(author)
 
+    async def _settle_approval_waits(self, pairs: Any) -> None:
+        """Close approval waits for approvals just recorded (#1048); best effort."""
+        channel = self.channel
+        settler = getattr(channel, "_settle_approval_waits", None) \
+            if channel is not None else None
+        if not callable(settler):
+            return
+        try:
+            await settler(pairs)
+        except Exception:                              # noqa: BLE001 - approval stands
+            logger.warning("approvals: could not close approval waits", exc_info=True)
+
     async def _record_inherited_approval(self, project: Any,
                                          raw: Dict[str, Any],
                                          *, parents: Optional[List[int]] = None) -> bool:
@@ -2051,13 +2063,16 @@ class GitHubWatcher:
             return False
         key = f"{repo.lower()}#{parent}"
         try:
-            return await approvals_mod.record_approval(
+            ok = await approvals_mod.record_approval(
                 store, repo, number, by=f"github:{login}", source="inherited",
                 at=_utc(), inherited_from=key)
         except Exception:                              # noqa: BLE001 - never fail a poll
             logger.warning("approvals: could not record inherited approval for %s#%s",
                            repo, number, exc_info=True)
             return False
+        if ok:
+            await self._settle_approval_waits([(repo, number)])
+        return ok
 
     async def _record_inherited_approvals(self, project: Any,
                                           raws: List[Dict[str, Any]]) -> int:
@@ -2103,7 +2118,11 @@ class GitHubWatcher:
             logger.warning("approvals: could not record inherited approvals",
                            exc_info=True)
             return 0
-        return sum(1 for ok in outcomes if ok)
+        done = [(str(req["repo"]), int(req["number"]))
+                for req, ok in zip(requests, outcomes) if ok]
+        if done:
+            await self._settle_approval_waits(done)
+        return len(done)
 
     _PART_OF_NUM = re.compile(r"(?i)\bpart\s+of:?\s+#(\d+)\b")
     _BRANCH_ISSUE = re.compile(r"(?:^|/)(\d+)(?:-|_|$)")

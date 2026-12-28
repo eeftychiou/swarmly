@@ -10049,6 +10049,14 @@ class AgentChannel:
             self.owed_settle_start_rows(now=moment)
         except Exception:                          # noqa: BLE001 - a beat must not fail on it
             logger.warning("owed: start-row settle failed this beat", exc_info=True)
+        # #1048: a wait on the admin for approval ends once that approval is stored, and an
+        # upgrade closes the ones already left open -- on the existing beat, no new timer.
+        try:
+            closed_approvals = self.owed_settle_approvals(now=moment)
+            if closed_approvals:
+                await self._sync_admin_owed_card(now=moment)
+        except Exception:                          # noqa: BLE001 - a beat must not fail on it
+            logger.warning("owed: approval-wait settle failed this beat", exc_info=True)
         # Round 5.5 (#163): and a row whose fact changed wakes its debtor, once, right after
         # the sweep -- so the beat that learns of a change is the beat that acts on it.
         try:
@@ -11972,6 +11980,29 @@ class AgentChannel:
             self._tell_sender_undelivered(debtor, why, (role, who) if who else None, event)
         notes: List[str] = []
         if rows:
+            from swarmly.state import approvals as approvals_mod
+            from swarmly.telegram import owed as owed_mod
+            from swarmly.telegram.wait_line import row_repo
+            registry = getattr(getattr(self, "state_link", None), "store", None)
+            ready = bool(registry is not None and getattr(registry, "ready", False))
+            kept: List[Any] = []
+            for row in rows:
+                if ready and owed_mod.is_approval_wait(row):
+                    item = owed_mod.item_of(row.item)
+                    repo = str(row_repo(row) or "").strip().lower()
+                    number = int(item.lstrip("#")) if item else 0
+                    if repo and number:
+                        try:
+                            approved = approvals_mod.is_approved(registry, repo, number)
+                        except Exception:          # noqa: BLE001 - unknown keeps the wait
+                            approved = False
+                        if approved:
+                            notes.append(
+                                f"✅ {item} is already approved ({repo}) — no wait recorded.")
+                            continue
+                kept.append(row)
+            rows = kept
+        if rows:
             try:
                 store = self.owed_store()
                 store.save_all(self._superseded_by(store, rows) + rows)
@@ -12684,7 +12715,7 @@ class AgentChannel:
         the ref filter reads, or a topic whose linked work all finished after the hand-off);
         unknown never closes. The close names who and why on the row itself.
         """
-        from swarmly.telegram.owed import Fact, closes
+        from swarmly.telegram.owed import Fact, closes, is_approval_wait
         reason = None
         if row.item:
             try:
@@ -12692,12 +12723,20 @@ class AgentChannel:
             except Exception:                      # noqa: BLE001 - unknown keeps the row
                 state = None
             fact = None
+            repo = ""
+            try:
+                if row.kind == "admin" and is_approval_wait(row):
+                    repo = self._approval_wait_repo(row, tag=True)
+                else:
+                    repo = self._owed_row_repo(row)
+            except Exception:                      # noqa: BLE001 - unknown repo, no repo match
+                repo = ""
             if state == "merged":
-                fact = Fact(kind="merge", item=row.item, head=row.head or "")
+                fact = Fact(kind="merge", item=row.item, head=row.head or "", repo=repo)
             elif state == "closed":
-                fact = Fact(kind="close", item=row.item)
+                fact = Fact(kind="close", item=row.item, repo=repo)
             elif state == "done":
-                fact = Fact(kind="item_done", item=row.item)
+                fact = Fact(kind="item_done", item=row.item, repo=repo)
             if fact is not None:
                 reason = closes(row, fact)
         if reason is None and row.kind in ("handoff", "handover") and row.topic:
@@ -12889,7 +12928,8 @@ class AgentChannel:
         bus commit a minute for nothing, and moved the row's ``created_at`` with it.
         """
         from swarmly.telegram.owed import (CLOSED, Fact, Row, admin_row, fix_rows, head_rows,
-                                           merge_row, progress_rows, settle)
+                                           is_approval_wait, merge_row, progress_rows,
+                                           settle)
         from swarmly.telegram.owed_guard import NEXT_ACTOR_KEY, orphans
         moment = time.time() if now is None else float(now)
         roles = self.owed_roles()
@@ -12901,6 +12941,9 @@ class AgentChannel:
             logger.warning("owed: no round state to sweep", exc_info=True)
             return []
         rows = store.load()
+        for row in rows:
+            if row.is_open and is_approval_wait(row):
+                self._approval_wait_repo(row, tag=True)
         facts: List["Fact"] = []
         fresh: List[Row] = []
         # Round 5.5 (#164): the items this round still has open, so the orphan invariant can
@@ -12943,11 +12986,11 @@ class AgentChannel:
                         or (repo and (repo, carrier) in self._owed_merged_keys()):
                     # GitHub showed the PR merged (owed_settle_from_github): the round's state
                     # is behind, and the item opens nothing -- no "next actor" row either.
-                    facts.append(Fact(kind="merge", item=label, head=head))
+                    facts.append(Fact(kind="merge", item=label, head=head, repo=repo))
                     continue
                 if repo and (repo, carrier) in self._owed_closed_keys():
                     if carrier == label:
-                        facts.append(Fact(kind="close", item=label))
+                        facts.append(Fact(kind="close", item=label, repo=repo))
                     continue
                 verdicts: Dict[str, str] = {}
                 for kind in ("review", "qa"):
@@ -12989,7 +13032,7 @@ class AgentChannel:
                 if str(item.get("waits_on") or "").strip().lower() in ("admin", "owner", "human"):
                     fresh.append(admin_row(
                         question=str(item.get("note") or f"waiting on the admin on {label}"),
-                        item=label, at=moment))
+                        item=label, at=moment, repo=repo))
         # #183, and **before** the closing facts: a verdict still open on a head its item has
         # moved off is a rewrite under review -- and `settle` below closes exactly those rows,
         # so a check after it could never fire (review). Read from the table as loaded.
@@ -13915,11 +13958,16 @@ class AgentChannel:
             found: List[Tuple[Any, Tuple[str, str]]] = []
             disabled.clear()
             unresolved.clear()
+            from swarmly.telegram.owed import is_approval_wait
             # #854: include rows the #801 read filter hides because their ref is already
             # merged/closed -- the settle is the caller that persists their closed copy.
             for row in store.open_rows(now=moment, include_gone=True):
-                if row.kind not in _OWED_ITEM_KINDS or not _OWED_ITEM.fullmatch(row.item):
+                if not _OWED_ITEM.fullmatch(row.item):
                     continue
+                if row.kind not in _OWED_ITEM_KINDS and not is_approval_wait(row):
+                    continue
+                if row.kind == "admin" and is_approval_wait(row):
+                    self._approval_wait_repo(row, tag=True)
                 if str(row.debtor).strip().lower() != me:
                     if coordinating is None:       # a lease read: only when a peer's row is here
                         coordinating = bool(self.is_coordinator(now=moment))
@@ -14059,9 +14107,9 @@ class AgentChannel:
                 renewed = True
                 released.append(item_key)
             if key in merged and not renewed:
-                fact = Fact(kind="merge", item=row.item)
+                fact = Fact(kind="merge", item=row.item, repo=key[0])
             elif key in stopped and key[1] == "#" + row.item.lstrip("#") and not renewed:
-                fact = Fact(kind="close", item=row.item)
+                fact = Fact(kind="close", item=row.item, repo=key[0])
             elif (key[0], "#" + row.item.lstrip("#")) in closed_by_merge:
                 # #1012: every row naming the closed issue settles, not only progress/hand-off.
                 pr = closed_by_merge[(key[0], "#" + row.item.lstrip("#"))]
@@ -14470,6 +14518,123 @@ class AgentChannel:
             owed.save_all(closed)
         except Exception:                          # noqa: BLE001 - the next beat retries
             logger.warning("owed: could not close start rows", exc_info=True)
+            return []
+        done = [f"closed {row.id} ({row.closed_by})" for row in closed]
+        logger.info("owed: %s", "; ".join(done[:8]))
+        return done
+
+    def _approval_wait_repo(self, row: Any, *, tag: bool = False) -> str:
+        """The repo for an approval wait row; tags ``opened_by`` when it has to resolve it (#1048)."""
+        from swarmly.telegram.wait_line import REPO_TAG, row_repo
+        recorded = str(row_repo(row) or "").strip().lower()
+        if recorded:
+            return recorded
+        try:
+            resolved = str(self._owed_row_repo(row) or "").strip().lower()
+        except Exception:                          # noqa: BLE001 - unknown keeps the row
+            resolved = ""
+        if resolved and tag:
+            opened = str(getattr(row, "opened_by", "") or "")
+            row.opened_by = f"{opened}{REPO_TAG}{resolved}"
+        return resolved
+
+    def _close_approval_wait_rows(self, pairs: Any, *, now: Optional[float] = None) -> List[Any]:
+        """Close the open approval waits for approved ``(repo, number)`` pairs; return them."""
+        from swarmly.telegram.owed import Fact, is_approval_wait, settle
+        cleaned: List[Tuple[str, int]] = []
+        for pair in pairs or ():
+            try:
+                repo = str(pair[0] or "").strip().lower()
+                number = int(pair[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if repo and number > 0 and (repo, number) not in cleaned:
+                cleaned.append((repo, number))
+        if not cleaned:
+            return []
+        moment = time.time() if now is None else float(now)
+        try:
+            store = self.owed_store()
+            rows = store.load(include_gone=True)
+        except Exception:                          # noqa: BLE001 - best effort
+            logger.warning("owed: could not read rows to close approval waits", exc_info=True)
+            return []
+        for row in rows:
+            if row.is_open and is_approval_wait(row):
+                self._approval_wait_repo(row, tag=True)
+        closed: List[Any] = []
+        for repo, number in cleaned:
+            closed.extend(settle(rows, Fact(kind="approval", item=f"#{number}", repo=repo),
+                                 now=moment))
+        if not closed:
+            return []
+        try:
+            store.save_all(closed)
+        except Exception:                          # noqa: BLE001 - the next beat tries again
+            logger.warning("owed: could not save closed approval waits", exc_info=True)
+            return []
+        done = [f"closed {row.id} ({row.closed_by})" for row in closed]
+        logger.info("owed: %s", "; ".join(done[:8]))
+        return closed
+
+    async def _settle_approval_waits(self, pairs: Any, *, now: Optional[float] = None
+                                     ) -> List[Any]:
+        """Close approval waits for recorded approvals and drop their Admin inbox entries."""
+        closed = self._close_approval_wait_rows(pairs, now=now)
+        if any(str(row.kind or "").lower() == "admin" for row in closed):
+            try:
+                await self._sync_admin_owed_card(now=now)
+            except Exception:                      # noqa: BLE001 - link sync is best effort
+                logger.warning("owed: could not sync the Admin inbox after approval closes",
+                               exc_info=True)
+        return closed
+
+    def owed_settle_approvals(self, *, now: Optional[float] = None) -> List[str]:
+        """Close open approval waits on items whose approval is already stored (#1048).
+
+        Runs on the beat, reading the shared approval store only (no GitHub call, no model
+        turn): waits left open before the upgrade close here, and a wait that names a
+        different question about the item is left alone.
+        """
+        from swarmly.state import approvals as approvals_mod
+        from swarmly.telegram.owed import Fact, is_approval_wait, item_of, settle
+        if self.held():
+            return []
+        moment = time.time() if now is None else float(now)
+        registry = getattr(getattr(self, "state_link", None), "store", None)
+        if registry is None or not getattr(registry, "ready", False):
+            return []
+        try:
+            store = self.owed_store()
+            rows = store.load(include_gone=True)
+        except Exception:                          # noqa: BLE001 - a tick must survive
+            logger.warning("owed: could not read the table for approval waits", exc_info=True)
+            return []
+        closed: List[Any] = []
+        for row in rows:
+            if not row.is_open or not is_approval_wait(row):
+                continue
+            item = item_of(row.item)
+            if not item:
+                continue
+            repo = self._approval_wait_repo(row, tag=True)
+            if not repo:
+                continue
+            number = int(item.lstrip("#"))
+            try:
+                approved = approvals_mod.is_approved(registry, repo, number)
+            except Exception:                      # noqa: BLE001 - unknown keeps the row
+                approved = False
+            if not approved:
+                continue
+            closed.extend(settle(rows, Fact(kind="approval", item=item, repo=repo),
+                                 now=moment))
+        if not closed:
+            return []
+        try:
+            store.save_all(closed)
+        except Exception:                          # noqa: BLE001 - the next beat tries again
+            logger.warning("owed: could not save closed approval waits", exc_info=True)
             return []
         done = [f"closed {row.id} ({row.closed_by})" for row in closed]
         logger.info("owed: %s", "; ".join(done[:8]))
@@ -22801,6 +22966,8 @@ class AgentChannel:
         if ok is None:
             raise ControlRefused(
                 f"State store conflict recording approval for {key_pr}; press the card again.")
+        if request.number:
+            await self._settle_approval_waits([(request.repo, int(request.number))])
         note = (f"APPROVAL {key_pr} head={head} by={presser or 'unknown'} "
                 f"at={entry['approved_at']} method=card")
         logger.info("approval: %s", note)
@@ -23161,6 +23328,7 @@ class AgentChannel:
         ok = await self._write_approval_change(do_approve)
         if ok is not None:
             await self._sync_typed_approval_cards(repo, num, sha)
+            await self._settle_approval_waits([(repo, num)])
         if ok is not None and self._approval_wakes_me(event, speaks=speaks):
             # #691: the approval was recorded and answered here, and this path used to return
             # before routing -- so the coordinator was never woken and the approved PR waited
@@ -30530,12 +30698,19 @@ class AgentChannel:
                 outcomes = await batch(
                     [(item["repo"], item["number"]) for item in items],
                     by=by, source="card")
-                return [item for item, ok in zip(items, outcomes) if ok]
+                done = [item for item, ok in zip(items, outcomes) if ok]
+                if done:
+                    await self._settle_approval_waits(
+                        [(item["repo"], item["number"]) for item in done])
+                return done
             fn = getattr(self.state_link, "approve_item", None)
             for item in items:
                 if callable(fn) and await fn(item["repo"], item["number"],
                                              by=by, source="card"):
                     done.append(item)
+            if done:
+                await self._settle_approval_waits(
+                    [(item["repo"], item["number"]) for item in done])
             return done
         for item in items:
             if not has_store:
