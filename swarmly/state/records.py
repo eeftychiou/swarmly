@@ -175,6 +175,10 @@ class Link(Record):
     phase_at: Optional[str] = None
     blocked_on: Optional[str] = None
     assignees: List[Assignment] = field(default_factory=list)
+    #: #1071: open dependencies holding this work item back, as ``owner/repo#N``.
+    depends_on: List[str] = field(default_factory=list)
+    #: #1071: why ``Depends on:`` could not be read (reported, never silently ignored).
+    deps_error: str = ""
 
     NESTED: ClassVar[Dict[str, Any]] = {"assignees": (Assignment, "list")}
 
@@ -192,6 +196,12 @@ class Link(Record):
         if self.reason and (len(self.reason) > REASON_CAP or "\n" in self.reason
                             or "\r" in self.reason):
             raise RecordError(f"link {self.id}: reason must be one line of at most "
+                              f"{REASON_CAP} characters")
+        if self.depends_on and self.role != "work":
+            raise RecordError(f"link {self.id}: only a work item waits on dependencies")
+        if self.deps_error and (len(self.deps_error) > REASON_CAP
+                                or "\n" in self.deps_error or "\r" in self.deps_error):
+            raise RecordError(f"link {self.id}: deps_error must be one line of at most "
                               f"{REASON_CAP} characters")
 
 

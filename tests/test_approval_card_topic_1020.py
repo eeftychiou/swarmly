@@ -109,6 +109,7 @@ class ApprovalCardTopicTests(HomeCase):
             self.assertTrue(approvals_mod.is_waiting(store, REPO, ISSUE))
             self.assertEqual(home.bot.created, [], "a topic opened before the route")
 
+            self.clock.t += 61
             await home.state_link.beat(now=self.clock())
             await self.drain(home)
             links = self._link_rows(home)
@@ -145,6 +146,7 @@ class ApprovalCardTopicTests(HomeCase):
             await self.drain(home)
             self.assertIn("home coordinator is choosing a topic",
                           home.bot.edits[-1]["text"])
+            self.clock.t += 61
             await home.state_link.beat(now=self.clock())
             await self.drain(home)
             card_text = home.bot.edits[-1]["text"]
@@ -175,6 +177,7 @@ class ApprovalCardTopicTests(HomeCase):
                 _button(home.bot.edits[-1]["reply_markup"], "Approve #13"),
                 self.admin_id())
             await self.drain(home)
+            self.clock.t += 61
             await home.state_link.beat(now=self.clock())
             await self.drain(home)
             card_text = home.bot.edits[-1]["text"]
@@ -206,6 +209,7 @@ class ApprovalCardTopicTests(HomeCase):
             await self.drain(home)
             self.assertIn("home coordinator is choosing a topic",
                           home.bot.edits[-1]["text"])
+            self.clock.t += 61
             await home.state_link.beat(now=self.clock())
             await self.drain(home)
             self.assertEqual(home.bot.created, [], "opened before the 10 minutes")
@@ -250,6 +254,7 @@ class ApprovalCardTopicTests(HomeCase):
                 self._approval_card(home).id,
                 {c.id for c in restarted._topic_cards.values()},
                 "the card did not survive the restart")
+            self.clock.t += 61
             await restarted.state_link.beat(now=self.clock())
             await self.drain(restarted)
             links = self._link_rows(restarted)
@@ -277,6 +282,7 @@ class ApprovalCardTopicTests(HomeCase):
             await home.handle_topic_card_press(
                 _button(buttons, f"Approve #{ISSUE}"), self.admin_id())
             await self.drain(home)
+            self.clock.t += 61
             await home.state_link.beat(now=self.clock())
             await self.drain(home)
             move = _button(home.bot.edits[-1]["reply_markup"],

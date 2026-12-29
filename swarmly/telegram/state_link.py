@@ -782,6 +782,10 @@ class StateLink:
                     ("_process_home_action_requests", "home archive requests"),
                     ("_archive_scan_tick", "archive scan"),
                     ("_refresh_topics_buttons", "topics buttons")):
+                if hook_name == "_route_requests_tick" and store.holds_lease():
+                    # The lease holder asks home once, after the waiting passes below
+                    # created/updated every route request for this beat (#1071 batching).
+                    continue
                 hook = getattr(self.channel, hook_name, None)
                 if not callable(hook):
                     continue
@@ -3368,7 +3372,9 @@ class StateLink:
 
     async def link_work_item(self, thread_id: int, ref: str, *,
                              title: str = "", by: str = "admin",
-                             reason: str = "") -> Tuple[bool, str]:
+                             reason: str = "",
+                             depends_on: Optional[List[str]] = None,
+                             deps_error: str = "") -> Tuple[bool, str]:
         """Link *ref* as open work in *thread_id* (admin approval and duplicate checks apply)."""
         store = self.store
         if store is None or not getattr(store, "ready", False) or not store.holds_lease():
@@ -3391,9 +3397,56 @@ class StateLink:
             done = ops.apply(topic, [work_line], by)
             if done and str(done[0]).startswith("refused"):
                 return False, str(done[0]).split(":", 1)[-1].strip()
+            link = next((item for item in topic.links if item.role == "work" and (
+                item.ref == ref or (self._github_item_key(item.ref) is not None
+                                    and self._github_item_key(item.ref)
+                                    == self._github_item_key(ref)))), None)
+            if link is not None:
+                reason_text = clean_reason(reason)
+                if reason_text:
+                    link.reason = reason_text
+                if depends_on is not None:
+                    link.depends_on = [str(dep) for dep in depends_on]
+                if deps_error:
+                    link.deps_error = clean_reason(deps_error)
+            try:
+                saved = await ops.save(int(thread_id), topic)
+            except (RecordError, ValueError) as exc:
+                return False, str(exc)
+            if not saved:
+                return False, "Could not save topic record."
+            await self._carry_done_to_tracking(thread_id,
+                                               self._done_links(topic, start), by)
+            return True, "linked"
+
+    async def link_tracking_item(self, thread_id: int, ref: str, *,
+                                 title: str = "", by: str = "transport",
+                                 reason: str = "") -> Tuple[bool, str]:
+        """Link *ref* as the topic's ``tracking`` issue from code (#1071).
+
+        Code groups approved steps under a tracking issue the admin may not have approved
+        itself; this records the grouping only and never approves the tracking issue.
+        """
+        store = self.store
+        if store is None or not getattr(store, "ready", False) or not store.holds_lease():
+            return False, "Store is not ready or this bot does not hold the lease."
+        from swarmly.state.links import LinkLine
+        from swarmly.state.records import RecordError, clean_reason
+        home = int(self.channel.config.identity.home_channel_id or 0)
+        name = (self.channel.topics.name(home, int(thread_id))
+                if getattr(self.channel, "topics", None) and home else "") or ""
+        async with self.topic_lock:
+            ops = self._ops(int(thread_id))
+            await store.refresh()
+            topic = ops.topic(int(thread_id), name)
+            line = LinkLine(ref=ref, role="tracking", title=title)
+            start = len(topic.history)
+            done = ops.apply(topic, [line], by, enforce_approval=False)
+            if done and str(done[0]).startswith("refused"):
+                return False, str(done[0]).split(":", 1)[-1].strip()
             reason_text = clean_reason(reason)
             if reason_text:
-                link = next((item for item in topic.links if item.role == "work" and (
+                link = next((item for item in topic.links if item.role == "tracking" and (
                     item.ref == ref or (self._github_item_key(item.ref) is not None
                                         and self._github_item_key(item.ref)
                                         == self._github_item_key(ref)))), None)
@@ -3408,6 +3461,41 @@ class StateLink:
             await self._carry_done_to_tracking(thread_id,
                                                self._done_links(topic, start), by)
             return True, "linked"
+
+    async def update_work_dependencies(self, thread_id: int, ref: str, *,
+                                       depends_on: Optional[List[str]] = None,
+                                       deps_error: Optional[str] = None) -> bool:
+        """Set or clear a work link's dependency wait fields (#1071)."""
+        store = self.store
+        if store is None or not getattr(store, "ready", False) or not store.holds_lease():
+            return False
+        from swarmly.state.records import RecordError, Topic
+        async with self.topic_lock:
+            await store.refresh()
+            current = store.read(K.topic(int(thread_id)))
+            if not isinstance(current, dict):
+                return False
+            try:
+                topic = Topic.from_dict(current)
+            except RecordError:
+                return False
+            key = self._github_item_key(ref)
+            target = str(ref or "").strip()
+            link = next((item for item in topic.links if item.role == "work" and (
+                key is not None and self._github_item_key(item.ref) == key
+                or key is None and item.ref == target)), None)
+            if link is None:
+                return False
+            if depends_on is not None:
+                link.depends_on = [str(dep) for dep in depends_on]
+            if deps_error is not None:
+                link.deps_error = str(deps_error or "")[:240]
+            try:
+                result = await store.write(K.topic(int(thread_id)),
+                                           Topic.from_dict(topic.to_dict()).to_dict())
+            except (RecordError, ValueError):
+                return False
+            return bool(getattr(result, "applied", result))
 
     async def move_work_item(
         self, source_thread_id: int, target_thread_id: int, ref: str, *,
@@ -3947,6 +4035,12 @@ class StateLink:
         from swarmly.telegram import builds as builds_mod
         if item_states or store.keys(K.BUILD_PREFIX):
             await builds_mod.settle_github(self.channel, store, client, item_states)
+        release = getattr(self.channel, "_release_dependency_waits", None)
+        if callable(release):
+            try:
+                await release(item_states)
+            except Exception:                      # noqa: BLE001 - shadow: never fatal
+                logger.warning("state: dependency release failed", exc_info=True)
         if moved:
             prune = getattr(self.channel, "_prune_handover_notes", None)
             if callable(prune):

@@ -776,6 +776,28 @@ reported in the home topic once per repeat window, with a transport brief waking
 coordinator, naming the reason: not approved, wrong project, already in a topic, or past the
 deadline.
 
+**Steps of one tracking issue share a topic and follow their order (#1071).** An approved
+item belongs to an open tracking issue when that issue lists it as a task or the item says
+`Part of #N` (read from the full issue text, not a truncated copy). The first approved
+item of a tracking issue opens its topic, links the tracking issue as `tracking` and links
+the item as `work`; every later item is linked there by code without a home turn. A
+tracking issue approved by its own card opens a topic that links it as `tracking`, and its
+steps join it. An item already being built stays in its builder's topic (#1062). A step
+whose `Depends on:` names an open issue is linked and waits: the topic says what it waits
+for and whether each dependency is approved, no start row opens yet, and when the last
+dependency closes the topic's coordinator is woken once. A circular or unreadable
+`Depends on:` is reported to the coordinator and never blocks silently; the admin can
+start a waiting item early by asking for it in its topic. A tracking topic's own limit
+counts only items being worked, not waiting ones; when it is too full home is asked with
+the reason in the prompt. Approval cards that list a tracking issue carry an `Approve all`
+button next to `Approve`, which approves exactly the open items shown on that card. Items
+without a tracking issue are batched: home is asked once after the taps have been quiet
+for 60 seconds, and at most 3 minutes after the first tap, with one `ROUTE:` line per item;
+several items may name the same new topic (same title), which opens one topic and links
+them there. With `home_coordination` off none of this changes. The 60-second, 3-minute and
+10-minute windows are code constants, not settings, so no new command or dashboard
+control is added.
+
 **`PHASE: #N done` settles the item's owed rows (#603, #1012).** An authorized `PHASE: #N done` —
 the coordinator's line, applied by the lease holder, or the admin's `/phase #N done` — closes
 every row that names that item at once (progress, review/QA verdicts, merge, hand-off, CI,

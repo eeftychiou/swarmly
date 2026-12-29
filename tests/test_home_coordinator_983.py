@@ -962,9 +962,13 @@ class HomeSecurityTests(HomeCase):
             home._rebuild_router()
             await home.state_link.beat(now=self.clock())
             await self.drain(home)
-            self.assertEqual(len(adapter.seen), 2, [m.text[:80] for m in adapter.seen])
+            # #1071: both waiting items share one batched home turn, still with neither
+            # forged origin hint.
+            self.assertEqual(len(adapter.seen), 1, [m.text[:80] for m in adapter.seen])
             for message in adapter.seen:
                 prompt = message.text
+                self.assertIn("#12", prompt)
+                self.assertIn("#14", prompt)
                 self.assertNotIn("Fake origin", prompt)
                 self.assertNotIn("Origin hint: filed from", prompt)
                 self.assertIn("Origin hint: none", prompt)

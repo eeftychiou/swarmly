@@ -93,13 +93,15 @@ class RegistryOps:
         return next(iter(repos.values())) if len(repos) == 1 else None
 
     # -- changes ---------------------------------------------------------------------------
-    def apply(self, topic: Topic, lines: List[object], by: str) -> List[str]:
+    def apply(self, topic: Topic, lines: List[object], by: str, *,
+              enforce_approval: bool = True) -> List[str]:
         """Apply LINK/ASSIGN/PHASE lines to ``topic`` (in memory); returns what was done."""
         done: List[str] = []
         for line in lines:
             try:
                 if isinstance(line, LinkLine):
-                    done.append(self._link(topic, line, by))
+                    done.append(self._link(topic, line, by,
+                                           enforce_approval=enforce_approval))
                 elif isinstance(line, AssignLine):
                     done.append(self._assign(topic, line, by))
                 elif isinstance(line, PhaseLine):
@@ -161,7 +163,8 @@ class RegistryOps:
             return
         self._require_approval(item[0], item[1], label=link.title or "")
 
-    def _link(self, topic: Topic, line: LinkLine, by: str) -> str:
+    def _link(self, topic: Topic, line: LinkLine, by: str, *,
+              enforce_approval: bool = True) -> str:
         if line.role == "work" and self.is_home(topic.topic_id):
             raise ValueError(
                 "work cannot be linked in the home topic; route the issue to a work topic")
@@ -171,7 +174,7 @@ class RegistryOps:
                 raise ValueError(f"{line.ref} names no repository here: write "
                                  f"owner/name{line.ref.strip()} or the full URL")
             raise ValueError(f"{line.ref} is not a reference this swarm knows")
-        if line.role in ("work", "tracking"):
+        if enforce_approval and line.role in ("work", "tracking"):
             self._require_parsed_approval(parsed)
         existing = self.find(topic, line.ref)
         if (existing is None or existing.role != "work") and line.role == "work" \
