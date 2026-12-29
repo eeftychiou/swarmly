@@ -774,6 +774,7 @@ class StateLink:
                     ("_prune_handover_notes", "handover notes"),
                     ("_cleanup_delivered_messages", "message cleanup"),
                     ("_route_requests_tick", "route requests"),
+                    ("_plans_tick", "plans"),
                     ("_sync_home_cards", "home cards"),
                     ("_resend_unposted_cards", "card reposts"),
                     ("_refresh_approval_cards", "approval card results"),
@@ -792,7 +793,8 @@ class StateLink:
                 try:
                     if hook_name in ("_deliver_approval_wakes", "_deliver_home_messages",
                                      "_check_handover_deadlines",
-                                     "_route_requests_tick", "_sync_home_cards",
+                                     "_route_requests_tick", "_plans_tick",
+                                     "_sync_home_cards",
                                      "_resend_unposted_cards",
                                      "_refresh_approval_cards", "_refresh_archive_cards",
                                      "_retry_archive_sync_tick",
@@ -1925,7 +1927,8 @@ class StateLink:
                 await self._ensure_inherited_approvals(
                     topic, lines, ops.repo_for(topic)
                     or self.registry._repo(thread_id) or "")
-                from swarmly.state.links import SubjectLine, describe_line
+                from swarmly.state.links import (AssignLine, LinkLine, SubjectLine,
+                                                 describe_line)
                 by_text = str(by or "").strip().lower()
                 admin_source = by_text == "admin" or by_text.startswith("admin:")
                 coordinators = ({K.norm(x) for x in
@@ -1942,6 +1945,42 @@ class StateLink:
                         else:
                             kept.append(line)
                     lines = kept
+                # #1069: a LINK work for an item home has not placed here becomes a
+                # request to home suggesting this topic; a developer ASSIGN differing from
+                # an accepted plan is refused until the plan changes.
+                redirect = getattr(self.channel, "_redirect_unplaced_link", None)
+                if callable(redirect):
+                    kept: list = []
+                    for line in lines:
+                        if isinstance(line, LinkLine) \
+                                and str(line.role or "").lower() == "work":
+                            try:
+                                why = await redirect(chat_id, int(thread_id), line, by=by)
+                            except Exception:      # noqa: BLE001 - registry continues
+                                logger.warning("registry: placement gate failed",
+                                               exc_info=True)
+                                why = None
+                            if why:
+                                refusals.append((describe_line(line), why))
+                                continue
+                        kept.append(line)
+                    lines = kept
+                if not admin_source:
+                    plan_check = getattr(self.channel, "_plan_assign_refusal", None)
+                    if callable(plan_check):
+                        kept = []
+                        for line in lines:
+                            if isinstance(line, AssignLine) \
+                                    and str(line.role or "").lower() == "developer":
+                                try:
+                                    why = plan_check(int(thread_id), line, topic)
+                                except Exception:  # noqa: BLE001
+                                    why = ""
+                                if why:
+                                    refusals.append((describe_line(line), why))
+                                    continue
+                            kept.append(line)
+                        lines = kept
                 start = len(topic.history)
                 done = ops.apply(topic, lines, by)
                 if out is not None:
@@ -3374,7 +3413,8 @@ class StateLink:
                              title: str = "", by: str = "admin",
                              reason: str = "",
                              depends_on: Optional[List[str]] = None,
-                             deps_error: str = "") -> Tuple[bool, str]:
+                             deps_error: str = "",
+                             placement: str = "") -> Tuple[bool, str]:
         """Link *ref* as open work in *thread_id* (admin approval and duplicate checks apply)."""
         store = self.store
         if store is None or not getattr(store, "ready", False) or not store.holds_lease():
@@ -3409,6 +3449,8 @@ class StateLink:
                     link.depends_on = [str(dep) for dep in depends_on]
                 if deps_error:
                     link.deps_error = clean_reason(deps_error)
+                if placement:
+                    link.placement = str(placement)
             try:
                 saved = await ops.save(int(thread_id), topic)
             except (RecordError, ValueError) as exc:
@@ -3646,6 +3688,10 @@ class StateLink:
                         phase=item.phase or "development", phase_at=item.phase_at or stamp,
                         assignees=copied_assignees, added_by=by, added_at=stamp,
                         updated_by=by, updated_at=stamp,
+                        placement=("admin" if (str(by or "").strip().lower() == "admin"
+                                                 or str(by or "").strip().lower().startswith(
+                                                     "admin:"))
+                                   else str(getattr(item, "placement", "") or "")),
                     )
                     new_link.validate()
                     tgt_topic.links.append(new_link)
@@ -3659,6 +3705,9 @@ class StateLink:
                 item.phase_at = None
                 item.reason = ""
                 item.assignees = []
+                item.depends_on = []
+                item.deps_error = ""
+                item.placement = ""
                 item.updated_by = by
                 item.updated_at = stamp
 

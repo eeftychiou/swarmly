@@ -644,6 +644,149 @@ async def _tell_stop(channel: Any, rec: Dict[str, Any], repo: str, number: int, 
     await _notice(channel, chat, thread, text)
 
 
+def _work_link_in_topic(store: Any, repo: str, number: int,
+                        thread_id: Optional[int]) -> Optional[Dict[str, Any]]:
+    if store is None or thread_id is None:
+        return None
+    want = (str(repo or "").strip().lower(), int(number))
+    try:
+        data = store.read(K.topic(int(thread_id))) or {}
+    except Exception:                              # noqa: BLE001
+        return None
+    if not isinstance(data, dict):
+        return None
+    for link in data.get("links") or ():
+        if not isinstance(link, dict) or str(link.get("role") or "") != "work":
+            continue
+        if _link_item(link) == want:
+            return link
+    return None
+
+
+def _item_closed(store: Any, repo: str, number: int) -> bool:
+    """Whether a linked item is closed/done in any topic (for plan order waits)."""
+    want = (str(repo or "").strip().lower(), int(number))
+    try:
+        keys = list(store.keys("topic/"))
+    except Exception:                              # noqa: BLE001
+        return False
+    for key in keys:
+        place = K.topic_of(key)
+        if place is None or place[1] is not None:
+            continue
+        data = store.read(key) or {}
+        if not isinstance(data, dict):
+            continue
+        for link in data.get("links") or ():
+            if not isinstance(link, dict) or str(link.get("role") or "") != "work":
+                continue
+            if _link_item(link) != want:
+                continue
+            if str(link.get("status") or "open").strip().lower() in (
+                    "closed", "abandoned") \
+                    or str(link.get("phase") or "").strip().lower() == "done":
+                return True
+    return False
+
+
+def _accepted_plan_item(store: Any, thread_id: Optional[int], repo: str,
+                        number: int) -> Optional[Dict[str, Any]]:
+    if store is None or thread_id is None:
+        return None
+    want = (str(repo or "").strip().lower(), int(number))
+    try:
+        keys = list(store.keys(K.PLAN_PREFIX))
+    except Exception:                              # noqa: BLE001
+        return None
+    for key in keys:
+        if K.plan_of(key) is None:
+            continue
+        rec = store.read(key)
+        if not isinstance(rec, dict):
+            continue
+        accepted_items = rec.get("accepted_items")
+        if not (isinstance(accepted_items, list) and accepted_items):
+            if str(rec.get("status") or "") != "accepted":
+                continue
+            accepted_items = rec.get("items") or ()
+        try:
+            if int(rec.get("topic_thread") or 0) != int(thread_id):
+                continue
+        except (TypeError, ValueError):
+            continue
+        for item in accepted_items:
+            if not isinstance(item, dict):
+                continue
+            try:
+                if (str(item.get("repo") or "").lower(),
+                        int(item.get("number") or 0)) == want:
+                    return item
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+async def _home_start_guard(channel: Any, event: Any, store: Any, repo: str,
+                            number: int) -> Tuple[bool, str]:
+    """#1069: with home_coordination on, only placed items may start here."""
+    try:
+        from swarmly.telegram.projects import project_home_coordination
+        project = channel._project_owning_topic(event.chat_id, event.thread_id)
+    except Exception:                              # noqa: BLE001
+        return True, ""
+    if project is None or not project_home_coordination(project):
+        return True, ""
+    label = _label(repo, number)
+    lead = _lead(channel)
+    placed = getattr(channel, "_item_placed_in_topic", None)
+    ok = True
+    if callable(placed):
+        try:
+            ok = bool(placed(store, repo, int(number), event.chat_id, event.thread_id))
+        except Exception:                          # noqa: BLE001 - fail closed
+            ok = False
+    if not ok:
+        return False, (f"⚠️ {lead}{label} not started: home has not placed it in this "
+                       f"topic. Send a plan or wait for home's ROUTE line.")
+    link = _work_link_in_topic(store, repo, number, event.thread_id)
+    if isinstance(link, dict):
+        if link.get("deps_error"):
+            return False, (f"⚠️ {lead}{label} not started: its `Depends on:` is "
+                           f"unresolved ({link.get('deps_error')}).")
+        waiting: List[str] = []
+        for dep in link.get("depends_on") or []:
+            parsed = re.match(r"^([^#]+)#(\d+)$", str(dep or ""))
+            if parsed is None:
+                continue
+            if not _item_closed(store, parsed.group(1), int(parsed.group(2))):
+                waiting.append(f"#{int(parsed.group(2))}")
+        if waiting:
+            return False, (f"⚠️ {lead}{label} not started: it waits for "
+                           f"{', '.join(waiting)} (Depends on:).")
+    planned = _accepted_plan_item(store, event.thread_id, repo, number)
+    if isinstance(planned, dict):
+        waiting = []
+        for dep in planned.get("after") or []:
+            parsed = re.match(r"^([^#]+)#(\d+)$", str(dep or ""))
+            if parsed is None:
+                continue
+            if not _item_closed(store, parsed.group(1), int(parsed.group(2))):
+                waiting.append(f"#{int(parsed.group(2))}")
+        if waiting:
+            return False, (f"⚠️ {lead}{label} not started: the plan places it after "
+                           f"{', '.join(waiting)}.")
+    return True, ""
+
+
+async def _guarded_claim(channel: Any, event: Any, store: Any, repo: str,
+                         number: int, *,
+                         prs: Iterable[Dict[str, Any]] = ()) -> Tuple[bool, str]:
+    ok, notice = await _home_start_guard(channel, event, store, repo, number)
+    if not ok:
+        return False, notice
+    return await _claim(channel, event, store, repo, number, prs=prs)
+
+
 async def _claim(channel: Any, event: Any, store: Any, repo: str, number: int, *,
                  prs: Iterable[Dict[str, Any]] = ()) -> Tuple[bool, str]:
     me = str(channel.config.identity.alias or "")
@@ -724,15 +867,15 @@ async def _claim_one(channel: Any, event: Any, store: Any, repo: str, number: in
                 return True, ""                    # fixes by the PR's own author
             return False, block_line(channel, repo, number, rec=rec, prs=prs, same_bot=True)
         if _frozen_or_offline(channel, str(rec.get("agent") or "")):
-            return await _claim(channel, event, store, repo, number, prs=prs)
+            return await _guarded_claim(channel, event, store, repo, number, prs=prs)
         if _reassigned(store, repo, number, str(rec.get("agent") or ""), me):
             await _tell_stop(channel, rec, repo, number, new_agent=me)
-            return await _claim(channel, event, store, repo, number, prs=prs)
+            return await _guarded_claim(channel, event, store, repo, number, prs=prs)
         return False, block_line(channel, repo, number, rec=rec, prs=prs)
     other = _developer_elsewhere(store, repo, number, me)
     if other is not None:
         return False, block_line(channel, repo, number, rec=other, prs=prs)
-    return await _claim(channel, event, store, repo, number, prs=prs)
+    return await _guarded_claim(channel, event, store, repo, number, prs=prs)
 
 
 async def start_gate(channel: Any, event: Any) -> bool:

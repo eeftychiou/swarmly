@@ -127,6 +127,7 @@ A link with `role: work` is a **work item**: a piece of work the swarm assigns a
 | `blocked_on` | string | with `blocked` | lease holder | What it waits for: another item's `id`, an agent, or `admin`. |
 | `depends_on` | list of string (`owner/repo#N`) | no | lease holder | #1071: open issues this work item waits for (`Depends on:`); cleared once they close and the coordinator is woken once. |
 | `deps_error` | string (one line, at most 240 characters) | no | lease holder | #1071: why the item's `Depends on:` line could not be used (circular or unreadable); reported to the coordinator. |
+| `placement` | enum `route`, `plan`, `tracking`, `admin`, `builder` or empty | no | lease holder | #1069: how home or the admin placed this work item in its topic; empty is a legacy/unknown link. Only placed items may start while `home_coordination` is on. |
 | `assignees` | list of Assignment | for `work` | lease holder | Which agents work on it, and as what (below). Empty means unassigned: the coordinator sees it as open work. |
 | `updated_at` | ISO-8601 UTC | yes | transport | Last change to this link, any field. |
 | `updated_by` | string | yes | transport | Who made that change. |
@@ -274,6 +275,8 @@ The registry lives in shared state that every bot's transport reads. Four rules 
 | `agent/<alias>/stats` | agent stats and drift | **that agent's own transport** |
 | `agent/<alias>/profile` | the agent profile, published from its `config.yaml` | **that agent's own transport**; the admin's `/model@bot`, `/reasoning@bot` outside a topic go through it |
 | `owed` | the owed / WAIT table | the lease holder |
+| `plan/<repo>#<n>` | the one joint plan record (items, status, message count, post id) | any coordinator bot updating it under the #1069 protocol |
+| `placement/<repo>#<n>/<topic>` | an admin work request that places the item in that topic | any bot that saw the admin's message in the topic |
 | `request/<alias>/<id>` | a lease-holder request (lines, topic, author) | **that agent's own transport** |
 | `request-acks` | request keys the lease holder already applied | the lease holder |
 
