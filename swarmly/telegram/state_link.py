@@ -1956,10 +1956,11 @@ class StateLink:
                                 and str(line.role or "").lower() == "work":
                             try:
                                 why = await redirect(chat_id, int(thread_id), line, by=by)
-                            except Exception:      # noqa: BLE001 - registry continues
+                            except Exception:      # noqa: BLE001 - fail closed on placement
                                 logger.warning("registry: placement gate failed",
                                                exc_info=True)
-                                why = None
+                                why = ("not placed by home yet: the placement check "
+                                       "failed; the item was not linked")
                             if why:
                                 refusals.append((describe_line(line), why))
                                 continue

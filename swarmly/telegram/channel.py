@@ -32253,7 +32253,7 @@ class AgentChannel:
                                    repo_i, num, tid, exc_info=True)
                 continue
             ok, msg = await self._link_item_with_deps(
-                project, repo_i, num, "issue", str(item.get("title") or f"#{num}"),
+                project, repo_i, num, item_kind, str(item.get("title") or f"#{num}"),
                 ref, tid, by=by, reason="accepted plan", start_if_ready=True,
                 placement="plan")
             if not ok:
@@ -32430,6 +32430,10 @@ class AgentChannel:
         project = self._plan_project(chat_id, thread_id)
         if project is None or not project_home_coordination(project):
             return 0
+        if admin_override and not store.holds_lease():
+            # Placement writes are the lease holder's; every bot sees the admin message
+            # and only the holder applies the override once.
+            return 0
         repo_default = str(getattr(project, "repo", "") or "").lower()
         resolved = self._resolve_plan_ref(directive.ref, repo_default)
         if resolved is None:
@@ -32468,7 +32472,7 @@ class AgentChannel:
                     "answers a plan.", event)
                 return 0
         messages = int(plan.get("messages") or 0)
-        if messages >= plans_mod.MAX_MESSAGES:
+        if messages >= plans_mod.MAX_MESSAGES and not admin_override:
             await self._send_message_notice(
                 f"⚠️ PLAN #{number} refused: four messages already; the admin must "
                 "decide.", event)

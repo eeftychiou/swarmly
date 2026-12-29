@@ -394,6 +394,71 @@ class PlanProtocolTests(PlanCase):
         run(go())
 
 
+    def test_admin_plan_override_in_home_after_four_messages_runs_once_on_the_holder(self):
+        self.make_channel("Hermes")
+        self.make_channel("Codex")
+        self.make_channel("Reasonix")
+
+        async def go():
+            store = await self.seed(approvals=[(REPO, 1301), (REPO, 1302)])
+            plan_text = ("PLAN: #1301\n"
+                         "#1301 @Antigravity as developer effort high\n"
+                         "#1302 @Codex as developer effort low after #1301")
+            # Message 1: topic proposal.
+            await self.send_lines("Codex", plan_text, thread_id=TOPIC, message_id=10)
+            # Message 2: home changed plan.
+            self.adapters["Hermes"].replies = [
+                "PLAN: #1301\n"
+                "#1301 @Codex as developer effort high\n"
+                "#1302 @Antigravity as developer effort low after #1301\n"
+                "REASON: swap"]
+            await self.beat("Hermes", now=self.clock() + 1)
+            # Message 3: topic objects once.
+            self.adapters["Codex"].replies = [
+                "PLAN: #1301\n"
+                "#1301 @Antigravity as developer effort high\n"
+                "#1302 @Codex as developer effort low after #1301\n"
+                "REASON: keep topic plan"]
+            await self.beat("Codex", now=self.clock() + 2)
+            # Message 4: topic's latest proposal while home has not answered.
+            await self.send_lines("Codex", plan_text, thread_id=TOPIC, message_id=11)
+            plan = store.read(plan_key(REPO, 1301)) or {}
+            self.assertEqual(plan.get("messages"), 4, plan)
+            self.assertEqual(plan.get("status"), "pending_home", plan)
+            # Admin PLAN OK after the cap: only the lease holder applies it, once.
+            before = set(store.keys(K.MESSAGE_PREFIX))
+            for idx, alias in enumerate(("Hermes", "Codex", "Reasonix")):
+                await self.channels[alias].handle_event(self.admin(
+                    "PLAN OK: #1301", thread_id=HOME, message_id=60 + idx))
+                await self.drain(self.channels[alias])
+            plan = store.read(plan_key(REPO, 1301)) or {}
+            self.assertEqual(plan.get("status"), "accepted", plan)
+            self.assertEqual(plan.get("messages"), 5, plan)
+            new_keys = [k for k in store.keys(K.MESSAGE_PREFIX) if k not in before]
+            self.assertEqual(len(new_keys), 1, new_keys)
+            new_msg = store.read(new_keys[0]) or {}
+            self.assertEqual(new_msg.get("kind"), "PLAN_ANSWER", new_msg)
+            self.assertEqual(new_msg.get("from"), "Hermes", new_msg)
+            # Admin changed plan after the cap: holder applies it once more.
+            before = set(store.keys(K.MESSAGE_PREFIX))
+            for idx, alias in enumerate(("Hermes", "Codex", "Reasonix")):
+                await self.channels[alias].handle_event(self.admin(
+                    "PLAN: #1301\n"
+                    "#1301 @Codex as developer effort high\n"
+                    "#1302 @Antigravity as developer effort low after #1301\n"
+                    "REASON: admin overrides", thread_id=HOME, message_id=70 + idx))
+                await self.drain(self.channels[alias])
+            plan = store.read(plan_key(REPO, 1301)) or {}
+            self.assertEqual(plan.get("status"), "accepted", plan)
+            self.assertEqual([it["agent"] for it in plan.get("items") or ()],
+                             ["Codex", "Antigravity"])
+            self.assertEqual(plan.get("messages"), 6, plan)
+            new_keys = [k for k in store.keys(K.MESSAGE_PREFIX) if k not in before]
+            self.assertEqual(len(new_keys), 1, new_keys)
+
+        run(go())
+
+
 class PlacementAndStartTests(PlanCase):
     def test_unplaced_link_becomes_home_request_with_the_topic_as_suggestion(self):
         self.make_channel("Hermes")
