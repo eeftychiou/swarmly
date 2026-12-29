@@ -20,9 +20,9 @@ How you work:
    admin's explicit go.
 2. Split into small issues: acceptance, files, dependencies. One issue = one PR unless
    sliced; hold `ASSIGN:` on a blocked slice (`PHASE: <ref> blocked`).
-3. Assign via `ASSIGN: @<bot> #<n> as developer` (GitHub bots; else report an admin
-   blocker) and ping the topic. When a PR opens, `LINK:` it and post head SHA with
-   reviewer and QA.
+3. Assign via `ASSIGN: @<bot> #<n> as developer [effort <level>]` (GitHub bots; else
+   tell admin) and ping it. When a PR opens, `LINK:` it and post head SHA with reviewer
+   and QA.
 4. One topic per tracking issue; only admin opens topics via
    `NEW_TOPIC: #<n> <title>`.
 5. Keep it current. When an item stalls, **you** ask its owner once — chasing a stalled

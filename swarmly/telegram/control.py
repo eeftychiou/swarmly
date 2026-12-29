@@ -173,6 +173,11 @@ CONTROLS: Tuple[Control, ...] = (
     Control("project.archive_after", "Archive after", page_only=True,
             typed="<closed-hours> <inactive-days>", confirm=True,
             note="sets the quiet waiting times before a topic may be archived"),
+    # #1070: the highest reasoning effort a coordinator may assign in this project.
+    Control("project.effort_max", "Max effort", page_only=True,
+            typed="<low|medium|high|xhigh|max> | clear", confirm=True,
+            note="caps per-assignment reasoning effort for this project; clear caps at "
+                 "each bot's current effort"),
     # #984: the admin's rules (up to 2,000 characters), loaded word for word in home.
     Control("project.rules", "Rules", page_only=True, typed="<text> | clear",
             note="sets the admin's rules for this project, loaded word for word in home"),
@@ -427,7 +432,8 @@ MENU_COVERAGE: Tuple[Coverage, ...] = (
         "link only opens the PR for inspection. The card is posted in the bot's topic, not "
         "on this page, so the controls are card-only; `/approve` stays typed for scripting "
         "and when no button can be delivered.")),
-    Coverage("project", actions=("project.rules", "project.memory"), why=(
+    Coverage("project", actions=("project.rules", "project.memory",
+                                 "project.effort_max"), why=(
         "/project new/bind/unbind act on the Telegram topic they are typed in (a dashboard "
         "page never carries raw topic thread ids), and new/remove/import manage swarm-wide "
         "project records in the state store; rules and project memory are the Rules and "

@@ -22,7 +22,7 @@ import re
 from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
-from swarmly.state.records import LINK_ROLES, PHASES, clean_reason
+from swarmly.state.records import EFFORTS, LINK_ROLES, PHASES, clean_reason
 
 _GH = re.compile(r"^https?://github\.com/([^/\s]+/[^/\s]+)/(issues|pull)/(\d+)\b", re.I)
 _GL = re.compile(r"^https?://[^/\s]*gitlab[^/\s]*/(.+?)/-/(issues|merge_requests)/(\d+)\b", re.I)
@@ -92,6 +92,8 @@ class AssignLine:
     agent: str
     ref: str
     role: str
+    #: #1070: an optional reasoning effort for a developer assignment (empty = none).
+    effort: str = ""
 
 
 @dataclass(frozen=True)
@@ -125,8 +127,10 @@ def clean_subject(value: object, limit: int = SUBJECT_CAP) -> str:
 # reply that says "Link: <url>" in passing, or a bullet after a LINK line, is prose.
 _LINK_LINE = re.compile(r"^[ \t]*LINK:[ \t]*(\S+)(?:[ \t]+as[ \t]+(\w+))?"
                         r"(?:[ \t]*[—–-]+[ \t]*([^\n]+?))?[ \t]*$", re.M)
-_ASSIGN_LINE = re.compile(r"^[ \t]*ASSIGN:[ \t]*@?([\w.-]+)[ \t]+(\S+)[ \t]+as[ \t]+([\w-]+)"
-                          r"[ \t]*$", re.M)
+_ASSIGN_LINE = re.compile(
+    r"^[ \t]*ASSIGN:[ \t]*@?([\w.-]+)[ \t]+(\S+)[ \t]+as[ \t]+([\w-]+)"
+    r"(?:[ \t]+effort[ \t]+([\w-]+))?[ \t]*$", re.M)
+_ASSIGN_EFFORTS = tuple(level for level in EFFORTS if level != "default")
 _PHASE_LINE = re.compile(r"^[ \t]*PHASE:[ \t]*(\S+)[ \t]+(\w+)(?:[ \t]+(.*?))?[ \t]*$", re.M)
 _SUBJECT_LINE = re.compile(r"^[ \t]*SUBJECT:[ \t]*(.*?)[ \t]*$", re.M)
 _FENCE = re.compile(r"```.*?(?:```|\Z)", re.S)
@@ -142,7 +146,9 @@ def describe_line(line: object) -> str:
             text += f" — {line.title}"
         return text
     if isinstance(line, AssignLine):
-        return f"ASSIGN: @{str(line.agent).lstrip('@')} {line.ref} as {line.role}"
+        text = f"ASSIGN: @{str(line.agent).lstrip('@')} {line.ref} as {line.role}"
+        effort = str(getattr(line, "effort", "") or "").strip().lower()
+        return f"{text} effort {effort}" if effort else text
     if isinstance(line, PhaseLine):
         text = f"PHASE: {line.ref} {line.phase}"
         return f"{text} — {line.reason}" if line.reason else text
@@ -152,7 +158,7 @@ def describe_line(line: object) -> str:
 
 
 _LINK_SYNTAX = "LINK: <ref> [as work|tracking|reference] [— title]"
-_ASSIGN_SYNTAX = "ASSIGN: @<bot> <ref|L1> as <role>"
+_ASSIGN_SYNTAX = "ASSIGN: @<bot> <ref|L1> as <role> [effort <level>]"
 _PHASE_SYNTAX = "PHASE: <ref|L1> <phase>"
 _SUBJECT_SYNTAX = "SUBJECT: <one short sentence>"
 
@@ -187,8 +193,16 @@ def parse_lines_with_refusals(text: str) -> Tuple[List[object], List[Tuple[str, 
             if match is None or match.end() != len(line):
                 refused.append((line, f"malformed {_ASSIGN_SYNTAX}"))
                 continue
-            lines.append(AssignLine(match.group(1), match.group(2),
-                                    match.group(3).lower()))
+            role = match.group(3).lower()
+            effort = str(match.group(4) or "").strip().lower()
+            if effort and effort not in _ASSIGN_EFFORTS:
+                refused.append((line, f"unknown effort {effort!r}; expected one of: "
+                                      f"{', '.join(_ASSIGN_EFFORTS)}"))
+                continue
+            if effort and role != "developer":
+                refused.append((line, "effort applies only to a developer assignment"))
+                continue
+            lines.append(AssignLine(match.group(1), match.group(2), role, effort))
         elif line.startswith("PHASE:"):
             match = _PHASE_LINE.match(line)
             if match is None or match.end() != len(line):

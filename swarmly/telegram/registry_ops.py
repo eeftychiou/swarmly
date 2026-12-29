@@ -34,13 +34,18 @@ class RegistryOps:
     def __init__(self, store: "StateStore", *, home: int, repo: Optional[str],
                  clock: Any,
                  duplicate_owner: Optional[Callable[[str], Optional[int]]] = None,
-                 is_home_topic: Optional[Callable[[int], bool]] = None) -> None:
+                 is_home_topic: Optional[Callable[[int], bool]] = None,
+                 thread_id: Optional[int] = None,
+                 effort_resolver: Optional[Callable[[int, str, str], Tuple[str, str]]] = None
+                 ) -> None:
         self.store = store
         self.home = int(home)
         self.repo = repo
         self.clock = clock
         self.duplicate_owner = duplicate_owner
         self._is_home_topic = is_home_topic
+        self.thread_id = thread_id
+        self.effort_resolver = effort_resolver
 
     def is_home(self, thread_id: int) -> bool:
         """Whether *thread_id* is its project's home topic (#983): no work happens there."""
@@ -221,6 +226,98 @@ class RegistryOps:
             raise ValueError(f"{link.id} is a {link.role} link, not a work item")
         return link
 
+    def _same_agent(self, one: str, other: str) -> bool:
+        if K.norm(one) == K.norm(other):
+            return True
+        wanted = {K.norm(one), K.norm(other)} - {""}
+        try:
+            keys = list(self.store.keys("agent/"))
+        except Exception:                          # noqa: BLE001 - no profiles, no alias
+            return False
+        for key in keys:
+            if not str(key).endswith("/profile"):
+                continue
+            rec = self.store.read(key)
+            if not isinstance(rec, dict):
+                continue
+            names = {K.norm(rec.get("alias") or ""), K.norm(rec.get("handle") or "")}
+            if names & wanted:
+                return True
+        return False
+
+    def _plan_effort(self, thread_id: Optional[int], link: Link,
+                     agent: str) -> str:
+        """#1070: the effort of an accepted plan item assigned to *agent*, or ""."""
+        if thread_id is None:
+            return ""
+        item = parse_github_item(link.ref)
+        if item is None:
+            return ""
+        want = (item[0].lower(), int(item[1]))
+        try:
+            keys = list(self.store.keys(K.PLAN_PREFIX))
+        except Exception:                          # noqa: BLE001 - no plan, no effort
+            return ""
+        from swarmly.telegram.effort_policy import LEVELS
+        for key in keys:
+            rec = self.store.read(key)
+            if not isinstance(rec, dict):
+                continue
+            try:
+                if int(rec.get("topic_thread") or 0) != int(thread_id):
+                    continue
+            except (TypeError, ValueError):
+                continue
+            accepted = rec.get("accepted_items")
+            if isinstance(accepted, list) and accepted:
+                items = accepted
+            elif str(rec.get("status") or "") == "accepted":
+                items = rec.get("items") or ()
+            else:
+                continue
+            for planned in items:
+                if not isinstance(planned, dict):
+                    continue
+                try:
+                    key_i = (str(planned.get("repo") or "").lower(),
+                             int(planned.get("number") or 0))
+                except (TypeError, ValueError):
+                    continue
+                if key_i != want:
+                    continue
+                if str(planned.get("role") or "developer").lower() != "developer":
+                    continue
+                if not self._same_agent(str(planned.get("agent") or ""), agent):
+                    continue
+                effort = str(planned.get("effort") or "default").strip().lower()
+                if effort in LEVELS:
+                    return effort
+        return ""
+
+    def _resolve_effort(self, agent: str, requested: str) -> Tuple[str, str]:
+        """#1070: apply the project maximum/current effort and adapter rounding."""
+        from swarmly.telegram import effort_policy
+        thread_id = self.thread_id
+        if self.effort_resolver is not None and thread_id is not None:
+            try:
+                return self.effort_resolver(int(thread_id), agent, requested)
+            except Exception:                      # noqa: BLE001 - fail closed
+                logger.warning("registry: effort policy lookup failed for %s", agent,
+                               exc_info=True)
+                return "", (f"effort {requested} ignored: the effort policy could not "
+                            "be checked")
+        profile = self.store.read(K.agent(agent, "profile")) or {}
+        runtime = str(profile.get("runtime") or "").strip().lower()
+        supported = profile.get("efforts") if isinstance(profile.get("efforts"), list) else None
+        if supported is None:
+            known = effort_policy.supported_efforts(runtime) if runtime and runtime != "unknown" \
+                else list(effort_policy.LEVELS)
+            supported = known
+        current = str(profile.get("default_effort") or "").strip().lower()
+        return effort_policy.resolve_effort(runtime or "unknown", requested,
+                                            maximum="", current=current,
+                                            supported=supported)
+
     def _assign(self, topic: Topic, line: AssignLine, by: str) -> str:
         if line.role == "coordinator":
             raise ValueError("the coordinator role follows the lease; it is not assigned")
@@ -230,6 +327,9 @@ class RegistryOps:
         link = self._work(topic, line.ref)
         self._require_link_approval(link)
         agent = line.agent.lstrip("@")
+        requested = str(getattr(line, "effort", "") or "").strip().lower()
+        if requested and line.role != "developer":
+            raise ValueError("effort applies only to a developer assignment")
         if line.role == "developer":
             taken = next((a for a in link.assignees
                           if a.role == "developer"
@@ -240,16 +340,40 @@ class RegistryOps:
                     f"({taken.agent}); no second developer is assigned")
         stamp = self._stamp()
         before = [a.agent for a in link.assignees]
-        if not any(K.norm(a.agent) == K.norm(agent) and a.role == line.role
-                   for a in link.assignees):
-            link.assignees.append(Assignment(agent=agent, role=line.role, assigned_by=by,
-                                             assigned_at=stamp))
+        existing = next((a for a in link.assignees
+                         if K.norm(a.agent) == K.norm(agent) and a.role == line.role),
+                        None)
+        wanted = requested
+        if line.role == "developer" and not wanted:
+            # Without an explicit effort, an accepted plan's effort for this item applies
+            # when its assignment is recorded (or when the existing one had none yet).
+            if existing is None or not str(getattr(existing, "effort", "") or "").strip():
+                planned = self._plan_effort(self.thread_id, link, agent)
+                if planned and planned != "default":
+                    wanted = planned
+        effort, note = "", ""
+        if wanted:
+            effort, note = self._resolve_effort(agent, wanted)
+        if existing is None:
+            link.assignees.append(Assignment(
+                agent=agent, role=line.role, assigned_by=by, assigned_at=stamp,
+                effort=effort, effort_note=note))
             topic.history.append(Change(at=stamp, field="assignees", old=before,
                                         to=[a.agent for a in link.assignees], by=by,
                                         link=link.id))
+        elif wanted and (str(existing.effort or "") != effort
+                         or str(existing.effort_note or "") != note):
+            old_effort = existing.effort or None
+            existing.effort, existing.effort_note = effort, note
+            topic.history.append(Change(at=stamp, field="effort", old=old_effort,
+                                        to=effort or None, by=by, agent=agent,
+                                        link=link.id))
         self.link_agent(topic, agent, by, role=line.role)
         link.updated_by, link.updated_at = by, stamp
-        return f"{agent} on {link.id} as {line.role}"
+        done = f"{agent} on {link.id} as {line.role}"
+        if note:
+            done += f" — {note}"
+        return done
 
     def _phase(self, topic: Topic, ref: str, phase: str, by: str, reason: str = "") -> str:
         if phase not in PHASES:
@@ -277,6 +401,11 @@ class RegistryOps:
             topic.history.append(Change(at=stamp, field="status", old="open", to="closed",
                                         by=by, link=link.id))
             link.status = "closed"
+        if phase == "done":
+            # #1070: an assignment effort ends when its item is done.
+            for assignment in link.assignees:
+                assignment.effort = ""
+                assignment.effort_note = ""
         link.updated_by, link.updated_at = by, stamp
         return f"{link.id} {phase}" + (f" — {link.blocked_on}" if phase == "blocked"
                                         and link.blocked_on else "")

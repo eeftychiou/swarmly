@@ -123,6 +123,7 @@ from swarmly.telegram.projects import (
     format_store_topics,
     format_topic_members,
     merge_projects,
+    normalize_effort_max,
     normalize_topic_pair,
     orphan_scratch_dir,
     parse_store_topics,
@@ -131,6 +132,7 @@ from swarmly.telegram.projects import (
     project_archive_closed_hours,
     project_archive_inactive_days,
     project_assigns,
+    project_effort_max,
     project_fallback_topic,
     project_home_coordination,
     project_home_topic,
@@ -903,6 +905,12 @@ PROJECT_ACTIONS: Dict[str, ProjectAction] = {
     "archive-after": ProjectAction(
         "/project archive-after <key> [<closed-hours> <inactive-days>]",
         "_project_archive_after"),
+    "effort-max": ProjectAction("/project effort-max <key> [<level>|clear]",
+                                "_project_effort_max"),
+    "max-effort": ProjectAction("/project max-effort <key> [<level>|clear]",
+                                "_project_effort_max", alias=True),
+    "effort_max": ProjectAction("/project effort_max <key> [<level>|clear]",
+                                "_project_effort_max", alias=True),
     "rules": ProjectAction("/project rules <key> [<text>|clear]", "_project_rules"),
     "memory": ProjectAction("/project memory <key> [show <n>|restore <n>]",
                             "_project_memory"),
@@ -3159,10 +3167,244 @@ class AgentChannel:
                       if picked is not None else None) or "general"
         return self._models.get(key), self._efforts.get(key)
 
+    def _project_for_thread(self, thread_id: Optional[int]) -> Optional[Any]:
+        """The project owning topic *thread_id* (home group or any configured chat)."""
+        if thread_id is None:
+            return None
+        try:
+            project = self._project_owning_topic(
+                int(self.config.identity.home_channel_id or 0), int(thread_id))
+            if project is not None:
+                return project
+        except Exception:                          # noqa: BLE001 - fall through to the scan
+            pass
+        try:
+            for project in self.effective_projects().values():
+                for _cid, tid in getattr(project, "topics", ()) or ():
+                    try:
+                        if int(tid) == int(thread_id):
+                            return project
+                    except (TypeError, ValueError):
+                        continue
+        except Exception:                          # noqa: BLE001 - no projects, no policy
+            return None
+        return None
+
+    def _project_effort_max_for_thread(self, thread_id: Optional[int]) -> str:
+        """#1070: the project's effort maximum for *thread_id*, read fresh from the store."""
+        project = self._project_for_thread(thread_id)
+        if project is None:
+            return ""
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        key = str(getattr(project, "key", "") or "")
+        if key and store is not None and getattr(store, "ready", False):
+            try:
+                record = store.read(K.project(key))
+                if isinstance(record, dict) and "effort_max" in record:
+                    return project_effort_max(record)
+            except Exception:                      # noqa: BLE001 - fall back to the project
+                pass
+        return project_effort_max(project)
+
+    def _effort_target_info(self, agent: str) -> Dict[str, Any]:
+        """#1070: what the assignment effort for *agent* may be, and its current effort."""
+        from swarmly.state import keys as K
+        from swarmly.telegram import effort_policy
+        raw = str(agent or "").strip().lstrip("@")
+        resolved = raw
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        profile: Dict[str, Any] = {}
+        if store is not None and getattr(store, "ready", False):
+            try:
+                profile = store.read(K.agent(raw, "profile")) or {}
+                if not isinstance(profile, dict):
+                    profile = {}
+                if not profile:
+                    resolver = getattr(self.state_link, "agent_for_handle", None)
+                    if callable(resolver):
+                        found = resolver(raw)
+                        if found:
+                            resolved = str(found)
+                            profile = store.read(K.agent(resolved, "profile")) or {}
+                            if not isinstance(profile, dict):
+                                profile = {}
+            except Exception:                      # noqa: BLE001 - unknown profile
+                profile = {}
+        runtime = str(profile.get("runtime") or "").strip().lower()
+        supported = (list(profile.get("efforts"))
+                     if isinstance(profile.get("efforts"), list) else None)
+        has_command = False
+        current = str(profile.get("default_effort") or "").strip().lower()
+        me_norm = K.norm(self.config.identity.alias)
+        if K.norm(resolved) == me_norm or K.norm(raw) == me_norm:
+            adapter = self.config.adapter
+            runtime = str(adapter.type or "").strip().lower()
+            has_command = bool(getattr(adapter, "command", ""))
+            supported = effort_policy.supported_efforts(runtime, has_command=has_command)
+            local_effort = str(getattr(adapter, "effort", "") or "").strip().lower()
+            if local_effort in effort_policy.LEVELS:
+                current = local_effort
+        snap: Dict[str, Any] = {}
+        try:
+            for name, peer in (self.presence().peers or {}).items():
+                data = getattr(peer, "snapshot", None) or {}
+                if not isinstance(data, dict):
+                    continue
+                if K.norm(data.get("alias") or name) == K.norm(resolved) \
+                        or K.norm(name) == K.norm(resolved):
+                    snap = data
+                    break
+        except Exception:                          # noqa: BLE001 - no presence table
+            snap = {}
+        if supported is None and isinstance(snap.get("efforts"), list):
+            supported = list(snap["efforts"])
+        if current not in effort_policy.LEVELS:
+            snap_effort = str(snap.get("effort") or "").strip().lower()
+            if snap_effort in effort_policy.LEVELS:
+                current = snap_effort
+        if supported is None:
+            if runtime and runtime != "unknown":
+                supported = effort_policy.supported_efforts(runtime)
+            else:
+                supported = list(effort_policy.LEVELS)
+        if current not in effort_policy.LEVELS:
+            current = ""
+        if has_command:
+            supported = []
+        return {"runtime": runtime or "unknown", "supported": list(supported),
+                "has_command": has_command, "current": current}
+
+    def _assignment_effort_policy(self, thread_id: int, agent: str,
+                                  requested: str) -> Tuple[str, str]:
+        """#1070: resolve one assignment's effort against the project maximum and adapter."""
+        from swarmly.telegram import effort_policy
+        maximum = self._project_effort_max_for_thread(thread_id)
+        info = self._effort_target_info(agent)
+        return effort_policy.resolve_effort(
+            info["runtime"], requested, maximum=maximum, current=info["current"],
+            supported=info["supported"], has_command=info["has_command"])
+
+    def _assigned_effort_for_event(self, event: Optional[ChannelEvent]) -> str:
+        """#1070: the effective assignment effort for this bot's turn on its item."""
+        from swarmly.state import keys as K
+        from swarmly.telegram import builds as builds_mod
+        from swarmly.telegram import effort_policy
+        if event is None or event.thread_id is None:
+            return ""
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        if store is None or not getattr(store, "ready", False):
+            return ""
+        try:
+            data = store.read(K.topic(int(event.thread_id))) or {}
+        except Exception:                          # noqa: BLE001 - no record, no effort
+            return ""
+        if not isinstance(data, dict):
+            return ""
+        me = K.norm(self.config.identity.alias)
+        work_links = []
+        links = []
+        for link in data.get("links") or ():
+            if not isinstance(link, dict) or str(link.get("role") or "") != "work":
+                continue
+            if str(link.get("status") or "open") != "open":
+                continue
+            if str(link.get("phase") or "").strip().lower() == "done":
+                continue
+            work_links.append(link)
+            for row in link.get("assignees") or ():
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    owner = K.norm(builds_mod._alias_for(
+                        self, str(row.get("agent") or "")))
+                except Exception:                  # noqa: BLE001
+                    owner = K.norm(row.get("agent"))
+                if owner != me:
+                    continue
+                if str(row.get("as") or row.get("role") or "").strip().lower() \
+                        != "developer":
+                    continue
+                effort = str(row.get("effort") or "").strip().lower()
+                if effort in effort_policy.LEVELS:
+                    links.append((link, effort))
+                break
+        if not links:
+            return ""
+        try:
+            default_repo = self._message_default_repo(event)
+        except Exception:                          # noqa: BLE001
+            default_repo = ""
+        refs = builds_mod.github_refs(
+            event.text or "", str(default_repo or ""), builds_mod._topic_ids(self))
+        named_link = False
+        for repo, number in refs:
+            want = (str(repo).lower(), int(number))
+            for link in work_links:
+                if builds_mod._link_item(link) == want:
+                    named_link = True
+            for link, effort in links:
+                if builds_mod._link_item(link) == want:
+                    return effort
+        if named_link:
+            return ""                              # the turn names an item with no effort
+        if len(links) == 1:
+            return links[0][1]
+        text = event.text or ""
+        for link, effort in links:
+            title = str(link.get("title") or "").strip()
+            if title and title in text:
+                return effort
+        try:
+            for bkey in store.keys(K.BUILD_PREFIX):
+                parsed = K.build_of(bkey)
+                rec = store.read(bkey) or {}
+                if not isinstance(rec, dict) or K.norm(rec.get("agent")) != me:
+                    continue
+                if rec.get("topic") != int(event.thread_id) or parsed is None:
+                    continue
+                for link, effort in links:
+                    if builds_mod._link_item(link) == parsed:
+                        return effort
+        except Exception:                          # noqa: BLE001
+            pass
+        return ""
+
+    def _turn_effort(self, event: Optional[ChannelEvent]) -> Optional[str]:
+        """#1070: an explicit admin /reasoning choice wins; else the item's assignment effort.
+
+        Returns None when nothing overrides adapter.effort (the adapter's usual default).
+        """
+        key = self._model_key(event)
+        if key in self._efforts:
+            return self._efforts[key]
+        assigned = self._assigned_effort_for_event(event)
+        if not assigned:
+            return None
+        from swarmly.telegram import effort_policy
+        adapter = self.config.adapter
+        supported = effort_policy.supported_efforts(
+            str(adapter.type), has_command=bool(getattr(adapter, "command", "")))
+        if not supported:
+            return None
+        maximum = (self._project_effort_max_for_thread(event.thread_id)
+                   if event is not None else "")
+        effective = effort_policy.clamp_for_run(
+            str(adapter.type), assigned, maximum=maximum, supported=supported,
+            has_command=bool(getattr(adapter, "command", "")))
+        return effective or None
+
     def _effort_for(self, event: Optional[ChannelEvent]) -> Optional[str]:
-        """The reasoning effort this discussion runs at: its /reasoning choice, else
-        adapter.effort (None: the CLI's own default)."""
-        return self._efforts.get(self._model_key(event)) or self.config.adapter.effort
+        """The reasoning effort this discussion runs at: its /reasoning choice, else the
+        item's assignment effort, else adapter.effort (None: the CLI's own default)."""
+        key = self._model_key(event)
+        if key in self._efforts:
+            return self._efforts[key]
+        assigned = self._assigned_effort_for_event(event)
+        if assigned:
+            turn = self._turn_effort(event)
+            if turn:
+                return turn
+        return self.config.adapter.effort
 
     def _reasoning_command(self, event: ChannelEvent) -> str:
         """``/reasoning`` shows the discussion's effort; ``/reasoning <level>`` (admin only)
@@ -3179,6 +3421,7 @@ class AgentChannel:
         if not args:
             current = self._effort_for(event)
             source = ("/reasoning" if key in self._efforts
+                      else "assignment" if self._assigned_effort_for_event(event)
                       else "adapter.effort" if adapter.effort else "the CLI's default")
             return (f"{alias} reasons at {current or 'its CLI default effort'} here ({source}). "
                     f"The admin can set it with /reasoning@{self.config.identity.name} "
@@ -8040,7 +8283,8 @@ class AgentChannel:
             # reading it (a dashboard Pause, pressed for the coordinator, froze every peer).
             target = str(sender or "").strip().lower()
         if note.action in ("project.monitor", "project.home_coordination",
-                           "project.archive_after", "project.rules", "project.memory"):
+                           "project.archive_after", "project.effort_max",
+                           "project.rules", "project.memory"):
             if target in ("", "*", me.lower()):
                 return f"for {note.target}: not a project"
         elif target not in ("*", me.lower()):
@@ -8131,8 +8375,8 @@ class AgentChannel:
             # command writes it directly too).
             return f"accepted: {action} -- audit only; the record was written directly"
         if action in ("project.monitor", "project.home_coordination",
-                      "project.archive_after"):
-            # #827 / #980 / #1021: a project setting from the desk/page. Only the coordinator
+                      "project.archive_after", "project.effort_max"):
+            # #827 / #980 / #1021 / #1070: a project setting from the desk/page. Only the coordinator
             # writes the shared record (the setting is swarm-wide, not per bot).
             if not (self.is_coordinator() or self._answers_for_swarm()):
                 return (f"ignored: {self.config.identity.alias} is not the coordinator")
@@ -8144,11 +8388,14 @@ class AgentChannel:
                 setter = self._monitor_project_set
             elif action == "project.home_coordination":
                 setter = self._home_coordination_set
+            elif action == "project.effort_max":
+                setter = self._effort_max_set
             else:
                 setter = self._archive_after_set
             raw = str(value or "").strip()
             task = loop.create_task(setter(
-                str(target or "").strip(), raw if action == "project.archive_after"
+                str(target or "").strip(),
+                raw if action in ("project.archive_after", "project.effort_max")
                 else raw.lower()))
             self._self_tasks.add(task)
             self._self_tasks = {t for t in self._self_tasks if not t.done()}
@@ -8509,7 +8756,8 @@ class AgentChannel:
                 "swarm.lease", "swarm.failback",
                 "swarm.hold", "swarm.release", "swarm.admit", "swarm.remove",
                 "item.nudge", "topic.new", "project.monitor",
-                "project.home_coordination", "project.archive_after", "project.rules",
+                "project.home_coordination", "project.archive_after",
+                "project.effort_max", "project.rules",
                 "project.memory", "schedule.add", "schedule.cancel")
 
     #: The controls that only *report*, read off the one table in
@@ -9840,6 +10088,8 @@ class AgentChannel:
             return await self._home_coordination_set(target, value)
         if action == "project.archive_after":
             return await self._archive_after_set(target, value)
+        if action == "project.effort_max":
+            return await self._effort_max_set(target, value)
         if action == "project.rules":
             return await self._project_rules_set(
                 target, self._decode_rules_control_value(value))
@@ -18065,7 +18315,7 @@ class AgentChannel:
             context_id=self.topics.context(event.chat_id, event.thread_id),
             topic_name=self.topics.name(event.chat_id, event.thread_id),
             model=self._models.get(self._model_key(event)),
-            effort=self._efforts.get(self._model_key(event)),
+            effort=self._turn_effort(event),
             project=project_settings.key if project_settings else None,
             project_repo=project_settings.repo if project_settings else None,
             # Issue #31: this topic's reply budget -- the project's own, else the channel's.
@@ -24244,11 +24494,13 @@ class AgentChannel:
             repo_text = proj.repo or "(none)"
             monitoring = "on" if project_monitoring(proj) else "off"
             coordination = "on" if project_home_coordination(proj) else "off"
+            effort_max = project_effort_max(proj) or "unset"
             home = project_home_topic(proj)
             home_text = str(home) if home is not None else "none"
             lines.append(
                 f"- {pkey}: repo={repo_text} {state} topics=[{topics_text}] cwd={cwd_text} "
-                f"monitoring={monitoring} home_coordination={coordination} home={home_text}"
+                f"monitoring={monitoring} home_coordination={coordination} "
+                f"effort_max={effort_max} home={home_text}"
             )
         return "\n".join(lines)
 
@@ -25536,6 +25788,72 @@ class AgentChannel:
                 ref=self._alias_ref()), line))
         return reply
 
+    async def _project_effort_max(self, call: _ProjectCall) -> str:
+        """``/project effort-max <key> [<level>|clear]``: cap assignment effort (#1070)."""
+        event, args, store = call.event, call.args, call.store
+        from swarmly.state.records import now_iso
+        usage = "Usage: /project effort-max <key> [<level>|clear]"
+        if len(args) not in (2, 3):
+            return usage
+        pkey = str(args[1] or "").strip()
+        if not _PROJECT_KEY_RE.fullmatch(pkey):
+            return f"Unknown project '{pkey}'."
+        if len(args) == 2:
+            record = None
+            try:
+                record = store.read(K.project(pkey)) if store is not None else None
+            except Exception:                      # noqa: BLE001
+                record = None
+            project = (self.effective_projects().get(pkey)
+                       or self.config.projects.get(pkey))
+            if record is None and project is None:
+                return f"Unknown project '{pkey}'."
+            source = record if isinstance(record, dict) else project
+            level = project_effort_max(source)
+            if level:
+                return f"Max effort for '{pkey}': {level}."
+            return (f"Max effort for '{pkey}' is unset; assignments may only use each bot's "
+                    "current effort or lower.")
+        level, problem = normalize_effort_max(args[2])
+        if problem:
+            return f"{problem}. {usage}"
+
+        def build(current: Optional[Dict[str, Any]]
+                  ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            if current is None:
+                project = (self.effective_projects().get(pkey)
+                           or self.config.projects.get(pkey))
+                if project is None:
+                    return False, None, f"Unknown project '{pkey}'."
+                base = project_to_record(
+                    project, updated_by=self.config.identity.alias,
+                    updated_at=now_iso(),
+                    home_chat_id=self.config.identity.home_channel_id)
+            else:
+                base = dict(current)
+            was = project_effort_max(base)
+            if was == level:
+                return False, None, (
+                    f"Max effort for '{pkey}' is already {level or 'unset'}.")
+            base["effort_max"] = level
+            base["updated_by"] = self.config.identity.alias
+            base["updated_at"] = now_iso()
+            msg = (f"Max effort for '{pkey}' is now {level}." if level
+                   else f"Max effort for '{pkey}' cleared; assignments cap at each bot's "
+                        "current effort.")
+            return True, base, msg
+
+        ok, reply = await self._project_cas_write(store, pkey, build)
+        if ok:
+            author = str(event.author_id or "0")
+            line = press_mod.PressPolicy.log_line(
+                "project.effort_max", pkey, author, time.time(),
+                done=True, value=level or "clear")
+            self._notice_soon(format_message(Envelope(
+                type=MessageType.NOTE, to="*", intent="CONTROL",
+                ref=self._alias_ref()), line))
+        return reply
+
     async def _archive_after_set(self, target: str, value: str) -> str:
         """Set one project's archive waiting times from the dashboard CONTROL (#1021)."""
         from urllib.parse import unquote
@@ -25583,6 +25901,55 @@ class AgentChannel:
             return True, base, (
                 f"Archive after for '{pkey}': closed after {hours:g} h, "
                 f"inactive after {days:g} d.")
+
+        _ok, reply = await self._project_cas_write(store, pkey, build)
+        return reply
+
+    async def _effort_max_set(self, target: str, value: str) -> str:
+        """Set one project's maximum assignment effort from a dashboard CONTROL (#1070)."""
+        from urllib.parse import unquote
+        key = str(target or "").strip().lstrip("@")
+        raw = unquote(str(value or "")).strip()
+        level, problem = normalize_effort_max(raw)
+        usage = "Usage: /project effort-max <key> <level>|clear"
+        if problem or not key:
+            return usage if not key else problem
+        store = self.state_link.store
+        if not self.state_link.enabled or store is None or not store.ready:
+            return "State store is not ready yet; try again in a moment."
+        projects = self.effective_projects()
+        wanted = key.lower()
+        matches = [proj for p, proj in projects.items()
+                   if wanted in {p.lower(), str(proj.repo or "").lower(),
+                                 str(proj.repo or "").split("/")[-1].lower()}]
+        if not matches:
+            return f"Unknown project '{key}'."
+        if len(matches) > 1:
+            return f"'{key}' names more than one project; pass the project key."
+        project = matches[0]
+        pkey = project.key
+
+        def build(current: Optional[Dict[str, Any]]
+                  ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            from swarmly.state.records import now_iso
+            if current is None:
+                base = project_to_record(
+                    project, updated_by=self.config.identity.alias,
+                    updated_at=now_iso(),
+                    home_chat_id=self.config.identity.home_channel_id)
+            else:
+                base = dict(current)
+            was = project_effort_max(base)
+            if was == level:
+                return False, None, (
+                    f"Max effort for '{pkey}' is already {level or 'unset'}.")
+            base["effort_max"] = level
+            base["updated_by"] = self.config.identity.alias
+            base["updated_at"] = now_iso()
+            msg = (f"Max effort for '{pkey}' is now {level}." if level
+                   else f"Max effort for '{pkey}' cleared; assignments cap at each bot's "
+                        "current effort.")
+            return True, base, msg
 
         _ok, reply = await self._project_cas_write(store, pkey, build)
         return reply

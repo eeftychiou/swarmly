@@ -685,7 +685,24 @@ def _public_project(project: Mapping[str, Any]) -> Dict[str, Any]:
         "home_topic": ("set" if project.get("home_topic") is not None else None),
         "archive_closed_hours": project.get("archive_closed_hours"),
         "archive_inactive_days": project.get("archive_inactive_days"),
+        "effort_max": project.get("effort_max") or "",
     }
+
+
+def _assignee_card(raw: Any) -> Dict[str, Any]:
+    """One assignment on a work-card: agent, role, and effort/note only when present."""
+    data = as_dict(raw)
+    card: Dict[str, Any] = {
+        "agent": str(data.get("agent") or "").strip() or None,
+        "as": str(data.get("as") or data.get("role") or "").strip() or None,
+    }
+    effort = str(data.get("effort") or "").strip()
+    note = str(data.get("effort_note") or "").strip()
+    if effort:
+        card["effort"] = effort
+    if note:
+        card["effort_note"] = note
+    return card
 
 
 def link_cards(links: Sequence[Any] = (), *, now: float,
@@ -726,11 +743,8 @@ def link_cards(links: Sequence[Any] = (), *, now: float,
                 "phase_age": age,
                 "stalled": bool(status != "closed" and stored_phase not in DONE_PHASES
                                 and age is not None and age >= float(stall_seconds)),
-                "assignees": [{
-                    "agent": str(as_dict(a).get("agent") or "").strip() or None,
-                    "as": str(as_dict(a).get("as") or as_dict(a).get("role")
-                              or "").strip() or None,
-                } for a in data.get("assignees") or ()],
+                "assignees": [_assignee_card(a)
+                              for a in data.get("assignees") or ()],
             })
         out.append(card)
     return out

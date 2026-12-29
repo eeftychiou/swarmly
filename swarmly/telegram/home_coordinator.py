@@ -306,9 +306,20 @@ def _topic_items(record: Dict[str, Any]) -> Tuple[List[str], List[str]]:
         if item not in items:
             items.append(item)
         phase = topic_filter.display_phase(link) or "work"
-        names = [str(a.get("agent") or "").strip()
-                 for a in link.get("assignees") or () if isinstance(a, dict)]
-        names = [name for name in names if name]
+        names = []
+        for a in link.get("assignees") or ():
+            if not isinstance(a, dict):
+                continue
+            name = str(a.get("agent") or "").strip()
+            if not name:
+                continue
+            effort = str(a.get("effort") or "").strip().lower()
+            note = str(a.get("effort_note") or "").strip().lower()
+            if effort:
+                name += f" effort {effort}"
+            elif "ignored" in note:
+                name += " effort ignored"
+            names.append(name)
         who = f" ({', '.join(names)})" if names else ""
         lines.append(f"{item} {phase}{who}")
     return lines, items
@@ -762,9 +773,20 @@ def render_topic_details(channel: Any, project: Any, thread: int, *,
         status = str(link.get("status") or "").strip() or (
             "open" if role != "work" else "")
         bits = [bit for bit in (role, phase, status) if bit]
-        names = [str(a.get("agent") or "").strip()
-                 for a in link.get("assignees") or () if isinstance(a, dict)]
-        names = [name for name in names if name]
+        names = []
+        for a in link.get("assignees") or ():
+            if not isinstance(a, dict):
+                continue
+            name = str(a.get("agent") or "").strip()
+            if not name:
+                continue
+            effort = str(a.get("effort") or "").strip().lower()
+            note = str(a.get("effort_note") or "").strip().lower()
+            if effort:
+                name += f" effort {effort}"
+            elif "ignored" in note:
+                name += " effort ignored"
+            names.append(name)
         if names:
             bits.append(", ".join(names))
         label = f"{item} {short}".strip() if short else (item or str(link.get("ref") or ""))
