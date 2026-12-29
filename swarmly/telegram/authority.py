@@ -89,6 +89,7 @@ ACTION_TIERS: Dict[str, Tier] = {
     "project.monitor": Tier.TUNE,
     "project.home_coordination": Tier.TUNE,
     "project.archive_after": Tier.TUNE,
+    "project.effort_max": Tier.TUNE,
     "project.rules": Tier.TUNE,
     "project.memory": Tier.TUNE,
     "schedule.add": Tier.TUNE,

@@ -142,10 +142,27 @@ class Assignment(Record):
     role: str                                   # the design's ``as`` (a Python keyword)
     assigned_by: str
     assigned_at: str
+    #: #1070: the effective reasoning effort for this bot on this item; empty = no override.
+    effort: str = ""
+    #: #1070: one-line note when the requested effort was lowered or ignored.
+    effort_note: str = ""
+
+    def validate(self) -> None:
+        _check("effort", self.effort, ("",) + tuple(level for level in EFFORTS
+                                                     if level != "default"))
+        if self.effort_note and (len(self.effort_note) > REASON_CAP
+                                 or "\n" in self.effort_note
+                                 or "\r" in self.effort_note):
+            raise RecordError("assignment effort_note must be one line of at most "
+                              f"{REASON_CAP} characters")
 
     def to_dict(self) -> Dict[str, Any]:
         out = super().to_dict()
         out["as"] = out.pop("role")
+        if not self.effort:
+            out.pop("effort", None)
+        if not self.effort_note:
+            out.pop("effort_note", None)
         return out
 
     @classmethod
@@ -354,6 +371,8 @@ class Profile(Record):
     runtime: str
     default_model: str
     default_effort: str = "default"
+    #: #1070: levels the adapter accepts; [] = no effort setting, None = older profile.
+    efforts: Optional[List[str]] = None
     capabilities: List[str] = field(default_factory=list)
     role_preference: Optional[str] = None
     max_turns: Optional[int] = None
@@ -361,6 +380,10 @@ class Profile(Record):
 
     def validate(self) -> None:
         _check("default_effort", self.default_effort, EFFORTS, optional=False)
+        if self.efforts is not None:
+            allowed = tuple(level for level in EFFORTS if level != "default")
+            for level in self.efforts:
+                _check("efforts", level, allowed, optional=False)
 
 
 

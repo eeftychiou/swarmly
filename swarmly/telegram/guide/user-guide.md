@@ -357,6 +357,15 @@ one. The dashboard's **Project memory** control shows the memory or a version in
 restores a version through the same record path; invalid actions are refused. When a new
 project gets its home topic, one bot surveys the code once and posts a facts draft in home.
 
+A coordinator can also set reasoning effort per assignment with
+`ASSIGN: @<bot> #<n> as developer effort <low|medium|high|xhigh|max>`, capped by the
+project's admin-set maximum (`/project effort-max <key> [<level>|clear]`, and the
+dashboard's **Max effort** control) or, until a maximum is set, by the bot's current effort;
+a value above the cap or rounded above it by the adapter is lowered and the coordinator is
+told, an adapter without an effort setting ignores it and the assignment says so, the admin's
+own `/reasoning` choice in that topic always wins, and the effort ends when the item is done
+or reassigned and is visible with the assignment in the topic table and dashboard.
+
 ## Send messages between home and topics
 - Keywords: instruct, handover, report, message, receipt, delivery receipt, handover note, home topic, topic coordinator
 - Commands: `/instruct <issue-ref> <text>`, `/handover <issue-ref>`, `/report <issue-ref> done|blocked|question [text]`

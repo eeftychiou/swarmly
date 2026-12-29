@@ -753,6 +753,7 @@ def project_to_record(
         "home_topic": project_home_topic(project),
         "archive_closed_hours": project_archive_closed_hours(project),
         "archive_inactive_days": project_archive_inactive_days(project),
+        "effort_max": project_effort_max(project),
         "rules": project_rules(project),
         "updated_by": str(updated_by or "").strip(),
         "updated_at": str(updated_at or "").strip(),
@@ -805,6 +806,28 @@ def project_rules(record: Any) -> str:
     if not isinstance(raw, str) or len(raw) > RULES_MAX_CHARS:
         return ""
     return raw
+
+
+EFFORT_MAX_LEVELS = ("low", "medium", "high", "xhigh", "max")
+
+
+def project_effort_max(record: Any) -> str:
+    """#1070: the admin's maximum assignment effort for a project; "" when unset/invalid."""
+    raw = record.get("effort_max") if isinstance(record, Mapping) else getattr(
+        record, "effort_max", "")
+    level = str(raw or "").strip().lower()
+    return level if level in EFFORT_MAX_LEVELS else ""
+
+
+def normalize_effort_max(raw: Any) -> Tuple[str, str]:
+    """``(level_or_empty, problem)`` for a command/dashboard value; clear = empty."""
+    text = str(raw or "").strip().lower()
+    if text in ("", "clear", "unset", "default"):
+        return "", ""
+    if text not in EFFORT_MAX_LEVELS:
+        return "", (f"max effort must be one of {', '.join(EFFORT_MAX_LEVELS)} "
+                    f"(got {text!r})")
+    return text, ""
 
 
 def project_home_topic(record: Any) -> Optional[int]:
@@ -1101,6 +1124,7 @@ def effective_project_views(
             "home_topic": project_home_topic(project),
             "archive_closed_hours": project_archive_closed_hours(project),
             "archive_inactive_days": project_archive_inactive_days(project),
+            "effort_max": project_effort_max(project),
             "rules": project_rules(project),
             "topics": [(cid, int(tid)) for cid, tid in project.topics],
         })
@@ -1209,6 +1233,8 @@ def merge_projects(
                     project_archive_inactive_days(rec)
                     if "archive_inactive_days" in rec
                     else project_archive_inactive_days(local)),
+                effort_max=(project_effort_max(rec) if "effort_max" in rec
+                            else project_effort_max(local)),
                 rules=(project_rules(rec) if "rules" in rec
                        else project_rules(local)),
                 _worktrees_explicit=wt_explicit,
@@ -1238,6 +1264,7 @@ def merge_projects(
             home_topic=project_home_topic(local),
             archive_closed_hours=project_archive_closed_hours(local),
             archive_inactive_days=project_archive_inactive_days(local),
+            effort_max=project_effort_max(local),
             rules=project_rules(local),
             _worktrees_explicit=local._worktrees_explicit,
         )

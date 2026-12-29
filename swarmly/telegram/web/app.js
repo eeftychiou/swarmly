@@ -180,7 +180,13 @@ function topicCard(topic) {
     if (link.stalled) line.append(el("span", "sub",
       "no phase change for " + ago(link.phase_age)));
     const who = (link.assignees || []).filter((a) => a.agent)
-      .map((a) => a.agent + (a.as ? " " + a.as : ""));
+      .map((a) => {
+        let text = a.agent + (a.as ? " " + a.as : "");
+        if (a.effort) text += " effort " + a.effort;
+        else if (a.effort_note && a.effort_note.toLowerCase().indexOf("ignored") >= 0)
+          text += " effort ignored";
+        return text;
+      });
     if (who.length) line.append(el("span", "sub", who.join(", ")));
     body.append(line);
   });
@@ -236,6 +242,7 @@ function projectGroup(project, pageState) {
   if (project.home_coordination !== undefined) {
     parts.push("coordination " + (project.home_coordination ? "on" : "off"));
   }
+  if (project.effort_max) parts.push("max effort " + project.effort_max);
   if (project.home_topic) parts.push("home " + project.home_topic);
   if (project.archive_closed_hours !== undefined && project.archive_closed_hours !== null) {
     parts.push("archive " + project.archive_closed_hours + "h/" +

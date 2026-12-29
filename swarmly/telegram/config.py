@@ -252,7 +252,7 @@ KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
             "mirror_handoffs"),
     "fallback": ("gitbus_root", "gitbus_ref", "gitbus_poll_minutes"),
     "projects": ("repo", "cwd", "topics", "worktrees", "reply_chars", "enabled", "state",
-                 "members", "setup"),
+                 "members", "setup", "effort_max"),
     "devenv": ("setup", "timeout", "wait"),
     "workspace": ("root",),
     "owed": ("adopt_max_age_hours", "unreachable_checks", "max_age_days", "max_lifetime_wakes"),
@@ -1383,6 +1383,9 @@ class ProjectSettings:
     #: #1021: when the home coordinator may archive a finished/inactive topic.
     archive_closed_hours: float = 24.0
     archive_inactive_days: float = 7.0
+    #: #1070: the highest assignment effort a coordinator may pick; "" = unset (cap at the
+    #: bot's current effort).
+    effort_max: str = ""
     #: #984: the admin's rules for this project (up to 2,000 characters), word for word.
     rules: str = ""
     #: Issue #31: this project's topics get this reply budget instead of ``limits.reply_chars``.
@@ -1962,6 +1965,13 @@ class AgentConfig:
                     if "home_coordination" in pval and pval["home_coordination"] is not None
                     else False
                 )
+                effort_max = str(pval.get("effort_max") or "").strip().lower()
+                if effort_max in ("clear", "unset", "default"):
+                    effort_max = ""
+                if effort_max and effort_max not in EFFORT_LEVELS:
+                    raise ConfigError(
+                        f"projects.{pkey}.effort_max must be one of "
+                        f"{', '.join(EFFORT_LEVELS)} (got {effort_max!r})")
                 archive_closed_hours = _parse_float(
                     f"projects.{pkey}.archive_closed_hours",
                     pval.get("archive_closed_hours"), 24.0)
@@ -2024,6 +2034,7 @@ class AgentConfig:
                     enabled=bool(enabled),
                     state=state,
                     home_coordination=bool(home_coordination),
+                    effort_max=effort_max,
                     archive_closed_hours=archive_closed_hours,
                     archive_inactive_days=archive_inactive_days,
                     members=_project_members(pkey, pval.get("members")),

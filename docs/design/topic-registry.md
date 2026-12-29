@@ -142,6 +142,8 @@ A link with `role: work` is a **work item**: a piece of work the swarm assigns a
 | `as` | role name | yes | lease holder | What it does on this item: `developer`, `reviewer`, `qa-tester`, `researcher`, … Chosen when assigned, from who is available; not tied to the bot. |
 | `assigned_by` | string | yes | lease holder | The coordinator's alias or `admin`. |
 | `assigned_at` | ISO-8601 UTC | yes | lease holder | When. |
+| `effort` | `low`, `medium`, `high`, `xhigh`, `max` or empty | no | lease holder | #1070: the effective reasoning effort for this bot on this item; empty = no override. Ends when the item is done or reassigned. |
+| `effort_note` | one line, at most 240 characters | no | lease holder | #1070: why a requested effort was lowered or ignored (empty when applied unchanged). |
 | `last_activity` | ISO-8601 UTC | no | that agent's transport | The agent's last turn on this item. Lets the coordinator see a stalled assignment. |
 
 Every change to `status`, `phase` or `assignees` is also appended to the topic's `history`. When an assignee is paused, frozen or DOWN, the stand-in is still computed live (#247/#255); it is shown, never stored here.

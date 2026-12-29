@@ -203,15 +203,19 @@ class RegistryShadow:
         changes[key] = value
 
     def profile(self) -> Profile:
+        from swarmly.telegram import effort_policy
         config = self.channel.config
         adapter = config.adapter
         effort = getattr(adapter, "effort", None) or "default"
         limit = getattr(adapter, "session_turn_limit", None)
+        levels = effort_policy.supported_efforts(
+            str(adapter.type), has_command=bool(getattr(adapter, "command", "")))
         return Profile(alias=config.identity.alias,
                        handle="@" + str(config.identity.name or "").lstrip("@"),
                        runtime=str(adapter.type),
                        default_model=str(getattr(adapter, "model", None) or "default"),
                        default_effort=effort if effort in EFFORTS else "default",
+                       efforts=levels,
                        capabilities=[], role_preference=getattr(config.identity, "role", None),
                        max_turns=int(limit) if isinstance(limit, int) and limit > 0 else None)
 
@@ -322,7 +326,12 @@ class RegistryShadow:
         name = f"{link.get('id', '?')} {link.get('title') or link.get('ref', '?')}"
         if link.get("role") != "work":
             return name if link.get("added_by") != "legacy" else str(link.get("title") or name)
-        who = ", ".join(f"{a.get('agent')} {a.get('as')}" for a in link.get("assignees") or [])
+        who = ", ".join(
+            f"{a.get('agent')} {a.get('as')}"
+            + (f" effort {a.get('effort')}" if a.get("effort") else
+               (" effort ignored" if "ignored" in str(a.get("effort_note") or "").lower()
+                else ""))
+            for a in link.get("assignees") or [])
         phase = topic_filter.display_phase(link)
         return f"{name} {phase}" + (f" [{who}]" if who else "")
     def describe(self, store: Optional["StateStore"], *, show_all: bool = False,

@@ -967,6 +967,7 @@ class StateLink:
         checker = getattr(self.channel, "_is_home_topic", None)
         is_home = (lambda tid: bool(checker(home_chat, int(tid)))
                    if callable(checker) else None)
+        resolver = getattr(self.channel, "_assignment_effort_policy", None)
         return RegistryOps(
             self.store,
             home=home_chat,
@@ -974,6 +975,8 @@ class StateLink:
             clock=self.clock,
             duplicate_owner=dup,
             is_home_topic=is_home,
+            thread_id=thread_id,
+            effort_resolver=resolver if callable(resolver) else None,
         )
 
     # -- admin approval of GitHub items (#967 / #970) -----------------------------------
@@ -1792,8 +1795,11 @@ class StateLink:
                 rows.append({"kind": "link", "ref": str(line.ref),
                              "role": str(line.role), "title": str(line.title or "")})
             elif isinstance(line, AssignLine):
-                rows.append({"kind": "assign", "agent": str(line.agent),
-                             "ref": str(line.ref), "role": str(line.role)})
+                row = {"kind": "assign", "agent": str(line.agent),
+                       "ref": str(line.ref), "role": str(line.role)}
+                if str(getattr(line, "effort", "") or "").strip():
+                    row["effort"] = str(line.effort).strip().lower()
+                rows.append(row)
             elif isinstance(line, PhaseLine):
                 row = {"kind": "phase", "ref": str(line.ref),
                        "phase": str(line.phase)}
@@ -1835,16 +1841,26 @@ class StateLink:
                     continue
                 lines.append(LinkLine(ref, role, title))
             elif kind == "assign":
+                from swarmly.state.links import _ASSIGN_EFFORTS
                 agent = str(row.get("agent") or "").strip().lstrip("@")
                 ref = str(row.get("ref") or "").strip()
                 role = str(row.get("role") or "").strip().lower()
+                effort = str(row.get("effort") or "").strip().lower()
                 if not re.fullmatch(r"[\w.-]+", agent) or not ref \
                         or any(ch.isspace() for ch in ref) \
                         or not re.fullmatch(r"[\w-]+", role):
                     malformed.append((f"ASSIGN: @{agent} {ref} as {role}",
                                       "malformed ASSIGN"))
                     continue
-                lines.append(AssignLine(agent, ref, role))
+                if effort and (effort not in _ASSIGN_EFFORTS or role != "developer"):
+                    why = ("effort applies only to a developer assignment"
+                           if role != "developer" else
+                           "unknown effort; expected one of: "
+                           + ", ".join(_ASSIGN_EFFORTS))
+                    malformed.append((f"ASSIGN: @{agent} {ref} as {role} effort {effort}",
+                                      why))
+                    continue
+                lines.append(AssignLine(agent, ref, role, effort))
             elif kind == "phase":
                 from swarmly.state.records import clean_reason
                 ref = str(row.get("ref") or "").strip()
@@ -1916,6 +1932,7 @@ class StateLink:
         done_items: List[str] = []
         refused_done_items: List[str] = []
         refusals: List[Tuple[str, str]] = list(malformed or [])
+        effort_notes: List[str] = []
         move_cards: List[Tuple[int, str, str]] = []
         ok = True
         try:
@@ -2013,6 +2030,17 @@ class StateLink:
                                     marker, f"is open work in «{safe_title(title_s)}»")
                         raw_refusals[idx] = (r_line, r_why)
                 refusals += raw_refusals
+                from swarmly.state.links import AssignLine as _AssignLine
+                for line, said in zip(lines, done):
+                    if not isinstance(line, _AssignLine) or not isinstance(said, str):
+                        continue
+                    if said.startswith("refused:") or " — " not in said:
+                        continue
+                    note = said.split(" — ", 1)[1].strip()
+                    if "effort " in note.lower() and (
+                            "lowered" in note.lower() or "ignored" in note.lower()):
+                        effort_notes.append(
+                            f"@{str(line.agent).lstrip('@')} on {line.ref}: {note}")
                 if out is not None:
                     out["refusals"] = list(refusals)
                 agents: List[str] = []
@@ -2056,6 +2084,7 @@ class StateLink:
                 out["applied"] = False
             return False
         await self._report_refusals(chat_id, thread_id, refusals, wake=wake)
+        await self._report_effort_notes(chat_id, thread_id, effort_notes)
         post_move = getattr(self.channel, "_post_move_refusal_card", None)
         if callable(post_move):
             for owner_tid, ref_s, title_s in move_cards:
@@ -2395,6 +2424,28 @@ class StateLink:
                 logger.warning("registry: could not wake the sender about the refusal",
                                exc_info=True)
 
+    async def _report_effort_notes(self, chat_id: int, thread_id: Optional[int],
+                                   notes: List[str]) -> None:
+        """Tell the topic (and the sender once) when an assignment effort was lowered/ignored."""
+        if not notes:
+            return
+        now = float(self.clock())
+        told = self.__dict__.setdefault("_effort_notes_told", {})
+        for stale in [key for key, at in told.items()
+                      if now - float(at or 0) >= self.REFUSAL_REPEAT_SECONDS]:
+            told.pop(stale, None)
+        key = (int(chat_id), thread_id, tuple(notes))
+        if key in told:
+            return
+        told[key] = now
+        notice = "\n".join(f"⚠️ Assignment effort: {note}" for note in notes)
+        send = getattr(self.channel, "send", None)
+        if callable(send):
+            try:
+                await send(notice, chat_id=chat_id, thread_id=thread_id, silent=True,
+                           notice=True, allow_when_frozen=True, address_peers=False)
+            except Exception:                      # noqa: BLE001 - shadow: never fatal
+                logger.warning("registry: could not post the effort note", exc_info=True)
     @staticmethod
     def _done_items(topic: Any, start: int) -> List[str]:
         """The items whose phase this change moved to ``done``, from the registry's history.
@@ -2872,6 +2923,9 @@ class StateLink:
                     link.status = "closed"
                     this_link = True
                 if this_link:
+                    for assignment in link.assignees:
+                        assignment.effort = ""
+                        assignment.effort_note = ""
                     link.updated_by, link.updated_at = by, stamp
             else:
                 if not self._latest_phase_is_done(topic, link.id):
@@ -3655,7 +3709,9 @@ class StateLink:
                 moved_refs.append(item.ref)
                 copied_assignees = [
                     Assignment(agent=a.agent, role=a.role,
-                               assigned_by=a.assigned_by, assigned_at=a.assigned_at)
+                               assigned_by=a.assigned_by, assigned_at=a.assigned_at,
+                               effort=getattr(a, "effort", ""),
+                               effort_note=getattr(a, "effort_note", ""))
                     for a in item.assignees
                 ]
                 item_key = self._github_item_key(item.ref)
@@ -4075,6 +4131,10 @@ class StateLink:
                     if phase != link.phase:
                         link.phase_at = stamp
                     link.phase, link.status = phase, status
+                    if link.role == "work" and (phase == "done" or status == "closed"):
+                        for assignment in link.assignees:
+                            assignment.effort = ""
+                            assignment.effort_note = ""
                     link.updated_by, link.updated_at = "github", stamp
                     changed += 1
                 if changed or relabels:

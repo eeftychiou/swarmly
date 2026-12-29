@@ -830,6 +830,22 @@ home naming that topic as a suggestion. With `home_coordination` off nothing cha
 plan timeout and message cap are code constants, not settings, so no new command or dashboard
 control is added.
 
+**Reasoning effort per assignment, up to the admin's maximum (#1070).** A coordinator may
+write `ASSIGN: @<bot> #<n> as developer effort <low|medium|high|xhigh|max>`; without the
+effort part nothing changes. The effort is stored on that assignment and applies only to that
+bot's turns on that item, ending when the item is done or reassigned. The admin sets a
+project maximum with `/project effort-max <key> [<level>|clear]` or the dashboard's
+**Max effort** control (same `CONTROL project.effort_max` line); until it is set, a coordinator
+can only choose the bot's current effort or lower. A request above the maximum is lowered to
+it and the coordinator is told in the topic; adapter rounding (dsh medium -> high, xhigh ->
+max; Codex has no max) is lowered so the level actually run never exceeds the maximum; an
+adapter without an effort setting ignores the effort and the assignment says so. The admin's
+own `/reasoning` choice in that topic always wins over an assignment. The effective effort
+(and any ignored note) is visible with the assignment in the topic table and the dashboard;
+an accepted #1069 plan's effort is applied when its item is assigned. With no new operational
+setting added beyond the project maximum, the command and dashboard control are the two doors
+required by AGENTS.md §6.
+
 **`PHASE: #N done` settles the item's owed rows (#603, #1012).** An authorized `PHASE: #N done` —
 the coordinator's line, applied by the lease holder, or the admin's `/phase #N done` — closes
 every row that names that item at once (progress, review/QA verdicts, merge, hand-off, CI,
@@ -1057,7 +1073,8 @@ cross-role rules so every turn's prompt stays compact:
 - **Control lines (stripped by the transport before posting):**
   - `NEW_TOPIC: #<n> <title>` — suggest a topic for a tracking issue (a card the admin taps Open to open; no topic opens by itself).
   - `LINK: <ref> [as work|reference|tracking] [— title]` — register a topic link (§11.3).
-  - `ASSIGN: @<bot> <ref|L1> as <role>` — assign a linked item to an agent.
+  - `ASSIGN: @<bot> <ref|L1> as <role>` — assign a linked item to an agent; a developer
+    assignment may add `effort <low|medium|high|xhigh|max>` (#1070).
   - `PHASE: <ref|L1> <phase>` — update item phase (`research`, `design`, `development`,
     `review`, `qa`, `done`, `blocked`). With `blocked`, an optional `— <reason>` is recorded
     on the work item as `blocked_on`.

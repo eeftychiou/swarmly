@@ -38,8 +38,8 @@ from swarmly.telegram import control_press as press_mod
 from swarmly.telegram import project_memory as pm
 from swarmly.telegram import role_rules
 from swarmly.telegram.authority import Principal, PrincipalKind
-from swarmly.telegram.projects import (archive_after_problem, project_key_for,
-                                       project_members, project_rules,
+from swarmly.telegram.projects import (archive_after_problem, normalize_effort_max,
+                                       project_key_for, project_members, project_rules,
                                        read_store_projects, repo_owner_name,
                                        repo_readable)
 from swarmly.telegram.snapshot import Snapshot
@@ -792,12 +792,17 @@ class DeskActions:
                 return self._answer(problem, refused=press_mod.ACTION_REFUSED,
                                     action=action, target=target)
         if action in ("project.monitor", "project.home_coordination",
-                      "project.archive_after"):
+                      "project.archive_after", "project.effort_max"):
             if not target or target.strip().lower() == "self":
                 return self._answer("that control needs a project; pick one from its card",
                                     refused=press_mod.TARGET, action=action, target=target)
             if action == "project.archive_after":
                 problem = archive_after_problem(value)
+                if problem:
+                    return self._answer(problem, refused=press_mod.ACTION_REFUSED,
+                                        action=action, target=target)
+            elif action == "project.effort_max":
+                _level, problem = normalize_effort_max(value)
                 if problem:
                     return self._answer(problem, refused=press_mod.ACTION_REFUSED,
                                         action=action, target=target)

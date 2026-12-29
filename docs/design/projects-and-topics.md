@@ -212,6 +212,19 @@ holder, desk or a configured exact coordinator (setup writers never override the
 so a forged record from another bot cannot inject rules, memory or a roster; oversized/invalid
 values are ignored on read, and a fact commit must be a hex object id before git sees it.
 
+**Per-assignment reasoning effort (slice 7, #1070).** A coordinator may add
+`effort <low|medium|high|xhigh|max>` to a developer `ASSIGN:` line. The effort lives on that
+assignment only and ends when the item is done or reassigned. The admin sets a project maximum
+with `/project effort-max <key> [<level>|clear]` or the dashboard's **Max effort** control
+(the same `CONTROL project.effort_max` line); until it is set, a coordinator can only choose
+the bot's current effort or lower. A value above the cap is lowered (and the coordinator is
+told in the topic); adapter rounding is lowered so the level actually run never exceeds the
+maximum; an adapter without an effort setting ignores it and the assignment says so. The
+admin's own `/reasoning` choice in that topic always wins over an assignment, and an accepted
+#1069 plan's effort is applied when its item is assigned. The effective effort and any
+ignored note appear with the assignment in the topic table and dashboard, and a lowered
+maximum clamps later turns too.
+
 **No bot opens a topic, the coordinator included (admin, 16 Dec).** Every past mix-up came from a bot deciding a new topic’s scope. On the card, the transport fills in the project (the source topic’s, picked by #811’s `_new_topic_project` logic), the agents (copied from the project) and the brief. The admin’s tap is the only decision. `REPORT_BACK` is unchanged.
 
 ### Cross-topic messages (#663)
