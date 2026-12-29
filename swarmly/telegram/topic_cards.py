@@ -53,6 +53,7 @@ HANDLED = "handled"
 
 OPEN_LABEL = "Open"
 APPROVE_LABEL = "Approve"
+APPROVE_ALL_LABEL = "Approve all"
 DISMISS_LABEL = "Dismiss"
 ORPHAN_LABEL = "Orphan topic"
 OPEN_TOPIC_LABEL = "Open topic"
@@ -144,6 +145,8 @@ class Card:
     owner: str = ""
     #: #1006: the approval card this topic-pick card belongs to, so its inbox link is one.
     parent_card_id: str = ""
+    #: #1071: a card listing a tracking issue offers "Approve all" for the items shown.
+    approve_all: bool = False
 
     @property
     def is_open(self) -> bool:
@@ -170,8 +173,8 @@ def parse_callback(data: str) -> Optional[Tuple[str, str, str]]:
         return None
     parts = text[len(PREFIX):].split(":")
     if len(parts) == 2 and parts[0] in (
-            "open", "dismiss", "approve", "continue", "stay", "refresh", "mv_go",
-            "mv_ref") and parts[1]:
+            "open", "dismiss", "approve", "approve_all", "continue", "stay", "refresh",
+            "mv_go", "mv_ref") and parts[1]:
         return parts[0], parts[1], ""
     if len(parts) == 3 and parts[0] in (
             "pick", "mv_item", "mv_tgt", "approve", "dismiss", "dup",
@@ -406,6 +409,12 @@ def keyboard(card: Card) -> List[List[Dict[str, Any]]]:
         # are never squeezed into one phone-width row.
         rows: List[List[Dict[str, Any]]] = []
         if card.is_open:
+            if getattr(card, "approve_all", False) \
+                    and getattr(card, "home_coordination", False):
+                rows.append([{
+                    "text": APPROVE_ALL_LABEL,
+                    "callback_data": callback_data("approve_all", card.id),
+                }])
             for index, item in enumerate(card.items):
                 state = str((card.item_states or {}).get(str(index)) or "")
                 if state in FINISHED_ITEM_STATES:
@@ -589,6 +598,7 @@ def card_to_dict(card: Card) -> Dict[str, Any]:
         "home_coordination": bool(card.home_coordination),
         "owner": str(card.owner or ""),
         "parent_card_id": str(card.parent_card_id or ""),
+        "approve_all": bool(card.approve_all),
     }
 
 
@@ -667,6 +677,7 @@ def card_from_dict(row: Any) -> Optional[Card]:
             home_coordination=bool(row.get("home_coordination", False)),
             owner=str(row.get("owner") or ""),
             parent_card_id=str(row.get("parent_card_id") or ""),
+            approve_all=bool(row.get("approve_all", False)),
         )
     except (TypeError, ValueError):
         return None

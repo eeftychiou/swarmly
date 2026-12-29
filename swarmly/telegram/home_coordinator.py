@@ -22,6 +22,10 @@ from swarmly.telegram.owed import item_of
 
 #: A waiting issue waits this long for a valid ROUTE line before code opens a new topic.
 ROUTE_TIMEOUT_SECONDS = 600.0
+#: Items without a tracking issue wait this long after the last tap before home is asked,
+#: and at most this long after the first tap (#1071).
+ROUTE_QUIET_SECONDS = 60.0
+ROUTE_MAX_WAIT_SECONDS = 180.0
 
 #: Home restarts its session by these limits, whichever comes first (#978).
 HOME_SESSION_IDLE_SECONDS = 1800.0
@@ -875,18 +879,32 @@ def route_candidates(channel: Any, project: Any, *, issue_title: str = "",
         if record is None:
             continue
         facts = _topic_facts(channel, project, home, thread, record, moment)
-        if len(facts["items"]) >= 3 or facts["blocked"]:
+        if facts["blocked"]:
             continue
         if facts["pct"] is not None and facts["pct"] >= 60:
             continue
         reasons: List[str] = []
+        same_tracking = False
         if origin_thread is not None and int(origin_thread) == int(thread):
             reasons.append("filed from this topic")
         for number in _tracking_numbers(record):
             if re.search(rf"#{number}\b", issue_text) \
                     or re.search(rf"/issues/{number}(?!\d)", issue_text, re.I):
                 reasons.append(f"same tracking issue #{number}")
+                same_tracking = True
                 break
+        item_count = len(facts["items"])
+        if same_tracking:
+            # #1071: a tracking issue's own topic counts only items being worked, not
+            # items waiting on dependencies or assignment.
+            checker = getattr(channel, "_work_is_being_worked", None)
+            store = getattr(getattr(channel, "state_link", None), "store", None)
+            if callable(checker) and store is not None:
+                item_count = sum(
+                    1 for link in record.get("links") or []
+                    if isinstance(link, dict) and checker(store, link, int(thread)))
+        if item_count >= 3:
+            continue
         topic_text = [str(record.get("subject") or "")]
         for link in record.get("links") or ():
             if not isinstance(link, dict):
@@ -902,7 +920,7 @@ def route_candidates(channel: Any, project: Any, *, issue_title: str = "",
                     else "session unknown (under 60% not confirmed)")
         out.append(
             f"«{facts['title']}» (topic {thread}) — " + "; ".join(reasons)
-            + f" · {len(facts['items'])} open work item(s) · {fullness}")
+            + f" · {item_count} open work item(s) · {fullness}")
     return out
 
 

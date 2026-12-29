@@ -125,6 +125,8 @@ A link with `role: work` is a **work item**: a piece of work the swarm assigns a
 | `phase` | enum `research`, `design`, `development`, `review`, `qa`, `done`, `blocked` | for `work` | lease holder | Where the work on this item stands. |
 | `phase_at` | ISO-8601 UTC | with `phase` | lease holder | When the phase last changed. |
 | `blocked_on` | string | with `blocked` | lease holder | What it waits for: another item's `id`, an agent, or `admin`. |
+| `depends_on` | list of string (`owner/repo#N`) | no | lease holder | #1071: open issues this work item waits for (`Depends on:`); cleared once they close and the coordinator is woken once. |
+| `deps_error` | string (one line, at most 240 characters) | no | lease holder | #1071: why the item's `Depends on:` line could not be used (circular or unreadable); reported to the coordinator. |
 | `assignees` | list of Assignment | for `work` | lease holder | Which agents work on it, and as what (below). Empty means unassigned: the coordinator sees it as open work. |
 | `updated_at` | ISO-8601 UTC | yes | transport | Last change to this link, any field. |
 | `updated_by` | string | yes | transport | Who made that change. |

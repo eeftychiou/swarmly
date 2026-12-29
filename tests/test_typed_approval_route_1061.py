@@ -100,7 +100,7 @@ class TypedApprovalTests(TypedApprovalRouteCase):
             self.assertEqual(req.get("home_thread"), HOME)
             await self.beat_route(
                 home, adapter,
-                f"ROUTE: #{ISSUE} new — Login fix | typed approval", now=self.clock() + 1)
+                f"ROUTE: #{ISSUE} new — Login fix | typed approval", now=self.clock() + 61)
             self.assertEqual(len(home.bot.created), 1, home.bot.created)
             self.assertIn("Login fix", home.bot.created[0][1])
             self.assertEqual(len(self.links(home)), 1)
@@ -127,7 +127,7 @@ class TypedApprovalTests(TypedApprovalRouteCase):
             await self.beat_route(
                 home, adapter,
                 f"ROUTE: #{PR} new — Review the PR | typed PR approval",
-                now=self.clock() + 1)
+                now=self.clock() + 61)
             self.assertEqual(len(home.bot.created), 1, home.bot.created)
             links = self.links(home, "pull", PR)
             self.assertEqual(len(links), 1, links)

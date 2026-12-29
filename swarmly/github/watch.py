@@ -2312,7 +2312,8 @@ class GitHubWatcher:
                                  text: str, issue_count: int = 0, pr_count: int = 0,
                                  chat_id: Optional[int] = None,
                                  thread_id: Optional[int] = None,
-                                 outcome: GitHubPollOutcome) -> bool:
+                                 outcome: GitHubPollOutcome,
+                                 approve_all: bool = False) -> bool:
         """Post one monitoring card through the channel (or a plain notice fallback)."""
         if self.channel is None:
             return False
@@ -2327,7 +2328,8 @@ class GitHubWatcher:
                     project=project, kind=kind, items=list(items),
                     issue_count=int(issue_count), pr_count=int(pr_count),
                     repo=str(project.repo or ""), text=text,
-                    chat_id=chat, thread_id=thread_id)
+                    chat_id=chat, thread_id=thread_id,
+                    approve_all=bool(approve_all))
                 outcome.monitor_cards += 1
                 return True
             except Exception:                          # noqa: BLE001 - fall back to a notice
@@ -2372,6 +2374,17 @@ class GitHubWatcher:
                 f"({getattr(reply, 'error', '') or 'no reason given'})")
             return False
         return True
+
+    def _is_tracking_issue_raw(self, raw: Dict[str, Any]) -> bool:
+        """Whether *raw* is a tracking issue: labelled, or a body with a task list (#1071)."""
+        if self._has_tracking_label(raw):
+            return True
+        try:
+            from swarmly.telegram.tracking import is_tracking_body
+            return is_tracking_body(str(raw.get("body") or ""),
+                                    int(raw.get("number") or 0))
+        except Exception:                          # noqa: BLE001 - unknown is not tracking
+            return False
 
     async def _poll_monitoring(self, project: Any, router: Optional[ProjectRouter],
                                outcome: GitHubPollOutcome) -> None:
@@ -2422,6 +2435,7 @@ class GitHubWatcher:
             self.state.monitor_seen[pkey] = sorted(seen | current)
         repo = str(getattr(project, "repo", "") or "")
         card_events: List[str] = []
+        card_has_tracking = False
         for detail, raw in issue_details:
             token, card_item, event = detail
             if token not in new_tokens:
@@ -2438,6 +2452,8 @@ class GitHubWatcher:
             if self._item_approved(repo, number):
                 continue
             card_events.append(event)
+            if self._is_tracking_issue_raw(raw):
+                card_has_tracking = True
         from swarmly.state import approvals as approvals_mod
         for detail, raw in pr_details:
             token, card_item, event = detail
@@ -2474,7 +2490,8 @@ class GitHubWatcher:
         text = self._approval_card_text(project, events)
         ok = await self._post_monitor_card(
             project, "approval", items=events, text=text,
-            chat_id=chat, thread_id=thread, outcome=outcome)
+            chat_id=chat, thread_id=thread, outcome=outcome,
+            approve_all=card_has_tracking)
         if ok:
             self.state.monitor_pending.pop(pkey, None)
         else:
