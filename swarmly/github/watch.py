@@ -2324,12 +2324,16 @@ class GitHubWatcher:
         hook = getattr(type(self.channel), "post_monitoring_card", None)
         if callable(hook):
             try:
-                await self.channel.post_monitoring_card(
+                kwargs = dict(
                     project=project, kind=kind, items=list(items),
                     issue_count=int(issue_count), pr_count=int(pr_count),
                     repo=str(project.repo or ""), text=text,
-                    chat_id=chat, thread_id=thread_id,
-                    approve_all=bool(approve_all))
+                    chat_id=chat, thread_id=thread_id)
+                # Keep the call signature backward-compatible for custom channel
+                # stand-ins that predate #1071's Approve all flag.
+                if approve_all:
+                    kwargs["approve_all"] = True
+                await self.channel.post_monitoring_card(**kwargs)
                 outcome.monitor_cards += 1
                 return True
             except Exception:                          # noqa: BLE001 - fall back to a notice
