@@ -3421,7 +3421,7 @@ class AgentChannel:
         if not args:
             current = self._effort_for(event)
             source = ("/reasoning" if key in self._efforts
-                      else "assignment" if self._assigned_effort_for_event(event)
+                      else "assignment" if self._turn_effort(event)
                       else "adapter.effort" if adapter.effort else "the CLI's default")
             return (f"{alias} reasons at {current or 'its CLI default effort'} here ({source}). "
                     f"The admin can set it with /reasoning@{self.config.identity.name} "

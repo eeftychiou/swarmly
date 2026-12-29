@@ -227,9 +227,14 @@ class RegistryOps:
         return link
 
     def _same_agent(self, one: str, other: str) -> bool:
-        if K.norm(one) == K.norm(other):
+        """Whether two agent names are the same bot: equal, or both published as the alias
+        or handle of one profile (never a merely shared name)."""
+        mine = K.norm(one).lstrip("@")
+        theirs = K.norm(other).lstrip("@")
+        if not mine or not theirs:
+            return False
+        if mine == theirs:
             return True
-        wanted = {K.norm(one), K.norm(other)} - {""}
         try:
             keys = list(self.store.keys("agent/"))
         except Exception:                          # noqa: BLE001 - no profiles, no alias
@@ -240,8 +245,9 @@ class RegistryOps:
             rec = self.store.read(key)
             if not isinstance(rec, dict):
                 continue
-            names = {K.norm(rec.get("alias") or ""), K.norm(rec.get("handle") or "")}
-            if names & wanted:
+            names = {K.norm(rec.get("alias") or "").lstrip("@"),
+                     K.norm(rec.get("handle") or "").lstrip("@")} - {""}
+            if mine in names and theirs in names:
                 return True
         return False
 

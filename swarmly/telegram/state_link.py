@@ -2034,7 +2034,7 @@ class StateLink:
                 for line, said in zip(lines, done):
                     if not isinstance(line, _AssignLine) or not isinstance(said, str):
                         continue
-                    if " — " not in said:
+                    if said.startswith("refused:") or " — " not in said:
                         continue
                     note = said.split(" — ", 1)[1].strip()
                     if "effort " in note.lower() and (

@@ -195,6 +195,59 @@ class AssignmentEffortTests(EffortCase):
 
         run(go())
 
+    def test_plan_effort_does_not_leak_to_another_profiled_bot(self):
+        self.make_channel("Hermes")
+        self.make_channel("Codex")
+        self.make_channel("Antigravity")
+
+        async def go():
+            store = await self.seed(approvals=[(REPO, 202), (REPO, 203)])
+            await self.seed_profile(store, "Antigravity", default_effort="medium")
+            await self.seed_profile(store, "Codex", default_effort="low")
+            # A plan naming Codex as developer with effort high.
+            await self.send_lines(
+                "Codex",
+                "PLAN: #202\n#202 @Codex as developer effort high",
+                thread_id=TOPIC, message_id=10)
+            self.adapters["Hermes"].replies = ["PLAN OK: #202"]
+            await self.beat("Hermes", now=self.clock() + 1)
+            await self.beat("Codex", now=self.clock() + 2)
+            self.assertEqual((store.read(plan_key(REPO, 202)) or {}).get("status"),
+                             "accepted")
+            # Assigning the item to another profiled bot without an effort must not pick
+            # up Codex's planned high just because both profiles exist. The assignment is
+            # written by link id, so the #1069 plan-agent check does not filter it first
+            # and the registry's own plan effort lookup is what runs.
+            link_id = str((self.link(store, 202) or {}).get("id") or "")
+            self.assertTrue(link_id, "the accepted plan did not link #202")
+            await self.assign_lines(
+                f"ASSIGN: @Antigravity {link_id} as developer", message_id=11)
+            row = self.assignee(store, 202, "Antigravity")
+            self.assertEqual(row.get("agent"), "Antigravity", row)
+            self.assertFalse(row.get("effort"), row)
+            self.assertFalse(row.get("effort_note"), row)
+            self.assertIsNone(self.turn_effort("Antigravity", self.turn_event(202)))
+            # The same bot named by alias in the plan and by its Telegram handle in the
+            # assignment still matches through its published profile.
+            await self.send_lines(
+                "Codex",
+                "PLAN: #203\n#203 @Codex as developer effort medium",
+                thread_id=TOPIC, message_id=20)
+            self.adapters["Hermes"].replies = ["PLAN OK: #203"]
+            await self.beat("Hermes", now=self.clock() + 3)
+            await self.beat("Codex", now=self.clock() + 4)
+            self.assertEqual((store.read(plan_key(REPO, 203)) or {}).get("status"),
+                             "accepted")
+            # Beating republishes Codex's profile from its own adapter; seed it again so
+            # it keeps the handle and the supported effort levels checked here.
+            await self.seed_profile(store, "Codex", default_effort="high")
+            await self.assign_lines(
+                "ASSIGN: @CodexBot #203 as developer", message_id=21)
+            codex_row = self.assignee(store, 203, "CodexBot")
+            self.assertEqual(codex_row.get("effort"), "medium", codex_row)
+
+        run(go())
+
 
 class MaxEffortTests(EffortCase):
     def test_project_max_by_command_lowers_above_max_and_tells_the_coordinator(self):
