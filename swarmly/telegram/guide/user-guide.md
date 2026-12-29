@@ -320,6 +320,23 @@ triggers one code survey whose draft facts appear in home. When the home coordin
 its successor posts its own cards for undecided items and the old cards change nothing. `check` warns when
 `limits.max_parallel_turns` is 1.
 
+Topic planners can also agree work together with a plan: a topic's coordinator proposes
+`PLAN: #<tracking issue or item>` with item lines `#<n> @<bot> as developer effort high` and
+optional `after #<m>`; an unapproved item is refused by name and the rest stay. Home sees the
+plan with the topic table and build records and answers `PLAN OK: #<n>` or a changed plan with
+one `REASON:` line. The topic may object once; home's next answer is final; at most four plan
+messages are allowed. Acceptance places the listed items in that topic (no `ROUTE:` line each),
+sets their order, and refuses a developer `ASSIGN:` that differs from the plan until a changed
+plan is accepted. Review, QA, security and questions need no plan. The plan is one post in the
+topic, edited in place, with no separate post in home. If home's coordinator is down its
+stand-in answers; with no answer in 10 minutes the plan post says so and only items home already
+placed there may start. A late answer changes only items not started. While `home_coordination`
+is on, a developer starts only in a topic where home placed the item by `ROUTE` or an accepted
+plan (or #1071 tracking placement), or where the admin asked for it; a coordinator's `LINK: ...
+as work` for an unplaced item becomes a request to home suggesting that topic. The 10-minute
+window and four-message cap are code constants, not settings (no new command or dashboard
+control); with `home_coordination` off nothing changes.
+
 ## Set admin rules and the shared project memory
 - Keywords: rules, project rules, project memory, memory versions, recheck, survey, facts, lessons, rules word for word
 - Commands: `/project rules <key> [<text>|clear]`, `/project memory <key> [show <n>|restore <n>]`
@@ -355,25 +372,6 @@ do, Decisions and why, Branch and open PRs, Risks), at most 1,500 characters, st
 shared store and copied in the home topic; it is an owed row until done, removed when the issue
 closes, and code builds it from the store, issue and PRs if the coordinator is frozen or does
 not answer in 10 minutes.
-
-## Plan work with home before it starts
-- Keywords: plan, PLAN OK, joint plan, order, effort, developer, placement, home decides
-A topic's coordinator proposes a plan in its own topic with `PLAN: #<tracking issue or item>`
-followed by item lines `#<n> @<bot> as developer effort high` and optional `after #<m>`; an
-unapproved item is refused by name and the rest stay. Home sees the plan with the topic table
-and the build records, and answers `PLAN OK: #<n>` or a changed plan with one `REASON:` line.
-The topic may object once; home's next answer is final, and at most four plan messages are
-allowed. Code stores the accepted plan; acceptance places the listed items in that topic (no
-`ROUTE:` line each), sets their order, and refuses a developer `ASSIGN:` that differs from the
-plan until a changed plan is accepted. Review, QA, security and questions need no plan. The
-plan is one post in the topic, edited in place, with no separate post in home. If home's
-coordinator is down its stand-in answers; with no answer in 10 minutes the plan post says so
-and only items home already placed there may start. A late answer changes only items not
-started. While `home_coordination` is on, a developer starts only in a topic where home placed
-the item by `ROUTE` or an accepted plan (or #1071 tracking placement), or where the admin asked
-for it; a coordinator's `LINK: ... as work` for an unplaced item becomes a request to home
-suggesting that topic. The 10-minute plan window and four-message cap are code constants, not
-settings (no new command or dashboard control); with `home_coordination` off nothing changes.
 
 ## Change runtime settings and use the dashboard
 - Keywords: model, reasoning, effort, parallel, runtime settings, settings, default, dashboard, settings form
