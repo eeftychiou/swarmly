@@ -798,6 +798,38 @@ them there. With `home_coordination` off none of this changes. The 60-second, 3-
 10-minute windows are code constants, not settings, so no new command or dashboard
 control is added.
 
+**Home and topic coordinators plan together; home decides (#1069).** A topic's coordinator
+proposes a plan in its own topic, one `PLAN:` block with one line per item:
+
+```
+PLAN: #<tracking issue or item>
+#<n> @<bot> as developer effort high
+#<m> @<bot> as developer effort medium after #<n>
+```
+
+An unapproved item is refused by name and the remaining items stay. Home receives the plan
+with the topic table and the #1067 build records (so it sees which bots are busy in other
+topics), and answers `PLAN OK: #<n>` or sends a changed plan (same item lines plus one
+`REASON:` line). The topic may object once with another `PLAN:` block; home's next answer is
+final. At most four plan messages are allowed per plan; a fifth is refused in code. Plan
+messages do not count toward the #982 three-exchange stop. Code stores the accepted plan and
+the topic's coordinator runs its own work from it. Home's acceptance places the listed items
+in that topic, so they need no `ROUTE:` line each; the plan sets their order, and a step does
+not start before its `Depends on:` items are closed or earlier `after` items are done.
+`ASSIGN:` for a developer that differs from the accepted plan is refused with the reason
+until a changed plan is accepted; review, QA, security and questions need no plan. The plan is
+one post in the topic, edited in place, and adds no separate post in home. When home's
+coordinator is down its recorded stand-in answers. Without an answer in 10 minutes the plan
+post says so, only items home already placed in that topic may start, and unplaced items keep
+the existing 10-minute `ROUTE:` rule. A late answer changes only items that have not started.
+Two topics planning the same bot at once are both shown to home so it can order them. While
+`home_coordination` is on, a developer starts an item only in a topic where home placed it by
+`ROUTE` or an accepted plan (or #1071 tracking placement), unless the admin asked for it in
+that topic; a coordinator's `LINK: ... as work` for an unplaced item becomes a request to
+home naming that topic as a suggestion. With `home_coordination` off nothing changes. The
+plan timeout and message cap are code constants, not settings, so no new command or dashboard
+control is added.
+
 **`PHASE: #N done` settles the item's owed rows (#603, #1012).** An authorized `PHASE: #N done` —
 the coordinator's line, applied by the lease holder, or the admin's `/phase #N done` — closes
 every row that names that item at once (progress, review/QA verdicts, merge, hand-off, CI,

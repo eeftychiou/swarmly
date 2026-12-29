@@ -107,6 +107,7 @@ from swarmly.telegram import project_brief
 from swarmly.telegram import project_memory as pm
 from swarmly.telegram import home_coordinator as hc
 from swarmly.telegram import tracking as tracking_mod
+from swarmly.telegram import plans as plans_mod
 from swarmly.telegram import topic_archive as ta
 from swarmly.telegram import role_rules
 from swarmly.telegram import usage as usage_mod
@@ -17306,6 +17307,14 @@ class AgentChannel:
                 and not getattr(event, "from_model", False)
                 and self._is_admin_event(event)):
             try:
+                await self._note_admin_placement(event)
+            except Exception:                      # noqa: BLE001 - fails closed
+                logger.warning("placement: admin request check failed", exc_info=True)
+            try:
+                await self._process_admin_plan_text(event, event.text or "")
+            except Exception:                      # noqa: BLE001 - fails closed
+                logger.warning("plan: admin plan override failed", exc_info=True)
+            try:
                 await self._early_start_from_admin(event)
             except Exception:                      # noqa: BLE001 - fails closed
                 logger.warning("tracking: early-start check failed", exc_info=True)
@@ -20454,6 +20463,9 @@ class AgentChannel:
                     # #982: the coordinator's INSTRUCT/HANDOVER/REPORT lines.
                     await self._process_message_reply_text(
                         event.chat_id, event.thread_id, event, reply.text)
+                    # #1069: joint PLAN lines and PLAN OK answers.
+                    await self._process_plan_reply_text(
+                        event.chat_id, event.thread_id, event, reply.text)
             if reply is None:
                 logger.info("turn end: message %s, no reply (%.1fs)", event.message_id,
                             time.monotonic() - started)
@@ -20787,7 +20799,8 @@ class AgentChannel:
                               or hc.parse_filed_lines(reply.text or "")
                               or hc.parse_detail_lines(reply.text or "")
                               or ta.parse_archive_lines(reply.text or "")
-                              or ta.parse_restore_lines(reply.text or ""))
+                              or ta.parse_restore_lines(reply.text or "")
+                              or plans_mod.parse_plan_lines(reply.text or "")[0])
         acted = ((event.author_is_bot and bool(raw_reply)
                   and not is_silent_reply(raw_reply)
                   and NO_REPLY not in (reply.text or "").upper())
@@ -20795,6 +20808,7 @@ class AgentChannel:
         body = hc.strip_detail_lines(hc.strip_filed_lines(
             hc.strip_route_lines(reply.text or "")))
         body = ta.strip_restore_lines(ta.strip_archive_lines(body))
+        body = plans_mod.strip_plan_lines(body)
         from swarmly.state.links import strip_subject_lines
         body = strip_subject_lines(body)
         body = self.apply_wake_lines(body, event)
@@ -28444,7 +28458,8 @@ class AgentChannel:
                                 tracking_title: str = "",
                                 depends_on: Optional[List[str]] = None,
                                 deps_error: str = "",
-                                wake: bool = True
+                                wake: bool = True,
+                                placement: str = "route"
                                 ) -> Tuple[bool, str, Optional[int], str]:
         home = int(self.config.identity.home_channel_id or 0)
         from swarmly.state import approvals as approvals_mod
@@ -28527,7 +28542,8 @@ class AgentChannel:
             if current != thread_id:
                 ok, msg = await self.state_link.link_work_item(
                     thread_id, ref, title=title_text, by=by, reason=reason,
-                    depends_on=list(depends_on or []), deps_error=deps_error)
+                    depends_on=list(depends_on or []), deps_error=deps_error,
+                    placement=placement)
                 if not ok:
                     return False, msg, thread_id, name
         await self.state_link.clear_waiting(repo, number)
@@ -28700,7 +28716,8 @@ class AgentChannel:
                     agent = str(builder.get("agent") or "a developer").strip()
                     ok, msg = await self.state_link.link_work_item(
                         tid, ref, title=link_title, by=by,
-                        reason=f"{agent} is already building it there")
+                        reason=f"{agent} is already building it there",
+                        placement="builder")
                     if ok:
                         await approvals_mod.clear_waiting(store, repo_s, num)
                         await self._clear_route_state(store, repo_s, num)
@@ -28870,7 +28887,8 @@ class AgentChannel:
                 agent = str(builder.get("agent") or "a developer").strip()
                 reason_text = f"{agent} is already building it there"
                 ok, msg = await self.state_link.link_work_item(
-                    tid, ref, title=link_title, by=by, reason=reason_text)
+                    tid, ref, title=link_title, by=by, reason=reason_text,
+                    placement="builder")
                 if ok:
                     await self.state_link.clear_waiting(repo, number)
                     await self._clear_route_state(self.state_link.store, repo, number)
@@ -28982,7 +29000,7 @@ class AgentChannel:
                 project, repo, number, title, ref, kind=kind,
                 existing_work=existing, by=by,
                 source_chat=card.chat_id, source_thread=card.thread_id,
-                reason="the admin chose a new topic", **dep_kw)
+                reason="the admin chose a new topic", placement="admin", **dep_kw)
             if not ok:
                 if not approvals_mod.is_approved(self.state_link.store, repo, number):
                     await self.state_link.clear_waiting(repo, number)
@@ -29045,7 +29063,8 @@ class AgentChannel:
                 target_chat=int(home), target_tid=int(target_tid), number=int(number),
                 title=link_title, ref=ref, by=by, reason=reason)
             ok, msg = await self.state_link.link_work_item(
-                target_tid, ref, title=link_title, by=by, reason=reason)
+                target_tid, ref, title=link_title, by=by, reason=reason,
+                placement="admin")
             if not ok:
                 await self._drop_start_owed(start_row)
                 return msg
@@ -31607,7 +31626,8 @@ class AgentChannel:
                                    start_if_ready: bool = True,
                                    notice_label: str = "",
                                    tracking_ref: str = "",
-                                   tracking_title: str = "") -> Tuple[bool, str]:
+                                   tracking_title: str = "",
+                                   placement: str = "") -> Tuple[bool, str]:
         store = self._message_store()
         if store is None:
             return False, "no shared store"
@@ -31627,7 +31647,8 @@ class AgentChannel:
             ok, msg = await self.state_link.link_work_item(
                 int(tid), ref, title=link_title, by=by, reason=reason,
                 depends_on=list(deps.get("depends") or []),
-                deps_error=str(deps.get("error") or ""))
+                deps_error=str(deps.get("error") or ""),
+                placement=placement)
             if not ok:
                 return False, msg
             if deps.get("error"):
@@ -31645,7 +31666,7 @@ class AgentChannel:
             return True, "waiting"
         ok, msg = await self.state_link.link_work_item(
             int(tid), ref, title=link_title, by=by, reason=reason,
-            depends_on=[], deps_error="")
+            depends_on=[], deps_error="", placement=placement)
         if not ok:
             return False, msg
         if notice_label:
@@ -31700,7 +31721,7 @@ class AgentChannel:
             ok, msg = await self._link_item_with_deps(
                 project, repo, number, kind, title, ref, int(existing_tid), by=by,
                 reason=reason or f"step of tracking issue #{t_num}",
-                start_if_ready=True, notice_label=notice)
+                start_if_ready=True, notice_label=notice, placement="tracking")
             if not ok:
                 return False, msg
             await self.state_link.clear_waiting(repo, number)
@@ -31743,7 +31764,7 @@ class AgentChannel:
             tracking_ref=t_ref, tracking_title=t_title,
             depends_on=list(deps.get("depends") or []),
             deps_error=str(deps.get("error") or ""),
-            wake=not waiting)
+            wake=not waiting, placement="tracking")
         if not ok:
             return False, msg
         await self._clear_route_state(store, repo, number)
@@ -31752,6 +31773,1243 @@ class AgentChannel:
             return True, (f"Approved; {msg} under tracking issue #{t_num}; "
                           f"#{int(number)} waits for its dependencies.")
         return True, f"Approved; {msg} under tracking issue #{t_num}."
+
+    # -- #1069: joint plans between a topic coordinator and home ---------------------------
+    def _plan_lock(self) -> asyncio.Lock:
+        lock = self.__dict__.get("_plan_state_lock")
+        if not isinstance(lock, asyncio.Lock):
+            lock = asyncio.Lock()
+            self._plan_state_lock = lock
+        return lock
+
+    def _plan_project(self, chat_id: Any, thread_id: Any) -> Optional[Any]:
+        try:
+            return self._project_owning_topic(int(chat_id), int(thread_id))
+        except Exception:                          # noqa: BLE001
+            return None
+
+    def _resolve_plan_ref(self, token: str, repo_default: str) -> Optional[Tuple[str, int, str]]:
+        from swarmly.state.links import parse_ref
+        from swarmly.state.approvals import parse_github_item
+        raw = str(token or "").strip().strip("<>")
+        if not raw:
+            return None
+        parsed = parse_ref(raw, repo=repo_default or None)
+        if parsed is None or parsed.provider != "github":
+            return None
+        item = parse_github_item(parsed.ref)
+        if item is None:
+            return None
+        return str(item[0]).lower(), int(item[1]), parsed.ref
+
+    def _resolve_plan_agent(self, agent: str) -> str:
+        from swarmly.telegram import builds as builds_mod
+        raw = str(agent or "").strip().lstrip("@")
+        if not raw:
+            return ""
+        try:
+            return str(builds_mod._alias_for(self, raw) or raw)
+        except Exception:                          # noqa: BLE001
+            return raw
+
+    def _plan_member_aliases(self, project: Any) -> Dict[str, str]:
+        out: Dict[str, str] = {}
+        members = getattr(project, "members", None) or {}
+        for alias in members:
+            out[K.norm(alias)] = str(alias)
+        return out
+
+    async def _normalize_plan_items(self, raw_items: List[Dict[str, Any]], *,
+                                    project: Any, store: Any
+                                    ) -> Tuple[List[Dict[str, Any]], List[str], List[str]]:
+        from swarmly.state import approvals as approvals_mod
+        repo_default = str(getattr(project, "repo", "") or "").strip().lower()
+        items: List[Dict[str, Any]] = []
+        refused: List[str] = []
+        errors: List[str] = []
+        for raw in raw_items or []:
+            if not isinstance(raw, dict):
+                continue
+            resolved = self._resolve_plan_ref(str(raw.get("ref") or ""), repo_default)
+            if resolved is None:
+                refused.append(str(raw.get("ref") or "?"))
+                continue
+            repo, number, url = resolved
+            if repo != repo_default:
+                refused.append(f"{repo}#{number}")
+                continue
+            try:
+                approved = approvals_mod.is_approved(store, repo, number)
+            except Exception:                      # noqa: BLE001 - fail closed
+                approved = False
+            if not approved:
+                refused.append(f"#{number}")
+                continue
+            agent = self._resolve_plan_agent(str(raw.get("agent") or ""))
+            if not agent:
+                errors.append(f"#{number}: missing developer")
+                continue
+            after: List[str] = []
+            for token in raw.get("after") or []:
+                dep = self._resolve_plan_ref(str(token), repo_default)
+                if dep is None:
+                    errors.append(f"#{number}: could not read after {token!r}")
+                    continue
+                if (dep[0], dep[1]) == (repo, number):
+                    errors.append(f"#{number}: cannot wait for itself")
+                    continue
+                norm = f"{dep[0]}#{dep[1]}"
+                if norm not in after:
+                    after.append(norm)
+            title = ""
+            info = await self._gh_issue_info(repo, number)
+            if isinstance(info, dict):
+                title = str(info.get("title") or "").strip()
+            items.append({
+                "repo": repo, "number": number, "ref": url,
+                "title": title or f"#{number}", "agent": agent,
+                "role": str(raw.get("role") or "developer").strip().lower() or "developer",
+                "effort": str(raw.get("effort") or "default").strip().lower() or "default",
+                "after": after,
+            })
+        return items, refused, errors
+
+    async def _save_plan_record(self, store: Any, plan: Dict[str, Any]) -> bool:
+        from swarmly.state import keys as K
+        plan["updated_at"] = self._message_clock()
+        try:
+            result = await store.write(K.plan(str(plan.get("repo") or ""),
+                                              int(plan.get("number") or 0)), plan)
+            return bool(getattr(result, "applied", result))
+        except Exception:                          # noqa: BLE001
+            logger.warning("plan: could not save plan %s#%s", plan.get("repo"),
+                           plan.get("number"), exc_info=True)
+            return False
+
+    async def _post_or_edit_plan_post(self, plan: Dict[str, Any]) -> Optional[int]:
+        """One plan post in the topic, edited in place; never posted in home (#1069)."""
+        chat = int(plan.get("topic_chat") or 0)
+        thread = plan.get("topic_thread")
+        if not chat or thread is None:
+            return None
+        text = plans_mod.render_plan_post(plan)
+        bot = getattr(self, "bot", None)
+        paced = getattr(self, "_paced_bot_call", None)
+        post_id = plan.get("post_message_id")
+        if post_id is not None:
+            owner = str(plan.get("post_owner") or "").strip()
+            if owner and K.norm(owner) != K.norm(self.config.identity.alias):
+                return int(post_id)            # the bot that posted it edits it
+            edit = getattr(bot, "edit_message_text", None) if bot is not None else None
+            if callable(edit):
+                kwargs = dict(chat_id=chat, message_id=int(post_id),
+                              text=self.format_outgoing(text),
+                              disable_web_page_preview=True)
+                try:
+                    if callable(paced):
+                        await paced(edit, **kwargs)
+                    else:
+                        await edit(**kwargs)
+                except Exception:                  # noqa: BLE001 - owner may edit later
+                    logger.debug("plan: could not edit plan post %s", post_id,
+                                 exc_info=True)
+            return int(post_id)
+        mid: Any = None
+        send_fn = getattr(bot, "send_message", None) if bot is not None else None
+        if callable(send_fn):
+            kwargs = dict(chat_id=chat, message_thread_id=int(thread),
+                          text=self.format_outgoing(text),
+                          disable_web_page_preview=True)
+            try:
+                if callable(paced):
+                    sent = await paced(send_fn, **kwargs)
+                else:
+                    sent = await send_fn(**kwargs)
+                mid = getattr(sent, "message_id", None)
+            except Exception:                      # noqa: BLE001 - fallback below
+                logger.warning("plan: could not post the plan in topic %s", thread,
+                               exc_info=True)
+                mid = None
+        if mid is None:
+            try:
+                mid = await self.send(text, chat_id=chat, thread_id=int(thread),
+                                      notice=True, allow_when_frozen=True,
+                                      address_peers=False, silent=True,
+                                      return_message_id=True)
+            except Exception:                      # noqa: BLE001
+                mid = None
+        if mid is not None:
+            plan["post_message_id"] = int(mid)
+            plan["post_owner"] = str(self.config.identity.alias or "")
+            return int(mid)
+        return None
+
+    async def _edit_plan_post(self, plan: Dict[str, Any]) -> bool:
+        from swarmly.state import keys as K
+        post_id = plan.get("post_message_id")
+        if post_id is None:
+            return False
+        owner = str(plan.get("post_owner") or "").strip()
+        if owner and K.norm(owner) != K.norm(self.config.identity.alias):
+            return False
+        chat = int(plan.get("topic_chat") or 0)
+        bot = getattr(self, "bot", None)
+        edit = getattr(bot, "edit_message_text", None) if bot is not None else None
+        if not chat or not callable(edit):
+            return False
+        paced = getattr(self, "_paced_bot_call", None)
+        kwargs = dict(chat_id=chat, message_id=int(post_id),
+                      text=self.format_outgoing(plans_mod.render_plan_post(plan)),
+                      disable_web_page_preview=True)
+        try:
+            if callable(paced):
+                await paced(edit, **kwargs)
+            else:
+                await edit(**kwargs)
+            return True
+        except Exception:                          # noqa: BLE001 - owner retries later
+            logger.debug("plan: could not edit plan post %s", post_id, exc_info=True)
+            return False
+
+    async def _send_plan_protocol_message(self, store: Any, plan: Dict[str, Any], *,
+                                          kind: str, action: str = "",
+                                          reason: str = "") -> Optional[str]:
+        from swarmly.state import keys as K
+        sender = str(self.config.identity.alias or "").strip()
+        if not sender:
+            return None
+        if kind == plans_mod.PLAN:
+            home_chat = int(plan.get("home_chat") or 0)
+            home_thread = plan.get("home_thread")
+            target_chat, target_thread = home_chat, home_thread
+            source_chat, source_thread = plan.get("topic_chat"), plan.get("topic_thread")
+            target = ""
+            try:
+                target = str(self.routing_coordinator(home_chat, int(home_thread))
+                             or "").strip()
+            except Exception:                      # noqa: BLE001
+                target = ""
+            if not target:
+                target = str(plan.get("home_coordinator") or "").strip()
+            target_title = self._topic_title(home_chat, home_thread) if home_thread is not None else "home"
+        else:
+            tchat = int(plan.get("topic_chat") or 0)
+            tthread = plan.get("topic_thread")
+            target_chat, target_thread = tchat, tthread
+            source_chat, source_thread = plan.get("home_chat"), plan.get("home_thread")
+            target = ""
+            try:
+                target = str(self.routing_coordinator(tchat, int(tthread))
+                             or "").strip()
+            except Exception:                      # noqa: BLE001
+                target = ""
+            if not target:
+                target = str(plan.get("topic_coordinator") or "").strip()
+            target_title = str(plan.get("topic_title") or "")
+        if not target:
+            return None
+        message_id = uuid.uuid4().hex[:16]
+        key = K.message(sender, message_id)
+        record = {
+            "id": message_id, "kind": kind, "from": sender, "to": target,
+            "repo": str(plan.get("repo") or ""),
+            "number": int(plan.get("number") or 0),
+            "issue": f"{plan.get('repo')}#{plan.get('number')}",
+            "text": plans_mod.format_plan_lines(
+                list(plan.get("items") or []),
+                default_repo=str(plan.get("repo") or "")),
+            "items": list(plan.get("items") or []),
+            "plan_action": str(action or ""), "reason": str(reason or ""),
+            "project": str(plan.get("project") or ""),
+            "source_chat": source_chat, "source_thread": source_thread,
+            "target_chat": int(target_chat) if target_chat is not None else None,
+            "target_thread": target_thread, "target_title": target_title,
+            "created_at": self._clock(),
+        }
+        try:
+            result = await store.write(key, record)
+            if not getattr(result, "applied", result):
+                return None
+        except Exception:                          # noqa: BLE001
+            logger.warning("plan: could not queue %s for %s", kind, target, exc_info=True)
+            return None
+        if kind == plans_mod.PLAN:
+            plan["request_id"] = message_id
+            plan["home_coordinator"] = target
+        else:
+            plan["answer_message_id"] = message_id
+            plan["answered_by"] = sender
+        if K.norm(target) == K.norm(sender):
+            self._schedule_message_delivery()
+        return message_id
+
+    def _plan_home_prompt(self, store: Any, plan: Dict[str, Any]) -> str:
+        from swarmly.state import keys as K
+        from swarmly.telegram import builds as builds_mod
+        project = self.effective_projects().get(str(plan.get("project") or ""))
+        if project is None:
+            return ""
+        repo = str(plan.get("repo") or "")
+        number = int(plan.get("number") or 0)
+        tid = plan.get("topic_thread")
+        title = str(plan.get("topic_title") or f"topic {tid}")
+        lines = [
+            "A topic coordinator proposed a joint plan. Home has the final say on the "
+            "order, developers, effort and placement; a plan never approves an item.",
+            f"PLAN: #{number} — topic {tid} «{safe_title(title)}» "
+            f"(project {getattr(project, 'key', '')}, {repo})",
+            plans_mod.format_plan_lines(list(plan.get("items") or []), default_repo=repo),
+        ]
+        if plan.get("reason"):
+            lines.append(f"Reason from the topic: {plan.get('reason')}")
+        if plan.get("status") == "pending_home" and plan.get("objected"):
+            lines.append("The topic has objected once; your next answer is final.")
+        table = hc.render_topic_table(self, project, now=self._message_clock())
+        lines.append("Topic table:\n" + table)
+        build_lines: List[str] = []
+        try:
+            build_keys = list(store.keys(K.BUILD_PREFIX))
+        except Exception:                          # noqa: BLE001
+            build_keys = []
+        for bkey in build_keys:
+            if K.build_of(bkey) is None:
+                continue
+            rec = store.read(bkey)
+            if not isinstance(rec, dict):
+                continue
+            try:
+                build_lines.append(
+                    f"- {builds_mod.describe_record(rec)} in "
+                    f"{builds_mod._topic_phrase(self, rec)}")
+            except Exception:                      # noqa: BLE001
+                continue
+        lines.append("Build records (#1067):\n" +
+                     ("\n".join(build_lines) if build_lines else "- none"))
+        other: List[str] = []
+        try:
+            plan_keys = list(store.keys(K.PLAN_PREFIX))
+        except Exception:                          # noqa: BLE001
+            plan_keys = []
+        for pkey in plan_keys:
+            parsed_plan = K.plan_of(pkey)
+            if parsed_plan is None or parsed_plan == (
+                    repo, number):
+                continue
+            rec = store.read(pkey)
+            if not isinstance(rec, dict):
+                continue
+            if str(rec.get("status") or "") not in ("pending_home", "pending_topic"):
+                continue
+            if str(rec.get("project") or "") != str(getattr(project, "key", "") or ""):
+                continue
+            other.append(
+                f"- PLAN: #{int(rec.get('number') or 0)} in topic "
+                f"{rec.get('topic_thread')} «{safe_title(str(rec.get('topic_title') or ''))}»\n"
+                + plans_mod.format_plan_lines(list(rec.get("items") or []),
+                                              default_repo=str(rec.get("repo") or "")))
+        if other:
+            lines.append("Other plans waiting for your answer (same bot or order?):\n"
+                         + "\n".join(other))
+        lines.append(
+            f"Reply with `PLAN OK: #{number}` to accept, or send a changed plan: "
+            f"`PLAN: #{number}` followed by the item lines and one `REASON: <one reason>` "
+            "line. You may answer several plans in one reply with one line per plan.")
+        return "\n\n".join(lines)
+
+    def _plan_topic_answer_prompt(self, plan: Dict[str, Any], action: str,
+                                  reason: str = "") -> str:
+        number = int(plan.get("number") or 0)
+        repo = str(plan.get("repo") or "")
+        body = plans_mod.format_plan_lines(list(plan.get("items") or []),
+                                           default_repo=repo)
+        if action == "ok":
+            head = (f"PLAN OK: #{number} — home accepted the plan. "
+                    "Run the work in this topic; home placed the listed items here.")
+            if reason:
+                head += f" Home's note: {reason}"
+            return head + "\n" + body
+        if action in ("changed", "final"):
+            if action == "final":
+                head = (f"PLAN: #{number} — home's answer is final; this changed plan is "
+                        f"accepted. Reason: {reason or 'home decided'}.")
+            else:
+                head = (f"PLAN: #{number} — home changed the plan. Reason: "
+                        f"{reason or 'home decided'}. You may object once by replying "
+                        "with `PLAN: #" + str(number) + "`, the item lines and a "
+                        "`REASON:` line; without a PLAN line the changed plan is accepted.")
+            return head + "\n" + body
+        return f"PLAN: #{number}\n{body}"
+
+    def _plan_work_link(self, store: Any, tid: int, repo: str, number: int) -> Optional[Dict[str, Any]]:
+        try:
+            rec = store.read(K.topic(int(tid))) or {}
+        except Exception:                          # noqa: BLE001
+            return None
+        if not isinstance(rec, dict):
+            return None
+        want = (str(repo or "").lower(), int(number))
+        for link in rec.get("links") or ():
+            if not isinstance(link, dict) or str(link.get("role") or "") != "work":
+                continue
+            if self.state_link._github_item_key(link.get("ref")) == want:
+                return link
+        return None
+
+    def _plan_item_started(self, store: Any, repo: str, number: int) -> bool:
+        from swarmly.state import keys as K
+        try:
+            rec = store.read(K.build(repo.lower(), int(number)))
+        except Exception:                          # noqa: BLE001
+            rec = None
+        if isinstance(rec, dict):
+            return True
+        want = (str(repo or "").lower(), int(number))
+        try:
+            keys = list(store.keys("topic/"))
+        except Exception:                          # noqa: BLE001
+            return False
+        for key in keys:
+            place = K.topic_of(key)
+            if place is None or place[1] is not None:
+                continue
+            data = store.read(key) or {}
+            if not isinstance(data, dict):
+                continue
+            for link in data.get("links") or ():
+                if not isinstance(link, dict) or str(link.get("role") or "") != "work":
+                    continue
+                if self.state_link._github_item_key(link.get("ref")) != want:
+                    continue
+                if str(link.get("status") or "open") != "open":
+                    return True
+                if link.get("assignees"):
+                    return True
+                if str(link.get("phase") or "development").lower() not in (
+                        "", "development"):
+                    return True
+        return False
+
+    async def _apply_accepted_plan(self, store: Any, plan: Dict[str, Any], *,
+                                   late: bool = False) -> None:
+        from swarmly.state import approvals as approvals_mod
+        if not store.holds_lease():
+            # Placing work links is the lease holder's write; the holder's next beat
+            # applies this accepted plan (see _plans_tick).
+            plan["place_pending"] = True
+            await self._save_plan_record(store, plan)
+            return
+        repo = str(plan.get("repo") or "").strip().lower()
+        tid = int(plan.get("topic_thread") or 0)
+        project = self.effective_projects().get(str(plan.get("project") or "")) \
+            or self._project_owning_topic(plan.get("topic_chat"), tid)
+        if project is None or tid <= 0 or not repo:
+            return
+        refused: List[str] = []
+        by = str(self.config.identity.alias or "home")
+        for item in plan.get("items") or ():
+            if not isinstance(item, dict):
+                continue
+            repo_i = str(item.get("repo") or repo).lower()
+            try:
+                num = int(item.get("number") or 0)
+            except (TypeError, ValueError):
+                continue
+            if num <= 0:
+                continue
+            try:
+                approved = approvals_mod.is_approved(store, repo_i, num)
+            except Exception:                      # noqa: BLE001
+                approved = False
+            if not approved:
+                refused.append(f"#{num}")
+                continue
+            if late and self._plan_item_started(store, repo_i, num):
+                continue                           # late answer changes no started item
+            item_kind = ("pr" if "/pull/" in str(item.get("ref") or "") else "issue")
+            ref = self._issue_ref(repo_i, num, item_kind)
+            existing = self._plan_work_link(store, tid, repo_i, num)
+            if existing is not None:
+                placement = str(existing.get("placement") or "").strip().lower()
+                if placement not in ("route", "plan", "tracking", "admin", "builder"):
+                    try:
+                        await self.state_link.link_work_item(
+                            tid, ref, title=str(item.get("title") or f"#{num}"),
+                            by=by, reason="accepted plan", placement="plan")
+                    except Exception:              # noqa: BLE001
+                        logger.warning("plan: could not mark %s#%s placed", repo_i, num,
+                                       exc_info=True)
+                continue
+            owner = None
+            try:
+                owner = self.state_link.open_work_topic(ref)
+            except Exception:                      # noqa: BLE001
+                owner = None
+            if owner is not None and int(owner) != tid:
+                try:
+                    await self.state_link.move_work_item(
+                        int(owner), tid, ref, by=by, reason="accepted plan")
+                except Exception:                  # noqa: BLE001
+                    logger.warning("plan: could not move %s#%s to topic %s",
+                                   repo_i, num, tid, exc_info=True)
+                continue
+            ok, msg = await self._link_item_with_deps(
+                project, repo_i, num, item_kind, str(item.get("title") or f"#{num}"),
+                ref, tid, by=by, reason="accepted plan", start_if_ready=True,
+                placement="plan")
+            if not ok:
+                logger.warning("plan: could not place %s#%s in topic %s: %s",
+                               repo_i, num, tid, msg)
+        if refused:
+            await self._send_message_notice(
+                "⚠️ PLAN refused unapproved item(s): " + ", ".join(refused), None,
+                chat_id=plan.get("topic_chat"), thread_id=plan.get("topic_thread"))
+
+    def _plan_locations(self, plan: Dict[str, Any]) -> Tuple[Any, Any]:
+        return (plan.get("topic_chat"), plan.get("topic_thread"))
+
+    async def _plan_topic_directive(self, store: Any, event: Any,
+                                    directive: Any, *, admin_override: bool = False
+                                    ) -> int:
+        from swarmly.state import keys as K
+        from swarmly.state.records import now_iso
+        chat_id = int(event.chat_id)
+        thread_id = int(event.thread_id)
+        project = self._plan_project(chat_id, thread_id)
+        if project is None or not project_home_coordination(project):
+            return 0
+        if admin_override and not store.holds_lease():
+            # Admin plan placement writes work links; only the lease holder applies it
+            # (every bot sees the admin message, the holder records the plan once).
+            return 0
+        if not admin_override:
+            me_norm = K.norm(self.config.identity.alias)
+            current = ""
+            try:
+                current = str(self.routing_coordinator(chat_id, thread_id) or "")
+            except Exception:                      # noqa: BLE001
+                current = ""
+            if not current or K.norm(current) != me_norm:
+                await self._send_message_notice(
+                    f"⚠️ PLAN {directive.ref} refused: only the topic's coordinator can "
+                    "send or object to a plan.", event)
+                return 0
+        repo_default = str(getattr(project, "repo", "") or "").lower()
+        resolved = self._resolve_plan_ref(directive.ref, repo_default)
+        if resolved is None:
+            await self._send_message_notice(
+                f"⚠️ PLAN needs an issue reference in this project: {directive.ref}",
+                event)
+            return 0
+        repo, number, _url = resolved
+        if repo != repo_default:
+            await self._send_message_notice(
+                f"⚠️ PLAN #{number} is not in this project ({repo_default}).", event)
+            return 0
+        key = K.plan(repo, number)
+        existing = store.read(key)
+        if isinstance(existing, dict):
+            try:
+                if int(existing.get("topic_thread") or 0) != thread_id \
+                        or int(existing.get("topic_chat") or 0) != chat_id:
+                    await self._send_message_notice(
+                        f"⚠️ PLAN #{number} already belongs to another topic.", event)
+                    return 0
+            except (TypeError, ValueError):
+                pass
+        if directive.kind == "ok" and not admin_override:
+            await self._send_message_notice(
+                f"⚠️ PLAN OK #{number} is home's answer; only home sends it.", event)
+            return 0
+        if not admin_override and isinstance(existing, dict):
+            messages = int(existing.get("messages") or 0)
+            if messages >= plans_mod.MAX_MESSAGES:
+                await self._send_message_notice(
+                    f"⚠️ PLAN #{number} refused: four messages already; the admin must "
+                    "decide.", event)
+                return 0
+            if str(existing.get("status") or "") == "pending_topic" \
+                    and existing.get("objected"):
+                await self._send_message_notice(
+                    f"⚠️ PLAN #{number} refused: the topic already objected once; home's "
+                    "next answer is final.", event)
+                return 0
+            if str(existing.get("status") or "") == "pending_home" \
+                    and not existing.get("objected") and messages >= 1:
+                # A proposal replacing one still awaiting home is a new plan message.
+                pass
+        raw_items = list(directive.items or ())
+        if not raw_items and isinstance(existing, dict):
+            raw_items = [dict(it) for it in (existing.get("items") or ())
+                         if isinstance(it, dict)]
+        if not raw_items:
+            await self._send_message_notice(
+                f"⚠️ PLAN #{number} refused: it has no item lines.", event)
+            return 0
+        items, refused, errors = await self._normalize_plan_items(
+            raw_items, project=project, store=store)
+        if refused:
+            await self._send_message_notice(
+                f"⚠️ PLAN #{number}: {', '.join(refused)} not approved by the admin; "
+                + ("kept the other item(s)." if items else "nothing sent."), event)
+        if errors:
+            await self._send_message_notice(
+                f"⚠️ PLAN #{number}: " + "; ".join(errors[:4]), event)
+        if not items:
+            return 0
+        now = self._message_clock()
+        home_loc = self._home_location(project)
+        if home_loc is None:
+            await self._send_message_notice(
+                f"⚠️ PLAN #{number}: project '{getattr(project, 'key', '')}' has no home "
+                "topic; plan not sent.", event)
+            return 0
+        home_chat, home_thread = int(home_loc[0]), int(home_loc[1])
+        home_target = ""
+        try:
+            home_target = str(self.routing_coordinator(home_chat, home_thread) or "").strip()
+        except Exception:                          # noqa: BLE001
+            home_target = ""
+        messages = int((existing or {}).get("messages") or 0) if isinstance(existing, dict) else 0
+        plan = dict(existing) if isinstance(existing, dict) else {}
+        objected = bool(plan.get("objected"))
+        if admin_override:
+            plan.update({
+                "repo": repo, "number": int(number),
+                "topic_chat": chat_id, "topic_thread": thread_id,
+                "topic_title": self._topic_title(chat_id, thread_id),
+                "topic_coordinator": str(self.config.identity.alias or ""),
+                "home_chat": home_chat, "home_thread": home_thread,
+                "home_coordinator": home_target,
+                "project": str(getattr(project, "key", "") or ""),
+                "items": items, "reason": directive.reason or "the admin set the plan",
+                "status": "accepted", "late": False, "objected": objected,
+                "messages": messages + 1,
+                "requested_at": now, "deadline": now + plans_mod.TIMEOUT_SECONDS,
+                "accepted_at": now, "accepted_items": [dict(it) for it in items],
+            })
+            await self._save_plan_record(store, plan)
+            await self._post_or_edit_plan_post(plan)
+            await self._save_plan_record(store, plan)
+            await self._apply_accepted_plan(store, plan)
+            return 1
+        messages += 1
+        if isinstance(existing, dict) \
+                and str(existing.get("status") or "") == "pending_topic":
+            objected = True
+        elif isinstance(existing, dict) \
+                and str(existing.get("status") or "") == "accepted":
+            objected = False
+        plan.update({
+            "repo": repo, "number": int(number),
+            "topic_chat": chat_id, "topic_thread": thread_id,
+            "topic_title": self._topic_title(chat_id, thread_id),
+            "topic_coordinator": str(self.config.identity.alias or ""),
+            "home_chat": home_chat, "home_thread": home_thread,
+            "home_coordinator": home_target,
+            "project": str(getattr(project, "key", "") or ""),
+            "items": items,
+            "reason": directive.reason or str((existing or {}).get("reason") or ""),
+            "status": "pending_home", "late": False, "objected": objected,
+            "messages": messages,
+            "requested_at": now, "deadline": now + plans_mod.TIMEOUT_SECONDS,
+        })
+        await self._save_plan_record(store, plan)
+        await self._post_or_edit_plan_post(plan)
+        await self._save_plan_record(store, plan)
+        await self._send_plan_protocol_message(
+            store, plan, kind=plans_mod.PLAN, reason=str(plan.get("reason") or ""))
+        await self._save_plan_record(store, plan)
+        return 1
+
+    async def _plan_home_answer(self, store: Any, event: Any, directive: Any, *,
+                                admin_override: bool = False) -> int:
+        from swarmly.state import keys as K
+        from swarmly.state.records import now_iso
+        chat_id = int(event.chat_id)
+        thread_id = int(event.thread_id)
+        project = self._plan_project(chat_id, thread_id)
+        if project is None or not project_home_coordination(project):
+            return 0
+        if admin_override and not store.holds_lease():
+            # Placement writes are the lease holder's; every bot sees the admin message
+            # and only the holder applies the override once.
+            return 0
+        repo_default = str(getattr(project, "repo", "") or "").lower()
+        resolved = self._resolve_plan_ref(directive.ref, repo_default)
+        if resolved is None:
+            await self._send_message_notice(
+                f"⚠️ PLAN needs an issue reference: {directive.ref}", event)
+            return 0
+        repo, number, _url = resolved
+        key = K.plan(repo, number)
+        plan = store.read(key)
+        if not isinstance(plan, dict):
+            await self._send_message_notice(
+                f"⚠️ PLAN #{number}: no plan was proposed for it.", event)
+            return 0
+        try:
+            if int(plan.get("home_thread") or 0) != thread_id \
+                    or int(plan.get("home_chat") or 0) != chat_id:
+                await self._send_message_notice(
+                    f"⚠️ PLAN #{number} belongs to another home topic.", event)
+                return 0
+        except (TypeError, ValueError):
+            pass
+        if not admin_override:
+            me = str(self.config.identity.alias or "").strip()
+            current = ""
+            try:
+                current = str(self.routing_coordinator(chat_id, thread_id) or "").strip()
+            except Exception:                      # noqa: BLE001
+                current = ""
+            allowed = ({K.norm(current)} if current else
+                       {K.norm(plan.get("home_coordinator"))
+                        if plan.get("home_coordinator") else ""})
+            allowed.discard("")
+            if K.norm(me) not in allowed:
+                await self._send_message_notice(
+                    f"⚠️ PLAN #{number}: only home's coordinator (or its stand-in) "
+                    "answers a plan.", event)
+                return 0
+        messages = int(plan.get("messages") or 0)
+        if messages >= plans_mod.MAX_MESSAGES and not admin_override:
+            await self._send_message_notice(
+                f"⚠️ PLAN #{number} refused: four messages already; the admin must "
+                "decide.", event)
+            return 0
+        now = self._message_clock()
+        try:
+            deadline = float(plan.get("deadline") or 0.0)
+        except (TypeError, ValueError):
+            deadline = 0.0
+        late = str(plan.get("status") or "") == "timeout" \
+            or (deadline and now > deadline)
+        existing_objected = bool(plan.get("objected"))
+        raw_items = list(directive.items or ())
+        if directive.kind == "plan":
+            if not raw_items:
+                await self._send_message_notice(
+                    f"⚠️ PLAN #{number}: changed plan needs item lines.", event)
+                return 0
+            items, refused, errors = await self._normalize_plan_items(
+                raw_items, project=project, store=store)
+            if refused:
+                await self._send_message_notice(
+                    f"⚠️ PLAN #{number}: {', '.join(refused)} not approved by the admin; "
+                    + ("kept the other item(s)." if items else "nothing changed."), event)
+            if errors:
+                await self._send_message_notice(
+                    f"⚠️ PLAN #{number}: " + "; ".join(errors[:4]), event)
+            if not items:
+                return 0
+        else:
+            items = [dict(it) for it in (plan.get("items") or ())
+                     if isinstance(it, dict)]
+            if not items:
+                await self._send_message_notice(
+                    f"⚠️ PLAN #{number}: there is no proposed plan to accept.", event)
+                return 0
+        messages += 1
+        reason = str(directive.reason or plan.get("reason") or "").strip()
+        if late:
+            prior = [dict(it) for it in (plan.get("accepted_items") or ())
+                     if isinstance(it, dict)]
+            prior_by = {(str(it.get("repo") or "").lower(), int(it.get("number") or 0)): it
+                        for it in prior}
+            accepted_items = []
+            for it in items:
+                try:
+                    key_i = (str(it.get("repo") or "").lower(), int(it.get("number") or 0))
+                except (TypeError, ValueError):
+                    continue
+                if self._plan_item_started(store, key_i[0], key_i[1]):
+                    if key_i in prior_by:
+                        accepted_items.append(prior_by[key_i])
+                    continue
+                accepted_items.append(dict(it))
+            plan.update({
+                "items": items, "status": "accepted", "late": True,
+                "messages": messages, "reason": reason,
+                "accepted_at": now, "accepted_by": str(self.config.identity.alias or ""),
+                "accepted_items": accepted_items,
+            })
+            await self._save_plan_record(store, plan)
+            await self._apply_accepted_plan(store, plan, late=True)
+            await self._post_or_edit_plan_post(plan)
+            await self._save_plan_record(store, plan)
+            await self._send_plan_protocol_message(
+                store, plan, kind=plans_mod.PLAN_ANSWER,
+                action=("ok" if directive.kind == "ok" else "changed"),
+                reason=reason)
+            await self._save_plan_record(store, plan)
+            return 1
+        if directive.kind == "ok":
+            plan.update({
+                "items": items, "status": "accepted", "late": False,
+                "messages": messages, "reason": reason,
+                "accepted_at": now, "accepted_by": str(self.config.identity.alias or ""),
+                "accepted_items": [dict(it) for it in items],
+            })
+            await self._save_plan_record(store, plan)
+            await self._apply_accepted_plan(store, plan, late=False)
+            await self._post_or_edit_plan_post(plan)
+            await self._save_plan_record(store, plan)
+            await self._send_plan_protocol_message(
+                store, plan, kind=plans_mod.PLAN_ANSWER, action="ok", reason=reason)
+            await self._save_plan_record(store, plan)
+            return 1
+        # Home sent a changed plan.
+        if existing_objected:
+            plan.update({
+                "items": items, "status": "accepted", "late": False,
+                "messages": messages, "reason": reason,
+                "accepted_at": now, "accepted_by": str(self.config.identity.alias or ""),
+                "accepted_items": [dict(it) for it in items],
+            })
+            await self._save_plan_record(store, plan)
+            await self._apply_accepted_plan(store, plan, late=False)
+            await self._post_or_edit_plan_post(plan)
+            await self._save_plan_record(store, plan)
+            await self._send_plan_protocol_message(
+                store, plan, kind=plans_mod.PLAN_ANSWER, action="final", reason=reason)
+            await self._save_plan_record(store, plan)
+            return 1
+        plan.update({
+            "items": items, "status": "pending_topic", "late": False,
+            "messages": messages, "reason": reason,
+        })
+        await self._save_plan_record(store, plan)
+        await self._post_or_edit_plan_post(plan)
+        await self._save_plan_record(store, plan)
+        await self._send_plan_protocol_message(
+            store, plan, kind=plans_mod.PLAN_ANSWER, action="changed", reason=reason)
+        await self._save_plan_record(store, plan)
+        return 1
+
+    async def _accept_pending_plan(self, store: Any, plan: Dict[str, Any]) -> bool:
+        """Topic did not object to home's changed plan: accept it now."""
+        if str(plan.get("status") or "") != "pending_topic":
+            return False
+        plan = dict(plan)
+        plan.update({
+            "status": "accepted", "late": False,
+            "accepted_at": self._message_clock(),
+            "accepted_by": str(self.config.identity.alias or ""),
+            "accepted_items": [dict(it) for it in (plan.get("items") or ())
+                               if isinstance(it, dict)],
+        })
+        await self._save_plan_record(store, plan)
+        await self._apply_accepted_plan(store, plan, late=False)
+        await self._post_or_edit_plan_post(plan)
+        await self._save_plan_record(store, plan)
+        return True
+
+    async def _process_admin_plan_text(self, event: Any, text: str) -> int:
+        directives, malformed = plans_mod.parse_plan_lines(text or "")
+        if not directives and not malformed:
+            return 0
+        if event is None or getattr(event, "thread_id", None) is None:
+            return 0
+        if getattr(event, "author_is_bot", False) or not self._is_admin_event(event):
+            return 0
+        store = self._message_store()
+        if store is None:
+            return 0
+        async with self._plan_lock():
+            count = 0
+            is_home = False
+            try:
+                is_home = self._is_home_topic(event.chat_id, event.thread_id)
+            except Exception:                      # noqa: BLE001
+                is_home = False
+            for directive in directives:
+                try:
+                    if is_home:
+                        count += await self._plan_home_answer(
+                            store, event, directive, admin_override=True)
+                    else:
+                        count += await self._plan_topic_directive(
+                            store, event, directive, admin_override=True)
+                except Exception:                  # noqa: BLE001
+                    logger.warning("plan: admin override failed", exc_info=True)
+            for line, why in malformed:
+                await self._send_message_notice(f"⚠️ {why}: {line}", event)
+            return count
+
+    async def _process_plan_reply_text(self, chat_id: int, thread_id: Optional[int],
+                                       event: Any, text: str) -> int:
+        directives, malformed = plans_mod.parse_plan_lines(text or "")
+        if not directives and not malformed:
+            return 0
+        if thread_id is None:
+            return 0
+        store = self._message_store()
+        if store is None:
+            return 0
+        if event is None:
+            event = types.SimpleNamespace(
+                chat_id=int(chat_id), thread_id=thread_id, author_id=None,
+                author_username=None, author_is_bot=True, message_id=None)
+        is_home = False
+        try:
+            is_home = self._is_home_topic(chat_id, thread_id)
+        except Exception:                          # noqa: BLE001
+            is_home = False
+        count = 0
+        async with self._plan_lock():
+            for directive in directives:
+                try:
+                    if is_home:
+                        count += await self._plan_home_answer(store, event, directive)
+                    else:
+                        count += await self._plan_topic_directive(store, event, directive)
+                except Exception:                  # noqa: BLE001
+                    logger.warning("plan: could not process %s %s", directive.kind,
+                                   directive.ref, exc_info=True)
+            for line, why in malformed:
+                await self._send_message_notice(f"⚠️ {why}: {line}", event)
+        return count
+
+    async def _plans_tick(self, *, now: Optional[float] = None) -> int:
+        from swarmly.state import keys as K
+        store = self._message_store()
+        if store is None:
+            return 0
+        moment = self._message_clock() if now is None else float(now)
+        changed = 0
+        async with self._plan_lock():
+            try:
+                keys = list(store.keys(K.PLAN_PREFIX))
+            except Exception:                      # noqa: BLE001
+                return 0
+            for key in keys:
+                parsed = K.plan_of(key)
+                if parsed is None:
+                    continue
+                rec = store.read(key)
+                if not isinstance(rec, dict):
+                    continue
+                status = str(rec.get("status") or "")
+                needs_edit = False
+                if status in ("pending_home", "pending_topic"):
+                    try:
+                        deadline = float(rec.get("deadline") or 0.0)
+                    except (TypeError, ValueError):
+                        deadline = 0.0
+                    if not deadline or moment < deadline:
+                        continue
+                    rec = dict(rec)
+                    rec["timeout_from"] = status
+                    rec["status"] = "timeout"
+                    rec["timeout_at"] = moment
+                    rec["post_needs_edit"] = True
+                    await self._save_plan_record(store, rec)
+                    changed += 1
+                    needs_edit = True
+                elif status == "timeout" and rec.get("post_needs_edit"):
+                    rec = dict(rec)
+                    needs_edit = True
+                elif status == "accepted" and rec.get("place_pending") \
+                        and store.holds_lease():
+                    rec = dict(rec)
+                    await self._apply_accepted_plan(
+                        store, rec, late=bool(rec.get("late")))
+                    rec["place_pending"] = False
+                    await self._save_plan_record(store, rec)
+                    changed += 1
+                    continue
+                if not needs_edit:
+                    continue
+                if await self._edit_plan_post(rec):
+                    rec["post_needs_edit"] = False
+                    await self._save_plan_record(store, rec)
+        return changed
+
+    # -- #1069: home placement, admin requests and plan assignment checks ------------------
+    def _item_placed_in_topic(self, store: Any, repo: str, number: int,
+                              chat_id: Any, thread_id: Any) -> bool:
+        """Whether home or the admin placed ``repo#number`` in that topic (#1069)."""
+        from swarmly.state import keys as K
+        from swarmly.state import approvals as approvals_mod
+        if store is None or not getattr(store, "ready", False) or thread_id is None:
+            return False
+        try:
+            repo_s = str(repo or "").strip().lower()
+            num = int(number)
+            tid = int(thread_id)
+        except (TypeError, ValueError):
+            return False
+        if not repo_s or num <= 0:
+            return False
+        try:
+            placed = store.read(K.placement(repo_s, num, tid))
+        except Exception:                          # noqa: BLE001
+            placed = None
+        if isinstance(placed, dict):
+            if str(placed.get("repo") or "").strip().lower() == repo_s                     and int(placed.get("number") or 0) == num                     and int(placed.get("topic_thread") or 0) == tid:
+                try:
+                    if chat_id is None or placed.get("topic_chat") is None \
+                            or int(placed.get("topic_chat")) == int(chat_id):
+                        return True
+                except (TypeError, ValueError):
+                    return True
+        try:
+            approval = approvals_mod.approval_record(store, repo_s, num)
+        except Exception:                          # noqa: BLE001
+            approval = None
+        if isinstance(approval, dict) \
+                and str(approval.get("source") or "") == "admin-topic-request":
+            from_message = approval.get("from_message") or {}
+            try:
+                if int(from_message.get("thread_id")) == tid and (
+                        chat_id is None or int(from_message.get("chat_id")) == int(chat_id)):
+                    return True
+            except (TypeError, ValueError):
+                pass
+        try:
+            topic = store.read(K.topic(tid)) or {}
+        except Exception:                          # noqa: BLE001
+            topic = {}
+        if not isinstance(topic, dict):
+            return False
+        links = [lk for lk in topic.get("links") or () if isinstance(lk, dict)]
+        has_tracking = any(str(lk.get("role") or "") == "tracking" for lk in links)
+        want = (repo_s, num)
+        for link in links:
+            if str(link.get("role") or "") != "work":
+                continue
+            if self.state_link._github_item_key(link.get("ref")) != want:
+                continue
+            placement = str(link.get("placement") or "").strip().lower()
+            if placement in ("route", "plan", "tracking", "admin", "builder"):
+                return True
+            if has_tracking:
+                # #1071 placed steps in their tracking issue's own topic.
+                return True
+            if not placement:
+                if str(link.get("reason") or "").strip():
+                    return True
+                if K.norm(link.get("added_by")) in ("admin", "transport"):
+                    return True
+        return False
+
+    async def _note_admin_placement(self, event: Any) -> int:
+        """Record an admin work request in a topic as placing the items it names there."""
+        from swarmly.state import keys as K
+        from swarmly.state import approvals as approvals_mod
+        from swarmly.state.records import now_iso
+        if event is None or getattr(event, "thread_id", None) is None \
+                or getattr(event, "author_is_bot", False):
+            return 0
+        if not self._is_admin_event(event):
+            return 0
+        try:
+            if self._is_home_topic(event.chat_id, event.thread_id):
+                return 0
+            project = self._project_owning_topic(event.chat_id, event.thread_id)
+        except Exception:                          # noqa: BLE001
+            return 0
+        if project is None or not project_home_coordination(project):
+            return 0
+        store = self._message_store()
+        if store is None:
+            return 0
+        text = str(getattr(event, "text", "") or "")
+        try:
+            if not approvals_mod.is_work_request(text):
+                return 0
+        except Exception:                          # noqa: BLE001
+            return 0
+        refs = tracking_mod.extract_refs(text, str(getattr(project, "repo", "") or ""))
+        if not refs:
+            return 0
+        by = (f"admin:{event.author_id}" if getattr(event, "author_id", None) is not None
+              else "admin")
+        at = now_iso(self._message_clock)
+        written = 0
+        for repo, number in refs:
+            record = {
+                "repo": repo, "number": int(number),
+                "topic_chat": int(event.chat_id), "topic_thread": int(event.thread_id),
+                "by": by, "at": at,
+            }
+            try:
+                result = await store.write(
+                    K.placement(repo, int(number), int(event.thread_id)), record)
+                if getattr(result, "applied", result):
+                    written += 1
+            except Exception:                      # noqa: BLE001
+                logger.warning("placement: could not record admin request for %s#%s",
+                               repo, number, exc_info=True)
+        return written
+
+    async def _redirect_unplaced_link(self, chat_id: int, thread_id: int, line: Any,
+                                      *, by: str = "") -> Optional[str]:
+        """Turn a coordinator's LINK work for an unplaced item into a home request (#1069)."""
+        from swarmly.state import keys as K
+        from swarmly.state import approvals as approvals_mod
+        from swarmly.state.links import parse_ref
+        from swarmly.state.approvals import parse_github_item
+        from swarmly.state.records import now_iso
+        by_norm = str(by or "").strip().lower()
+        if by_norm in ("admin",) or by_norm.startswith("admin:"):
+            return None
+        try:
+            if self._is_home_topic(chat_id, thread_id):
+                return None
+            project = self._project_owning_topic(chat_id, thread_id)
+        except Exception:                          # noqa: BLE001
+            return None
+        if project is None or not project_home_coordination(project):
+            return None
+        store = self._message_store()
+        if store is None:
+            return None
+        raw_ref = str(getattr(line, "ref", "") or "").strip()
+        parsed = parse_ref(raw_ref, repo=str(getattr(project, "repo", "") or "") or None)
+        if parsed is None or parsed.provider != "github":
+            return None
+        item = parse_github_item(parsed.ref)
+        if item is None:
+            return None
+        repo, number = str(item[0]).lower(), int(item[1])
+        try:
+            if not approvals_mod.is_approved(store, repo, number):
+                return None                        # let the registry refuse by name
+        except Exception:                          # noqa: BLE001
+            return None
+        chat_s = int(chat_id)
+        tid = int(thread_id)
+        if self._item_placed_in_topic(store, repo, number, chat_s, tid):
+            return None
+        try:
+            waiting = store.read(K.waiting(repo, number))
+        except Exception:                          # noqa: BLE001
+            waiting = None
+        if isinstance(waiting, dict) and waiting.get("manual"):
+            return (f"#{number} is waiting for the admin's topic choice; "
+                    "LINK was not applied.")
+        home_loc = self._home_location(project)
+        if home_loc is None:
+            return (f"#{number} is not placed here by home and this project has no "
+                    "home topic to ask.")
+        home_chat, home_thread = home_loc
+        now = self._message_clock()
+        kind = str(parsed.kind or "issue")
+        ref = self._issue_ref(repo, number, kind)
+        title = (str(getattr(line, "title", "") or "").strip()
+                 or self._issue_topic_title(number, parsed.title or f"#{number}"))
+        topic_title = self._topic_title(chat_s, tid)
+        try:
+            marked = await self.state_link.mark_waiting(
+                repo, number, ref=ref, kind=kind, title=title,
+                project=str(getattr(project, "key", "") or ""), by=by,
+                manual=False, at=now_iso(self._message_clock))
+            if not marked:
+                return f"#{number} was not placed here and home could not be asked."
+        except Exception:                          # noqa: BLE001
+            logger.warning("placement: could not mark %s#%s waiting", repo, number,
+                           exc_info=True)
+            return f"#{number} was not placed here and home could not be asked."
+        suggestion = {"chat": chat_s, "thread": tid, "title": topic_title}
+        req_key = K.route(repo, number)
+        try:
+            req = store.read(req_key)
+        except Exception:                          # noqa: BLE001
+            req = None
+        if not isinstance(req, dict) or not str(req.get("id") or "").strip():
+            req = {
+                "id": uuid.uuid4().hex[:16], "repo": repo, "number": int(number),
+                "ref": ref, "kind": kind, "title": title,
+                "project": str(getattr(project, "key", "") or ""),
+                "home_chat": int(home_chat), "home_thread": int(home_thread),
+                "requested_at": now, "deadline": now + hc.ROUTE_TIMEOUT_SECONDS,
+                "at": now_iso(lambda: now),
+                "batch_first": now - hc.ROUTE_QUIET_SECONDS,
+                "batch_last": now - hc.ROUTE_QUIET_SECONDS,
+                "suggestion": suggestion, "from_link": True,
+            }
+        else:
+            req = dict(req)
+            req["suggestion"] = suggestion
+        try:
+            written = await store.write(req_key, req)
+            if not getattr(written, "applied", written):
+                return f"#{number} was not placed here and home could not be asked."
+        except Exception:                          # noqa: BLE001
+            logger.warning("placement: could not record route request for %s#%s",
+                           repo, number, exc_info=True)
+            return f"#{number} was not placed here and home could not be asked."
+        return (f"#{number} is not placed here yet: asked home to place it, suggesting "
+                f"topic {tid}.")
+
+    def _plan_assign_refusal(self, thread_id: int, line: Any, topic: Any) -> str:
+        """Refuse a developer ASSIGN that differs from the accepted plan (#1069)."""
+        from swarmly.state import keys as K
+        from swarmly.state.links import parse_ref
+        from swarmly.state.approvals import parse_github_item
+        from swarmly.telegram import builds as builds_mod
+        store = self._message_store()
+        if store is None:
+            return ""
+        try:
+            keys = list(store.keys(K.PLAN_PREFIX))
+        except Exception:                          # noqa: BLE001
+            return ""
+        repo_default = ""
+        try:
+            project = self._project_owning_topic(
+                int(self.config.identity.home_channel_id or 0), int(thread_id))
+            if project is not None:
+                repo_default = str(getattr(project, "repo", "") or "")
+        except Exception:                          # noqa: BLE001
+            repo_default = ""
+        parsed = parse_ref(str(getattr(line, "ref", "") or ""), repo=repo_default or None)
+        item = parse_github_item(parsed.ref) if parsed is not None else None
+        if item is None:
+            return ""
+        want = (str(item[0]).lower(), int(item[1]))
+        wanted_agent = builds_mod._alias_for(self, str(getattr(line, "agent", "") or ""))
+        wanted_role = str(getattr(line, "role", "") or "developer").strip().lower()
+        for key in keys:
+            if K.plan_of(key) is None:
+                continue
+            rec = store.read(key)
+            if not isinstance(rec, dict):
+                continue
+            try:
+                if int(rec.get("topic_thread") or 0) != int(thread_id):
+                    continue
+            except (TypeError, ValueError):
+                continue
+            accepted_items = rec.get("accepted_items")
+            if isinstance(accepted_items, list) and accepted_items:
+                planned_items = accepted_items
+            elif str(rec.get("status") or "") == "accepted":
+                planned_items = rec.get("items") or ()
+            else:
+                continue
+            for planned in planned_items:
+                if not isinstance(planned, dict):
+                    continue
+                try:
+                    pitem = (str(planned.get("repo") or "").lower(),
+                             int(planned.get("number") or 0))
+                except (TypeError, ValueError):
+                    continue
+                if pitem != want:
+                    continue
+                plan_agent = str(planned.get("agent") or "").strip()
+                plan_role = str(planned.get("role") or "developer").strip().lower()
+                if plan_agent and builds_mod._norm(plan_agent) \
+                        != builds_mod._norm(wanted_agent):
+                    return (f"the accepted plan names {plan_agent} as developer for "
+                            f"#{want[1]}; send a changed PLAN line first")
+                if plan_role and plan_role != wanted_role:
+                    return (f"the accepted plan names role {plan_role} for #{want[1]}; "
+                            "send a changed PLAN line first")
+                return ""
+        return ""
 
     async def _recover_waiting_issues(self) -> int:
         """Route waiting issues via code for tracking groups, or home (#980/#983/#1071)."""
@@ -32088,6 +33346,8 @@ class AgentChannel:
                         chat_id, thread_id, reply.text,
                         self._peer_handles_named(reply.text))
                     await self._process_message_reply_text(
+                        chat_id, thread_id, None, reply.text)
+                    await self._process_plan_reply_text(
                         chat_id, thread_id, None, reply.text)
             return reply
         except Exception:                        # noqa: BLE001 - a card press never crashes
@@ -33859,10 +35119,24 @@ class AgentChannel:
                        f"build or hand-off (default)")
         candidate_text = "\n".join(f"- {line}" for line in candidates) if candidates \
             else "- none"
+        suggestion = req.get("suggestion") if isinstance(req.get("suggestion"), dict) else {}
+        if suggestion:
+            try:
+                sug_tid = int(suggestion.get("thread") or 0)
+            except (TypeError, ValueError):
+                sug_tid = 0
+            sug_title = str(suggestion.get("title") or "").strip()
+            if sug_tid and not any(f"(topic {sug_tid})" in line for line in candidates):
+                candidates.insert(
+                    0, f"«{sug_title or ('topic ' + str(sug_tid))}» (topic {sug_tid}) — "
+                       f"suggested by the topic coordinator (home has not placed it there "
+                       f"yet)")
+                candidate_text = "\n".join(f"- {line}" for line in candidates)
         return {"repo": repo, "number": number, "title": title,
                 "body": display_body, "hint": hint,
                 "builder_line": builder_line, "default_line": default_line,
                 "candidate_text": candidate_text,
+                "suggestion": suggestion,
                 "route_reason": str(req.get("route_reason") or "").strip()}
 
     _ROUTE_RULES = (
@@ -33906,6 +35180,12 @@ class AgentChannel:
         if details["route_reason"]:
             lines.append("Code did not route it automatically: "
                          + details["route_reason"])
+        if details.get("suggestion"):
+            sug = details["suggestion"]
+            lines.append(
+                f"Suggested topic from the topic coordinator: topic {sug.get('thread')} "
+                f"«{safe_title(str(sug.get('title') or ''))}» — use this topic if you "
+                "accept the suggestion.")
         if details["default_line"]:
             lines.append(details["default_line"])
         lines.extend([
@@ -33958,6 +35238,12 @@ class AgentChannel:
             if details["route_reason"]:
                 block.append("Code did not route it automatically: "
                              + details["route_reason"])
+            if details.get("suggestion"):
+                sug = details["suggestion"]
+                block.append(
+                    f"Suggested topic from the topic coordinator: topic "
+                    f"{sug.get('thread')} «{safe_title(str(sug.get('title') or ''))}» — "
+                    "use this topic if you accept the suggestion.")
             if details["default_line"]:
                 block.append(details["default_line"])
             block.append(f"Candidate topics for reuse for #{number} (code checked the "
@@ -34184,7 +35470,7 @@ class AgentChannel:
             ok, msg = await self.state_link.link_work_item(
                 target, ref, title=link_title, by=by, reason=reason,
                 depends_on=list(deps.get("depends") or []),
-                deps_error=str(deps.get("error") or ""))
+                deps_error=str(deps.get("error") or ""), placement="route")
             if not ok:
                 await self._drop_start_owed(start_row)
                 if not approvals_mod.is_approved(store, repo, number):
@@ -34239,7 +35525,8 @@ class AgentChannel:
                 by=by, source_chat=home_chat, source_thread=home_thread,
                 subject=title, reason=reason, waiting_text=wait_text,
                 depends_on=list(deps.get("depends") or []),
-                deps_error=str(deps.get("error") or ""), wake=not waiting_dep)
+                deps_error=str(deps.get("error") or ""), wake=not waiting_dep,
+                placement="route")
             if ok:
                 await approvals_mod.clear_waiting(store, repo, number)
                 await self._clear_route_state(store, repo, number)
@@ -35182,6 +36469,205 @@ class AgentChannel:
         async with self._message_delivery_lock():
             return await self._deliver_home_messages_unlocked(now=now)
 
+    async def _deliver_plan_message(self, store: Any, key: str, raw: Dict[str, Any], *,
+                                    sender_key: str, message_id: str,
+                                    receipt_key: str, attempts: int,
+                                    moment: float) -> bool:
+        """Deliver one PLAN (topic to home) or PLAN_ANSWER (home to topic) message."""
+        from swarmly.state import keys as K
+        kind = str(raw.get("kind") or "").upper()
+        repo = str(raw.get("repo") or "").strip().lower()
+        try:
+            number = int(raw.get("number"))
+        except (TypeError, ValueError):
+            return False
+        if kind not in (plans_mod.PLAN, plans_mod.PLAN_ANSWER) or not repo or number <= 0:
+            return False
+        plan = store.read(K.plan(repo, number))
+        if not isinstance(plan, dict):
+            await store.write(receipt_key, {
+                "message_key": key, "message_id": message_id, "from": raw.get("from"),
+                "kind": kind, "issue": f"{repo}#{number}", "status": "refused",
+                "attempts": attempts + 1, "at": moment, "error": "plan record is missing",
+            })
+            await self._cleanup_own_message(store, key, raw, moment)
+            return False
+        if kind == plans_mod.PLAN:
+            if str(plan.get("request_id") or "") != message_id \
+                    or str(plan.get("status") or "") != "pending_home":
+                await store.write(receipt_key, {
+                    "message_key": key, "message_id": message_id, "from": raw.get("from"),
+                    "kind": kind, "issue": f"{repo}#{number}", "status": "refused",
+                    "attempts": attempts + 1, "at": moment,
+                    "error": "stale plan message",
+                })
+                await self._cleanup_own_message(store, key, raw, moment)
+                return False
+            project = self.effective_projects().get(str(plan.get("project") or ""))
+            if project is None or not getattr(project, "enabled", True):
+                await store.write(receipt_key, {
+                    "message_key": key, "message_id": message_id,
+                    "from": raw.get("from"), "kind": kind, "issue": f"{repo}#{number}",
+                    "status": "refused", "attempts": attempts + 1, "at": moment,
+                    "error": "project is unavailable",
+                })
+                await self._cleanup_own_message(store, key, raw, moment)
+                return False
+            me_norm = K.norm(self.config.identity.alias)
+            home_chat = int(plan.get("home_chat") or 0)
+            home_thread = plan.get("home_thread")
+            try:
+                chat = int(raw.get("target_chat"))
+                thread = raw.get("target_thread")
+                thread_i = int(thread) if thread is not None else None
+            except (TypeError, ValueError):
+                chat, thread_i = None, None
+            current_home = ""
+            try:
+                current_home = str(self.routing_coordinator(home_chat, home_thread) or "")
+            except Exception:                      # noqa: BLE001
+                current_home = ""
+            allowed_targets = ({K.norm(current_home)} if current_home else
+                               {K.norm(plan.get("home_coordinator"))
+                                if plan.get("home_coordinator") else ""})
+            topic_chat = int(plan.get("topic_chat") or 0)
+            topic_thread = plan.get("topic_thread")
+            current_topic = ""
+            try:
+                current_topic = str(self.routing_coordinator(topic_chat, topic_thread) or "")
+            except Exception:                      # noqa: BLE001
+                current_topic = ""
+            allowed_senders = ({K.norm(current_topic)} if current_topic else
+                               {K.norm(plan.get("topic_coordinator"))
+                                if plan.get("topic_coordinator") else ""})
+            allowed_targets.discard("")
+            allowed_senders.discard("")
+            if chat != home_chat or thread_i != int(home_thread or 0) \
+                    or me_norm not in allowed_targets \
+                    or sender_key not in allowed_senders:
+                await store.write(receipt_key, {
+                    "message_key": key, "message_id": message_id,
+                    "from": raw.get("from"), "kind": kind, "issue": f"{repo}#{number}",
+                    "status": "refused", "attempts": attempts + 1, "at": moment,
+                    "error": "sender or target does not match the plan coordinators",
+                })
+                if raw.get("source_chat") is not None:
+                    await self._send_message_notice(
+                        f"⚠️ Refused PLAN #{number}: sender or target does not match the "
+                        "plan coordinators.", None,
+                        chat_id=raw.get("source_chat"), thread_id=raw.get("source_thread"))
+                await self._cleanup_own_message(store, key, raw, moment)
+                return False
+            prompt = self._plan_home_prompt(store, plan)
+            chat_id, thread_id = home_chat, home_thread
+            project_key = str(plan.get("project") or "")
+        else:
+            if str(plan.get("answer_message_id") or "") != message_id:
+                await store.write(receipt_key, {
+                    "message_key": key, "message_id": message_id, "from": raw.get("from"),
+                    "kind": kind, "issue": f"{repo}#{number}", "status": "refused",
+                    "attempts": attempts + 1, "at": moment, "error": "stale plan answer",
+                })
+                await self._cleanup_own_message(store, key, raw, moment)
+                return False
+            tchat = int(plan.get("topic_chat") or 0)
+            tthread = plan.get("topic_thread")
+            try:
+                chat = int(raw.get("target_chat"))
+                thread = raw.get("target_thread")
+                thread_i = int(thread) if thread is not None else None
+            except (TypeError, ValueError):
+                chat, thread_i = None, None
+            current_topic = ""
+            try:
+                current_topic = str(self.routing_coordinator(tchat, tthread) or "")
+            except Exception:                      # noqa: BLE001
+                current_topic = ""
+            allowed_targets = ({K.norm(current_topic)} if current_topic else
+                               {K.norm(plan.get("topic_coordinator"))
+                                if plan.get("topic_coordinator") else ""})
+            home_chat = int(plan.get("home_chat") or 0)
+            home_thread = plan.get("home_thread")
+            current_home = ""
+            try:
+                current_home = str(self.routing_coordinator(home_chat, home_thread) or "")
+            except Exception:                      # noqa: BLE001
+                current_home = ""
+            allowed_senders = {K.norm(x) for x in
+                               (current_home, plan.get("home_coordinator"),
+                                plan.get("answered_by")) if x}
+            allowed_targets.discard("")
+            me_norm = K.norm(self.config.identity.alias)
+            if chat != tchat or thread_i != int(tthread or 0) \
+                    or me_norm not in allowed_targets \
+                    or sender_key not in allowed_senders:
+                await store.write(receipt_key, {
+                    "message_key": key, "message_id": message_id,
+                    "from": raw.get("from"), "kind": kind, "issue": f"{repo}#{number}",
+                    "status": "refused", "attempts": attempts + 1, "at": moment,
+                    "error": "sender or target does not match the plan coordinators",
+                })
+                await self._cleanup_own_message(store, key, raw, moment)
+                return False
+            action = str(raw.get("plan_action") or raw.get("action") or "ok")
+            reason = str(raw.get("reason") or "")
+            prompt = self._plan_topic_answer_prompt(plan, action, reason)
+            chat_id, thread_id = tchat, tthread
+            project_key = str(plan.get("project") or "")
+        if not prompt:
+            await store.write(receipt_key, {
+                "message_key": key, "message_id": message_id, "from": raw.get("from"),
+                "kind": kind, "issue": f"{repo}#{number}", "status": "refused",
+                "attempts": attempts + 1, "at": moment, "error": "could not build prompt",
+            })
+            await self._cleanup_own_message(store, key, raw, moment)
+            return False
+        try:
+            result = await self.run_transport_turn(
+                prompt, int(chat_id), thread_id, project=project_key or None,
+                project_repo=repo)
+            ok = bool(getattr(result, "ok", False))
+            error = str(getattr(result, "error", "") or "")
+        except Exception as exc:                   # noqa: BLE001
+            ok, error = False, str(exc)
+        if not ok:
+            next_attempts = attempts + 1
+            final = next_attempts >= 2
+            await store.write(receipt_key, {
+                "message_key": key, "message_id": message_id, "from": raw.get("from"),
+                "kind": kind, "issue": f"{repo}#{number}", "status": "failed",
+                "attempts": next_attempts, "final": final, "at": moment,
+                "error": error or "the turn failed",
+            })
+            if final and raw.get("source_chat") is not None:
+                await self._send_message_notice(
+                    f"⚠️ Plan message delivery failed twice for {kind} #{number} "
+                    f"({raw.get('from')} → {self.config.identity.alias}); admin, please "
+                    "check the topic.", None, chat_id=raw.get("source_chat"),
+                    thread_id=raw.get("source_thread"))
+            return False
+        if kind == plans_mod.PLAN_ANSWER:
+            action = str(raw.get("plan_action") or raw.get("action") or "ok")
+            if action == "changed":
+                async with self._plan_lock():
+                    fresh = store.read(K.plan(repo, number))
+                    if isinstance(fresh, dict) and str(fresh.get("status") or "") == "pending_topic" \
+                            and str(fresh.get("answer_message_id") or "") == message_id:
+                        await self._accept_pending_plan(store, fresh)
+        if kind == plans_mod.PLAN_ANSWER:
+            fresh = store.read(K.plan(repo, number))
+            if isinstance(fresh, dict):
+                await self._post_or_edit_plan_post(fresh)
+                if fresh.get("post_message_id") is not None:
+                    await self._save_plan_record(store, fresh)
+        await store.write(receipt_key, {
+            "message_key": key, "message_id": message_id, "from": raw.get("from"),
+            "kind": kind, "issue": f"{repo}#{number}", "status": "delivered",
+            "attempts": attempts + 1, "at": moment, "turn": True,
+        })
+        await self._cleanup_own_message(store, key, raw, moment)
+        return True
+
     async def _deliver_home_messages_unlocked(self, *, now: Optional[float] = None) -> int:
         from swarmly.state import keys as K
         from swarmly.state import approvals as approvals_mod
@@ -35237,6 +36723,13 @@ class AgentChannel:
                 thread = raw.get("target_thread")
                 thread_id = int(thread) if thread is not None else None
             except (TypeError, ValueError):
+                continue
+            if kind in (plans_mod.PLAN, plans_mod.PLAN_ANSWER):
+                if await self._deliver_plan_message(
+                        store, key, raw, sender_key=sender_key,
+                        message_id=message_id, receipt_key=receipt_key,
+                        attempts=attempts, moment=moment):
+                    delivered += 1
                 continue
             if kind not in hm.KINDS or not repo or number <= 0:
                 continue

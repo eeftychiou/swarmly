@@ -206,6 +206,9 @@ class RegistryOps:
                     added_by=by, added_at=stamp, updated_by=by, updated_at=stamp)
         if line.role == "work":
             link.status, link.phase, link.phase_at = "open", DEFAULT_PHASE, stamp
+            if str(by or "").strip().lower() in ("admin",) \
+                    or str(by or "").strip().lower().startswith("admin:"):
+                link.placement = "admin"
         link.validate()
         topic.links.append(link)
         return f"{link.id} {link.title or link.ref} ({link.role})"

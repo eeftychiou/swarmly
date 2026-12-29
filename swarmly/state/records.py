@@ -24,6 +24,9 @@ PROVIDERS = ("github", "gitlab", "gdrive", "cloud", "local", "topic")
 LINK_KINDS = ("issue", "pr", "doc", "folder", "file", "task")
 LINK_ROLES = ("tracking", "work", "reference")
 LINK_STATUS = ("open", "closed", "abandoned")
+#: How a work item got placed in its topic (#1069): home ROUTE, accepted plan, #1071
+#: tracking step, an admin request, or an existing builder topic.
+LINK_PLACEMENTS = ("", "route", "plan", "tracking", "admin", "builder")
 #: Why an issue was routed to its work topic (#1020), one line of at most this many chars.
 REASON_CAP = 240
 PHASES = ("research", "design", "development", "review", "qa", "done", "blocked")
@@ -179,6 +182,8 @@ class Link(Record):
     depends_on: List[str] = field(default_factory=list)
     #: #1071: why ``Depends on:`` could not be read (reported, never silently ignored).
     deps_error: str = ""
+    #: #1069: how home/admin placed this work item in its topic (empty = legacy/unknown).
+    placement: str = ""
 
     NESTED: ClassVar[Dict[str, Any]] = {"assignees": (Assignment, "list")}
 
@@ -203,6 +208,9 @@ class Link(Record):
                                 or "\n" in self.deps_error or "\r" in self.deps_error):
             raise RecordError(f"link {self.id}: deps_error must be one line of at most "
                               f"{REASON_CAP} characters")
+        _check("placement", self.placement, LINK_PLACEMENTS)
+        if self.placement and self.role != "work":
+            raise RecordError(f"link {self.id}: only a work item has a placement")
 
 
 @dataclass

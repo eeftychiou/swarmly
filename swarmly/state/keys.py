@@ -46,6 +46,8 @@ key                        only writer
 ``home-card/<id>``          any bot recording a home approval card's owner and decisions (#983)
 ``home-card-superseded/<alias>/<id>`` that agent's own transport (a card it superseded, #983)
 ``home-card-issued/<alias>/<id>`` that agent's own transport (a card it issued as successor, #983)
+``plan/<repo>#<n>``         any bot updating the one plan record for an item (#1069)
+``placement/<repo>#<n>/<topic>`` any bot recording an admin placement request (#1069)
 =========================  =====================================================
 """
 
@@ -85,6 +87,8 @@ HOME_CARD_SUPERSEDED_PREFIX = "home-card-superseded/"
 HOME_CARD_ISSUED_PREFIX = "home-card-issued/"
 HOME_ACTION_PREFIX = "home-action/"
 HOME_ACTION_ACKS = "home-action-acks"
+PLAN_PREFIX = "plan/"
+PLACEMENT_PREFIX = "placement/"
 
 _TOPIC = re.compile(r"^topic/(-?\d+)$")
 _TOPIC_COORDINATOR = re.compile(r"^topic/(-?\d+)/coordinator\Z")
@@ -128,6 +132,9 @@ _HOME_CARD_SUPERSEDED = re.compile(
     r"^home-card-superseded/([A-Za-z0-9_.-]+)/([A-Za-z0-9_-]{1,64})\Z")
 _HOME_CARD_ISSUED = re.compile(
     r"^home-card-issued/([A-Za-z0-9_.-]+)/([A-Za-z0-9_-]{1,64})\Z")
+_PLAN = re.compile(r"^plan/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\Z")
+_PLACEMENT = re.compile(
+    r"^placement/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)/(\d+)\Z")
 
 #: What ``owner`` returns for a key the lease holder writes.
 HOLDER = "@lease-holder"
@@ -438,6 +445,28 @@ def home_card_issued_of(key: str) -> Optional[Tuple[str, str]]:
     found = _HOME_CARD_ISSUED.match(str(key or ""))
     return (found.group(1).lower(), found.group(2)) if found else None
 
+
+def plan(repo: str, number: int) -> str:
+    """The one joint plan record for a tracking issue or item (#1069)."""
+    return f"{PLAN_PREFIX}{str(repo or '').strip().lower()}#{int(number)}"
+
+
+def plan_of(key: str) -> Optional[Tuple[str, int]]:
+    found = _PLAN.match(str(key or ""))
+    return (found.group(1).lower(), int(found.group(2))) if found else None
+
+
+def placement(repo: str, number: int, thread_id: int) -> str:
+    """An admin request to place an item in a topic (#1069)."""
+    return (f"{PLACEMENT_PREFIX}{str(repo or '').strip().lower()}#{int(number)}/"
+            f"{int(thread_id)}")
+
+
+def placement_of(key: str) -> Optional[Tuple[str, int, int]]:
+    found = _PLACEMENT.match(str(key or ""))
+    return ((found.group(1).lower(), int(found.group(2)), int(found.group(3)))
+            if found else None)
+
 def transport_event(event_id: str) -> str:
     """A transport/GitHub event queued for a topic's coordinator (#981), holder-only."""
     return f"{TRANSPORT_PREFIX}{str(event_id or '').strip()}"
@@ -510,7 +539,8 @@ def owner(key: str) -> str:
             or _HANDOVER.match(key) or _HANDOVER_REQUEST.match(key) \
             or _LOOP.match(key) or _REPORT.match(key) \
             or _ROUTE_ANSWER.match(key) or _FILED.match(key) \
-            or _HOME_CARD.match(key):
+            or _HOME_CARD.match(key) or _PLAN.match(key) \
+            or _PLACEMENT.match(key):
         return ANYONE
     if key in (OWED, ADMIN_INBOX, REQUEST_ACKS, HOME_ACTION_ACKS) or _TOPIC.match(key) \
             or _SCHEDULE.match(key) or _TOPIC_STANDIN.match(key) \
