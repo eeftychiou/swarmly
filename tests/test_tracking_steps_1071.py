@@ -234,8 +234,18 @@ class TrackingGroupTests(TrackingCase):
                 if dirty:
                     await store.write(K.topic(int(place)), data)
             await store.refresh()
+            # Concurrent release passes (beat + GitHub reconcile) notify/wake once.
+            await asyncio.gather(home._release_dependency_waits(),
+                                 home._release_dependency_waits())
+            await self.drain(home)
+            ready = [t for t in self.sent_texts(home)
+                     if "is ready" in t and "#202" in t]
+            self.assertEqual(len(ready), 1, ready)
             await home.state_link.beat(now=self.clock())
             await self.drain(home)
+            ready = [t for t in self.sent_texts(home)
+                     if "is ready" in t and "#202" in t]
+            self.assertEqual(len(ready), 1, ready)
             link = self.work_links(home, 202)[0][1]
             self.assertEqual(link.get("depends_on") or [], [],
                              "dependency wait was not cleared after #201 closed")
@@ -365,8 +375,8 @@ class TrackingGroupTests(TrackingCase):
             self.assertEqual(len(home.bot.created), 1)
             tracking = self.tracking_links(home, 600)
             self.assertEqual(len(tracking), 1, tracking)
-            self.assertEqual([link for _p, link in tracking
-                              if link.get("role") == "work"], [])
+            self.assertEqual(self.work_links(home, 600), [],
+                             "the tracking issue itself was linked as work")
             topic_id = tracking[0][0]
             for number, label in ((601, "One"), (602, "Two")):
                 await self.approve_typed(home, number)
@@ -376,11 +386,12 @@ class TrackingGroupTests(TrackingCase):
 
         run(go())
 
-    def test_tracking_reference_after_2000_characters_is_found(self):
+    def test_part_of_reference_after_2000_characters_is_found(self):
         filler = "background " * 200
         issues = FakeIssues({700: {
-            "title": "Round 700",
-            "body": "- [ ] #701", "labels": ["tracking"]}})
+            "title": "Round 700", "body": "", "labels": ["tracking"]}})
+        # No task list in #700, so only reading Part of #700 after char 2000 can group
+        # #701 under it.
         issues.set(701, title="Late reference",
                    body=filler + "\n\nPart of #700")
         adapter = TokenScripted()
@@ -394,10 +405,33 @@ class TrackingGroupTests(TrackingCase):
             await self.tap(home, markup, "Approve #701")
             await self.drain(home)
             self.assertEqual(len(home.bot.created), 1)
-            self.assertTrue(self.tracking_links(home, 700),
-                            "the tracking issue after char 2000 was not linked")
-            self.assertEqual(self.work_links(home, 701)[0][0],
-                             self.tracking_links(home, 700)[0][0])
+            links = self.tracking_links(home, 700)
+            self.assertTrue(links, "Part of #700 after char 2000 was not linked")
+            self.assertEqual(self.work_links(home, 701)[0][0], links[0][0])
+
+        run(go())
+
+    def test_tracking_task_list_after_2000_characters_is_found(self):
+        filler = "background " * 200
+        issues = FakeIssues({710: {
+            "title": "Round 710", "labels": ["tracking"],
+            "body": filler + "\n\n- [ ] #711"}})
+        issues.set(711, title="Listed late", body="")
+        adapter = TokenScripted()
+        home = self.make_channel("Hermes", adapter=adapter)
+        self.start(home)
+
+        async def go():
+            await self.ready(home, tracking_issues=issues.issues)
+            home._gh_client = issues
+            markup = await self.post_card(home, ["#711 Listed late (issue)"])
+            await self.tap(home, markup, "Approve #711")
+            await self.drain(home)
+            self.assertEqual(len(home.bot.created), 1)
+            links = self.tracking_links(home, 710)
+            self.assertTrue(links,
+                            "a task list entry after char 2000 was not found")
+            self.assertEqual(self.work_links(home, 711)[0][0], links[0][0])
 
         run(go())
 
@@ -696,6 +730,101 @@ class TrackingGroupTests(TrackingCase):
                              "tracking grouping moved an item being built")
             links = self.work_links(home, 1101)
             self.assertEqual([place for place, _link in links], [TOPIC])
+
+        run(go())
+
+    def test_no_home_coordinator_fallback_keeps_the_dependency_wait(self):
+        issues = FakeIssues({})
+        issues.set(2001, title="Dependency", body="")
+        issues.set(2002, title="Needs dep", body="Depends on: #2001")
+        adapter = TokenScripted()
+        home = self.make_channel("Hermes", adapter=adapter)
+        self.start(home)
+
+        async def go():
+            await self.ready(home, tracking_issues=issues.issues)
+            home._gh_client = issues
+            home.routing_coordinator = lambda *_a: ""
+            markup = await self.post_card(home, ["#2002 Needs dep (issue)"])
+            await self.tap(home, markup, "Approve #2002")
+            await self.drain(home)
+            links = self.work_links(home, 2002)
+            self.assertTrue(links, "the fallback did not open a topic")
+            self.assertEqual(links[0][1].get("depends_on"), [f"{REPO}#2001"],
+                             "fallback topic start skipped Depends on:")
+            texts = "\n".join(self.sent_texts(home))
+            self.assertIn("#2001", texts)
+            self.assertIn("not approved", texts.lower())
+            rows = [row for row in home.owed_store().load()
+                    if row.item == "#2002" and row.is_open
+                    and "assign or hold" in str(row.owes or "")]
+            self.assertEqual(rows, [], "fallback topic started a waiting item")
+
+        run(go())
+
+    def test_no_home_thread_fallback_keeps_the_dependency_wait(self):
+        issues = FakeIssues({})
+        issues.set(2011, title="Dependency", body="")
+        issues.set(2012, title="Needs dep", body="Depends on: #2011")
+        adapter = TokenScripted()
+        home = self.make_channel("Hermes", adapter=adapter)
+        self.start(home)
+
+        async def go():
+            store = await self.ready(home, tracking_issues=issues.issues)
+            home._gh_client = issues
+            rec = dict(store.read(K.project("app")) or {})
+            rec["home_topic"] = None
+            await store.write(K.project("app"), rec)
+            await store.refresh()
+            home._rebuild_router()
+            await approvals_mod.record_approval(store, REPO, 2012, by="admin:1",
+                                                source="message")
+            await approvals_mod.mark_waiting(
+                store, REPO, 2012, ref=f"https://github.com/{REPO}/issues/2012",
+                kind="issue", title="Needs dep", project="app", by="admin:1",
+                at=STAMP)
+            await store.refresh()
+            await home.state_link.beat(now=self.clock())
+            await self.drain(home)
+            links = self.work_links(home, 2012)
+            self.assertTrue(links, "the no-home-thread fallback did not open a topic")
+            self.assertEqual(links[0][1].get("depends_on"), [f"{REPO}#2011"],
+                             "no-home-thread fallback skipped Depends on:")
+            rows = [row for row in home.owed_store().load()
+                    if row.item == "#2012" and row.is_open
+                    and "assign or hold" in str(row.owes or "")]
+            self.assertEqual(rows, [], "no-home-thread fallback started a waiting item")
+
+        run(go())
+
+    def test_timeout_fallback_keeps_the_dependency_wait(self):
+        issues = FakeIssues({})
+        issues.set(2021, title="Dependency", body="")
+        issues.set(2022, title="Needs dep", body="Depends on: #2021")
+        adapter = TokenScripted("NO_REPLY")
+        home = self.make_channel("Hermes", adapter=adapter)
+        self.start(home)
+
+        async def go():
+            await self.ready(home, tracking_issues=issues.issues)
+            home._gh_client = issues
+            markup = await self.post_card(home, ["#2022 Needs dep (issue)"])
+            await self.tap(home, markup, "Approve #2022")
+            await self.drain(home)
+            await home.state_link.beat(now=self.clock())
+            await self.drain(home)
+            self.clock.t += 601
+            await home.state_link.beat(now=self.clock())
+            await self.drain(home)
+            links = self.work_links(home, 2022)
+            self.assertTrue(links, "the timeout fallback did not open a topic")
+            self.assertEqual(links[0][1].get("depends_on"), [f"{REPO}#2021"],
+                             "timeout fallback skipped Depends on:")
+            rows = [row for row in home.owed_store().load()
+                    if row.item == "#2022" and row.is_open
+                    and "assign or hold" in str(row.owes or "")]
+            self.assertEqual(rows, [], "timeout fallback started a waiting item")
 
         run(go())
 

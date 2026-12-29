@@ -14389,6 +14389,8 @@ class AgentChannel:
             return False
         if topic_filter.is_held(link):
             return False
+        if link.get("depends_on") or link.get("deps_error"):
+            return False
         return not topic_filter.assignees_of(link)
 
     async def _note_start_owed(self, *, target_chat: int, target_tid: int, number: int,
@@ -28919,10 +28921,12 @@ class AgentChannel:
             extra = f" ({tracking_note})" if tracking_note else ""
             return (f"Approved; #{number} is waiting for the home coordinator ({home_coord}) "
                     f"to route it{extra}.")
+        dep_kw = await self._dependency_open_kwargs(repo, number)
         ok, msg, _tid, _name = await self._open_issue_topic(
             project, repo, number, title, ref, kind=kind, existing_work=None,
             by=by, source_chat=card.chat_id, source_thread=card.thread_id,
-            reason="no home coordinator was available; code opened a new topic")
+            reason="no home coordinator was available; code opened a new topic",
+            **dep_kw)
         if ok:
             return f"Approved; {msg}."
         if not approvals_mod.is_approved(self.state_link.store, repo, number):
@@ -28973,11 +28977,12 @@ class AgentChannel:
                     repo, number, ref=ref, kind=kind, title=title,
                     project=str(getattr(project, "key", "") or card.project),
                     by=by, manual=False)
+            dep_kw = await self._dependency_open_kwargs(repo, number)
             ok, msg, _tid, _name = await self._open_issue_topic(
                 project, repo, number, title, ref, kind=kind,
                 existing_work=existing, by=by,
                 source_chat=card.chat_id, source_thread=card.thread_id,
-                reason="the admin chose a new topic")
+                reason="the admin chose a new topic", **dep_kw)
             if not ok:
                 if not approvals_mod.is_approved(self.state_link.store, repo, number):
                     await self.state_link.clear_waiting(repo, number)
@@ -31421,6 +31426,23 @@ class AgentChannel:
         return {"depends": depends, "error": error, "open": open_deps,
                 "title": str((info or {}).get("title") or f"#{int(number)}")}
 
+    async def _dependency_open_kwargs(self, repo: str, number: int) -> Dict[str, Any]:
+        """Keyword arguments for ``_open_issue_topic`` keeping a new topic's dependency wait."""
+        store = self._message_store()
+        if store is None:
+            return {"waiting_text": "", "depends_on": [], "deps_error": "", "wake": True}
+        deps = await self._prepare_dependencies(repo, number, store)
+        wait_text = ""
+        if deps.get("error"):
+            wait_text = f"⚠️ #{int(number)} waits here: {deps.get('error')}."
+        elif deps.get("depends"):
+            wait_text = self._dependency_wait_text(
+                int(number), list(deps.get("open") or []))
+        return {"waiting_text": wait_text,
+                "depends_on": list(deps.get("depends") or []),
+                "deps_error": str(deps.get("error") or ""),
+                "wake": not bool(wait_text)}
+
     @staticmethod
     def _dependency_wait_text(number: int, open_deps: List[Dict[str, Any]]) -> str:
         parts = []
@@ -31454,6 +31476,15 @@ class AgentChannel:
     async def _release_dependency_waits(self, item_states: Optional[Dict[Any, Any]] = None
                                         ) -> int:
         """Wake a topic's coordinator once when a waiting item's last dependency closes."""
+        lock = self.__dict__.get("_dependency_release_lock")
+        if not isinstance(lock, asyncio.Lock):
+            lock = asyncio.Lock()
+            self._dependency_release_lock = lock
+        async with lock:
+            return await self._release_dependency_waits_locked(item_states)
+
+    async def _release_dependency_waits_locked(self, item_states: Optional[Dict[Any, Any]]
+                                               ) -> int:
         store = self._message_store()
         if store is None or not self._home_coord_holder_ready():
             return 0
@@ -31736,7 +31767,7 @@ class AgentChannel:
         # while an Approve press is creating the first one (#988 review).
         async with self._topic_card_lock:
             pending_routes: List[Tuple[str, Dict[str, Any]]] = []
-            new_topics: Dict[str, int] = {}
+            new_topics: Dict[Tuple[str, str], int] = {}
             for repo, number, record in approvals_mod.waiting_items(store):
                 kind = str(record.get("kind") or "issue")
                 # Derive the item from the key (repo#number), never trust record["ref"].
@@ -31795,11 +31826,13 @@ class AgentChannel:
                         route_reason = info_text
                 if home_thread is None:
                     # No home topic to ask: code opens one topic, as before #983.
+                    dep_kw = await self._dependency_open_kwargs(repo, number)
                     ok, _msg, _tid, _name = await self._open_issue_topic(
                         project, repo, number, title, ref, kind=kind, existing_work=None,
                         by=str(record.get("by") or "admin"), source_chat=None,
                         source_thread=None,
-                        reason="no home topic to ask; code opened a new topic")
+                        reason="no home topic to ask; code opened a new topic",
+                        **dep_kw)
                     if ok:
                         opened += 1
                         await self._clear_route_state(store, repo, number)
@@ -31866,10 +31899,11 @@ class AgentChannel:
                         answer_kind = str(answer.get("choice") or "").strip().lower()
                         norm_title = " ".join(
                             str(answer.get("title") or "").split()).strip().lower()
-                        if answer_kind == "new" and norm_title in new_topics:
+                        topic_key = (str(getattr(project, "key", "") or ""), norm_title)
+                        if answer_kind == "new" and topic_key in new_topics:
                             answer_use = dict(answer)
                             answer_use["choice"] = "to"
-                            answer_use["target"] = new_topics[norm_title]
+                            answer_use["target"] = new_topics[topic_key]
                             answer_use["title"] = ""
                             answer_kind = "to"
                         outcome = await self._apply_route_answer(
@@ -31880,7 +31914,7 @@ class AgentChannel:
                             if answer_kind == "new" and norm_title:
                                 tid_now = self.state_link.open_work_topic(ref)
                                 if tid_now is not None:
-                                    new_topics.setdefault(norm_title, int(tid_now))
+                                    new_topics.setdefault(topic_key, int(tid_now))
                             continue
                         if outcome == "cleared":
                             continue
@@ -31900,12 +31934,14 @@ class AgentChannel:
                     deadline = 0.0
                 if deadline and now >= deadline:
                     builder = hc.active_build(self, project, repo, number)
+                    dep_kw = await self._dependency_open_kwargs(repo, number)
                     ok, _msg, opened_tid, opened_name = await self._open_issue_topic(
                         project, repo, number, title, ref, kind=kind, existing_work=None,
                         by=str(record.get("by") or "admin"), source_chat=int(home_chat),
                         source_thread=int(home_thread),
                         reason=("the home coordinator did not answer in 10 minutes; "
-                                "code opened a new topic"))
+                                "code opened a new topic"),
+                        **dep_kw)
                     if ok:
                         opened += 1
                         await self._clear_route_state(store, repo, number)
@@ -34324,7 +34360,8 @@ class AgentChannel:
             return 0
         now = self._message_clock()
         applied = 0
-        new_topics: Dict[str, int] = {}
+        project_key = str(getattr(project, "key", "") or "")
+        new_topics: Dict[Tuple[str, str], int] = {}
         for directive in directives:
             resolved = self._resolve_route_item(directive.ref, event)
             if resolved is None:
@@ -34424,9 +34461,10 @@ class AgentChannel:
             eff_title = directive.title
             eff_target = directive.target
             norm_title = " ".join(str(directive.title or "").split()).strip().lower()
-            if directive.kind == "new" and norm_title in new_topics:
+            topic_key = (project_key, norm_title)
+            if directive.kind == "new" and topic_key in new_topics:
                 eff_kind = "to"
-                eff_target = new_topics[norm_title]
+                eff_target = new_topics[topic_key]
                 eff_title = ""
             answer = {
                 "request_id": str(req.get("id") or ""), "repo": repo,
@@ -34457,7 +34495,7 @@ class AgentChannel:
                 if outcome == "applied" and eff_kind == "new" and norm_title:
                     tid_now = self.state_link.open_work_topic(ref)
                     if tid_now is not None:
-                        new_topics.setdefault(norm_title, int(tid_now))
+                        new_topics.setdefault(topic_key, int(tid_now))
                 # cleared: waiting and route records are gone.
                 # retry: keep the answer for the next beat's recovery pass.
         return applied
