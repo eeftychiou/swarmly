@@ -303,6 +303,16 @@ class TestReviewerAgents(unittest.TestCase):
                               ("Bash", {"command": "sed -i s/a/b/ x.py"}),
                               ("Bash", {"command": "echo x > f.txt"}),
                               ("Bash", {"command": "python3 -c 'open(\"x\",\"w\")'"}),
+                              ("Bash", {"command": "python3 -uc 'import os'"}),
+                              ("Bash", {"command": "echo hi | python3"}),
+                              ("Bash", {"command": "echo hi | bash"}),
+                              ("Bash", {"command": "perl -e 'unlink q/x/'"}),
+                              ("Bash", {"command": "node -e 'require(\"fs\")'"}),
+                              ("Bash", {"command": "ruby -e 'system(\"id\")'"}),
+                              ("Bash", {"command": "bash -cl 'git push origin HEAD'"}),
+                              ("Bash", {"command": "sh -lc 'gh pr merge 5'"}),
+                              ("Bash", {"command": "git config core.hooksPath /tmp/x"}),
+                              ("Bash", {"command": "true&&git push origin HEAD # '"}),
                               ("Bash", {"command": "curl https://example.com"})):
                 result = hook(tool, inp)
                 self.assertEqual(result.returncode, 2,
@@ -346,6 +356,28 @@ class TestReviewerAgents(unittest.TestCase):
             argv = calls[0]
             self.assertIn("--agents", argv)
             self.assertIn("--resume" if "--resume" in argv else "--session-id", argv)
+
+    @unittest.skipIf(os.name == "nt", "symlinks need a privilege on Windows")
+    def test_cached_hook_write_replaces_a_symlink_without_following_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runner, calls = fake_runner()
+            adapter = claude_adapter(tmp, runner=runner)
+            adapter.review_settings = SimpleNamespace(enabled=True, model="", effort="")
+            asyncio.run(adapter.respond(incoming()))
+            argv = calls[0]
+            payload = json.loads(Path(argv[argv.index("--agents") + 1]).read_text())
+            hook_cmd = payload["pr-reviewer"]["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            import shlex
+            hook_path = Path(shlex.split(hook_cmd)[1])
+            victim = Path(tmp) / "victim.txt"
+            victim.write_text("untouched")
+            hook_path.unlink()
+            hook_path.symlink_to(victim)
+            calls.clear()
+            asyncio.run(adapter.respond(incoming()))
+            self.assertEqual(victim.read_text(), "untouched")
+            self.assertFalse(hook_path.is_symlink())
+            self.assertTrue(hook_path.read_text().startswith('"""Code limits'))
 
     def test_sandbox_paths_are_written_into_the_sandbox_home(self):
         with tempfile.TemporaryDirectory() as tmp:

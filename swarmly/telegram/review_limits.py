@@ -32,7 +32,7 @@ AGENT_TOOLS = frozenset({"Agent", "Task", "SendMessage", "TeamCreate", "TeamDele
 SHELL_TOOLS = frozenset({"Bash", "PowerShell"})
 #: ``git`` subcommands the reviewer may not run.
 GIT_FORBIDDEN = frozenset({"push", "commit", "merge", "rebase", "cherry-pick", "am", "tag",
-                           "update-ref"})
+                           "update-ref", "config"})
 #: ``gh pr`` subcommands the reviewer may not run: merging, or editing/closing the PR.
 GH_PR_FORBIDDEN = frozenset({"merge", "edit", "close", "reopen", "ready", "review"})
 #: ``gh issue`` subcommands that change an issue.
@@ -42,6 +42,9 @@ WRITE_COMMANDS = frozenset({"tee", "rm", "mv", "cp", "install", "chmod", "chown"
                             "touch", "mkdir", "rmdir", "truncate", "dd", "mkfifo",
                             "curl", "wget", "nc", "netcat", "ssh", "scp", "rsync",
                             "ftp", "telnet"})
+#: Interpreters that can run code from ``-e``/``-c``/stdin instead of a script file.
+INTERPRETER_COMMANDS = frozenset({"python", "python3", "python2", "node", "nodejs",
+                                  "perl", "ruby", "php", "lua", "tclsh"})
 #: PowerShell writers that could edit files.
 PS_WRITERS = re.compile(
     r"(?i)(?:Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Clear-Content|"
@@ -77,7 +80,10 @@ def _words(command: str) -> list:
         lex.commenters = ""
         return list(lex)
     except ValueError:
-        return str(command or "").replace(";", " ; ").split()
+        # Malformed quotes: split on every shell operator and whitespace so no command
+        # hides behind one token.
+        text = re.sub(r"(&&|\|\||>>|<<|>\||<>|&>|[;&|()<>`])", r" \1 ", str(command or ""))
+        return [part for part in text.split() if part]
 
 
 def _basename(word: str) -> str:
@@ -156,6 +162,11 @@ def _gh_problem(words: Sequence[str]) -> Optional[str]:
     return None
 
 
+def _short_flags(token: str) -> str:
+    """The short option letters of *token* (``-uc`` -> ``uc``), or ``""``."""
+    return token[1:] if token.startswith("-") and not token.startswith("--") else ""
+
+
 def _write_problem(words: Sequence[str], command: str) -> Optional[str]:
     """A shell write, mutation of the tree or network fetch, or None."""
     if not words:
@@ -163,8 +174,9 @@ def _write_problem(words: Sequence[str], command: str) -> Optional[str]:
     joined = " ".join(str(word) for word in words)
     if PS_WRITERS.search(command) or PS_WRITERS.search(joined):
         return "a reviewer may not write files through the shell"
-    for token in words:
+    for index, token in enumerate(words):
         text = str(token)
+        low = text.lower()
         if text in (">", ">>", ">|", "<>", "&>", "<<", "<<<"):
             return "a reviewer may not redirect output or write files through the shell"
         base = _basename(text)
@@ -172,11 +184,24 @@ def _write_problem(words: Sequence[str], command: str) -> Optional[str]:
             return f"the reviewer may not run {base}: no shell writes or network fetches"
         if base in ("sed", "perl") and any(
                 str(item) == "--in-place" or str(item).startswith("--in-place=")
-                or (str(item).startswith("-") and not str(item).startswith("--")
-                    and "i" in str(item)[1:]) for item in words):
+                or "i" in _short_flags(str(item)) for item in words):
             return f"the reviewer may not edit files with {base} -i"
-        if base.startswith("python") and any(str(item) == "-c" for item in words):
-            return "a reviewer may not write files with python -c"
+        if base.startswith("python"):
+            if any("c" in _short_flags(str(item)) for item in words):
+                return "a reviewer may not write files with python -c"
+            if any(str(item) in ("-",) for item in words) or index > 0 \
+                    and str(words[index - 1]) == "|":
+                return "a reviewer may not feed a script into python on stdin"
+        if base in ("node", "nodejs", "perl", "ruby", "php", "lua", "tclsh"):
+            if any(low in ("-e", "--eval", "-r") or
+                   (low.startswith("-e") and len(low) > 2) or
+                   (low.startswith("--eval=")) for low in
+                   (str(item).lower() for item in words)):
+                return f"a reviewer may not run inline code with {base}"
+        if low == "|" and index + 1 < len(words):
+            nxt = _basename(str(words[index + 1]))
+            if nxt in INTERPRETER_COMMANDS or nxt in _SHELL_WRAPPERS:
+                return "a reviewer may not pipe a script into an interpreter"
     return None
 
 
@@ -195,8 +220,8 @@ def _command_problem(command: str, depth: int = 0) -> Optional[str]:
         for at in range(index + 1, len(words)):
             option = str(words[at]).lower()
             is_c = option in ("-c", "/c", "-command") or (
-                base in ("sh", "bash", "zsh", "dash") and len(option) > 1
-                and option.startswith("-") and option.endswith("c") and not option.startswith("--"))
+                base in ("sh", "bash", "zsh", "dash") and option.startswith("-")
+                and not option.startswith("--") and "c" in option[1:])
             if (is_c or base == "eval") and at + 1 < len(words):
                 nested = _command_problem(str(words[at + 1]), depth + 1)
                 if nested:

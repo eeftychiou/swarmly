@@ -132,6 +132,36 @@ def rules_file(alias: str, rules: str) -> Path:
     return path
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Replace *path* with *text* through a fresh O_EXCL temp file and os.replace.
+
+    A planted symlink is replaced, never followed (#1083 security review); the cached
+    agents/hook files live in a private temp dir but a co-running process could try.
+    """
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        os.replace(tmp, path)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+
+def _current_cached(path: Path) -> Optional[str]:
+    """The cached file's text, or None when missing, a symlink, or unreadable."""
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
 def agents_file(alias: str, payload: str) -> Path:
     """A cached file holding a ``--agents`` JSON definition, named by its hash."""
     global _agents_dir
@@ -140,12 +170,8 @@ def agents_file(alias: str, payload: str) -> Path:
         atexit.register(shutil.rmtree, _agents_dir, True)
     safe = "".join(c if c.isalnum() else "-" for c in alias.lower()) or "agent"
     path = Path(_agents_dir) / f"{safe}-{rules_digest(payload)}.json"
-    try:
-        current = path.read_text(encoding="utf-8") if path.is_file() else None
-    except OSError:
-        current = None
-    if current != payload:
-        path.write_text(payload, encoding="utf-8")        # rewrite a tampered cached file
+    if _current_cached(path) != payload:
+        _atomic_write_text(path, payload)                 # rewrite a tampered cached file
     return path
 
 
@@ -162,12 +188,8 @@ def _limits_hook_command(adapter: Any) -> str:
         _agents_dir = tempfile.mkdtemp(prefix="a2a-agents-")
         atexit.register(shutil.rmtree, _agents_dir, True)
     py = Path(_agents_dir) / f"review-limits-{rules_digest(source)}.py"
-    try:
-        current = py.read_text(encoding="utf-8") if py.is_file() else None
-    except OSError:
-        current = None
-    if current != source:
-        py.write_text(source, encoding="utf-8")           # rewrite a tampered hook file
+    if _current_cached(py) != source:
+        _atomic_write_text(py, source)                    # rewrite a tampered hook file
     return f"{shlex.quote(sys.executable)} {shlex.quote(str(py))}"
 
 
