@@ -2516,10 +2516,12 @@ class AgentChannel:
 
     def _assigned_to_me(self, text: str) -> bool:
         """An ``ASSIGN:`` line in *text* hands this bot work."""
-        from swarmly.state import keys as K
         from swarmly.state.links import AssignLine, parse_lines
-        me = K.norm(self.config.identity.alias)
-        return any(isinstance(line, AssignLine) and K.norm(line.agent.lstrip("@")) == me
+        from swarmly.telegram.bot_names import same_bot
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        me = self.config.identity.alias
+        return any(isinstance(line, AssignLine)
+                   and same_bot(line.agent, me, store=store, config=self.config)
                    for line in parse_lines(text or ""))
 
     def _nonmember_project(self, event: ChannelEvent) -> str:
@@ -3300,7 +3302,8 @@ class AgentChannel:
             return ""
         if not isinstance(data, dict):
             return ""
-        me = K.norm(self.config.identity.alias)
+        from swarmly.telegram.bot_names import same_bot
+        me = self.config.identity.alias
         work_links = []
         links = []
         for link in data.get("links") or ():
@@ -3315,11 +3318,11 @@ class AgentChannel:
                 if not isinstance(row, dict):
                     continue
                 try:
-                    owner = K.norm(builds_mod._alias_for(
-                        self, str(row.get("agent") or "")))
+                    mine = same_bot(row.get("agent"), me, store=store,
+                                    config=self.config)
                 except Exception:                  # noqa: BLE001
-                    owner = K.norm(row.get("agent"))
-                if owner != me:
+                    mine = K.norm(row.get("agent")) == K.norm(me)
+                if not mine:
                     continue
                 if str(row.get("as") or row.get("role") or "").strip().lower() \
                         != "developer":
@@ -3358,7 +3361,8 @@ class AgentChannel:
             for bkey in store.keys(K.BUILD_PREFIX):
                 parsed = K.build_of(bkey)
                 rec = store.read(bkey) or {}
-                if not isinstance(rec, dict) or K.norm(rec.get("agent")) != me:
+                if not isinstance(rec, dict) or not same_bot(
+                        rec.get("agent"), me, store=store, config=self.config):
                     continue
                 if rec.get("topic") != int(event.thread_id) or parsed is None:
                     continue
@@ -32170,12 +32174,13 @@ class AgentChannel:
         return str(item[0]).lower(), int(item[1]), parsed.ref
 
     def _resolve_plan_agent(self, agent: str) -> str:
-        from swarmly.telegram import builds as builds_mod
         raw = str(agent or "").strip().lstrip("@")
         if not raw:
             return ""
         try:
-            return str(builds_mod._alias_for(self, raw) or raw)
+            from swarmly.telegram.bot_names import canonical_alias
+            store = getattr(getattr(self, "state_link", None), "store", None)
+            return canonical_alias(raw, store=store, config=self.config) or raw
         except Exception:                          # noqa: BLE001
             return raw
 
@@ -33336,6 +33341,7 @@ class AgentChannel:
         if item is None:
             return ""
         want = (str(item[0]).lower(), int(item[1]))
+        from swarmly.telegram.bot_names import same_bot
         wanted_agent = builds_mod._alias_for(self, str(getattr(line, "agent", "") or ""))
         wanted_role = str(getattr(line, "role", "") or "developer").strip().lower()
         for key in keys:
@@ -33368,8 +33374,8 @@ class AgentChannel:
                     continue
                 plan_agent = str(planned.get("agent") or "").strip()
                 plan_role = str(planned.get("role") or "developer").strip().lower()
-                if plan_agent and builds_mod._norm(plan_agent) \
-                        != builds_mod._norm(wanted_agent):
+                if plan_agent and not same_bot(
+                        plan_agent, wanted_agent, store=store, config=self.config):
                     return (f"the accepted plan names {plan_agent} as developer for "
                             f"#{want[1]}; send a changed PLAN line first")
                 if plan_role and plan_role != wanted_role:
@@ -37742,16 +37748,16 @@ class AgentChannel:
 
     def _assigns_me(self, text: str) -> bool:
         """An ``ASSIGN:`` line in *text* names this bot, by alias or by Telegram username."""
-        from swarmly.state import keys as K
         from swarmly.state.links import AssignLine, parse_lines
-        names = {K.norm(str(name).lstrip("@")) for name in
-                 (self.config.identity.alias, self.config.identity.name) if name}
-        names.discard("")
+        from swarmly.telegram.bot_names import same_bot
+        store = getattr(getattr(self, "state_link", None), "store", None)
+        me = self.config.identity.alias
         try:
             lines = parse_lines(text)
         except Exception:                      # noqa: BLE001 - no ASSIGN line, no debt
             return False
-        return any(isinstance(line, AssignLine) and K.norm(line.agent.lstrip("@")) in names
+        return any(isinstance(line, AssignLine)
+                   and same_bot(line.agent, me, store=store, config=self.config)
                    for line in lines)
 
     async def _silence_fallback(self, event: ChannelEvent) -> None:

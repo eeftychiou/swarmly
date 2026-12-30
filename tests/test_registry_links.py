@@ -199,6 +199,7 @@ class LinkFlowTests(unittest.TestCase):
         link.channel.config.projects = {"p": SimpleNamespace(repo="o/r")}
         link.channel.config.is_admin = lambda author: author == 1
         link.channel.config.identity.name = "Claude_obot"
+        link.channel.config.peers = {"DeepSeek": "DeepSeekBot"}
 
         async def start():
             await link.store.start()

@@ -253,6 +253,7 @@ class OneWorkLinkTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             group = FakeGroup(StoreClock())
             holder = self._holder(Path(tmp) / "holder", group, alias="Claudebot")
+            holder.config.peers = {"DeepSeek": "DeepSeekBot"}
             (Path(tmp) / "requester").mkdir()
             requester = _channel(Path(tmp) / "requester", "Reasonix", group)
             requester.is_coordinator = lambda **_kw: True
@@ -340,6 +341,7 @@ class OneWorkLinkTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             group = FakeGroup(StoreClock())
             holder = self._holder(Path(tmp) / "holder", group, alias="Claudebot")
+            holder.config.peers = {"DeepSeek": "DeepSeekBot"}
             (Path(tmp) / "requester").mkdir()
             requester = _channel(Path(tmp) / "requester", "Reasonix", group)
             requester.is_coordinator = lambda **_kw: True
@@ -369,6 +371,7 @@ class OneWorkLinkTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             group = FakeGroup(StoreClock())
             holder = self._holder(Path(tmp) / "holder", group, alias="Claudebot")
+            holder.config.peers = {"DeepSeek": "DeepSeekBot"}
             (Path(tmp) / "requester").mkdir()
             requester = _channel(Path(tmp) / "requester", "Reasonix", group,
                                  role="developer")
@@ -390,6 +393,7 @@ class OneWorkLinkTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             group = FakeGroup(StoreClock())
             holder = self._holder(Path(tmp) / "holder", group, alias="Claudebot")
+            holder.config.peers = {"DeepSeek": "DeepSeekBot"}
             (Path(tmp) / "requester").mkdir()
             requester = _channel(Path(tmp) / "requester", "Reasonix", group)
             run(requester.state_link.store.start())

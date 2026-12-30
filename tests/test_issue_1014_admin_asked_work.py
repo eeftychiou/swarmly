@@ -180,7 +180,8 @@ def _create_issue_reply(client, *, numbers, repo=REPO, author="test-bot",
 class AdminRequestApprovalTests(unittest.IsolatedAsyncioTestCase):
     async def test_admin_request_tracking_and_child_filed_in_turn_both_link(self):
         with tempfile.TemporaryDirectory() as tmp:
-            channel, client, _group, sent = await make_env(tmp)
+            channel, client, _group, sent = await make_env(
+                tmp, peers={"DeepSeek": "DeepSeekBot"})
             reply = ("LINK: #512 as tracking\nLINK: #513 as work\n"
                      "ASSIGN: @DeepSeek #513 as developer\nPHASE: #513 review")
             adapter = TurnAdapter(
@@ -425,7 +426,8 @@ class AdminRequestApprovalTests(unittest.IsolatedAsyncioTestCase):
 class LinkTimeInheritanceTests(unittest.IsolatedAsyncioTestCase):
     async def test_child_of_approved_parent_links_before_any_poll(self):
         with tempfile.TemporaryDirectory() as tmp:
-            channel, client, _group, _sent = await make_env(tmp)
+            channel, client, _group, _sent = await make_env(
+                tmp, peers={"DeepSeek": "DeepSeekBot"})
             await channel.state_link.approve_item(REPO, 700, by="admin:1")
             client.add(REPO, 701, author="test-bot", body="Part of #700")
             channel.state_link.note_reply(

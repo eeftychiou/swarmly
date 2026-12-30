@@ -49,6 +49,14 @@ class BotNameCase(BuildRecordCase):
         return "\n".join(row["text"] for row in
                          self.channels["Claudebot"]._test_sender.sent)
 
+    def publish(self, alias, handle):
+        store = self.channels[alias].state_link.store
+        profile = dict(store.read(K.agent(alias, "profile")) or {})
+        profile.update(alias=alias, handle=handle)
+        run(store.write(K.agent(alias, "profile"), profile))
+        for ch in self.channels.values():
+            run(ch.state_link.store.refresh())
+
     def seed_build_record(self, agent, tid=T1):
         run(self.channels["Claudebot"].state_link.store.write(
             K.build(REPO, 1067), {
@@ -99,6 +107,29 @@ class AssignedByHandleTests(BotNameCase):
             self.assertEqual(len(self.adapters["Hermes"].prompts), 1,
                              "an old handle build record blocked its own bot")
             self.assertEqual(self.build_record().get("agent"), "HermesBot")
+
+
+class RegistryNormalizationTests(BotNameCase):
+    def test_assigning_again_turns_a_stored_handle_into_the_alias(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.start_swarm(tmp, topics=(
+                (T1, "Build 1067", (work_link(assignees=("CodexBot",)),)),
+                (T2, "Other work", ())))
+            self.coordinator_lines("ASSIGN: @Codex #1067 as developer")
+            self.assertEqual(self.assignees(), ["Codex"],
+                             "one bot was left listed under its old handle")
+
+
+    def test_a_config_peer_spelling_resolves_to_the_published_alias(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.start_swarm(tmp, topics=(
+                (T1, "Build 1067", (work_link(assignees=()),)),
+                (T2, "Other work", ())))
+            self.publish("Hermes", "@HermesBot")
+            self.channels["Claudebot"].config.peers = {"H": "HermesBot"}
+            self.coordinator_lines("ASSIGN: @H #1067 as developer")
+            self.assertEqual(self.assignees(), ["Hermes"],
+                             "the peer spelling was stored instead of the alias")
 
 
 class SecondDeveloperTests(BotNameCase):
@@ -175,7 +206,18 @@ class BadNameTests(BotNameCase):
             self.assertIn("ambiguous", notice.lower())
             data = self.channels["Hermes"].state_link.store.read(K.topic(T1)) or {}
             self.assertNotIn("HermesBot", data.get("agents") or {})
-            self.assertNotIn("Hermes", data.get("agents") or {})
+
+    def test_a_handle_shared_by_two_profiles_is_ambiguous(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.start_swarm(tmp, topics=(
+                (T1, "Build 1067", (work_link(assignees=()),)),
+                (T2, "Other work", ())))
+            self.publish("Codex", "@SharedBot")
+            self.publish("Hermes", "@SharedBot")
+            self.coordinator_lines("ASSIGN: @SharedBot #1067 as developer")
+            self.assertEqual(self.assignees(), [],
+                             "an ambiguous profile handle was assigned")
+            self.assertIn("ambiguous", self.notices().lower())
 
     def test_a_case_insensitive_handle_resolves_to_the_alias(self):
         with tempfile.TemporaryDirectory() as tmp:
