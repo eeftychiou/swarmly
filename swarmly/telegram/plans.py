@@ -33,7 +33,7 @@ _PLAN_OK = re.compile(
 _HEADER_LOOSE = re.compile(r"^[ \t]*PLAN(?:[ \t]+OK)?:", re.I)
 _REASON = re.compile(r"^[ \t]*REASON:[ \t]*(.*?)[ \t]*$", re.I)
 _ITEM = re.compile(
-    rf"^[ \t]*(?:[-*][ \t]+)?({_REF})[ \t]+@(?P<agent>[\w.-]+)[ \t]+as[ \t]+"
+    rf"^[ \t]*(?:[-*][ \t]+)?({_REF})[ \t]+@(?P<agent>\S+)[ \t]+as[ \t]+"
     r"(?P<role>[\w-]+)[ \t]+effort[ \t]+(?P<effort>low|medium|high|xhigh|max|default)"
     r"(?:[ \t]+after[ \t]+(?P<after>.+?))?[ \t]*$", re.I)
 _AFTER_TOKEN = re.compile(_REF)

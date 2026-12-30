@@ -137,6 +137,7 @@ from swarmly.telegram.projects import (
     project_effort_max,
     project_fallback_topic,
     project_home_coordination,
+    project_clean_names,
     project_home_topic,
     project_monitoring,
     project_members,
@@ -905,6 +906,10 @@ PROJECT_ACTIONS: Dict[str, ProjectAction] = {
                                        "_project_home_coordination"),
     "home_coordination": ProjectAction("/project home_coordination <key> on|off",
                                        "_project_home_coordination", alias=True),
+    "clean-names": ProjectAction("/project clean-names <key> on|off",
+                                 "_project_clean_names"),
+    "clean_names": ProjectAction("/project clean_names <key> on|off",
+                                 "_project_clean_names", alias=True),
     "archive-after": ProjectAction(
         "/project archive-after <key> [<closed-hours> <inactive-days>]",
         "_project_archive_after"),
@@ -3197,6 +3202,57 @@ class AgentChannel:
         except Exception:                          # noqa: BLE001 - no projects, no policy
             return None
         return None
+
+    def _project_for_topic_any(self, chat_id: Optional[int], thread_id: Optional[int]
+                                ) -> Optional[Any]:
+        """The project bound to a discussion, including a paused or archived one."""
+        if thread_id is None:
+            return None
+        project = self._project_owning_topic(int(chat_id or 0), int(thread_id))
+        if project is not None:
+            return project
+        try:
+            return self.router.project_for(int(chat_id or 0), int(thread_id),
+                                           include_disabled=True)
+        except Exception:                          # noqa: BLE001 - unbound is not a project
+            return None
+
+    def _member_resolver(self, project: Any, *, allow_self: bool = False) -> Any:
+        """A resolver closure turning a written bot name into one of *project*'s members.
+
+        *allow_self* keeps the pre-#1096 path for a bot writing ``WAIT`` from its own name
+        in a project whose roster omits it (#653 still closes that row as not a member):
+        a peer outside the roster is still refused.
+        """
+        from swarmly.telegram.bot_names import clean_bot_name, resolve_member
+        store = getattr(getattr(self, "state_link", None), "store", None)
+
+        def resolve(raw: str) -> Tuple[str, str]:
+            found = resolve_member(raw, project=project, store=store, config=self.config)
+            if found.ok:
+                return found.alias, ""
+            if allow_self:
+                identity = self.config.identity
+                own_names = {clean_bot_name(getattr(identity, field, "")).lower()
+                             for field in ("alias", "name", "username")}
+                own_names.discard("")
+                if clean_bot_name(raw).lower() in own_names:
+                    return (str(identity.alias or "").strip().lstrip("@")
+                            or clean_bot_name(raw)), ""
+            return found.alias, found.reason
+
+        return resolve
+
+    def _clean_names_resolver(self, chat_id: Optional[int], thread_id: Optional[int],
+                              *, allow_self: bool = False) -> Any:
+        """The member resolver for a discussion, or None when the project switch is off."""
+        project = self._project_for_topic_any(chat_id, thread_id)
+        if project is None:
+            return None
+        from swarmly.telegram.projects import project_clean_names
+        if not project_clean_names(project):
+            return None
+        return self._member_resolver(project, allow_self=allow_self)
 
     def _project_effort_max_for_thread(self, thread_id: Optional[int]) -> str:
         """#1070: the project's effort maximum for *thread_id*, read fresh from the store."""
@@ -8484,8 +8540,8 @@ class AgentChannel:
             # reading it (a dashboard Pause, pressed for the coordinator, froze every peer).
             target = str(sender or "").strip().lower()
         if note.action in ("project.monitor", "project.home_coordination",
-                           "project.archive_after", "project.effort_max",
-                           "project.rules", "project.memory"):
+                           "project.clean_names", "project.archive_after",
+                           "project.effort_max", "project.rules", "project.memory"):
             if target in ("", "*", me.lower()):
                 return f"for {note.target}: not a project"
         elif target not in ("*", me.lower()):
@@ -8576,9 +8632,11 @@ class AgentChannel:
             # command writes it directly too).
             return f"accepted: {action} -- audit only; the record was written directly"
         if action in ("project.monitor", "project.home_coordination",
-                      "project.archive_after", "project.effort_max"):
-            # #827 / #980 / #1021 / #1070: a project setting from the desk/page. Only the coordinator
-            # writes the shared record (the setting is swarm-wide, not per bot).
+                      "project.clean_names", "project.archive_after",
+                      "project.effort_max"):
+            # #827 / #980 / #1021 / #1070 / #1096: a project setting from the desk/page.
+            # Only the coordinator writes the shared record (the setting is swarm-wide,
+            # not per bot).
             if not (self.is_coordinator() or self._answers_for_swarm()):
                 return (f"ignored: {self.config.identity.alias} is not the coordinator")
             try:
@@ -8589,6 +8647,8 @@ class AgentChannel:
                 setter = self._monitor_project_set
             elif action == "project.home_coordination":
                 setter = self._home_coordination_set
+            elif action == "project.clean_names":
+                setter = self._clean_names_set
             elif action == "project.effort_max":
                 setter = self._effort_max_set
             else:
@@ -8979,8 +9039,8 @@ class AgentChannel:
                 "swarm.lease", "swarm.failback",
                 "swarm.hold", "swarm.release", "swarm.admit", "swarm.remove",
                 "item.nudge", "topic.new", "project.monitor",
-                "project.home_coordination", "project.archive_after",
-                "project.effort_max", "project.rules",
+                "project.home_coordination", "project.clean_names",
+                "project.archive_after", "project.effort_max", "project.rules",
                 "project.memory", "schedule.add", "schedule.cancel")
 
     #: The controls that only *report*, read off the one table in
@@ -10382,6 +10442,8 @@ class AgentChannel:
             return await self._monitor_project_set(target, value)
         if action == "project.home_coordination":
             return await self._home_coordination_set(target, value)
+        if action == "project.clean_names":
+            return await self._clean_names_set(target, value)
         if action == "project.archive_after":
             return await self._archive_after_set(target, value)
         if action == "project.effort_max":
@@ -12662,7 +12724,9 @@ class AgentChannel:
             unable=self.blocked_peers(), cannot_act=cannot_act,
             repo=topic_repo,
             repos=self._configured_repos(),
-            disabled_repos=self._disabled_repos())
+            disabled_repos=self._disabled_repos(),
+            resolve_debtor=self._clean_names_resolver(
+                event.chat_id, event.thread_id, allow_self=True))
         if not rows and not reasons:
             return text
         if self._unbound_topic(event.chat_id, event.thread_id):
@@ -13617,6 +13681,90 @@ class AgentChannel:
         bots.discard("")
         return bots
 
+    def _project_for_owed_row(self, row: Any) -> Optional[Any]:
+        """The project an owed row belongs to, from its topic or its repo (#1096)."""
+        topic = str(getattr(row, "topic", "") or "").strip()
+        if topic:
+            target = self._place_target(topic)
+            if target is not None:
+                project = self._project_for_topic_any(target[0], target[1])
+                if project is not None:
+                    return project
+        repo = ""
+        try:
+            repo = str(self._owed_row_repo(row) or "").strip().lower()
+        except Exception:                          # noqa: BLE001 - unknown repo
+            repo = ""
+        projects = list(self.effective_projects().values())
+        if repo:
+            for project in projects:
+                if str(getattr(project, "repo", "") or "").strip().lower() == repo:
+                    return project
+        return projects[0] if len(projects) == 1 else None
+
+    def owed_repair_names(self, *, now: Optional[float] = None) -> List[str]:
+        """Repair open owed rows whose debtor is a written bot name (#1096).
+
+        A debtor that cleans to a member is reopened under the canonical alias, preserving
+        the other fields; one that fits no member is closed with a reason. The old row is
+        closed in both cases so the fold across writers settles it. Correct rows are left
+        alone, so a second run changes nothing.
+        """
+        from swarmly.telegram.bot_names import clean_bot_name, resolve_bot, resolve_member
+        from swarmly.telegram.owed import Row
+        from swarmly.telegram.projects import project_clean_names
+        if self.held():
+            return []
+        moment = time.time() if now is None else float(now)
+        try:
+            store = self.owed_store()
+            rows = store.open_rows(now=moment)
+        except Exception:                          # noqa: BLE001 - a repair is best effort
+            logger.warning("owed: could not read the table for bot-name repair", exc_info=True)
+            return []
+        if not rows:
+            return []
+        project_store = getattr(getattr(self, "state_link", None), "store", None)
+        changed: List[Any] = []
+        done: List[str] = []
+        for row in rows:
+            debtor = str(row.debtor or "").strip()
+            if not debtor or debtor.lower() in ("ci", "admin"):
+                continue
+            project = self._project_for_owed_row(row)
+            if project is None or not project_clean_names(project):
+                continue
+            found = resolve_member(debtor, project=project, store=project_store,
+                                   config=self.config)
+            if found.ok and found.alias == debtor:
+                continue                           # already the canonical member
+            if not found.ok and clean_bot_name(debtor) == debtor:
+                known = resolve_bot(debtor, store=project_store, config=self.config)
+                if known.ok:
+                    continue                       # a real bot outside the roster; #653 settles it
+            old = Row.from_dict(row.to_dict())
+            old.state = "closed"
+            old.updated_at = moment
+            if found.ok:
+                old.closed_by = f"bot name repaired: {debtor!r} -> {found.alias}"
+                new = Row.from_dict(row.to_dict())
+                new.debtor = found.alias
+                changed.extend([old, new])
+                done.append(f"repaired {row.id} -> {new.id}")
+            else:
+                old.closed_by = f"bot name closed: {debtor!r} fits no member ({found.reason})"
+                changed.append(old)
+                done.append(f"closed {row.id}: {debtor!r} fits no member")
+        if not changed:
+            return []
+        try:
+            store.save_all(changed)
+        except Exception:                          # noqa: BLE001 - retried on the next beat
+            logger.warning("owed: could not write repaired bot names", exc_info=True)
+            return []
+        logger.info("owed: %s", "; ".join(done[:8]))
+        return done
+
     def owed_sweep(self, *, now: Optional[float] = None) -> List[str]:
         """Open and close the rows the round state answers -- every source but a hand-off.
 
@@ -13633,6 +13781,7 @@ class AgentChannel:
                                            settle)
         from swarmly.telegram.owed_guard import NEXT_ACTOR_KEY, orphans
         moment = time.time() if now is None else float(now)
+        self.owed_repair_names(now=moment)
         roles = self.owed_roles()
         store = self.owed_store()
         try:
@@ -15503,6 +15652,7 @@ class AgentChannel:
         if self.held():
             return ["held: no owed wake while the swarm is on hold"]
         moment = time.time() if now is None else float(now)
+        self.owed_repair_names(now=moment)
         me = str(self.config.identity.alias or "").strip().lower()
         counts_budget: Optional[bool] = None
         round_key = ""
@@ -15938,6 +16088,7 @@ class AgentChannel:
         if self.held():
             return []                              # on hold, nothing is late
         moment = time.time() if now is None else float(now)
+        self.owed_repair_names(now=moment)
         try:
             store = self.owed_store()
             rows = store.open_rows(now=moment)
@@ -16093,6 +16244,30 @@ class AgentChannel:
                         ", ".join(asked))
             return
         items = items or {}
+        project = self._project_for_topic_any(chat_id, thread_id)
+        resolver = None
+        if project is not None:
+            from swarmly.telegram.projects import project_clean_names
+            if project_clean_names(project):
+                from swarmly.telegram.bot_names import resolve_member
+                project_store = getattr(getattr(self, "state_link", None), "store", None)
+                clean_peers: List[str] = []
+                for peer in asked:
+                    found = resolve_member(peer, project=project, store=project_store,
+                                           config=self.config)
+                    if found.ok:
+                        if found.alias not in clean_peers:
+                            clean_peers.append(found.alias)
+                    else:
+                        logger.info("hand-off to %s not recorded: %s", peer, found.reason)
+                        self._post_notice(
+                            f"⚠️ hand-off to @{peer} not recorded: {found.reason}",
+                            chat_id, thread_id)
+                asked = clean_peers
+                resolver = lambda raw: resolve_member(
+                    raw, project=project, store=project_store, config=self.config).alias
+                if not asked:
+                    return
         try:
             store = self.owed_store()
             rows: List[Any] = []
@@ -16100,7 +16275,8 @@ class AgentChannel:
                 # Each peer's row names the item *its* hand-off is about (#429 review).
                 rows.extend(handoff_rows(asked=[peer], asker=self.config.identity.alias,
                                          item=items.get(peer, ""), topic=topic, place=place,
-                                         opened_by=f"hand-off in {topic or 'a topic'}"))
+                                         opened_by=f"hand-off in {topic or 'a topic'}",
+                                         resolve=resolver))
             store.observe(rows)
             store.save_all(rows)               # one push for the whole reply, not one per peer
         except Exception:                          # noqa: BLE001 - reported, not swallowed
@@ -24877,13 +25053,14 @@ class AgentChannel:
             repo_text = proj.repo or "(none)"
             monitoring = "on" if project_monitoring(proj) else "off"
             coordination = "on" if project_home_coordination(proj) else "off"
+            clean_names = "on" if project_clean_names(proj) else "off"
             effort_max = project_effort_max(proj) or "unset"
             home = project_home_topic(proj)
             home_text = str(home) if home is not None else "none"
             lines.append(
                 f"- {pkey}: repo={repo_text} {state} topics=[{topics_text}] cwd={cwd_text} "
                 f"monitoring={monitoring} home_coordination={coordination} "
-                f"effort_max={effort_max} home={home_text}"
+                f"clean_names={clean_names} effort_max={effort_max} home={home_text}"
             )
         return "\n".join(lines)
 
@@ -26294,6 +26471,67 @@ class AgentChannel:
                 ref=self._alias_ref()), line))
         return reply
 
+    async def _project_clean_names(self, call: _ProjectCall) -> str:
+        """``/project clean-names <key> on|off``: clean written bot names (#1096)."""
+        event, args, store = call.event, call.args, call.store
+        from swarmly.state.records import now_iso
+        usage = "Usage: /project clean-names <key> on|off"
+        if len(args) not in (2, 3):
+            return usage
+        pkey = str(args[1] or "").strip()
+        if not _PROJECT_KEY_RE.fullmatch(pkey):
+            return f"Unknown project '{pkey}'."
+        if len(args) == 2:
+            record = None
+            try:
+                record = store.read(K.project(pkey)) if store is not None else None
+            except Exception:                      # noqa: BLE001
+                record = None
+            project = (self.effective_projects().get(pkey)
+                       or self.config.projects.get(pkey))
+            if record is None and project is None:
+                return f"Unknown project '{pkey}'."
+            source = record if isinstance(record, dict) else project
+            state = "on" if project_clean_names(source) else "off"
+            return f"Clean bot names for '{pkey}' is {state}."
+        state = str(args[2] or "").strip().lower()
+        if state not in ("on", "off"):
+            return usage
+        want = state == "on"
+
+        def build(current: Optional[Dict[str, Any]]
+                  ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            if current is None:
+                project = (self.effective_projects().get(pkey)
+                           or self.config.projects.get(pkey))
+                if project is None:
+                    return False, None, f"Unknown project '{pkey}'."
+                base = project_to_record(
+                    project, updated_by=self.config.identity.alias,
+                    updated_at=now_iso(),
+                    home_chat_id=self.config.identity.home_channel_id)
+            else:
+                base = dict(current)
+            was = project_clean_names(base)
+            if was == want:
+                return False, None, (
+                    f"Clean bot names for '{pkey}' is already {state}.")
+            base["clean_names"] = want
+            base["updated_by"] = self.config.identity.alias
+            base["updated_at"] = now_iso()
+            return True, base, f"Clean bot names for '{pkey}' is now {state}."
+
+        ok, reply = await self._project_cas_write(store, pkey, build)
+        if ok:
+            author = str(event.author_id or "0")
+            line = press_mod.PressPolicy.log_line(
+                "project.clean_names", pkey, author, time.time(),
+                done=True, value=state)
+            self._notice_soon(format_message(Envelope(
+                type=MessageType.NOTE, to="*", intent="CONTROL",
+                ref=self._alias_ref()), line))
+        return reply
+
     async def _project_archive_after(self, call: _ProjectCall) -> str:
         """``/project archive-after <key> [<closed-hours> <inactive-days>]`` (#1021)."""
         event, args, store = call.event, call.args, call.store
@@ -26523,6 +26761,51 @@ class AgentChannel:
                    else f"Max effort for '{pkey}' cleared; assignments cap at each bot's "
                         "current effort.")
             return True, base, msg
+
+        _ok, reply = await self._project_cas_write(store, pkey, build)
+        return reply
+
+    async def _clean_names_set(self, target: str, value: str) -> str:
+        """Set one project's bot-name cleaning on/off from the dashboard CONTROL (#1096)."""
+        key = str(target or "").strip().lstrip("@")
+        state = str(value or "").strip().lower()
+        usage = "Usage: /project clean-names <key> on|off"
+        if state not in ("on", "off") or not key:
+            return usage
+        store = self.state_link.store
+        if not self.state_link.enabled or store is None or not store.ready:
+            return "State store is not ready yet; try again in a moment."
+        projects = self.effective_projects()
+        wanted = key.lower()
+        matches = [proj for p, proj in projects.items()
+                   if wanted in {p.lower(), str(proj.repo or "").lower(),
+                                 str(proj.repo or "").split("/")[-1].lower()}]
+        if not matches:
+            return f"Unknown project '{key}'."
+        if len(matches) > 1:
+            return f"'{key}' names more than one project; pass the project key."
+        project = matches[0]
+        pkey = project.key
+        want = state == "on"
+
+        def build(current: Optional[Dict[str, Any]]
+                  ) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+            from swarmly.state.records import now_iso
+            if current is None:
+                base = project_to_record(
+                    project, updated_by=self.config.identity.alias,
+                    updated_at=now_iso(),
+                    home_chat_id=self.config.identity.home_channel_id)
+            else:
+                base = dict(current)
+            was = project_clean_names(base)
+            if was == want:
+                return False, None, (
+                    f"Clean bot names for '{pkey}' is already {state}.")
+            base["clean_names"] = want
+            base["updated_by"] = self.config.identity.alias
+            base["updated_at"] = now_iso()
+            return True, base, f"Clean bot names for '{pkey}' is now {state}."
 
         _ok, reply = await self._project_cas_write(store, pkey, build)
         return reply
@@ -32786,7 +33069,18 @@ class AgentChannel:
             if not approved:
                 refused.append(f"#{number}")
                 continue
-            agent = self._resolve_plan_agent(str(raw.get("agent") or ""))
+            raw_agent = str(raw.get("agent") or "")
+            agent = ""
+            if project_clean_names(project):
+                from swarmly.telegram.bot_names import resolve_member
+                found = resolve_member(raw_agent, project=project, store=store,
+                                       config=self.config)
+                if not found.ok:
+                    errors.append(f"#{number}: {found.reason}")
+                    continue
+                agent = found.alias
+            else:
+                agent = self._resolve_plan_agent(raw_agent)
             if not agent:
                 errors.append(f"#{number}: missing developer")
                 continue

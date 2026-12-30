@@ -242,6 +242,10 @@ and an optional `home_topic`. GitHub polling is per project:
   home topic. `/monitor@bot <key> on|off` and the Projects panel's **Monitoring** switch write
   the same `CONTROL project.monitor` line; turning monitoring on asks for confirmation.
   The Projects panel shows each project's monitoring state and whether it has a home topic.
+  `/project clean-names <key> on|off` and the **Clean bot names** switch write the same
+  `CONTROL project.clean_names` line (on by default): written bot names are cleaned to
+  project members before storage, unknown names are refused with the valid list, and old
+  owed rows with broken debtors are repaired once or closed with a reason.
   Round reports go to the topic whose registry link names the tracking issue; the home topic
   is the fallback when no topic links it.
 

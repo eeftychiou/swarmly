@@ -750,6 +750,7 @@ def project_to_record(
            if getattr(project, "topic_members", None) else {}),
         "monitoring": project_monitoring(project),
         "home_coordination": project_home_coordination(project),
+        "clean_names": project_clean_names(project),
         "home_topic": project_home_topic(project),
         "archive_closed_hours": project_archive_closed_hours(project),
         "archive_inactive_days": project_archive_inactive_days(project),
@@ -782,6 +783,27 @@ def project_home_coordination(record: Any, default: bool = False) -> bool:
     """``home_coordination`` off a project record / project, defaulting **off** (#978)."""
     raw = record.get("home_coordination") if isinstance(record, Mapping) else getattr(
         record, "home_coordination", None)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    word = str(raw).strip().lower()
+    if word in ("off", "false", "no", "0", "disabled"):
+        return False
+    if word in ("on", "true", "yes", "1", "enabled"):
+        return True
+    return default
+
+
+def project_clean_names(record: Any, default: bool = True) -> bool:
+    """Whether written bot names are cleaned before storage in this project (#1096).
+
+    On by default: turning it off restores the old raw-name behaviour for one project.
+    """
+    raw = record.get("clean_names") if isinstance(record, Mapping) else getattr(
+        record, "clean_names", None)
     if raw is None:
         return default
     if isinstance(raw, bool):
@@ -1121,6 +1143,7 @@ def effective_project_views(
                 getattr(getattr(config, "identity", None), "home_channel_id", None)),
             "monitoring": project_monitoring(project),
             "home_coordination": project_home_coordination(project),
+            "clean_names": project_clean_names(project),
             "home_topic": project_home_topic(project),
             "archive_closed_hours": project_archive_closed_hours(project),
             "archive_inactive_days": project_archive_inactive_days(project),
@@ -1223,6 +1246,9 @@ def merge_projects(
                 home_coordination=(project_home_coordination(rec)
                                    if "home_coordination" in rec
                                    else project_home_coordination(local)),
+                clean_names=(project_clean_names(rec)
+                             if "clean_names" in rec
+                             else project_clean_names(local)),
                 home_topic=(project_home_topic(rec) if "home_topic" in rec
                             else project_home_topic(local)),
                 archive_closed_hours=(
@@ -1261,6 +1287,7 @@ def merge_projects(
                 parse_topic_members(getattr(local, "topic_members", None), home), config),
             monitoring=project_monitoring(local),
             home_coordination=project_home_coordination(local),
+            clean_names=project_clean_names(local),
             home_topic=project_home_topic(local),
             archive_closed_hours=project_archive_closed_hours(local),
             archive_inactive_days=project_archive_inactive_days(local),

@@ -498,7 +498,8 @@ def _duration(seconds: float) -> str:
 
 def handoff_rows(*, asked: Iterable[str], asker: str = "", item: str = "", topic: str = "",
                  place: str = "", opened_by: str = "", at: Optional[float] = None,
-                 deadline: float = 0.0) -> List[Row]:
+                 deadline: float = 0.0,
+                 resolve: Optional[Callable[[str], str]] = None) -> List[Row]:
     """A peer mentioned with a request owes an answer -- **each** peer, not just the first.
 
     One row per addressee, so a line addressed to two peers opens two debts -- the case that
@@ -513,6 +514,8 @@ def handoff_rows(*, asked: Iterable[str], asker: str = "", item: str = "", topic
     rows: List[Row] = []
     for peer in asked:
         alias = _alias(peer)
+        if resolve is not None and alias:
+            alias = str(resolve(alias) or "").strip().lstrip("@")
         if not alias or (who and alias.lower() == who.lower()):
             continue                        # a bot does not owe itself an answer
         rows.append(Row(kind="handoff", item=item, debtor=alias, owes="an answer",
@@ -524,7 +527,8 @@ def handoff_rows(*, asked: Iterable[str], asker: str = "", item: str = "", topic
 
 def handover_rows(*, asked: Iterable[str], asker: str = "", item: str = "", topic: str = "",
                   place: str = "", opened_by: str = "", at: Optional[float] = None,
-                  deadline: float = 0.0) -> List[Row]:
+                  deadline: float = 0.0,
+                  resolve: Optional[Callable[[str], str]] = None) -> List[Row]:
     """A topic coordinator owes home a handover note for an issue (#982).
 
     Kept in the owed table so the existing reminder ladder applies until the note is stored
@@ -535,6 +539,8 @@ def handover_rows(*, asked: Iterable[str], asker: str = "", item: str = "", topi
     rows: List[Row] = []
     for peer in asked:
         alias = _alias(peer)
+        if resolve is not None and alias:
+            alias = str(resolve(alias) or "").strip().lstrip("@")
         if not alias:
             continue
         rows.append(Row(kind="handover", item=item, debtor=alias, owes="a handover note",

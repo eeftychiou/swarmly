@@ -38,6 +38,7 @@ class RegistryOps:
                  thread_id: Optional[int] = None,
                  effort_resolver: Optional[Callable[[int, str, str], Tuple[str, str]]] = None,
                  config: Any = None,
+                 project_resolver: Optional[Callable[[], Optional[Any]]] = None,
                  ) -> None:
         self.store = store
         self.home = int(home)
@@ -48,6 +49,7 @@ class RegistryOps:
         self.thread_id = thread_id
         self.effort_resolver = effort_resolver
         self.config = config
+        self.project_resolver = project_resolver
 
     def is_home(self, thread_id: int) -> bool:
         """Whether *thread_id* is its project's home topic (#983): no work happens there."""
@@ -306,6 +308,30 @@ class RegistryOps:
                                             maximum="", current=current,
                                             supported=supported)
 
+    def _project(self) -> Optional[Any]:
+        if self.project_resolver is None:
+            return None
+        try:
+            return self.project_resolver()
+        except Exception:                          # noqa: BLE001 - unknown is no roster
+            return None
+
+    def _resolve_agent(self, raw: str, project: Optional[Any]) -> str:
+        """#1096: clean a written bot name to a project member; old resolution when off."""
+        from swarmly.telegram.bot_names import resolve_bot, resolve_member
+        if project is not None:
+            from swarmly.telegram.projects import project_clean_names
+            if project_clean_names(project):
+                found = resolve_member(raw, project=project, store=self.store,
+                                       config=self.config)
+                if not found.ok:
+                    raise ValueError(found.reason)
+                return found.alias
+        resolved = resolve_bot(raw, store=self.store, config=self.config)
+        if not resolved.ok:
+            raise ValueError(resolved.reason)
+        return resolved.alias
+
     def _assign(self, topic: Topic, line: AssignLine, by: str) -> str:
         if line.role == "coordinator":
             raise ValueError("the coordinator role follows the lease; it is not assigned")
@@ -314,11 +340,7 @@ class RegistryOps:
                 "assignments are refused in the home topic; route the issue to a work topic")
         link = self._work(topic, line.ref)
         self._require_link_approval(link)
-        from swarmly.telegram.bot_names import resolve_bot
-        resolved = resolve_bot(line.agent, store=self.store, config=self.config)
-        if not resolved.ok:
-            raise ValueError(resolved.reason)
-        agent = resolved.alias
+        agent = self._resolve_agent(line.agent, self._project())
         requested = str(getattr(line, "effort", "") or "").strip().lower()
         if requested and line.role != "developer":
             raise ValueError("effort applies only to a developer assignment")
@@ -413,7 +435,12 @@ class RegistryOps:
 
     def link_agent(self, topic: Topic, alias: str, by: str, *, role: str = "") -> str:
         """Link an agent to the topic, with a binding from its published profile."""
-        from swarmly.telegram.bot_names import resolve_bot
+        from swarmly.telegram.bot_names import clean_bot_name, resolve_bot
+        project = self._project()
+        if project is not None:
+            from swarmly.telegram.projects import project_clean_names
+            if project_clean_names(project):
+                alias = clean_bot_name(alias)
         known = resolve_bot(alias, store=self.store, config=self.config)
         if known.ambiguous:
             raise ValueError(known.reason)

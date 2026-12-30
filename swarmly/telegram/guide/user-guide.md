@@ -95,8 +95,8 @@ project has no agents until assigned: give it exactly one coordinator with
 - Keywords: list projects, show projects, projects, project list, existing projects
 - Commands: `/project list`
 `/project list@bot` (or `/project list` in the admin's private chat with a bot) lists every
-project with its repository, state, topics, members, folder, monitoring, home-coordination
-setting and home topic.
+project with its repository, state, topics, members, folder, monitoring, home-coordination,
+clean-names setting and home topic.
 No project exists in `config.yaml`: the old `projects:` section is retired and refused by
 `swarmly-telegram check`.
 
@@ -140,13 +140,18 @@ directly from each repo, so a comment on a thread the bot never subscribed to st
 `/project list` shows each project's home topic.
 
 ## Pause, disable, archive, restore or remove a project
-- Keywords: archive project, disable project, enable project, pause project, resume project, restore project, remove project, projects
+- Keywords: archive project, disable project, enable project, pause project, resume project, restore project, remove project, projects, clean bot names, bot names, punctuation, unknown name, repair owed rows
 - Commands: `/project pause <key>`, `/project resume <key>`, `/project disable <key>`, `/project enable <key>`, `/project archive <key>`, `/project restore <key>`, `/project remove <key>`
 Admin-only project states: pause or disable stops routing, GitHub polling and owed wakes
 from the next heartbeat; resume or enable starts them again. Archive hides the project and
 removes clean topic worktrees on every bot (dirty ones are kept and reported); restore
 brings an archived project back. Remove deletes the project record from the store; old
-topics become orphans and old folders stay for `/cleanup`.
+topics become orphans and old folders stay for `/cleanup`. `/project clean-names webapp off`
+(or the dashboard's **Clean bot names** switch) restores the raw-name behaviour for one
+project; on by default, it cleans `WAIT`, `ASSIGN`, `PLAN`, hand-off and owed-line writers to
+a project member (case, a leading `@` and punctuation do not matter), refuses an unknown
+name with the valid member list, and repairs old owed rows once under the member alias or
+closes one that fits nobody.
 
 ## Open and manage topics
 - Keywords: new topic, topic new, topic assign, topic unassign, project topic, work topic, archive topic, restore topic, archived, undo archive, inactive topic, archive after

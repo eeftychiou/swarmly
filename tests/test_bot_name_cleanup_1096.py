@@ -86,6 +86,51 @@ class WaitNameTests(unittest.TestCase):
                          "a switched-off project still cleaned the name")
 
 
+class DashboardControlTests(unittest.TestCase):
+    """AGENTS.md §6: the dashboard switch writes the same CONTROL line."""
+
+    def test_dashboard_control_exists_and_writes_the_same_line(self):
+        from swarmly.telegram import control
+        from swarmly.telegram.desk.actions import DeskActions
+        from tests.test_desk_web import desk_config, real_state
+
+        self.assertIsNotNone(control.control("project.clean_names"))
+        with TemporaryDirectory() as tmp:
+            state = real_state(tmp)
+            run(state.link.store.start())
+            notes = []
+
+            async def send_note(text):
+                notes.append(text)
+
+            actions = DeskActions(desk_config(tmp), state=state, send_note=send_note)
+            rows = {row["action"]: row for row in actions.controls()["controls"]}
+            self.assertIn("project.clean_names", rows)
+            self.assertEqual(rows["project.clean_names"]["where"], "project")
+
+            async def seed():
+                await state.link.admin_write("project/app", {
+                    "repo": "org/app", "state": "active", "enabled": True,
+                    "members": {}, "topics": [], "monitoring": True,
+                    "home_coordination": False, "clean_names": True,
+                    "home_topic": None})
+
+            run(seed())
+            off = run(actions.act({"action": "project.clean_names",
+                                   "target": "app", "value": "off"}))
+            self.assertTrue(off.get("ok"), off)
+            self.assertTrue(any("CONTROL project.clean_names" in n
+                                and "target=app" in n and "value=off" in n
+                                for n in notes), notes)
+            on = run(actions.act({"action": "project.clean_names",
+                                  "target": "app", "value": "on"}))
+            self.assertTrue(on.get("confirm"), on)
+            done = run(actions.act({"code": on["confirm"]}))
+            self.assertTrue(done.get("ok"), done)
+            self.assertTrue(any("CONTROL project.clean_names" in n
+                                and "value=on" in n for n in notes), notes)
+
+
 class AssignNameTests(BotNameCase):
     """ASSIGN uses the same member resolution and tells the sender the valid names."""
 
@@ -128,7 +173,9 @@ class PlanNameTests(PlanCase):
             plan = store.read(plan_key(REPO, 101)) or {}
             items = plan.get("items") or ()
             self.assertEqual([it.get("agent") for it in items], ["Antigravity"], plan)
-            self.assertIn("Antigravity", "\n".join(self.sent_texts("Codex")))
+            posted = "\n".join(str(row.get("text") or "")
+                              for row in self.channels["Codex"].bot.sent)
+            self.assertIn("@Antigravity ", posted)
 
         run(go())
 
@@ -181,6 +228,9 @@ class RepairNameTests(unittest.TestCase):
                    owes="a QA verdict", topic=token, created_at=1000.0, updated_at=1000.0),
             ow.Row(kind="progress", item="#3", debtor="Ghost,",
                    owes="progress on #3", topic=token, created_at=1000.0, updated_at=1000.0),
+            ow.Row(kind="handoff", item="#4", debtor="Antigravity,",
+                   owes="an answer", topic=token, key_extra=token,
+                   created_at=1000.0, updated_at=1000.0),
         ])
 
     def test_repair_fixes_broken_names_closes_unfit_ones_and_is_idempotent(self):
@@ -199,6 +249,9 @@ class RepairNameTests(unittest.TestCase):
         self.assertIsNotNone(old, "the broken row vanished instead of closing")
         self.assertFalse(old.is_open)
         self.assertIn("Antigravity", old.closed_by)
+        # A broken hand-off row is repaired the same way.
+        token = channel.topics.context(GROUP, 307)
+        self.assertIn("handoff:#4@" + token + ":Antigravity", by_id, sorted(by_id))
         # A name fitting no member is closed with a reason and not reopened.
         ghost = by_id.get("progress:#3@next:Ghost,") or by_id.get("progress:#3:Ghost,")
         self.assertIsNotNone(ghost, sorted(by_id))
@@ -225,6 +278,41 @@ class RepairNameTests(unittest.TestCase):
         self.assertIn("verdict:#1@abcdef1:Antigravity,", by_id)
         self.assertTrue(by_id["verdict:#1@abcdef1:Antigravity,"].is_open,
                         "a switched-off project repaired the row")
+
+
+class SwitchCommandTests(BotNameCase):
+    """The per-project switch follows AGENTS.md §6: command, record and behaviour."""
+
+    def test_the_project_command_switches_cleaning_off_for_one_project(self):
+        from swarmly.state import keys as K
+        with TemporaryDirectory() as tmp:
+            self.start_swarm(tmp, topics=(
+                (T1, "Build 1067", (work_link(assignees=()),)),
+                (T2, "Other work", ())))
+            coord = self.channels["Claudebot"]
+
+            async def go():
+                await coord.handle_event(event(
+                    "/project clean-names app off", author_id=ADMIN_ID,
+                    username="admin", is_bot=False, thread_id=T2, message_id=900))
+                for task in list(getattr(coord.state_link, "_tasks", ())):
+                    if not task.done():
+                        await task
+                await coord.state_link.store.refresh()
+
+            run(go())
+            self.assertFalse((coord.state_link.store.read(K.project("app")) or {})
+                             .get("clean_names"),
+                             "the command did not write the project switch")
+            # The switched-off project stores the written name, not the member.
+            directory = TemporaryDirectory()
+            self.addCleanup(directory.cleanup)
+            store = ow.OwedStore("Claudebot", state_dir=Path(directory.name),
+                                 clock=lambda: 1000.0)
+            coord.owed_store = lambda: store
+            ev = event("anything", chat_id=GROUP, thread_id=T1, message_id=901)
+            coord.apply_wait_lines("WAIT progress #166 from Antigravity,", ev)
+            self.assertEqual([r.debtor for r in store.load()], ["Antigravity,"])
 
 
 if __name__ == "__main__":

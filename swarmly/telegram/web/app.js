@@ -242,6 +242,7 @@ function projectGroup(project, pageState) {
   if (project.home_coordination !== undefined) {
     parts.push("coordination " + (project.home_coordination ? "on" : "off"));
   }
+  if (project.clean_names === false) parts.push("clean names off");
   if (project.effort_max) parts.push("max effort " + project.effort_max);
   if (project.home_topic) parts.push("home " + project.home_topic);
   if (project.archive_closed_hours !== undefined && project.archive_closed_hours !== null) {
