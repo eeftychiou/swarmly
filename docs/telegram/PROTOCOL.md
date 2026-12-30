@@ -1053,6 +1053,9 @@ cross-role rules so every turn's prompt stays compact:
   and the delta and re-checks the design items it touches. QA posts `QA: pass` or `QA: fail`,
   on a line of its own — the gate reads that line, #667 — beside the design and edge-case
   results.
+  Verdicts and the gate's records count only from GitHub accounts with access to the
+  repository (owner, member or collaborator, as GitHub reports it), so the account the bots
+  post from must be one.
   Neither role writes the other's verdict word except a **transport-declared** QA stand-in (never the PR
   author), which still executes real acceptance checks and records the commands and head SHA.
   The gate records the alias behind each verdict and counts a QA pass from the merge-verdict

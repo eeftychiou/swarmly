@@ -22,16 +22,16 @@ THREE = {"Claudebot": ["coordinator", "reviewer", "qa-tester"],
 
 
 def review(head=HEAD, who="Reasonix", verdict="merge"):
-    return {"body": f"Reviewed at {head[:7]}.\nVerdict: {verdict}.\n— {who}"}
+    return {"authorAssociation": "COLLABORATOR", "body": f"Reviewed at {head[:7]}.\nVerdict: {verdict}.\n— {who}"}
 
 
 def qa(said="pass", head=HEAD, who="Antigravity", extra=""):
     tail = f" {extra}" if extra else ""
-    return {"body": f"Head {head[:7]}: QA.\nQA: {said}{tail}\n— {who}"}
+    return {"authorAssociation": "COLLABORATOR", "body": f"Head {head[:7]}: QA.\nQA: {said}{tail}\n— {who}"}
 
 
 def combined(who="Claudebot", head=HEAD):
-    return {"body": (f"Reviewed at {head[:7]}.\nVerdict: merge.\n"
+    return {"authorAssociation": "COLLABORATOR", "body": (f"Reviewed at {head[:7]}.\nVerdict: merge.\n"
                      f"QA: pass at {head[:7]}.\n— {who}")}
 
 

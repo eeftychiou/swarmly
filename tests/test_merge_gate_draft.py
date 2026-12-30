@@ -29,7 +29,7 @@ def view(*, draft=None):
     out = {
         "headRefOid": HEAD, "number": 547,
         "url": "https://github.com/eeftychiou/swarmly/pull/547",
-        "comments": [{"body": body} for body in comments()],
+        "comments": [{"authorAssociation": "COLLABORATOR", "body": body} for body in comments()],
         "statusCheckRollup": [{"name": "lint", "status": "COMPLETED",
                                "conclusion": "SUCCESS"}],
         "commits": [{"authors": [{"name": "DeepSeek"}]}],

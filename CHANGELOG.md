@@ -8,6 +8,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **The merge gate reads verdicts only from accounts with access to the repository.** Review,
+  QA and security verdicts, and the gate's own records, count only when GitHub reports the
+  comment's author as owner, member or collaborator.
 - **git works in a dsh turn with a role.** dsh's shell drops every `GIT_CONFIG_KEY_<n>` (its
   filter matches `KEY`) but keeps `GIT_CONFIG_COUNT`, so with the role guard's
   `core.hooksPath` every git command there failed with "missing config key

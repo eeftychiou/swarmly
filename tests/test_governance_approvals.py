@@ -67,8 +67,8 @@ def _pr_view(*, head=HEAD, files=(), url="https://github.com/eeftychiou/swarmly/
         "number": number,
         "statusCheckRollup": [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
         "comments": [
-            {"body": f"Head {head[:7]}: Verdict: merge.\n— Reasonix"},
-            {"body": f"QA: pass at {head[:7]}.\n— Antigravity"},
+            {"authorAssociation": "COLLABORATOR", "body": f"Head {head[:7]}: Verdict: merge.\n— Reasonix"},
+            {"authorAssociation": "COLLABORATOR", "body": f"QA: pass at {head[:7]}.\n— Antigravity"},
         ],
         "commits": [{"authors": [{"name": "Codex"}]}],
         "files": [{"path": p} for p in files],
@@ -608,8 +608,8 @@ class TestMergeGateProtectedPaths(unittest.TestCase):
     def test_a_quarantined_bot_is_blocked_by_its_signature_name(self):
         view = _pr_view()
         view["comments"] = [
-            {"body": f"Head {HEAD[:7]}: Verdict: merge.\n— Claudebot"},
-            {"body": f"QA: pass at {HEAD[:7]}.\n— Antigravity"},
+            {"authorAssociation": "COLLABORATOR", "body": f"Head {HEAD[:7]}: Verdict: merge.\n— Claudebot"},
+            {"authorAssociation": "COLLABORATOR", "body": f"QA: pass at {HEAD[:7]}.\n— Antigravity"},
         ]
         self.assertEqual(mg.evaluate(view, quarantined={"claude"}), [])       # alias only
         self.assertEqual(mg.evaluate(view, quarantined={"claude", "claudebot"}),
@@ -803,9 +803,11 @@ sys.exit(2)
                 "url": "https://github.com/owner/repo/pull/1",
                 "files": [{"path": "AGENTS.md"}], "changedFiles": 1,
                 "comments": [
-                    {"body": (f"Reviewed at {pr_head[:7]}.\nVerdict: merge.\n"
+                    {"authorAssociation": "COLLABORATOR",
+                     "body": (f"Reviewed at {pr_head[:7]}.\nVerdict: merge.\n"
                               "Security: pass\n— Claudebot")},
-                    {"body": f"QA: pass at {pr_head[:7]}.\n— Antigravity"},
+                    {"authorAssociation": "COLLABORATOR",
+                     "body": f"QA: pass at {pr_head[:7]}.\n— Antigravity"},
                 ],
                 "statusCheckRollup": [{"name": "lint", "status": "COMPLETED",
                                        "conclusion": "SUCCESS"}],

@@ -474,6 +474,23 @@ def eligibility_record(head: str, bots: Mapping[str, Sequence[str]]) -> str:
             f"Eligibility snapshot for `{str(head)[:7]}`: {len(bots)} role-holder(s).")
 
 
+#: GitHub's author associations with access to the repository.
+INSIDE_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+
+
+def inside_comments(view: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """The PR comments the gate reads: those by accounts with access to the repository.
+
+    A verdict's signature is text, so it says who a comment speaks for only when the account
+    behind it is known. ``gh pr view`` reports GitHub's own author association on every
+    comment; a view built by hand without that field is read as it is, and :func:`check`
+    refuses a fetched comment that lacks it.
+    """
+    return [comment for comment in view.get("comments") or [] if isinstance(comment, dict)
+            and str(comment.get("authorAssociation", "OWNER") or "").strip().upper()
+            in INSIDE_ASSOCIATIONS]
+
+
 def _counted_verdict(body: str, head: str, authors: set) -> bool:
     """Whether *body* is a signed verdict on *head* from a non-author (#647)."""
     if not _names_head(body, head):
@@ -515,7 +532,7 @@ def qa_standins_from_view(view: Mapping[str, Any], head: str, *,
     repo, number = _pr_identity(view, pr_repo=pr_repo, pr_number=pr_number)
     seen_verdict = False
     out: set = set()
-    for comment in view.get("comments") or []:
+    for comment in inside_comments(view):
         body = str((comment or {}).get("body") or "")
         if not seen_verdict:
             seen_verdict = _counted_verdict(body, wanted, blocked)
@@ -565,7 +582,7 @@ def eligibility_from_view(view: Mapping[str, Any], head: str, *,
         return {}
     blocked = {str(name).strip().lower() for name in (authors or ()) if str(name).strip()}
     seen_verdict = False
-    for comment in view.get("comments") or []:
+    for comment in inside_comments(view):
         body = str((comment or {}).get("body") or "")
         if not seen_verdict:
             seen_verdict = _counted_verdict(body, wanted, blocked)
@@ -625,7 +642,7 @@ def verdict_comment(body: str) -> bool:
 def _mentioned_heads(view: Dict[str, Any]) -> List[str]:
     """The head-looking tokens in verdict comments, in first-seen order."""
     found: List[str] = []
-    for comment in view.get("comments") or []:
+    for comment in inside_comments(view):
         body = str((comment or {}).get("body") or "")
         if not any(rx.search(body) for rx in (_REVIEW_FIX, _REVIEW_MERGE, _QA_FAIL,
                                               _QA_PASS, _QA_NA_LINE, _SECURITY)):
@@ -928,7 +945,7 @@ def evaluate(
     review = qa = security = None
     review_by = qa_by = security_by = None
     unsigned = own = quarantined_hit = False
-    for comment in view.get("comments") or []:
+    for comment in inside_comments(view):
         body = str((comment or {}).get("body") or "")
         named = _named_head(body, head, present)
         if named is None:
@@ -1149,6 +1166,9 @@ def check(real_gh: str, args: Sequence[str], env: Dict[str, str], *,
     pr_num = int(number) if number and number.isdigit() else None
     docs_only: Optional[bool] = None
     if view_was_fetched:
+        view = {**view, "comments": [
+            {**comment, "authorAssociation": comment.get("authorAssociation") or ""}
+            for comment in view.get("comments") or [] if isinstance(comment, dict)]}
         # #539 security review: gh pr view's files list stops at 100 and hides the old path of
         # a rename. Check the waiver against the paginated REST list and fail closed when it
         # cannot be read or disagrees with the PR's changed-file count.

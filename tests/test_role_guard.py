@@ -198,7 +198,7 @@ class TestTheMergeGateThroughTheGuard(unittest.TestCase):
             bin_dir.mkdir()
             view = Path(tmp) / "view.json"
             view.write_text(json.dumps({
-                "headRefOid": self.HEAD, "comments": [{"body": c} for c in comments],
+                "headRefOid": self.HEAD, "comments": [{"authorAssociation": "COLLABORATOR", "body": c} for c in comments],
                 "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}],
                 "commits": [{"authors": [{"name": "Codex"}]}]}))
             fake = bin_dir / "gh"
