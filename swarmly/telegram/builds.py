@@ -12,6 +12,7 @@ developer hands it back, and on a reassignment.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import hashlib
 import logging
 import re
@@ -889,7 +890,10 @@ async def _home_start_guard(channel: Any, event: Any, store: Any, repo: str,
     ok = True
     if callable(placed):
         try:
-            ok = bool(placed(store, repo, int(number), event.chat_id, event.thread_id))
+            found = placed(store, repo, int(number), event.chat_id, event.thread_id)
+            if inspect.isawaitable(found):
+                found = await found
+            ok = bool(found)
         except Exception:                          # noqa: BLE001 - fail closed
             ok = False
     if not ok:
@@ -982,6 +986,16 @@ async def _claim_one(channel: Any, event: Any, store: Any, repo: str, number: in
         approved = approvals_mod.is_approved(store, repo, int(number))
     except Exception:                              # noqa: BLE001 - unknown fails closed
         approved = False
+    if not approved:
+        inherit = getattr(channel, "_pr_inherits_issue_approval", None)
+        if callable(inherit):
+            try:
+                found = inherit(store, repo, int(number), event.chat_id, event.thread_id)
+                if inspect.isawaitable(found):
+                    found = await found
+                approved = bool(found)
+            except Exception:                      # noqa: BLE001 - unknown fails closed
+                approved = False
     if not approved:
         return False, (f"⚠️ {_lead(channel)}{_label(repo, number)} not started: "
                        f"not approved by the admin.")

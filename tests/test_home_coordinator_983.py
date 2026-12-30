@@ -401,6 +401,13 @@ class RouteTests(HomeCase):
                              "a topic opened before the 10 minutes were up")
             self.assertTrue(approvals_mod.is_waiting(
                 home.state_link.store, REPO, ISSUE))
+            # #1095: pin the old "late ROUTE changes nothing" rule with the switch off;
+            # with home_placement on (default) home may move an already placed item.
+            rec = dict(home.state_link.store.read(K.project("app")) or {})
+            rec["home_placement"] = False
+            await home.state_link.store.write(K.project("app"), rec)
+            await home.state_link.store.refresh()
+            home._rebuild_router()
             self.clock.t += 601
             await home.state_link.beat(now=self.clock())
             await self.drain(home)

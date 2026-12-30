@@ -1411,6 +1411,9 @@ class ProjectSettings:
     clean_names: bool = True
     #: #1097: place item messages by repository and check before sending; on by default.
     placement_guard: bool = True
+    #: #1095: a swarm PR uses its issue's placement and home moves placed items with ROUTE;
+    #: on by default, switched off per project to restore the old refusals.
+    home_placement: bool = True
     #: The project's home topic (thread id in the home group), or None.
     home_topic: Optional[int] = None
     #: #1021: when the home coordinator may archive a finished/inactive topic.
@@ -2018,6 +2021,12 @@ class AgentConfig:
                     and pval["placement_guard"] is not None
                     else True
                 )
+                home_placement = (
+                    _parse_bool(f"projects.{pkey}.home_placement",
+                                pval["home_placement"])
+                    if "home_placement" in pval and pval["home_placement"] is not None
+                    else True
+                )
                 effort_max = str(pval.get("effort_max") or "").strip().lower()
                 if effort_max in ("clear", "unset", "default"):
                     effort_max = ""
@@ -2089,6 +2098,7 @@ class AgentConfig:
                     home_coordination=bool(home_coordination),
                     clean_names=bool(clean_names),
                     placement_guard=bool(placement_guard),
+                    home_placement=bool(home_placement),
                     effort_max=effort_max,
                     archive_closed_hours=archive_closed_hours,
                     archive_inactive_days=archive_inactive_days,

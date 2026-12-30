@@ -492,7 +492,7 @@ class DeskActions:
                 "repo": repo, "topics": [], "state": "active", "enabled": True,
                 "members": {}, "worktrees": False, "reply_chars": None,
                 "monitoring": True, "home_coordination": False,
-                "clean_names": True, "placement_guard": True,
+                "clean_names": True, "placement_guard": True, "home_placement": True,
                 "home_topic": None})
             return True, payload, f"Project '{key}' added (repo={repo}, state=active)."
 
@@ -816,7 +816,7 @@ class DeskActions:
                 return self._answer(problem, refused=press_mod.ACTION_REFUSED,
                                     action=action, target=target)
         if action in ("project.monitor", "project.home_coordination",
-                      "project.clean_names", "project.placement_guard",
+                      "project.clean_names", "project.placement_guard", "project.home_placement",
                       "project.archive_after", "project.effort_max"):
             if not target or target.strip().lower() == "self":
                 return self._answer("that control needs a project; pick one from its card",
@@ -837,8 +837,11 @@ class DeskActions:
                     "project.home_coordination":
                         "Usage: /project home-coordination <key> on|off",
                     "project.clean_names": "Usage: /project clean-names <key> on|off",
+                    "project.clean_names": "Usage: /project clean-names <key> on|off",
                     "project.placement_guard":
                         "Usage: /project placement-guard <key> on|off",
+                    "project.home_placement":
+                        "Usage: /project home-placement <key> on|off",
                 }.get(action, "Usage: /project <setting> <key> on|off")
                 return self._answer(usage, refused=press_mod.ACTION_REFUSED,
                                     action=action, target=target)
