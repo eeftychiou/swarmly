@@ -146,9 +146,9 @@ class TestSharedRoleRules(unittest.TestCase):
             "coordinator": 5893,          # current 5593 (#686 living plan)
             "architect": 2243,            # current 1943
             "developer": 2784,
-            "reviewer": 4277,             # current 3977 (#996 design/edge-case review)
-            "security-reviewer": 2704,    # current 2404 (#996 design/edge cases)
-            "qa-tester": 2804,            # current 2504 (#996 design/edge cases)
+            "reviewer": 4900,             # current 4883 (#1083 pr-reviewer subagent rules)
+            "security-reviewer": 2900,    # current 2623 (#1083 default checkers)
+            "qa-tester": 3100,            # current 2802 (#1083 cross-checking)
             "researcher": 1473,
         }
         for name, cap in budget.items():
@@ -217,12 +217,17 @@ class TestSharedRoleRules(unittest.TestCase):
 
     def test_the_coordinator_dispatches_and_does_not_read_code(self):
         """9 Dec: the coordinator read diffs and ran reviews itself, and all of it stayed in a
-        topic session every later turn re-read (360k tokens)."""
+        topic session every later turn re-read (360k tokens). #1083: it reviews only through
+        the reviewer subagent and never overrules its verdict."""
         text = flat("coordinator")
         self.assertIn("You dispatch; you do not do the work.", text)
-        self.assertIn("Do not read diffs", text)
-        self.assertIn("do not run reviews or subagent reviews yourself", text)
+        self.assertIn("never read a diff in the topic session", text)
+        self.assertIn("run a review only through the reviewer subagent", text)
+        self.assertIn("does not change or overrule the subagent's verdict", text)
+        self.assertIn("asks Antigravity", text)
+        self.assertIn("once CI is green on the head, once per head", text)
         self.assertIn("`gh pr merge <n> --merge`", text)
+        self.assertNotIn("do not run reviews or subagent reviews yourself", text)
 
     def test_wait_examples_parse(self):
         from swarmly.telegram.wait_line import parse_line as parse_wait

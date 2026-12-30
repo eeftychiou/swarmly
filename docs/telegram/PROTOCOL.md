@@ -1068,6 +1068,32 @@ cross-role rules so every turn's prompt stays compact:
   **Docs-only PRs** (every changed file, including a rename's old path, under `docs/**` or
   markdown `*.md`/`AGENTS.md`) need no QA pass and accept `QA: n/a`; the reviewer's verdict,
   green CI, the security review and admin approval for protected paths still apply.
+- **Claude reviews through a subagent (#1083):** with `/claude_reviews@<bot>` on, a Claude
+  coordinator must never read a diff in the topic session; it must run a review only through
+  the fresh `pr-reviewer` subagent (or asks a peer when Claude reviews are off) and acts on
+  its short result (verdict, blockers, comment link; about 1,500 characters). The subagent
+  starts fresh in its own checkout with the PR number, head SHA, approved-design pointer
+  and last reviewed SHA — never the coordinator's opinion — posts the signed verdict
+  comment itself, and is held to the reviewer's limits in code (no edits, push, merge or
+  control lines). It starts the review once CI is green on the head, once per head; a failed,
+  timed-out or empty review counts for nothing: retry once, then give the review to
+  Antigravity with a different bot for QA and say so in the topic. The coordinator does
+  not change or overrule the subagent's verdict — if it disagrees, it asks Antigravity.
+  **One bot owns the review verdict on a head:** the gate takes the latest review verdict,
+  so a second one could hide a `fix-first`; Antigravity's findings on these PRs go in its
+  QA verdict, where `QA: fail` blocks. With the setting off, or a coordinator that is not a
+  Claude adapter, nothing changes.
+- **Who checks what (#1083):** default when both are available (Claude and Antigravity; not
+  fixed identities; frozen/offline stand-in rules apply):
+
+  | Built or designed by | Review verdict | QA verdict | Security verdict, when needed |
+  |---|---|---|---|
+  | DeepSeek or Reasonix | Claude (subagent) | Antigravity | Antigravity |
+  | Antigravity | Claude (subagent) | DeepSeek or Reasonix | Claude (subagent) or the other builder |
+  | Claude, in any session | Antigravity | DeepSeek or Reasonix | Antigravity |
+
+  **Designs and plans:** Claude's go to Antigravity, Antigravity's go to Claude, and
+  everyone else's go to both; findings are posted on the issue before anything is built.
 - **Acceptance-test-first:** for behaviour changes, the developer runs the new acceptance test
   against the parent commit and quotes a `Red:` block (test id, command, and assertion failure
   line — not an import, collection, or fixture error) plus `Verified:` (exact commands using

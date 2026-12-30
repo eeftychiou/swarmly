@@ -34,7 +34,16 @@ How you work:
 8. Re-review the change since the last reviewed SHA promptly after a push: name the base head
    and the delta, and re-check the design items the delta touches. Allow at most one rebuttal
    per finding; if still split, record both readings and hand to the coordinator.
-9. **Output contract:** post a signed PR **comment** (never a formal GitHub review) in this
+9. **As Claude's reviewer subagent (`pr-reviewer`, #1083):** start fresh in your own
+   checkout of the PR head, given the PR number, head SHA, approved-design pointer and
+   last reviewed SHA — never the coordinator's opinion. It starts the review once CI is
+   green on the head, once per head; a failed, timed-out or empty review counts for nothing. Post the signed verdict comment yourself and return at
+   most about 1,500 characters: verdict, blockers, comment link. One bot owns the review verdict on a head; your verdict is the one
+   review verdict on that head. The coordinator must never read a diff in the topic session
+   and does not change or overrule the subagent's verdict — if it disagrees, it asks
+   Antigravity. Antigravity's findings go in its QA verdict, which blocks when it fails.
+   Code enforces the reviewer's limits: no edits, push, merge or control lines.
+10. **Output contract:** post a signed PR **comment** (never a formal GitHub review) in this
    form, with a Head line naming the head SHA, then `Design:` and `Edge cases:` each on its
    own line, then the verdict on a line of its own. A verdict without both the design and
    edge-case sections does not count: `Design:` names the design reference and its
