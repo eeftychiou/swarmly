@@ -1613,13 +1613,36 @@ class GitHubWatcher:
         topic, and never another project's topic.
         """
         linked = await self._linked_or_reopened_topic(repo, number, role=role)
-        if linked is not None:
+        if linked is not None and not self._foreign_topic(repo, linked):
             return linked
         fallback = (project_fallback_topic(project, self.config.identity.home_channel_id)
                     if project is not None else None)
         if fallback is not None:
             return fallback
         return int(self.config.identity.home_channel_id or 0), None
+
+    def _foreign_topic(self, repo: str, place: Tuple[int, Optional[int]]) -> bool:
+        """Whether *place* is another project's topic (the channel's one rule)."""
+        if not callable(getattr(type(self.channel), "foreign_topic", None)):
+            return False                               # the CLI path, or a test double
+        return bool(self.channel.foreign_topic(repo, place))
+
+    async def _ci_wake_place(self, project: Any, repo: str, number: int,
+                             place: Tuple[int, Optional[int]]) -> Tuple[int, Optional[int]]:
+        """Where a CI result goes, decided when it arrives and not when the watch was stored.
+
+        A watch keeps the place of the message that named the PR, which may be Swarm pulse
+        or another project's topic. The PR's linked topic wins, then the topic that waits
+        for the result when it is the same project's, then the project's home topic.
+        """
+        if not callable(getattr(type(self.channel), "repo_item_place", None)):
+            return place                               # the CLI path, or a test double
+        found = self.channel.repo_item_place(repo, number, place, keep_own=True)
+        if found is not None:
+            return int(found[0]), found[1]
+        if project is None:
+            return place
+        return await self._event_place(project, repo, number)
 
     def _swarm_logins(self) -> set:
         """Every GitHub login this swarm's bots act as, lower case, ``@`` stripped."""
@@ -3435,8 +3458,17 @@ class GitHubWatcher:
                           outcome: GitHubPollOutcome,
                           router: Optional[ProjectRouter] = None) -> None:
         """The one turn the waiting agent gets when its PR's checks finish."""
-        chat_id = int(watch.get("chat_id") or self.config.identity.home_channel_id or 0)
-        thread_id = watch.get("thread_id")
+        projects = self._effective_projects()
+        # The PR's repository names its project; the watch only knows the topic it came from.
+        repo_name = str(watch["repo"]).strip().lower()
+        project = next((p for p in projects.values()
+                        if str(getattr(p, "repo", "") or "").strip().lower() == repo_name), None)
+        if project is None and watch.get("project"):
+            project = projects.get(str(watch["project"]))
+        chat_id, thread_id = await self._ci_wake_place(
+            project, str(watch["repo"]), checks.number,
+            (int(watch.get("chat_id") or self.config.identity.home_channel_id or 0),
+             watch.get("thread_id")))
         # The same guard the notification turns use (issue #24 review): a topic with no
         # context id is refused rather than run into the shared General session. The watch
         # is already spent by now, so a refused wake is reported once and not retried.
@@ -3456,10 +3488,6 @@ class GitHubWatcher:
                      "already on this head.")
         if checks.url:
             text += f"\n{checks.url}"
-        projects = self._effective_projects()
-        project = None
-        if watch.get("project"):
-            project = projects.get(str(watch["project"]))
         if project is not None and not getattr(project, "enabled", True):
             logger.info("skipping CI wake for %s#%s: project %s is disabled",
                         watch["repo"], checks.number, project.key)

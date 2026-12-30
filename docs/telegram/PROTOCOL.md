@@ -1148,9 +1148,11 @@ is seen with its head known (a GitHub poll, or a bot naming or linking the PR in
 uses, or a bare `#N` in a project-bound topic, #1001), so a coordinator that correctly waits
 for approval does not need a refused merge first (#774). The card goes to the PR's linked
 work topic, whichever message triggered the check (a heartbeat in Swarm pulse, a mention
-elsewhere, a poll), never to Swarm pulse; with no linked work topic it uses the no-topic
-fallback (the bot's own work/control topic, else the Admin inbox when bound), never Swarm
-pulse. A card already in Swarm pulse at upgrade still works there: its approval starts the
+elsewhere, a poll), never to Swarm pulse; with no linked work topic it goes to the home
+topic of the project that owns the repository, and with no home topic to the no-topic
+fallback (the bot's own work/control topic, else the Admin inbox when bound). It never goes
+to Swarm pulse or to another project's topic: `AgentChannel.repo_item_place` is the one rule,
+and the CI wake uses it too. A card already in Swarm pulse at upgrade still works there: its approval starts the
 merge turn in the PR's linked work topic. The card carries:
 
 - the card reads without a commit id: repo#PR and PR title, author, the protected files, who

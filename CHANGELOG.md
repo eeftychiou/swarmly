@@ -8,6 +8,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- **An item of one project never lands in another project's topic.** An approval card or a
+  CI result for a pull request linked to no topic fell back to the last topic the bot had
+  worked in, whichever project that was. Both now use one rule: the item's linked topic, else
+  the home topic of the project that owns the repository. A CI result decides this when it
+  arrives, so a watch stored before the upgrade is corrected too, and it keeps waking a bot
+  in its own project's topic when it waits there. A link in another project's topic no longer
+  routes cards, CI results or GitHub events.
 - **A bot no longer refuses the work it was just assigned.** The registry kept an assignee
   as the `ASSIGN:` line spelled it, often the Telegram handle, and the start check compared
   that text with the bot's alias, so a bot answered "not started: <itself> is already

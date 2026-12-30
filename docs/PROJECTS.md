@@ -451,7 +451,9 @@ swarmly-telegram --config config.yaml gh-poll --once --json
   project -- the same backstop poll (`github.poll_minutes`) also asks `gh` for that PR's
   `statusCheckRollup`.
 - Exactly one turn runs in the topic when every check reaches a terminal state, pass or fail,
-  saying what finished, naming the failing checks on a failure, and linking the PR.
+  saying what finished, naming the failing checks on a failure, and linking the PR. The topic
+  is the PR's linked one, else the topic that waits for it when it belongs to the PR's own
+  project, else that project's home topic; never another project's topic.
 - A wake is recorded per head commit and check state (`<sha>:<success|failure>`) in
   `.agents/state/gh_ci-<alias>.json`, next to the notification state: a restart neither
   forgets a watch nor repeats a wake, and a new push is reported again.
