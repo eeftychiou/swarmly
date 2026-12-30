@@ -11649,13 +11649,23 @@ class AgentChannel:
                     logger.warning("standin: home-card hand-back failed", exc_info=True)
         return changes
 
-    def _project_owning_topic(self, chat_id: int, thread_id: Optional[int]) -> Optional[Any]:
-        """The project bound to *chat_id*/*thread_id*, falling back to store bindings (#981)."""
+    def _project_owning_topic(self, chat_id: int, thread_id: Optional[int], *,
+                              include_disabled: bool = False) -> Optional[Any]:
+        """The project bound to *chat_id*/*thread_id*, falling back to store bindings (#981).
+
+        A paused or archived project is skipped, because nothing may run in it. With
+        *include_disabled* it is found too, after every enabled one: its topics are still its
+        own, so another project's items must not land there.
+        """
+        if include_disabled:
+            found = self._project_owning_topic(chat_id, thread_id)
+            if found is not None:
+                return found
         if thread_id is None:
             return None
         router = getattr(self, "router", None)
         if router is not None:
-            found = router.project_for(chat_id, thread_id)
+            found = router.project_for(chat_id, thread_id, include_disabled=include_disabled)
             if found is not None:
                 return found
         home = self.config.identity.home_channel_id
@@ -11665,7 +11675,7 @@ class AgentChannel:
             return None
         projects = self.effective_projects()
         for project in projects.values():
-            if not getattr(project, "enabled", True):
+            if not include_disabled and not getattr(project, "enabled", True):
                 continue
             try:
                 if pair in parse_store_topics(getattr(project, "topics", None)):
@@ -11692,7 +11702,8 @@ class AgentChannel:
             except Exception:                      # noqa: BLE001
                 continue
             if pair in pairs or pair in mapping:
-                if pkey in projects and getattr(projects[pkey], "enabled", True):
+                if pkey in projects and (include_disabled
+                                         or getattr(projects[pkey], "enabled", True)):
                     return projects[pkey]
         return None
 
@@ -24447,12 +24458,12 @@ class AgentChannel:
         """Whether *place* is a topic of a project other than the one that owns *repo*.
 
         False for a repository no project owns and for a topic no project owns: neither can
-        mix two projects' work.
+        mix two projects' work. A paused project still owns its topics.
         """
         if place is None or place[1] is None or self._project_of_repo(repo) is None:
             return False
         want = str(repo).strip().lower()
-        owner = self._project_owning_topic(int(place[0]), place[1])
+        owner = self._project_owning_topic(int(place[0]), place[1], include_disabled=True)
         if owner is None and int(place[0]) == int(self.config.identity.home_channel_id or 0):
             # A home topic belongs to its project even when it is not in its topic list.
             owner = next((project for project in self.effective_projects().values()

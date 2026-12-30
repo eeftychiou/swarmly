@@ -33,7 +33,8 @@ PROTECTED = "swarmly/telegram/roles/qa-tester.md"
 
 
 class RoutingCase(unittest.TestCase):
-    def channel(self, tmp, *, links=None, beta_home=True, general_turns="allow"):
+    def channel(self, tmp, *, links=None, beta_home=True, general_turns="allow",
+                alpha_enabled=True):
         members = {"Reasonix": {"roles": ["coordinator"]}}
         homes = {"alpha": A_HOME, "beta": B_HOME if beta_home else None}
         config = make_config(
@@ -41,6 +42,7 @@ class RoutingCase(unittest.TestCase):
             github={"login": "bot", "poll_minutes": 5},
             projects={
                 "alpha": {"repo": ALPHA, "topics": [A_HOME, A_WORK], "cwd": tmp,
+                          "enabled": alpha_enabled,
                           "members": members},
                 "beta": {"repo": BETA, "topics": [B_HOME, B_WORK], "cwd": tmp,
                          "members": members}},
@@ -177,6 +179,43 @@ class GitHubEventTests(RoutingCase):
                                     state_path=Path(tmp) / "gh.json", channel=channel)
             project = channel.effective_projects()["beta"]
             self.assertEqual(run(watcher._event_place(project, BETA, PR)), (GROUP, B_HOME))
+
+
+class PausedProjectTests(CIResultTests):
+    """A paused project still owns its topics: nothing of another project lands there."""
+
+    def channel(self, tmp, **kwargs):
+        return super().channel(tmp, alpha_enabled=False, **kwargs)
+
+    def test_a_card_ignores_a_link_in_a_paused_projects_topic(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp, links={(BETA, str(PR)): A_WORK})
+            self.say(channel, f"see {BETA}#{PR}", PULSE)
+            self.assertEqual(self.cards(channel), [B_HOME])
+
+    def test_a_card_with_no_home_topic_leaves_a_paused_projects_topic(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp, beta_home=False)
+            self.say(channel, f"see {BETA}#{PR}", A_WORK)
+            self.assertEqual(self.cards(channel), [INBOX])
+
+    def test_a_ci_result_ignores_a_link_in_a_paused_projects_topic(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp, links={(BETA, str(PR)): A_WORK})
+            self.assertEqual(self.wake(channel, tmp, A_WORK), [("beta", GROUP, B_HOME)])
+
+    def test_an_event_ignores_a_link_in_a_paused_projects_topic(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp, links={(BETA, str(PR)): A_WORK})
+            watcher = GitHubWatcher(channel.config, client=SimpleNamespace(),
+                                    state_path=Path(tmp) / "gh.json", channel=channel)
+            project = channel.effective_projects()["beta"]
+            self.assertEqual(run(watcher._event_place(project, BETA, PR)), (GROUP, B_HOME))
+
+    def test_work_still_does_not_run_in_a_paused_projects_topic(self):
+        with TemporaryDirectory() as tmp:
+            channel = self.channel(tmp)
+            self.assertIsNone(channel._project_owning_topic(GROUP, A_WORK))
 
 
 if __name__ == "__main__":
