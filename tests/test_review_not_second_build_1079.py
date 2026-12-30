@@ -44,6 +44,12 @@ class ReviewNotSecondBuildTests(BuildRecordCase):
         coord.bot = object()
         coord._mirror_handoffs(text, GROUP, tid, message_id)
 
+    def handoff_from(self, source, to, text, tid, message_id=100):
+        ch = self.channels[to]
+        ev = event(text, author_id=303, username=HANDLES[source], is_bot=True,
+                   thread_id=tid, message_id=message_id)
+        return run(ch.handle_event(ev))
+
     def deliver(self, source, target, rows, tid=T1, start_id=700):
         target_channel = self.channels[target]
         handle = HANDLES[source]
@@ -170,6 +176,56 @@ class ReviewNotSecondBuildTests(BuildRecordCase):
             self.assertEqual(len(self.adapters["Codex"].prompts), 1,
                              "an unclear request on another bot's open PR was refused")
             self.assertNotIn("not started", self.sent("Codex"))
+
+    def test_pull_request_review_request_is_not_a_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.start_swarm(tmp)
+            self.handoff("Hermes", f"@HermesBot: build {ITEM}.", T1, 101)
+            self.add_open_pr()
+            self.handoff("Codex", f"@CodexBot: Pull request #55 for {ITEM} is ready for review.",
+                         T1, 102)
+            self.assertEqual(len(self.adapters["Codex"].prompts), 1,
+                             "a bare 'pull request' review ask went through the build check")
+            self.assertNotIn("not started", self.sent("Codex"))
+
+    def test_start_the_code_or_pr_review_is_a_review_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.start_swarm(tmp)
+            self.handoff("Hermes", f"@HermesBot: build {ITEM}.", T1, 101)
+            self.handoff("Codex",
+                         f"@CodexBot: please start the code review of PR #55 for {ITEM}.",
+                         T1, 102)
+            self.assertEqual(len(self.adapters["Codex"].prompts), 1,
+                             "a 'start the code review' request was refused as a build")
+            self.handoff("Codex",
+                         f"@CodexBot: please start the PR review of PR #55 for {ITEM}.",
+                         T1, 103)
+            self.assertEqual(len(self.adapters["Codex"].prompts), 2,
+                             "a 'start the PR review' request was refused as a build")
+            self.assertNotIn("not started", self.sent("Codex"))
+
+    def test_developer_senders_refusal_wake_does_not_reenter_build_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.start_swarm(tmp)
+            hermes = self.channels["Hermes"]
+            request = "@CodexBot: build o/r#1069."
+            hermes._mirror_handoffs(request, GROUP, T1, 500)
+            key = (GROUP, T1, "Codex")
+            before_rows = len(self.channels["Codex"]._test_sender.sent)
+            self.handoff_from("Hermes", "Codex", request, T1, 501)
+            self.assertEqual(len(self.adapters["Codex"].prompts), 0)
+            rows = self.channels["Codex"]._test_sender.sent[before_rows:]
+            wakes = [row["text"] for row in rows if "@HermesBot" in row["text"]]
+            self.assertEqual(len(wakes), 1, f"expected one wake to Hermes, got: {rows}")
+            hermes_before = len(hermes._test_sender.sent)
+            hermes_prompts = len(self.adapters["Hermes"].prompts)
+            self.deliver("Codex", "Hermes", rows, T1, 700)
+            self.assertEqual(len(self.adapters["Hermes"].prompts) - hermes_prompts, 1,
+                             "the developer sender did not get its wake turn")
+            new_hermes = hermes._test_sender.sent[hermes_before:]
+            self.assertEqual(new_hermes, [],
+                             f"the wake re-entered the build gate: {new_hermes}")
+            self.assertIn(key, hermes._pending_handoffs)
 
     def test_refusal_keeps_handoff_open_and_wakes_sender_once(self):
         with tempfile.TemporaryDirectory() as tmp:

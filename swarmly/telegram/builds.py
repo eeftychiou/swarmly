@@ -49,7 +49,7 @@ _BUILD_VERB = (
     r"open (?:a |the )?(?:pr|pull request)|create (?:a |the )?(?:pr|pull request)|"
     r"push(?:es|ing)?|ship(?:s|ping)?|refactor(?:s|ing)?|debug(?:s|ging)?|"
     r"writ(?:e|es|ing)|change(?:s|ing)?|edit(?:s|ing)?|update(?:s|ing)?|"
-    r"resolve(?:s|ing)?|take(?! a look)|start(?:s|ing)?|make the change|pull request)")
+    r"resolve(?:s|ing)?|take(?! a look)|start(?:s|ing)?|make the change)")
 #: A verb followed by a status word ("fix moves", "review is in") is a state, not an ask.
 _STATUS_AFTER = (
     r"(?!\s+(?:is|are|was|were|has|have|had|will|would|can|could|should|may|might|must|"
@@ -85,8 +85,9 @@ _LEAD_PART = re.compile(
     r"|@\w+[:,]?"
     r"|\[[^\]\n]{1,40}\]"
     r"|(?:start|begin|continue|proceed with|go ahead with|do|run|perform|carry out|give)"
-    r"\s+(?:the\s+|a\s+|an\s+)?(?=(?:re-?review(?:ing)?|review(?:ing)?|qa|security|"
-    r"design|testing|verification|audit|test)\b)"
+    r"\s+(?:the\s+|a\s+|an\s+)?(?=(?:re-?review(?:ing)?|(?:code|pr|security|"
+    r"pull[- ]request)[- ]review(?:ing)?|review(?:ing)?|qa|security|design|testing|"
+    r"verification|audit|test)\b)"
     r"|(?:please|kindly|ok|okay|so|now|also|then|and|just|hi|hey|"
     r"i need you to|we need you to|you need to|you should|you must|"
     r"can you|could you|would you|will you|mind|go ahead and|help)(?=[\s,:]|$)"
@@ -338,6 +339,8 @@ def build_items_for_turn(channel: Any, event: Any) -> List[Tuple[str, int]]:
     text = str(getattr(event, "text", "") or "")
     if not text or getattr(event, "thread_id", None) is None:
         return []
+    if not getattr(event, "from_model", False) and is_start_refusal(text):
+        return []                                  # a refusal wake is not a new build ask
     me = channel.config.identity.alias
     default_repo = _default_repo(channel, event)
     links = _topic_links(channel, event.thread_id)
