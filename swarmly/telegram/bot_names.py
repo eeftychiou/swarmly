@@ -15,6 +15,26 @@ from typing import Any, Dict, List, Tuple
 from swarmly.state import keys as K
 
 
+#: Punctuation a sentence or list wraps around a written bot name, never part of an alias.
+_NAME_PUNCTUATION = " \t\r\n.,;:!?*()[]{}<>\"'`\u2014\u2013\u2018\u2019\u201c\u201d\u2026"
+
+
+def clean_bot_name(name: Any) -> str:
+    """The written bot name without a leading ``@`` or punctuation around it (#1096).
+
+    ``Antigravity,``, ``@antigravity.`` and ``ANTIGRAVITY`` all become ``antigravity``.
+    """
+    text = str(name or "").strip()
+    while True:
+        cleaned = text.strip(_NAME_PUNCTUATION)
+        if cleaned.startswith("@"):
+            cleaned = cleaned[1:]
+        cleaned = cleaned.strip(_NAME_PUNCTUATION)
+        if cleaned == text:
+            return cleaned
+        text = cleaned
+
+
 def _bare(name: Any) -> str:
     return K.norm(str(name or "").strip().lstrip("@"))
 
@@ -239,6 +259,52 @@ def canonical_alias(name: Any, *, store: Any = None, config: Any = None) -> str:
         return ""
     found = resolve_bot(raw, store=store, config=config)
     return found.alias if found.ok else raw
+
+
+def _project_members(project: Any) -> Dict[str, str]:
+    """A project's member aliases keyed by their cleaned lower-case name."""
+    members = getattr(project, "members", None)
+    out: Dict[str, str] = {}
+    if isinstance(members, dict):
+        for alias in members:
+            display = str(alias or "").strip().lstrip("@")
+            key = clean_bot_name(display).lower()
+            if key:
+                out[key] = display
+    return out
+
+
+def resolve_member(name: Any, *, project: Any = None, store: Any = None,
+                   config: Any = None) -> BotResolution:
+    """Turn a written bot name into a member of *project* (#1096).
+
+    Case, a leading ``@`` and punctuation around the name do not matter. A member's
+    canonical alias is returned; a known bot outside the roster keeps its canonical alias
+    (the legacy reading, so existing assignments still work), and a name nobody knows is
+    refused with the reason and the valid member names. A project with no explicit roster
+    keeps the legacy reading too, and a cleaned name stands as written.
+    """
+    cleaned = clean_bot_name(name)
+    if not cleaned:
+        return BotResolution(reason="an empty bot name cannot be resolved")
+    members = _project_members(project)
+    if members:
+        direct = members.get(cleaned.lower())
+        if direct is not None:
+            return BotResolution(alias=direct)
+        found = resolve_bot(cleaned, store=store, config=config)
+        if found.ok:
+            alias = members.get(_bare(found.alias))
+            return BotResolution(alias=alias if alias is not None else found.alias)
+        valid = ", ".join(sorted(members.values(), key=str.lower))
+        reason = found.reason or f"unknown bot @{cleaned}"
+        return BotResolution(reason=f"{reason}; valid names: {valid}")
+    found = resolve_bot(cleaned, store=store, config=config)
+    if found.ok:
+        return BotResolution(alias=found.alias)
+    if project is not None:
+        return BotResolution(alias=cleaned)
+    return BotResolution(reason=found.reason or f"unknown bot @{cleaned}")
 
 
 def same_bot(one: Any, other: Any, *, store: Any = None, config: Any = None) -> bool:

@@ -177,6 +177,11 @@ CONTROLS: Tuple[Control, ...] = (
     Control("project.home_coordination", "Home coordination", page_only=True,
             typed="on|off", confirm=True, one_tap_values=("off",),
             note="lets the home coordinator route approved issues and code open or reuse topics"),
+    # #1096: clean written bot names into project members before they are stored.
+    Control("project.clean_names", "Clean bot names", page_only=True,
+            typed="on|off", confirm=True, one_tap_values=("on",),
+            note="cleans written bot names into project members before storage, and "
+                 "repairs old owed lines once"),
     # #1021: when the home coordinator may archive a closed/inactive topic.
     Control("project.archive_after", "Archive after", page_only=True,
             typed="<closed-hours> <inactive-days>", confirm=True,
@@ -452,7 +457,7 @@ MENU_COVERAGE: Tuple[Coverage, ...] = (
         "on this page, so the controls are card-only; `/approve` stays typed for scripting "
         "and when no button can be delivered.")),
     Coverage("project", actions=("project.rules", "project.memory",
-                                 "project.effort_max"), why=(
+                                 "project.effort_max", "project.clean_names"), why=(
         "/project new/bind/unbind act on the Telegram topic they are typed in (a dashboard "
         "page never carries raw topic thread ids), and new/remove/import manage swarm-wide "
         "project records in the state store; rules and project memory are the Rules and "

@@ -254,7 +254,7 @@ KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
             "mirror_handoffs"),
     "fallback": ("gitbus_root", "gitbus_ref", "gitbus_poll_minutes"),
     "projects": ("repo", "cwd", "topics", "worktrees", "reply_chars", "enabled", "state",
-                 "members", "setup", "effort_max"),
+                 "members", "setup", "effort_max", "clean_names"),
     "devenv": ("setup", "timeout", "wait"),
     "workspace": ("root",),
     "owed": ("adopt_max_age_hours", "unreachable_checks", "max_age_days", "max_lifetime_wakes"),
@@ -1406,6 +1406,8 @@ class ProjectSettings:
     monitoring: bool = True
     #: #978 / #980: home coordination (an admin Approve opens a topic); off by default.
     home_coordination: bool = False
+    #: #1096: clean written bot names before storing them; on by default.
+    clean_names: bool = True
     #: The project's home topic (thread id in the home group), or None.
     home_topic: Optional[int] = None
     #: #1021: when the home coordinator may archive a finished/inactive topic.
@@ -2001,6 +2003,11 @@ class AgentConfig:
                     if "home_coordination" in pval and pval["home_coordination"] is not None
                     else False
                 )
+                clean_names = (
+                    _parse_bool(f"projects.{pkey}.clean_names", pval["clean_names"])
+                    if "clean_names" in pval and pval["clean_names"] is not None
+                    else True
+                )
                 effort_max = str(pval.get("effort_max") or "").strip().lower()
                 if effort_max in ("clear", "unset", "default"):
                     effort_max = ""
@@ -2070,6 +2077,7 @@ class AgentConfig:
                     enabled=bool(enabled),
                     state=state,
                     home_coordination=bool(home_coordination),
+                    clean_names=bool(clean_names),
                     effort_max=effort_max,
                     archive_closed_hours=archive_closed_hours,
                     archive_inactive_days=archive_inactive_days,

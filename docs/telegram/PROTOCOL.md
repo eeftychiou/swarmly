@@ -852,6 +852,18 @@ an accepted #1069 plan's effort is applied when its item is assigned. With no ne
 setting added beyond the project maximum, the command and dashboard control are the two doors
 required by AGENTS.md §6.
 
+**Bot names are cleaned before storage (#1096).** `WAIT`, `ASSIGN`, `PLAN`, hand-off and
+owed-line writers turn a written bot name into a member of the project before storing it:
+case, a leading `@` and punctuation around the name do not matter (`Antigravity,`,
+`@antigravity.` and `ANTIGRAVITY` are one member), and an unknown name is refused with the
+list of valid members. A one-time, idempotent repair reopens an old owed row with a broken
+debtor under the canonical member alias (or closes it with a reason when no member fits) and
+leaves correct rows alone. The switch per project is `/project clean-names <key> on|off` and
+the dashboard's **Clean bot names** control (`CONTROL project.clean_names`); it is on by
+default and turning it off restores the old raw-name behaviour for that project. A known
+bot outside the project's roster keeps its canonical alias for back-compat (#653 still closes
+its owed rows as not a member).
+
 **`PHASE: #N done` settles the item's owed rows (#603, #1012).** An authorized `PHASE: #N done` —
 the coordinator's line, applied by the lease holder, or the admin's `/phase #N done` — closes
 every row that names that item at once (progress, review/QA verdicts, merge, hand-off, CI,

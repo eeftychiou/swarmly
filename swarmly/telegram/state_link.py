@@ -968,6 +968,7 @@ class StateLink:
         is_home = (lambda tid: bool(checker(home_chat, int(tid)))
                    if callable(checker) else None)
         resolver = getattr(self.channel, "_assignment_effort_policy", None)
+        project_for = getattr(self.channel, "_project_for_thread", None)
         return RegistryOps(
             self.store,
             home=home_chat,
@@ -978,6 +979,8 @@ class StateLink:
             thread_id=thread_id,
             effort_resolver=resolver if callable(resolver) else None,
             config=getattr(self.channel, "config", None),
+            project_resolver=(lambda: project_for(thread_id))
+            if callable(project_for) else None,
         )
 
     # -- admin approval of GitHub items (#967 / #970) -----------------------------------

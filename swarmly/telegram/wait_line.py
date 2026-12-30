@@ -23,7 +23,7 @@ from __future__ import annotations
 import hashlib
 import re
 import time
-from typing import Any, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from swarmly.telegram.owed import ADMIN, CI, OwedError, Row
 
@@ -213,7 +213,9 @@ def parse_lines(line: str, *, topic: str = "", place: str = "",
                 at: Optional[float] = None,
                 unable: Optional[Mapping[str, str]] = None,
                 repo: str = "", repos: Sequence[str] = (),
-                disabled_repos: Sequence[str] = ()) -> List[Row]:
+                disabled_repos: Sequence[str] = (),
+                resolve_debtor: Optional[Callable[[str], Tuple[str, str]]] = None
+                ) -> List[Row]:
     """Every row one ``WAIT`` line becomes, refusing it with :class:`WaitError` if it cannot.
 
     A trailing signature is dropped first, and a line naming a list or range of items opens
@@ -232,6 +234,12 @@ def parse_lines(line: str, *, topic: str = "", place: str = "",
                         f"{', '.join(sorted(KINDS))}")
     head = _head(words)
     debtor = _from(words)
+    if debtor and resolve_debtor is not None \
+            and debtor.upper() not in (ADMIN.upper(), CI.upper()):
+        alias, why = resolve_debtor(debtor)
+        if not alias:
+            raise WaitError(why or f"unknown bot @{debtor}")
+        debtor = alias
     items = _items(words)
     item = items[0][0] if items else ""
     if kind in HEAD_BOUND_KINDS and not head:
@@ -300,7 +308,9 @@ def parse_line(line: str, *, topic: str = "", place: str = "",
                at: Optional[float] = None,
                unable: Optional[Mapping[str, str]] = None,
                repo: str = "", repos: Sequence[str] = (),
-               disabled_repos: Sequence[str] = ()) -> Row:
+               disabled_repos: Sequence[str] = (),
+               resolve_debtor: Optional[Callable[[str], Tuple[str, str]]] = None
+               ) -> Row:
     """One ``WAIT`` line as a row. Raises :class:`WaitError` with the reason it cannot be one.
 
     A line naming several items or a range opens one row per item in :func:`parse_lines`;
@@ -319,7 +329,8 @@ def parse_line(line: str, *, topic: str = "", place: str = "",
     its reminders went on for good (#520).
     """
     rows = parse_lines(line, topic=topic, place=place, at=at, unable=unable, repo=repo,
-                       repos=repos, disabled_repos=disabled_repos)
+                       repos=repos, disabled_repos=disabled_repos,
+                       resolve_debtor=resolve_debtor)
     if len(rows) > 1:
         named = ", ".join(row.item for row in rows)
         raise WaitError(f"WAIT line names {len(rows)} items ({named}): "
@@ -369,6 +380,7 @@ def extract_waits(text: str, *, topic: str = "", place: str = "",
                   cannot_act: Optional[List[Tuple[str, str]]] = None,
                   repo: str = "", repos: Sequence[str] = (),
                   disabled_repos: Sequence[str] = (),
+                  resolve_debtor: Optional[Callable[[str], Tuple[str, str]]] = None
                   ) -> Tuple[str, List[Row], List[str]]:
     """``(text, rows, reasons)``: every ``WAIT`` line turned into a row and removed.
 
@@ -386,7 +398,8 @@ def extract_waits(text: str, *, topic: str = "", place: str = "",
             continue
         try:
             rows.extend(parse_lines(line, topic=topic, place=place, at=at, unable=unable,
-                                    repo=repo, repos=repos, disabled_repos=disabled_repos))
+                                    repo=repo, repos=repos, disabled_repos=disabled_repos,
+                                    resolve_debtor=resolve_debtor))
         except WaitError as exc:
             reasons.append(str(exc))
             if isinstance(exc, DebtorCannotAct) and cannot_act is not None:
