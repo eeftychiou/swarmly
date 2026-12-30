@@ -74,7 +74,8 @@ from swarmly.telegram.config import (EFFORT_LEVELS, MAX_PARALLEL_TURNS, MAX_REPL
                                      OWED_SETTING_KEYS, AgentConfig, MODEL_NAME, MODEL_TYPES,
                                      OwedSettings, ProjectSettings, checkout_repo,
                                      created_project_cwd,
-                                     effort_problem, model_problem, owed_setting_problem,
+                                     effort_problem, model_name_ok, model_problem,
+                                     owed_setting_problem,
                                      parallel_problem, scratch_days_problem,
                                      stall_seconds_problem)
 from swarmly.telegram import native as native_cli
@@ -103,6 +104,7 @@ from swarmly.telegram import snapshot as snapshot_mod
 
 from swarmly.telegram import prices as prices_mod
 from swarmly.telegram import guide as guide_mod
+from swarmly.telegram import claude_reviews as review_settings_mod
 from swarmly.telegram import project_brief
 from swarmly.telegram import project_memory as pm
 from swarmly.telegram import home_coordinator as hc
@@ -852,6 +854,7 @@ class ChannelEvent:
     #: time-based gates use when the admin wrote, never when the transport processed it.
     message_at: Optional[float] = None
     general_status_turn: bool = False      # the @coordinator status turn in General (#815; read-only is prompted, not enforced)
+    review_turn: bool = False              # #1083: a transport-started Claude review turn
     handoff_relay: bool = False            # replayed from a peer's handoff-queue; never carries admin authority
     roster_rechecked: bool = False         # #852: replayed once after a topic-roster catch-up wait
 
@@ -1043,6 +1046,9 @@ class AgentChannel:
         # Issue #123: only the long-running transport may arm the fail-fast gate;
         # it calls `AgentChannel(config, transport=True)` from cli._run.
         self.adapter = adapter or build_adapter(config, transport=transport)
+        # #1083: live claude-review settings (config.yaml defaults + state overrides).
+        self._claude_review_overrides: Dict[str, Any] = review_settings_mod.load_overrides(config)
+        self._apply_review_settings()
         if hasattr(self.adapter, "use_parallel_limit"):
             # Issue #78: the adapter refuses a runtime conversation pin while topics run in
             # parallel -- a pinned conversation is one context for all of them.
@@ -3604,6 +3610,152 @@ class AgentChannel:
         if self._models_task is None:
             self._models_task = asyncio.create_task(self._models_loop())
 
+    def claude_review_settings(self) -> Any:
+        """The live claude-review settings for this bot (#1083)."""
+        return review_settings_mod.effective(self.config, self._claude_review_overrides)
+
+    def _apply_review_settings(self) -> None:
+        """Hand the current review settings to the adapter (per turn as well)."""
+        try:
+            settings = self.claude_review_settings()
+            for adapter in {id(a): a for a in
+                            [self.adapter, *getattr(self, "_project_adapters", {}).values()]}.values():
+                if hasattr(adapter, "review_settings"):
+                    adapter.review_settings = settings
+        except Exception:                              # noqa: BLE001 - never fails a turn
+            logger.warning("claude-review settings not applied", exc_info=True)
+
+    def _review_timeout_seconds(self) -> float:
+        """The review turn's own longer limit (#1083): config, else at least 1800s."""
+        adapter = self.config.adapter
+        configured = getattr(adapter, "review_timeout_seconds", None)
+        if configured:
+            return float(configured)
+        base = float(getattr(adapter, "timeout_seconds", 900) or 900)
+        return float(max(1800, int(base * 2)))
+
+    @staticmethod
+    def _strip_review_control_lines(text: str) -> str:
+        """Remove swarm control lines from a review turn's reply (the subagent's rights are
+        the reviewer's, never the coordinator's)."""
+        from swarmly.telegram.review_limits import CONTROL_LINE
+        out = []
+        for line in str(text or "").splitlines(keepends=True):
+            if CONTROL_LINE.match(line):
+                continue
+            out.append(line)
+        return "".join(out).strip()
+
+    _REVIEW_FORM_KEYS = ("claude_reviews", "review_model", "review_effort")
+
+    def _claude_review_form_value(self, key: str) -> str:
+        settings = self.claude_review_settings()
+        if key == "claude_reviews":
+            return "on" if settings.enabled else "off"
+        if key == "review_model":
+            return settings.model or ""
+        return settings.effort or ""
+
+    def _claude_review_form_event(self, key: str, wanted: str) -> ChannelEvent:
+        wanted = str(wanted or "").strip()
+        if key == "claude_reviews":
+            return self._control_event("claude_reviews", wanted)
+        if key == "review_model":
+            arg = "default" if not wanted or wanted.lower() == "default" else wanted
+            return self._control_event("claude_reviews", f"model {arg}")
+        arg = "default" if not wanted or wanted.lower() == "default" else wanted.lower()
+        return self._control_event("claude_reviews", f"effort {arg}")
+
+    def _claude_review_form_unchanged(self, key: str, wanted: str) -> bool:
+        before = self._claude_review_form_value(key)
+        wanted = str(wanted or "").strip()
+        if key == "claude_reviews":
+            return before.lower() == wanted.lower()
+        return before.lower() == wanted.lower() or (not before and wanted.lower() in ("", "default"))
+
+    def _log_control_claude_reviews(self, event: ChannelEvent, value: str) -> None:
+        """Post a CONTROL line when /claude_reviews changes a setting by typed command."""
+        author = str(event.author_id or "0")
+        line = press_mod.PressPolicy.log_line("bot.claude_reviews", "self", author,
+                                              time.time(), done=True, value=value)
+        self._notice_soon(format_message(Envelope(
+            type=MessageType.NOTE, to="*", intent="CONTROL", ref=self._alias_ref()), line))
+
+    def _claude_reviews_command(self, event: ChannelEvent, log: bool = True) -> str:
+        """``/claude_reviews [on|off|model <m>|effort <e>|default]`` (#1083)."""
+        alias = self.config.identity.alias
+        adapter = self.config.adapter
+        if not review_settings_mod.supported(self.config):
+            return (f"{alias}: Claude reviews need a Claude adapter; this bot runs "
+                    f"{adapter.type or 'none'}.")
+        args = command_args(event.text or "")
+        current = self.claude_review_settings()
+        own = "the bot's own"
+        if not args:
+            return (f"{alias}: claude_reviews={'on' if current.enabled else 'off'} "
+                    f"({current.enabled_source}); review model="
+                    f"{current.model or own} ({current.model_source}); "
+                    f"review effort={current.effort or own} "
+                    f"({current.effort_source}). The admin can set /claude_reviews"
+                    f"@{self.config.identity.name} on|off|default, model <name>|default, "
+                    f"effort <level>|default.")
+        if not self._is_admin_event(event):
+            logger.warning("/claude_reviews from @%s ignored: only the admin changes it",
+                           event.author_username)
+            return f"{alias}: only the admin can change claude_reviews."
+        head = str(args[0]).strip().lower()
+        live = dict(self._claude_review_overrides)
+        value = ""
+        if head in review_settings_mod.SWITCH_VALUES and len(args) == 1:
+            if head == "default":
+                live.pop("enabled", None)
+                value = "default"
+            else:
+                live["enabled"] = head == "on"
+                value = head
+            said = f"{alias}: claude reviews {'on' if live.get('enabled', current.enabled) else 'off'} from the next review."
+        elif head in ("model", "effort") and len(args) == 2:
+            wanted = str(args[1]).strip()
+            if head == "model":
+                if wanted.lower() == "default":
+                    live.pop("model", None)
+                    value = "model=default"
+                    said = f"{alias}: review model goes back to {adapter.review_model or own}."
+                else:
+                    if not model_name_ok(adapter.type, wanted):
+                        return (f"{alias} kept review model {current.model or own}: "
+                                f"that is not one model name ({wanted!r}).")
+                    live["model"] = wanted
+                    value = f"model={wanted}"
+                    said = f"{alias}: review model is {wanted} from the next review."
+            else:
+                level = wanted.lower()
+                if level == "default":
+                    live.pop("effort", None)
+                    value = "effort=default"
+                    said = f"{alias}: review effort goes back to {adapter.review_effort or own}."
+                else:
+                    problem = effort_problem(adapter.type, level)
+                    if problem:
+                        return (f"{alias} kept review effort "
+                                f"{current.effort or own}: {problem}.")
+                    live["effort"] = level
+                    value = f"effort={level}"
+                    said = f"{alias}: review effort is {level} from the next review."
+        else:
+            return (f"{alias}: /claude_reviews takes on|off|default, model <name>|default, "
+                    "or effort <level>|default.")
+        self._claude_review_overrides = live
+        review_settings_mod.save_overrides(self.config, live)
+        self._apply_review_settings()
+        if value in ("on", "off", "default"):
+            in_force = self.claude_review_settings()
+            said = (f"{alias}: claude reviews {'on' if in_force.enabled else 'off'} "
+                    "from the next review.")
+        if log:
+            self._log_control_claude_reviews(event, value)
+        return said
+
     def _direct_chat(self, event: ChannelEvent) -> bool:
         """The admin's private chat with this bot, where a bare command can only mean this bot.
 
@@ -3631,8 +3783,9 @@ class AgentChannel:
             command = "reasoning"
         if command not in (*DIAG_COMMANDS, "help", "model", "reasoning", "parallel",
                             *OWED_SETTING_KEYS, "scratch_days", "stall_seconds",
-                            "monitor_turns", "monitor_turns_per_hour", "round", "wakes",
-                            "owed", "usage", "memory", "drift", "storetest", "state", "topics"):
+                            "monitor_turns", "monitor_turns_per_hour", "claude_reviews",
+                            "round", "wakes", "owed", "usage", "memory", "drift",
+                            "storetest", "state", "topics"):
             return None
         if target:
             if target.lstrip("@").lower() != self.config.identity.name.lstrip("@").lower():
@@ -3652,6 +3805,8 @@ class AgentChannel:
             return self._model_command(event)
         if command == "reasoning":
             return self._reasoning_command(event)
+        if command == "claude_reviews":
+            return self._claude_reviews_command(event)
         if command == "parallel":
             return self._parallel_command(event)
         if command in _RUNTIME_SETTING_KEYS:
@@ -7083,6 +7238,9 @@ class AgentChannel:
             monitor_turns_per_hour=self.monitor_turns_per_hour(),
             scratch_days=self.scratch_days(),
             stall_seconds=self.stall_seconds(),
+            claude_reviews=self.claude_review_settings().enabled,
+            review_model=self.claude_review_settings().model,
+            review_effort=self.claude_review_settings().effort,
             rev=str(self._running_revision or ""),
             uptime=max(0.0, self._clock() - self._booted_at), restarts=max(0, self._boots - 1),
             term=term, lease_ends=lease_ends,
@@ -8516,6 +8674,19 @@ class AgentChannel:
                 return (f"accepted: {action} -- {self.config.identity.alias} was already at "
                         f"{key} {after}; nothing changed")
             return False
+        if action in ("bot.claude_reviews", "bot.review_model", "bot.review_effort"):
+            key = action[4:]
+            before = self._claude_review_form_value(key)
+            said = self._claude_reviews_command(
+                self._claude_review_form_event(key, value), log=False)
+            after = self._claude_review_form_value(key)
+            if before != after:
+                self._beat_soon("a claude review setting changed")
+                return True
+            if self._claude_review_form_unchanged(key, value):
+                return (f"accepted: {action} -- {self.config.identity.alias} was already at "
+                        f"{key} {before or 'default'}; nothing changed")
+            return False
         command = "model" if action == "bot.model" else "reasoning"
         # The pick is stamped with the topic *this* bot's turns read a setting from
         # (``_pick_topic``, #374), not with the topic its dashboard sits in: General for a
@@ -8584,6 +8755,11 @@ class AgentChannel:
                 before = self._format_owed_setting(key, self._owed_setting_value(key))
                 said = self._owed_setting_command(key, self._control_event(key, wanted), log=False)
                 after = self._format_owed_setting(key, self._owed_setting_value(key))
+            elif key in self._REVIEW_FORM_KEYS:
+                before = self._claude_review_form_value(key)
+                said = self._claude_reviews_command(
+                    self._claude_review_form_event(key, wanted), log=False)
+                after = self._claude_review_form_value(key)
             else:
                 store = self._models if key == "model" else self._efforts
                 before = store.get(self._pick_key())
@@ -8593,7 +8769,9 @@ class AgentChannel:
             if after != before:
                 changed.append(f"{key} → {after}")
             elif (str(after or "").strip().lower() == wanted.strip().lower()
-                  or (key in _RUNTIME_SETTING_KEYS and self._owed_values_equal(key, after, wanted))):
+                  or (key in _RUNTIME_SETTING_KEYS and self._owed_values_equal(key, after, wanted))
+                  or (key in self._REVIEW_FORM_KEYS
+                      and self._claude_review_form_unchanged(key, wanted))):
                 already.append(f"{key} was already {wanted}")
             else:
                 refused.append(f"{key}: {said}")
@@ -8754,7 +8932,8 @@ class AgentChannel:
                 "bot.model", "bot.effort", "bot.parallel", "bot.monitor_turns",
                 "bot.adopt_max_age_hours", "bot.unreachable_checks",
                 "bot.max_age_days", "bot.max_lifetime_wakes", "bot.scratch_days",
-                "bot.stall_seconds",
+                "bot.stall_seconds", "bot.claude_reviews", "bot.review_model",
+                "bot.review_effort",
                 "bot.settings", "bot.cli", "bot.memory",
                 "swarm.pause_all", "swarm.sync", "swarm.cleanup", "swarm.role",
                 "swarm.lease", "swarm.failback",
@@ -8841,7 +9020,8 @@ class AgentChannel:
         unreadable list is an empty one, and the press then says there is nothing to pick.
         """
         adapter = self.config.adapter
-        if (action in ("bot.model", "bot.effort", "bot.parallel", "bot.monitor_turns")
+        if (action in ("bot.model", "bot.effort", "bot.parallel", "bot.monitor_turns",
+                       "bot.claude_reviews", "bot.review_model", "bot.review_effort")
                 or (action.startswith("bot.") and action[4:] in _RUNTIME_SETTING_KEYS)) \
                 and not self.own_target(target):
             # A pick aimed at another bot offers *that* bot's list, as its own beat reported
@@ -8859,6 +9039,13 @@ class AgentChannel:
             return [(str(k), str(k)) for k in self.parallel_choices()][:12]
         if action == "bot.monitor_turns":
             return [(c, c) for c in self._monitor_turns_choices()][:12]
+        if action == "bot.claude_reviews":
+            return [("on", "on"), ("off", "off"), ("default", "default")]
+        if action == "bot.review_model":
+            names = cached_models(adapter.type) or []
+            return [("default", "default")] + [(name, name) for name in names][:11]
+        if action == "bot.review_effort":
+            return [("default", "default")] + [(level, level) for level in EFFORT_LEVELS]
         if action == "swarm.lease":
             # Who may take the role: every peer and this bot -- minus itself, because a
             # hand-over to the current holder is not a hand-over (#154).
@@ -8891,6 +9078,10 @@ class AgentChannel:
         owed_key = action[4:] if action.startswith("bot.") and action[4:] in _RUNTIME_SETTING_KEYS else ""
         if action == "bot.monitor_turns":
             field = "monitor_turns_per_hour"
+        elif action == "bot.review_model":
+            field = "models"
+        elif action == "bot.review_effort":
+            field = "efforts"
         else:
             field = owed_key or ("parallels" if action == "bot.parallel" else ("models" if action == "bot.model" else "efforts"))
         try:
@@ -8909,6 +9100,8 @@ class AgentChannel:
             if action == "bot.monitor_turns":
                 return (self._monitor_turns_choices()
                         if getattr(row, "monitor_turns_per_hour", None) is not None else ())
+            if action == "bot.claude_reviews":
+                return ("on", "off") if getattr(row, "claude_reviews", None) is not None else ()
             return tuple(getattr(row, field) or ())
         return ()
 
@@ -9144,6 +9337,12 @@ class AgentChannel:
         owed_key = action[4:] if action.startswith("bot.") and action[4:] in _RUNTIME_SETTING_KEYS else ""
         if action == "bot.monitor_turns":
             field = "monitor_turns_per_hour"
+        elif action == "bot.review_model":
+            field = "review_model"
+        elif action == "bot.review_effort":
+            field = "review_effort"
+        elif action == "bot.claude_reviews":
+            field = "claude_reviews"
         else:
             field = owed_key or ("max_parallel_turns" if action == "bot.parallel" else ("effort" if action == "bot.effort" else "model"))
         wanted = self.canonical_peer(alias).strip().lstrip("@").lower()
@@ -9158,6 +9357,8 @@ class AgentChannel:
                         return "" if val is None else self._format_owed_setting(owed_key, val)
                     if action == "bot.monitor_turns":
                         return "" if val is None else str(val)
+                    if action == "bot.claude_reviews":
+                        return "" if val is None else ("on" if val else "off")
                     return str(val or "").strip()
         except Exception:                      # noqa: BLE001 - no rows, no answer
             return ""
@@ -9233,6 +9434,9 @@ class AgentChannel:
             elif mine and key in _RUNTIME_SETTING_KEYS:
                 value = self._format_owed_setting(key, self._owed_setting_value(key))
                 choices = self.control_choices(action)
+            elif mine and key in self._REVIEW_FORM_KEYS:
+                value = self._claude_review_form_value(key)
+                choices = self.control_choices(action)
             else:
                 # A peer's field, or one this build has no local value for: its own beat says.
                 value = self.peer_pick_value(alias, action)
@@ -9243,6 +9447,12 @@ class AgentChannel:
                 label = "Monitoring turns per hour"
             elif key in self._OWED_SETTING_META:
                 label = self._OWED_SETTING_META[key][0]
+            elif key == "claude_reviews":
+                label = "Claude reviews"
+            elif key == "review_model":
+                label = "Review model"
+            elif key == "review_effort":
+                label = "Review effort"
             else:
                 label = key.capitalize()
             out.append({"key": key, "label": label, "value": str(value),
@@ -9311,6 +9521,11 @@ class AgentChannel:
                 before = self._format_owed_setting(key, self._owed_setting_value(key))
                 said = self._owed_setting_command(key, self._control_event(key, wanted), log=False)
                 after = self._format_owed_setting(key, self._owed_setting_value(key))
+            elif key in self._REVIEW_FORM_KEYS:
+                before = self._claude_review_form_value(key)
+                said = self._claude_reviews_command(
+                    self._claude_review_form_event(key, wanted), log=False)
+                after = self._claude_review_form_value(key)
             else:
                 store = self._models if key == "model" else self._efforts
                 before = store.get(self._pick_key())
@@ -9318,9 +9533,11 @@ class AgentChannel:
                                           key, None)
                 after = store.get(self._pick_key())
             if after != before:
-                changed.append(f"{key} → {after}")
+                changed.append(f"{key} → {after or 'default'}")
             elif (str(after or "").strip().lower() == wanted.strip().lower()
-                  or (key in _RUNTIME_SETTING_KEYS and self._owed_values_equal(key, after, wanted))):
+                  or (key in _RUNTIME_SETTING_KEYS and self._owed_values_equal(key, after, wanted))
+                  or (key in self._REVIEW_FORM_KEYS
+                      and self._claude_review_form_unchanged(key, wanted))):
                 unchanged.append(f"{key} was already {wanted}")
             else:
                 # The command refused it: its own words say why, and this press says so too.
@@ -9415,6 +9632,21 @@ class AgentChannel:
                     pending["unchanged"] = True
                 return f"{key} was already {after}: nothing changed, so nothing was sent"
             return said
+        if action in ("bot.claude_reviews", "bot.review_model", "bot.review_effort"):
+            key = action[4:]
+            before = self._claude_review_form_value(key)
+            said = self._claude_reviews_command(
+                self._claude_review_form_event(key, value), log=False)
+            after = self._claude_review_form_value(key)
+            if after != before:
+                self._beat_soon("a claude review setting changed")
+                return said
+            if self._claude_review_form_unchanged(key, value):
+                if pending is not None:
+                    pending["unchanged"] = True
+                return (f"{key} was already {before or 'default'}: nothing changed, so "
+                        "nothing was sent")
+            return said
         if action == "swarm.lease":
             # A hand-over posts its own CONTROL note, so the marker has to reach it (#347).
             return await self.hand_over_lease(value, presser=presser, via=via)
@@ -9462,6 +9694,9 @@ class AgentChannel:
             return self._reasoning_command(self._control_event("reasoning"))
         if action == "bot.parallel":
             return self._parallel_command(self._control_event("parallel"))
+        if action in ("bot.claude_reviews", "bot.review_model", "bot.review_effort"):
+            return self._claude_reviews_command(self._control_event("claude_reviews"),
+                                                log=False)
         if action == "bot.cli":
             return self._cli_report()
         return None
@@ -18385,6 +18620,9 @@ class AgentChannel:
                 brief + handover + text[
                     len(home_prefix) + len(brief) + len(handover) + len(recap):]),
             reassembled=event.reassembled,
+            review=bool(getattr(event, "review_turn", False)),
+            timeout_seconds=(self._review_timeout_seconds()
+                             if getattr(event, "review_turn", False) else None),
         )
 
         try:
@@ -20671,6 +20909,8 @@ class AgentChannel:
         adapter.security_paths = list(self.config.security.review_paths)
         self._remember_work_place(event.chat_id, event.thread_id)  # where peer-back goes
         adapter.lease_term = self._turn_term()
+        if hasattr(adapter, "review_settings"):
+            adapter.review_settings = self.claude_review_settings()
         turn = asyncio.ensure_future(adapter.respond(incoming))
         build_items = getattr(event, "_build_items", None)
         if build_items:
@@ -20718,6 +20958,11 @@ class AgentChannel:
                 if hit is not None:
                     await self._honeytoken_tripped(hit, event, turn)
                     return None
+            if getattr(event, "review_turn", False) and reply is not None \
+                    and getattr(reply, "text", ""):
+                cleaned = self._strip_review_control_lines(reply.text)
+                if cleaned != reply.text:
+                    reply = dataclasses.replace(reply, text=cleaned)
             captured = _TRANSPORT_REPLIES.get()
             if captured is not None and reply is not None:
                 captured.append(reply)
@@ -20917,6 +21162,9 @@ class AgentChannel:
         wall_started = time.time()
         # §7.2: the billing context is fixed when the turn starts, before the model runs.
         context = self._turn_context(event)
+        if getattr(event, "review_turn", False):
+            # §1083: a review turn's tokens and cost show under the reviewer role.
+            context["role"] = "reviewer"
         # #701: the desk's de-duplication key, made once at turn start for every outcome.
         context["turn_id"] = uuid.uuid4().hex
         was_coordinator = self.is_routing_coordinator(event.chat_id, event.thread_id)
@@ -22135,7 +22383,16 @@ class AgentChannel:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_suffix(f".tmp-{os.getpid()}")
+            try:
+                from swarmly.telegram.bot_names import alias_map
+                store = getattr(getattr(self, "state_link", None), "store", None)
+                aliases = alias_map(store, self.config)
+            except Exception:                          # noqa: BLE001 - no map, plain names
+                logger.warning("merge-eligible: could not build the bot alias map",
+                               exc_info=True)
+                aliases = {}
             tmp.write_text(json.dumps({"bots": bots, "stand_ins": stand_ins,
+                                       "aliases": aliases,
                                        "at": time.time()},
                                       indent=1, sort_keys=True), encoding="utf-8")
             os.replace(tmp, path)
@@ -37675,7 +37932,8 @@ class AgentChannel:
     async def _queue_transport_event(self, target: str, text: str,
                                      chat_id: int, thread_id: int, *,
                                      project: Optional[str] = None,
-                                     project_repo: Optional[str] = None) -> bool:
+                                     project_repo: Optional[str] = None,
+                                     review: bool = False) -> bool:
         """Queue a GitHub/transport event for the topic coordinator's next beat (#981)."""
         link = getattr(self, "state_link", None)
         store = getattr(link, "store", None)
@@ -37692,6 +37950,7 @@ class AgentChannel:
             "text": str(text or ""),
             "project": str(project or ""),
             "project_repo": str(project_repo or ""),
+            "review": bool(review),
             "by": str(self.config.identity.alias or ""),
             "at": now_iso(lambda: self._clock()),
         }
@@ -37857,7 +38116,8 @@ class AgentChannel:
                 reply = await self.run_transport_turn(
                     text, chat_id, thread_id,
                     project=str(raw.get("project") or "") or None,
-                    project_repo=str(raw.get("project_repo") or "") or None)
+                    project_repo=str(raw.get("project_repo") or "") or None,
+                    review=bool(raw.get("review")))
                 if not getattr(reply, "ok", True):
                     logger.warning("transport event: delivery for %s did not complete; "
                                    "leaving it for the next beat", event_id)
@@ -37880,7 +38140,8 @@ class AgentChannel:
     async def run_transport_turn(self, text: str, chat_id: int,
                                  thread_id: Optional[int], *,
                                  project: Optional[str] = None,
-                                 project_repo: Optional[str] = None) -> Any:
+                                 project_repo: Optional[str] = None,
+                                 review: bool = False) -> Any:
         """A turn the transport starts for an outside fact (a CI result, a GitHub event),
         through the **same** path a chat message takes: the topic recap, the frozen-peer,
         hold and usage notes, the turn lock, and the reply's WAIT, ROLE and MEMORY lines.
@@ -37909,7 +38170,7 @@ class AgentChannel:
                     # coordinator (or recorded stand-in). Queue it for that bot's beat.
                     queued = await self._queue_transport_event(
                         target, text, chat_id, thread_id, project=project,
-                        project_repo=project_repo)
+                        project_repo=project_repo, review=bool(review))
                     if queued:
                         logger.info("transport turn for topic %s queued for %s",
                                     thread_id, target)
@@ -37921,7 +38182,8 @@ class AgentChannel:
         task = ChannelEvent(text=text, chat_id=chat_id, thread_id=thread_id,
                             topic_name=self.topics.name(chat_id, thread_id), self_task=True,
                             author_username=f"{self.config.identity.alias} (own brief)",
-                            project=project, project_repo=project_repo)
+                            project=project, project_repo=project_repo,
+                            review_turn=bool(review))
         replies: List[Any] = []
         token = _TRANSPORT_REPLIES.set(replies)
         try:

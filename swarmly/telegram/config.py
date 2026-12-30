@@ -246,7 +246,9 @@ KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
     "adapter": ("type", "cwd", "timeout_seconds", "stall_seconds", "command", "extra_env",
                 "max_output_chars", "enabled", "conversation", "conversation_id",
                 "reply_state_path", "reply_timeout_seconds", "permissions", "model",
-                "allow_commands", "pass_env", "effort", "git_sync", "session_token_limit", "session_turn_limit"),
+                "allow_commands", "pass_env", "effort", "git_sync", "session_token_limit",
+                "session_turn_limit", "claude_reviews", "review_model", "review_effort",
+                "review_timeout_seconds"),
     "bus": ("repo", "ref", "poll_minutes", "enabled", "verify_settle_seconds", "transport",
             "folder", "gdrive", "swarm", "swarm_agent", "allow_unsigned", "senders",
             "mirror_handoffs"),
@@ -571,6 +573,13 @@ class AdapterSettings:
     permissions: Any = None              # strict | standard | full; None: default_permissions
     model: Optional[str] = None          # codex / claude: the model to run (-m / --model)
     effort: Optional[str] = None         # reasoning effort: low | medium | high | xhigh | max
+    #: #1083: Claude reviews through the pr-reviewer subagent (default off); its own model
+    #: and effort when set, else the bot's own turn model/effort.
+    claude_reviews: bool = False
+    review_model: Optional[str] = None
+    review_effort: Optional[str] = None
+    #: The review turn's own longer limit; None follows a default above timeout_seconds.
+    review_timeout_seconds: Optional[int] = None
     allow_commands: List[str] = field(default_factory=list)  # claude standard: more commands
     #: Review P0-6: variables the runtime gets although their names look like secrets
     #: (see SECRET_ENV in adapters/base.py), e.g. a doorbell token Codex hands to its MCP server.
@@ -610,6 +619,25 @@ class AdapterSettings:
             self.model = str(self.model).strip() or None
             if self.model and not model_name_ok(self.type, self.model):
                 raise ConfigError(f"adapter.model must be one model name (got {self.model!r})")
+        self.claude_reviews = bool(self.claude_reviews)
+        if self.review_model is not None:
+            self.review_model = str(self.review_model).strip() or None
+            if self.review_model and not model_name_ok(self.type, self.review_model):
+                raise ConfigError(
+                    f"adapter.review_model must be one model name (got {self.review_model!r})")
+        if self.review_effort is not None:
+            self.review_effort = str(self.review_effort).strip().lower() or None
+            problem = self.review_effort and effort_problem(self.type, self.review_effort)
+            if problem:
+                raise ConfigError(f"adapter.review_effort: {problem}")
+        if self.review_timeout_seconds is not None:
+            try:
+                self.review_timeout_seconds = int(self.review_timeout_seconds)
+            except (TypeError, ValueError):
+                raise ConfigError("adapter.review_timeout_seconds must be a whole number "
+                                  "of seconds") from None
+            if self.review_timeout_seconds <= 0:
+                raise ConfigError("adapter.review_timeout_seconds must be positive")
         # Only a missing key means the default: YAML reads off/no/false/0 as a bool or number,
         # and a config that reads "turn it off" must not silently get standard.
         if self.permissions is None:
@@ -1752,6 +1780,14 @@ class AgentConfig:
             permissions=adapter_raw.get("permissions"),
             model=adapter_raw.get("model"),
             effort=adapter_raw.get("effort"),
+            claude_reviews=_parse_bool("adapter.claude_reviews",
+                                       adapter_raw.get("claude_reviews", False)),
+            review_model=adapter_raw.get("review_model"),
+            review_effort=adapter_raw.get("review_effort"),
+            review_timeout_seconds=(
+                None if adapter_raw.get("review_timeout_seconds") is None else
+                _parse_int("adapter.review_timeout_seconds",
+                           adapter_raw.get("review_timeout_seconds"), 0, positive=True)),
             allow_commands=adapter_raw.get("allow_commands") or [],
             pass_env=adapter_raw.get("pass_env") or [],
             git_sync=(None if adapter_raw.get("git_sync") is None

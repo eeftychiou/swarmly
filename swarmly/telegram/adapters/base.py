@@ -112,6 +112,10 @@ class IncomingMessage:
     # Issue #29: the channel joined the ``↪ (k/n)`` parts of a split reply before this turn, so
     # ``text`` is the whole message the sender wrote -- one message, one answer.
     reassembled: bool = False
+    #: #1083: a transport-started review turn (Claude reviews through pr-reviewer), with
+    #: its own longer timeout; both are False/None on every ordinary turn.
+    review: bool = False
+    timeout_seconds: Optional[float] = None
 
 
 #: Characters a chat-controlled name (topic, sender) never carries into a prompt line:
@@ -731,6 +735,10 @@ class AgentAdapter(ABC):
         self.security_paths: Optional[List[str]] = None  # security.review_paths (#648)
         self.lease_term: int = 0                    # the term that lease is at (#228)
         self.guard_dir: Optional[Path] = None       # where guard.py's wrappers go
+        # #1083: the live claude-review settings and the project's reviewer role text,
+        # set by apply_role/respond; None when the feature is off.
+        self.review_settings: Any = None
+        self.reviewer_role_text: str = ""
         # security.honeytokens: the channel hands its scanner over; a run that prints a
         # planted token is killed and the hit is left here for the channel to act on.
         self.honeytokens: Any = None
@@ -781,6 +789,11 @@ class AgentAdapter(ABC):
             # gh and git wrappers that refuse what the role rules out (guard.py).
             from swarmly.telegram.guard import prepare
             role = "coordinator" if self.acting_coordinator else self.role_name
+            # #1083: a review turn runs its reviewer subagent with the reviewer guard too,
+            # so a real `git push` or `gh pr merge` is refused by code as well as the hook.
+            turn_review = getattr(self, "_turn_review", None)
+            if turn_review is not None and turn_review.get():
+                role = "reviewer"
             env = prepare(self.guard_dir, role, env, alias=self.alias, term=self.lease_term,
                           drift=self.drift_path, approvals=self.approvals_path,
                           eligible=self.eligible_path,
@@ -887,6 +900,10 @@ class SubprocessAdapter(AgentAdapter):
             "a2a_turn_model", default=None)
         self._turn_effort: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
             "a2a_turn_effort", default=None)
+        self._turn_review: contextvars.ContextVar[bool] = contextvars.ContextVar(
+            "a2a_turn_review", default=False)
+        self._turn_timeout: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
+            "a2a_turn_timeout", default=None)
         # Issue #68: the pids of the CLIs this adapter runs. With no path nothing is kept,
         # so a transport that was never given a state file cannot reap what it left behind.
         self.children = ChildRegistry(None)
@@ -1057,12 +1074,22 @@ class SubprocessAdapter(AgentAdapter):
             pass
         return process
 
+    def _run_timeout(self) -> float:
+        """This turn's hard timeout: the review turn's own longer limit when set."""
+        extra = self._turn_timeout.get()
+        base = float(self.settings.timeout_seconds)
+        try:
+            return float(extra) if extra else base
+        except (TypeError, ValueError):
+            return base
+
     async def _run(self, argv: Sequence[str]) -> Any:
+        hard = self._run_timeout()
         logger.debug("%s: running %s in %s (timeout %ss)", self.alias, _describe_argv(argv),
-                     self.settings.cwd or ".", self.settings.timeout_seconds)
+                     self.settings.cwd or ".", hard)
         started = time.monotonic()
         process = await self._runner(argv, self.settings.cwd, self.environment(),
-                                     float(self.settings.timeout_seconds))
+                                     hard)
         try:
             self.children.add(getattr(process, "pid", None), _describe_argv(argv))
         except Exception:                                    # noqa: BLE001 - never blocks a turn
@@ -1072,7 +1099,6 @@ class SubprocessAdapter(AgentAdapter):
         buffers = (bytearray(), bytearray())
         raw_stall = getattr(self.settings, "stall_seconds", None)
         stall = max(0.0, float(self.default_stall_seconds if raw_stall is None else raw_stall))
-        hard = float(self.settings.timeout_seconds)
         comm_task = asyncio.ensure_future(self._communicate(process, buffers=buffers))
         stalled = False
 
@@ -1231,86 +1257,94 @@ class SubprocessAdapter(AgentAdapter):
             return None
         # Which discussion this turn is for, so the silence clock of two turns this adapter
         # runs at once stay apart (#161 review). A task of its own, so it needs no reset.
-        self._run_key.set(str(getattr(message, "context_id", "") or ""))
-        prompt = self.build_prompt(message)
-        if prompt is None:
-            return None
-        token = self._turn_model.set(getattr(message, "model", None))
-        effort_token = self._turn_effort.set(getattr(message, "effort", None))
+        review_token = self._turn_review.set(bool(getattr(message, "review", False)))
+        timeout_token = self._turn_timeout.set(getattr(message, "timeout_seconds", None))
         try:
-            argv = self.build_argv(prompt)
-        finally:
-            self._turn_model.reset(token)
-            self._turn_effort.reset(effort_token)
-        rules = self.system_rules(message)
-        if rules:
-            argv = self.add_system_rules(argv, rules)
-        argv, stdin_text = self.prompt_off_argv(argv, prompt)
-        argv, prompt_cleanup = self.prompt_file_off_argv(argv, prompt)
-        self._stdin_text.set(stdin_text)
-        started = time.monotonic()
-        try:
-            process, stdout, stderr = await self._run(argv)
-        except asyncio.TimeoutError as exc:
-            partial_out = _decode(exc.stdout) if isinstance(exc, _RunTimeout) else ""
-            partial_err = _decode(exc.stderr) if isinstance(exc, _RunTimeout) else ""
-            stalled = bool(getattr(exc, "stalled", False))
-            extra_meta = self.partial_meta(partial_out, partial_err) if (partial_out or partial_err) else {}
-            partial = self.partial_text(partial_out) if partial_out else ""
-            raw_stall = getattr(self.settings, "stall_seconds", None)
-            stall = max(0.0, float(self.default_stall_seconds if raw_stall is None else raw_stall))
-            reason = (f"{self.alias} stalled after {stall:g}s with no output"
-                      if stalled else f"{self.alias} timed out after {self.settings.timeout_seconds}s")
-            return AdapterReply(ok=False,
-                                text=(self.trim(partial) if partial else ""),
-                                error=reason,
-                                duration_seconds=time.monotonic() - started,
-                                meta={"timed_out": True, "stalled": stalled, **extra_meta})
-        except FileNotFoundError as exc:
-            return AdapterReply(ok=False, error=f"{self.alias} could not start: {exc}",
-                                duration_seconds=time.monotonic() - started)
-        except BatchFileRefused as exc:
-            return AdapterReply(ok=False, error=f"{self.alias} could not start: {exc}",
-                                duration_seconds=time.monotonic() - started)
-        except SandboxError as exc:
-            return AdapterReply(ok=False, error=f"{self.alias} sandbox: {exc}",
-                                duration_seconds=time.monotonic() - started)
-        except PermissionError as exc:
-            return AdapterReply(ok=False, error=f"{self.alias} permission error (check binary path, cwd, or directory collision): {exc}",
-                                duration_seconds=time.monotonic() - started)
-        finally:
-            if prompt_cleanup is not None:
-                prompt_cleanup()
+            self._run_key.set(str(getattr(message, "context_id", "") or ""))
+            prompt = self.build_prompt(message)
+            if prompt is None:
+                return None
+            token = self._turn_model.set(getattr(message, "model", None))
+            effort_token = self._turn_effort.set(getattr(message, "effort", None))
+            try:
+                argv = self.build_argv(prompt)
+            finally:
+                self._turn_model.reset(token)
+                self._turn_effort.reset(effort_token)
+            rules = self.system_rules(message)
+            if rules:
+                argv = self.add_system_rules(argv, rules)
+            argv = self.add_turn_flags(argv, message)
+            argv, stdin_text = self.prompt_off_argv(argv, prompt)
+            argv, prompt_cleanup = self.prompt_file_off_argv(argv, prompt)
+            self._stdin_text.set(stdin_text)
+            started = time.monotonic()
+            try:
+                process, stdout, stderr = await self._run(argv)
+            except asyncio.TimeoutError as exc:
+                partial_out = _decode(exc.stdout) if isinstance(exc, _RunTimeout) else ""
+                partial_err = _decode(exc.stderr) if isinstance(exc, _RunTimeout) else ""
+                stalled = bool(getattr(exc, "stalled", False))
+                extra_meta = self.partial_meta(partial_out, partial_err) if (partial_out or partial_err) else {}
+                partial = self.partial_text(partial_out) if partial_out else ""
+                raw_stall = getattr(self.settings, "stall_seconds", None)
+                stall = max(0.0, float(self.default_stall_seconds if raw_stall is None else raw_stall))
+                reason = (f"{self.alias} stalled after {stall:g}s with no output"
+                          if stalled else f"{self.alias} timed out after {self._run_timeout():g}s")
+                return AdapterReply(ok=False,
+                                    text=(self.trim(partial) if partial else ""),
+                                    error=reason,
+                                    duration_seconds=time.monotonic() - started,
+                                    meta={"timed_out": True, "stalled": stalled, **extra_meta})
+            except FileNotFoundError as exc:
+                return AdapterReply(ok=False, error=f"{self.alias} could not start: {exc}",
+                                    duration_seconds=time.monotonic() - started)
+            except BatchFileRefused as exc:
+                return AdapterReply(ok=False, error=f"{self.alias} could not start: {exc}",
+                                    duration_seconds=time.monotonic() - started)
+            except SandboxError as exc:
+                return AdapterReply(ok=False, error=f"{self.alias} sandbox: {exc}",
+                                    duration_seconds=time.monotonic() - started)
+            except PermissionError as exc:
+                return AdapterReply(ok=False, error=f"{self.alias} permission error (check binary path, cwd, or directory collision): {exc}",
+                                    duration_seconds=time.monotonic() - started)
+            finally:
+                if prompt_cleanup is not None:
+                    prompt_cleanup()
 
-        duration = time.monotonic() - started
-        out = _decode(stdout)
-        err = _decode(stderr)
-        returncode = getattr(process, "returncode", 0)
+            duration = time.monotonic() - started
+            out = _decode(stdout)
+            err = _decode(stderr)
+            returncode = getattr(process, "returncode", 0)
 
-        if returncode != 0:
-            summary = self.failure_summary(out, err, returncode)
-            meta = {"returncode": returncode}
-            meta.update(self.failure_meta(out, err, returncode))
-            return AdapterReply(ok=False,
-                                text=self.failure_text(out, err, returncode),
-                                error=f"{self.alias} failed: {summary}",
-                                duration_seconds=duration, meta=meta)
-        if not out.strip():
-            err_tail = (err or "").strip()
-            if err_tail:
-                last_err = err_tail.splitlines()[-1]
-                detail = f"empty stdout; stderr: {last_err}"
-            else:
-                detail = "empty stdout and stderr"
-            if self.EMPTY_OUTPUT_HINT:
-                detail = f"{detail}; {self.EMPTY_OUTPUT_HINT}"
-            return AdapterReply(
-                ok=False,
-                error=f"{self.alias} produced no output ({detail}, returncode: {returncode}, duration: {duration:.1f}s)",
-                duration_seconds=duration,
-                meta={"returncode": returncode, "empty": True},
-            )
-        return self.parse_output(out, duration)
+            if returncode != 0:
+                summary = self.failure_summary(out, err, returncode)
+                meta = {"returncode": returncode}
+                meta.update(self.failure_meta(out, err, returncode))
+                return AdapterReply(ok=False,
+                                    text=self.failure_text(out, err, returncode),
+                                    error=f"{self.alias} failed: {summary}",
+                                    duration_seconds=duration, meta=meta)
+            if not out.strip():
+                err_tail = (err or "").strip()
+                if err_tail:
+                    last_err = err_tail.splitlines()[-1]
+                    detail = f"empty stdout; stderr: {last_err}"
+                else:
+                    detail = "empty stdout and stderr"
+                if self.EMPTY_OUTPUT_HINT:
+                    detail = f"{detail}; {self.EMPTY_OUTPUT_HINT}"
+                return AdapterReply(
+                    ok=False,
+                    error=f"{self.alias} produced no output ({detail}, returncode: {returncode}, duration: {duration:.1f}s)",
+                    duration_seconds=duration,
+                    meta={"returncode": returncode, "empty": True},
+                )
+            return self.parse_output(out, duration)
+
+        finally:
+            self._turn_review.reset(review_token)
+            self._turn_timeout.reset(timeout_token)
 
     # -- hooks -------------------------------------------------------------------------
     def system_rules(self, message: IncomingMessage) -> Optional[str]:
@@ -1320,6 +1354,11 @@ class SubprocessAdapter(AgentAdapter):
 
     def add_system_rules(self, argv: List[str], rules: str) -> List[str]:
         """Put :meth:`system_rules` on the command line; only called when they are set."""
+        return argv
+
+    def add_turn_flags(self, argv: List[str], message: IncomingMessage) -> List[str]:
+        """Per-turn flags an adapter adds before the prompt (e.g. Claude's ``--agents``)."""
+        del message
         return argv
 
     def failure_summary(self, out: str, err: str, returncode: int) -> str:

@@ -152,6 +152,16 @@ def apply_role(adapter: AgentAdapter, config: AgentConfig) -> None:
                 adapter.guard_dir = state_dir(config) / f"guard-{adapter.alias.lower()}"
             except Exception:                               # noqa: BLE001 - runs unguarded
                 log.warning("role guard disabled: no state folder", exc_info=True)
+    # #1083: the Claude reviewer subagents read the project's reviewer role text (or the
+    # built-in one), and the live claude-review settings. Only Claude adapters use them.
+    try:
+        from swarmly.telegram import claude_reviews
+        adapter.review_settings = claude_reviews.effective(config)
+        if str(kind).startswith("claude"):
+            reviewer = config.role_named("reviewer")
+            adapter.reviewer_role_text = reviewer.prompt() if reviewer is not None else ""
+    except Exception:                               # noqa: BLE001 - defaults keep reviews off
+        log.warning("claude-review settings could not be loaded", exc_info=True)
     gov_cfg = getattr(config, "governance", None)
     if gov_cfg is not None and hasattr(gov_cfg, "protected_paths"):
         adapter.protected_paths = list(gov_cfg.protected_paths)

@@ -156,6 +156,16 @@ class DeskActions:
              "value": ("" if getattr(row, "stall_seconds", None) is None
                        else str(row.stall_seconds)),
              "choices": _pairs(("0", "60", "120", "300", "600"))},
+            {"key": "claude_reviews", "label": "Claude reviews",
+             "value": ("" if getattr(row, "claude_reviews", None) is None
+                       else ("on" if row.claude_reviews else "off")),
+             "choices": _pairs(("on", "off", "default"))},
+            {"key": "review_model", "label": "Review model",
+             "value": str(getattr(row, "review_model", "") or ""),
+             "choices": _pairs(row.models)},
+            {"key": "review_effort", "label": "Review effort",
+             "value": str(getattr(row, "review_effort", "") or ""),
+             "choices": _pairs(row.efforts)},
         ]
 
     def _per_bot_choices(self, action: str,
@@ -174,6 +184,12 @@ class DeskActions:
                 out[alias] = _pairs(("7", "14", "30", "0"))
             elif action == "bot.stall_seconds":
                 out[alias] = _pairs(("0", "60", "120", "300", "600"))
+            elif action == "bot.claude_reviews":
+                out[alias] = _pairs(("on", "off", "default"))
+            elif action == "bot.review_model":
+                out[alias] = _pairs(row.models)
+            elif action == "bot.review_effort":
+                out[alias] = _pairs(row.efforts)
             else:
                 out[alias] = []
         return out

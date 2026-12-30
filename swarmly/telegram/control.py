@@ -122,6 +122,12 @@ CONTROLS: Tuple[Control, ...] = (
                  "brings it back, so start it on the host"),
     Control("bot.model", "Model", report=True),
     Control("bot.effort", "Effort", report=True),
+    Control("bot.claude_reviews", "Claude reviews", report=True,
+            note="review PRs through Claude's pr-reviewer subagent; off by default"),
+    Control("bot.review_model", "Review model", report=True,
+            note="the reviewer subagent's model; unset follows the bot's own"),
+    Control("bot.review_effort", "Review effort", report=True,
+            note="the reviewer subagent's effort; unset follows the bot's own"),
     Control("bot.parallel", "Parallel turns", report=True),
     Control("bot.monitor_turns", "Monitoring turns", report=True),
     Control("bot.adopt_max_age_hours", "Adopt max age", report=True),
@@ -251,7 +257,10 @@ SETTING_ACTIONS: Tuple[Tuple[str, str], ...] = (("model", "bot.model"),
                                                 ("max_age_days", "bot.max_age_days"),
                                                 ("max_lifetime_wakes", "bot.max_lifetime_wakes"),
                                                 ("scratch_days", "bot.scratch_days"),
-                                                ("stall_seconds", "bot.stall_seconds"))
+                                                ("stall_seconds", "bot.stall_seconds"),
+                                                ("claude_reviews", "bot.claude_reviews"),
+                                                ("review_model", "bot.review_model"),
+                                                ("review_effort", "bot.review_effort"))
 
 SETTING_KEYS: Tuple[str, ...] = tuple(key for key, _ in SETTING_ACTIONS)
 
@@ -337,7 +346,9 @@ REMOTE_PICKS: Tuple[str, ...] = ("bot.model", "bot.effort", "bot.parallel",
                                     "bot.monitor_turns",
                                     "bot.adopt_max_age_hours", "bot.unreachable_checks",
                                     "bot.max_age_days", "bot.max_lifetime_wakes",
-                                    "bot.scratch_days", "bot.stall_seconds", "bot.settings")
+                                    "bot.scratch_days", "bot.stall_seconds",
+                                    "bot.claude_reviews", "bot.review_model",
+                                    "bot.review_effort", "bot.settings")
 
 
 def remote_pick(action: str) -> bool:
@@ -405,6 +416,8 @@ MENU_COVERAGE: Tuple[Coverage, ...] = (
     Coverage("max_lifetime_wakes", actions=("bot.max_lifetime_wakes",)),
     Coverage("scratch_days", actions=("bot.scratch_days",)),
     Coverage("stall_seconds", actions=("bot.stall_seconds",)),
+    Coverage("claude_reviews", actions=("bot.claude_reviews", "bot.review_model",
+                                        "bot.review_effort")),
     Coverage("memory", actions=("bot.memory",)),
     Coverage("role", actions=("swarm.role",)),
     Coverage("stop", actions=("bot.stop_turn",)),
