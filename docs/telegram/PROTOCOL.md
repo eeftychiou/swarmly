@@ -1195,6 +1195,17 @@ cross-role rules so every turn's prompt stays compact:
 
   **Designs and plans:** Claude's go to Antigravity, Antigravity's go to Claude, and
   everyone else's go to both; findings are posted on the issue before anything is built.
+- **Design-review gate (#1083):** with `/claude_reviews@<bot>` on, a Claude coordinator
+  holds a developer `ASSIGN` on a linked issue while its phase is `design` until the
+  required cross-check findings are on the issue. Claude's design needs Antigravity's
+  findings; Antigravity's needs Claude's; everyone else's needs both. The designer never
+  counts as its own checker. Findings authors come from the GitHub issue-comment author
+  matched through the merge gate's alias map (#1088); a signature or alias typed in the
+  comment text never counts. A missing or unmatched author (or unreadable issue or
+  comments) keeps the gate shut. The designer is the issue author matched through the same
+  map. Design proposals are not detected from comment text; the coordinator dispatches the
+  review through the existing review-request path. With the setting off, or a coordinator
+  that is not a Claude adapter, nothing changes — the design gate included.
 - **Acceptance-test-first:** for behaviour changes, the developer runs the new acceptance test
   against the parent commit and quotes a `Red:` block (test id, command, and assertion failure
   line — not an import, collection, or fixture error) plus `Verified:` (exact commands using
