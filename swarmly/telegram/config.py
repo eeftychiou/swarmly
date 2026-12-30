@@ -254,7 +254,8 @@ KNOWN_KEYS: Dict[str, Tuple[str, ...]] = {
             "mirror_handoffs"),
     "fallback": ("gitbus_root", "gitbus_ref", "gitbus_poll_minutes"),
     "projects": ("repo", "cwd", "topics", "worktrees", "reply_chars", "enabled", "state",
-                 "members", "setup", "effort_max", "clean_names"),
+                 "members", "setup", "effort_max", "clean_names",
+                 "placement_guard", "project_placement", "repo_placement", "placement"),
     "devenv": ("setup", "timeout", "wait"),
     "workspace": ("root",),
     "owed": ("adopt_max_age_hours", "unreachable_checks", "max_age_days", "max_lifetime_wakes"),
@@ -1408,6 +1409,8 @@ class ProjectSettings:
     home_coordination: bool = False
     #: #1096: clean written bot names before storing them; on by default.
     clean_names: bool = True
+    #: #1097: place item messages by repository and check before sending; on by default.
+    placement_guard: bool = True
     #: The project's home topic (thread id in the home group), or None.
     home_topic: Optional[int] = None
     #: #1021: when the home coordinator may archive a finished/inactive topic.
@@ -2008,6 +2011,13 @@ class AgentConfig:
                     if "clean_names" in pval and pval["clean_names"] is not None
                     else True
                 )
+                placement_guard = True
+                for _pg_key in ("placement_guard", "project_placement",
+                                "repo_placement", "placement"):
+                    if _pg_key in pval and pval[_pg_key] is not None:
+                        placement_guard = _parse_bool(
+                            f"projects.{pkey}.{_pg_key}", pval[_pg_key])
+                        break
                 effort_max = str(pval.get("effort_max") or "").strip().lower()
                 if effort_max in ("clear", "unset", "default"):
                     effort_max = ""
@@ -2078,6 +2088,7 @@ class AgentConfig:
                     state=state,
                     home_coordination=bool(home_coordination),
                     clean_names=bool(clean_names),
+                    placement_guard=bool(placement_guard),
                     effort_max=effort_max,
                     archive_closed_hours=archive_closed_hours,
                     archive_inactive_days=archive_inactive_days,

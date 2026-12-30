@@ -751,6 +751,7 @@ def project_to_record(
         "monitoring": project_monitoring(project),
         "home_coordination": project_home_coordination(project),
         "clean_names": project_clean_names(project),
+        "placement_guard": project_placement_guard(project),
         "home_topic": project_home_topic(project),
         "archive_closed_hours": project_archive_closed_hours(project),
         "archive_inactive_days": project_archive_inactive_days(project),
@@ -804,6 +805,41 @@ def project_clean_names(record: Any, default: bool = True) -> bool:
     """
     raw = record.get("clean_names") if isinstance(record, Mapping) else getattr(
         record, "clean_names", None)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    word = str(raw).strip().lower()
+    if word in ("off", "false", "no", "0", "disabled"):
+        return False
+    if word in ("on", "true", "yes", "1", "enabled"):
+        return True
+    return default
+
+
+_PLACEMENT_GUARD_FIELDS = ("placement_guard", "project_placement",
+                           "repo_placement", "placement")
+
+
+def project_placement_guard(record: Any, default: bool = True) -> bool:
+    """Whether item messages are placed by repository and checked before sending (#1097).
+
+    On by default; ``placement_guard`` is the written field, with older/alternative spellings
+    read too so a switch set in config or a store record turns the same check off.
+    """
+    raw = None
+    for field in _PLACEMENT_GUARD_FIELDS:
+        if isinstance(record, Mapping):
+            if field in record and record.get(field) is not None:
+                raw = record.get(field)
+                break
+        else:
+            value = getattr(record, field, None)
+            if value is not None:
+                raw = value
+                break
     if raw is None:
         return default
     if isinstance(raw, bool):
@@ -1144,6 +1180,7 @@ def effective_project_views(
             "monitoring": project_monitoring(project),
             "home_coordination": project_home_coordination(project),
             "clean_names": project_clean_names(project),
+            "placement_guard": project_placement_guard(project),
             "home_topic": project_home_topic(project),
             "archive_closed_hours": project_archive_closed_hours(project),
             "archive_inactive_days": project_archive_inactive_days(project),
@@ -1249,6 +1286,9 @@ def merge_projects(
                 clean_names=(project_clean_names(rec)
                              if "clean_names" in rec
                              else project_clean_names(local)),
+                placement_guard=(project_placement_guard(rec)
+                                 if any(k in rec for k in _PLACEMENT_GUARD_FIELDS)
+                                 else project_placement_guard(local)),
                 home_topic=(project_home_topic(rec) if "home_topic" in rec
                             else project_home_topic(local)),
                 archive_closed_hours=(
@@ -1288,6 +1328,7 @@ def merge_projects(
             monitoring=project_monitoring(local),
             home_coordination=project_home_coordination(local),
             clean_names=project_clean_names(local),
+            placement_guard=project_placement_guard(local),
             home_topic=project_home_topic(local),
             archive_closed_hours=project_archive_closed_hours(local),
             archive_inactive_days=project_archive_inactive_days(local),

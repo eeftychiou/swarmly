@@ -246,6 +246,10 @@ and an optional `home_topic`. GitHub polling is per project:
   `CONTROL project.clean_names` line (on by default): written bot names are cleaned to
   project members before storage, unknown names are refused with the valid list, and old
   owed rows with broken debtors are repaired once or closed with a reason.
+  `/project placement-guard <key> on|off` and the **Placement guard** switch write the same
+  `CONTROL project.placement_guard` line (on by default): reminders, owed rows, item notices
+  and Admin inbox lines are placed by repository, a last check redirects a wrong-project
+  topic and logs an error, and new owed rows store their repository.
   Round reports go to the topic whose registry link names the tracking issue; the home topic
   is the fallback when no topic links it.
 

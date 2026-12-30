@@ -295,7 +295,8 @@ def parse_lines(line: str, *, topic: str = "", place: str = "",
             rows.append(Row(
                 kind=row_kind, item=each_item,
                 debtor=debtor or (CI if row_kind == "ci" else ADMIN),
-                owes=owes, head=head, check=check, topic=topic, key_extra=extra,
+                owes=owes, head=head, check=check, topic=topic,
+                repo=(where if each_item and where else ""), key_extra=extra,
                 opened_by=f"WAIT line in {topic or 'a discussion'}"
                 + (f"{REPO_TAG}{where}" if each_item and where else ""),
                 created_at=moment, updated_at=moment))
@@ -369,7 +370,7 @@ def from_wake(spec: Any, *, alias: str, topic: str = "", at: Optional[float] = N
     # (#213 review).
     return Row(kind="progress", item=item, debtor=str(alias or "").strip(),
                owes=f"a look at `{check}`{where}",
-               key_extra=f"wake#{_question_key(check)}", topic=topic,
+               repo=repo, key_extra=f"wake#{_question_key(check)}", topic=topic,
                opened_by=opened[:200], deadline=moment + in_seconds,
                created_at=moment, updated_at=moment)
 

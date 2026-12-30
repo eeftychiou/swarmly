@@ -182,6 +182,11 @@ CONTROLS: Tuple[Control, ...] = (
             typed="on|off", confirm=True, one_tap_values=("on",),
             note="cleans written bot names into project members before storage, and "
                  "repairs old owed lines once"),
+    # #1097: place item messages by repository and check before sending.
+    Control("project.placement_guard", "Placement guard", page_only=True,
+            typed="on|off", confirm=True, one_tap_values=("on",),
+            note="places reminders, owed lines and item notices by repository and checks "
+                 "the project before sending; off restores the old raw placement"),
     # #1021: when the home coordinator may archive a closed/inactive topic.
     Control("project.archive_after", "Archive after", page_only=True,
             typed="<closed-hours> <inactive-days>", confirm=True,
@@ -457,7 +462,8 @@ MENU_COVERAGE: Tuple[Coverage, ...] = (
         "on this page, so the controls are card-only; `/approve` stays typed for scripting "
         "and when no button can be delivered.")),
     Coverage("project", actions=("project.rules", "project.memory",
-                                 "project.effort_max", "project.clean_names"), why=(
+                                 "project.effort_max", "project.clean_names",
+                                 "project.placement_guard"), why=(
         "/project new/bind/unbind act on the Telegram topic they are typed in (a dashboard "
         "page never carries raw topic thread ids), and new/remove/import manage swarm-wide "
         "project records in the state store; rules and project memory are the Rules and "

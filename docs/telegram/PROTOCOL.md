@@ -864,6 +864,16 @@ default and turning it off restores the old raw-name behaviour for that project.
 bot outside the project's roster keeps its canonical alias for back-compat (#653 still closes
 its owed rows as not a member).
 
+**Item placement by repository (#1097).** Reminders, owed lines, notices about an item and
+Admin inbox lines use the one placement rule: the item's linked work topic, else its project's
+home topic, else a topic that project owns when the bot waits there, else the Admin inbox (with
+the project's name); a number alone never selects a topic, and new owed rows store `repo` as a
+field. A last check just before sending redirects a message for an item of one repository away
+from another project's topic to the right home topic (or Admin inbox) and logs an error. Paused
+projects still own their topics. CI results for a project with no home topic go to the Admin
+inbox, never General. The switch is `/project placement-guard <key> on|off` and the dashboard's
+**Placement guard** control (`CONTROL project.placement_guard`), on by default.
+
 **`PHASE: #N done` settles the item's owed rows (#603, #1012).** An authorized `PHASE: #N done` —
 the coordinator's line, applied by the lease holder, or the admin's `/phase #N done` — closes
 every row that names that item at once (progress, review/QA verdicts, merge, hand-off, CI,
